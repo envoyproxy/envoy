@@ -31,6 +31,14 @@
 
 namespace Envoy {
 namespace Quic {
+namespace {
+
+// asString() leaves out the network namespace.
+std::string reuseportGroupKey(const Network::Address::Instance& address) {
+  return absl::StrCat(address.networkNamespace().value_or(""), "|", address.asString());
+}
+
+} // namespace
 
 bool ActiveQuicListenerFactory::disable_kernel_bpf_packet_routing_for_test_ = false;
 
@@ -420,23 +428,41 @@ absl::Status ActiveQuicListenerFactory::initializeWorkerRouting(
   // Already initialized in the constructor, options were applied via socketOptions().
   ASSERT(Runtime::runtimeFeatureEnabled("envoy.restart_features.defer_worker_routing_init"));
 
-  RETURN_IF_NOT_OK(initializeCidGeneratorAndWorkerRouting());
-
-  // Server validation creates no sockets.
-  if (context_.serverFactoryContext().options().mode() == Server::Mode::Validate) {
-    return absl::OkStatus();
-  }
+  auto& cid_generator_config_factory =
+      Config::Utility::getAndCheckFactory<EnvoyQuicConnectionIdGeneratorConfigFactory>(
+          cid_generator_config_);
 
   for (const auto& factory : socket_factories) {
+    absl::StatusOr<EnvoyQuicConnectionIdGeneratorFactoryPtr> cid_generator_factory =
+        cid_generator_config_factory.createQuicConnectionIdGeneratorFactoryForReuseportGroup(
+            *Config::Utility::translateToFactoryConfig(cid_generator_config_,
+                                                       context_.messageValidationVisitor(),
+                                                       cid_generator_config_factory),
+            context_, *factory);
+    RETURN_IF_NOT_OK_REF(cid_generator_factory.status());
+
+    const auto options = std::make_shared<Network::Socket::Options>();
+    absl::StatusOr<WorkerRouting> worker_routing =
+        createWorkerRouting(std::move(cid_generator_factory.value()), *options);
+    RETURN_IF_NOT_OK_REF(worker_routing.status());
+
+    // Server validation creates no sockets.
+    if (context_.serverFactoryContext().options().mode() == Server::Mode::Validate) {
+      continue;
+    }
+
     for (uint32_t i = 0; i < concurrency_; i++) {
       auto socket = factory->getListenSocket(i);
-      if (!Network::Socket::applyOptions(options_, *socket,
+      if (!Network::Socket::applyOptions(options, *socket,
                                          envoy::config::core::v3::SocketOption::STATE_BOUND)) {
         return absl::InvalidArgumentError(
             fmt::format("cannot apply listener factory socket options on socket: {}",
                         socket->connectionInfoProvider().localAddress()->asString()));
       }
     }
+
+    reuseport_group_worker_routing_.emplace(reuseportGroupKey(*factory->localAddress()),
+                                            std::move(worker_routing.value()));
   }
 
   return absl::OkStatus();
@@ -447,7 +473,6 @@ Network::ConnectionHandler::ActiveUdpListenerPtr ActiveQuicListenerFactory::crea
     Network::SocketSharedPtr&& listen_socket_ptr, Event::Dispatcher& dispatcher,
     Network::ListenerConfig& config) {
   ASSERT(crypto_server_stream_factory_.has_value());
-  ASSERT(quic_cid_generator_factory_ != nullptr);
   if (server_preferred_address_config_ != nullptr) {
     const EnvoyQuicServerPreferredAddressConfig::Addresses addresses =
         server_preferred_address_config_->getServerPreferredAddresses(
@@ -483,12 +508,15 @@ Network::ConnectionHandler::ActiveUdpListenerPtr ActiveQuicListenerFactory::crea
     }
   }
 
+  const WorkerRouting& worker_routing =
+      workerRouting(*listen_socket_ptr->connectionInfoProvider().localAddress());
+
   return createActiveQuicListener(
       runtime, worker_index, concurrency_, dispatcher, parent, std::move(listen_socket_ptr), config,
-      quic_config_, kernel_worker_routing_, enabled_, quic_stat_names_,
+      quic_config_, worker_routing.kernel_worker_routing_, enabled_, quic_stat_names_,
       packets_to_read_to_connection_count_ratio_, crypto_server_stream_factory_.value(),
       proof_source_factory_.value(),
-      quic_cid_generator_factory_->createQuicConnectionIdGenerator(worker_index));
+      worker_routing.cid_generator_factory_->createQuicConnectionIdGenerator(worker_index));
 }
 
 Network::ConnectionHandler::ActiveUdpListenerPtr
@@ -502,6 +530,8 @@ ActiveQuicListenerFactory::createActiveQuicListener(
     EnvoyQuicCryptoServerStreamFactoryInterface& crypto_server_stream_factory,
     EnvoyQuicProofSourceFactoryInterface& proof_source_factory,
     QuicConnectionIdGeneratorPtr&& cid_generator) {
+  const QuicConnectionIdWorkerSelector& worker_selector =
+      workerRouting(*listen_socket->connectionInfoProvider().localAddress()).worker_selector_;
   bool enable_session_idle_list = false;
   for (const auto& action :
        context_.serverFactoryContext().bootstrap().overload_manager().actions()) {
@@ -514,7 +544,7 @@ ActiveQuicListenerFactory::createActiveQuicListener(
       runtime, worker_index, concurrency, dispatcher, parent, std::move(listen_socket),
       listener_config, quic_config, kernel_worker_routing, enabled, quic_stat_names,
       packets_to_read_to_connection_count_ratio, crypto_server_stream_factory, proof_source_factory,
-      std::move(cid_generator), worker_selector_,
+      std::move(cid_generator), worker_selector,
       makeOptRefFromPtr(connection_debug_visitor_factory_.get()), cert_compression_,
       reject_new_connections_, enable_session_idle_list);
 }
@@ -551,28 +581,42 @@ ActiveQuicListenerFactory::certCompressionForListener(
 }
 
 absl::Status ActiveQuicListenerFactory::initializeCidGeneratorAndWorkerRouting() {
-  ASSERT(quic_cid_generator_factory_ == nullptr);
+  ASSERT(legacy_worker_routing_.cid_generator_factory_ == nullptr);
 
   auto& cid_generator_config_factory =
       Config::Utility::getAndCheckFactory<EnvoyQuicConnectionIdGeneratorConfigFactory>(
           cid_generator_config_);
 
-  quic_cid_generator_factory_ = cid_generator_config_factory.createQuicConnectionIdGeneratorFactory(
-      *Config::Utility::translateToFactoryConfig(
-          cid_generator_config_, context_.messageValidationVisitor(), cid_generator_config_factory),
-      context_.messageValidationVisitor(), context_);
+  EnvoyQuicConnectionIdGeneratorFactoryPtr cid_generator_factory =
+      cid_generator_config_factory.createQuicConnectionIdGeneratorFactory(
+          *Config::Utility::translateToFactoryConfig(cid_generator_config_,
+                                                     context_.messageValidationVisitor(),
+                                                     cid_generator_config_factory),
+          context_.messageValidationVisitor(), context_);
+  absl::StatusOr<WorkerRouting> worker_routing =
+      createWorkerRouting(std::move(cid_generator_factory), *options_);
+  RETURN_IF_NOT_OK_REF(worker_routing.status());
 
-  worker_selector_ =
-      quic_cid_generator_factory_->getCompatibleConnectionIdWorkerSelector(concurrency_);
+  legacy_worker_routing_ = std::move(worker_routing.value());
+  return absl::OkStatus();
+}
+
+absl::StatusOr<ActiveQuicListenerFactory::WorkerRouting>
+ActiveQuicListenerFactory::createWorkerRouting(
+    EnvoyQuicConnectionIdGeneratorFactoryPtr cid_generator_factory,
+    Network::Socket::Options& options) {
+  WorkerRouting worker_routing;
+  worker_routing.worker_selector_ =
+      cid_generator_factory->getCompatibleConnectionIdWorkerSelector(concurrency_);
 
   if (!disable_kernel_bpf_packet_routing_for_test_) {
     if (concurrency_ > 1) {
       absl::StatusOr<Network::Socket::OptionConstSharedPtr> option =
-          quic_cid_generator_factory_->createCompatibleLinuxBpfSocketOption(concurrency_);
+          cid_generator_factory->createCompatibleLinuxBpfSocketOption(concurrency_);
       if (option.ok()) {
-        kernel_worker_routing_ = true;
+        worker_routing.kernel_worker_routing_ = true;
         ASSERT(option.value() != nullptr);
-        options_->push_back(std::move(option.value()));
+        options.push_back(std::move(option.value()));
       } else if (absl::IsUnimplemented(option.status())) {
         ENVOY_LOG(warn,
                   "Efficient routing of QUIC packets to the correct worker is not supported or "
@@ -583,11 +627,24 @@ absl::Status ActiveQuicListenerFactory::initializeCidGeneratorAndWorkerRouting()
       }
     } else {
       ENVOY_LOG(info, "Not applying BPF because concurrency is 1");
-      kernel_worker_routing_ = true;
+      worker_routing.kernel_worker_routing_ = true;
     }
   }
 
-  return absl::OkStatus();
+  worker_routing.cid_generator_factory_ = std::move(cid_generator_factory);
+  return worker_routing;
+}
+
+const ActiveQuicListenerFactory::WorkerRouting&
+ActiveQuicListenerFactory::workerRouting(const Network::Address::Instance& listen_address) const {
+  if (!Runtime::runtimeFeatureEnabled("envoy.restart_features.defer_worker_routing_init")) {
+    ASSERT(legacy_worker_routing_.cid_generator_factory_ != nullptr);
+    return legacy_worker_routing_;
+  }
+
+  auto it = reuseport_group_worker_routing_.find(reuseportGroupKey(listen_address));
+  ASSERT(it != reuseport_group_worker_routing_.end());
+  return it->second;
 }
 
 } // namespace Quic

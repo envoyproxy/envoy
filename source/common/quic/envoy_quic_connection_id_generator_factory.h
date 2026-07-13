@@ -1,6 +1,7 @@
 #pragma once
 
 #include "envoy/config/typed_config.h"
+#include "envoy/network/listener.h"
 #include "envoy/network/socket.h"
 #include "envoy/server/factory_context.h"
 
@@ -61,6 +62,17 @@ public:
   createQuicConnectionIdGeneratorFactory(const Protobuf::Message& config,
                                          ProtobufMessage::ValidationVisitor& validation_visitor,
                                          Server::Configuration::FactoryContext& context) PURE;
+
+  /**
+   * Returns a connection ID factory for the reuseport group of the listen socket factory.
+   */
+  virtual absl::StatusOr<EnvoyQuicConnectionIdGeneratorFactoryPtr>
+  createQuicConnectionIdGeneratorFactoryForReuseportGroup(
+      const Protobuf::Message& config, Server::Configuration::FactoryContext& context,
+      Network::ListenSocketFactory&) {
+    return createQuicConnectionIdGeneratorFactory(config, context.messageValidationVisitor(),
+                                                  context);
+  }
 };
 
 } // namespace Quic

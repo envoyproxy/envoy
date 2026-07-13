@@ -26,6 +26,18 @@ public:
 class MockEnvoyQuicConnectionIdGeneratorConfigFactory
     : public EnvoyQuicConnectionIdGeneratorConfigFactory {
 public:
+  MockEnvoyQuicConnectionIdGeneratorConfigFactory() {
+    // Mirror the base class, which delegates to createQuicConnectionIdGeneratorFactory().
+    ON_CALL(*this, createQuicConnectionIdGeneratorFactoryForReuseportGroup)
+        .WillByDefault([this](const Protobuf::Message& config,
+                              Server::Configuration::FactoryContext& context,
+                              Network::ListenSocketFactory&)
+                           -> absl::StatusOr<EnvoyQuicConnectionIdGeneratorFactoryPtr> {
+          return createQuicConnectionIdGeneratorFactory(config, context.messageValidationVisitor(),
+                                                        context);
+        });
+  }
+
   std::string name() const override { return "envoy.quic.mock_connection_id_generator"; }
 
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
@@ -35,6 +47,12 @@ public:
   MOCK_METHOD(EnvoyQuicConnectionIdGeneratorFactoryPtr, createQuicConnectionIdGeneratorFactory,
               (const Protobuf::Message&, ProtobufMessage::ValidationVisitor&,
                Server::Configuration::FactoryContext&),
+              (override));
+
+  MOCK_METHOD(absl::StatusOr<EnvoyQuicConnectionIdGeneratorFactoryPtr>,
+              createQuicConnectionIdGeneratorFactoryForReuseportGroup,
+              (const Protobuf::Message&, Server::Configuration::FactoryContext&,
+               Network::ListenSocketFactory&),
               (override));
 };
 

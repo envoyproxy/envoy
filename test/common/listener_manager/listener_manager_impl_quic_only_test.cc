@@ -962,6 +962,9 @@ TEST_P(ListenerManagerImplQuicOnlyTest, CidGeneratorRegistersInitTarget) {
             .WillByDefault(Return([](const Buffer::Instance&, uint32_t) { return 0u; }));
         return generator_factory;
       });
+  if (std::get<1>(GetParam())) {
+    EXPECT_CALL(cid_config_factory, createQuicConnectionIdGeneratorFactoryForReuseportGroup);
+  }
 
   // Mimic LDS delivering the listener while the server init manager is initializing.
   Init::TargetImpl lds_target("lds", [&]() {
@@ -1051,6 +1054,7 @@ public:
               .WillOnce(Return(bpf_option));
           return generator_factory;
         });
+    EXPECT_CALL(cid_config_factory_, createQuicConnectionIdGeneratorFactoryForReuseportGroup);
   }
 
   void expectCreateUdpListenSocket() {
@@ -1130,6 +1134,8 @@ TEST_P(ListenerManagerImplQuicWorkerRoutingTest, InPlaceUpdateDoesNotReinitializ
   // The updated listener shares the origin's listener factory, which must not be initialized again.
   ::testing::Mock::VerifyAndClearExpectations(&cid_config_factory_);
   EXPECT_CALL(cid_config_factory_, createQuicConnectionIdGeneratorFactory(_, _, _)).Times(0);
+  EXPECT_CALL(cid_config_factory_, createQuicConnectionIdGeneratorFactoryForReuseportGroup)
+      .Times(0);
 
   envoy::config::listener::v3::Listener update_proto = listener;
   update_proto.mutable_filter_chains(0)
