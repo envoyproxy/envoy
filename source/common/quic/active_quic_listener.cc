@@ -614,12 +614,16 @@ absl::StatusOr<ActiveQuicListenerFactory::WorkerRouting>
 ActiveQuicListenerFactory::createWorkerRouting(
     EnvoyQuicConnectionIdGeneratorFactoryPtr cid_generator_factory,
     Network::Socket::Options& options) {
+  if (disable_kernel_bpf_packet_routing_for_test_ && has_stateful_packet_routing_) {
+    return absl::FailedPreconditionError(
+        "a stateful connection_id_generator requires kernel packet routing");
+  }
   WorkerRouting worker_routing;
   worker_routing.worker_selector_ =
       cid_generator_factory->getCompatibleConnectionIdWorkerSelector(concurrency_);
 
   if (!disable_kernel_bpf_packet_routing_for_test_) {
-    if (concurrency_ > 1) {
+    if (concurrency_ > 1 || has_stateful_packet_routing_) {
       absl::StatusOr<Network::Socket::OptionConstSharedPtr> option =
           cid_generator_factory->createCompatibleLinuxBpfSocketOption(concurrency_);
       if (option.ok()) {

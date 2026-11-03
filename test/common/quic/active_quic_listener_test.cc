@@ -936,6 +936,26 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, KernelRoutingFailur
   EXPECT_THAT(init_status, StatusHelpers::HasStatusMessage(testing::HasSubstr("test error")));
 }
 
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
+       StatefulGeneratorRequiresKernelRouting) {
+  config_factory_.is_stateful_ = true;
+  auto creation_status = absl::OkStatus();
+  factory_ = makeFactory(concurrency_, creation_status);
+  EXPECT_OK(creation_status);
+
+  auto* socket_factory = makeListenSocketFactory({});
+  EXPECT_CALL(config_factory_, createQuicConnectionIdGeneratorFactoryForReuseportGroup(
+                                   _, _, testing::Ref(*socket_factory)))
+      .WillOnce([]() {
+        return std::make_unique<StrictMock<MockEnvoyQuicConnectionIdGeneratorFactory>>();
+      });
+
+  ActiveQuicListenerFactory::setDisableKernelBpfPacketRoutingForTest(true);
+  const absl::Status init_status = factory_->initializeWorkerRouting(socket_factories_);
+  ActiveQuicListenerFactory::setDisableKernelBpfPacketRoutingForTest(false);
+  EXPECT_THAT(init_status, StatusHelpers::HasStatusCode(absl::StatusCode::kFailedPrecondition));
+}
+
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, PostsSocketOptions) {
   const auto mock_option = std::make_shared<NiceMock<Network::MockSocketOption>>();
 
