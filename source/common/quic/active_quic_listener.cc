@@ -468,6 +468,9 @@ absl::Status ActiveQuicListenerFactory::initializeWorkerRouting(
             fmt::format("cannot apply listener factory socket options on socket: {}",
                         socket->connectionInfoProvider().localAddress()->asString()));
       }
+      if (worker_routing->kernel_worker_routing_) {
+        RETURN_IF_NOT_OK(worker_routing->cid_generator_factory_->registerWorkerSocket(i, *socket));
+      }
     }
 
     reuseport_group_worker_routing_.emplace(reuseportGroupKey(*factory->localAddress()),

@@ -21,6 +21,8 @@ public:
               createCompatibleLinuxBpfSocketOption, (uint32_t concurrency), (override));
   MOCK_METHOD(QuicConnectionIdWorkerSelector, getCompatibleConnectionIdWorkerSelector,
               (uint32_t concurrency), (override));
+  MOCK_METHOD(absl::Status, registerWorkerSocket,
+              (uint32_t worker_index, const Network::Socket& socket), (override));
 };
 
 class MockEnvoyQuicConnectionIdGeneratorConfigFactory

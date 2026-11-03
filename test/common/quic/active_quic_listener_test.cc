@@ -835,6 +835,9 @@ protected:
     EXPECT_CALL(*factory, createCompatibleLinuxBpfSocketOption(2u)).WillOnce(Return(option));
     EXPECT_CALL(*factory, getCompatibleConnectionIdWorkerSelector(2u))
         .WillOnce(Return(worker_selector));
+    EXPECT_CALL(*factory, registerWorkerSocket(_, _))
+        .Times(testing::AnyNumber())
+        .WillRepeatedly(Return(absl::OkStatus()));
 
     auto factory_ptr = factory.get();
 
@@ -898,6 +901,10 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, CreateFactoryAndSet
 
   const auto mock_option = std::make_shared<NiceMock<Network::MockSocketOption>>();
   auto cid_generator_factory = makeCidGeneratorFactory(mock_option, *socket_factory);
+  for (size_t i = 0; i < sockets.size(); ++i) {
+    EXPECT_CALL(*cid_generator_factory, registerWorkerSocket(i, testing::Ref(*sockets[i])))
+        .WillOnce(Return(absl::OkStatus()));
+  }
 
   EXPECT_LOG_NOT_CONTAINS("warn", "Efficient routing of QUIC packets",
                           { ASSERT_OK(factory_->initializeWorkerRouting(socket_factories_)); });
@@ -912,9 +919,24 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, CreateFactoryAndSet
             default_cid_worker_selector_(buffer, 0));
 }
 
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, RegisterWorkerSocketFailure) {
+  // Fails at the first socket.
+  auto* socket_factory = makeListenSocketFactory({makeSockets().front()});
+  auto* cid_generator_factory = makeCidGeneratorFactory(
+      std::make_shared<NiceMock<Network::MockSocketOption>>(), *socket_factory);
+  EXPECT_CALL(*cid_generator_factory, registerWorkerSocket(0, _))
+      .WillOnce(Return(absl::InternalError("test error")));
+
+  const auto status = factory_->initializeWorkerRouting(socket_factories_);
+  EXPECT_THAT(status, StatusHelpers::HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(status, StatusHelpers::HasStatusMessage(testing::HasSubstr("test error")));
+}
+
 TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest, KernelRoutingUnimplementedLogsWarn) {
   auto* socket_factory = makeListenSocketFactory(makeSockets());
-  std::ignore = makeCidGeneratorFactory(absl::UnimplementedError("test platform"), *socket_factory);
+  auto* cid_generator_factory =
+      makeCidGeneratorFactory(absl::UnimplementedError("test platform"), *socket_factory);
+  EXPECT_CALL(*cid_generator_factory, registerWorkerSocket(_, _)).Times(0);
 
   EXPECT_LOG_CONTAINS("warn", "Efficient routing of QUIC packets",
                       { ASSERT_OK(factory_->initializeWorkerRouting(socket_factories_)); });
