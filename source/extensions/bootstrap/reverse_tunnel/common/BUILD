@@ -50,7 +50,9 @@ envoy_cc_library(
     hdrs = ["handshake_initiator.h"],
     deps = [
         "//envoy/buffer:buffer_interface",
+        "//envoy/config:typed_config_interface",
         "//envoy/network:connection_interface",
+        "//envoy/server:factory_context_interface",
         "//envoy/upstream:upstream_interface",
     ],
 )
@@ -60,11 +62,14 @@ envoy_cc_library(
     hdrs = ["handshake_responder.h"],
     deps = [
         "//envoy/buffer:buffer_interface",
+        "//envoy/config:typed_config_interface",
         "//envoy/http:codes_interface",
         "//envoy/http:header_map_interface",
         "//envoy/network:connection_interface",
         "//envoy/network:filter_interface",
+        "//envoy/server:factory_context_interface",
         "//envoy/server/overload:overload_manager_interface",
         "//envoy/stats:scope_interface",
+        "//source/common/protobuf",
     ],
 )
