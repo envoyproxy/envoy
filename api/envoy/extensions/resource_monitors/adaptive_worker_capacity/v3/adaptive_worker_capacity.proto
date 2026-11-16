@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package envoy.extensions.resource_monitors.adaptive_worker_capacity.v3;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.resource_monitors.adaptive_worker_capacity.v3";
+option java_outer_classname = "AdaptiveWorkerCapacityProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/adaptive_worker_capacity/v3;adaptive_worker_capacityv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: Adaptive worker capacity]
+// [#extension: envoy.resource_monitors.adaptive_worker_capacity]
+
+// Configuration for the adaptive worker capacity resource monitor.
+//
+// This monitor provides synchronous load-shedding feedback by tracking each worker thread's
+// real-time burst capacity via a dynamic token bucket, reporting ``0.0`` pressure when full burst
+// headroom is available and ``1.0`` when burst capacity is exhausted, while adapting its refill
+// rate to track ``target_worker_utilization``.
+message AdaptiveWorkerCapacityConfig {
+  // Size of the token bucket as a duration. Multiplied by the current refill rate, this defines
+  // the maximum burst capacity (max tokens) the bucket can hold. Must be positive if set.
+  // Defaults to 0.2s.
+  google.protobuf.Duration bucket_size = 1 [(validate.rules).duration = {gt {}}];
+
+  // Base time constant for log-linear adjustment of the token refill rate. At full error
+  // (``|utilization - target| / (1 - target) = 1.0``), the refill rate doubles or halves over
+  // this duration. Must be positive if set. Defaults to 1s.
+  google.protobuf.Duration refill_rate_adaptation_time = 2 [(validate.rules).duration = {gt {}}];
+
+  // Target worker event-loop utilization in ``(0.0, 1.0)``. Defaults to 0.85.
+  google.protobuf.DoubleValue target_worker_utilization = 3
+      [(validate.rules).double = {lt: 1.0 gt: 0.0}];
+
+  // Minimum bucket utilization threshold in ``[0.0, 1.0]`` required before the controller will
+  // scale up the token refill rate when worker utilization is below ``target_worker_utilization``,
+  // preventing the token refill rate from increasing when the server is idle. Defaults to 0.80.
+  google.protobuf.DoubleValue min_bucket_utilization_for_rate_increase = 4
+      [(validate.rules).double = {lte: 1.0 gte: 0.0}];
+}

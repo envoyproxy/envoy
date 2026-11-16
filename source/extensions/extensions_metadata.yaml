@@ -1528,6 +1528,13 @@ envoy.request_id.uuid:
   status: stable
   type_urls:
   - envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig
+envoy.resource_monitors.adaptive_worker_capacity:
+  categories:
+  - envoy.resource_monitors
+  security_posture: data_plane_agnostic
+  status: alpha
+  type_urls:
+  - envoy.extensions.resource_monitors.adaptive_worker_capacity.v3.AdaptiveWorkerCapacityConfig
 envoy.resource_monitors.cpu_utilization:
   categories:
   - envoy.resource_monitors
