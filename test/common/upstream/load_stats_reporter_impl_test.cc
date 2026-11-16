@@ -220,8 +220,8 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   // Initially, we have no clusters to report on.
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(3));
   // Start reporting on foo. The drops that happened before are latched away.
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
   NiceMock<MockClusterMockPrioritySet> foo_cluster;
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   foo_cluster.info_->eds_service_name_ = "bar";
@@ -234,7 +234,7 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   // Initial stats report for foo on timer tick.
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   foo_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
-  time_system_.setMonotonicTime(std::chrono::microseconds(4));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
     foo_cluster_stats.set_cluster_name("foo");
@@ -255,13 +255,13 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   bar_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(5);
 
   // Start reporting on bar.
-  time_system_.setMonotonicTime(std::chrono::microseconds(6));
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
   deliverLoadStatsResponse({"foo", "bar"});
   // Stats report foo/bar on timer tick.
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
   bar_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
-  time_system_.setMonotonicTime(std::chrono::microseconds(28));
+  time_system_.advanceTimeWait(std::chrono::microseconds(22));
   {
     envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
     foo_cluster_stats.set_cluster_name("foo");
@@ -291,7 +291,7 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   bar_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
-  time_system_.setMonotonicTime(std::chrono::microseconds(33));
+  time_system_.advanceTimeWait(std::chrono::microseconds(5));
   {
     envoy::config::endpoint::v3::ClusterStats bar_cluster_stats;
     bar_cluster_stats.set_cluster_name("bar");
@@ -311,14 +311,14 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   bar_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
 
   // Start tracking foo again, we should forget earlier history for foo.
-  time_system_.setMonotonicTime(std::chrono::microseconds(43));
+  time_system_.advanceTimeWait(std::chrono::microseconds(10));
   deliverLoadStatsResponse({"foo", "bar"});
   // Stats report foo/bar on timer tick.
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
   foo_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(9);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
   bar_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(4);
-  time_system_.setMonotonicTime(std::chrono::microseconds(47));
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
   {
     envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
     foo_cluster_stats.set_cluster_name("foo");
@@ -387,7 +387,7 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReporting) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -406,7 +406,7 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReporting) {
   deliverLoadStatsResponse({"foo"}, true);
   addStats(cluster, host1, 10.0); // metric_a = 10.0
   addStats(cluster, host2, 20.0); // metric_a = 20.0
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
 
@@ -455,7 +455,7 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReportingNoUpdate) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -474,7 +474,7 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReportingNoUpdate) {
   deliverLoadStatsResponse({"foo"}, true);
   addStats(cluster, host1, 10.0);
   // Host2 has no updates. Its stats are all 0 and will be latched as such.
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
 
@@ -513,7 +513,7 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(3));
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
   // Set up some load metrics
   NiceMock<MockClusterMockPrioritySet> cluster;
@@ -537,7 +537,7 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   addStats(cluster, host2, 10.01, 0, 20.02, 30.03);
 
   // First stats report on timer tick.
-  time_system_.setMonotonicTime(std::chrono::microseconds(4));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
     expected_cluster_stats.set_cluster_name("foo");
@@ -574,10 +574,10 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   host1->loadMetricStats().add("metric_e", 2.71828);
   recordHostLoadUpdate(cluster);
 
-  time_system_.setMonotonicTime(std::chrono::microseconds(6));
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
   deliverLoadStatsResponse({"foo"});
   // Second stats report on timer tick.
-  time_system_.setMonotonicTime(std::chrono::microseconds(28));
+  time_system_.advanceTimeWait(std::chrono::microseconds(22));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
     expected_cluster_stats.set_cluster_name("foo");
@@ -638,7 +638,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadWhenRqActiveIsNonZero) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -656,7 +656,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadWhenRqActiveIsNonZero) {
   // Set rq_active to non-zero, rq_issued to zero.
   host1->stats().rq_active_.set(5);
   // Do not call addStats to ensure rq_issued and rq_success remain 0.
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
 
@@ -692,7 +692,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -710,7 +710,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
   // Set rq_success to non-zero, all others to zero.
   host1->stats().rq_success_.inc();
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
 
@@ -746,7 +746,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -764,7 +764,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
   // Set rq_error to non-zero, all others to zero.
   host1->stats().rq_error_.inc();
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
 
@@ -800,7 +800,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsCustomMetric) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -818,7 +818,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsCustomMetric) {
   // Add a custom metric, all other counters zero.
   host1->loadMetricStats().add("metric_a", 1.0);
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
 
@@ -855,7 +855,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(100));
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -873,7 +873,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
   // Set rq_success to non-zero, all others to zero.
   host1->stats().rq_success_.inc();
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(101));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     // Expect no UpstreamLocalityStats
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
@@ -897,7 +897,6 @@ TEST_P(LoadStatsReporterImplTest, EmptyLocalityGroupDoesNotCrash) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
@@ -915,7 +914,7 @@ TEST_P(LoadStatsReporterImplTest, EmptyLocalityGroupDoesNotCrash) {
   deliverLoadStatsResponse({"foo"});
   addStats(cluster, host0, 1.0);
   addStats(cluster, host1, 2.0);
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
     expected_cluster_stats.set_cluster_name("foo");
@@ -945,7 +944,7 @@ TEST_P(LoadStatsReporterImplTest, EmptyLocalityGroupDoesNotCrash) {
   addStats(cluster, host0, 3.0);
 
   deliverLoadStatsResponse({"foo"});
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
     expected_cluster_stats.set_cluster_name("foo");
