@@ -585,6 +585,80 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, MissThresholdOneMarksDeadOnFirstInval
   EXPECT_EQ(retrieved, nullptr);
 }
 
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  const auto add_socket = [socket_manager](int fd, const std::string& cluster) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket("n1", cluster, std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */);
+  };
+  const auto idle = [this](const std::string& cluster) {
+    return TestUtility::findGauge(stats_store_,
+                                  "test_scope.reverse_connections.worker_0.idle.cluster." + cluster)
+        ->value();
+  };
+
+  // Node n1 registers its first socket under c1, then one under c2.
+  add_socket(201, "c1");
+  add_socket(202, "c2");
+  add_socket(203, "c1");
+  add_socket(204, "c1");
+  EXPECT_EQ(idle("c1"), 3);
+  EXPECT_EQ(idle("c2"), 1);
+
+  // A request takes the oldest idle socket, 201, then 202: each take lowers its own cluster.
+  ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
+  EXPECT_EQ(idle("c1"), 2);
+  ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
+  EXPECT_EQ(idle("c1"), 2);
+  EXPECT_EQ(idle("c2"), 0);
+
+  // An idle socket dies.
+  socket_manager->markSocketDead(203);
+  EXPECT_EQ(idle("c1"), 1);
+
+  // The taken socket closing leaves the idle count alone.
+  socket_manager->markSocketDead(201);
+  EXPECT_EQ(idle("c1"), 1);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeNeedsDetailedStats) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface no_stats_config;
+  no_stats_config.set_stat_prefix("reverse_connections");
+  no_stats_config.set_enable_detailed_stats(false);
+  auto no_stats_extension = std::make_unique<ReverseTunnelAcceptorExtension>(
+      *socket_interface_, context_, no_stats_config);
+  auto no_stats_registry =
+      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *no_stats_extension);
+  auto no_stats_tls_slot =
+      ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
+  thread_local_.setDispatcher(&dispatcher_);
+  no_stats_tls_slot->set([registry = no_stats_registry](Event::Dispatcher&) { return registry; });
+  no_stats_extension->setTestOnlyTLSRegistry(std::move(no_stats_tls_slot));
+
+  no_stats_extension->updateIdleSocketStats("c1", true /* increment */);
+
+  EXPECT_EQ(TestUtility::findGauge(stats_store_,
+                                   "test_scope.reverse_connections.worker_0.idle.cluster.c1"),
+            nullptr);
+  EXPECT_TRUE(no_stats_registry->idle_socket_gauges_.empty());
+}
+
 TEST_F(ReverseTunnelAcceptorExtensionTest, PingFailureThresholdConfiguration) {
   // Test default threshold value
   EXPECT_EQ(extension_->pingFailureThreshold(), 3); // Default threshold should be 3.
