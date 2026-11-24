@@ -109,12 +109,20 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
     setTracestate(context->tracestate());
   }
 
-  if (resample_on_update_parent_) {
-    SamplerSharedPtr sampler = parent_tracer_.sampler();
-    callSampler(sampler, stream_info_,
+  // Resample now that we have the correct trace context.
+  if (resample_on_update_parent_ && parent_tracer_.sampler() != nullptr) {
+    ENVOY_LOG(debug, "Resampling in updateParent");
+    callSampler(parent_tracer_.sampler(), stream_info_,
                 /*span_context=*/*context,
                 /*new_span=*/*this, std::string(name()), trace_context);
+    return;
   }
+
+  ENVOY_LOG(debug, "Not resampling in updateParent");
+  setSampled(context->sampled());
+  // Don't let a route refresh reset the sampled flag. See
+  // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
+  disableLocalDecision();
 }
 
 void Span::finishSpan() {
