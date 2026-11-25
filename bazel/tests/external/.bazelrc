@@ -10,7 +10,7 @@ startup --host_jvm_args=-Xmx3g
 #############################################################################
 
 common --registry=https://bcr.bazel.build/
-common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/2297928e2ef992852586d0493ca441843ae3f1f6
+common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/6d95c8b09bfe619326345e5e6bcdf7341f1292bf
 
 common --noincompatible_disallow_empty_glob
 
