@@ -112,7 +112,7 @@ Api::IoCallUint64Result Win32SocketHandleImpl::recvmsg(
   Api::IoCallUint64Result result =
       IoSocketHandleImpl::recvmsg(slices, num_slice, self_port, udp_save_cmsg_config, output);
   // Keep emulated edge-triggered UDP listeners armed across transient receive errors (such as
-  // WSAECONNRESET from an ICMP port-unreachable on an unconnected UDP socket) in addition to
+  // `WSAECONNRESET` from an `ICMP` port-unreachable on an unconnected UDP socket) in addition to
   // EAGAIN, since UdpListenerImpl stops reading on any error.
   if (!result.ok() && isTransientUdpRecvError(*result.err_) && file_event_) {
     file_event_->registerEventIfEmulatedEdge(Event::FileReadyType::Read);
