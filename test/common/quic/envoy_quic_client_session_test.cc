@@ -624,7 +624,7 @@ TEST_P(EnvoyQuicClientSessionTest, EcnReportingIsEnabled) {
 
 TEST_P(EnvoyQuicClientSessionTest, EcnReporting) {
 #ifdef WIN32
-  // Setting outgoing IP_TOS / IPV6_TCLASS via setsockopt is not supported on Windows.
+  // Setting outgoing `IP_TOS` / `IPV6_TCLASS` via setsockopt is not supported on Windows.
   return;
 #endif
   std::optional<Network::Address::IpVersion> version = peer_socket_->ipVersion();

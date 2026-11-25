@@ -214,7 +214,7 @@ void TestEnvironment::initializeTestMain(char* program_name) {
 #ifdef WIN32
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 
-  // On Windows, UCRT abort() with _CALL_REPORTFAULT cleared falls back to ExitProcess(3), which
+  // On Windows, `UCRT` abort() with `_CALL_REPORTFAULT` cleared falls back to ExitProcess(3), which
   // runs DllMain(DLL_PROCESS_DETACH) and CRT/TLS teardown after killing background threads and can
   // deadlock multi-threaded death tests (e.g., server_test after InstanceImpl::initialize()).
   // Terminate immediately with exit code 3 to match POSIX SIGABRT semantics.
