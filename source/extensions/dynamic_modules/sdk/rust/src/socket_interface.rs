@@ -347,7 +347,9 @@ impl ModuleSocket {
 /// Locks a listen socket's state. A panic in a hook already failed that call, so a poisoned lock
 /// still holds usable state.
 fn lock_acceptor(state: &Mutex<AcceptorState>) -> MutexGuard<'_, AcceptorState> {
-  state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+  state
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Converts a handling into the flags and per-socket state Envoy receives.
