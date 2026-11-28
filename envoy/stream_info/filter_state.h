@@ -186,6 +186,17 @@ public:
           StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) PURE;
 
   /**
+   * Removes any stored object for @p data_name at @p life_span (or at this instance if
+   * @p life_span <= lifeSpan(), matching setData() placement). Objects stored at a different
+   * life_span are not modified. Clearing an absent key is a no-op and does not allocate parent
+   * FilterState instances.
+   * @param data_name the name of the data to clear.
+   * @param life_span indicates the life span from which to clear the object.
+   */
+  virtual void clearData(absl::string_view data_name,
+                         LifeSpan life_span = LifeSpan::FilterChain) PURE;
+
+  /**
    * @param data_name the name of the data being looked up.
    * @return a typed pointer to the stored data or nullptr if the data does not exist or the data
    * type does not match the expected type.
@@ -267,6 +278,17 @@ public:
       FilterStateIndex index, std::shared_ptr<Object> data,
       LifeSpan life_span = LifeSpan::FilterChain,
       StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) PURE;
+
+  /**
+   * Removes any stored object for @p index at @p life_span (or at this instance if
+   * @p life_span <= lifeSpan(), matching setIndexedData() placement). Objects stored at a
+   * different life_span are not modified. Clearing an absent or out-of-range index is a no-op and
+   * does not allocate parent FilterState instances.
+   * @param index the indexed key to clear.
+   * @param life_span indicates the life span from which to clear the object.
+   */
+  virtual void clearIndexedData(FilterStateIndex index,
+                                LifeSpan life_span = LifeSpan::FilterChain) PURE;
 
   template <typename T> const T* getIndexedDataReadOnly(FilterStateIndex index) const {
     return dynamic_cast<const T*>(getIndexedDataReadOnlyGeneric(index));

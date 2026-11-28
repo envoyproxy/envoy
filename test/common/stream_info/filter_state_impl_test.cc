@@ -566,5 +566,92 @@ TEST_F(FilterStateImplTest, IndexedFilterStateUtilities) {
             FilterState::indexToName(FilterStateIndex::NetworkNamespace));
 }
 
+TEST_F(FilterStateImplTest, ClearData) {
+  // Clearing an absent key at a longer life span must not allocate a parent.
+  filterState().clearData("missing", FilterState::LifeSpan::Connection);
+  EXPECT_EQ(nullptr, filterState().parent());
+
+  filterState().setData("test_1", std::make_shared<SimpleType>(1),
+                        FilterState::LifeSpan::FilterChain,
+                        StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+  ASSERT_TRUE(filterState().hasDataWithName("test_1"));
+  ASSERT_TRUE(filterState().hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+  ASSERT_EQ(1u, filterState().objectsSharedWithUpstreamConnection()->size());
+
+  // Clearing at a longer life span does not remove a FilterChain-scoped entry.
+  filterState().clearData("test_1", FilterState::LifeSpan::Connection);
+  EXPECT_TRUE(filterState().hasDataWithName("test_1"));
+
+  filterState().clearData("test_1", FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(filterState().hasDataWithName("test_1"));
+  EXPECT_EQ(nullptr, filterState().getDataReadOnly<SimpleType>("test_1"));
+  EXPECT_FALSE(filterState().hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+  EXPECT_TRUE(filterState().objectsSharedWithUpstreamConnection()->empty());
+
+  // Clearing at FilterChain does not affect a Connection-scoped parent entry.
+  filterState().setData("conn_key", std::make_shared<SimpleType>(42),
+                        FilterState::LifeSpan::Connection);
+  filterState().clearData("conn_key", FilterState::LifeSpan::FilterChain);
+  ASSERT_TRUE(filterState().hasDataWithName("conn_key"));
+  EXPECT_EQ(42, filterState().getDataReadOnly<SimpleType>("conn_key")->access());
+
+  // Clearing at Connection removes the parent entry.
+  filterState().clearData("conn_key", FilterState::LifeSpan::Connection);
+  EXPECT_FALSE(filterState().hasDataWithName("conn_key"));
+  EXPECT_FALSE(filterState().hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::Connection));
+}
+
+TEST_F(FilterStateImplTest, ClearIndexedData) {
+  const FilterStateIndex invalid_index = static_cast<FilterStateIndex>(FilterStateIndexCount);
+  filterState().clearIndexedData(invalid_index, FilterState::LifeSpan::FilterChain);
+
+  // Clearing an absent indexed key at a longer life span must not allocate a parent.
+  filterState().clearIndexedData(FilterStateIndex::UpstreamServerName,
+                                 FilterState::LifeSpan::Connection);
+  EXPECT_EQ(nullptr, filterState().parent());
+
+  filterState().setIndexedData(FilterStateIndex::UpstreamServerName,
+                               std::make_shared<SimpleType>(10), FilterState::LifeSpan::FilterChain,
+                               StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+  ASSERT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  ASSERT_TRUE(filterState().hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+  ASSERT_EQ(1u, filterState().objectsSharedWithUpstreamConnection()->size());
+
+  // Clearing at a longer life span leaves the FilterChain entry intact.
+  filterState().clearIndexedData(FilterStateIndex::UpstreamServerName,
+                                 FilterState::LifeSpan::Connection);
+  EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+
+  // Clearing via clearIndexedData removes the slot and decrements indexed_count_.
+  filterState().clearIndexedData(FilterStateIndex::UpstreamServerName,
+                                 FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_FALSE(filterState().hasDataWithName(
+      FilterState::indexToName(FilterStateIndex::UpstreamServerName)));
+  EXPECT_EQ(nullptr,
+            filterState().getIndexedDataReadOnly<SimpleType>(FilterStateIndex::UpstreamServerName));
+  EXPECT_FALSE(filterState().hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+  EXPECT_TRUE(filterState().objectsSharedWithUpstreamConnection()->empty());
+
+  // After clearing at FilterChain, setting the same index at Connection succeeds without conflict.
+  filterState().setIndexedData(FilterStateIndex::UpstreamServerName,
+                               std::make_shared<SimpleType>(20), FilterState::LifeSpan::Connection);
+  ASSERT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_EQ(20, filterState()
+                    .getIndexedDataReadOnly<SimpleType>(FilterStateIndex::UpstreamServerName)
+                    ->access());
+
+  // Clearing at FilterChain does not remove the Connection-scoped entry.
+  filterState().clearIndexedData(FilterStateIndex::UpstreamServerName,
+                                 FilterState::LifeSpan::FilterChain);
+  EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+
+  // Clearing by string name routes to clearIndexedData.
+  filterState().clearData(FilterState::indexToName(FilterStateIndex::UpstreamServerName),
+                          FilterState::LifeSpan::Connection);
+  EXPECT_FALSE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_FALSE(filterState().hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::Connection));
+}
+
 } // namespace StreamInfo
 } // namespace Envoy

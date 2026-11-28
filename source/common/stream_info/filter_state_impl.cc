@@ -101,6 +101,21 @@ void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Objec
   stored.stream_sharing_ = stream_sharing;
 }
 
+void FilterStateImpl::clearData(absl::string_view data_name, FilterState::LifeSpan life_span) {
+  auto index = FilterState::nameToIndex(data_name);
+  if (index.has_value()) {
+    clearIndexedData(index.value(), life_span);
+    return;
+  }
+  if (life_span > life_span_) {
+    if (parent_ != nullptr) {
+      parent_->clearData(data_name, life_span);
+    }
+    return;
+  }
+  data_storage_.erase(data_name);
+}
+
 bool FilterStateImpl::hasDataWithName(absl::string_view data_name) const {
   auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
@@ -233,6 +248,23 @@ void FilterStateImpl::setIndexedData(FilterStateIndex index, std::shared_ptr<Obj
   filter_object->data_ = std::move(data);
   filter_object->stream_sharing_ = stream_sharing;
   indexed_data_storage_[idx] = std::move(filter_object);
+}
+
+void FilterStateImpl::clearIndexedData(FilterStateIndex index, FilterState::LifeSpan life_span) {
+  const size_t idx = static_cast<size_t>(index);
+  if (idx >= FilterStateIndexCount) {
+    return;
+  }
+  if (life_span > life_span_) {
+    if (parent_ != nullptr) {
+      parent_->clearIndexedData(index, life_span);
+    }
+    return;
+  }
+  if (indexed_data_storage_[idx] != nullptr) {
+    indexed_data_storage_[idx].reset();
+    --indexed_count_;
+  }
 }
 
 const FilterState::Object*
