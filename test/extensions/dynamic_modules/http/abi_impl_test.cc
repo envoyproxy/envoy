@@ -1,11 +1,15 @@
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "envoy/common/logger.h"
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
@@ -35,6 +39,7 @@
 #include "test/test_common/struct_matchers.h"
 #include "test/test_common/utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 
 using testing::_;
@@ -326,7 +331,7 @@ TEST_P(DynamicModuleHttpFilterHeaderTest, AddHeaderValue) {
   EXPECT_EQ(values2[0]->value().getStringView(), "value");
   EXPECT_EQ(values2[1]->value().getStringView(), value2);
 
-  // Existing multi key must be replaced by a single value.
+  // Existing multi key keeps its values and gains the new one.
   const std::string key3 = "multi";
   const std::string value3 = "new_value";
   EXPECT_TRUE(envoy_dynamic_module_callback_http_add_header(
@@ -413,6 +418,11 @@ TEST_P(DynamicModuleHttpFilterHeaderTest, SetHeaderValue) {
       filter_.get(), header_type, {remove_key.data(), remove_key.size()}, {nullptr, 0}));
   auto removed_values = header_map->get(Envoy::Http::LowerCaseString(remove_key));
   EXPECT_EQ(removed_values.size(), 0);
+
+  // An empty value removes the key too.
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_set_header(
+      filter_.get(), header_type, {key3.data(), key3.size()}, {value3.data(), 0}));
+  EXPECT_EQ(header_map->get(Envoy::Http::LowerCaseString(key3)).size(), 0);
 }
 
 TEST_P(DynamicModuleHttpFilterHeaderTest, GetHeadersCount) {
@@ -1694,6 +1704,205 @@ TEST(ABIImpl, metadata_string_batch) {
       &filter, envoy_dynamic_module_type_metadata_source_Dynamic, {ns.data(), ns.size()},
       {"num", 3}, &result_buffer));
   EXPECT_EQ(absl::string_view(result_buffer.ptr, result_buffer.length), "str");
+}
+
+TEST(ABIImpl, NestedMetadata) {
+  Stats::SymbolTableImpl symbol_table;
+  DynamicModuleHttpFilter filter{nullptr, symbol_table, 0};
+  const absl::string_view namespace_name = "envoy.filters.http.jwt_authn";
+  const envoy_dynamic_module_type_module_buffer ns = {namespace_name.data(), namespace_name.size()};
+  const auto source = envoy_dynamic_module_type_metadata_source_Dynamic;
+  using PathComponent = envoy_dynamic_module_type_module_metadata_path_component;
+  constexpr auto Key = envoy_dynamic_module_type_metadata_path_component_kind_Key;
+  constexpr auto Index = envoy_dynamic_module_type_metadata_path_component_kind_Index;
+  auto make_path = [](std::initializer_list<absl::string_view> keys) {
+    std::vector<PathComponent> path;
+    for (auto key : keys) {
+      path.push_back({Key, {key.data(), key.size()}, 0});
+    }
+    return path;
+  };
+  double number = -1;
+  bool boolean = true;
+  size_t size = 99;
+  envoy_dynamic_module_type_envoy_buffer str = {"sentinel", 8};
+
+  // Every failure must leave the output arguments untouched.
+  auto expect_failure = [&](const std::vector<PathComponent>& path) {
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+        &filter, source, ns, path.data(), path.size(), &str));
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+        &filter, source, ns, path.data(), path.size(), &number));
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+        &filter, source, ns, path.data(), path.size(), &boolean));
+    EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+        &filter, source, ns, path.data(), path.size(), &size));
+    EXPECT_EQ(number, -1);
+    EXPECT_TRUE(boolean);
+    EXPECT_EQ(size, 99);
+    EXPECT_EQ(absl::string_view(str.ptr, str.length), "sentinel");
+  };
+  expect_failure({});
+  expect_failure(make_path({"claims", "sub"})); // No callbacks.
+
+  testing::StrictMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+  testing::StrictMock<StreamInfo::MockStreamInfo> stream_info;
+  envoy::config::core::v3::Metadata metadata;
+  EXPECT_CALL(callbacks, dispatcher()).WillRepeatedly(testing::ReturnRef(callbacks.dispatcher_));
+  EXPECT_CALL(callbacks, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info));
+  EXPECT_CALL(stream_info, dynamicMetadata()).WillRepeatedly(testing::ReturnRef(metadata));
+  filter.setDecoderFilterCallbacks(callbacks);
+  expect_failure(make_path({"claims", "sub"})); // Missing namespace.
+
+  TestUtility::loadFromJson(R"EOF({
+    "claims": {
+      "sub": "user-123", "exp": 123, "active": false, "verified": true,
+      "profile": {"role.name": "admin", "": "empty-key", "0": "numeric-key"},
+      "values": ["admin", 42, false, {"items": [["nested"]]}, null, []],
+      "empty": [], "null": null
+    },
+    "claims.sub": "literal", "top": "top-level", "": "empty-key"
+  })EOF",
+                            (*metadata.mutable_filter_metadata())["envoy.filters.http.jwt_authn"]);
+
+  for (const auto& keys :
+       {make_path({"claims"}), make_path({"claims", "null"}), make_path({"missing"}),
+        make_path({"missing", "sub"}), make_path({"claims", "missing"}),
+        make_path({"claims", "sub", "child"}), make_path({"claims", "values", "0"}),
+        make_path({"claims", "null", "child"})}) {
+    expect_failure(keys);
+  }
+  expect_failure({});
+
+  auto path = make_path({"claims", "sub"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "user-123");
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+      &filter, source, ns, path.data(), path.size(), &number));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+
+  path = make_path({"claims", "exp"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+      &filter, source, ns, path.data(), path.size(), &number));
+  EXPECT_EQ(number, 123);
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  path = make_path({"claims", "active"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_FALSE(boolean);
+  path = make_path({"claims", "verified"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_TRUE(boolean);
+
+  const absl::string_view role_key = absl::string_view("role.name.suffix").substr(0, 9);
+  const absl::string_view empty_key;
+  for (const auto& entry : std::vector<std::pair<std::vector<PathComponent>, absl::string_view>>{
+           {make_path({"claims", "profile", role_key}), "admin"},
+           {make_path({"claims", "profile", ""}), "empty-key"},
+           {make_path({"claims", "profile", empty_key}), "empty-key"},
+           {make_path({"claims", "profile", "0"}), "numeric-key"},
+           {make_path({"claims.sub"}), "literal"},
+           {make_path({"top"}), "top-level"},
+           {make_path({empty_key}), "empty-key"}}) {
+    EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+        &filter, source, ns, entry.first.data(), entry.first.size(), &str));
+    EXPECT_EQ(absl::string_view(str.ptr, str.length), entry.second);
+  }
+
+  path = make_path({"claims", "values"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+  EXPECT_EQ(size, 6);
+  path.push_back({Index, {"unused", 6}, 0});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "admin");
+  path.back().index = 1;
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+      &filter, source, ns, path.data(), path.size(), &number));
+  EXPECT_EQ(number, 42);
+  path.back().index = 2;
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+      &filter, source, ns, path.data(), path.size(), &boolean));
+  EXPECT_FALSE(boolean);
+
+  for (size_t index : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}, size_t{6},
+                       std::numeric_limits<size_t>::max()}) {
+    path.back().index = index;
+    if (index != 0) {
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+          &filter, source, ns, path.data(), path.size(), &str));
+    }
+    if (index != 1) {
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_number(
+          &filter, source, ns, path.data(), path.size(), &number));
+    }
+    if (index != 2) {
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+          &filter, source, ns, path.data(), path.size(), &boolean));
+    }
+  }
+
+  // Traverse a struct in a list, then a list in that struct, then another list.
+  path.back().index = 3;
+  path.push_back({Key, {"items", 5}, 99});
+  path.push_back({Index, {}, 0});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+  EXPECT_EQ(size, 1);
+  path.push_back({Index, {}, 0});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, source, ns, path.data(), path.size(), &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "nested");
+
+  // Invalid traversal leaves every output unchanged.
+  number = -1;
+  boolean = true;
+  size = 99;
+  str = {"sentinel", 8};
+  expect_failure({{Index, {}, 0}}); // Namespace is a struct.
+  path = make_path({"claims", "sub"});
+  const auto unknown_kind = static_cast<envoy_dynamic_module_type_metadata_path_component_kind>(2);
+  path.insert(path.begin() + 1, {unknown_kind, {}, 0});
+  expect_failure(path);
+  for (const auto& keys :
+       {make_path({"claims"}), make_path({"claims", "sub"}), make_path({"claims", "empty"})}) {
+    path = keys;
+    path.push_back({Index, {}, 0});
+    expect_failure(path);
+  }
+  path = make_path({"claims", "values"});
+  path.push_back({Index, {}, std::numeric_limits<size_t>::max()});
+  expect_failure(path);
+  path.back().index = 4; // A null value cannot be traversed.
+  path.push_back({Index, {}, 0});
+  expect_failure(path);
+
+  path = make_path({"claims", "empty"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+      &filter, source, ns, path.data(), path.size(), &size));
+  EXPECT_EQ(size, 0);
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_get_metadata_nested_string(&filter, source, ns,
+                                                                             nullptr, 0, &str));
+
+  // Nested traversal applies to route metadata as well as dynamic metadata.
+  auto route = std::make_shared<testing::StrictMock<Router::MockRoute>>();
+  TestUtility::loadFromJson(R"EOF({"claims":{"sub":"route-subject"}})EOF",
+                            (*route->metadata_.mutable_filter_metadata())[namespace_name]);
+  EXPECT_CALL(stream_info, route())
+      .WillRepeatedly(testing::Return(OptRef<const Router::Route>(*route)));
+  EXPECT_CALL(*route, metadata()).WillRepeatedly(testing::ReturnRef(route->metadata_));
+  path = make_path({"claims", "sub"});
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_get_metadata_nested_string(
+      &filter, envoy_dynamic_module_type_metadata_source_Route, ns, path.data(), path.size(),
+      &str));
+  EXPECT_EQ(absl::string_view(str.ptr, str.length), "route-subject");
 }
 
 TEST(ABIImpl, metadata_list) {
@@ -5767,8 +5976,7 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
 }
 
-// Verifies `commit()` from a foreign thread before destroy posts via the cached dispatcher and
-// that the lambda re-locks the weak_ptr correctly.
+// Verifies `commit()` from a foreign thread before destroy posts via the cached dispatcher.
 TEST_F(DynamicModuleHttpFilterSchedulerTest,
        HttpFilterSchedulerCommitFromForeignThreadBeforeDestroyPosts) {
   filter_->setDecoderFilterCallbacks(decoder_callbacks_);
@@ -5789,6 +5997,148 @@ TEST_F(DynamicModuleHttpFilterSchedulerTest,
   captured_cb();
 
   envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerDoesNotExtendFilterLifetime) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+  std::weak_ptr<DynamicModuleHttpFilter> weak_filter = filter_;
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread(
+      [&]() { envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 7); });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The filter is destroyed on this thread as soon as its last reference is dropped.
+  filter_.reset();
+  EXPECT_TRUE(weak_filter.expired());
+  captured_cb();
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterScheduledEventAfterOnDestroyIsDropped) {
+  // The hook is a C function pointer, so it reaches the flag through a static.
+  static bool hook_ran = false;
+  hook_ran = false;
+  filter_config_->on_http_filter_scheduled_ = [](envoy_dynamic_module_type_http_filter_envoy_ptr,
+                                                 envoy_dynamic_module_type_http_filter_module_ptr,
+                                                 uint64_t) { hook_ran = true; };
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, 7);
+  ASSERT_TRUE(captured_cb);
+
+  filter_->onDestroy();
+  captured_cb();
+  EXPECT_FALSE(hook_ran);
+
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterSchedulerCommitRacesOnDestroy) {
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_scheduler_new(filterPtr());
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_http_filter_scheduler_commit(scheduler, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  filter_->onDestroy();
+  filter_.reset();
+  module_thread.join();
+  envoy_dynamic_module_callback_http_filter_scheduler_delete(scheduler);
+
+  // Every event posted before the teardown is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest, HttpFilterConfigSchedulerDoesNotExtendConfigLifetime) {
+  // The hook is a C function pointer, so it reaches the flag through a static.
+  static bool hook_ran = false;
+  hook_ran = false;
+  filter_config_->on_http_filter_config_scheduled_ =
+      [](envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+         envoy_dynamic_module_type_http_filter_config_module_ptr, uint64_t) { hook_ran = true; };
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_config_scheduler_new(configPtr());
+  filter_.reset();
+  std::weak_ptr<DynamicModuleHttpFilterConfig> weak_config = filter_config_;
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread(
+      [&]() { envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, 7); });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The config is destroyed on this thread as soon as its last reference is dropped.
+  filter_config_.reset();
+  EXPECT_TRUE(weak_config.expired());
+
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, 8);
+  captured_cb();
+  EXPECT_FALSE(hook_ran);
+
+  envoy_dynamic_module_callback_http_filter_config_scheduler_delete(scheduler);
+}
+
+TEST_F(DynamicModuleHttpFilterSchedulerTest,
+       HttpFilterConfigSchedulerCommitRacesConfigDestruction) {
+  auto* scheduler = envoy_dynamic_module_callback_http_filter_config_scheduler_new(configPtr());
+  filter_.reset();
+  std::weak_ptr<DynamicModuleHttpFilterConfig> weak_config = filter_config_;
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(main_thread_dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_http_filter_config_scheduler_commit(scheduler, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  filter_config_.reset();
+  EXPECT_TRUE(weak_config.expired());
+  module_thread.join();
+  envoy_dynamic_module_callback_http_filter_config_scheduler_delete(scheduler);
+
+  // Every event posted before the config was destroyed is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
 }
 
 } // namespace HttpFilters
