@@ -4,7 +4,6 @@
 #include "envoy/stats/stats.h"
 
 #include "source/common/memory/stats.h"
-#include "source/common/network/drain_close_util.h"
 #include "source/common/network/utility.h"
 #include "source/common/stats/stat_merger.h"
 #include "source/common/stats/symbol_table.h"
