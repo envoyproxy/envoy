@@ -545,7 +545,7 @@ Api::IoCallUint64Result IoSocketHandleImpl::recvmmsg(RawSliceArrays& slices, uin
         Address::InstanceConstSharedPtr addr = maybeGetDstAddressFromHeader(*cmsg, self_port);
         std::optional<uint8_t> maybe_tos = maybeGetTosFromHeader(*cmsg);
         if (maybe_tos) {
-          output.msg_[0].tos_ = *maybe_tos;
+          output.msg_[i].tos_ = *maybe_tos;
           continue;
         }
         if (addr != nullptr) {

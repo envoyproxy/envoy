@@ -1,6 +1,7 @@
 #include "envoy/common/logger.h"
 #include "envoy/config/core/v3/extension.pb.h"
 
+#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/quic/server_codec_impl.h"
 #include "source/common/tls/cert_validator/default_validator.h"
@@ -691,6 +692,41 @@ TEST_P(ClientIntegrationTest, LargeResponse) {
   } else {
     ASSERT_GE(cc_.on_complete_received_byte_count_, 32000);
   }
+}
+
+TEST_P(ClientIntegrationTest, Http3LargeResponseWithRecvMmsg) {
+  if (getCodecType() != Http::CodecType::HTTP3) {
+    return;
+  }
+
+  class CountingRecvMmsgOsSysCalls : public Api::OsSysCallsImpl {
+  public:
+    Api::SysCallIntResult recvmmsg(os_fd_t sockfd, struct mmsghdr* msgvec, unsigned int vlen,
+                                   int flags, struct timespec* timeout) override {
+      recvmmsg_calls_.fetch_add(1, std::memory_order_relaxed);
+      return Api::OsSysCallsImpl::recvmmsg(sockfd, msgvec, vlen, flags, timeout);
+    }
+
+    std::atomic<int> recvmmsg_calls_{0};
+  };
+
+  CountingRecvMmsgOsSysCalls sys_calls;
+  const bool supports_mmsg = sys_calls.supportsMmsg();
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
+
+  builder_.addRuntimeGuard("quic_client_prefer_mmsg_over_gro", true);
+
+  initialize();
+  std::string data(1024 * 64, 'a');
+  reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())->setResponseBody(data);
+  basicTest();
+  EXPECT_GE(cc_.on_complete_received_byte_count_, 64000);
+  EXPECT_EQ(cc_.on_error_calls_, 0);
+  if (supports_mmsg) {
+    EXPECT_GT(sys_calls.recvmmsg_calls_.load(std::memory_order_relaxed), 0);
+  }
+  // Stop engine and fake upstream threads before `injector` goes out of scope.
+  TearDown();
 }
 
 void ClientIntegrationTest::trickleTest(bool final_chunk_has_data) {

@@ -142,7 +142,9 @@ EnvoyQuicClientConnection::EnvoyQuicClientConnection(
                            quic::Perspective::IS_CLIENT, supported_versions, generator),
       QuicNetworkConnection(std::move(connection_socket)), dispatcher_(dispatcher),
       disallow_mmsg_(Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.disallow_quic_client_udp_mmsg")) {}
+          "envoy.reloadable_features.disallow_quic_client_udp_mmsg")),
+      prefer_mmsg_over_gro_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_client_prefer_mmsg_over_gro")) {}
 
 void EnvoyQuicClientConnection::processPacket(
     Network::Address::InstanceConstSharedPtr local_address,
@@ -340,12 +342,15 @@ void EnvoyQuicClientConnection::onFileEvent(uint32_t events,
 
   // It's possible for a write event callback to close the connection, in such case ignore read
   // event processing.
-  // TODO(mattklein123): Right now QUIC client is hard coded to use GRO because it is probably the
-  // right default for QUIC. Determine whether this should be configurable or not.
+  // By default QUIC client uses GRO when supported, unless `quic_client_prefer_mmsg_over_gro` is
+  // enabled and `recvmmsg()` is supported.
   if (connected() && (events & Event::FileReadyType::Read)) {
+    const bool use_mmsg_over_gro =
+        prefer_mmsg_over_gro_ && connection_socket.ioHandle().supportsMmsg();
     Api::IoErrorPtr err = Network::Utility::readPacketsFromSocket(
         connection_socket.ioHandle(), *connection_socket.connectionInfoProvider().localAddress(),
-        *this, dispatcher_.timeSource(), /*allow_gro=*/true, !disallow_mmsg_, packets_dropped_);
+        *this, dispatcher_.timeSource(), /*allow_gro=*/!use_mmsg_over_gro,
+        /*allow_mmsg=*/use_mmsg_over_gro || !disallow_mmsg_, packets_dropped_);
     if (err == nullptr) {
       // If this READ event is on the probing socket and any packet read failed the path validation
       // (i.e. via STATELESS_RESET), the probing socket should have been closed and the default

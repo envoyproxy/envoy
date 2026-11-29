@@ -75,6 +75,7 @@ public:
                      Buffer::OwnedImpl saved_cmsg) override {
     last_local_address_ = local_address;
     last_peer_address_ = peer_address;
+    received_tos_.push_back(tos);
     EnvoyQuicClientConnection::processPacket(local_address, peer_address, std::move(buffer),
                                              receive_time, tos, std::move(saved_cmsg));
     ++num_packets_received_;
@@ -93,11 +94,14 @@ public:
 
   uint32_t packetsReceived() const { return num_packets_received_; }
 
+  const std::vector<uint8_t>& receivedTos() const { return received_tos_; }
+
   using EnvoyQuicClientConnection::connectionStats;
 
 private:
   Network::Address::InstanceConstSharedPtr last_local_address_;
   Network::Address::InstanceConstSharedPtr last_peer_address_;
+  std::vector<uint8_t> received_tos_;
   uint32_t num_packets_received_{0};
 };
 
@@ -759,13 +763,20 @@ TEST_P(EnvoyQuicClientSessionTest, DisableQpack) {
 
 class MockOsSysCallsImpl : public Api::OsSysCallsImpl {
 public:
+  MockOsSysCallsImpl() {
+    ON_CALL(*this, supportsMmsg()).WillByDefault([this]() {
+      return Api::OsSysCallsImpl::supportsMmsg();
+    });
+  }
+
   MOCK_METHOD(Api::SysCallSizeResult, recvmsg, (os_fd_t socket, msghdr* msg, int flags),
               (override));
   MOCK_METHOD(Api::SysCallIntResult, recvmmsg,
               (os_fd_t socket, struct mmsghdr* msgvec, unsigned int vlen, int flags,
                struct timespec* timeout),
               (override));
-  MOCK_METHOD(bool, supportsUdpGro, (), (const));
+  MOCK_METHOD(bool, supportsMmsg, (), (const, override));
+  MOCK_METHOD(bool, supportsUdpGro, (), (const, override));
 };
 
 // Ensures that the Network::Utility::readFromSocket function uses GRO.
@@ -995,6 +1006,219 @@ TEST_P(EnvoyQuicClientSessionAllowMmsgTest, UsesRecvMmsgWhenNoGroAndMmsgAllowed)
   peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_);
 
   EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets",
+                      dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
+}
+
+class EnvoyQuicClientSessionPreferMmsgOverGroTest : public EnvoyQuicClientSessionTest {
+public:
+  void SetUp() override {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.quic_client_prefer_mmsg_over_gro", "true"}});
+    EnvoyQuicClientSessionTest::SetUp();
+  }
+
+private:
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionPreferMmsgOverGroTests,
+                         EnvoyQuicClientSessionPreferMmsgOverGroTest,
+                         testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
+                                          testing::Bool()));
+
+// Ensures that enabling `quic_client_prefer_mmsg_over_gro` leaves UDP_GRO unset on the socket and
+// uses `recvmmsg()` instead of GRO even when the platform supports GRO and
+// `disallow_quic_client_udp_mmsg` remains at its default value (`true`).
+TEST_P(EnvoyQuicClientSessionPreferMmsgOverGroTest, UsesRecvMmsgInsteadOfUdpGro) {
+  const bool supports_gro = Api::OsSysCallsSingleton::get().supportsUdpGro();
+  if (!Api::OsSysCallsSingleton::get().supportsMmsg()) {
+    GTEST_SKIP() << "Platform doesn't support recvmmsg.";
+  }
+
+  NiceMock<MockOsSysCallsImpl> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector{&os_sys_calls};
+
+  envoy_quic_session_->connect();
+
+  if (supports_gro) {
+    int sock_opt = -1;
+    socklen_t sock_len = sizeof(int);
+    EXPECT_EQ(0, quic_connection_->connectionSocket()
+                     ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                     .return_value_);
+    EXPECT_EQ(0, sock_opt);
+  }
+
+  std::string write_data = "abc";
+  Buffer::RawSlice slice;
+  slice.mem_ = write_data.data();
+  slice.len_ = write_data.length();
+
+  EXPECT_CALL(os_sys_calls, supportsUdpGro()).WillRepeatedly(Return(supports_gro));
+  EXPECT_CALL(os_sys_calls, supportsMmsg()).WillRepeatedly(Return(true));
+  EXPECT_CALL(os_sys_calls, recvmsg(_, _, _)).Times(0);
+  EXPECT_CALL(os_sys_calls, recvmmsg(_, _, _, _, _))
+      .WillRepeatedly([&](os_fd_t, struct mmsghdr*, unsigned int, int,
+                          struct timespec*) -> Api::SysCallIntResult {
+        dispatcher_->exit();
+        return {0, SOCKET_ERROR_AGAIN};
+      });
+
+  peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_);
+
+  EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets",
+                      dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
+}
+
+// Exercises the real kernel `recvmmsg()` path end-to-end with multiple queued UDP packets,
+// verifying packet delivery, per-packet TOS/ECN extraction, and socket address caching.
+TEST_P(EnvoyQuicClientSessionPreferMmsgOverGroTest, ReceivesMultiplePacketsViaRecvMmsg) {
+  if (!Api::OsSysCallsSingleton::get().supportsMmsg()) {
+    GTEST_SKIP() << "Platform doesn't support recvmmsg.";
+  }
+
+  if (Api::OsSysCallsSingleton::get().supportsUdpGro()) {
+    int sock_opt = -1;
+    socklen_t sock_len = sizeof(int);
+    EXPECT_EQ(0, quic_connection_->connectionSocket()
+                     ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                     .return_value_);
+    EXPECT_EQ(0, sock_opt);
+  }
+
+  std::optional<Network::Address::IpVersion> version = peer_socket_->ipVersion();
+  ASSERT_TRUE(version.has_value());
+
+  quic_connection_->set_client_connection_id(quic_connection_->connection_id());
+  envoy_quic_session_->connect();
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  quic::CrypterPair crypters;
+  quic::CryptoUtils::CreateInitialObfuscators(quic::Perspective::IS_CLIENT, quic_version_[0],
+                                              quic_connection_->connection_id(), &crypters);
+  quic_connection_->InstallDecrypter(quic::ENCRYPTION_INITIAL, std::move(crypters.decrypter));
+
+  char server_hello[] = {
+      0x02, 0x00, 0x00, 0x56, 0x03, 0x03,
+  };
+  constexpr int kEcnValues[] = {0x02, 0x01, 0x03};
+  for (int i = 0; i < 3; ++i) {
+    int optval = kEcnValues[i];
+    Api::SysCallIntResult rv;
+    if (*version == Network::Address::IpVersion::v6) {
+      rv = peer_socket_->setSocketOption(IPPROTO_IPV6, IPV6_TCLASS, &optval, sizeof(optval));
+    } else {
+      rv = peer_socket_->setSocketOption(IPPROTO_IP, IP_TOS, &optval, sizeof(optval));
+    }
+    EXPECT_EQ(0, rv.return_value_);
+
+    auto packet = absl::WrapUnique<quic::QuicEncryptedPacket>(quic::test::ConstructEncryptedPacket(
+        quic_connection_->client_connection_id(), quic_connection_->connection_id(),
+        /*version_flag=*/true, /*reset_flag=*/false, /*packet_number=*/i + 1,
+        std::string(server_hello, sizeof(server_hello)), /*full_padding=*/false,
+        quic::CONNECTION_ID_PRESENT, quic::CONNECTION_ID_PRESENT, quic::PACKET_1BYTE_PACKET_NUMBER,
+        &quic_version_, quic::Perspective::IS_SERVER));
+    Buffer::RawSlice slice{const_cast<char*>(packet->data()), packet->length()};
+    auto send_result =
+        peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_);
+    ASSERT_TRUE(send_result.ok());
+  }
+
+  EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets", {
+    while (quic_connection_->packetsReceived() < 3) {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    }
+  });
+
+  ASSERT_EQ(3u, quic_connection_->packetsReceived());
+  ASSERT_EQ(3u, quic_connection_->receivedTos().size());
+  EXPECT_EQ(0x02, quic_connection_->receivedTos()[0] & 0x03);
+  EXPECT_EQ(0x01, quic_connection_->receivedTos()[1] & 0x03);
+  EXPECT_EQ(0x03, quic_connection_->receivedTos()[2] & 0x03);
+
+  // Verify the socket address cache reuses local and peer address instances across recvmmsg calls.
+  Network::Address::InstanceConstSharedPtr cached_local_address =
+      quic_connection_->getLastLocalAddress();
+  Network::Address::InstanceConstSharedPtr cached_peer_address =
+      quic_connection_->getLastPeerAddress();
+  ASSERT_NE(nullptr, cached_local_address);
+  ASSERT_NE(nullptr, cached_peer_address);
+
+  auto packet4 = absl::WrapUnique<quic::QuicEncryptedPacket>(quic::test::ConstructEncryptedPacket(
+      quic_connection_->client_connection_id(), quic_connection_->connection_id(),
+      /*version_flag=*/true, /*reset_flag=*/false, /*packet_number=*/4,
+      std::string(server_hello, sizeof(server_hello)), /*full_padding=*/false,
+      quic::CONNECTION_ID_PRESENT, quic::CONNECTION_ID_PRESENT, quic::PACKET_1BYTE_PACKET_NUMBER,
+      &quic_version_, quic::Perspective::IS_SERVER));
+  Buffer::RawSlice slice4{const_cast<char*>(packet4->data()), packet4->length()};
+  ASSERT_TRUE(peer_socket_->ioHandle().sendmsg(&slice4, 1, 0, peer_addr_->ip(), *self_addr_).ok());
+  while (quic_connection_->packetsReceived() < 4) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+  EXPECT_EQ(cached_local_address.get(), quic_connection_->getLastLocalAddress().get());
+  EXPECT_EQ(cached_peer_address.get(), quic_connection_->getLastPeerAddress().get());
+}
+
+class EnvoyQuicClientSessionPreferMmsgFallbackToGroTest : public EnvoyQuicClientSessionTest {
+public:
+  EnvoyQuicClientSessionPreferMmsgFallbackToGroTest()
+      : is_udp_gro_supported_on_platform_(Api::OsSysCallsSingleton::get().supportsUdpGro()),
+        singleton_injector_(&os_sys_calls_) {}
+
+  void SetUp() override {
+    EXPECT_CALL(os_sys_calls_, supportsUdpGro())
+        .WillRepeatedly(Return(is_udp_gro_supported_on_platform_));
+    EXPECT_CALL(os_sys_calls_, supportsMmsg()).WillRepeatedly(Return(false));
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.quic_client_prefer_mmsg_over_gro", "true"}});
+    EnvoyQuicClientSessionTest::SetUp();
+  }
+
+protected:
+  NiceMock<MockOsSysCallsImpl> os_sys_calls_;
+  const bool is_udp_gro_supported_on_platform_;
+
+private:
+  TestScopedRuntime scoped_runtime_;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_;
+};
+
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionPreferMmsgFallbackToGroTests,
+                         EnvoyQuicClientSessionPreferMmsgFallbackToGroTest,
+                         testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
+                                          testing::Bool()));
+
+// Ensures that if `quic_client_prefer_mmsg_over_gro` is enabled on a platform that supports GRO
+// but not `recvmmsg()`, QUIC client falls back to GRO rather than single-packet `recvmsg()`.
+TEST_P(EnvoyQuicClientSessionPreferMmsgFallbackToGroTest, UsesUdpGroWhenMmsgUnsupported) {
+  if (!is_udp_gro_supported_on_platform_) {
+    GTEST_SKIP() << "Platform doesn't support GRO.";
+  }
+
+  envoy_quic_session_->connect();
+
+  int sock_opt = -1;
+  socklen_t sock_len = sizeof(int);
+  EXPECT_EQ(0, quic_connection_->connectionSocket()
+                   ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                   .return_value_);
+  EXPECT_EQ(1, sock_opt);
+
+  std::string write_data = "abc";
+  Buffer::RawSlice slice;
+  slice.mem_ = write_data.data();
+  slice.len_ = write_data.length();
+
+  EXPECT_CALL(os_sys_calls_, recvmmsg(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _))
+      .WillOnce([&](os_fd_t /*socket*/, msghdr* /*msg*/, int /*flags*/) -> Api::SysCallSizeResult {
+        dispatcher_->exit();
+        return {-1, SOCKET_ERROR_AGAIN};
+      });
+
+  peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_);
+
+  EXPECT_LOG_CONTAINS("trace", "starting gro recvmsg with max",
                       dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
 }
 

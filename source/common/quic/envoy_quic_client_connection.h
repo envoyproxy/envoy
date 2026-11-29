@@ -200,6 +200,7 @@ private:
   uint8_t num_socket_switches_{0};
   size_t num_packets_with_unknown_dst_address_{0};
   const bool disallow_mmsg_;
+  const bool prefer_mmsg_over_gro_;
   // If set, the session will handle migration and this class will act as a migration helper.
   // Otherwise, writer_factory_ must be set. And this class will handle port migration upon path
   // degrading and migration to the server preferred address.

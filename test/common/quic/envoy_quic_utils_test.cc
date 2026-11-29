@@ -3,6 +3,7 @@
 
 #include "test/mocks/api/mocks.h"
 #include "test/mocks/network/mocks.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -489,6 +490,59 @@ TEST(EnvoyQuicUtilsTest, CreateConnectionSocket) {
 #endif
   }
   connection_socket->close();
+}
+
+TEST(EnvoyQuicUtilsTest, CreateConnectionSocketPreferMmsgOverGro) {
+  if (!Api::OsSysCallsSingleton::get().supportsUdpGro()) {
+    GTEST_SKIP() << "Platform doesn't support GRO.";
+  }
+
+  auto get_udp_gro_option = [](Network::ConnectionSocket& socket) {
+    int sock_opt = -1;
+    socklen_t sock_len = sizeof(sock_opt);
+    EXPECT_EQ(0, socket.getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len).return_value_);
+    return sock_opt;
+  };
+
+  Network::Address::InstanceConstSharedPtr peer_addr_v4 =
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 54321, nullptr);
+  Network::Address::InstanceConstSharedPtr peer_addr_v6 =
+      std::make_shared<Network::Address::Ipv6Instance>("::1", 54321, nullptr, /*v6only=*/false);
+
+  // By default, UDP_GRO is enabled on both IPv4 and IPv6 sockets.
+  {
+    Network::Address::InstanceConstSharedPtr local_addr_v4 = nullptr;
+    auto socket_v4 = createConnectionSocket(peer_addr_v4, local_addr_v4, nullptr);
+    ASSERT_TRUE(socket_v4->isOpen());
+    EXPECT_EQ(1, get_udp_gro_option(*socket_v4));
+    socket_v4->close();
+
+    Network::Address::InstanceConstSharedPtr local_addr_v6 = nullptr;
+    auto socket_v6 = createConnectionSocket(peer_addr_v6, local_addr_v6, nullptr);
+    ASSERT_TRUE(socket_v6->isOpen());
+    EXPECT_EQ(1, get_udp_gro_option(*socket_v6));
+    socket_v6->close();
+  }
+
+  // When `quic_client_prefer_mmsg_over_gro` is enabled and the platform supports recvmmsg(),
+  // UDP_GRO is left unset.
+  if (Api::OsSysCallsSingleton::get().supportsMmsg()) {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.quic_client_prefer_mmsg_over_gro", "true"}});
+
+    Network::Address::InstanceConstSharedPtr local_addr_v4 = nullptr;
+    auto socket_v4 = createConnectionSocket(peer_addr_v4, local_addr_v4, nullptr);
+    ASSERT_TRUE(socket_v4->isOpen());
+    EXPECT_EQ(0, get_udp_gro_option(*socket_v4));
+    socket_v4->close();
+
+    Network::Address::InstanceConstSharedPtr local_addr_v6 = nullptr;
+    auto socket_v6 = createConnectionSocket(peer_addr_v6, local_addr_v6, nullptr);
+    ASSERT_TRUE(socket_v6->isOpen());
+    EXPECT_EQ(0, get_udp_gro_option(*socket_v6));
+    socket_v6->close();
+  }
 }
 
 } // namespace Quic

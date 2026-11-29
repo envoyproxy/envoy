@@ -2584,5 +2584,82 @@ TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesConfiguredSniWithRuntimeGuard
   expectUpstreamSni("foo.lyft.com");
 }
 
+// Verifies that QUIC client connections use `recvmmsg()` end-to-end (leaving `UDP_GRO` unset)
+// when `quic_client_prefer_mmsg_over_gro` is enabled.
+TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWhenPreferredOverGro) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_client_prefer_mmsg_over_gro",
+                                    "true");
+  initialize();
+
+  const bool supports_mmsg = Api::OsSysCallsSingleton::get().supportsMmsg();
+  const bool supports_gro = Api::OsSysCallsSingleton::get().supportsUdpGro();
+  constexpr size_t kResponseSize = 64 * 1024;
+  auto run_request = [&]() {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    if (supports_mmsg && supports_gro) {
+      int sock_opt = -1;
+      socklen_t sock_len = sizeof(int);
+      EXPECT_EQ(0, quic_connection_->connectionSocket()
+                       ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                       .return_value_);
+      EXPECT_EQ(0, sock_opt);
+    }
+
+    auto response = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                  default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response->body().size());
+    EXPECT_EQ(std::string(kResponseSize, 'a'), response->body());
+
+    // Send a second request on the same connection to ensure steady-state reads continue working.
+    auto response2 = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                   default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response2->complete());
+    EXPECT_EQ("200", response2->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response2->body().size());
+
+    response.reset();
+    response2.reset();
+    codec_client_->close();
+  };
+
+  if (supports_mmsg) {
+    EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets", run_request());
+  } else {
+    run_request();
+  }
+}
+
+// Verifies that Envoy's upstream QUIC client connections use `recvmmsg()` end-to-end when
+// `quic_client_prefer_mmsg_over_gro` is enabled.
+TEST_P(QuicHttpIntegrationTest, UpstreamQuicUsesRecvMmsgWhenPreferredOverGro) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_client_prefer_mmsg_over_gro",
+                                    "true");
+  initialize();
+
+  const bool supports_mmsg = Api::OsSysCallsSingleton::get().supportsMmsg();
+  constexpr size_t kResponseSize = 64 * 1024;
+  auto run_request = [&]() {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto response = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                  default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response->body().size());
+    EXPECT_EQ(std::string(kResponseSize, 'a'), response->body());
+
+    response.reset();
+    codec_client_->close();
+  };
+
+  if (supports_mmsg) {
+    EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets", run_request());
+  } else {
+    run_request();
+  }
+}
+
 } // namespace Quic
 } // namespace Envoy

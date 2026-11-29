@@ -416,6 +416,12 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 
+// When enabled, QUIC client connections prefer `recvmmsg()` over `UDP_GRO` when `recvmmsg()` is
+// supported by the platform, leaving `UDP_GRO` unset on the client UDP socket. When disabled (the
+// default), QUIC client connections continue to use `UDP_GRO` when supported.
+// TODO(abeyad): Evaluate in production and either make this a config option or remove.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_quic_client_prefer_mmsg_over_gro);
+
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT
 ABSL_FLAG(uint64_t, re2_max_program_size_warn_level,            // NOLINT
