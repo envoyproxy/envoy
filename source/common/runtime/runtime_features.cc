@@ -416,7 +416,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 
-// TODO(snghong): Enable after validating early parent termination during hot restart.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_hot_restart_terminate_drained_parent);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
