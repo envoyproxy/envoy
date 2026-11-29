@@ -190,8 +190,13 @@ Http::FilterDataStatus McpRouterFilter::decodeData(Buffer::Instance& data, bool 
     ENVOY_LOG(debug, "MCP router: method={}, request_id={}", static_cast<int>(method_),
               request_id_);
 
-    if (!encoded_session_id_.empty() && !decodeAndParseSession()) {
-      // decodeAndParseSession already sent the appropriate error response.
+    if (!encoded_session_id_.empty()) {
+      if (!decodeAndParseSession()) {
+        // decodeAndParseSession already sent the appropriate error response.
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
+    } else if (method_ != McpMethod::Initialize && !bindSubjectWithoutSession()) {
+      // bindSubjectWithoutSession already sent the appropriate error response.
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
 
@@ -493,6 +498,24 @@ bool McpRouterFilter::validateSubjectIfRequired() {
   }
 
   ENVOY_LOG(debug, "Subject validation passed for '{}'", session_subject_);
+  return true;
+}
+
+bool McpRouterFilter::bindSubjectWithoutSession() {
+  if (!config_->hasSessionIdentity() || !config_->shouldEnforceValidation()) {
+    return true;
+  }
+
+  auto auth_subject = getAuthenticatedSubject();
+  if (!auth_subject.ok()) {
+    ENVOY_LOG(warn, "Failed to get authenticated subject: {}", auth_subject.status().message());
+    config_->stats().rq_auth_failure_.inc();
+    sendHttpError(403, "Unable to verify session identity");
+    return false;
+  }
+
+  // Any session minted for this request (e.g. by lazy initialization) is bound to this subject.
+  session_subject_ = *std::move(auth_subject);
   return true;
 }
 
