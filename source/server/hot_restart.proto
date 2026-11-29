@@ -107,6 +107,10 @@ message HotRestartMessage {
       // empty for deployments that don't use programmatic tags.
       map<string, MetricTags> counter_tags = 6;
       map<string, MetricTags> gauge_tags = 7;
+
+      // All TCP listening sockets are closed and no pending or active connections remain.
+      // False for UDP/internal listeners, restored-destination handoff, or older parents.
+      bool ready_to_terminate = 8;
     }
     oneof reply {
       // When this oneof is of the PassListenSocketReply type, there is a special

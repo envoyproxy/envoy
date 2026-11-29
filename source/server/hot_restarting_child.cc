@@ -412,6 +412,11 @@ void HotRestartingChild::mergeParentStats(Stats::Store& stats_store,
 
   stat_merger_->mergeStats(stats_proto.counter_deltas(), stats_proto.gauges(), dynamics,
                            counter_tags, gauge_tags);
+  if (stats_proto.ready_to_terminate() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.hot_restart_terminate_drained_parent")) {
+    sendParentTerminateRequest();
+  }
 }
 
 absl::Status HotRestartingChild::onSocketEventUdpForwarding() {

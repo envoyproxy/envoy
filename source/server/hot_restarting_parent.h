@@ -60,6 +60,7 @@ public:
   private:
     Server::Instance* const server_{};
     HotRestartMessageSender& udp_sender_;
+    bool draining_{false};
   };
 
 private:

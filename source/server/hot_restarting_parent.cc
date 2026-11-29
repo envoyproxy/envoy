@@ -278,6 +278,31 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
   });
   stats->set_memory_allocated(Memory::Stats::totalCurrentlyAllocated());
   stats->set_num_connections(server_->listenerManager().numConnections());
+  stats->set_ready_to_terminate(false);
+  if (!draining_ || stats->num_connections() != 0 ||
+      !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
+    return;
+  }
+  for (Network::ListenerConfig& listener :
+       server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
+    // These paths need drain accounting beyond TCP connection resources.
+    if (listener.udpListenerConfig().has_value() || listener.internalListenerConfig().has_value() ||
+        listener.handOffRestoredDestinationConnections()) {
+      return;
+    }
+    for (auto& factory : listener.listenSocketFactories()) {
+      for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
+        if (factory->getListenSocket(worker)->ioHandle().isOpen()) {
+          return;
+        }
+      }
+    }
+    // This includes accepted sockets still running listener filters or queued for balancing.
+    if (listener.openConnections().count() != 0) {
+      return;
+    }
+  }
+  stats->set_ready_to_terminate(true);
 }
 
 void HotRestartingParent::Internal::recordDynamics(HotRestartMessage::Reply::Stats* stats,
@@ -308,6 +333,7 @@ void HotRestartingParent::Internal::drainListeners() {
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = *this;
   server_->drainListeners(options);
+  draining_ = true;
 }
 
 } // namespace Server

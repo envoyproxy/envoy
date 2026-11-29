@@ -26,6 +26,14 @@ The hot restart functionality has the following general architecture:
   itself down. This time is configurable via the :option:`--parent-shutdown-time-s` option. Note
   that the `--parent-shutdown-time-s` option is independent of the `--drain-time-s` value, and so
   the parent shutdown time should be set to a larger value.
+  The experimental runtime guard
+  ``envoy.reloadable_features.hot_restart_terminate_drained_parent`` (disabled by default)
+  allows earlier termination of a parent with only TCP listeners. Once all its acceptors
+  are closed and its pending and active connections are gone, the child terminates it after
+  merging its next stats response. Detection follows the child's stats flush interval;
+  disabling parent stats merging disables early termination. UDP and internal listeners,
+  restored-destination handoff, and older parent binaries continue using the configured
+  parent shutdown timeout.
 * Any remaining connections to the old Envoy process are closed. The hot restart functionality
   does not transfer existing connections to the new process.
 * Envoy’s hot restart support was designed so that it will work correctly even if the new Envoy
