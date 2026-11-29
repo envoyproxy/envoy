@@ -4,7 +4,7 @@
 
 #include "source/common/common/basic_resource_impl.h"
 #include "source/common/network/address_impl.h"
-#include "source/common/network/drain_close_util.h"
+#include "source/common/network/utility.h"
 #include "source/common/stats/allocator_impl.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"

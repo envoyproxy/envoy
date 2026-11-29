@@ -286,7 +286,7 @@ envoy_cc_test(
         ":utility_lib",
         "//source/common/api:os_sys_calls_lib",
         "//source/common/common:basic_resource_lib",
-        "//source/common/network:drain_close_util_lib",
+        "//source/common/network:utility_lib",
         "//source/common/stats:allocator_lib",
         "//source/common/stats:stats_lib",
         "//source/common/stats:tag_producer_lib",

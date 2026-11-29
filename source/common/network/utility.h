@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <list>
 #include <string>
@@ -21,6 +22,21 @@
 
 namespace Envoy {
 namespace Network {
+
+// Upstream flushes can outlive their downstream connections and listener configurations.
+// Keep process-wide drain accounting independent of stats filtering.
+class UpstreamFlushTracker {
+public:
+  UpstreamFlushTracker() { ++pending_flushes_; }
+  ~UpstreamFlushTracker() { --pending_flushes_; }
+  UpstreamFlushTracker(const UpstreamFlushTracker&) = delete;
+  UpstreamFlushTracker& operator=(const UpstreamFlushTracker&) = delete;
+
+  static bool hasPendingFlushes() { return pending_flushes_.load() != 0; }
+
+private:
+  inline static std::atomic<uint64_t> pending_flushes_{0};
+};
 
 /**
  * A callback interface used by readFromSocket() to pass packets read from

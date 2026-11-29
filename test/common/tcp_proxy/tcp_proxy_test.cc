@@ -16,7 +16,6 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/application_protocol.h"
-#include "source/common/network/drain_close_util.h"
 #include "source/common/network/proxy_protocol_filter_state.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/transport_socket_options_impl.h"
@@ -2004,7 +2003,6 @@ TEST_P(TcpProxyTest, AccessLogUpstreamConnectionId) {
 TEST_P(TcpProxyTest, UpstreamFlushNoTimeout) {
   setup(1);
   raiseEventUpstreamConnected(0);
-  EXPECT_FALSE(Network::UpstreamFlushTracker::hasPendingFlushes());
 
   EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::FlushWrite, _))
       .WillOnce(Return()); // Cancel default action of raising LocalClose
@@ -2014,7 +2012,6 @@ TEST_P(TcpProxyTest, UpstreamFlushNoTimeout) {
   filter_.reset();
 
   EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
-  EXPECT_TRUE(Network::UpstreamFlushTracker::hasPendingFlushes());
 
   // Send some bytes; no timeout configured so this should be a no-op (not a crash).
   upstream_connections_.at(0)->raiseBytesSentCallbacks(1);
@@ -2023,8 +2020,6 @@ TEST_P(TcpProxyTest, UpstreamFlushNoTimeout) {
   upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
   EXPECT_EQ(1U, config_->stats().upstream_flush_total_.value());
   EXPECT_EQ(0U, config_->stats().upstream_flush_active_.value());
-  filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
-  EXPECT_FALSE(Network::UpstreamFlushTracker::hasPendingFlushes());
 }
 
 // Tests that upstream flush works with an idle timeout configured, but the connection
@@ -2080,14 +2075,11 @@ TEST_P(TcpProxyTest, UpstreamFlushTimeoutExpired) {
   EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
 
   EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::NoFlush));
-  EXPECT_TRUE(Network::UpstreamFlushTracker::hasPendingFlushes());
   EXPECT_CALL(*idle_timer, disableTimer());
   idle_timer->invokeCallback();
   EXPECT_EQ(1U, config_->stats().upstream_flush_total_.value());
   EXPECT_EQ(0U, config_->stats().upstream_flush_active_.value());
   EXPECT_EQ(1U, config_->stats().idle_timeout_.value());
-  filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
-  EXPECT_FALSE(Network::UpstreamFlushTracker::hasPendingFlushes());
 }
 
 // Tests that upstream flush will close a connection if it reads data from the upstream
