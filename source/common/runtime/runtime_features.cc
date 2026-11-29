@@ -534,7 +534,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_key_preference);
 // again.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_mobile_restart_dns_cache_on_network_available);
 
-// TODO(snghong): Enable after validating early parent termination during hot restart.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_hot_restart_terminate_drained_parent);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
