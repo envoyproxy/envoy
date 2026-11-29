@@ -830,6 +830,38 @@ absl::StatusOr<std::unique_ptr<CaCertList>> parseCaCertList(absl::string_view ca
   return ca_cert_list;
 }
 
+void fillCaStore(X509_STORE* store, const CaCertList& ca_certs, bool allow_expired,
+                 bool only_verify_leaf_crl) {
+  X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
+  // X509_STORE_add_cert and X509_STORE_add_crl take their own references.
+  for (const auto& cert : ca_certs.certs) {
+    X509_STORE_add_cert(store, cert.get());
+  }
+  for (const auto& crl : ca_certs.crls) {
+    X509_STORE_add_crl(store, crl.get());
+  }
+  if (!ca_certs.crls.empty()) {
+    X509_STORE_set_flags(store, only_verify_leaf_crl
+                                    ? X509_V_FLAG_CRL_CHECK
+                                    : X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+  }
+  if (allow_expired) {
+    X509_STORE_set_flags(store, X509_V_FLAG_NO_CHECK_TIME);
+  }
+}
+
+bssl::UniquePtr<X509_STORE> CaCertList::sharedStore(bool allow_expired, bool only_verify_leaf_crl) {
+  const size_t index = (allow_expired ? 2 : 0) | (only_verify_leaf_crl ? 1 : 0);
+  absl::MutexLock lock(&stores_mutex_);
+  bssl::UniquePtr<X509_STORE>& store = stores_[index];
+  if (store == nullptr) {
+    store.reset(X509_STORE_new());
+    RELEASE_ASSERT(store != nullptr, "");
+    fillCaStore(store.get(), *this, allow_expired, only_verify_leaf_crl);
+  }
+  return bssl::UpRef(store);
+}
+
 std::shared_ptr<CaCertCache> getCaCertCache(Singleton::Manager& singleton_manager) {
   return singleton_manager.getTyped<CaCertCache>(SINGLETON_MANAGER_REGISTERED_NAME(ca_cert_cache),
                                                  [] { return std::make_shared<CaCertCache>(); });

@@ -372,12 +372,27 @@ std::shared_ptr<CrlCache> getCrlCache(Singleton::Manager& singleton_manager);
 // The certificates - and any CRLs, since a trusted CA PEM blob is allowed to carry both - parsed
 // from a single trusted CA PEM blob. Shared between every TLS context that references identical CA
 // content, which is the common shape for upstream clusters that share a trust root. Only the
-// immutable parsed material is shared; each context keeps its own X509_STORE and store flags.
+// immutable parsed material is shared. With `envoy.reloadable_features.share_tls_ca_store`,
+// contexts whose store needs nothing beyond this blob also share one filled X509_STORE per flag
+// combination.
 struct CaCertList {
   std::vector<bssl::UniquePtr<X509>> certs;
   std::vector<bssl::UniquePtr<X509_CRL>> crls;
+
+  // Returns a new reference to the X509_STORE holding `certs` and `crls` with the flags implied by
+  // the arguments, filling it on first use.
+  bssl::UniquePtr<X509_STORE> sharedStore(bool allow_expired, bool only_verify_leaf_crl);
+
+private:
+  absl::Mutex stores_mutex_;
+  // Indexed by (allow_expired << 1) | only_verify_leaf_crl.
+  std::array<bssl::UniquePtr<X509_STORE>, 4> stores_ ABSL_GUARDED_BY(stores_mutex_);
 };
 using CaCertListSharedPtr = std::shared_ptr<CaCertList>;
+
+// Adds every certificate and CRL in `ca_certs` to `store` and sets the matching verify flags.
+void fillCaStore(X509_STORE* store, const CaCertList& ca_certs, bool allow_expired,
+                 bool only_verify_leaf_crl);
 using CaCertCache = SharedPemCache<CaCertList>;
 
 // Parses a trusted CA blob. `ca_path` is only used to build the error message. Returns an error if

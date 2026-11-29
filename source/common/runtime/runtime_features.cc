@@ -412,6 +412,9 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // TODO(wbpcode): flip to true after deployments have had a few releases to adopt the behavior
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
+// Share one filled CA X509_STORE across TLS contexts with identical trusted CA content and flags.
+// TODO: flip to true after prod testing.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_share_tls_ca_store);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT

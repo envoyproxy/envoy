@@ -91,29 +91,23 @@ absl::StatusOr<int> DefaultCertValidator::initializeSslContexts(std::vector<SSL_
     RETURN_IF_NOT_OK_REF(ca_certs_or_error.status());
     shared_ca_certs_ = std::move(*ca_certs_or_error);
 
+    // A separate CRL is added to the store below, so such a store can't be shared.
+    const bool share_store =
+        config_->certificateRevocationList().empty() &&
+        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.share_tls_ca_store");
     for (auto& ctx : contexts) {
-      X509_STORE* store = SSL_CTX_get_cert_store(ctx);
-      X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
-      for (const auto& cert : shared_ca_certs_->certs) {
-        // X509_STORE_add_cert takes its own reference, so the shared certificate
-        // stays valid for the store's lifetime even after this cache entry is
-        // released.
-        X509_STORE_add_cert(store, cert.get());
-      }
-      for (const auto& crl : shared_ca_certs_->crls) {
-        X509_STORE_add_crl(store, crl.get());
-      }
-      if (!shared_ca_certs_->crls.empty()) {
-        X509_STORE_set_flags(store, config_->onlyVerifyLeafCertificateCrl()
-                                        ? X509_V_FLAG_CRL_CHECK
-                                        : X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+      if (share_store) {
+        // SSL_CTX_set_cert_store takes ownership of the new reference.
+        SSL_CTX_set_cert_store(ctx, shared_ca_certs_
+                                        ->sharedStore(config_->allowExpiredCertificate(),
+                                                      config_->onlyVerifyLeafCertificateCrl())
+                                        .release());
+      } else {
+        fillCaStore(SSL_CTX_get_cert_store(ctx), *shared_ca_certs_,
+                    config_->allowExpiredCertificate(), config_->onlyVerifyLeafCertificateCrl());
       }
       verify_mode = SSL_VERIFY_PEER;
       verify_trusted_ca_ = true;
-
-      if (config_->allowExpiredCertificate()) {
-        X509_STORE_set_flags(store, X509_V_FLAG_NO_CHECK_TIME);
-      }
     }
   }
 
