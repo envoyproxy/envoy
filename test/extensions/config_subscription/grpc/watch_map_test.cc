@@ -22,8 +22,11 @@
 #include "gtest/gtest.h"
 
 using ::testing::_;
+using ::testing::An;
 using ::testing::AtMost;
 using ::testing::NiceMock;
+using ::testing::Return;
+using ::testing::Throw;
 
 namespace Envoy {
 namespace Config {
@@ -1360,6 +1363,206 @@ TEST_F(WatchMapDeltaReplayTest, NoReplayForWatchNotifiedByDeltaUpdate) {
   watch_map_.updateWatchInterest(watch2, {"alice", "bob"});
   drain(watch1);
   drain(watch2);
+}
+
+class WatchUpdateErrorTest : public testing::Test {
+public:
+  WatchUpdateErrorTest()
+      : watch_map_(eds_type_url_, &config_validators_,
+                   makeOptRef<EdsResourcesCache>(eds_resources_cache_), dispatcher_,
+                   /*is_delta=*/false) {
+    watch_a_ = watch_map_.addWatch(callbacks_a_, resource_decoder_);
+    watch_b_ = watch_map_.addWatch(callbacks_b_, resource_decoder_);
+    watch_c_ = watch_map_.addWatch(callbacks_c_, resource_decoder_);
+    watch_map_.updateWatchInterest(watch_a_, {"a"});
+    watch_map_.updateWatchInterest(watch_b_, {"b"});
+    watch_map_.updateWatchInterest(watch_c_, {"c"});
+    for (const char* name : {"a", "b", "c"}) {
+      envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+      cla.set_cluster_name(name);
+      std::ignore = resources_.Add()->PackFrom(cla);
+    }
+  }
+
+  void expectRejected(MockSubscriptionCallbacks& callbacks, const std::string& error) {
+    EXPECT_CALL(callbacks, onConfigUpdateFailed(ConfigUpdateFailureReason::UpdateRejected, _))
+        .WillOnce(Invoke([error](ConfigUpdateFailureReason, const EnvoyException* e) {
+          ASSERT_NE(nullptr, e);
+          EXPECT_EQ(error, e->what());
+        }));
+  }
+
+  const std::string eds_type_url_{
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>()};
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder_{"cluster_name"};
+  NiceMock<MockCustomConfigValidators> config_validators_;
+  NiceMock<MockEdsResourcesCache> eds_resources_cache_;
+  NiceMock<Event::MockDispatcher> dispatcher_;
+  WatchMap watch_map_;
+  MockSubscriptionCallbacks callbacks_a_;
+  MockSubscriptionCallbacks callbacks_b_;
+  MockSubscriptionCallbacks callbacks_c_;
+  Watch* watch_a_;
+  Watch* watch_b_;
+  Watch* watch_c_;
+  Protobuf::RepeatedPtrField<Protobuf::Any> resources_;
+};
+
+TEST_F(WatchUpdateErrorTest, SotwStatusErrorDoesNotBlockOtherWatches) {
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1"))
+      .WillOnce(Return(absl::InvalidArgumentError("b is bad")));
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  expectRejected(callbacks_b_, "b is bad");
+  EXPECT_CALL(callbacks_a_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  // The rejected resource is not cached.
+  EXPECT_CALL(eds_resources_cache_, setResource("a", _));
+  EXPECT_CALL(eds_resources_cache_, setResource("b", _)).Times(0);
+  EXPECT_CALL(eds_resources_cache_, setResource("c", _));
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
+                            "b is bad");
+}
+
+TEST_F(WatchUpdateErrorTest, SotwExceptionDoesNotBlockOtherWatches) {
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1")).WillOnce(Throw(EnvoyException("b threw")));
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  expectRejected(callbacks_b_, "b threw");
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
+                            "b threw");
+}
+
+TEST_F(WatchUpdateErrorTest, SotwMultipleErrorsAreSortedAndJoined) {
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1"))
+      .WillOnce(Return(absl::InvalidArgumentError("z: a is bad")));
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).WillOnce(Throw(EnvoyException("y: c threw")));
+  expectRejected(callbacks_a_, "z: a is bad");
+  expectRejected(callbacks_c_, "y: c threw");
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
+                            "y: c threw, z: a is bad");
+}
+
+TEST_F(WatchUpdateErrorTest, SotwValidatorErrorIsThrownBeforeAnyWatchUpdate) {
+  EXPECT_CALL(config_validators_,
+              executeValidators(_, An<const std::vector<DecodedResourcePtr>&>()))
+      .WillOnce(Throw(EnvoyException("validator failed")));
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, _)).Times(0);
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), EnvoyException,
+                            "validator failed");
+}
+
+TEST_F(WatchUpdateErrorTest, SotwFailFastWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.xds_continue_on_watch_update_error", "false"}});
+  int updates = 0;
+  const auto fail = [&updates](const std::vector<DecodedResourceRef>&, const std::string&) {
+    ++updates;
+    return absl::InvalidArgumentError("bad");
+  };
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1")).Times(AtMost(1)).WillRepeatedly(fail);
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1")).Times(AtMost(1)).WillRepeatedly(fail);
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).Times(AtMost(1)).WillRepeatedly(fail);
+  // The caller notifies all watches of the failure.
+  EXPECT_CALL(callbacks_a_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(eds_resources_cache_, setResource(_, _)).Times(0);
+  try {
+    watch_map_.onConfigUpdate(resources_, "v1");
+    FAIL() << "expected an exception";
+  } catch (const WatchUpdateException&) {
+    FAIL() << "expected a plain EnvoyException";
+  } catch (const EnvoyException& e) {
+    EXPECT_STREQ("bad", e.what());
+  }
+  EXPECT_EQ(1, updates);
+}
+
+TEST_F(WatchUpdateErrorTest, DeltaErrorsInAllPassesDoNotBlockOtherWatches) {
+  // c becomes a wildcard watch, so it receives both the addition of "b" and the removal of "a".
+  watch_map_.updateWatchInterest(watch_c_, {});
+  Protobuf::RepeatedPtrField<Protobuf::Any> added;
+  added.Add()->CopyFrom(resources_[1]);
+  // a fails in the removals-only pass and b fails in the additions pass.
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, _, "v1"))
+      .WillOnce(Return(absl::InvalidArgumentError("a: removal failed")));
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, _, "v1"))
+      .WillOnce(Throw(EnvoyException("b: addition failed")));
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, _, "v1")).WillOnce(Return(absl::OkStatus()));
+  expectRejected(callbacks_a_, "a: removal failed");
+  expectRejected(callbacks_b_, "b: addition failed");
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(eds_resources_cache_, setResource(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(doDeltaUpdate(watch_map_, added, {"a"}, "v1"), WatchUpdateException,
+                            "a: removal failed, b: addition failed");
+}
+
+TEST_F(WatchUpdateErrorTest, DeltaWildcardEmptyUpdateErrorDoesNotBlockOtherWatches) {
+  watch_map_.updateWatchInterest(watch_a_, {});
+  watch_map_.updateWatchInterest(watch_b_, {});
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, _, "v1"))
+      .WillOnce(Return(absl::InvalidArgumentError("a is bad")));
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, _, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, _, _)).Times(0);
+  expectRejected(callbacks_a_, "a is bad");
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(doDeltaUpdate(watch_map_, {}, {}, "v1"), WatchUpdateException,
+                            "a is bad");
+}
+
+TEST_F(WatchUpdateErrorTest, DeltaFailFastWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.xds_continue_on_watch_update_error", "false"}});
+  int updates = 0;
+  const auto fail = [&updates](const std::vector<DecodedResourceRef>&,
+                               const Protobuf::RepeatedPtrField<std::string>&, const std::string&) {
+    ++updates;
+    return absl::InvalidArgumentError("bad");
+  };
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, _, "v1")).Times(AtMost(1)).WillRepeatedly(fail);
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, _, "v1")).Times(AtMost(1)).WillRepeatedly(fail);
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, _, "v1")).Times(AtMost(1)).WillRepeatedly(fail);
+  EXPECT_CALL(callbacks_a_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(doDeltaUpdate(watch_map_, resources_, {}, "v1"), EnvoyException, "bad");
+  EXPECT_EQ(1, updates);
+}
+
+TEST_F(WatchUpdateErrorTest, FailureNotificationsRunAfterAllWatchUpdates) {
+  int update_calls = 0;
+  int failed_at_update_count = -1;
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1")).WillOnce([&](const auto&, const auto&) {
+    ++update_calls;
+    return absl::InvalidArgumentError("a is bad");
+  });
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1")).WillOnce([&](const auto&, const auto&) {
+    ++update_calls;
+    return absl::OkStatus();
+  });
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).WillOnce([&](const auto&, const auto&) {
+    ++update_calls;
+    return absl::OkStatus();
+  });
+  EXPECT_CALL(callbacks_a_, onConfigUpdateFailed(ConfigUpdateFailureReason::UpdateRejected, _))
+      .WillOnce([&](ConfigUpdateFailureReason, const EnvoyException* e) {
+        ASSERT_NE(nullptr, e);
+        EXPECT_STREQ("a is bad", e->what());
+        failed_at_update_count = update_calls;
+      });
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
+                            "a is bad");
+  EXPECT_EQ(3, failed_at_update_count);
 }
 
 } // namespace
