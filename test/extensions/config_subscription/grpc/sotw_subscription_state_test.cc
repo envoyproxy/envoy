@@ -500,8 +500,7 @@ TEST_F(SotwSubscriptionStateTest, SkipsDecodeOfUnchangedResources) {
     for (const auto& name : names) {
       std::ignore = response.add_resources()->PackFrom(resource(name));
     }
-    EXPECT_CALL(callbacks_,
-                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version))
+    EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), version))
         .WillOnce([&seen, &version](const std::vector<DecodedResourcePtr>& resources,
                                     const std::string&) {
           for (const auto& r : resources) {
@@ -536,9 +535,9 @@ TEST_F(SotwSubscriptionStateTest, SkipsDecodeOfUnchangedResources) {
   deliver({"name1", "name2"}, "v4", seen);
   ASSERT_EQ(2, seen.size());
   EXPECT_EQ(first_name1, seen[0]);
-  EXPECT_EQ("name2", dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(
-                         *seen[1])
-                         .cluster_name());
+  EXPECT_EQ("name2",
+            dynamic_cast<const envoy::config::endpoint::v3::ClusterLoadAssignment&>(*seen[1])
+                .cluster_name());
 }
 
 // A response with a resource that fails to decode must not become the cache's reference.
@@ -553,8 +552,7 @@ TEST_F(SotwSubscriptionStateTest, SkipUnchangedDecodeFailureKeepsPreviousReferen
     response.set_nonce("n1");
     response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
     std::ignore = response.add_resources()->PackFrom(resource("name1"));
-    EXPECT_CALL(callbacks_,
-                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v1"))
+    EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v1"))
         .WillOnce([&](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
           name1_message = &resources[0]->resource();
         });
@@ -581,8 +579,7 @@ TEST_F(SotwSubscriptionStateTest, SkipUnchangedDecodeFailureKeepsPreviousReferen
     response.set_nonce("n3");
     response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
     std::ignore = response.add_resources()->PackFrom(resource("name1"));
-    EXPECT_CALL(callbacks_,
-                onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
+    EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), "v3"))
         .WillOnce([&](const std::vector<DecodedResourcePtr>& resources, const std::string&) {
           EXPECT_EQ(name1_message, &resources[0]->resource());
         });
