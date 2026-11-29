@@ -13,6 +13,7 @@
 #include "source/extensions/filters/http/composite/filter.h"
 
 #include "test/mocks/access_log/mocks.h"
+#include "test/mocks/buffer/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/server/factory_context.h"
@@ -20,6 +21,7 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 
 #include "gtest/gtest.h"
 
@@ -892,6 +894,291 @@ TEST_F(FilterTest, FilterChainStopsIterationOnDecode) {
   EXPECT_CALL(*filter1, onDestroy());
   EXPECT_CALL(*filter2, onDestroy());
   filter_.onDestroy();
+}
+
+// Delegates the stream to a filter chain of mock filters and records the callbacks the composite
+// filter hands to each of them, so that a test can resume iteration from a given filter.
+class FilterChainResumeTest : public FilterTest {
+public:
+  void delegateToFilterChain(size_t size) {
+    ON_CALL(decoder_callbacks_, filterConfigName())
+        .WillByDefault(testing::Return("rootFilterName"));
+    ON_CALL(decoder_callbacks_.stream_info_, filterState())
+        .WillByDefault(testing::ReturnRef(filter_state_));
+    ON_CALL(decoder_callbacks_, modifyDecodingBuffer(_))
+        .WillByDefault([this](std::function<void(Buffer::Instance&)> callback) {
+          callback(*decoder_callbacks_.buffer_);
+        });
+    ON_CALL(encoder_callbacks_, modifyEncodingBuffer(_))
+        .WillByDefault([this](std::function<void(Buffer::Instance&)> callback) {
+          callback(*encoder_callbacks_.buffer_);
+        });
+
+    FilterFactoryCbList filter_factories;
+    filters_.resize(size);
+    sub_decoder_callbacks_.resize(size);
+    sub_encoder_callbacks_.resize(size);
+    for (size_t i = 0; i < size; ++i) {
+      filters_[i] = std::make_shared<Http::MockStreamFilter>();
+      EXPECT_CALL(*filters_[i], setDecoderFilterCallbacks(_))
+          .WillOnce(SaveArgAddress(&sub_decoder_callbacks_[i]));
+      EXPECT_CALL(*filters_[i], setEncoderFilterCallbacks(_))
+          .WillOnce(SaveArgAddress(&sub_encoder_callbacks_[i]));
+      filter_factories.push_back([filter = filters_[i]](Http::FilterChainFactoryCallbacks& cb) {
+        cb.addStreamFilter(filter);
+      });
+    }
+    EXPECT_CALL(success_counter_, inc());
+
+    ExecuteFilterAction action(std::move(filter_factories), "filter_chain", std::nullopt,
+                               context_.runtime_loader_);
+    filter_.onMatchCallback(action);
+  }
+
+  void TearDown() override {
+    for (auto& filter : filters_) {
+      EXPECT_CALL(*filter, onDestroy());
+    }
+    filter_.onDestroy();
+  }
+
+  StreamInfo::FilterStateSharedPtr filter_state_{
+      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::Connection)};
+  std::vector<std::shared_ptr<Http::MockStreamFilter>> filters_;
+  std::vector<Http::StreamDecoderFilterCallbacks*> sub_decoder_callbacks_;
+  std::vector<Http::StreamEncoderFilterCallbacks*> sub_encoder_callbacks_;
+};
+
+// A filter that stops iteration on the request headers and later calls continueDecoding() hands
+// the headers to the next filter in the chain, and the filter manager only continues past the
+// composite filter once the whole chain has let the headers through.
+TEST_F(FilterChainResumeTest, ContinueDecodingResumesRemainingFilters) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(HeaderMapEqualRef(&default_request_headers_), true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, _)).Times(0);
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, true));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[1], decodeHeaders(HeaderMapEqualRef(&default_request_headers_), true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// The filter manager is not resumed while a later filter in the chain still holds the stream, and
+// a continueDecoding() from a filter that did not stop iteration does not bypass that filter.
+TEST_F(FilterChainResumeTest, ContinueDecodingWaitsForEveryStoppedFilter) {
+  delegateToFilterChain(3);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, true));
+
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*filters_[2], decodeHeaders(_, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  sub_decoder_callbacks_[0]->continueDecoding();
+  sub_decoder_callbacks_[0]->continueDecoding();
+  sub_decoder_callbacks_[2]->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[2], decodeHeaders(_, true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[1]->continueDecoding();
+}
+
+// A resumed filter that sends a local reply keeps the filter manager stopped.
+TEST_F(FilterChainResumeTest, LocalReplyFromResumedFilterKeepsChainStopped) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, true));
+
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, true)).WillOnce([this](Http::RequestHeaderMap&, bool) {
+    sub_decoder_callbacks_[1]->sendLocalReply(Http::Code::Forbidden, "", nullptr, std::nullopt, "");
+    return Http::FilterHeadersStatus::StopIteration;
+  });
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::Forbidden, _, _, _, _));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// The body buffered while a filter held the request is handed to the rest of the chain, after the
+// headers, when that filter resumes.
+TEST_F(FilterChainResumeTest, ContinueDecodingResumesBufferedBody) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, false));
+
+  EXPECT_CALL(*filters_[0], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*filters_[1], decodeData(_, _)).Times(0);
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_.decodeData(body, true));
+  // The filter manager buffers the body for the composite filter.
+  decoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>();
+  decoder_callbacks_.buffer_->move(body);
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// A filter that stops all iteration on the headers does not see the body until it resumes, and the
+// body is buffered by the filter manager in the meantime.
+TEST_F(FilterChainResumeTest, StopAllIterationHoldsBodyUntilFilterResumes) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopAllIterationAndWatermark));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, false));
+
+  EXPECT_CALL(*filters_[0], decodeData(_, _)).Times(0);
+  EXPECT_CALL(*filters_[1], decodeData(_, _)).Times(0);
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_.decodeData(body, true));
+  decoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>();
+  decoder_callbacks_.buffer_->move(body);
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[0], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// Returning Continue from decodeData() resumes a filter that stopped on the headers, as it does in
+// the filter manager, so the rest of the chain sees the headers before the body.
+TEST_F(FilterChainResumeTest, ContinueFromDecodeDataResumesRemainingFilters) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, false));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[0], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.decodeData(body, true));
+}
+
+TEST_F(FilterChainResumeTest, ContinueDecodingResumesTrailers) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue,
+            filter_.decodeHeaders(default_request_headers_, false));
+
+  EXPECT_CALL(*filters_[0], decodeTrailers(HeaderMapEqualRef(&default_request_trailers_)))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::StopIteration));
+  EXPECT_CALL(*filters_[1], decodeTrailers(_)).Times(0);
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            filter_.decodeTrailers(default_request_trailers_));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[1], decodeTrailers(HeaderMapEqualRef(&default_request_trailers_)))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// Encoding runs the chain in reverse, so the filter that resumes is the last one in the chain and
+// the response headers go on to the filters before it.
+TEST_F(FilterChainResumeTest, ContinueEncodingResumesRemainingFilters) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[1], encodeHeaders(HeaderMapEqualRef(&default_response_headers_), true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*filters_[0], encodeHeaders(_, _)).Times(0);
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.encodeHeaders(default_response_headers_, true));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[0], encodeHeaders(HeaderMapEqualRef(&default_response_headers_), true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  sub_encoder_callbacks_[1]->continueEncoding();
+}
+
+TEST_F(FilterChainResumeTest, ContinueEncodingResumesBufferedBody) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[1], encodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.encodeHeaders(default_response_headers_, false));
+
+  EXPECT_CALL(*filters_[1], encodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*filters_[0], encodeData(_, _)).Times(0);
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_.encodeData(body, true));
+  encoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>();
+  encoder_callbacks_.buffer_->move(body);
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[0], encodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[0], encodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  sub_encoder_callbacks_[1]->continueEncoding();
+}
+
+// Every other callback reaches the composite filter's own callbacks.
+TEST_F(FilterChainResumeTest, SubFilterCallbacksForwardToCompositeCallbacks) {
+  delegateToFilterChain(1);
+
+  EXPECT_EQ(&decoder_callbacks_.streamInfo(), &sub_decoder_callbacks_[0]->streamInfo());
+  EXPECT_EQ(&encoder_callbacks_.streamInfo(), &sub_encoder_callbacks_[0]->streamInfo());
+  EXPECT_EQ(&decoder_callbacks_.dispatcher(), &sub_decoder_callbacks_[0]->dispatcher());
+  EXPECT_CALL(decoder_callbacks_, addDecodedTrailers())
+      .WillOnce(testing::ReturnRef(default_request_trailers_));
+  EXPECT_EQ(&default_request_trailers_, &sub_decoder_callbacks_[0]->addDecodedTrailers());
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers())
+      .WillOnce(testing::ReturnRef(default_response_trailers_));
+  EXPECT_EQ(&default_response_trailers_, &sub_encoder_callbacks_[0]->addEncodedTrailers());
+}
+
+TEST_F(FilterChainResumeTest, RuntimeGuardDisabledHandsCompositeCallbacksToChain) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.composite_filter_chain_resume_iteration", "false"}});
+  delegateToFilterChain(2);
+
+  EXPECT_EQ(&decoder_callbacks_, sub_decoder_callbacks_[0]);
+  EXPECT_EQ(&encoder_callbacks_, sub_encoder_callbacks_[1]);
 }
 
 // Test that filter chain properly handles mixed filter types i.e. decoder and encoder filters.
