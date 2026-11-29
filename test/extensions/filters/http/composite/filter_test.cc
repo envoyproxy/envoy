@@ -5,6 +5,7 @@
 #include "envoy/server/filter_config.h"
 
 #include "source/common/common/cleanup.h"
+#include "source/common/http/header_map_impl.h"
 #include "source/common/http/matching/data_impl.h"
 #include "source/common/matcher/matcher.h"
 #include "source/extensions/filters/http/common/factory_base.h"
@@ -1156,21 +1157,161 @@ TEST_F(FilterChainResumeTest, ContinueEncodingResumesBufferedBody) {
   sub_encoder_callbacks_[1]->continueEncoding();
 }
 
-// Every other callback reaches the composite filter's own callbacks.
-TEST_F(FilterChainResumeTest, SubFilterCallbacksForwardToCompositeCallbacks) {
-  delegateToFilterChain(1);
-
-  EXPECT_EQ(&decoder_callbacks_.streamInfo(), &sub_decoder_callbacks_[0]->streamInfo());
-  EXPECT_EQ(&encoder_callbacks_.streamInfo(), &sub_encoder_callbacks_[0]->streamInfo());
-  EXPECT_EQ(&decoder_callbacks_.dispatcher(), &sub_decoder_callbacks_[0]->dispatcher());
-  EXPECT_CALL(decoder_callbacks_, addDecodedTrailers())
-      .WillOnce(testing::ReturnRef(default_request_trailers_));
-  EXPECT_EQ(&default_request_trailers_, &sub_decoder_callbacks_[0]->addDecodedTrailers());
-  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers())
-      .WillOnce(testing::ReturnRef(default_response_trailers_));
-  EXPECT_EQ(&default_response_trailers_, &sub_encoder_callbacks_[0]->addEncodedTrailers());
+// Calls every Http::StreamFilterCallbacks method on `callbacks` and expects each to reach `parent`.
+template <class MockCallbacks>
+void expectStreamFilterCallbacksForwarded(MockCallbacks& parent,
+                                          Http::StreamFilterCallbacks& callbacks) {
+  EXPECT_CALL(parent, connection());
+  callbacks.connection();
+  EXPECT_EQ(&parent.dispatcher_, &callbacks.dispatcher());
+  EXPECT_CALL(parent, resetStream(Http::StreamResetReason::LocalReset, "reason"));
+  callbacks.resetStream(Http::StreamResetReason::LocalReset, "reason");
+  EXPECT_EQ(parent.route_.get(), callbacks.route().ptr());
+  EXPECT_EQ(parent.route_, callbacks.routeSharedPtr());
+  EXPECT_EQ(parent.cluster_info_.get(), callbacks.clusterInfo().ptr());
+  EXPECT_EQ(parent.cluster_info_, callbacks.clusterInfoSharedPtr());
+  EXPECT_CALL(parent, streamId()).WillOnce(testing::Return(42));
+  EXPECT_EQ(42, callbacks.streamId());
+  EXPECT_EQ(&parent.stream_info_, &callbacks.streamInfo());
+  EXPECT_EQ(&parent.active_span_, &callbacks.activeSpan());
+  EXPECT_EQ(&parent.tracing_config_, callbacks.tracingConfig().ptr());
+  EXPECT_EQ(&parent.scope_, &callbacks.scope());
+  ScopeTrackedObjectStack tracked_object_stack;
+  EXPECT_CALL(parent, restoreContextOnContinue(testing::Ref(tracked_object_stack)));
+  callbacks.restoreContextOnContinue(tracked_object_stack);
+  EXPECT_CALL(parent, resetIdleTimer());
+  callbacks.resetIdleTimer();
+  EXPECT_CALL(parent, mostSpecificPerFilterConfig()).WillOnce(testing::Return(nullptr));
+  EXPECT_EQ(nullptr, callbacks.mostSpecificPerFilterConfig());
+  EXPECT_CALL(parent, perFilterConfigs());
+  callbacks.perFilterConfigs();
+  EXPECT_CALL(parent, http1StreamEncoderOptions());
+  callbacks.http1StreamEncoderOptions();
+  EXPECT_CALL(parent, upstreamCallbacks());
+  callbacks.upstreamCallbacks();
+  EXPECT_EQ(&parent.downstream_callbacks_, callbacks.downstreamCallbacks().ptr());
+  EXPECT_CALL(parent, filterConfigName()).WillOnce(testing::Return("rootFilterName"));
+  EXPECT_EQ("rootFilterName", callbacks.filterConfigName());
+  EXPECT_CALL(parent, requestHeaders());
+  callbacks.requestHeaders();
+  EXPECT_CALL(parent, requestTrailers());
+  callbacks.requestTrailers();
+  EXPECT_CALL(parent, informationalHeaders());
+  callbacks.informationalHeaders();
+  EXPECT_CALL(parent, responseHeaders());
+  callbacks.responseHeaders();
+  EXPECT_CALL(parent, responseTrailers());
+  callbacks.responseTrailers();
+  EXPECT_CALL(parent, setBufferLimit(1024));
+  callbacks.setBufferLimit(1024);
+  EXPECT_CALL(parent, bufferLimit()).WillOnce(testing::Return(1024));
+  EXPECT_EQ(1024, callbacks.bufferLimit());
 }
 
+// Every callback other than continueDecoding()/continueEncoding() reaches the composite filter's
+// own callbacks.
+TEST_F(FilterChainResumeTest, SubFilterCallbacksForwardToCompositeCallbacks) {
+  delegateToFilterChain(1);
+  Http::StreamDecoderFilterCallbacks& decoder = *sub_decoder_callbacks_[0];
+  Http::StreamEncoderFilterCallbacks& encoder = *sub_encoder_callbacks_[0];
+
+  expectStreamFilterCallbacksForwarded(decoder_callbacks_, decoder);
+  expectStreamFilterCallbacksForwarded(encoder_callbacks_, encoder);
+
+  Buffer::OwnedImpl data("data");
+  EXPECT_FALSE(decoder.webTransportSession().has_value());
+  EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillOnce(testing::Return(&data));
+  EXPECT_EQ(&data, decoder.decodingBuffer());
+  EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_)).WillOnce(testing::Return());
+  decoder.modifyDecodingBuffer([](Buffer::Instance&) {});
+  EXPECT_CALL(decoder_callbacks_, addDecodedData(testing::Ref(data), true));
+  decoder.addDecodedData(data, true);
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(testing::Ref(data), true));
+  decoder.injectDecodedDataToFilterChain(data, true);
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(true));
+  decoder.injectDecodedHeadersToFilterChain(true);
+  EXPECT_CALL(decoder_callbacks_, addDecodedTrailers())
+      .WillOnce(testing::ReturnRef(default_request_trailers_));
+  EXPECT_EQ(&default_request_trailers_, &decoder.addDecodedTrailers());
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::Forbidden, "body", _, _, "details"))
+      .WillOnce(testing::Return());
+  decoder.sendLocalReply(Http::Code::Forbidden, "body", nullptr, std::nullopt, "details");
+  EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(true));
+  decoder.sendGoAwayAndClose(true);
+  Http::MetadataMapVector metadata_map_vector;
+  EXPECT_CALL(decoder_callbacks_, addDecodedMetadata())
+      .WillOnce(testing::ReturnRef(metadata_map_vector));
+  EXPECT_EQ(&metadata_map_vector, &decoder.addDecodedMetadata());
+  EXPECT_CALL(decoder_callbacks_, encode1xxHeaders_(_));
+  decoder.encode1xxHeaders(Http::ResponseHeaderMapImpl::create());
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true));
+  decoder.encodeHeaders(Http::ResponseHeaderMapImpl::create(), true, "details");
+  EXPECT_CALL(decoder_callbacks_, encodeData(testing::Ref(data), true));
+  decoder.encodeData(data, true);
+  EXPECT_CALL(decoder_callbacks_, encodeTrailers_(_));
+  decoder.encodeTrailers(Http::ResponseTrailerMapImpl::create());
+  EXPECT_CALL(decoder_callbacks_, encodeMetadata_(_));
+  decoder.encodeMetadata(std::make_unique<Http::MetadataMap>());
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterAboveWriteBufferHighWatermark());
+  decoder.onDecoderFilterAboveWriteBufferHighWatermark();
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark());
+  decoder.onDecoderFilterBelowWriteBufferLowWatermark();
+  testing::NiceMock<Http::MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_,
+              addDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  decoder.addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(decoder_callbacks_,
+              removeDownstreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  decoder.removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  testing::NiceMock<Http::MockUpstreamWatermarkCallbacks> upstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_,
+              addUpstreamWatermarkCallbacks(testing::Ref(upstream_watermark_callbacks)));
+  decoder.addUpstreamWatermarkCallbacks(upstream_watermark_callbacks);
+  EXPECT_CALL(decoder_callbacks_,
+              removeUpstreamWatermarkCallbacks(testing::Ref(upstream_watermark_callbacks)));
+  decoder.removeUpstreamWatermarkCallbacks(upstream_watermark_callbacks);
+  EXPECT_CALL(decoder_callbacks_, account());
+  decoder.account();
+  EXPECT_CALL(decoder_callbacks_, recreateStream(nullptr)).WillOnce(testing::Return(true));
+  EXPECT_TRUE(decoder.recreateStream(nullptr));
+  auto socket_options = std::make_shared<Network::Socket::Options>();
+  EXPECT_CALL(decoder_callbacks_, addUpstreamSocketOptions(socket_options));
+  decoder.addUpstreamSocketOptions(socket_options);
+  EXPECT_CALL(decoder_callbacks_, getUpstreamSocketOptions())
+      .WillOnce(testing::Return(socket_options));
+  EXPECT_EQ(socket_options, decoder.getUpstreamSocketOptions());
+  EXPECT_CALL(decoder_callbacks_, setUpstreamOverrideHost(_));
+  decoder.setUpstreamOverrideHost({"10.0.0.1:80", true});
+  EXPECT_CALL(decoder_callbacks_, upstreamOverrideHost());
+  decoder.upstreamOverrideHost();
+  EXPECT_CALL(decoder_callbacks_, shouldLoadShed()).WillOnce(testing::Return(true));
+  EXPECT_TRUE(decoder.shouldLoadShed());
+
+  EXPECT_CALL(encoder_callbacks_, encodingBuffer()).WillOnce(testing::Return(&data));
+  EXPECT_EQ(&data, encoder.encodingBuffer());
+  EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_)).WillOnce(testing::Return());
+  encoder.modifyEncodingBuffer([](Buffer::Instance&) {});
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(testing::Ref(data), true));
+  encoder.addEncodedData(data, true);
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(testing::Ref(data), true));
+  encoder.injectEncodedDataToFilterChain(data, true);
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(true));
+  encoder.injectEncodedHeadersToFilterChain(true);
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers())
+      .WillOnce(testing::ReturnRef(default_response_trailers_));
+  EXPECT_EQ(&default_response_trailers_, &encoder.addEncodedTrailers());
+  EXPECT_CALL(encoder_callbacks_, addEncodedMetadata(_));
+  encoder.addEncodedMetadata(std::make_unique<Http::MetadataMap>());
+  EXPECT_CALL(encoder_callbacks_, sendLocalReply(Http::Code::Forbidden, "body", _, _, "details"));
+  encoder.sendLocalReply(Http::Code::Forbidden, "body", nullptr, std::nullopt, "details");
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark());
+  encoder.onEncoderFilterAboveWriteBufferHighWatermark();
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark());
+  encoder.onEncoderFilterBelowWriteBufferLowWatermark();
+}
+
+// With the runtime guard disabled, every filter in the chain is handed the composite filter's own
+// callbacks and the chain returns at the first filter that stops iteration.
 TEST_F(FilterChainResumeTest, RuntimeGuardDisabledHandsCompositeCallbacksToChain) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
@@ -1178,7 +1319,219 @@ TEST_F(FilterChainResumeTest, RuntimeGuardDisabledHandsCompositeCallbacksToChain
   delegateToFilterChain(2);
 
   EXPECT_EQ(&decoder_callbacks_, sub_decoder_callbacks_[0]);
+  EXPECT_EQ(&decoder_callbacks_, sub_decoder_callbacks_[1]);
+  EXPECT_EQ(&encoder_callbacks_, sub_encoder_callbacks_[0]);
   EXPECT_EQ(&encoder_callbacks_, sub_encoder_callbacks_[1]);
+
+  Buffer::OwnedImpl data("data");
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+        .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+        .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(*filters_[0], decodeData(_, false))
+        .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+    EXPECT_CALL(*filters_[1], decodeData(_, false))
+        .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+    EXPECT_CALL(*filters_[0], decodeTrailers(_))
+        .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+    EXPECT_CALL(*filters_[1], decodeTrailers(_))
+        .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+    EXPECT_CALL(*filters_[1], encodeHeaders(_, false))
+        .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(*filters_[0], encodeHeaders(_, false))
+        .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(*filters_[1], encodeData(_, false))
+        .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+    EXPECT_CALL(*filters_[0], encodeData(_, false))
+        .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+    EXPECT_CALL(*filters_[1], encodeTrailers(_))
+        .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+    EXPECT_CALL(*filters_[0], encodeTrailers(_))
+        .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  }
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue,
+            filter_.decodeHeaders(default_request_headers_, false));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.decodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue,
+            filter_.decodeTrailers(default_request_trailers_));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue,
+            filter_.encodeHeaders(default_response_headers_, false));
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.encodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue,
+            filter_.encodeTrailers(default_response_trailers_));
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopAllIterationAndBuffer));
+  EXPECT_CALL(*filters_[0], decodeData(_, false))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*filters_[0], decodeTrailers(_))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::StopIteration));
+  EXPECT_CALL(*filters_[1], encodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*filters_[1], encodeData(_, false))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationNoBuffer));
+  EXPECT_CALL(*filters_[1], encodeTrailers(_))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndBuffer,
+            filter_.decodeHeaders(default_request_headers_, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_.decodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            filter_.decodeTrailers(default_request_trailers_));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.encodeHeaders(default_response_headers_, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_.encodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            filter_.encodeTrailers(default_response_trailers_));
+}
+
+// A filter that continues without ending the stream on header-only headers turns them into headers
+// and body for the rest of the chain and for the filter manager.
+TEST_F(FilterChainResumeTest, ContinueAndDontEndStreamIsPassedOn) {
+  delegateToFilterChain(2);
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, true))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::ContinueAndDontEndStream));
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_EQ(Http::FilterHeadersStatus::ContinueAndDontEndStream,
+            filter_.decodeHeaders(default_request_headers_, true));
+}
+
+// A filter that stopped all iteration with StopAllIterationAndBuffer sees neither the body nor the
+// trailers until it resumes, and then gets both before the filters after it do.
+TEST_F(FilterChainResumeTest, StopAllIterationHoldsBodyAndTrailersUntilFilterResumes) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopAllIterationAndBuffer));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, false));
+
+  EXPECT_CALL(*filters_[0], decodeData(_, _)).Times(0);
+  EXPECT_CALL(*filters_[0], decodeTrailers(_)).Times(0);
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_.decodeData(body, false));
+  decoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>();
+  decoder_callbacks_.buffer_->move(body);
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            filter_.decodeTrailers(default_request_trailers_));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[0], decodeData(BufferString("body"), false))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeData(BufferString("body"), false))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(*filters_[0], decodeTrailers(HeaderMapEqualRef(&default_request_trailers_)))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeTrailers(HeaderMapEqualRef(&default_request_trailers_)))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// A filter that consumes the body it stopped on leaves nothing for the rest of the chain.
+TEST_F(FilterChainResumeTest, ContinueDecodingAfterStopIterationNoBuffer) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeData(_, true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationNoBuffer));
+  EXPECT_CALL(*filters_[1], decodeData(_, _)).Times(0);
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_.decodeData(body, true));
+
+  EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// When the filter manager has no buffered body for the chain, a resumed filter has none to hand on.
+TEST_F(FilterChainResumeTest, ContinueDecodingWithoutBufferedBody) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeData(_, true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationAndBuffer));
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_.decodeData(body, true));
+
+  EXPECT_CALL(*filters_[1], decodeData(_, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  sub_decoder_callbacks_[0]->continueDecoding();
+}
+
+// When the filter manager hands its buffered body to the chain again from its start, the chain does
+// not also hand it on as body held back by the filter that buffered it.
+TEST_F(FilterChainResumeTest, BufferedBodyHandedToChainAgainIsNotRepeated) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::StopIterationAndBuffer))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  decoder_callbacks_.buffer_ = std::make_unique<Buffer::OwnedImpl>("body");
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndBuffer, filter_.decodeData(body, true));
+
+  EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_)).Times(0);
+  EXPECT_CALL(*filters_[1], decodeData(BufferString("body"), true))
+      .WillOnce(testing::Return(Http::FilterDataStatus::Continue));
+  EXPECT_EQ(Http::FilterDataStatus::Continue,
+            filter_.decodeData(*decoder_callbacks_.buffer_, true));
+}
+
+// Returning Continue from decodeTrailers() resumes a filter that stopped on the headers.
+TEST_F(FilterChainResumeTest, ContinueFromDecodeTrailersResumesRemainingFilters) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[0], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_.decodeHeaders(default_request_headers_, false));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[0], decodeTrailers(_))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeHeaders(_, false))
+      .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filters_[1], decodeTrailers(_))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue,
+            filter_.decodeTrailers(default_request_trailers_));
+}
+
+TEST_F(FilterChainResumeTest, ContinueEncodingResumesTrailers) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[1], encodeTrailers(HeaderMapEqualRef(&default_response_trailers_)))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::StopIteration));
+  EXPECT_CALL(*filters_[0], encodeTrailers(_)).Times(0);
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            filter_.encodeTrailers(default_response_trailers_));
+
+  testing::InSequence seq;
+  EXPECT_CALL(*filters_[0], encodeTrailers(HeaderMapEqualRef(&default_response_trailers_)))
+      .WillOnce(testing::Return(Http::FilterTrailersStatus::Continue));
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  sub_encoder_callbacks_[1]->continueEncoding();
+}
+
+// The chain does not hold back 1xx headers itself, so a filter that stopped them resumes the filter
+// manager directly.
+TEST_F(FilterChainResumeTest, ContinueEncodingAfterStopping1xxHeaders) {
+  delegateToFilterChain(2);
+
+  EXPECT_CALL(*filters_[1], encode1xxHeaders(_))
+      .WillOnce(testing::Return(Http::Filter1xxHeadersStatus::StopIteration));
+  EXPECT_EQ(Http::Filter1xxHeadersStatus::StopIteration,
+            filter_.encode1xxHeaders(default_response_headers_));
+
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  sub_encoder_callbacks_[1]->continueEncoding();
 }
 
 // Test that filter chain properly handles mixed filter types i.e. decoder and encoder filters.
