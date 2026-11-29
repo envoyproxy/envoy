@@ -82,18 +82,11 @@ Notice that *B*, the buffer value added to the minRTT, allows for normal varianc
 latencies by requiring the sampled latencies the exceed the minRTT by some configurable threshold
 before decreasing the gradient value.
 
-The buffer is the larger of a percentage of the baseline and the optional absolute
-``min_latency_delta`` in the :ref:`minRTT calculation parameters
-<envoy_v3_api_msg_extensions.filters.http.adaptive_concurrency.v3.GradientControllerConfig.MinimumRTTCalculationParams>`:
+The buffer will be a percentage of the measured minRTT value whose value is modified via the buffer field in the :ref:`minRTT calculation parameters <envoy_v3_api_msg_extensions.filters.http.adaptive_concurrency.v3.GradientControllerConfig.MinimumRTTCalculationParams>`. The buffer is calculated as follows:
 
 .. math::
 
-    B = \max(minRTT * buffer_{pct}, min\_latency\_delta)
-
-The buffers are not added together. For example, a 4ms baseline with a 100% relative buffer and a
-20ms absolute buffer allows a 24ms buffered baseline, not 28ms. This can tolerate ordinary
-network or scheduling noise on low-latency services without requiring an extremely large relative
-buffer. Unset or zero preserves the percentage-only behavior.
+    B = minRTT * buffer_{pct}
 
 The gradient value is then used to update the concurrency limit via:
 
@@ -136,7 +129,7 @@ The limit update adapts the stabilizing mechanisms from
 * After warmup, when the baseline exceeds twice the sample, reduce it by an additional 5% per
   nonempty window so that a prolonged slowdown does not leave the baseline inflated for several
   half-lives after recovery.
-* Add the larger of the relative and absolute buffers to the baseline and divide by the sample
+* Add the relative buffer to the baseline and divide by the sample
   RTT. Clamp this gradient to [0.5, 1.0].
 * If the highest in-flight count observed at a sampled completion is below half the estimated
   limit, leave the limit unchanged: there is not enough demand to size it.
@@ -208,7 +201,6 @@ To use the EWMA controller instead, replace the ``gradient_controller_config`` b
     initial_concurrency: 200
     max_concurrency_limit: 200
     buffer: {value: 50}
-    min_latency_delta: 0.020s
 
 An empty ``ewma_controller_config: {}`` also selects this controller with all defaults. Existing
 gradient configurations do not opt in. The gradient controller's probe settings and runtime keys

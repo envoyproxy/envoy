@@ -183,18 +183,6 @@ TEST_F(EwmaControllerTest, HalfUtilizationBoundaryAndSmoothedDecrease) {
   EXPECT_EQ(90, controller_->concurrencyLimit());
 }
 
-TEST_F(EwmaControllerTest, AbsoluteAndRelativeBufferDoNotStack) {
-  start("buffer: {value: 100}\nmin_latency_delta: 0.020s\nwarmup_windows: 1\n"
-        "initial_concurrency: 100\nhalf_life: 3600s");
-  record(4ms, 100);
-  tick();
-  record(30ms, 100);
-  tick();
-  // (4 + max(4, 20)) / 30, not (4 + 4 + 20) / 30.
-  EXPECT_NEAR(800, gauge("gradient"), 25);
-  EXPECT_NEAR(96.8, controller_->concurrencyLimit(), 2);
-}
-
 TEST_F(EwmaControllerTest, FastBaselineRecoveryAfterTwentyMinuteBrownout) {
   start("concurrency_update_interval: 5s\nhalf_life: 300s\nwarmup_windows: 1");
   record(10ms);
@@ -227,8 +215,7 @@ TEST_F(EwmaControllerTest, RejectsInconsistentOrInvalidParameters) {
   }
   for (const std::string yaml :
        {"concurrency_update_interval: 0.0001s", "half_life: 0s", "warmup_windows: 0",
-        "initial_concurrency: 0", "min_latency_delta: -0.001s",
-        "sample_aggregate_percentile: {value: 101}"}) {
+        "initial_concurrency: 0", "sample_aggregate_percentile: {value: 101}"}) {
     EwmaController::Config proto;
     EXPECT_THROW(TestUtility::loadFromYamlAndValidate(yaml, proto), ProtoValidationException);
   }

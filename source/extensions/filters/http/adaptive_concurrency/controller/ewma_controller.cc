@@ -43,8 +43,6 @@ EwmaController::EwmaController(const Config& config, Event::Dispatcher& dispatch
       percentile_(PROTOBUF_PERCENT_TO_DOUBLE_OR_DEFAULT(config, sample_aggregate_percentile, 50) /
                   100.0),
       relative_buffer_(PROTOBUF_PERCENT_TO_DOUBLE_OR_DEFAULT(config, buffer, 25) / 100.0),
-      absolute_buffer_us_(
-          Protobuf::util::TimeUtil::DurationToMicroseconds(config.min_latency_delta())),
       minimum_(minimum), maximum_(maximum), limit_(initial), samples_(hist_fast_alloc(), hist_free),
       window_start_(time_source.monotonicTime()), estimated_limit_(initial),
       timer_(dispatcher.createTimer([this]() {
@@ -113,7 +111,7 @@ void EwmaController::updateWindow() {
   }
   stats_.baseline_rtt_msecs_.set(baseline_us_ / 1000.0);
   stats_.sample_rtt_msecs_.set(sample / 1000.0);
-  const double buffer = std::max(baseline_us_ * relative_buffer_, absolute_buffer_us_);
+  const double buffer = baseline_us_ * relative_buffer_;
   const double gradient = std::clamp((baseline_us_ + buffer) / sample, 0.5, 1.0);
   stats_.gradient_.set(gradient * 1000);
 

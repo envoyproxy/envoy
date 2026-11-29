@@ -59,7 +59,6 @@ private:
   const uint32_t warmup_windows_;
   const double percentile_;
   const double relative_buffer_;
-  const double absolute_buffer_us_;
   const uint32_t minimum_;
   const uint32_t maximum_;
   std::atomic<uint32_t> limit_;
