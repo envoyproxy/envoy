@@ -4,6 +4,7 @@
 #include "envoy/stats/stats.h"
 
 #include "source/common/memory/stats.h"
+#include "source/common/network/drain_close_util.h"
 #include "source/common/network/utility.h"
 #include "source/common/stats/stat_merger.h"
 #include "source/common/stats/symbol_table.h"
@@ -302,7 +303,7 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
       return;
     }
   }
-  stats->set_ready_to_terminate(true);
+  stats->set_ready_to_terminate(!Network::UpstreamFlushTracker::hasPendingFlushes());
 }
 
 void HotRestartingParent::Internal::recordDynamics(HotRestartMessage::Reply::Stats* stats,

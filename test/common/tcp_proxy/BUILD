@@ -92,6 +92,7 @@ envoy_cc_test(
     shard_count = 5,
     deps = [
         ":tcp_proxy_test_base",
+        "//source/common/network:drain_close_util_lib",
         "//source/common/router:string_accessor_lib",
         "//test/mocks/server:factory_context_mocks",
         "@envoy_api//envoy/config/accesslog/v3:pkg_cc_proto",

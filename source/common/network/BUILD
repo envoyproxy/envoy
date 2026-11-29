@@ -200,6 +200,7 @@ envoy_cc_library(
         "//envoy/network:listener_interface",
         "//envoy/server:factory_context_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:non_copyable",
         "@envoy_api//envoy/config/listener/v3:pkg_cc_proto",
     ],
 )

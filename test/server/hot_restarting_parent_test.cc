@@ -4,6 +4,7 @@
 
 #include "source/common/common/basic_resource_impl.h"
 #include "source/common/network/address_impl.h"
+#include "source/common/network/drain_close_util.h"
 #include "source/common/stats/allocator_impl.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
@@ -627,6 +628,20 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForPendingConnections) {
   connections_.inc();
   EXPECT_FALSE(readyToTerminate());
   connections_.dec();
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForAllUpstreamFlushes) {
+  hot_restarting_parent_.drainListeners();
+  {
+    Network::UpstreamFlushTracker first;
+    EXPECT_FALSE(readyToTerminate());
+    {
+      Network::UpstreamFlushTracker second;
+      EXPECT_FALSE(readyToTerminate());
+    }
+    EXPECT_FALSE(readyToTerminate());
+  }
   EXPECT_TRUE(readyToTerminate());
 }
 

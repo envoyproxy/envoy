@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 
 #include "envoy/config/listener/v3/listener.pb.h"
@@ -8,8 +10,23 @@
 #include "envoy/network/drain_decision.h"
 #include "envoy/server/factory_context.h"
 
+#include "source/common/common/non_copyable.h"
+
 namespace Envoy {
 namespace Network {
+
+// Upstream flushes can outlive their downstream connections and listener configurations.
+// Keep process-wide drain accounting independent of stats filtering.
+class UpstreamFlushTracker : NonCopyable {
+public:
+  UpstreamFlushTracker() { ++pending_flushes_; }
+  ~UpstreamFlushTracker() { --pending_flushes_; }
+
+  static bool hasPendingFlushes() { return pending_flushes_.load() != 0; }
+
+private:
+  static std::atomic<uint64_t> pending_flushes_;
+};
 
 /**
  * @param connection supplies the connection whose owning listener is queried.
