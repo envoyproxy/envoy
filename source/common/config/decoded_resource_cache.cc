@@ -46,7 +46,8 @@ DecodedResourceCache::decode(OpaqueResourceDecoder& resource_decoder, const Prot
     // The decoded message lives on this update's arena; keep a heap copy for later updates.
     auto entry = std::make_shared<Entry>();
     entry->message.reset(impl->resource().New());
-    entry->message->CopyFrom(impl->resource());
+    // CopyFrom() is not available on MessageLite in lite proto builds.
+    entry->message->CheckTypeAndMergeFrom(impl->resource());
     entry->name = impl->name();
     entry->aliases = impl->aliases();
     if (resource.Is<envoy::service::discovery::v3::Resource>()) {
