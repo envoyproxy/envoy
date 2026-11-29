@@ -11,6 +11,7 @@
 #include "test/server/hot_restart_udp_forwarding_test_helper.h"
 #include "test/server/utility.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
 #include "gtest/gtest.h"
@@ -156,6 +157,54 @@ public:
   virtual bool hotRestartIsSkipped() const { return false; }
   virtual bool skipParentStats() const { return false; }
 };
+
+TEST_F(HotRestartingChildTest, TerminatesDrainedParentAfterMergingStats) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  Stats::TestUtil::TestStore store;
+  HotRestartMessage::Reply::Stats stats;
+  stats.set_ready_to_terminate(true);
+  (*stats.mutable_counter_deltas())["parent.counter"] = 7;
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
+    EXPECT_EQ(FakeHotRestartingParent::requestCase(msg), HotRestartMessage::Request::kTerminate);
+    return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
+  });
+
+  hot_restarting_child_->mergeParentStats(store, stats);
+
+  EXPECT_EQ(store.counter("parent.counter").value(), 7);
+  EXPECT_TRUE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  EXPECT_EQ(hot_restarting_child_->getParentStats(), nullptr);
+  hot_restarting_child_->sendParentTerminateRequest();
+}
+
+TEST_F(HotRestartingChildTest, KeepsParentWhenEarlyTerminationIsDisabled) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues(
+      {{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "false"}});
+  Stats::TestUtil::TestStore store;
+  HotRestartMessage::Reply::Stats stats;
+  stats.set_ready_to_terminate(true);
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
+
+  hot_restarting_child_->mergeParentStats(store, stats);
+
+  EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  hot_restarting_child_.reset();
+}
+
+TEST_F(HotRestartingChildTest, KeepsParentWithoutReadinessAcknowledgement) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  Stats::TestUtil::TestStore store;
+  HotRestartMessage::Reply::Stats stats;
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
+
+  hot_restarting_child_->mergeParentStats(store, stats);
+
+  EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  hot_restarting_child_.reset();
+}
 
 class HotRestartingChildWithSkipTest : public HotRestartingChildTest {
 public:

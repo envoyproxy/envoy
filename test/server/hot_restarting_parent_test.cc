@@ -2,6 +2,7 @@
 
 #include "envoy/config/metrics/v3/stats.pb.h"
 
+#include "source/common/common/basic_resource_impl.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/stats/allocator_impl.h"
 #include "source/common/stats/tag_producer_impl.h"
@@ -570,6 +571,98 @@ MATCHER_P(UdpPacketHandlerPtrIs, expected_handler, "") {
 TEST_F(HotRestartingParentTest, DrainListeners) {
   EXPECT_CALL(server_, drainListeners(UdpPacketHandlerPtrIs(&hot_restarting_parent_)));
   hot_restarting_parent_.drainListeners();
+}
+
+class HotRestartingParentReadinessTest : public HotRestartingParentTest {
+public:
+  HotRestartingParentReadinessTest() {
+    ON_CALL(server_.listener_manager_, listeners(ListenerManager::ListenerState::ALL))
+        .WillByDefault(Return(
+            std::vector<std::reference_wrapper<Network::ListenerConfig>>{std::ref(listener_)}));
+    ON_CALL(server_.options_, concurrency()).WillByDefault(Return(1));
+    ON_CALL(listener_, openConnections()).WillByDefault(ReturnRef(connections_));
+    EXPECT_CALL(
+        *static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
+        getListenSocket(_))
+        .WillRepeatedly(Return(listener_.socket_));
+    ON_CALL(*static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_, isOpen())
+        .WillByDefault(Return(false));
+  }
+
+  bool readyToTerminate() {
+    HotRestartMessage::Reply::Stats stats;
+    hot_restarting_parent_.exportStatsToChild(&stats);
+    return stats.ready_to_terminate();
+  }
+
+  NiceMock<Network::MockListenerConfig> listener_;
+  BasicResourceLimitImpl connections_;
+};
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForDrainRequest) {
+  EXPECT_FALSE(readyToTerminate());
+  hot_restarting_parent_.drainListeners();
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForActiveConnections) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(0));
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForAcceptorsToClose) {
+  hot_restarting_parent_.drainListeners();
+  auto& io_handle = *static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_;
+  ON_CALL(io_handle, isOpen()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(io_handle, isOpen()).WillByDefault(Return(false));
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForPendingConnections) {
+  hot_restarting_parent_.drainListeners();
+  connections_.inc();
+  EXPECT_FALSE(readyToTerminate());
+  connections_.dec();
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForWarmingListeners) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(server_.listener_manager_, listeners(ListenerManager::ListenerState::WARMING))
+      .WillByDefault(Return(
+          std::vector<std::reference_wrapper<Network::ListenerConfig>>{std::ref(listener_)}));
+  EXPECT_FALSE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, KeepsUdpListenersOnShutdownTimeout) {
+  hot_restarting_parent_.drainListeners();
+  NiceMock<Network::MockUdpListenerConfig> udp_config;
+  ON_CALL(listener_, udpListenerConfig())
+      .WillByDefault(Return(Network::UdpListenerConfigOptRef{udp_config}));
+  EXPECT_FALSE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, KeepsRestoredDestinationHandoffOnShutdownTimeout) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(listener_, handOffRestoredDestinationConnections()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForEveryWorkerAcceptorToClose) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(server_.options_, concurrency()).WillByDefault(Return(2));
+  auto second_socket = std::make_shared<NiceMock<Network::MockListenSocket>>();
+  EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
+              getListenSocket(1))
+      .WillRepeatedly(Return(second_socket));
+  ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(false));
+  EXPECT_TRUE(readyToTerminate());
 }
 
 TEST_F(HotRestartingParentTest, UdpPacketIsForwarded) {

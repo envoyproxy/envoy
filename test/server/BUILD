@@ -262,6 +262,7 @@ envoy_cc_test(
         "//test/mocks/api:api_mocks",
         "//test/mocks/network:network_mocks",
         "//test/mocks/server:server_mocks",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:threadsafe_singleton_injector_lib",
     ],
 )
@@ -284,6 +285,7 @@ envoy_cc_test(
         ":hot_restart_udp_forwarding_test_helper",
         ":utility_lib",
         "//source/common/api:os_sys_calls_lib",
+        "//source/common/common:basic_resource_lib",
         "//source/common/stats:allocator_lib",
         "//source/common/stats:stats_lib",
         "//source/common/stats:tag_producer_lib",
