@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -3318,7 +3319,8 @@ public:
 
   ~MockTransportConnectionImplTest() override { connection_->close(ConnectionCloseType::NoFlush); }
 
-  void initializeConnection() {
+  void initializeConnection(IoHandlePtr io_handle = nullptr,
+                            Address::InstanceConstSharedPtr address = nullptr) {
     EXPECT_CALL(dispatcher_, isThreadSafe()).WillRepeatedly(Return(true));
     EXPECT_CALL(dispatcher_.buffer_factory_, createBuffer_(_, _, _))
         .WillRepeatedly([](absl::AnyInvocable<void()> below_low,
@@ -3328,17 +3330,19 @@ public:
                                              std::move(above_overflow));
         });
 
-    file_event_ = new NiceMock<Event::MockFileEvent>;
-    EXPECT_CALL(dispatcher_, createFileEvent_(0, _, _, _))
-        .WillOnce(DoAll(SaveArg<1>(&file_ready_cb_), Return(file_event_)));
+    if (io_handle == nullptr) {
+      file_event_ = new NiceMock<Event::MockFileEvent>;
+      EXPECT_CALL(dispatcher_, createFileEvent_(0, _, _, _))
+          .WillOnce(DoAll(SaveArg<1>(&file_ready_cb_), Return(file_event_)));
+      io_handle = std::make_unique<Network::Test::IoSocketHandlePlatformImpl>(0);
+    }
     transport_socket_ = new NiceMock<MockTransportSocket>;
     EXPECT_CALL(*transport_socket_, setTransportSocketCallbacks(_))
         .WillOnce([this](TransportSocketCallbacks& callbacks) {
           transport_socket_callbacks_ = &callbacks;
         });
-    IoHandlePtr io_handle = std::make_unique<Network::Test::IoSocketHandlePlatformImpl>(0);
     connection_ = std::make_unique<ConnectionImpl>(
-        dispatcher_, std::make_unique<ConnectionSocketImpl>(std::move(io_handle), nullptr, nullptr),
+        dispatcher_, std::make_unique<ConnectionSocketImpl>(std::move(io_handle), address, nullptr),
         TransportSocketPtr(transport_socket_), stream_info_, true);
     connection_->addConnectionCallbacks(callbacks_);
     // File events will trigger setTrackedObject on the dispatcher.
@@ -3363,6 +3367,212 @@ public:
   TransportSocketCallbacks* transport_socket_callbacks_;
   StreamInfo::StreamInfoImpl stream_info_;
 };
+
+class ConnectionResetDrainTest : public MockTransportConnectionImplTest {
+protected:
+  void SetUp() override {
+    auto handle = std::make_unique<StrictMock<MockIoHandle>>();
+    handle_ = handle.get();
+    EXPECT_CALL(*handle_, isOpen()).WillRepeatedly([open = open_] { return *open; });
+    EXPECT_CALL(*handle_, createFileEvent_(_, _, _, _)).WillOnce(SaveArg<1>(&file_ready_cb_));
+    initializeConnection(std::move(handle),
+                         Network::Test::getCanonicalLoopbackAddress(Address::IpVersion::v4));
+  }
+
+  void expectSendQueueSize(uint64_t bytes) {
+    EXPECT_CALL(*handle_, tcpSendQueueSize()).WillOnce(Return(bytes));
+  }
+
+  void expectReset() {
+    EXPECT_CALL(*transport_socket_, closeSocket(ConnectionEvent::LocalClose, true));
+    EXPECT_CALL(*handle_, setAbortiveClose());
+    EXPECT_CALL(*handle_, close()).WillOnce([open = open_] {
+      *open = false;
+      return Api::IoCallUint64Result{0, Api::IoError::none()};
+    });
+    EXPECT_CALL(callbacks_, onEvent(ConnectionEvent::LocalClose));
+  }
+
+  void queueOutput(bool end_stream = false) {
+    Buffer::OwnedImpl data("response");
+    EXPECT_CALL(*handle_, activateFileEvents(Event::FileReadyType::Write));
+    connection_->write(data, end_stream);
+    EXPECT_EQ(data.length(), 0);
+  }
+
+  const std::chrono::milliseconds timeout_{100};
+  std::shared_ptr<bool> open_{std::make_shared<bool>(true)};
+  MockIoHandle* handle_{};
+};
+
+TEST_F(ConnectionResetDrainTest, FlushesOutputAndWaitsForAcknowledgement) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  connection_->enableHalfClose(true);
+  queueOutput(true);
+
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(true));
+  expectSendQueueSize(0);
+  auto* deadline = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*deadline, enableTimer(timeout_, _));
+  EXPECT_CALL(*handle_, enableFileEvents(Event::FileReadyType::Read | Event::FileReadyType::Write));
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+  EXPECT_EQ(connection_->state(), Connection::State::Closing);
+
+  // Repeated flush requests cannot replace or extend the reset drain.
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+  connection_->close(ConnectionCloseType::FlushWrite);
+  Buffer::OwnedImpl extra_output("late data");
+  connection_->write(extra_output, false);
+  EXPECT_EQ(extra_output.length(), 0);
+
+  EXPECT_CALL(*transport_socket_, doRead(_)).Times(0);
+  EXPECT_CALL(*handle_, recv(_, _, 0)).WillOnce([] {
+    return Api::IoCallUint64Result{0, IoSocketError::getIoSocketEagainError()};
+  });
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
+  EXPECT_CALL(*handle_, recv(_, _, 0)).WillOnce([] {
+    return Api::IoCallUint64Result{0, IoSocketError::create(SOCKET_ERROR_INTR)};
+  });
+  EXPECT_CALL(*handle_, activateFileEvents(Event::FileReadyType::Read));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
+  EXPECT_CALL(*handle_, recv(_, _, 0)).WillOnce([] {
+    return Api::IoCallUint64Result{3, Api::IoError::none()};
+  });
+  EXPECT_CALL(*handle_, activateFileEvents(Event::FileReadyType::Read));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
+  EXPECT_CALL(*handle_, recv(_, _, 0)).WillOnce([] {
+    return Api::IoCallUint64Result{0, Api::IoError::none()};
+  });
+  EXPECT_CALL(*handle_, enableFileEvents(Event::FileReadyType::Write));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("response"), false))
+      .WillOnce(simulateSuccessfulWrite);
+  EXPECT_CALL(*handle_, enableFileEvents(0));
+  expectSendQueueSize(8);
+  auto* poll = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*poll, enableTimer(std::chrono::milliseconds(10), _));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_EQ(connection_->state(), Connection::State::Closing);
+
+  expectSendQueueSize(8);
+  EXPECT_CALL(*poll, enableTimer(std::chrono::milliseconds(10), _));
+  poll->invokeCallback();
+  EXPECT_EQ(connection_->state(), Connection::State::Closing);
+
+  expectSendQueueSize(0);
+  EXPECT_CALL(*deadline, disableTimer());
+  EXPECT_CALL(*poll, disableTimer());
+  expectReset();
+  poll->invokeCallback();
+  EXPECT_EQ(connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  EXPECT_EQ(connection_->state(), Connection::State::Closed);
+}
+
+TEST_F(ConnectionResetDrainTest, WriteProgressDoesNotExtendDeadline) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  connection_->setBufferLimits(1);
+  connection_->setBufferHighWatermarkTimeout(std::chrono::milliseconds(10));
+  auto* watermark_timer = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*watermark_timer, enabled()).WillOnce(Return(false));
+  EXPECT_CALL(*watermark_timer, enableTimer(std::chrono::milliseconds(10), _));
+  queueOutput();
+
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(true));
+  expectSendQueueSize(0);
+  auto* deadline = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*deadline, enableTimer(timeout_, _));
+  EXPECT_CALL(*watermark_timer, disableTimer());
+  EXPECT_CALL(*handle_, enableFileEvents(Event::FileReadyType::Read | Event::FileReadyType::Write));
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("response"), false))
+      .WillOnce([](Buffer::Instance& buffer, bool) {
+        buffer.drain(1);
+        return IoResult{PostIoAction::KeepOpen, 1, false};
+      });
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_EQ(connection_->state(), Connection::State::Closing);
+
+  expectReset();
+  deadline->invokeCallback();
+  EXPECT_EQ(connection_->localCloseReasons().back(),
+            StreamInfo::LocalCloseReasons::get().TriggeredDelayedCloseTimeout);
+}
+
+TEST_F(ConnectionResetDrainTest, ReadFailureWhileWaitingForKernelQueueClosesConnection) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(true));
+  expectSendQueueSize(8);
+  auto* deadline = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*deadline, enableTimer(timeout_, _));
+  EXPECT_CALL(*handle_, enableFileEvents(Event::FileReadyType::Read));
+  expectSendQueueSize(8);
+  auto* poll = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*poll, enableTimer(std::chrono::milliseconds(10), _));
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+  EXPECT_EQ(connection_->state(), Connection::State::Closing);
+
+  EXPECT_CALL(*handle_, recv(_, _, 0)).WillOnce([] {
+    return Api::IoCallUint64Result{0, IoSocketError::create(SOCKET_ERROR_CONNRESET)};
+  });
+  EXPECT_CALL(*deadline, disableTimer());
+  EXPECT_CALL(*poll, disableTimer());
+  expectReset();
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
+}
+
+TEST_F(ConnectionResetDrainTest, EmptyQueuesResetImmediately) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(true));
+  expectSendQueueSize(0);
+  expectReset();
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+}
+
+TEST_F(ConnectionResetDrainTest, UnavailableSendQueueResetsImmediately) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(true));
+  EXPECT_CALL(*handle_, tcpSendQueueSize()).WillOnce([this] {
+    return handle_->IoHandle::tcpSendQueueSize();
+  });
+  expectReset();
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+}
+
+TEST_F(ConnectionResetDrainTest, UnsetTimeoutResetsImmediately) {
+  expectReset();
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+}
+
+TEST_F(ConnectionResetDrainTest, TransportThatCannotFlushResetsImmediately) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(false));
+  expectReset();
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+}
+
+TEST_F(ConnectionResetDrainTest, ForcedCloseCancelsPendingDrain) {
+  InSequence sequence;
+  connection_->setDelayedCloseTimeout(timeout_);
+  queueOutput();
+  EXPECT_CALL(*transport_socket_, canFlushClose()).WillOnce(Return(true));
+  expectSendQueueSize(0);
+  auto* deadline = new StrictMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*deadline, enableTimer(timeout_, _));
+  EXPECT_CALL(*handle_, enableFileEvents(Event::FileReadyType::Read | Event::FileReadyType::Write));
+  connection_->close(ConnectionCloseType::FlushWriteThenReset);
+
+  EXPECT_CALL(*deadline, disableTimer());
+  expectReset();
+  connection_->close(ConnectionCloseType::Abort);
+}
 
 // The purpose of this case is to verify the destructor order of the object.
 // FilterManager relies on ConnectionSocketImpl, so the FilterManager can be

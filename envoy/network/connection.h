@@ -89,8 +89,11 @@ enum class ConnectionCloseType {
   FlushWriteAndDelay, // Flush pending write data and delay raising a ConnectionEvent::LocalClose
                       // until the delayed_close_timeout expires
   Abort, // Do not write/flush any pending data and immediately raise ConnectionEvent::LocalClose
-  AbortReset // Do not write/flush any pending data and immediately raise
-             // ConnectionEvent::LocalClose. Envoy will try to close the connection with RST flag.
+  AbortReset, // Do not write/flush any pending data and immediately raise
+              // ConnectionEvent::LocalClose. Envoy will try to close the connection with RST flag.
+  FlushWriteThenReset, // Discard incoming data and reset after flushing pending writes and waiting
+                       // for TCP acknowledgments, or when the delayed close timeout expires.
+                       // Reset immediately if the timeout or TCP send queue is unavailable.
 };
 
 /**

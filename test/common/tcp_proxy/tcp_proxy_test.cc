@@ -553,6 +553,36 @@ TEST_P(TcpProxyTest, UpstreamRemoteCloseWithRstPropagation) {
       filter_->getStreamInfo().hasResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset));
 }
 
+TEST_P(TcpProxyTest, UpstreamRemoteResetDrainsWhenConfigured) {
+  auto config = defaultConfig();
+  config.mutable_upstream_reset_drain_timeout()->set_nanos(250000000);
+  setup(1, config);
+  raiseEventUpstreamConnected(0);
+
+  auto upstream_info = upstream_connections_.at(0)->stream_info_.upstreamInfo();
+  EXPECT_CALL(*dynamic_cast<StreamInfo::MockUpstreamInfo*>(upstream_info.get()),
+              upstreamDetectedCloseType())
+      .WillRepeatedly(Return(StreamInfo::DetectedCloseType::RemoteReset));
+
+  testing::InSequence sequence;
+  EXPECT_CALL(filter_callbacks_.connection_,
+              setDelayedCloseTimeout(std::chrono::milliseconds(250)));
+  EXPECT_CALL(filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::FlushWriteThenReset));
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
+
+  EXPECT_TRUE(
+      filter_->getStreamInfo().hasResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset));
+}
+
+TEST_P(TcpProxyTest, UpstreamResetDrainTimeoutDoesNotApplyToHttpTunneling) {
+  auto config = defaultConfig();
+  config.mutable_tunneling_config()->set_hostname("example.com");
+  config.mutable_upstream_reset_drain_timeout()->set_seconds(1);
+  configure(config);
+  EXPECT_EQ(config_->upstreamResetDrainTimeout(), std::chrono::milliseconds::zero());
+}
+
 // Test that upstream LocalClose still uses FlushWrite (FIN).
 TEST_P(TcpProxyTest, UpstreamLocalCloseStillUsesFin) {
   setup(1);
@@ -564,7 +594,9 @@ TEST_P(TcpProxyTest, UpstreamLocalCloseStillUsesFin) {
 
 // Test that upstream RemoteClose with Normal close type uses FlushWrite.
 TEST_P(TcpProxyTest, UpstreamRemoteCloseNormalCloseTypeUsesFin) {
-  setup(1);
+  auto config = defaultConfig();
+  config.mutable_upstream_reset_drain_timeout()->set_seconds(1);
+  setup(1, config);
   raiseEventUpstreamConnected(0);
 
   EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::FlushWrite));

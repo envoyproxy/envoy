@@ -66,6 +66,7 @@ public:
   MOCK_METHOD(Api::SysCallIntResult, shutdown, (int how));
   MOCK_METHOD(std::optional<std::chrono::milliseconds>, lastRoundTripTime, ());
   MOCK_METHOD(std::optional<uint64_t>, congestionWindowInBytes, (), (const));
+  MOCK_METHOD(std::optional<uint64_t>, tcpSendQueueSize, (), (override));
   MOCK_METHOD(Api::SysCallIntResult, ioctl,
               (unsigned long, void*, unsigned long, void*, unsigned long, unsigned long*));
   MOCK_METHOD(std::optional<std::string>, interfaceName, ());

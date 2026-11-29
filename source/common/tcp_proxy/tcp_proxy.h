@@ -391,6 +391,9 @@ public:
   }
 
   const std::optional<uint32_t>& maxEarlyDataBytes() const { return max_early_data_bytes_; }
+  std::chrono::milliseconds upstreamResetDrainTimeout() const {
+    return upstream_reset_drain_timeout_;
+  }
   bool checkDrainClose() const { return check_drain_close_; }
   const Network::DrainDecision& drainDecision() const { return drain_decision_; }
   Network::DrainDirection drainCloseScope() const { return drain_close_scope_; }
@@ -463,6 +466,7 @@ private:
   const Network::DrainDecision& drain_decision_;
   const Network::DrainDirection drain_close_scope_{};
   const bool check_drain_close_{false};
+  const std::chrono::milliseconds upstream_reset_drain_timeout_;
 };
 
 using ConfigSharedPtr = std::shared_ptr<Config>;
