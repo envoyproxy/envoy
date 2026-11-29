@@ -25,6 +25,17 @@
 // can, which makes it impossible to enforce any security boundaries between Envoy and the modules
 // by nature. For example, we assume that modules will not try to pass invalid pointers to Envoy
 // intentionally.
+//
+// Likewise, Envoy does not check the header names and values that modules pass to it unless a
+// callback's documentation says it does. A name must be a non-empty HTTP token, optionally
+// prefixed with ':' for a pseudo-header, and a value must not hold a control character other than
+// horizontal tab. A CR, LF or NUL in a header map fails an assertion in debug builds. In release
+// builds, an upstream HTTP codec fails a request with one in a header with a 503, but on an HTTP/1
+// connection, response headers, trailers when HTTP/1 trailers are enabled, and the names a header
+// formatter returns are written as they are, and a CR or LF in them can end the header and start
+// another. The names a header formatter returns are not checked in debug builds either. A module
+// that builds a header from request data or other untrusted input should check it first; the SDKs
+// provide helpers for this.
 
 // =============================================================================
 // =========================== ABI Compatibility Policy ========================
@@ -145,7 +156,7 @@ const char* __attribute__((weak)) envoy_dynamic_modules_abi_version =
  * contains the ABI version the dynamic module was built against. Envoy logs it and does not
  * otherwise act on it. It is a diagnostic marker, not a compatibility gate, and a value that
  * differs from Envoy's own does not prevent the module from loading. See the ABI compatibility
- * policy at the top of this file.
+ * policy at the top of abi.h.
  *
  * OWNERSHIP: Module owns the pointer. Envoy copies the string immediately after on_program_init
  * returns, so it only needs to remain valid until then. Returning a static string satisfies this.
@@ -189,7 +200,8 @@ typedef struct envoy_dynamic_module_type_module_buffer {
 
 /**
  * envoy_dynamic_module_type_module_http_header represents a key-value pair of an HTTP header owned
- * by the module.
+ * by the module. Envoy does not check the key or the value; see the note on header names and values
+ * at the top of abi.h.
  */
 typedef struct envoy_dynamic_module_type_module_http_header {
   envoy_dynamic_module_type_buffer_module_ptr key_ptr;
@@ -702,8 +714,8 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
 
 /**
  * envoy_dynamic_module_on_program_init is called by the main thread exactly when the module is
- * loaded. The function returns the ABI version of the dynamic module. If null is returned, the
- * module will be unloaded immediately.
+ * loaded. The function returns the ABI version of the dynamic module. If null is returned, the load
+ * fails, and the next load of the module calls this function again.
  *
  * For Envoy, the return value is recorded and logged for diagnostics only. Envoy does not
  * validate it against its own ABI version, so returning a version that differs from Envoy's does
@@ -717,7 +729,7 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
  * report an error to Envoy.
  *
  * @return envoy_dynamic_module_type_abi_version_module_ptr is the ABI version the dynamic module
- * was built against. Null means the error and the module will be unloaded immediately.
+ * was built against. Null means the error and the load fails.
  */
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void);
 
@@ -2254,17 +2266,17 @@ bool envoy_dynamic_module_callback_http_get_headers(
     envoy_dynamic_module_type_envoy_http_header* result_headers);
 
 /**
- * envoy_dynamic_module_callback_http_add_header is called by the module to add
- * the value of the header with the given key. If the header does not exist, it will be
- * created. If the header already exists, all existing values will be removed and the new value will
- * be set. When the given value is null, the header will be removed if the key exists.
+ * envoy_dynamic_module_callback_http_add_header is called by the module to add a value to the
+ * header with the given key, keeping any existing values. If the header does not exist, it will be
+ * created. Use envoy_dynamic_module_callback_http_set_header to replace or remove a header.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param header_type is the type of the header map to add the header to (request/response
  * headers/trailers).
- * @param key is the key of the header.
- * @param value is the pointer to the buffer of the value. It can be null to remove the header.
+ * @param key is the key of the header. It must be a valid header name; Envoy does not check it.
+ * @param value is the pointer to the buffer of the value. A null or empty value is rejected.
+ * Otherwise it must be a valid header value; Envoy does not check it.
  * @return true if the operation is successful, false otherwise.
  *
  * Note that this only adds the header to the underlying Envoy object. Whether or not the header is
@@ -2281,14 +2293,15 @@ bool envoy_dynamic_module_callback_http_add_header(
  * envoy_dynamic_module_callback_http_set_header is called by the module to set
  * the value of the header with the given key. If the header does not exist, it will be
  * created. If the header already exists, all existing values will be removed and the new value will
- * be set. When the given value is null, the header will be removed if the key exists.
+ * be set. When the given value is null or empty, the header will be removed if the key exists.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param header_type is the type of the header map to set the header to (request/response
  * headers/trailers).
- * @param key is the key of the header.
- * @param value is the pointer to the buffer of the value. It can be null to remove the header.
+ * @param key is the key of the header. It must be a valid header name; Envoy does not check it.
+ * @param value is the pointer to the buffer of the value. A null or empty value removes the header.
+ * Otherwise it must be a valid header value; Envoy does not check it.
  * @return true if the operation is successful, false otherwise.
  *
  * Note that this only sets the header to the underlying Envoy object. Whether or not the header is
@@ -3263,6 +3276,9 @@ void envoy_dynamic_module_callback_http_add_custom_flag(
  * HTTP filter scheduler. The scheduler is used to dispatch HTTP filter operations from any thread
  * including the ones managed by the module.
  *
+ * This must only be called on the worker thread that processes the request, i.e. from within the
+ * HTTP filter callbacks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @return envoy_dynamic_module_type_http_filter_scheduler_module_ptr is the pointer to the
@@ -3313,6 +3329,9 @@ void envoy_dynamic_module_callback_http_filter_scheduler_delete(
  * a new HTTP filter configuration scheduler. The scheduler is used to dispatch HTTP filter
  * configuration operations to the main thread from any thread including the ones managed by the
  * module.
+ *
+ * This must only be called on the main thread, e.g. during the filter config creation or from the
+ * main thread hooks. Only the returned scheduler can be used from any thread.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  * @return envoy_dynamic_module_type_http_filter_config_scheduler_module_ptr is the pointer to the
@@ -5916,6 +5935,9 @@ bool envoy_dynamic_module_callback_network_filter_above_high_watermark(
  * new network filter scheduler. The scheduler is used to dispatch network filter operations from
  * any thread including the ones managed by the module.
  *
+ * This must only be called on the worker thread that processes the connection, i.e. from within
+ * the network filter callbacks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object of the
  * corresponding network filter.
  * @return envoy_dynamic_module_type_network_filter_scheduler_module_ptr is the pointer to the
@@ -5967,6 +5989,9 @@ void envoy_dynamic_module_callback_network_filter_scheduler_delete(
  * create a new network filter configuration scheduler. The scheduler is used to dispatch network
  * filter configuration operations to the main thread from any thread including the ones managed by
  * the module.
+ *
+ * This must only be called on the main thread, e.g. during the filter config creation or from the
+ * main thread hooks. Only the returned scheduler can be used from any thread.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
  * @return envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr is the pointer to
@@ -7305,6 +7330,9 @@ envoy_dynamic_module_callback_listener_filter_http_callout(
  * new listener filter scheduler. The scheduler is used to dispatch listener filter operations from
  * any thread including the ones managed by the module.
  *
+ * This must only be called on the worker thread that processes the connection, i.e. from within
+ * the listener filter callbacks. Only the returned scheduler can be used from any thread.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object of the
  * corresponding listener filter.
  * @return envoy_dynamic_module_type_listener_filter_scheduler_module_ptr is the pointer to the
@@ -7356,6 +7384,9 @@ void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
  * create a new listener filter configuration scheduler. The scheduler is used to dispatch listener
  * filter configuration operations to the main thread from any thread including the ones managed by
  * the module.
+ *
+ * This must only be called on the main thread, e.g. during the filter config creation or from the
+ * main thread hooks. Only the returned scheduler can be used from any thread.
  *
  * @param filter_config_envoy_ptr is the pointer to the DynamicModuleListenerFilterConfig object.
  * @return envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr is the pointer to
@@ -10230,6 +10261,9 @@ void envoy_dynamic_module_on_bootstrap_extension_xds_update(
  * bootstrap extension configuration operations to the main thread from any thread including the
  * ones managed by the module.
  *
+ * This must only be called on the main thread, e.g. during the bootstrap extension config creation
+ * or from the main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param extension_config_envoy_ptr is the pointer to the DynamicModuleBootstrapExtensionConfig
  * object.
  * @return envoy_dynamic_module_type_bootstrap_extension_config_scheduler_module_ptr is the pointer
@@ -11770,7 +11804,10 @@ typedef void* envoy_dynamic_module_type_cluster_host_envoy_ptr;
  * OWNERSHIP: Envoy owns the pointer. The pointer is valid only during the
  * envoy_dynamic_module_on_cluster_lb_choose_host call, unless async host selection is used. When
  * async host selection is used, the context remains valid until the async completion callback is
- * called or the selection is canceled.
+ * called or the selection is canceled. Envoy tells a module of a cancellation only when it calls
+ * envoy_dynamic_module_on_cluster_lb_cancel_host_selection, so a module that completes from another
+ * thread copies what it needs from the context inside
+ * envoy_dynamic_module_on_cluster_lb_choose_host.
  */
 typedef void* envoy_dynamic_module_type_cluster_lb_context_envoy_ptr;
 
@@ -11795,10 +11832,12 @@ typedef void* envoy_dynamic_module_type_cluster_scheduler_module_ptr;
  * envoy_dynamic_module_on_cluster_lb_choose_host when the module needs to perform asynchronous
  * work (e.g., DNS resolution) before selecting a host.
  *
- * OWNERSHIP: The module owns the pointer. The module must keep it valid until either
- * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete is called or
- * envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called. After either event, the
- * module may release the handle.
+ * OWNERSHIP: The module owns the pointer. The module must keep it valid until Envoy calls
+ * envoy_dynamic_module_on_cluster_lb_cancel_host_selection for it. Envoy calls that hook once for
+ * every handle, after it has delivered the result the module passed to
+ * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete as well as when the
+ * request gives the selection up first, so the module releases the handle in that hook and not
+ * when it calls the completion callback.
  */
 typedef void* envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr;
 
@@ -11849,7 +11888,9 @@ envoy_dynamic_module_type_cluster_config_module_ptr envoy_dynamic_module_on_clus
 
 /**
  * envoy_dynamic_module_on_cluster_config_destroy is called when the cluster configuration is
- * destroyed. The module should release any resources associated with the configuration.
+ * destroyed. The module should release any resources associated with the configuration. Envoy
+ * calls this on the main thread, once nothing that uses the configuration remains, which can be
+ * after the cluster when a worker slot payload or a pending async host selection outlives it.
  *
  * @param config_module_ptr is the pointer to the in-module cluster configuration.
  */
@@ -11945,13 +11986,30 @@ void envoy_dynamic_module_on_cluster_lb_choose_host(
     envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr* async_handle_out);
 
 /**
- * envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called when the stream is destroyed
- * before async host selection completes (e.g., stream timeout). After this call, the module must
- * not call envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete for this handle.
+ * envoy_dynamic_module_on_cluster_lb_cancel_host_selection is called once for every async handle
+ * that envoy_dynamic_module_on_cluster_lb_choose_host returned, when Envoy is done with the
+ * selection. That happens when the request gives the selection up before the result arrives, such
+ * as on a stream timeout, and also after Envoy has delivered the result the module passed to
+ * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete. The module releases the
+ * handle here, and a module that must know whether it already completed the selection records
+ * whether it called the completion callback for the handle. After this call, the module must not
+ * call envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete for this handle.
+ *
+ * Envoy calls this on the thread that called envoy_dynamic_module_on_cluster_lb_choose_host for
+ * the selection, and a module thread can be inside
+ * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete for the same handle at
+ * that moment. A request can hold the selection after its cluster was removed or replaced, so
+ * Envoy can call this after envoy_dynamic_module_on_cluster_lb_destroy and
+ * envoy_dynamic_module_on_cluster_destroy, though always before
+ * envoy_dynamic_module_on_cluster_config_destroy. The module therefore releases the handle here
+ * and touches only state it owns. It uses neither the load balancer nor the cluster through
+ * ``lb_module_ptr`` or any Envoy pointer it kept, and it does not read the selection's context,
+ * which may already be gone.
  *
  * This is optional. Only modules that use asynchronous host selection need to implement this.
  *
- * @param lb_module_ptr is the pointer to the in-module load balancer.
+ * @param lb_module_ptr is the pointer to the in-module load balancer, which
+ * envoy_dynamic_module_on_cluster_lb_destroy may already have destroyed.
  * @param async_handle_module_ptr is the in-module async handle that was previously returned from
  * envoy_dynamic_module_on_cluster_lb_choose_host.
  */
@@ -12693,6 +12751,9 @@ uint32_t envoy_dynamic_module_callback_cluster_lb_get_locality_weight(
  * envoy_dynamic_module_callback_cluster_scheduler_new creates a new scheduler for the given
  * cluster. The scheduler allows the module to dispatch events to the main thread from any thread.
  *
+ * This must only be called on the main thread, e.g. during the cluster creation or from the main
+ * thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param cluster_envoy_ptr is the pointer to the Envoy cluster.
  * @return envoy_dynamic_module_type_cluster_scheduler_module_ptr is the pointer to the scheduler.
  * The module is responsible for deleting the scheduler via
@@ -12790,13 +12851,15 @@ void envoy_dynamic_module_callback_cluster_get_name(
  *
  * This must be called on a worker thread from within an
  * envoy_dynamic_module_on_cluster_lb_choose_host call, so that the worker dispatcher has been
- * captured for this load balancer. When the timer fires,
- * envoy_dynamic_module_on_cluster_worker_timer_fired is called on the same worker thread.
+ * captured for this load balancer. Envoy captures it only during a choose_host for a request with a
+ * downstream connection, so a worker whose load balancer has only served async client streams gets
+ * NULL. When the timer fires, envoy_dynamic_module_on_cluster_worker_timer_fired is called on the
+ * same worker thread.
  *
  * @param lb_envoy_ptr is the pointer to the Envoy-side load balancer. The module receives this as
  * the second parameter to envoy_dynamic_module_on_cluster_lb_new.
  * @return the pointer to the created timer, or NULL if no worker dispatcher has been captured yet
- * (no choose_host has run on this worker).
+ * (no choose_host for a request with a downstream connection has run on this worker).
  *
  * NOTE: it is the caller's responsibility to delete the timer using
  * envoy_dynamic_module_callback_cluster_worker_timer_delete when it is no longer needed, on the
@@ -13445,9 +13508,21 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata
 
 /**
  * envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete is called by the module
- * to deliver the result of an asynchronous host selection. This must be called exactly once for
- * each async handle returned from envoy_dynamic_module_on_cluster_lb_choose_host, unless
+ * to pass the result of an asynchronous host selection to Envoy. This must be called exactly once
+ * for each async handle returned from envoy_dynamic_module_on_cluster_lb_choose_host, unless
  * envoy_dynamic_module_on_cluster_lb_cancel_host_selection was called first.
+ *
+ * The module may call this from any thread, including from inside
+ * envoy_dynamic_module_on_cluster_lb_choose_host. Envoy delivers the result later on the thread
+ * that called envoy_dynamic_module_on_cluster_lb_choose_host for this selection, never inside this
+ * call. Envoy drops the result when that call answered synchronously and when the selection was
+ * cancelled first. It also drops a result for a load balancer that is already gone, so the request
+ * then waits for its own timeout, which is a known limitation. Envoy tells selections apart by
+ * ``context_envoy_ptr``, which every attempt of the same request shares and which a later request
+ * can reuse once the earlier one is gone, so a result that arrives after another selection with the
+ * same pointer has started on this load balancer counts as the result of that selection. A module
+ * that holds one lock across this call and its cancel hook for a handle, and skips this call once
+ * the hook has run, never hands Envoy such a result.
  *
  * After calling this, the module must not use the ``lb_envoy_ptr`` for this async operation again.
  *
@@ -15203,9 +15278,8 @@ envoy_dynamic_module_on_tls_certificate_selector_config_new(
  * envoy_dynamic_module_on_tls_certificate_selector_config_destroy is called when the certificate
  * selector configuration is destroyed in Envoy, after every selector created from it is destroyed.
  * The module should release any resources associated with the in-module configuration. This may
- * run on a worker thread when a connection outlives the TLS context, or on a thread that calls
- * envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_commit, so it must not
- * assume the main thread.
+ * run on a worker thread when a connection outlives the TLS context, so it must not assume the main
+ * thread.
  *
  * @param config_module_ptr is the pointer to the in-module certificate selector configuration being
  * destroyed.
@@ -15604,6 +15678,9 @@ envoy_dynamic_module_callback_tls_certificate_selector_config_record_histogram_v
  * selector configuration on the main thread from any thread, including the ones managed by the
  * module.
  *
+ * This must only be called on the main thread, e.g. during the certificate selector config creation
+ * or from the main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param config_envoy_ptr is the pointer to the DynamicModuleTlsCertificateSelectorConfig object.
  * @return a pointer to the created scheduler.
  *
@@ -15995,6 +16072,16 @@ void envoy_dynamic_module_on_upstream_http_tcp_bridge_on_upstream_data(
  * instance is being destroyed. The module should release any resources associated with the
  * bridge instance.
  *
+ * After this hook returns, Envoy closes the bridge's upstream connection if it is still open, so no
+ * other request reuses it, unless the module enabled its reuse with
+ * envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse and
+ * Envoy can hand the connection on, as that callback describes. When data the module sent is still
+ * queued as the request ends, Envoy first waits for the socket to take it, for as long as each
+ * write makes progress within one second, and otherwise tries to reset the connection, so the
+ * upstream does not mistake a cut request for a whole one. A reset of the request tries to reset
+ * the connection at once, and a close Envoy makes for another reason, such as when it shuts down
+ * or the host fails its health check, ends the wait with a plain close.
+ *
  * @param bridge_module_ptr is a pointer to the in-module per-request bridge instance.
  */
 void envoy_dynamic_module_on_upstream_http_tcp_bridge_destroy(
@@ -16114,7 +16201,8 @@ size_t envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_response_buffe
 
 /**
  * envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_upstream_data is called by the
- * module to send transformed data to the TCP upstream connection.
+ * module to send transformed data to the TCP upstream connection. Envoy drops data the module
+ * sends after it ended its upstream data.
  *
  * @param bridge_envoy_ptr is the pointer to the HttpTcpBridge object.
  * @param data is the data to send, owned by the module. Envoy copies the data.
@@ -16181,6 +16269,29 @@ void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_data(
 void envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_trailers(
     envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* trailers_vector, size_t trailers_vector_size);
+
+// ----------------------- Upstream Connection Reuse ---------------------------
+
+/**
+ * envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse is called
+ * by the module to let the bridge's upstream connection serve another request to the same host
+ * after this request ends. Envoy otherwise closes the connection when the bridge is destroyed,
+ * since only the module knows where its protocol's exchange ends. The module must call this only
+ * once the upstream has sent its whole reply to this request and will send nothing more for it,
+ * since any later bytes reach whichever request uses the connection next. Reuse is best effort, so
+ * Envoy may still close the connection when it cannot hand it on intact. Examples are a request
+ * that has not reached the module in full, a connection the module or the upstream half-closed,
+ * paused reads, a write buffer that has not drained since it went over its high watermark, data
+ * the module sent that the socket has not taken yet, and a reset of the request, which includes a
+ * response that ends before the request does. The next request to use the connection can come
+ * from any downstream client or another user of the same TCP connection pool, and it inherits
+ * whatever state this exchange left at the upstream. Its bridge cannot tell that the connection
+ * was used before. Calling this again has no further effect, and the module cannot revoke it.
+ *
+ * @param bridge_envoy_ptr is the pointer to the HttpTcpBridge object.
+ */
+void envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse(
+    envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr bridge_envoy_ptr);
 
 // =============================================================================
 // ================================== Tracer ===================================
@@ -18149,6 +18260,9 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_stat_sink
  * configuration scheduler. The scheduler dispatches events to the stats sink configuration on the
  * main thread from any thread, including the ones managed by the module.
  *
+ * This must only be called on the main thread, e.g. during the stats sink config creation or from
+ * the main thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param config_envoy_ptr is the pointer to the DynamicModuleStatsSinkConfig object in Envoy.
  * @return a pointer to the created scheduler.
  *
@@ -18341,8 +18455,10 @@ void envoy_dynamic_module_on_health_checker_session_destroy(
  * new health checker scheduler for a session. The scheduler is a thread-safe handle used to report
  * a health check result back to the session on the main thread from any thread.
  *
+ * This must only be called on the main thread, e.g. during the session creation or from the main
+ * thread hooks. Only the returned scheduler can be used from any thread.
+ *
  * @param session_envoy_ptr is the pointer to the DynamicModuleActiveHealthCheckSession object.
- *        This must be called on the main thread.
  * @return envoy_dynamic_module_type_health_checker_scheduler_module_ptr is the pointer to the
  *         created scheduler.
  *
@@ -21331,6 +21447,9 @@ bool envoy_dynamic_module_callback_resource_monitor_config_enable_synchronous_fe
  * envoy_dynamic_module_callback_resource_monitor_config_scheduler_new creates a new resource
  * monitor configuration scheduler, which reports the outcome of a pending update from any thread,
  * including the ones managed by the module.
+ *
+ * This must only be called on the main thread, e.g. during the resource monitor config creation or
+ * from the main thread hooks. Only the returned scheduler can be used from any thread.
  *
  * The caller must delete the scheduler with
  * envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete when it is no longer
