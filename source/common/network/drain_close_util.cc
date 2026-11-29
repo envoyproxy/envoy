@@ -8,6 +8,8 @@
 namespace Envoy {
 namespace Network {
 
+std::atomic<uint64_t> UpstreamFlushTracker::pending_flushes_{0};
+
 envoy::config::listener::v3::Listener::DrainType listenerDrainType(const Connection& connection) {
   const OptRef<const ListenerInfo> listener_info =
       connection.connectionInfoProvider().listenerInfo();

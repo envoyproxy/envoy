@@ -30,7 +30,8 @@ The hot restart functionality has the following general architecture:
   ``envoy.reloadable_features.hot_restart_terminate_drained_parent`` (disabled by default)
   allows earlier termination of a parent with only TCP listeners. Once all its acceptors
   are closed and its pending and active connections are gone, the child terminates it after
-  merging its next stats response. Detection follows the child's stats flush interval;
+  merging its next stats response, provided TCP upstream flushes have completed.
+  Detection follows the child's stats flush interval;
   disabling parent stats merging disables early termination. UDP and internal listeners,
   restored-destination handoff, and older parent binaries continue using the configured
   parent shutdown timeout.
