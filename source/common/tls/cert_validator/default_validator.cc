@@ -95,16 +95,19 @@ absl::StatusOr<int> DefaultCertValidator::initializeSslContexts(std::vector<SSL_
     const bool share_store =
         config_->certificateRevocationList().empty() &&
         Runtime::runtimeFeatureEnabled("envoy.reloadable_features.share_tls_ca_store");
+    // Only meaningful (and only queried) when the CA bundle carries CRLs.
+    const bool only_verify_leaf_crl =
+        !shared_ca_certs_->crls.empty() && config_->onlyVerifyLeafCertificateCrl();
     for (auto& ctx : contexts) {
       if (share_store) {
         // SSL_CTX_set_cert_store takes ownership of the new reference.
-        SSL_CTX_set_cert_store(ctx, shared_ca_certs_
-                                        ->sharedStore(config_->allowExpiredCertificate(),
-                                                      config_->onlyVerifyLeafCertificateCrl())
-                                        .release());
+        SSL_CTX_set_cert_store(
+            ctx,
+            shared_ca_certs_->sharedStore(config_->allowExpiredCertificate(), only_verify_leaf_crl)
+                .release());
       } else {
         fillCaStore(SSL_CTX_get_cert_store(ctx), *shared_ca_certs_,
-                    config_->allowExpiredCertificate(), config_->onlyVerifyLeafCertificateCrl());
+                    config_->allowExpiredCertificate(), only_verify_leaf_crl);
       }
       verify_mode = SSL_VERIFY_PEER;
       verify_trusted_ca_ = true;
