@@ -280,6 +280,7 @@ TEST_P(WebsocketIntegrationTest, ExtendedConnectToHttp1RejectsUpstreamWithoutMat
   test_server_->waitForCounter("cluster.cluster_0.upstream_rq_retry", Eq(1));
   EXPECT_THAT(waitForAccessLog(access_log_name_),
               HasSubstr("UPE upstream_reset_before_response_started{protocol_error}"));
+  codec_client_->close();
 }
 
 TEST_P(WebsocketIntegrationTest, PortStrippingForHttp2) {

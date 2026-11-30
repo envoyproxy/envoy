@@ -15,6 +15,7 @@
 #include "test/common/http/common.h"
 #include "test/extensions/filters/http/ext_proc/utils.h"
 #include "test/integration/http_integration.h"
+#include "test/integration/websocket_handshake_test_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -337,10 +338,12 @@ TEST_P(ExtProcMiscIntegrationTest, WebSocketExtProcStreamedRequestBody) {
   ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
   ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
 
-  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "101"},
-                                                                   {"connection", "upgrade"},
-                                                                   {"upgrade", "websocket"}},
-                                   false);
+  upstream_request_->encodeHeaders(
+      withWebSocketAccept(upstream_request_->headers(),
+                          Http::TestResponseHeaderMapImpl{{":status", "101"},
+                                                          {"connection", "upgrade"},
+                                                          {"upgrade", "websocket"}}),
+      false);
   processResponseHeadersMessage(*grpc_upstreams_[0], false, std::nullopt);
 
   response->waitForHeaders();

@@ -5,6 +5,7 @@
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
 #include "test/integration/http_protocol_integration.h"
+#include "test/integration/websocket_handshake_test_utility.h"
 
 namespace Envoy {
 namespace {
@@ -188,10 +189,12 @@ TEST_P(BodySizeLimitIntegrationTest, WebSocketTrafficNotLimited) {
   ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
   ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
   ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
-  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "101"},
-                                                                   {"connection", "upgrade"},
-                                                                   {"upgrade", "websocket"}},
-                                   false);
+  upstream_request_->encodeHeaders(
+      withWebSocketAccept(upstream_request_->headers(),
+                          Http::TestResponseHeaderMapImpl{{":status", "101"},
+                                                          {"connection", "upgrade"},
+                                                          {"upgrade", "websocket"}}),
+      false);
   response->waitForHeaders();
   EXPECT_EQ("101", response->headers().getStatusValue());
 
