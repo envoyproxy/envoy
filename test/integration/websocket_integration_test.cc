@@ -26,17 +26,6 @@ using testing::HasSubstr;
 namespace Envoy {
 namespace {
 
-Http::TestRequestHeaderMapImpl upgradeRequestHeaders(const char* upgrade_type = "websocket",
-                                                     uint32_t content_length = 0) {
-  return Http::TestRequestHeaderMapImpl{{":authority", "sni.lyft.com"},
-                                        {"content-length", fmt::format("{}", content_length)},
-                                        {":path", "/websocket/test"},
-                                        {":method", "GET"},
-                                        {":scheme", "http"},
-                                        {"upgrade", upgrade_type},
-                                        {"connection", "keep-alive, upgrade"}};
-}
-
 Http::TestResponseHeaderMapImpl upgradeResponseHeaders(const char* upgrade_type = "websocket") {
   return Http::TestResponseHeaderMapImpl{
       {":status", "101"}, {"connection", "upgrade"}, {"upgrade", upgrade_type}};
@@ -71,6 +60,20 @@ void commonValidate(ProxiedHeaders& proxied_headers, const OriginalHeaders& orig
 
 } // namespace
 
+Http::TestRequestHeaderMapImpl
+WebsocketIntegrationTest::upgradeRequestHeaders(const char* upgrade_type,
+                                                uint32_t content_length) const {
+  return withClientWebSocketKey(
+      downstreamProtocol(),
+      Http::TestRequestHeaderMapImpl{{":authority", "sni.lyft.com"},
+                                     {"content-length", fmt::format("{}", content_length)},
+                                     {":path", "/websocket/test"},
+                                     {":method", "GET"},
+                                     {":scheme", "http"},
+                                     {"upgrade", upgrade_type},
+                                     {"connection", "keep-alive, upgrade"}});
+}
+
 void WebsocketIntegrationTest::validateUpgradeRequestHeaders(
     const Http::RequestHeaderMap& original_proxied_request_headers,
     const Http::RequestHeaderMap& original_request_headers) {
@@ -100,7 +103,7 @@ void WebsocketIntegrationTest::validateUpgradeRequestHeaders(
   }
 
   removeGeneratedWebSocketKey(proxied_request_headers, original_request_headers,
-                              downstreamProtocol(), upstreamProtocol());
+                              upstreamProtocol());
   commonValidate(proxied_request_headers, original_request_headers);
   proxied_request_headers.removeRequestId();
 
@@ -204,13 +207,19 @@ void WebsocketIntegrationTest::performUpgrade(
   validateUpgradeRequestHeaders(upstream_request_->headers(), upgrade_request_headers);
 
   // Send the upgrade response
-  upstream_request_->encodeHeaders(
-      withWebSocketAccept(upstream_request_->headers(), upgrade_response_headers), false);
+  const Http::TestResponseHeaderMapImpl upstream_response_headers = withWebSocketAccept(
+      upstreamProtocol(), upstream_request_->headers(), upgrade_response_headers);
+  upstream_request_->encodeHeaders(upstream_response_headers, false);
 
   // Verify the upgrade response was received downstream.
   response_->waitForHeaders();
   if (!upgrade_should_fail) {
-    validateUpgradeResponseHeaders(response_->headers(), upgrade_response_headers);
+    // Envoy strips the accept for a key it generated, but forwards the accept for a client's key.
+    validateUpgradeResponseHeaders(
+        response_->headers(),
+        upgrade_request_headers.get(Http::Headers::get().SecWebSocketKey).empty()
+            ? upgrade_response_headers
+            : upstream_response_headers);
   }
 }
 
@@ -1038,9 +1047,9 @@ TEST_P(WebsocketIntegrationTest, Http1UpgradeRetryWithFilterChain) {
   test_server_->waitForCounter("cluster.cluster_0.upstream_rq_retry", Eq(1));
 
   // Send the successful 101 upgrade response on the second try
-  auto success_response_headers = upgradeResponseHeaders();
-  upstream_request_->encodeHeaders(
-      withWebSocketAccept(upstream_request_->headers(), success_response_headers), false);
+  const auto success_response_headers = withWebSocketAccept(
+      upstreamProtocol(), upstream_request_->headers(), upgradeResponseHeaders());
+  upstream_request_->encodeHeaders(success_response_headers, false);
 
   // Verify the successful upgrade response was received downstream.
   response_->waitForHeaders();

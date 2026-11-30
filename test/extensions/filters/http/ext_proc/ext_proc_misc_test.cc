@@ -326,7 +326,8 @@ TEST_P(ExtProcMiscIntegrationTest, WebSocketExtProcStreamedRequestBody) {
   HttpTestUtility::addDefaultHeaders(headers);
   headers.addCopy(LowerCaseString("upgrade"), "websocket");
   headers.addCopy(LowerCaseString("connection"), "Upgrade");
-  auto encoder_decoder = codec_client_->startRequest(headers);
+  auto encoder_decoder =
+      codec_client_->startRequest(withClientWebSocketKey(downstreamProtocol(), headers));
   request_encoder_ = &encoder_decoder.first;
   auto response = std::move(encoder_decoder.second);
 
@@ -339,7 +340,7 @@ TEST_P(ExtProcMiscIntegrationTest, WebSocketExtProcStreamedRequestBody) {
   ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
 
   upstream_request_->encodeHeaders(
-      withWebSocketAccept(upstream_request_->headers(),
+      withWebSocketAccept(upstreamProtocol(), upstream_request_->headers(),
                           Http::TestResponseHeaderMapImpl{{":status", "101"},
                                                           {"connection", "upgrade"},
                                                           {"upgrade", "websocket"}}),

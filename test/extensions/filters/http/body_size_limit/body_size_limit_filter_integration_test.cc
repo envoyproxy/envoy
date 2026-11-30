@@ -176,13 +176,13 @@ TEST_P(BodySizeLimitIntegrationTest, WebSocketTrafficNotLimited) {
   initialize();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder = codec_client_->startRequest(
-      Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                     {":path", "/websocket/test"},
-                                     {":scheme", "http"},
-                                     {":authority", "sni.lyft.com"},
-                                     {"upgrade", "websocket"},
-                                     {"connection", "keep-alive, upgrade"}});
+  auto encoder_decoder = codec_client_->startRequest(withClientWebSocketKey(
+      downstreamProtocol(), Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                                           {":path", "/websocket/test"},
+                                                           {":scheme", "http"},
+                                                           {":authority", "sni.lyft.com"},
+                                                           {"upgrade", "websocket"},
+                                                           {"connection", "keep-alive, upgrade"}}));
   request_encoder_ = &encoder_decoder.first;
   auto response = std::move(encoder_decoder.second);
 
@@ -190,7 +190,7 @@ TEST_P(BodySizeLimitIntegrationTest, WebSocketTrafficNotLimited) {
   ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
   ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
   upstream_request_->encodeHeaders(
-      withWebSocketAccept(upstream_request_->headers(),
+      withWebSocketAccept(upstreamProtocol(), upstream_request_->headers(),
                           Http::TestResponseHeaderMapImpl{{":status", "101"},
                                                           {"connection", "upgrade"},
                                                           {"upgrade", "websocket"}}),
