@@ -168,6 +168,77 @@ jobs:
           rbe: false
           runs-on: ${{ vars.ENVOY_ARM_VM || 'ubuntu-24.04-arm' }}
 
+  ubuntu:
+    secrets:
+      dockerhub-token: ${{ secrets.dockerhub-token }}
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    # The target is from the branch under test: it is not in the release branches before 1.41.
+    if: >-
+      fromJSON(inputs.request).request.version.major > 1
+      || (fromJSON(inputs.request).request.version.major == 1
+          && fromJSON(inputs.request).request.version.minor >= 41)
+    name: ${{ matrix.name || matrix.target }}
+    uses: ./.github/workflows/_run.yml
+    with:
+      arch: ${{ matrix.arch }}
+      bazel-extra: ${{ matrix.bazel-extra || '--config=rbe' }}
+      cache-build-image: ${{ matrix.cache-build-image }}
+      cache-build-image-key-suffix: ${{ matrix.arch == 'arm64' && format('-{0}', matrix.arch) || '' }}
+      container-command: ${{ matrix.container-command }}
+      concurrency-suffix: -${{ matrix.arch || 'x64' }}
+      downloads: ${{ matrix.downloads }}
+      rbe: ${{ matrix.rbe }}
+      downloads-run-id: ${{ inputs.downloads-run-id }}
+      request: ${{ inputs.request }}
+      runs-on: ${{ matrix.runs-on }}
+      steps-pre: |
+        - run: |
+            # Not on every runner image (eg the arm64 ones).
+            if ! command -v skopeo > /dev/null; then
+                export DEBIAN_FRONTEND=noninteractive
+                sudo apt-get -qq update -y
+                sudo apt-get -qq install -y --no-install-recommends skopeo
+            fi
+          shell: bash
+        # The image is loaded here (as for `distroless`), for its arch.
+        - env:
+            ARCH: ${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}
+          run: |
+            TEMPDIR="$(mktemp -d)"
+            src="oci-archive:%{{ runner.temp }}/container/build_images/envoy.${ARCH}.tar"
+            dest_file="${TEMPDIR}/dev.${ARCH}.tar"
+            echo "Copy image: ${src} ${dest_file}"
+            skopeo copy -q "${src}" "docker-archive:${dest_file}:envoyproxy/envoy:dev"
+            docker load -i "${dest_file}"
+            rm -f "${dest_file}"
+          shell: bash
+        - run: docker images | grep envoy
+          shell: bash
+      source: |
+        export NO_BUILD_SETUP=1
+      target: verify-ubuntu
+      # A report per arch.
+      target-suffix: ${{ matrix.arch }}
+      trusted: ${{ inputs.trusted }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: ubuntu
+          arch: x64
+          downloads: |
+            oci.x64: container/build_images
+          rbe: false
+        - name: ubuntu_arm64
+          arch: arm64
+          downloads: |
+            oci.arm64: container/build_images
+          rbe: false
+          runs-on: ${{ vars.ENVOY_ARM_VM || 'ubuntu-24.04-arm' }}
+
   distro:
     secrets:
       dockerhub-token: ${{ secrets.dockerhub-token }}
