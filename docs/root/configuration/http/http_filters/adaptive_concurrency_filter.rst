@@ -126,9 +126,10 @@ The limit update adapts the stabilizing mechanisms from
 `Netflix Gradient2Limit
 <https://github.com/Netflix/concurrency-limits/blob/main/concurrency-limits-core/src/main/java/com/netflix/concurrency/limits/limit/Gradient2Limit.java>`_:
 
-* After warmup, when the baseline exceeds twice the sample, reduce it by an additional 5% per
-  nonempty window so that a prolonged slowdown does not leave the baseline inflated for several
-  half-lives after recovery.
+* After warmup, use one-thirtieth of the configured half-life (10s by default) while the baseline
+  exceeds twice the sample RTT. This lets the baseline fall quickly after a prolonged slowdown.
+  If it reaches twice the sample RTT within a window, the ordinary half-life applies to the rest
+  of that window.
 * Add the relative buffer to the baseline and divide by the sample
   RTT. Clamp this gradient to [0.5, 1.0].
 * If the highest in-flight count observed at a sampled completion is below half the estimated

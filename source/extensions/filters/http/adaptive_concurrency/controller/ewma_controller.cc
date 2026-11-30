@@ -11,6 +11,11 @@ namespace Extensions {
 namespace HttpFilters {
 namespace AdaptiveConcurrency {
 namespace Controller {
+namespace {
+
+constexpr double FastDecayRateMultiplier = 30.0;
+
+} // namespace
 
 absl::StatusOr<std::shared_ptr<EwmaController>>
 EwmaController::create(const Config& config, Event::Dispatcher& dispatcher,
@@ -102,12 +107,17 @@ void EwmaController::updateWindow() {
   if (warmup_count_ < warmup_windows_) {
     baseline_us_ += (sample - baseline_us_) / ++warmup_count_;
   } else {
-    const double alpha = -std::expm1(-std::log(2.0) * elapsed / half_life_);
-    baseline_us_ += alpha * (sample - baseline_us_);
-    // After a brownout, do not wait several half-lives to unlearn an inflated baseline.
+    auto decay_time = elapsed;
     if (baseline_us_ > 2.0 * sample) {
-      baseline_us_ *= 0.95;
+      // At the threshold the distance to the sample is one sample RTT. Apply the faster rate
+      // only until that point, even when the baseline crosses it within this window.
+      const double half_lives_to_threshold = std::log2((baseline_us_ - sample) / sample);
+      const std::chrono::duration<double> time_to_threshold =
+          half_life_ * (half_lives_to_threshold / FastDecayRateMultiplier);
+      decay_time += std::min(elapsed, time_to_threshold) * (FastDecayRateMultiplier - 1.0);
     }
+    const double alpha = -std::expm1(-std::log(2.0) * decay_time / half_life_);
+    baseline_us_ += alpha * (sample - baseline_us_);
   }
   stats_.baseline_rtt_msecs_.set(baseline_us_ / 1000.0);
   stats_.sample_rtt_msecs_.set(sample / 1000.0);

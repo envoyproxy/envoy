@@ -1,3 +1,6 @@
+#include <array>
+#include <string>
+
 #include "envoy/extensions/filters/http/adaptive_concurrency/v3/adaptive_concurrency.pb.validate.h"
 
 #include "source/extensions/filters/http/adaptive_concurrency/controller/ewma_controller.h"
@@ -202,6 +205,37 @@ TEST_F(EwmaControllerTest, FastBaselineRecoveryAfterTwentyMinuteBrownout) {
   }
   EXPECT_LE(gauge("baseline_rtt_msecs"), 21);
   EXPECT_GE(gauge("baseline_rtt_msecs"), 10);
+}
+
+TEST_F(EwmaControllerTest, FastDecayIsInvariantToUpdateInterval) {
+  std::array<uint64_t, 4> reference_baselines{};
+  for (const int interval_seconds : {1, 3, 5}) {
+    SCOPED_TRACE(interval_seconds);
+    const auto interval = std::chrono::seconds(interval_seconds);
+    start("concurrency_update_interval: " + std::to_string(interval_seconds) +
+          "s\nhalf_life: 300s\nwarmup_windows: 1");
+    record(100ms);
+    tick(interval);
+
+    // Compare at 15, 30, 45, and 60 seconds, including times after the baseline crosses 2x RTT.
+    for (int elapsed = interval_seconds; elapsed <= 60; elapsed += interval_seconds) {
+      record(10ms);
+      tick(interval);
+      if (elapsed % 15 == 0) {
+        SCOPED_TRACE(elapsed);
+        const auto baseline = gauge("baseline_rtt_msecs");
+        auto& reference = reference_baselines[elapsed / 15 - 1];
+        if (interval_seconds == 1) {
+          reference = baseline;
+        } else {
+          EXPECT_NEAR(baseline, reference, 1);
+        }
+      }
+    }
+  }
+
+  EXPECT_NEAR(reference_baselines[0], 42, 2); // Fast decay is still active.
+  EXPECT_NEAR(reference_baselines[3], 19, 2); // The baseline now decays at the ordinary rate.
 }
 
 TEST_F(EwmaControllerTest, RejectsInconsistentOrInvalidParameters) {
