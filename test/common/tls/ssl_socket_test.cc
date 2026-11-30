@@ -8060,6 +8060,167 @@ TEST_P(SslSocketTest, SetSignatureAlgorithmsFailure) {
                             "Failed to initialize TLS signature algorithms invalid_sigalg_name");
 }
 
+namespace {
+
+// Handshakes from several upstream contexts that share one context manager, so identical CA
+// content can share one store, against servers with good, wrong-CA and revoked certificates.
+void testSharedCaStoreHandshakes(Network::Address::IpVersion version, bool share_store,
+                                 TlsParameters::TlsProtocol tls_version) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.share_tls_ca_store", share_store ? "true" : "false"}});
+  Event::SimulatedTimeSystem time_system;
+  Stats::TestUtil::TestStore server_stats_store;
+  Stats::TestUtil::TestStore client_stats_store;
+  Api::ApiPtr server_api = Api::createApiForTest(server_stats_store, time_system);
+  Api::ApiPtr client_api = Api::createApiForTest(client_stats_store, time_system);
+  NiceMock<Server::Configuration::MockTransportSocketFactoryContext> server_factory_context;
+  ON_CALL(server_factory_context.server_context_, api()).WillByDefault(ReturnRef(*server_api));
+  NiceMock<Server::Configuration::MockTransportSocketFactoryContext> client_factory_context;
+  ON_CALL(client_factory_context.server_context_, api()).WillByDefault(ReturnRef(*client_api));
+  NiceMock<Server::Configuration::MockServerFactoryContext> manager_factory_context;
+  ContextManagerImpl manager(manager_factory_context);
+  Event::DispatcherPtr dispatcher = server_api->allocateDispatcher("test_thread");
+
+  auto make_server = [&](const std::string& cert,
+                         const std::string& key) -> std::unique_ptr<ServerSslSocketFactory> {
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+    auto* tls_certificate = server_tls_context.mutable_common_tls_context()->add_tls_certificates();
+    tls_certificate->mutable_certificate_chain()->set_filename(
+        TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/" + cert));
+    tls_certificate->mutable_private_key()->set_filename(
+        TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/" + key));
+    auto server_cfg =
+        *ServerContextConfigImpl::create(server_tls_context, server_factory_context, {}, false);
+    return *ServerSslSocketFactory::create(std::move(server_cfg), manager,
+                                           *server_stats_store.rootScope());
+  };
+
+  auto make_client = [&](bool with_crl) -> std::unique_ptr<ClientSslSocketFactory> {
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+    auto* common_context = client_tls_context.mutable_common_tls_context();
+    common_context->mutable_validation_context()->mutable_trusted_ca()->set_filename(
+        TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+    if (with_crl) {
+      common_context->mutable_validation_context()->mutable_crl()->set_filename(
+          TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.crl"));
+    }
+    common_context->mutable_tls_params()->set_tls_minimum_protocol_version(tls_version);
+    common_context->mutable_tls_params()->set_tls_maximum_protocol_version(tls_version);
+    auto client_cfg = *ClientContextConfigImpl::create(client_tls_context, client_factory_context);
+    return *ClientSslSocketFactory::create(std::move(client_cfg), manager,
+                                           *client_stats_store.rootScope());
+  };
+
+  auto handshake = [&](const std::string& label, ServerSslSocketFactory& server_factory,
+                       ClientSslSocketFactory& client_factory, bool expect_success) {
+    SCOPED_TRACE(label);
+    NiceMock<Runtime::MockLoader> runtime;
+    auto socket = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+        Network::Test::getCanonicalLoopbackAddress(version));
+    Network::MockTcpListenerCallbacks callbacks;
+    NiceMock<Network::MockListenerConfig> listener_config;
+    Server::ThreadLocalOverloadStateOptRef overload_state;
+    Network::ListenerPtr listener =
+        createListener(socket, callbacks, runtime, listener_config, overload_state,
+                       server_api->randomGenerator(), *dispatcher);
+    Network::ClientConnectionPtr client_connection = dispatcher->createClientConnection(
+        socket->connectionInfoProvider().localAddress(), Network::Address::InstanceConstSharedPtr(),
+        client_factory.createTransportSocket(nullptr, nullptr), nullptr, nullptr);
+    Network::ConnectionPtr server_connection;
+    Network::MockConnectionCallbacks server_connection_callbacks;
+    NiceMock<StreamInfo::MockStreamInfo> stream_info;
+    EXPECT_CALL(callbacks, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& accepted) -> void {
+          server_connection = dispatcher->createServerConnection(
+              std::move(accepted), server_factory.createDownstreamTransportSocket(), stream_info);
+          server_connection->addConnectionCallbacks(server_connection_callbacks);
+        });
+    EXPECT_CALL(callbacks, recordConnectionsAcceptedOnSocketEvent(_));
+    Network::MockConnectionCallbacks client_connection_callbacks;
+    client_connection->addConnectionCallbacks(client_connection_callbacks);
+    size_t connect_count = 0;
+    auto connect_second_time = [&]() {
+      if (++connect_count == 2) {
+        server_connection->close(Network::ConnectionCloseType::NoFlush);
+        client_connection->close(Network::ConnectionCloseType::NoFlush);
+        dispatcher->exit();
+      }
+    };
+    size_t close_count = 0;
+    auto close_second_time = [&]() {
+      if (++close_count == 2) {
+        dispatcher->exit();
+      }
+    };
+    if (expect_success) {
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void { connect_second_time(); });
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+          .WillOnce([&](Network::ConnectionEvent) -> void { connect_second_time(); });
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::LocalClose));
+    } else {
+      EXPECT_CALL(client_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+          .WillOnce([&](Network::ConnectionEvent) -> void { close_second_time(); });
+      EXPECT_CALL(server_connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+          .WillOnce([&](Network::ConnectionEvent) -> void { close_second_time(); });
+    }
+
+    const uint64_t verify_errors_before =
+        client_stats_store.counter("ssl.fail_verify_error").value();
+    client_connection->connect();
+    dispatcher->run(Event::Dispatcher::RunType::Block);
+
+    if (expect_success) {
+      EXPECT_EQ("", client_connection->transportFailureReason());
+      EXPECT_EQ(verify_errors_before, client_stats_store.counter("ssl.fail_verify_error").value());
+    } else {
+      EXPECT_NE("", client_connection->transportFailureReason());
+      EXPECT_EQ(verify_errors_before + 1,
+                client_stats_store.counter("ssl.fail_verify_error").value());
+    }
+  };
+
+  auto good_server = make_server("san_dns2_cert.pem", "san_dns2_key.pem");
+  auto wrong_ca_server = make_server("selfsigned_cert.pem", "selfsigned_key.pem");
+  auto revoked_server = make_server("san_dns_cert.pem", "san_dns_key.pem");
+
+  std::vector<std::unique_ptr<ClientSslSocketFactory>> clients;
+  for (int i = 0; i < 3; ++i) {
+    clients.push_back(make_client(false));
+  }
+  auto crl_client = make_client(true);
+
+  // Contexts trusting the same CA each verify a server signed by it.
+  for (const auto& client : clients) {
+    handshake("good server", *good_server, *client, true);
+  }
+  // A shared store never trusts a certificate the CA did not sign.
+  for (const auto& client : clients) {
+    handshake("wrong CA server", *wrong_ca_server, *client, false);
+  }
+  // A context with its own CRL rejects a revoked certificate that a CRL-less context accepts.
+  handshake("revoked, CRL client", *revoked_server, *crl_client, false);
+  handshake("revoked, no CRL", *revoked_server, *clients[0], true);
+  handshake("good, CRL client", *good_server, *crl_client, true);
+  // The shared store outlives the first context that used it.
+  clients[0].reset();
+  handshake("good after reset", *good_server, *clients[1], true);
+  handshake("wrong CA after reset", *wrong_ca_server, *clients[2], false);
+}
+
+} // namespace
+
+TEST_P(SslSocketTest, SharedCaStoreHandshakes) {
+  for (const bool share_store : {true, false}) {
+    for (const auto tls_version : {TlsParameters::TLSv1_2, TlsParameters::TLSv1_3}) {
+      SCOPED_TRACE(absl::StrCat("share_store=", share_store, " tls_version=", tls_version));
+      testSharedCaStoreHandshakes(version_, share_store, tls_version);
+    }
+  }
+}
+
 TEST_P(SslSocketTest, RevokedCertificate) {
 
   const std::string server_ctx_yaml = R"EOF(
