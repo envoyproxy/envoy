@@ -211,7 +211,7 @@ void UdpListenerWorkerRouterImpl::deliver(uint32_t dest_worker_index, UdpRecvDat
     if (workers_.empty()) {
       return;
     }
-    ENVOY_LOG_EVERY_POW_2_MISC(info,
+    ENVOY_LOG_EVERY_POW_2_MISC(debug,
                                "udp worker index {} is not one of this instance's {} workers "
                                "(hot restart parent with more workers); delivering to worker {}",
                                dest_worker_index, workers_.size(),
