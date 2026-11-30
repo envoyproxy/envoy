@@ -49,7 +49,11 @@ test_program(name = "no_program_init")
 
 test_program(name = "program_init_assert")
 
+test_program(name = "program_init_count")
+
 test_program(name = "program_init_fail")
+
+test_program(name = "program_init_fail_once")
 
 test_program(name = "abi_version_mismatch")
 
@@ -270,6 +274,14 @@ test_program(name = "lb_round_robin")
 test_program(name = "lb_config_new_fail")
 
 test_program(name = "lb_callbacks_test")
+
+test_program(name = "lb_server_initialized_test")
+
+test_program(name = "lb_server_initialized_no_schedule")
+
+test_program(name = "lb_callout_timer")
+
+test_program(name = "lb_integration_test")
 
 test_program(name = "lb_new_fail")
 
