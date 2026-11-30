@@ -1215,8 +1215,8 @@ TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedOnDisconnect) 
   EXPECT_TRUE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
 }
 
-// Header values come from the upstream and HDS reports them in protobuf strings: a value that is not
-// valid UTF-8 is sanitised, and a long one is truncated.
+// Header values come from the upstream and HDS reports them in protobuf strings: a value that is
+// not valid UTF-8 is sanitized, and a long one is truncated.
 TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataSanitizesValues) {
   setupResponseHeadersToMetadataHC();
   EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
@@ -1234,9 +1234,9 @@ TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataSanitizesValues) {
       .WillOnce(Return(45000));
   EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
-  respondHeaders(0, {{":status", "200"},
-                     {"x-probe-status", std::string(1000, 'a')},
-                     {"x-probe-zone", "z\xff"}});
+  respondHeaders(
+      0,
+      {{":status", "200"}, {"x-probe-status", std::string(1000, 'a')}, {"x-probe-zone", "z\xff"}});
   const auto& metadata =
       cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata();
   EXPECT_EQ(std::string(256, 'a'), metadata.at("x-probe-status"));
@@ -1271,6 +1271,35 @@ TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedWhenHostRemove
               close(Network::ConnectionCloseType::Abort, _));
   cluster_->prioritySet().getMockHostSet(0)->hosts_.clear();
   cluster_->prioritySet().getMockHostSet(0)->runCallbacks({}, {host});
+  EXPECT_TRUE(host->healthCheckMetadata().empty());
+}
+
+// An HDS update can replace the health checker and keep the host, so the metadata is also cleared
+// when the health checker is destroyed with its sessions.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedWhenHealthCheckerDestroyed) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(host->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  health_checker_.reset();
   EXPECT_TRUE(host->healthCheckMetadata().empty());
 }
 

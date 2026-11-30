@@ -179,6 +179,9 @@ private:
     // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
     // The protocol used for the health check request.
     Http::Protocol protocol_;
+    // Copied from `parent_` because onDeferredDelete() also runs from ~HealthCheckerImplBase(),
+    // when the members of `parent_` are already destroyed.
+    const bool collects_response_headers_ : 1;
     bool expect_reset_ : 1 = false;
     bool reuse_connection_ : 1 = false;
     bool request_in_flight_ : 1 = false;

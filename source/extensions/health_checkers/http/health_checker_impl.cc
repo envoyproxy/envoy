@@ -273,7 +273,8 @@ HttpHealthCheckerImpl::HttpActiveHealthCheckSession::HttpActiveHealthCheckSessio
       local_connection_info_provider_(std::make_shared<Network::ConnectionInfoSetterImpl>(
           Network::Utility::getCanonicalIpv4LoopbackAddress(),
           Network::Utility::getCanonicalIpv4LoopbackAddress())),
-      protocol_(codecClientTypeToProtocol(parent_.codec_client_type_)) {}
+      protocol_(codecClientTypeToProtocol(parent_.codec_client_type_)),
+      collects_response_headers_(!parent_.response_headers_to_metadata_.empty()) {}
 
 HttpHealthCheckerImpl::HttpActiveHealthCheckSession::~HttpActiveHealthCheckSession() {
   ASSERT(client_ == nullptr);
@@ -283,7 +284,7 @@ HttpHealthCheckerImpl::HttpActiveHealthCheckSession::~HttpActiveHealthCheckSessi
 void HttpHealthCheckerImpl::HttpActiveHealthCheckSession::onDeferredDelete() {
   // The host outlives this session and may be reused by a health checker that does not collect
   // response headers, so do not leave the metadata of this session's responses on it.
-  if (!parent_.response_headers_to_metadata_.empty()) {
+  if (collects_response_headers_) {
     host_->setHealthCheckMetadata({});
   }
   abortNegotiatingConnection();
@@ -570,7 +571,7 @@ void HttpHealthCheckerImpl::HttpActiveHealthCheckSession::onResponseComplete() {
   if (response_headers_ != nullptr) {
     host_->setLastHealthCheckHttpStatus(response_code);
     // Only touch the host's health check metadata when response headers are configured.
-    if (!parent_.response_headers_to_metadata_.empty()) {
+    if (collects_response_headers_) {
       absl::flat_hash_map<std::string, std::string> metadata;
       for (const Http::LowerCaseString& header : parent_.response_headers_to_metadata_) {
         const auto value = Http::HeaderUtility::getAllOfHeaderAsString(*response_headers_, header);
@@ -578,8 +579,8 @@ void HttpHealthCheckerImpl::HttpActiveHealthCheckSession::onResponseComplete() {
           // The value comes from the upstream and is reported in a protobuf string, so it must be
           // valid UTF-8, and it is bounded in size.
           metadata.emplace(header.get(),
-                           MessageUtil::sanitizeUtf8String(
-                               value.result().value().substr(0, kMaxResponseHeaderMetadataValueSize)));
+                           MessageUtil::sanitizeUtf8String(value.result().value().substr(
+                               0, kMaxResponseHeaderMetadataValueSize)));
         }
       }
       host_->setHealthCheckMetadata(std::move(metadata));
@@ -628,7 +629,7 @@ bool HttpHealthCheckerImpl::HttpActiveHealthCheckSession::shouldClose() const {
 void HttpHealthCheckerImpl::HttpActiveHealthCheckSession::onNetworkFailure() {
   // There is no response to take header values from, so do not let HDS keep reporting those of an
   // earlier response.
-  if (!parent_.response_headers_to_metadata_.empty()) {
+  if (collects_response_headers_) {
     host_->setHealthCheckMetadata({});
   }
 }
