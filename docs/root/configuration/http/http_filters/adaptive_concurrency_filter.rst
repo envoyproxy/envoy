@@ -114,13 +114,17 @@ requests without temporarily reducing concurrency to measure minRTT. This avoids
 healthy traffic during a probe or replacing the baseline with the result of a single unlucky probe.
 A sustained latency increase can still become part of the baseline.
 
-The controller summarizes each nonempty sample window with a percentile (p50 by default). For
-example, one 5s request among 99 requests taking 2ms does not move the median away from 2ms.
-The same percentile is used for the short-term sample and the long-term baseline. The baseline
-starts as the mean of the first ``warmup_windows`` window percentiles (default 10). Subsequent
-nonempty windows move it towards the sample with weight :math:`1 - 2^{-\Delta t / H}`, where
-:math:`H` is the configured half-life (default 300s) and :math:`\Delta t` is the duration of that
-window. Empty windows and cancelled requests contribute no samples.
+The controller summarizes RTT with a percentile (p50 by default) once it has at least ten
+completed requests. A window with ten or more completions supplies the RTT for both the limit and
+the baseline. When completions are sparse, the controller combines samples across windows for
+the baseline and uses one percentile over the combined samples. It discards the partial batch
+after 30s from the close of its first window or when a window supplies enough samples on its own.
+
+The baseline starts as the mean of the first ``warmup_windows`` qualifying percentiles (default
+10). Subsequent observations move it towards the sample with weight :math:`1 - 2^{-\Delta t / H}`,
+where :math:`H` is the configured half-life (default 300s) and :math:`\Delta t` is the total
+duration of the nonempty windows contributing to the observation. Cancelled requests contribute
+to the in-flight count while active. Only completed requests contribute RTT samples.
 
 The limit update adapts the stabilizing mechanisms from
 `Netflix Gradient2Limit
@@ -128,12 +132,13 @@ The limit update adapts the stabilizing mechanisms from
 
 * After warmup, use one-thirtieth of the configured half-life (10s by default) while the baseline
   exceeds twice the sample RTT. This lets the baseline fall quickly after a prolonged slowdown.
-  If it reaches twice the sample RTT within a window, the ordinary half-life applies to the rest
-  of that window.
+  If it reaches twice the sample RTT during an observation, the ordinary half-life applies to the
+  remaining time covered by that observation.
 * Add the relative buffer to the baseline and divide by the sample
   RTT. Clamp this gradient to [0.5, 1.0].
-* If the highest in-flight count observed at a sampled completion is below half the estimated
-  limit, leave the limit unchanged: there is not enough demand to size it.
+* The limit updates only if the current window has at least ten completed requests and its peak
+  in-flight count reaches half the estimated limit. Admissions update the peak, and each window
+  starts with the in-flight requests carried over from the previous window.
 * Otherwise, the target is the current estimate times the gradient plus headroom. Headroom is
   25% of the current estimate, up to four requests. For example, at a limit of 4 and a gradient
   of 0.5, the target is 3 rather than 6, so the controller can reduce a small limit under load.
@@ -294,4 +299,4 @@ The EWMA controller uses the namespace *http.<stat_prefix>.adaptive_concurrency.
   concurrency_limit, Gauge, The current integer admission limit.
   gradient, Gauge, The latest buffered baseline to sample ratio bounded between 0.5 and 1.0 and multiplied by 1000.
   baseline_rtt_msecs, Gauge, The learned long-term RTT baseline in milliseconds.
-  sample_rtt_msecs, Gauge, The configured percentile of the latest nonempty window in milliseconds.
+  sample_rtt_msecs, Gauge, The configured percentile of the latest qualifying RTT observation in milliseconds.

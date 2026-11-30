@@ -14,6 +14,16 @@ namespace Controller {
 namespace {
 
 constexpr double FastDecayRateMultiplier = 30.0;
+constexpr uint64_t MinRttSamples = 10;
+constexpr auto PendingBaselineLifetime = std::chrono::seconds(30);
+
+uint32_t currentInflight(uint64_t state) { return static_cast<uint32_t>(state); }
+
+uint32_t peakInflight(uint64_t state) { return static_cast<uint32_t>(state >> 32); }
+
+uint64_t inflightState(uint32_t current, uint32_t peak) {
+  return (static_cast<uint64_t>(peak) << 32) | current;
+}
 
 } // namespace
 
@@ -49,6 +59,7 @@ EwmaController::EwmaController(const Config& config, Event::Dispatcher& dispatch
                   100.0),
       relative_buffer_(PROTOBUF_PERCENT_TO_DOUBLE_OR_DEFAULT(config, buffer, 25) / 100.0),
       minimum_(minimum), maximum_(maximum), limit_(initial), samples_(hist_fast_alloc(), hist_free),
+      pending_baseline_samples_(hist_fast_alloc(), hist_free),
       window_start_(time_source.monotonicTime()), estimated_limit_(initial),
       timer_(dispatcher.createTimer([this]() {
         updateWindow();
@@ -60,9 +71,11 @@ EwmaController::EwmaController(const Config& config, Event::Dispatcher& dispatch
 
 RequestForwardingAction EwmaController::forwardingDecision() {
   const auto limit = concurrencyLimit();
-  auto current = outstanding_.load(std::memory_order_relaxed);
-  while (current < limit) {
-    if (outstanding_.compare_exchange_weak(current, current + 1, std::memory_order_relaxed)) {
+  auto state = inflight_and_peak_.load(std::memory_order_relaxed);
+  while (currentInflight(state) < limit) {
+    const uint32_t admitted = currentInflight(state) + 1;
+    const auto next = inflightState(admitted, std::max(peakInflight(state), admitted));
+    if (inflight_and_peak_.compare_exchange_weak(state, next, std::memory_order_relaxed)) {
       return RequestForwardingAction::Forward;
     }
   }
@@ -73,16 +86,28 @@ RequestForwardingAction EwmaController::forwardingDecision() {
 void EwmaController::recordLatencySample(MonotonicTime rq_send_time) {
   const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
       time_source_.monotonicTime() - rq_send_time);
-  const auto inflight = outstanding_.fetch_sub(1, std::memory_order_relaxed);
-  ASSERT(inflight > 0);
   absl::MutexLock lock(mutex_);
+  releaseRequest();
   hist_insert(samples_.get(), elapsed.count(), 1);
-  peak_inflight_ = std::max(peak_inflight_, inflight);
 }
 
-void EwmaController::cancelLatencySample() {
-  ASSERT(outstanding_.load(std::memory_order_relaxed) > 0);
-  outstanding_.fetch_sub(1, std::memory_order_relaxed);
+void EwmaController::cancelLatencySample() { releaseRequest(); }
+
+void EwmaController::releaseRequest() {
+  // Decrement the low half only. Each admitted request is completed or cancelled once.
+  const auto previous = inflight_and_peak_.fetch_sub(1, std::memory_order_relaxed);
+  ASSERT(currentInflight(previous) > 0);
+}
+
+uint32_t EwmaController::takeInflightPeak() {
+  auto state = inflight_and_peak_.load(std::memory_order_relaxed);
+  while (true) {
+    const uint32_t current = currentInflight(state);
+    if (inflight_and_peak_.compare_exchange_weak(state, inflightState(current, current),
+                                                 std::memory_order_relaxed)) {
+      return peakInflight(state);
+    }
+  }
 }
 
 void EwmaController::updateWindow() {
@@ -90,43 +115,53 @@ void EwmaController::updateWindow() {
   const std::chrono::duration<double> elapsed = now - window_start_;
   window_start_ = now;
 
+  auto baseline_elapsed = elapsed;
   double sample;
   uint32_t peak;
+  bool enough_window_samples;
   {
     absl::MutexLock lock(mutex_);
-    if (hist_sample_count(samples_.get()) == 0) {
+    // Close the histogram and the load observation together, even when no requests completed.
+    peak = takeInflightPeak();
+    const auto sample_count = hist_sample_count(samples_.get());
+    enough_window_samples = sample_count >= MinRttSamples;
+    if (enough_window_samples || now - pending_baseline_since_ >= PendingBaselineLifetime) {
+      hist_clear(pending_baseline_samples_.get());
+      pending_baseline_elapsed_ = {};
+    }
+    if (sample_count == 0) {
       return;
     }
-    hist_approx_quantile(samples_.get(), &percentile_, 1, &sample);
-    hist_clear(samples_.get());
-    peak = peak_inflight_;
-    peak_inflight_ = 0;
+
+    auto* observation = samples_.get();
+    if (!enough_window_samples) {
+      if (hist_sample_count(pending_baseline_samples_.get()) == 0) {
+        pending_baseline_since_ = now;
+      }
+      hist_accumulate(pending_baseline_samples_.get(), &observation, 1);
+      hist_clear(observation);
+      pending_baseline_elapsed_ += elapsed;
+      observation = pending_baseline_samples_.get();
+      if (hist_sample_count(observation) < MinRttSamples) {
+        return;
+      }
+      baseline_elapsed = pending_baseline_elapsed_;
+      pending_baseline_elapsed_ = {};
+    }
+    hist_approx_quantile(observation, &percentile_, 1, &sample);
+    hist_clear(observation);
   }
 
   sample = std::max(1.0, sample); // Keep sub-microsecond RTTs finite in the ratio below.
-  if (warmup_count_ < warmup_windows_) {
-    baseline_us_ += (sample - baseline_us_) / ++warmup_count_;
-  } else {
-    auto decay_time = elapsed;
-    if (baseline_us_ > 2.0 * sample) {
-      // At the threshold the distance to the sample is one sample RTT. Apply the faster rate
-      // only until that point, even when the baseline crosses it within this window.
-      const double half_lives_to_threshold = std::log2((baseline_us_ - sample) / sample);
-      const std::chrono::duration<double> time_to_threshold =
-          half_life_ * (half_lives_to_threshold / FastDecayRateMultiplier);
-      decay_time += std::min(elapsed, time_to_threshold) * (FastDecayRateMultiplier - 1.0);
-    }
-    const double alpha = -std::expm1(-std::log(2.0) * decay_time / half_life_);
-    baseline_us_ += alpha * (sample - baseline_us_);
-  }
+  updateBaseline(sample, baseline_elapsed);
   stats_.baseline_rtt_msecs_.set(baseline_us_ / 1000.0);
   stats_.sample_rtt_msecs_.set(sample / 1000.0);
   const double buffer = baseline_us_ * relative_buffer_;
   const double gradient = std::clamp((baseline_us_ + buffer) / sample, 0.5, 1.0);
   stats_.gradient_.set(gradient * 1000);
 
-  // Sparse traffic still teaches the baseline, but does not justify changing the admission limit.
-  if (peak < estimated_limit_ / 2.0) {
+  // Admission needs both enough completions and enough demand in this window.
+  if (!enough_window_samples || peak < estimated_limit_ / 2.0) {
     return;
   }
   // Keep the queue allowance below the 50% reduction available at the minimum gradient,
@@ -137,6 +172,24 @@ void EwmaController::updateWindow() {
                                 static_cast<double>(minimum_), static_cast<double>(maximum_));
   limit_.store(static_cast<uint32_t>(estimated_limit_), std::memory_order_relaxed);
   stats_.concurrency_limit_.set(concurrencyLimit());
+}
+
+void EwmaController::updateBaseline(double sample, std::chrono::duration<double> elapsed) {
+  if (warmup_count_ < warmup_windows_) {
+    baseline_us_ += (sample - baseline_us_) / ++warmup_count_;
+    return;
+  }
+  auto decay_time = elapsed;
+  if (baseline_us_ > 2.0 * sample) {
+    // At the threshold the distance to the sample is one sample RTT. Apply the faster rate
+    // only until that point, even when the baseline crosses it within this window.
+    const double half_lives_to_threshold = std::log2((baseline_us_ - sample) / sample);
+    const std::chrono::duration<double> time_to_threshold =
+        half_life_ * (half_lives_to_threshold / FastDecayRateMultiplier);
+    decay_time += std::min(elapsed, time_to_threshold) * (FastDecayRateMultiplier - 1.0);
+  }
+  const double alpha = -std::expm1(-std::log(2.0) * decay_time / half_life_);
+  baseline_us_ += alpha * (sample - baseline_us_);
 }
 
 } // namespace Controller

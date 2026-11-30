@@ -99,18 +99,21 @@ message GradientControllerConfig {
   MinimumRTTCalculationParams min_rtt_calc_params = 3 [(validate.rules).message = {required: true}];
 }
 
-// A probe-free controller inspired by Netflix Gradient2. Each nonempty sample window contributes
-// one RTT percentile to a long-term exponentially weighted moving average (EWMA).
+// A probe-free controller inspired by Netflix Gradient2. RTT observations with enough completed
+// requests contribute a percentile to a long-term exponentially weighted moving average (EWMA).
 // [#next-free-field: 9]
 message EwmaControllerConfig {
-  // Time between limit updates. Defaults to 1s. Empty windows do not update the controller.
+  // Sampling interval for limit updates. Defaults to 1s. Only windows with at least ten completed
+  // requests can change the limit.
   google.protobuf.Duration concurrency_update_interval = 1
       [(validate.rules).duration = {gte {nanos: 1000000}}];
 
-  // Half-life of the baseline over nonempty windows after initialization. Defaults to 300s.
+  // Half-life of the baseline over the time covered by accepted RTT observations after
+  // initialization. Defaults to 300s.
   google.protobuf.Duration half_life = 2 [(validate.rules).duration = {gte {nanos: 1000000}}];
 
-  // Number of nonempty window percentiles averaged to initialize the baseline. Defaults to 10.
+  // Number of RTT percentiles averaged to initialize the baseline. Defaults to 10. Each percentile
+  // needs at least ten completed requests, which may be collected across several windows.
   google.protobuf.UInt32Value warmup_windows = 3 [(validate.rules).uint32 = {gt: 0}];
 
   // Lower bound on the calculated limit. Defaults to 3.

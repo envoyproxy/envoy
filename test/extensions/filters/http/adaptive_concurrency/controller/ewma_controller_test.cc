@@ -35,12 +35,29 @@ protected:
     controller_ = std::move(result.value());
   }
 
-  void record(std::chrono::microseconds latency, uint32_t count = 1) {
+  void admit(uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
       ASSERT_EQ(RequestForwardingAction::Forward, controller_->forwardingDecision());
     }
+  }
+
+  void cancel(uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      controller_->cancelLatencySample();
+    }
+  }
+
+  void record(std::chrono::microseconds latency, uint32_t count = 1) {
+    admit(count);
     for (uint32_t i = 0; i < count; ++i) {
       controller_->recordLatencySample(time_.monotonicTime() - latency);
+    }
+  }
+
+  void recordWindow(std::chrono::microseconds latency, uint32_t peak = 1) {
+    record(latency, peak);
+    for (uint32_t completed = peak; completed < 10; ++completed) {
+      record(latency);
     }
   }
 
@@ -66,20 +83,18 @@ TEST_F(EwmaControllerTest, BoundsAdmissionCancellationAndIdleWindows) {
   }
   EXPECT_EQ(RequestForwardingAction::Block, controller_->forwardingDecision());
   EXPECT_EQ(1, stats_.counter("test.rq_blocked").value());
-  for (int i = 0; i < 3; ++i) {
-    controller_->cancelLatencySample();
-  }
+  cancel(3);
   tick();
   EXPECT_EQ(0, gauge("baseline_rtt_msecs"));
   // Even sub-microsecond samples yield a finite gradient.
-  record(0us, 3);
+  recordWindow(0us, 3);
   tick();
   EXPECT_EQ(1000, gauge("gradient"));
   EXPECT_EQ(3, controller_->concurrencyLimit());
   // At this small limit a healthy, busy window grows the estimate by 5%. Fractional
   // increases accumulate across windows until there is room to admit another request.
   for (int i = 0; i < 5; ++i) {
-    record(0us, 3);
+    recordWindow(0us, 3);
     tick();
   }
   EXPECT_EQ(4, controller_->concurrencyLimit());
@@ -101,30 +116,30 @@ TEST_F(EwmaControllerTest, WindowMedianRejectsIsolatedOutlier) {
 
 TEST_F(EwmaControllerTest, CustomPercentileWarmupAndHalfLife) {
   start("sample_aggregate_percentile: {value: 90}\nwarmup_windows: 2\nhalf_life: 1s");
-  record(2ms);
-  record(10ms, 2);
+  record(2ms, 3);
+  recordWindow(10ms, 2);
   tick();
   EXPECT_NEAR(10, gauge("sample_rtt_msecs"), 1);
   for (int i = 0; i < 5; ++i) {
     tick();
   }
-  record(30ms);
+  recordWindow(30ms);
   tick();
   EXPECT_NEAR(20, gauge("baseline_rtt_msecs"), 1);
   for (int i = 0; i < 5; ++i) {
     tick();
   }
-  record(60ms);
+  recordWindow(60ms);
   tick();
   EXPECT_NEAR(40, gauge("baseline_rtt_msecs"), 1);
 }
 
 TEST_F(EwmaControllerTest, WarmupAveragesWindowPercentilesBeforeAcceleratedDecay) {
   start("warmup_windows: 2");
-  record(100ms);
+  recordWindow(100ms);
   tick();
   const double slow = gauge("sample_rtt_msecs");
-  record(2ms);
+  recordWindow(2ms);
   tick();
   EXPECT_NEAR((slow + gauge("sample_rtt_msecs")) / 2, gauge("baseline_rtt_msecs"), 1);
 }
@@ -132,17 +147,17 @@ TEST_F(EwmaControllerTest, WarmupAveragesWindowPercentilesBeforeAcceleratedDecay
 TEST_F(EwmaControllerTest, SmoothedAndBoundedLimitOnlyChangesUnderLoad) {
   start("min_concurrency_limit: 98\ninitial_concurrency: 100\nmax_concurrency_limit: 101\n"
         "warmup_windows: 1\nbuffer: {value: 0}");
-  record(10ms);
+  recordWindow(10ms);
   tick();
-  record(1s);
+  recordWindow(1s);
   tick();
   EXPECT_EQ(500, gauge("gradient"));
   EXPECT_EQ(100, controller_->concurrencyLimit()); // Application-limited window.
-  record(1s, 100);
+  recordWindow(1s, 100);
   tick();
   EXPECT_EQ(98, controller_->concurrencyLimit());
   for (int i = 0; i < 8; ++i) {
-    record(10ms, 98);
+    recordWindow(10ms, 98);
     tick();
   }
   EXPECT_EQ(101, controller_->concurrencyLimit());
@@ -152,22 +167,22 @@ TEST_F(EwmaControllerTest, SmoothedAndBoundedLimitOnlyChangesUnderLoad) {
 TEST_F(EwmaControllerTest, SaturatedSmallLimitBacksOffAndRecovers) {
   start("min_concurrency_limit: 1\ninitial_concurrency: 4\nmax_concurrency_limit: 4\n"
         "warmup_windows: 1\nhalf_life: 3600s");
-  record(10ms, 4);
+  recordWindow(10ms, 4);
   tick();
   ASSERT_EQ(4, controller_->concurrencyLimit());
 
-  record(100ms, 4);
+  recordWindow(100ms, 4);
   tick();
   ASSERT_EQ(500, gauge("gradient"));
   EXPECT_EQ(3, controller_->concurrencyLimit());
   for (int i = 0; i < 32; ++i) {
-    record(100ms, controller_->concurrencyLimit());
+    recordWindow(100ms, controller_->concurrencyLimit());
     tick();
   }
   EXPECT_EQ(1, controller_->concurrencyLimit());
 
   for (int i = 0; i < 32; ++i) {
-    record(10ms, controller_->concurrencyLimit());
+    recordWindow(10ms, controller_->concurrencyLimit());
     tick();
   }
   EXPECT_EQ(4, controller_->concurrencyLimit());
@@ -186,13 +201,105 @@ TEST_F(EwmaControllerTest, HalfUtilizationBoundaryAndSmoothedDecrease) {
   EXPECT_EQ(90, controller_->concurrencyLimit());
 }
 
+TEST_F(EwmaControllerTest, CountsPeakAtAdmissionBeforeCancellations) {
+  start("initial_concurrency: 100\nwarmup_windows: 1");
+  recordWindow(10ms);
+  tick();
+
+  admit(50);
+  cancel(40);
+  for (int i = 0; i < 10; ++i) {
+    controller_->recordLatencySample(time_.monotonicTime() - 100ms);
+  }
+  tick();
+  EXPECT_EQ(90, controller_->concurrencyLimit());
+}
+
+TEST_F(EwmaControllerTest, RetainsOutstandingRequestsAcrossWindows) {
+  start("initial_concurrency: 100\nwarmup_windows: 1");
+  recordWindow(10ms);
+  tick();
+
+  const auto started = time_.monotonicTime();
+  admit(50);
+  tick();
+  cancel(40);
+  for (int i = 0; i < 10; ++i) {
+    controller_->recordLatencySample(started);
+  }
+  tick();
+  EXPECT_EQ(90, controller_->concurrencyLimit());
+}
+
+TEST_F(EwmaControllerTest, ClearsCancelledPeakAtEmptyWindowBoundary) {
+  start("initial_concurrency: 100\nwarmup_windows: 1");
+  recordWindow(10ms);
+  tick();
+
+  admit(50);
+  cancel(50);
+  tick();
+  record(100ms, 10);
+  tick();
+  EXPECT_EQ(100, controller_->concurrencyLimit());
+}
+
+TEST_F(EwmaControllerTest, SparseBatchUpdatesBaselineButDoesNotChangeLimit) {
+  start("initial_concurrency: 100\nwarmup_windows: 2");
+  recordWindow(10ms);
+  tick();
+  const auto initial_baseline = gauge("baseline_rtt_msecs");
+  record(100ms, 9);
+  tick();
+  EXPECT_EQ(initial_baseline, gauge("baseline_rtt_msecs"));
+
+  admit(50);
+  cancel(49);
+  controller_->recordLatencySample(time_.monotonicTime() - 100ms);
+  tick();
+  EXPECT_GT(gauge("baseline_rtt_msecs"), initial_baseline);
+  EXPECT_EQ(100, controller_->concurrencyLimit());
+}
+
+TEST_F(EwmaControllerTest, SparseLatencyMixtureDoesNotTriggerFastDecayOnIsolatedFastRequests) {
+  start("initial_concurrency: 100\nwarmup_windows: 1");
+  for (int i = 1; i <= 100; ++i) {
+    const bool fast = i * 15 / 100 != (i - 1) * 15 / 100;
+    record(fast ? 5ms : 50ms);
+    tick();
+    EXPECT_EQ(100, controller_->concurrencyLimit());
+    if (i < 10) {
+      EXPECT_EQ(0, gauge("baseline_rtt_msecs"));
+    } else {
+      EXPECT_NEAR(50, gauge("baseline_rtt_msecs"), 3);
+    }
+  }
+  EXPECT_EQ(0, stats_.counter("test.rq_blocked").value());
+}
+
+TEST_F(EwmaControllerTest, ExpiresSparseSamplesAndPrefersACompleteWindow) {
+  start("warmup_windows: 1");
+  for (int i = 0; i < 9; ++i) {
+    record(5ms);
+  }
+  tick();
+  tick(30s);
+  record(50ms);
+  tick();
+  EXPECT_EQ(0, gauge("baseline_rtt_msecs"));
+
+  recordWindow(100ms);
+  tick();
+  EXPECT_NEAR(100, gauge("baseline_rtt_msecs"), 6);
+}
+
 TEST_F(EwmaControllerTest, FastBaselineRecoveryAfterTwentyMinuteBrownout) {
   start("concurrency_update_interval: 5s\nhalf_life: 300s\nwarmup_windows: 1");
-  record(10ms);
+  recordWindow(10ms);
   tick(5s);
   const double healthy = gauge("sample_rtt_msecs");
   for (int i = 0; i < 240; ++i) {
-    record(100ms);
+    recordWindow(100ms);
     tick(5s);
   }
   // Four half-lives: 1/16 of the healthy RTT and 15/16 of the measured slow RTT.
@@ -200,7 +307,7 @@ TEST_F(EwmaControllerTest, FastBaselineRecoveryAfterTwentyMinuteBrownout) {
   EXPECT_NEAR((healthy + 15 * slow) / 16, gauge("baseline_rtt_msecs"), 1);
   // After only half a half-life, the ordinary EWMA would still be above 65 ms.
   for (int i = 0; i < 30; ++i) {
-    record(10ms);
+    recordWindow(10ms);
     tick(5s);
   }
   EXPECT_LE(gauge("baseline_rtt_msecs"), 21);
@@ -214,12 +321,12 @@ TEST_F(EwmaControllerTest, FastDecayIsInvariantToUpdateInterval) {
     const auto interval = std::chrono::seconds(interval_seconds);
     start("concurrency_update_interval: " + std::to_string(interval_seconds) +
           "s\nhalf_life: 300s\nwarmup_windows: 1");
-    record(100ms);
+    recordWindow(100ms);
     tick(interval);
 
     // Compare at 15, 30, 45, and 60 seconds, including times after the baseline crosses 2x RTT.
     for (int elapsed = interval_seconds; elapsed <= 60; elapsed += interval_seconds) {
-      record(10ms);
+      recordWindow(10ms);
       tick(interval);
       if (elapsed % 15 == 0) {
         SCOPED_TRACE(elapsed);

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 
 #include "envoy/common/time.h"
@@ -50,7 +51,10 @@ private:
   EwmaController(const Config& config, Event::Dispatcher& dispatcher,
                  const std::string& stats_prefix, Stats::Scope& scope, TimeSource& time_source,
                  uint32_t minimum, uint32_t initial, uint32_t maximum);
+  void releaseRequest();
+  uint32_t takeInflightPeak();
   void updateWindow();
+  void updateBaseline(double sample, std::chrono::duration<double> elapsed);
 
   TimeSource& time_source_;
   EwmaControllerStats stats_;
@@ -62,12 +66,17 @@ private:
   const uint32_t minimum_;
   const uint32_t maximum_;
   std::atomic<uint32_t> limit_;
-  std::atomic<uint32_t> outstanding_{0};
+  // The high and low halves hold the window's peak and current in-flight counts, respectively.
+  // A single atomic update records admissions and lets the timer reset the peak without races.
+  std::atomic<uint64_t> inflight_and_peak_{0};
 
   absl::Mutex mutex_;
   std::unique_ptr<histogram_t, decltype(&hist_free)> samples_ ABSL_GUARDED_BY(mutex_);
-  uint32_t peak_inflight_ ABSL_GUARDED_BY(mutex_) = 0;
 
+  // Only the window timer uses the pending baseline samples.
+  std::unique_ptr<histogram_t, decltype(&hist_free)> pending_baseline_samples_;
+  MonotonicTime pending_baseline_since_{};
+  std::chrono::duration<double> pending_baseline_elapsed_{0};
   MonotonicTime window_start_;
   uint32_t warmup_count_ = 0;
   double baseline_us_ = 0;
