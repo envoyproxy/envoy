@@ -54,9 +54,10 @@ message NetworkFault {
   // ``abort`` is unset, this runtime key has no effect.
   string abort_percent_runtime = 3;
 
-  // When an abort fault is executed, the metadata struct provided here will be added to the
-  // connection's dynamic metadata under the namespace ``envoy.filters.network.fault``. This
-  // metadata is not written for :ref:`dry_run
+  // When an enforced abort fault is executed and ``filter_metadata`` is non-empty, its fields are
+  // merged into the connection's dynamic metadata under the ``envoy.filters.network.fault``
+  // namespace (preserving unrelated keys and overwriting matching ones). If unset or empty, no
+  // dynamic metadata is written. This metadata is not written for :ref:`dry_run
   // <envoy_v3_api_field_extensions.filters.network.fault.v3.FaultAbort.dry_run>` abort matches,
   // which instead merge ``{"dry_run_abort": true}`` into the ``envoy.filters.network.fault``
   // dynamic metadata namespace (``dry_run_abort`` is reserved for that marker). This data can be

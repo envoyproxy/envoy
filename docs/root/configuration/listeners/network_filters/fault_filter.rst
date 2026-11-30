@@ -20,10 +20,10 @@ When an incoming connection matches an enforced abort fault:
 * The ``aborts_injected`` stat is incremented.
 * The ``FI`` (``FaultInjected``) response flag and ``fault_filter_abort`` response code /
   connection termination details are recorded on the connection's stream info.
-* If :ref:`filter_metadata <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.filter_metadata>`
-  is configured, it is written to the connection's dynamic metadata under the
-  ``envoy.filters.network.fault`` namespace and can be logged via
-  ``%DYNAMIC_METADATA(envoy.filters.network.fault)%``.
+* If non-empty :ref:`filter_metadata <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.filter_metadata>`
+  is configured, its fields are merged into the connection's dynamic metadata under the
+  ``envoy.filters.network.fault`` namespace (preserving unrelated keys and overwriting matching
+  ones) and can be logged via ``%DYNAMIC_METADATA(envoy.filters.network.fault)%``.
 
 Dry-Run Mode
 ------------
