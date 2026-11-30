@@ -1026,52 +1026,10 @@ INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionPreferMmsgOverGroTests,
                          testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
                                           testing::Bool()));
 
-// Ensures that enabling `quic_client_prefer_mmsg_over_gro` leaves UDP_GRO unset on the socket and
-// uses `recvmmsg()` instead of GRO even when the platform supports GRO and
-// `disallow_quic_client_udp_mmsg` remains at its default value (`true`).
-TEST_P(EnvoyQuicClientSessionPreferMmsgOverGroTest, UsesRecvMmsgInsteadOfUdpGro) {
-  const bool supports_gro = Api::OsSysCallsSingleton::get().supportsUdpGro();
-  if (!Api::OsSysCallsSingleton::get().supportsMmsg()) {
-    GTEST_SKIP() << "Platform doesn't support recvmmsg.";
-  }
-
-  NiceMock<MockOsSysCallsImpl> os_sys_calls;
-  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector{&os_sys_calls};
-
-  envoy_quic_session_->connect();
-
-  if (supports_gro) {
-    int sock_opt = -1;
-    socklen_t sock_len = sizeof(int);
-    EXPECT_EQ(0, quic_connection_->connectionSocket()
-                     ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
-                     .return_value_);
-    EXPECT_EQ(0, sock_opt);
-  }
-
-  std::string write_data = "abc";
-  Buffer::RawSlice slice;
-  slice.mem_ = write_data.data();
-  slice.len_ = write_data.length();
-
-  EXPECT_CALL(os_sys_calls, supportsUdpGro()).WillRepeatedly(Return(supports_gro));
-  EXPECT_CALL(os_sys_calls, supportsMmsg()).WillRepeatedly(Return(true));
-  EXPECT_CALL(os_sys_calls, recvmsg(_, _, _)).Times(0);
-  EXPECT_CALL(os_sys_calls, recvmmsg(_, _, _, _, _))
-      .WillRepeatedly([&](os_fd_t, struct mmsghdr*, unsigned int, int,
-                          struct timespec*) -> Api::SysCallIntResult {
-        dispatcher_->exit();
-        return {0, SOCKET_ERROR_AGAIN};
-      });
-
-  peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_);
-
-  EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets",
-                      dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
-}
-
-// Exercises the real kernel `recvmmsg()` path end-to-end with multiple queued UDP packets,
-// verifying packet delivery, per-packet TOS/ECN extraction, and socket address caching.
+// Exercises the real kernel `recvmmsg()` path end-to-end when `quic_client_prefer_mmsg_over_gro`
+// is enabled (even while `disallow_quic_client_udp_mmsg` remains at its default value `true`),
+// verifying UDP_GRO is left unset, multiple queued packets are delivered, per-packet TOS/ECN
+// marks are preserved, and socket address caching works.
 TEST_P(EnvoyQuicClientSessionPreferMmsgOverGroTest, ReceivesMultiplePacketsViaRecvMmsg) {
   if (!Api::OsSysCallsSingleton::get().supportsMmsg()) {
     GTEST_SKIP() << "Platform doesn't support recvmmsg.";
