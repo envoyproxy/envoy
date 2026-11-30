@@ -26,12 +26,8 @@ class ConnPoolImplBase;
 // A placeholder struct for whatever data a given connection pool needs to
 // successfully attach an upstream connection to a downstream connection.
 struct AttachContext {
-  explicit AttachContext(OptRef<const StreamInfo::StreamInfo> stream_info = {})
-      : stream_info_(stream_info) {}
   // Add a virtual destructor to allow for the dynamic_cast ASSERT in typedContext.
   virtual ~AttachContext() = default;
-
-  OptRef<const StreamInfo::StreamInfo> stream_info_;
 };
 
 // ActiveClient provides a base class for connection pool clients that handles connection timings
@@ -250,10 +246,12 @@ public:
   void checkForIdleAndCloseIdleConnsIfDraining();
 
   void scheduleOnUpstreamReady();
-  ConnectionPool::Cancellable* newStreamImpl(AttachContext& context, bool can_send_early_data);
+  ConnectionPool::Cancellable* newStreamImpl(AttachContext& context, bool can_send_early_data,
+                                             OptRef<const StreamInfo::StreamInfo> stream_info = {});
 
-  virtual ConnectionPool::Cancellable* newPendingStream(AttachContext& context,
-                                                        bool can_send_early_data) PURE;
+  virtual ConnectionPool::Cancellable*
+  newPendingStream(AttachContext& context, bool can_send_early_data,
+                   OptRef<const StreamInfo::StreamInfo> stream_info = {}) PURE;
 
   virtual void attachStreamToClient(Envoy::ConnectionPool::ActiveClient& client,
                                     AttachContext& context);
@@ -343,11 +341,11 @@ protected:
   float perUpstreamPreconnectRatio() const;
 
   ConnectionPool::Cancellable*
-  addPendingStream(Envoy::ConnectionPool::PendingStreamPtr&& pending_stream) {
+  addPendingStream(Envoy::ConnectionPool::PendingStreamPtr&& pending_stream,
+                   OptRef<const StreamInfo::StreamInfo> stream_info = {}) {
     PendingStream& stream = *pending_stream;
     LinkedList::moveIntoListBack(std::move(pending_stream), pending_streams_);
-    pending_stream_queue_->add(
-        stream, {dispatcher_.timeSource().monotonicTime(), stream.context().stream_info_});
+    pending_stream_queue_->add(stream, {dispatcher_.timeSource().monotonicTime(), stream_info});
     ASSERT(pending_stream_queue_->size() == pending_streams_.size());
     cluster_connectivity_state_.incrPendingStreams(1);
     updateQueueOverloadedGauge();

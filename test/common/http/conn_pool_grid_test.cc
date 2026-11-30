@@ -782,6 +782,71 @@ TEST_F(ConnectivityGridTest, ParallelConnectionsTcpConnects) {
   EXPECT_TRUE(grid_->isHttp3Broken());
 }
 
+// Verify that once TCP wins a ConnectivityGrid race and notifies the caller, the wrapper clears
+// stream_options_.stream_info_ so any subsequent background HTTP/3 happy-eyeballs attempt does not
+// receive a potentially dangling downstream StreamInfo reference.
+TEST_F(ConnectivityGridTest, TcpWinsClearsStreamInfoBeforeAlternateH3Attempt) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"},
+                              {"envoy.reloadable_features.quic_no_tcp_delay", "true"}});
+
+  initialize();
+  grid_->alternate_immediate_ = false;
+  addHttp3AlternateProtocol();
+  // Mark HTTP/3 as recently failed so TCP starts immediately in parallel with HTTP/3 without
+  // firing the failover timer (which would also kick off the alternate HTTP/3 pool early).
+  grid_->onZeroRttHandshakeFailed();
+  grid_->getOrCreateHttp3Pool();
+  grid_->getOrCreateHttp2Pool();
+  grid_->createHttp3AlternatePool();
+
+  NiceMock<StreamInfo::MockStreamInfo> downstream_stream_info;
+  EXPECT_CALL(*grid_->http3Pool(), newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder&, ConnectionPool::Callbacks& callbacks,
+                    const ConnectionPool::Instance::StreamOptions& options)
+                    -> ConnectionPool::Cancellable* {
+        EXPECT_TRUE(options.stream_info_.has_value());
+        EXPECT_EQ(&options.stream_info_.ref(), &downstream_stream_info);
+        grid_->callbacks_.push_back(&callbacks);
+        return &cancel_;
+      });
+  EXPECT_CALL(*grid_->http2Pool(), newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder&, ConnectionPool::Callbacks& callbacks,
+                    const ConnectionPool::Instance::StreamOptions& options)
+                    -> ConnectionPool::Cancellable* {
+        EXPECT_TRUE(options.stream_info_.has_value());
+        EXPECT_EQ(&options.stream_info_.ref(), &downstream_stream_info);
+        grid_->callbacks_.push_back(&callbacks);
+        return &cancel_;
+      });
+
+  grid_->newStream(decoder_, callbacks_,
+                   {/*can_send_early_data_=*/false,
+                    /*can_use_http3_=*/true,
+                    makeOptRef<const StreamInfo::StreamInfo>(downstream_stream_info)});
+
+  // TCP (callbacks(1)) wins while HTTP/3 (callbacks(0)) remains in flight.
+  EXPECT_CALL(callbacks_.pool_ready_, ready());
+  grid_->callbacks(1)->onPoolReady(encoder_, host_, info_, std::nullopt);
+
+  // Now the primary HTTP/3 attempt fails and triggers the alternate HTTP/3 happy-eyeballs attempt.
+  // The wrapper must have cleared stream_info_ when TCP notified the caller.
+  EXPECT_CALL(*grid_->alternate(), newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder&, ConnectionPool::Callbacks& callbacks,
+                    const ConnectionPool::Instance::StreamOptions& options)
+                    -> ConnectionPool::Cancellable* {
+        EXPECT_FALSE(options.stream_info_.has_value());
+        grid_->callbacks_.push_back(&callbacks);
+        return &cancel_;
+      });
+  grid_->callbacks(0)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+
+  // Fail the alternate attempt so WrapperCallbacks cleans up cleanly before teardown.
+  grid_->callbacks(2)->onPoolFailure(ConnectionPool::PoolFailureReason::LocalConnectionFailure,
+                                     "reason", host_);
+}
+
 // Test all three connections in parallel, TCP fails and H3 connecting.
 TEST_F(ConnectivityGridTest, ParallelConnectionsTcpFailsFirst) {
   TestScopedRuntime scoped_runtime;

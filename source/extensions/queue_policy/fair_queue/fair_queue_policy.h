@@ -40,6 +40,7 @@ namespace QueuePolicy {
 template <class ItemType> class FairQueue : public QueueBase<ItemType> {
 public:
   static constexpr uint32_t DefaultNumBuckets = 1024;
+  static constexpr uint32_t MaxNumBuckets = 1048576;
   static constexpr uint64_t DefaultPerturbationIntervalMs = 1000;
 
   /**
@@ -80,22 +81,15 @@ public:
    * Adds an item to the shorter of two candidate buckets corresponding to its StreamInfo class
    * metadata value.
    * @param item item to enqueue. The caller retains ownership while queued.
-   * @param metadata enqueue timestamp and optional StreamInfo for class lookup.
+   * @param metadata enqueue timestamp and transient StreamInfo for synchronous class lookup.
    */
   void add(ItemType& item, QueueItemMetadata metadata) override {
     ASSERT(!item_index_.contains(&item));
-    if (ABSL_PREDICT_FALSE(buckets_.empty())) {
-      buckets_.resize(num_buckets_);
-      bucket_iterators_.resize(num_buckets_);
-    }
     maybePerturbSeed(metadata.enqueue_time_);
 
-    const uint32_t bucket_idx = computeBucketIndex(metadata);
-    ItemList& bucket = buckets_[bucket_idx];
-    if (bucket.empty()) {
-      bucket_iterators_[bucket_idx] = active_buckets_.insert(active_buckets_.end(), bucket_idx);
-    }
-    auto item_it = bucket.insert(bucket.end(), &item);
+    auto bucket_it = selectOrCreateBucket(metadata);
+    const uint32_t bucket_idx = bucket_it->first;
+    auto item_it = bucket_it->second.items_.insert(bucket_it->second.items_.end(), &item);
     item_index_.emplace(&item, ItemLocation{bucket_idx, item_it});
   }
 
@@ -106,8 +100,9 @@ public:
   const ItemType& peek() const override {
     ASSERT(!active_buckets_.empty());
     const uint32_t bucket_idx = active_buckets_.front();
-    ASSERT(!buckets_[bucket_idx].empty());
-    return *buckets_[bucket_idx].front();
+    const auto bucket_it = buckets_.find(bucket_idx);
+    ASSERT(bucket_it != buckets_.end() && !bucket_it->second.items_.empty());
+    return *bucket_it->second.items_.front();
   }
 
   /**
@@ -117,8 +112,9 @@ public:
   ItemType& peek() override {
     ASSERT(!active_buckets_.empty());
     const uint32_t bucket_idx = active_buckets_.front();
-    ASSERT(!buckets_[bucket_idx].empty());
-    return *buckets_[bucket_idx].front();
+    const auto bucket_it = buckets_.find(bucket_idx);
+    ASSERT(bucket_it != buckets_.end() && !bucket_it->second.items_.empty());
+    return *bucket_it->second.items_.front();
   }
 
   /**
@@ -129,10 +125,13 @@ public:
   ItemType& pop() override {
     ASSERT(!active_buckets_.empty());
     const uint32_t bucket_idx = active_buckets_.front();
-    ASSERT(!buckets_[bucket_idx].empty());
-    ItemType& item = *buckets_[bucket_idx].front();
-    remove(item);
-    if (!buckets_[bucket_idx].empty()) {
+    auto bucket_it = buckets_.find(bucket_idx);
+    ASSERT(bucket_it != buckets_.end() && !bucket_it->second.items_.empty());
+    auto item_it = bucket_it->second.items_.begin();
+    ItemType& item = **item_it;
+    [[maybe_unused]] const size_t erased = item_index_.erase(&item);
+    ASSERT(erased == 1);
+    if (eraseFromBucket(bucket_it, item_it)) {
       active_buckets_.splice(active_buckets_.end(), active_buckets_, active_buckets_.begin());
     }
     return item;
@@ -140,19 +139,22 @@ public:
 
   /**
    * Removes a specific item from its bucket and deactivates the bucket if it becomes empty.
+   * Releases internal hash-map backing storage when the entire queue drains empty.
    * @param item item to remove from the queue.
    */
   void remove(ItemType& item) override {
     auto entry = item_index_.find(&item);
     ASSERT(entry != item_index_.end());
-    const uint32_t bucket_idx = entry->second.bucket_idx_;
-    ItemList& bucket = buckets_[bucket_idx];
-    bucket.erase(entry->second.item_it_);
+    auto bucket_it = buckets_.find(entry->second.bucket_idx_);
+    ASSERT(bucket_it != buckets_.end());
+    const auto item_it = entry->second.item_it_;
     item_index_.erase(entry);
-    if (bucket.empty()) {
-      active_buckets_.erase(bucket_iterators_[bucket_idx]);
-    }
+    eraseFromBucket(bucket_it, item_it);
   }
+
+  // Exposes internal map capacities for unit tests verifying idle memory reclamation.
+  size_t bucketMapCapacityForTest() const { return buckets_.capacity(); }
+  size_t itemIndexCapacityForTest() const { return item_index_.capacity(); }
 
   /**
    * Reports whether the queue is in an overloaded state.
@@ -181,10 +183,49 @@ private:
   using ItemList = std::list<ItemType*>;
   using BucketList = std::list<uint32_t>;
 
+  struct ActiveBucket {
+    ItemList items_;
+    typename BucketList::iterator active_it_;
+  };
+  using BucketMap = absl::flat_hash_map<uint32_t, ActiveBucket>;
+
   struct ItemLocation {
     uint32_t bucket_idx_;
     typename ItemList::iterator item_it_;
   };
+
+  // Releases hash map backing allocations once the queue drains empty so idle connection pools
+  // retain zero dynamic memory.
+  void reclaimEmptyStorage() {
+    ASSERT(buckets_.empty() && active_buckets_.empty() && item_index_.empty());
+    buckets_ = {};
+    item_index_ = {};
+  }
+
+  // Removes item_it from bucket_it, deactivating the bucket and reclaiming storage if empty.
+  // Returns true if the bucket still holds remaining items.
+  bool eraseFromBucket(typename BucketMap::iterator bucket_it,
+                       typename ItemList::iterator item_it) {
+    ActiveBucket& bucket = bucket_it->second;
+    bucket.items_.erase(item_it);
+    if (!bucket.items_.empty()) {
+      return true;
+    }
+    active_buckets_.erase(bucket.active_it_);
+    buckets_.erase(bucket_it);
+    if (buckets_.empty()) {
+      reclaimEmptyStorage();
+    }
+    return false;
+  }
+
+  // Activates an empty bucket at bucket_idx and appends it to the round-robin schedule.
+  typename BucketMap::iterator activateBucket(uint32_t bucket_idx) {
+    auto [bucket_it, inserted] = buckets_.try_emplace(bucket_idx);
+    ASSERT(inserted);
+    bucket_it->second.active_it_ = active_buckets_.insert(active_buckets_.end(), bucket_idx);
+    return bucket_it;
+  }
 
   // Updates the cached per-kind hash seeds and default bucket index for the current seed epoch.
   void updateSeedCache() {
@@ -214,24 +255,40 @@ private:
     next_perturbation_time_ = enqueue_time + perturbation_interval_;
   }
 
-  // Maps item metadata to a bucket index in [0, num_buckets_) using two-choice selection.
-  // Requests with missing or null metadata map to a single shared default bucket.
-  uint32_t computeBucketIndex(const QueueItemMetadata& metadata) const {
+  // Maps item metadata to a bucket in [0, num_buckets_) using two-choice selection, activating
+  // the selected bucket if empty. Requests with missing or null metadata map to a single shared
+  // default bucket.
+  typename BucketMap::iterator selectOrCreateBucket(const QueueItemMetadata& metadata) {
     const std::optional<uint64_t> class_hash = computeClassHash(metadata);
     if (!class_hash.has_value()) {
-      return default_bucket_idx_;
+      auto [default_it, inserted] = buckets_.try_emplace(default_bucket_idx_);
+      if (inserted) {
+        default_it->second.active_it_ =
+            active_buckets_.insert(active_buckets_.end(), default_bucket_idx_);
+      }
+      return default_it;
     }
 
     const uint32_t bucket1 = hashToBucket(*class_hash);
-    if (buckets_[bucket1].empty() || num_buckets_ == 1) {
-      return bucket1;
+    auto [bucket1_it, inserted1] = buckets_.try_emplace(bucket1);
+    if (inserted1) {
+      bucket1_it->second.active_it_ = active_buckets_.insert(active_buckets_.end(), bucket1);
+      return bucket1_it;
+    }
+    if (num_buckets_ == 1) {
+      return bucket1_it;
     }
 
     uint32_t bucket2 = hashToBucket(*class_hash >> 32);
     if (bucket2 == bucket1) {
       bucket2 = (bucket1 + 1 < num_buckets_) ? (bucket1 + 1) : 0;
     }
-    return buckets_[bucket1].size() <= buckets_[bucket2].size() ? bucket1 : bucket2;
+    const auto bucket2_it = buckets_.find(bucket2);
+    if (bucket2_it == buckets_.end()) {
+      return activateBucket(bucket2);
+    }
+    return bucket1_it->second.items_.size() <= bucket2_it->second.items_.size() ? bucket1_it
+                                                                                : bucket2_it;
   }
 
   // Computes a 64-bit hash for the tenant class extracted from StreamInfo dynamic metadata,
@@ -275,7 +332,9 @@ private:
     std::vector<BucketCursor> cursors;
     cursors.reserve(active_buckets_.size());
     for (const uint32_t bucket_idx : active_buckets_) {
-      const ItemList& bucket = buckets_[bucket_idx];
+      const auto bucket_it = buckets_.find(bucket_idx);
+      ASSERT(bucket_it != buckets_.end());
+      const ItemList& bucket = bucket_it->second.items_;
       cursors.push_back({bucket.begin(), bucket.end()});
     }
 
@@ -300,9 +359,8 @@ private:
   uint64_t perturbation_seed_{0};
   std::array<uint64_t, NumValueKindCases> type_seeds_{};
   uint32_t default_bucket_idx_{0};
-  std::vector<ItemList> buckets_;
+  BucketMap buckets_;
   BucketList active_buckets_;
-  std::vector<typename BucketList::iterator> bucket_iterators_;
   absl::flat_hash_map<ItemType*, ItemLocation> item_index_;
 };
 
@@ -354,9 +412,16 @@ private:
         config, num_buckets, FairQueue<ItemType>::DefaultNumBuckets);
     const std::chrono::milliseconds perturbation_interval(PROTOBUF_GET_MS_OR_DEFAULT(
         config, perturbation_interval, FairQueue<ItemType>::DefaultPerturbationIntervalMs));
-    return std::make_unique<FairQueue<ItemType>>(
-        Envoy::Config::MetadataKey(config.class_metadata_key()), num_buckets,
-        perturbation_interval);
+    switch (config.class_source_case()) {
+    case envoy::extensions::queue_policy::fair_queue::v3::FairQueuePolicyConfig::kClassMetadataKey:
+      return std::make_unique<FairQueue<ItemType>>(
+          Envoy::Config::MetadataKey(config.class_metadata_key()), num_buckets,
+          perturbation_interval);
+    case envoy::extensions::queue_policy::fair_queue::v3::FairQueuePolicyConfig::
+        CLASS_SOURCE_NOT_SET:
+      PANIC_DUE_TO_CORRUPT_ENUM;
+    }
+    PANIC_DUE_TO_CORRUPT_ENUM;
   }
 };
 

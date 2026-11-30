@@ -88,6 +88,8 @@ public:
     // True if the request can be sent over HTTP/3.
     bool can_use_http3_;
     // Optional StreamInfo for the downstream request associated with the stream.
+    // Valid only until the stream is attached, fails, or is cancelled; pools must not retain
+    // this reference past synchronous enqueue or after notifying/cancelling the caller.
     OptRef<const StreamInfo::StreamInfo> stream_info_{};
   };
 

@@ -694,6 +694,53 @@ TEST(FairQueueTest, NoisyNeighborStarvationProtectionHighCardinality) {
   EXPECT_EQ(queue.peek().id(), 1002);
 }
 
+TEST(FairQueueTest, ReclaimsStorageWhenDrainedEmpty) {
+  FairQueue<TestQueueItem> queue(makeTenantMetadataKey(), /*num_buckets=*/1024);
+  EXPECT_EQ(queue.bucketMapCapacityForTest(), 0);
+  EXPECT_EQ(queue.itemIndexCapacityForTest(), 0);
+
+  std::vector<std::unique_ptr<TenantStreamInfo>> tenants;
+  std::vector<TestQueueItem> items;
+  items.reserve(50);
+  for (int i = 0; i < 20; ++i) {
+    tenants.push_back(std::make_unique<TenantStreamInfo>(absl::StrCat("tenant_", i)));
+  }
+  for (int i = 0; i < 50; ++i) {
+    items.emplace_back(i);
+    queue.add(items.back(), {timeFromMs(0), tenants[i % tenants.size()]->optRef()});
+  }
+  EXPECT_GT(queue.bucketMapCapacityForTest(), 0);
+  EXPECT_GT(queue.itemIndexCapacityForTest(), 0);
+
+  // Draining via pop() must release both internal hash tables back to zero capacity.
+  while (!queue.empty()) {
+    queue.pop();
+  }
+  EXPECT_EQ(queue.bucketMapCapacityForTest(), 0);
+  EXPECT_EQ(queue.itemIndexCapacityForTest(), 0);
+
+  // Draining via remove() must also release internal hash tables back to zero capacity.
+  for (int i = 0; i < 10; ++i) {
+    queue.add(items[i], {timeFromMs(1), tenants[i % 5]->optRef()});
+  }
+  EXPECT_GT(queue.bucketMapCapacityForTest(), 0);
+  EXPECT_GT(queue.itemIndexCapacityForTest(), 0);
+  for (int i = 0; i < 10; ++i) {
+    queue.remove(items[i]);
+  }
+  EXPECT_TRUE(queue.empty());
+  EXPECT_EQ(queue.bucketMapCapacityForTest(), 0);
+  EXPECT_EQ(queue.itemIndexCapacityForTest(), 0);
+
+  // Queue remains fully operational after reclaiming storage.
+  queue.add(items[0], {timeFromMs(2), tenants[0]->optRef()});
+  queue.add(items[1], {timeFromMs(2), tenants[1]->optRef()});
+  EXPECT_EQ(queue.size(), 2);
+  EXPECT_EQ(drainQueueIds(queue), (std::vector<int>{0, 1}));
+  EXPECT_EQ(queue.bucketMapCapacityForTest(), 0);
+  EXPECT_EQ(queue.itemIndexCapacityForTest(), 0);
+}
+
 class FairQueueFactoryTest : public ::testing::Test {
 protected:
   FairQueueFactory<TestQueueItem> factory_;
@@ -723,7 +770,7 @@ TEST_F(FairQueueFactoryTest, CreateQueuePolicyWithDefaultsAndCustomConfig) {
   EXPECT_NE(custom_result.value(), nullptr);
 }
 
-TEST_F(FairQueueFactoryTest, ValidationRejectsMissingMetadataKeyOrZeroBuckets) {
+TEST_F(FairQueueFactoryTest, ValidationRejectsMissingSourceOrOutOfRangeBuckets) {
   FairQueuePolicyConfig empty_config;
   EXPECT_THROW(factory_
                    .createQueuePolicy(empty_config, "test_prefix",
@@ -737,6 +784,24 @@ TEST_F(FairQueueFactoryTest, ValidationRejectsMissingMetadataKeyOrZeroBuckets) {
   zero_buckets_config.mutable_num_buckets()->set_value(0);
   EXPECT_THROW(factory_
                    .createQueuePolicy(zero_buckets_config, "test_prefix",
+                                      ProtobufMessage::getStrictValidationVisitor())
+                   .IgnoreError(),
+               ProtoValidationException);
+
+  FairQueuePolicyConfig max_buckets_config;
+  max_buckets_config.mutable_class_metadata_key()->set_key(std::string(FilterName));
+  max_buckets_config.mutable_class_metadata_key()->add_path()->set_key(std::string(KeyName));
+  max_buckets_config.mutable_num_buckets()->set_value(FairQueue<TestQueueItem>::MaxNumBuckets);
+  auto max_result = factory_.createQueuePolicy(max_buckets_config, "test_prefix",
+                                               ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_TRUE(max_result.ok());
+  EXPECT_NE(max_result.value(), nullptr);
+
+  FairQueuePolicyConfig over_max_buckets_config = max_buckets_config;
+  over_max_buckets_config.mutable_num_buckets()->set_value(FairQueue<TestQueueItem>::MaxNumBuckets +
+                                                           1);
+  EXPECT_THROW(factory_
+                   .createQueuePolicy(over_max_buckets_config, "test_prefix",
                                       ProtobufMessage::getStrictValidationVisitor())
                    .IgnoreError(),
                ProtoValidationException);

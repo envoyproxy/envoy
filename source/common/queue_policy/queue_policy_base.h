@@ -19,6 +19,8 @@ namespace QueuePolicy {
 // Metadata associated with an item when it is added to a queue.
 struct QueueItemMetadata {
   MonotonicTime enqueue_time_;
+  // Transient reference to the request's StreamInfo, valid only for the duration of the
+  // synchronous QueueBase::add() call. Implementations must not retain this reference.
   OptRef<const StreamInfo::StreamInfo> stream_info_;
 };
 

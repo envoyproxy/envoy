@@ -182,10 +182,11 @@ std::shared_ptr<Upstream::MockClusterInfo> makeClusterWithTestQueuePolicy() {
 class TestConnPoolImplBase : public ConnPoolImplBase {
 public:
   using ConnPoolImplBase::ConnPoolImplBase;
-  ConnectionPool::Cancellable* newPendingStream(AttachContext& context,
-                                                bool can_send_early_data) override {
+  ConnectionPool::Cancellable*
+  newPendingStream(AttachContext& context, bool can_send_early_data,
+                   OptRef<const StreamInfo::StreamInfo> stream_info = {}) override {
     auto entry = std::make_unique<TestPendingStream>(*this, context, can_send_early_data);
-    return addPendingStream(std::move(entry));
+    return addPendingStream(std::move(entry), stream_info);
   }
   MOCK_METHOD(ActiveClientPtr, instantiateActiveClient, ());
   MOCK_METHOD(void, onPoolFailure,
@@ -271,9 +272,9 @@ TEST(ConnPoolImplBaseConfigTest, UsesConfiguredQueuePolicy) {
   ASSERT_NE(factory.last_queue_, nullptr);
 
   NiceMock<StreamInfo::MockStreamInfo> stream_info;
-  AttachContext context_with_stream_info(makeOptRef<const StreamInfo::StreamInfo>(stream_info));
-  auto* cancellable =
-      pool.newPendingStream(context_with_stream_info, /*can_send_early_data=*/false);
+  AttachContext context;
+  auto* cancellable = pool.newPendingStream(context, /*can_send_early_data=*/false,
+                                            makeOptRef<const StreamInfo::StreamInfo>(stream_info));
   ASSERT_TRUE(factory.last_queue_->last_added_metadata_.stream_info_.has_value());
   EXPECT_EQ(&factory.last_queue_->last_added_metadata_.stream_info_.ref(), &stream_info);
   cancellable->cancel(ConnectionPool::CancelPolicy::Default);

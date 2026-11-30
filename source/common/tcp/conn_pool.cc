@@ -175,10 +175,11 @@ ConnPoolImpl::newConnection(Tcp::ConnectionPool::Callbacks& callbacks) {
 
 ConnectionPool::Cancellable*
 ConnPoolImpl::newPendingStream(Envoy::ConnectionPool::AttachContext& context,
-                               bool can_send_early_data) {
+                               bool can_send_early_data,
+                               OptRef<const StreamInfo::StreamInfo> stream_info) {
   Envoy::ConnectionPool::PendingStreamPtr pending_stream = std::make_unique<TcpPendingStream>(
       *this, can_send_early_data, typedContext<TcpAttachContext>(context));
-  return addPendingStream(std::move(pending_stream));
+  return addPendingStream(std::move(pending_stream), stream_info);
 }
 
 Envoy::ConnectionPool::ActiveClientPtr ConnPoolImpl::instantiateActiveClient() {

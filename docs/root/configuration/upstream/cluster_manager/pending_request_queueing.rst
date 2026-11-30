@@ -94,11 +94,12 @@ How it works
    Already-queued requests remain in their assigned buckets until dequeued. This periodic rotation
    breaks persistent collisions between tenants over time. Setting the interval to ``0s`` disables
    perturbation.
-6. **Memory and CPU efficiency**: Envoy allocates bucket vectors lazily on the first queued request.
-   Connection pools that never queue requests consume zero bucket memory. Configuring
-   :ref:`num_buckets
-   <envoy_v3_api_field_extensions.queue_policy.fair_queue.v3.FairQueuePolicyConfig.num_buckets>` as a
-   power of two (such as the default 1024) enables bitmasking instead of hardware division.
+6. **Memory and CPU efficiency**: Envoy stores only non-empty buckets in a sparse hash map and
+   reclaims backing storage whenever a connection pool's pending queue drains empty. Idle
+   connection pools retain zero bucket memory regardless of :ref:`num_buckets
+   <envoy_v3_api_field_extensions.queue_policy.fair_queue.v3.FairQueuePolicyConfig.num_buckets>`.
+   Configuring ``num_buckets`` as a power of two (such as the default 1024) enables bitmasking
+   instead of hardware division.
 
 Configuration example
 ^^^^^^^^^^^^^^^^^^^^^
