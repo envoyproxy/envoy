@@ -312,6 +312,13 @@ plane. A resource removal sent via the xDS response will cancel the data plane s
 specific secret name. When using the regular GRPC xDS protocol, the subscription for each mapped
 secret remains active until the removal of the parent resource (listener or cluster).
 
+When this extension is used with untrusted downstream clients and un unbounded number of secrets
+(e.g.  SNI-based), it is recommended to apply cache limits on the number of pending and active
+secret subscriptions. When the limit is reached, new subscriptions may be denied or the old
+subscriptions may be evicted. The eviction algorithm is tenancy-aware and selects the tenant with
+the highest number of active secrets. Separately, an idle timeout should be used to regain the cache
+capacity from stale secret subscriptions.
+
 In addition to the standard SDS `subscription statistics <subscription_statistics>`, the following
 statistics are produced by the on-demand certificate extension. For downstream listeners, they are
 in the *listener.<stat_prefix>.on_demand_secret.* namespace. For upstream clusters, the stat prefix
@@ -323,7 +330,12 @@ is *cluster.<stat_prefix>.on_demand_secret.*.
 
      cert_requested, Counter, Total number of new SDS subscriptions created
      cert_updated, Counter, Total number of certificate updates
-     cert_active, Gauge, Number of active certificate subscriptions and certificates
+     cert_active, Gauge, Number of active and pending certificate subscriptions
+     cert_pending, Gauge, Number of pending certificate subscriptions
+     cert_pending_rejected, Counter, Number of denied certificate subscriptions due to ``max_pending_secrets``
+     cert_evicted, Counter, Number of evicted certificate subscriptions due to ``max_active_secrets``
+     cert_ownership_transferred, Counter, Number of lazy cache ownership re-assignments without eviction
+     cert_idle_expired, Counter, Number of expired and evicted certificate subscriptions due to ``idle_timeout``
 
 .. note::
 
