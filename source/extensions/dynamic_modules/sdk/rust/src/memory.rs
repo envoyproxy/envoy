@@ -706,7 +706,6 @@ mod tests {
   }
 
   #[test]
-  #[cfg_attr(miri, ignore = "thread stress loop, too slow under Miri")]
   fn rejected_limit_refuses_nothing() {
     let _serialized = serialize_slot_tests();
     let allocator = TrackingAllocator::new(System);
@@ -964,7 +963,6 @@ mod tests {
   }
 
   #[test]
-  #[cfg_attr(miri, ignore = "thread stress loop, too slow under Miri")]
   fn limit_is_never_exceeded() {
     const LIMIT: i64 = 4 << 20;
     let _serialized = serialize_slot_tests();
