@@ -35,7 +35,7 @@ jobs:
         else
             echo "weekly_run=false" >> $GITHUB_OUTPUT
         fi
-    - uses: envoyproxy/toolshed/actions/gcp/setup@b8e8bab66621205ad9799e134ccf01199df6abb6  # actions-v0.4.32
+    - uses: envoyproxy/toolshed/actions/gcp/setup@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
       name: Setup GCP
       with:
         key: ${{ secrets.gcs-cve-key }}

@@ -1,6 +1,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <utility>
 #include <vector>
 
 #include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
@@ -15,6 +16,7 @@
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
+#include "source/extensions/bootstrap/reverse_tunnel/http1/http1_handshake_initiator.h"
 
 #include "test/common/stats/stat_test_utility.h"
 #include "test/common/tls/mock_ssl_handshaker.h"
@@ -29,6 +31,7 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
 #include "gmock/gmock.h"
@@ -60,6 +63,14 @@ constexpr char kTunnelSetupTimeHistogram[] = "test_scope.reverse_connections.tun
 
 class ReverseConnectionIOHandleTest : public Event::TestUsingSimulatedTime, public testing::Test {
 protected:
+  std::unique_ptr<TestScopedStaticReloadableFeaturesRuntime> listener_drain_runtime_;
+
+  void setListenerDrainGuard(bool enabled) {
+    listener_drain_runtime_.reset();
+    listener_drain_runtime_ = std::make_unique<TestScopedStaticReloadableFeaturesRuntime>(
+        std::vector<std::pair<std::string, bool>>{{"reverse_tunnel_listener_drain", enabled}});
+  }
+
   ReverseConnectionIOHandleTest() {
     // Set up the stats scope.
     stats_scope_ = Stats::ScopeSharedPtr(stats_store_.createScope("test_scope."));
@@ -132,6 +143,8 @@ protected:
     config.src_node_id = "test-node";
     config.enable_circuit_breaker = true;
     config.remote_clusters.push_back(RemoteClusterConnectionConfig("remote-cluster", 2));
+    // The extension always supplies this in production; mirror that here.
+    config.handshake_configurator = std::make_shared<Http1HandshakeConfigurator>();
     return config;
   }
 
@@ -214,8 +227,9 @@ protected:
 
   void maybePushConn() { io_handle_->maybePushConn(); }
 
-  void addConnectionToEstablishedQueue(Network::ClientConnectionPtr connection) {
-    io_handle_->established_connections_.push({std::move(connection), nullptr});
+  void addConnectionToEstablishedQueue(Network::ClientConnectionPtr connection,
+                                       Buffer::InstancePtr residual_bytes = nullptr) {
+    io_handle_->established_connections_.push({std::move(connection), std::move(residual_bytes)});
   }
 
   bool initiateOneReverseConnection(const std::string& cluster_name,
@@ -446,20 +460,6 @@ TEST_F(ReverseConnectionIOHandleTest, BasicSetup) {
 
   // Verify the IO handle has a valid file descriptor.
   EXPECT_TRUE(SOCKET_VALID(io_handle_->fdDoNotUse()));
-}
-
-TEST_F(ReverseConnectionIOHandleTest, RequestPathDefaultsAndOverrides) {
-  auto default_config = createDefaultTestConfig();
-  io_handle_ = createTestIOHandle(default_config);
-  ASSERT_NE(io_handle_, nullptr);
-  EXPECT_EQ(io_handle_->requestPath(),
-            ReverseConnectionUtility::DEFAULT_REVERSE_TUNNEL_REQUEST_PATH);
-
-  ReverseConnectionSocketConfig custom_config = createDefaultTestConfig();
-  custom_config.request_path = "/custom/handshake";
-  auto custom_handle = createTestIOHandle(custom_config);
-  ASSERT_NE(custom_handle, nullptr);
-  EXPECT_EQ(custom_handle->requestPath(), "/custom/handshake");
 }
 
 // listen() is a no-op for the initiator
@@ -1039,6 +1039,32 @@ TEST_F(ReverseConnectionIOHandleTest, TrackConnectionFailureHonorsRetryAfter) {
   EXPECT_EQ(getBackoffDelayMs("192.168.1.2"), 33999);
 }
 
+// A hint below one second is ignored, so the computed backoff applies; one second or more is
+// honored.
+TEST_F(ReverseConnectionIOHandleTest, TrackConnectionFailureIgnoresSubSecondRetryAfter) {
+  setupThreadLocalSlot();
+
+  auto config = createDefaultTestConfig();
+  io_handle_ = createTestIOHandle(config);
+  ASSERT_NE(io_handle_, nullptr);
+
+  // First failure with no usable hint: 1000 (base) + 3999 % 150 = 1099ms.
+  addHostConnectionInfo("192.168.1.1", "test-cluster", 1);
+  trackConnectionFailureWithRetryAfter("192.168.1.1", "test-cluster",
+                                       std::chrono::milliseconds(500));
+  EXPECT_EQ(getBackoffDelayMs("192.168.1.1"), 1099);
+
+  addHostConnectionInfo("192.168.1.2", "test-cluster", 1);
+  trackConnectionFailureWithRetryAfter("192.168.1.2", "test-cluster", std::chrono::milliseconds(0));
+  EXPECT_EQ(getBackoffDelayMs("192.168.1.2"), 1099);
+
+  // A 2s hint is honored: 2000 + 3999 % 300 = 2099ms.
+  addHostConnectionInfo("192.168.1.3", "test-cluster", 1);
+  trackConnectionFailureWithRetryAfter("192.168.1.3", "test-cluster",
+                                       std::chrono::milliseconds(2000));
+  EXPECT_EQ(getBackoffDelayMs("192.168.1.3"), 2099);
+}
+
 // Test that max_reconnect_backoff caps the exponential schedule. With a 5s cap, the schedule
 // saturates at 5000ms (then jittered) instead of continuing to 8s/16s/etc.
 TEST_F(ReverseConnectionIOHandleTest, TrackConnectionFailureRespectsConfiguredMaxBackoff) {
@@ -1315,6 +1341,7 @@ TEST_F(ReverseConnectionIOHandleTest, InitiateReverseConnectionWithCustomScope) 
   auto custom_extension =
       std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
   custom_extension->setTestOnlyTLSRegistry(std::move(tls_slot_));
+  custom_prefix_config.handshake_configurator = custom_extension->handshakeConfigurator();
 
   // Replace the class member io_handle_ with our custom one for this test
   auto original_io_handle = std::move(io_handle_);
@@ -1863,7 +1890,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneEarlyReturns) {
   EXPECT_NE(io_handle_, nullptr);
 
   // Test 1.1: Null wrapper - should return early
-  io_handle_->onConnectionDone("test error", nullptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::failure("test error"), nullptr, false);
 
   // Verify no stats were updated.
   auto stat_map = extension_->getCrossWorkerStatMap();
@@ -1877,7 +1904,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneEarlyReturns) {
   const auto& wrapper_to_host_map = getConnWrapperToHostMap();
   EXPECT_EQ(wrapper_to_host_map.size(), 0);
 
-  io_handle_->onConnectionDone("test error", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::failure("test error"), wrapper_ptr, false);
 
   // Verify no stats were updated.
   stat_map = extension_->getCrossWorkerStatMap();
@@ -1891,7 +1918,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneEarlyReturns) {
   const auto& host_to_conn_info_map = getHostToConnInfoMap();
   EXPECT_EQ(host_to_conn_info_map.size(), 0);
 
-  io_handle_->onConnectionDone("test error", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::failure("test error"), wrapper_ptr, false);
 
   // Verify wrapper was removed from map but no stats updated.
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
@@ -1963,7 +1990,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneSuccess) {
   EXPECT_EQ(getEstablishedConnectionsSize(), 0);
 
   // Call onConnectionDone to simulate successful connection completion.
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr, false);
 
   // Verify wrapper was removed from tracking (cleanup should happen)
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
@@ -2012,7 +2039,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneSuccessWhenListenerDisable
 
   EXPECT_TRUE(initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host));
   RCConnectionWrapper* wrapper_ptr = getConnectionWrappers()[0].get();
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr, false);
 
   // Queued even though the listener is disabled; re-enable will re-arm via maybePushConn.
   EXPECT_EQ(getEstablishedConnectionsSize(), 1);
@@ -2111,7 +2138,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneFailureAndRecovery) {
   EXPECT_EQ(stat_map["test_scope.reverse_connections.cluster.test-cluster.connecting"], 1);
 
   // Step 2: Simulate connection failure by calling onConnectionDone with error.
-  io_handle_->onConnectionDone("connection timeout", wrapper_ptr, true);
+  io_handle_->onConnectionDone(HandshakeOutcome::failure("connection timeout"), wrapper_ptr, true);
 
   // Verify wrapper was removed from tracking maps after failure.
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
@@ -2175,7 +2202,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneFailureAndRecovery) {
             0); // Not recovered until success
 
   // Step 4: Simulate connection success (recovery) by calling onConnectionDone with success.
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr2, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr2, false);
 
   // Verify wrapper was removed from tracking maps after success.
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
@@ -2274,7 +2301,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnDownstreamConnectionClosedTriggersReInit
   EXPECT_EQ(getEstablishedConnectionsSize(), 0);
 
   // Step 2: Simulate successful connection completion.
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr, false);
 
   // Verify wrapper was removed from tracking (cleanup should happen)
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
@@ -2372,7 +2399,7 @@ TEST_F(ReverseConnectionIOHandleTest, EpisodeInitiationTimeClearedOnlyAtTargetCo
     RCConnectionWrapper* wrapper_ptr = wrapper.get();
     addWrapperToHostMap(wrapper_ptr, "192.168.1.1");
     pushConnectionWrapper(std::move(wrapper));
-    io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr, false);
+    io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr, false);
   };
 
   // First handshake completes: still below target, timestamp must remain.
@@ -3138,7 +3165,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneTlsConnectionQuietShutdown
 
   // Call onConnectionDone with success - this should trigger the SSL quiet shutdown code path.
   // The dynamic_cast will succeed, and SSL_set_quiet_shutdown(ssl, 1) will be called.
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr, false);
 
   // Verify SSL_set_quiet_shutdown was called by checking the SSL object's quiet_shutdown flag.
   EXPECT_EQ(SSL_get_quiet_shutdown(mock_ssl), 1);
@@ -3212,7 +3239,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneTlsConnectionDynamicCastFa
   // Call onConnectionDone with success, this should trigger the SSL quiet shutdown code path.
   // Since we're using a mock SSL connection info that doesn't derive from SslHandshakerImpl,
   // the dynamic_cast will fail.
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper_ptr, false);
 
   // Verify wrapper was cleaned up.
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
@@ -3614,7 +3641,9 @@ TEST_F(ReverseConnectionIOHandleTest, ChildMarkTunnelDrainingAfterDetachIsNoOp) 
       connection_key, /*connection_id=*/77);
 
   EXPECT_CALL(*access_log, log(_, _)).Times(0);
+  EXPECT_TRUE(child->canInitiateConnections());
   io_handle_.reset();
+  EXPECT_FALSE(child->canInitiateConnections());
   child->markTunnelDrainingAndDialReplacement();
 }
 
@@ -3644,7 +3673,11 @@ TEST_F(ReverseConnectionIOHandleTest, ResetFileEventsStopsReplacementDialOnListe
   getMutableHostConnectionInfo(host).connection_keys.insert(connection_key);
 
   // Simulate worker-thread listener teardown.
-  io_handle_->resetFileEvents();
+  EXPECT_LOG_CONTAINS(
+      "info",
+      "reverse_tunnel: stopping tunnel initiation for source node 'test-node' and cluster "
+      "'test-cluster'",
+      io_handle_->resetFileEvents());
 
   // Drop tracking without dialing a replacement.
   io_handle_->markTunnelDrainingAndDialReplacement(connection_key, 10);
@@ -3690,6 +3723,398 @@ TEST_F(ReverseConnectionIOHandleTest, ResetFileEventsShutsDownHandshakeWrappers)
   EXPECT_EQ(dispatcher_.to_delete_.size(), deferred_before + 2);
 }
 
+TEST_F(ReverseConnectionIOHandleTest, ListenerDrainKeepsInitiatingWhenGuardDisabled) {
+  setListenerDrainGuard(false);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+  bool timer_destroyed = false;
+  auto* timer = new StrictMock<Event::MockTimer>();
+  timer->timer_destroyed_ = &timer_destroyed;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Return(timer));
+  EXPECT_CALL(*timer, enableTimer(_, _));
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  const std::string host = "192.168.1.1";
+  const std::string connection_key = "192.168.1.1:12345";
+  addHostConnectionInfo(host, "remote-cluster", 1);
+  getMutableHostConnectionInfo(host).connection_keys.insert(connection_key);
+  io_handle_->updateConnectionState(host, "remote-cluster", connection_key,
+                                    ReverseConnectionState::Connected);
+
+  io_handle_->onListenerDrain();
+  EXPECT_FALSE(timer_destroyed);
+  EXPECT_TRUE(io_handle_->canInitiateConnections());
+  EXPECT_TRUE(listenerWantRead());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_keys.contains(connection_key));
+
+  // The existing peer-GOAWAY path can still request a replacement during an admin drain.
+  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(0), _));
+  io_handle_->markTunnelDrainingAndDialReplacement(connection_key, 42);
+  EXPECT_FALSE(getHostConnectionInfo(host).connection_keys.contains(connection_key));
+
+  // Actual listener teardown must still stop initiation with the new behavior disabled.
+  io_handle_->resetFileEvents();
+  EXPECT_TRUE(timer_destroyed);
+  EXPECT_FALSE(io_handle_->canInitiateConnections());
+}
+
+TEST_F(ReverseConnectionIOHandleTest, ListenerDrainStopsReplacementDialsBeforeListenerStops) {
+  setListenerDrainGuard(true);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+
+  auto* timer = new StrictMock<Event::MockTimer>();
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Return(timer));
+  EXPECT_CALL(*timer, enableTimer(_, _));
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  const std::string host = "192.168.1.1";
+  const std::string connection_key = "192.168.1.1:12345";
+  addHostConnectionInfo(host, "remote-cluster", 1);
+  getMutableHostConnectionInfo(host).connection_keys.insert(connection_key);
+  io_handle_->updateConnectionState(host, "remote-cluster", connection_key,
+                                    ReverseConnectionState::Connected);
+  const std::string host_connected_gauge =
+      "test_scope.reverse_connections.host.192.168.1.1.connected";
+  const std::string cluster_connected_gauge =
+      "test_scope.reverse_connections.cluster.remote-cluster.connected";
+  ASSERT_EQ(getHostConnectionInfo(host).connection_states.at(connection_key),
+            ReverseConnectionState::Connected);
+  auto stats = extension_->getCrossWorkerStatMap();
+  ASSERT_EQ(stats[host_connected_gauge], 1);
+  ASSERT_EQ(stats[cluster_connected_gauge], 1);
+
+  auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+  auto child_io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+  auto* child_io_handle_raw = child_io_handle.get();
+  EXPECT_CALL(*child_io_handle_raw, fdDoNotUse()).WillRepeatedly(Return(42));
+  EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(ReturnRef(*child_io_handle_raw));
+  socket->io_handle_ = std::move(child_io_handle);
+  auto child = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(socket), io_handle_.get(), connection_key, 42);
+  EXPECT_FALSE(child->listenerStopped());
+  EXPECT_TRUE(child->canInitiateConnections());
+
+  // Whole-listener drain reaches the parent directly and leaves accepted sockets alone.
+  EXPECT_CALL(*child_io_handle_raw, close()).Times(0);
+  Network::IoHandle& listener_io_handle = *io_handle_;
+  EXPECT_LOG_CONTAINS_N_TIMES(
+      "info",
+      "reverse_tunnel: stopping tunnel initiation for source node 'test-node' and cluster "
+      "'test-cluster'",
+      1, {
+        listener_io_handle.onListenerDrain();
+        listener_io_handle.onListenerDrain();
+      });
+  EXPECT_TRUE(listenerWantRead());
+  EXPECT_FALSE(child->listenerStopped());
+  EXPECT_FALSE(child->canInitiateConnections());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_keys.contains(connection_key));
+  EXPECT_EQ(getHostConnectionInfo(host).connection_states.at(connection_key),
+            ReverseConnectionState::Connected);
+  stats = extension_->getCrossWorkerStatMap();
+  EXPECT_EQ(stats[host_connected_gauge], 1);
+  EXPECT_EQ(stats[cluster_connected_gauge], 1);
+
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(_)).Times(0);
+  child->markTunnelDrainingAndDialReplacement();
+  maintainReverseConnections();
+  EXPECT_FALSE(getHostConnectionInfo(host).connection_keys.contains(connection_key));
+  EXPECT_FALSE(getHostConnectionInfo(host).connection_states.contains(connection_key));
+  stats = extension_->getCrossWorkerStatMap();
+  EXPECT_EQ(stats[host_connected_gauge], 0);
+  EXPECT_EQ(stats[cluster_connected_gauge], 0);
+  // A runtime rollback affects future drain decisions; it cannot restart a drained listener.
+  setListenerDrainGuard(false);
+  EXPECT_FALSE(child->canInitiateConnections());
+  maintainReverseConnections();
+  EXPECT_LOG_NOT_CONTAINS("info", "stopping tunnel initiation",
+                          listener_io_handle.onListenerDrain());
+
+  // Listener teardown is distinct from admin drain even when initiation has already stopped.
+  EXPECT_FALSE(child->listenerStopped());
+  io_handle_->resetFileEvents();
+  EXPECT_TRUE(child->listenerStopped());
+  testing::Mock::VerifyAndClearExpectations(child_io_handle_raw);
+}
+
+TEST_F(ReverseConnectionIOHandleTest, IdleDrainCheckLeavesRetryTimerUntilMaintenance) {
+  setListenerDrainGuard(false);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+  bool timer_destroyed = false;
+  auto* timer = new StrictMock<Event::MockTimer>();
+  timer->timer_destroyed_ = &timer_destroyed;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Return(timer));
+  EXPECT_CALL(*timer, enableTimer(_, _));
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+  auto child_io_handle = std::make_unique<StrictMock<Network::MockIoHandle>>();
+  auto* child_io_handle_raw = child_io_handle.get();
+  EXPECT_CALL(*child_io_handle_raw, fdDoNotUse()).WillOnce(Return(42));
+  EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(ReturnRef(*child_io_handle_raw));
+  EXPECT_CALL(*child_io_handle_raw, close()).Times(0);
+  socket->io_handle_ = std::move(child_io_handle);
+  auto child = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(socket), io_handle_.get(), "192.168.1.1:12345", 42);
+  io_handle_->onListenerDrain();
+  EXPECT_TRUE(child->canInitiateConnections());
+  EXPECT_FALSE(timer_destroyed);
+
+  setListenerDrainGuard(true);
+  EXPECT_FALSE(child->canInitiateConnections());
+  EXPECT_FALSE(timer_destroyed);
+  EXPECT_FALSE(child->listenerStopped());
+
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(_)).Times(0);
+  maintainReverseConnections();
+  EXPECT_TRUE(timer_destroyed);
+  setListenerDrainGuard(false);
+  EXPECT_FALSE(child->canInitiateConnections());
+}
+
+TEST_F(ReverseConnectionIOHandleTest, ListenerDrainStopsMaintenanceAfterGuardEnabled) {
+  setListenerDrainGuard(false);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+  bool timer_destroyed = false;
+  auto* timer = new StrictMock<Event::MockTimer>();
+  timer->timer_destroyed_ = &timer_destroyed;
+  Event::TimerCb timer_cb;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce([&](Event::TimerCb cb) {
+    timer_cb = std::move(cb);
+    return timer;
+  });
+  EXPECT_CALL(*timer, enableTimer(_, _));
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  io_handle_->onListenerDrain();
+  EXPECT_FALSE(timer_destroyed);
+  setListenerDrainGuard(true);
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(_)).Times(0);
+  timer_cb();
+  EXPECT_TRUE(timer_destroyed);
+  EXPECT_FALSE(io_handle_->canInitiateConnections());
+
+  setListenerDrainGuard(false);
+  maintainReverseConnections();
+  EXPECT_FALSE(io_handle_->canInitiateConnections());
+}
+
+TEST_F(ReverseConnectionIOHandleTest, ListenerDrainStopsReplacementAfterGuardEnabled) {
+  setListenerDrainGuard(false);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+  bool timer_destroyed = false;
+  auto* timer = new StrictMock<Event::MockTimer>();
+  timer->timer_destroyed_ = &timer_destroyed;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Return(timer));
+  EXPECT_CALL(*timer, enableTimer(_, _));
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  const std::string host = "192.168.1.1";
+  const std::string connection_key = "192.168.1.1:12345";
+  addHostConnectionInfo(host, "remote-cluster", 1);
+  getMutableHostConnectionInfo(host).connection_keys.insert(connection_key);
+  io_handle_->updateConnectionState(host, "remote-cluster", connection_key,
+                                    ReverseConnectionState::Connected);
+
+  io_handle_->onListenerDrain();
+  EXPECT_FALSE(timer_destroyed);
+  setListenerDrainGuard(true);
+  io_handle_->markTunnelDrainingAndDialReplacement(connection_key, 42);
+  EXPECT_TRUE(timer_destroyed);
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_keys.empty());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_states.empty());
+
+  setListenerDrainGuard(false);
+  EXPECT_FALSE(io_handle_->canInitiateConnections());
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(_)).Times(0);
+  maintainReverseConnections();
+}
+
+TEST_F(ReverseConnectionIOHandleTest, ListenerDrainStopsPendingWorkWithoutAcceptedConnections) {
+  setListenerDrainGuard(true);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+  bool timer_destroyed = false;
+  auto* timer = new NiceMock<Event::MockTimer>();
+  timer->timer_destroyed_ = &timer_destroyed;
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillOnce(Return(timer))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  auto connection = std::make_unique<StrictMock<Network::MockClientConnection>>();
+  const std::string host = "192.168.1.1";
+  const std::string connection_key = "192.168.1.1:12345";
+  connection->stream_info_.downstream_connection_info_provider_->setLocalAddress(
+      std::make_shared<Network::Address::Ipv4Instance>(host, 12345));
+  EXPECT_CALL(*connection, connectionInfoProvider())
+      .WillOnce(ReturnRef(*connection->stream_info_.downstream_connection_info_provider_));
+  EXPECT_CALL(*connection, id()).WillOnce(Return(42));
+  addHostConnectionInfo(host, "remote-cluster", 1);
+  getMutableHostConnectionInfo(host).connection_keys.insert(connection_key);
+  io_handle_->updateConnectionState(host, "remote-cluster", connection_key,
+                                    ReverseConnectionState::Connected);
+  EXPECT_CALL(*connection, close(Network::ConnectionCloseType::NoFlush));
+  EXPECT_CALL(*connection, state()).WillOnce(Return(Network::Connection::State::Open));
+  addConnectionToEstablishedQueue(std::move(connection),
+                                  std::make_unique<Buffer::OwnedImpl>("coalesced bytes"));
+
+  // A queued connection can close before handoff. Retire it without closing it again.
+  auto closed_connection = std::make_unique<StrictMock<Network::MockClientConnection>>();
+  EXPECT_CALL(*closed_connection, connectionInfoProvider())
+      .WillOnce(ReturnRef(*closed_connection->stream_info_.downstream_connection_info_provider_));
+  EXPECT_CALL(*closed_connection, id()).WillOnce(Return(44));
+  EXPECT_CALL(*closed_connection, state()).WillOnce(Return(Network::Connection::State::Closed));
+  addConnectionToEstablishedQueue(std::move(closed_connection));
+  addConnectionToEstablishedQueue(nullptr);
+
+  auto pending = setupMockConnection();
+  const std::string pending_key = "192.168.1.1:12346";
+  pending->stream_info_.downstream_connection_info_provider_->setLocalAddress(
+      std::make_shared<Network::Address::Ipv4Instance>(host, 12346));
+  io_handle_->updateConnectionState(host, "remote-cluster", pending_key,
+                                    ReverseConnectionState::Connecting);
+  EXPECT_CALL(*pending, state()).WillRepeatedly(Return(Network::Connection::State::Open));
+  EXPECT_CALL(*pending, close(Network::ConnectionCloseType::NoFlush));
+  EXPECT_CALL(*pending, id()).WillRepeatedly(Return(43));
+  auto host_description = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
+  auto wrapper = std::make_unique<RCConnectionWrapper>(*io_handle_, std::move(pending),
+                                                       host_description, "remote-cluster");
+  addWrapperToHostMap(wrapper.get(), host);
+  pushConnectionWrapper(std::move(wrapper));
+
+  EXPECT_EQ(getHostConnectionInfo(host).connecting_count, 1);
+  auto stats = extension_->getCrossWorkerStatMap();
+  EXPECT_EQ(stats["test_scope.reverse_connections.host.192.168.1.1.connecting"], 1);
+  EXPECT_EQ(stats["test_scope.reverse_connections.cluster.remote-cluster.connecting"], 1);
+
+  auto access_log = std::make_shared<StrictMock<AccessLog::MockInstance>>();
+  extension_->setTestOnlyAccessLogs({access_log});
+  EXPECT_CALL(*access_log, log(_, _))
+      .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& info) {
+        const auto& metadata =
+            info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
+        EXPECT_EQ(metadata.fields().at("event").string_value(), "connection_closed");
+        EXPECT_EQ(metadata.fields().at("host_address").string_value(), host);
+        EXPECT_EQ(metadata.fields().at("upstream_cluster").string_value(), "remote-cluster");
+        EXPECT_EQ(metadata.fields().at("connection_key").string_value(), connection_key);
+        EXPECT_EQ(metadata.fields().at("connection_id").string_value(), "42");
+      })
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& info) {
+        const auto& metadata =
+            info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
+        EXPECT_EQ(metadata.fields().at("event").string_value(), "connection_closed");
+        EXPECT_EQ(metadata.fields().at("connection_id").string_value(), "44");
+      });
+
+  const size_t deferred_before = dispatcher_.to_delete_.size();
+  // No downstream child or HCM exists. The listener hook must still cancel the retry timer,
+  // incomplete handshakes and completed handshakes waiting for accept().
+  Network::IoHandle& listener_io_handle = *io_handle_;
+  listener_io_handle.onListenerDrain();
+  EXPECT_TRUE(timer_destroyed);
+  EXPECT_TRUE(listenerWantRead());
+  EXPECT_EQ(getEstablishedConnectionsSize(), 0);
+  EXPECT_TRUE(getConnectionWrappers().empty());
+  EXPECT_TRUE(getConnWrapperToHostMap().empty());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_keys.empty());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_states.empty());
+  EXPECT_EQ(getHostConnectionInfo(host).connecting_count, 0);
+  stats = extension_->getCrossWorkerStatMap();
+  EXPECT_EQ(stats["test_scope.reverse_connections.host.192.168.1.1.connecting"], 0);
+  EXPECT_EQ(stats["test_scope.reverse_connections.cluster.remote-cluster.connecting"], 0);
+  EXPECT_EQ(stats["test_scope.reverse_connections.host.192.168.1.1.connected"], 0);
+  EXPECT_EQ(dispatcher_.to_delete_.size(), deferred_before + 4);
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(_)).Times(0);
+  maintainReverseConnections();
+  listener_io_handle.onListenerDrain();
+  // Listener teardown after drain must not close the same connection a second time.
+  io_handle_->resetFileEvents();
+  EXPECT_EQ(dispatcher_.to_delete_.size(), deferred_before + 4);
+}
+
+TEST_F(ReverseConnectionIOHandleTest, ListenerDrainRejectsHandshakeHandoffAfterGuardEnabled) {
+  setListenerDrainGuard(false);
+  setupThreadLocalSlot();
+  io_handle_ = createTestIOHandle(createDefaultTestConfig());
+  bool timer_destroyed = false;
+  auto* timer = new StrictMock<Event::MockTimer>();
+  timer->timer_destroyed_ = &timer_destroyed;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Return(timer));
+  EXPECT_CALL(*timer, enableTimer(_, _));
+  io_handle_->initializeFileEvent(
+      dispatcher_, [](uint32_t) { return absl::OkStatus(); }, Event::FileTriggerType::Level,
+      Event::FileReadyType::Read);
+
+  const std::string host = "192.168.1.1";
+  addHostConnectionInfo(host, "remote-cluster", 2);
+  bool handoff_complete = false;
+  auto add_handshake = [&](uint32_t port) {
+    auto connection = setupMockConnection();
+    auto local_address = std::make_shared<Network::Address::Ipv4Instance>(host, port);
+    connection->stream_info_.downstream_connection_info_provider_->setLocalAddress(local_address);
+    EXPECT_CALL(*connection, id()).WillRepeatedly(Return(port));
+    EXPECT_CALL(*connection, state()).WillRepeatedly(Return(Network::Connection::State::Open));
+    EXPECT_CALL(*connection, close(Network::ConnectionCloseType::NoFlush)).WillOnce([&]() {
+      EXPECT_TRUE(handoff_complete);
+    });
+    io_handle_->updateConnectionState(host, "remote-cluster", local_address->asString(),
+                                      ReverseConnectionState::Connecting);
+    auto wrapper = std::make_unique<RCConnectionWrapper>(
+        *io_handle_, std::move(connection),
+        std::make_shared<NiceMock<Upstream::MockHostDescription>>(), "remote-cluster");
+    auto* wrapper_ptr = wrapper.get();
+    addWrapperToHostMap(wrapper_ptr, host);
+    pushConnectionWrapper(std::move(wrapper));
+    return wrapper_ptr;
+  };
+  auto* completed = add_handshake(12345);
+  add_handshake(12346);
+
+  io_handle_->onListenerDrain();
+  EXPECT_FALSE(timer_destroyed);
+  ASSERT_EQ(getConnectionWrappers().size(), 2);
+  setListenerDrainGuard(true);
+
+  // Handshake callbacks must finish without synchronously destroying their codec. The accept
+  // boundary observes the opt-in, rejects the completed tunnel and cancels the remaining handshake.
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), completed, false);
+  handoff_complete = true;
+  ASSERT_EQ(getEstablishedConnectionsSize(), 1);
+  ASSERT_EQ(getConnectionWrappers().size(), 1);
+  sockaddr_storage addr{};
+  socklen_t addrlen = sizeof(addr);
+  EXPECT_EQ(io_handle_->accept(reinterpret_cast<sockaddr*>(&addr), &addrlen), nullptr);
+  EXPECT_TRUE(timer_destroyed);
+  EXPECT_EQ(getEstablishedConnectionsSize(), 0);
+  EXPECT_TRUE(getConnectionWrappers().empty());
+  EXPECT_TRUE(getConnWrapperToHostMap().empty());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_keys.empty());
+  EXPECT_TRUE(getHostConnectionInfo(host).connection_states.empty());
+  EXPECT_EQ(getHostConnectionInfo(host).connecting_count, 0);
+
+  setListenerDrainGuard(false);
+  EXPECT_FALSE(io_handle_->canInitiateConnections());
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(_)).Times(0);
+  maintainReverseConnections();
+}
+
 TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeRecordsSampleOnCapacity) {
   setupThreadLocalSlot();
   io_handle_ = createTestIOHandle(createDefaultTestConfig());
@@ -3726,7 +4151,7 @@ TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeRecordsSampleOnCapacity) {
   simTime().advanceTimeWait(setup_latency);
 
   RCConnectionWrapper* wrapper = getConnectionWrappers()[0].get();
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper, false);
 
   EXPECT_FALSE(getHostConnectionInfo("192.168.1.1").episode_initiation_time_ms.has_value());
   EXPECT_EQ(getHostConnectionInfo("192.168.1.1").setup_time_span, nullptr);
@@ -3762,7 +4187,7 @@ TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeWaitsForFullCapacity) {
   EXPECT_TRUE(initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host));
 
   RCConnectionWrapper* wrapper = getConnectionWrappers()[0].get();
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper, false);
   EXPECT_TRUE(getHostConnectionInfo("192.168.1.1").episode_initiation_time_ms.has_value());
   EXPECT_NE(getHostConnectionInfo("192.168.1.1").setup_time_span, nullptr);
   EXPECT_THAT(setupTimeSamples(), testing::IsEmpty())
@@ -3781,7 +4206,7 @@ TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeWaitsForFullCapacity) {
   RCConnectionWrapper* wrapper2_ptr = wrapper2.get();
   addWrapperToHostMap(wrapper2_ptr, "192.168.1.1");
   pushConnectionWrapper(std::move(wrapper2));
-  io_handle_->onConnectionDone("reverse connection accepted", wrapper2_ptr, false);
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), wrapper2_ptr, false);
 
   EXPECT_FALSE(getHostConnectionInfo("192.168.1.1").episode_initiation_time_ms.has_value());
   EXPECT_EQ(getHostConnectionInfo("192.168.1.1").setup_time_span, nullptr);
@@ -3859,7 +4284,8 @@ TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeIncludesFailedAttemptBefore
 
   constexpr std::chrono::milliseconds failed_attempt_latency{100};
   simTime().advanceTimeWait(failed_attempt_latency);
-  io_handle_->onConnectionDone("connection timeout", getConnectionWrappers()[0].get(), true);
+  io_handle_->onConnectionDone(HandshakeOutcome::failure("connection timeout"),
+                               getConnectionWrappers()[0].get(), true);
 
   EXPECT_TRUE(getHostConnectionInfo("192.168.1.1").episode_initiation_time_ms.has_value());
   EXPECT_EQ(*getHostConnectionInfo("192.168.1.1").episode_initiation_time_ms, episode_stamp);
@@ -3882,7 +4308,7 @@ TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeIncludesFailedAttemptBefore
 
   constexpr std::chrono::milliseconds successful_attempt_latency{400};
   simTime().advanceTimeWait(successful_attempt_latency);
-  io_handle_->onConnectionDone("reverse connection accepted", getConnectionWrappers()[0].get(),
+  io_handle_->onConnectionDone(HandshakeOutcome::success(), getConnectionWrappers()[0].get(),
                                false);
 
   EXPECT_THAT(setupTimeSamples(),
@@ -3960,7 +4386,7 @@ TEST_F(ReverseConnectionIOHandleTest, TunnelSetupTimeStartsNewEpisodeAfterCapaci
 
     ASSERT_TRUE(initiateOneReverseConnection("test-cluster", "192.168.1.1", mock_host));
     simTime().advanceTimeWait(setup_latency);
-    io_handle_->onConnectionDone("reverse connection accepted", getConnectionWrappers()[0].get(),
+    io_handle_->onConnectionDone(HandshakeOutcome::success(), getConnectionWrappers()[0].get(),
                                  false);
   };
 
@@ -4202,7 +4628,7 @@ TEST_F(ReverseConnectionIOHandleTest, OnConnectionDoneWithReleasedConnectionUses
   wrapper_ptr->releaseConnection();
   ASSERT_EQ(wrapper_ptr->getConnection(), nullptr);
 
-  io_handle_->onConnectionDone("connection reset", wrapper_ptr, true);
+  io_handle_->onConnectionDone(HandshakeOutcome::failure("connection reset"), wrapper_ptr, true);
 
   EXPECT_EQ(getConnWrapperToHostMap().size(), 0);
   auto stat_map = extension_->getCrossWorkerStatMap();
