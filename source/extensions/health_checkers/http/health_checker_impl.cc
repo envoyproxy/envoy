@@ -23,6 +23,7 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/socket_impl.h"
 #include "source/common/network/utility.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/router/router.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/upstream/host_utility.h"
@@ -38,6 +39,8 @@ namespace {
 
 // The health check metadata key under which HDS reports the response status code.
 constexpr absl::string_view kReservedHealthMetadataKey = "http_status_code";
+// Longest response header value kept as health check metadata; longer values are truncated.
+constexpr size_t kMaxResponseHeaderMetadataValueSize = 256;
 
 envoy::config::core::v3::RequestMethod
 getMethod(const envoy::config::core::v3::RequestMethod config_method) {
@@ -278,6 +281,11 @@ HttpHealthCheckerImpl::HttpActiveHealthCheckSession::~HttpActiveHealthCheckSessi
 }
 
 void HttpHealthCheckerImpl::HttpActiveHealthCheckSession::onDeferredDelete() {
+  // The host outlives this session and may be reused by a health checker that does not collect
+  // response headers, so do not leave the metadata of this session's responses on it.
+  if (!parent_.response_headers_to_metadata_.empty()) {
+    host_->setHealthCheckMetadata({});
+  }
   abortNegotiatingConnection();
   if (client_) {
     // If there is an active request it will get reset, so make sure we ignore the reset.
@@ -567,7 +575,11 @@ void HttpHealthCheckerImpl::HttpActiveHealthCheckSession::onResponseComplete() {
       for (const Http::LowerCaseString& header : parent_.response_headers_to_metadata_) {
         const auto value = Http::HeaderUtility::getAllOfHeaderAsString(*response_headers_, header);
         if (value.result().has_value()) {
-          metadata.emplace(header.get(), std::string(value.result().value()));
+          // The value comes from the upstream and is reported in a protobuf string, so it must be
+          // valid UTF-8, and it is bounded in size.
+          metadata.emplace(header.get(),
+                           MessageUtil::sanitizeUtf8String(
+                               value.result().value().substr(0, kMaxResponseHeaderMetadataValueSize)));
         }
       }
       host_->setHealthCheckMetadata(std::move(metadata));
