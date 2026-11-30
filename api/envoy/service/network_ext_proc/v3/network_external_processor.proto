@@ -99,6 +99,12 @@ message ProcessingRequest {
   // If this is set, ``read_data`` and ``new_connection`` should not be set.
   Data write_data = 2;
 
+  // NewConnection contains connection information sent when a downstream connection is
+  // established and
+  // :ref:`process_new_connection <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.ProcessingMode.process_new_connection>`
+  // is set to ``SEND``. If this is set, ``read_data`` and ``write_data`` should not be set.
+  NewConnection new_connection = 5;
+
   // Optional metadata associated with the request.
   // This can include connection properties, filter configuration, and any other
   // contextual information that might be useful for processing decisions.
@@ -111,12 +117,6 @@ message ProcessingRequest {
   // list in the configuration. Each entry in the list is populated
   // from the standard :ref:`attributes <arch_overview_attributes>` supported in the data plane.
   map<string, google.protobuf.Struct> attributes = 4;
-
-  // NewConnection contains connection information sent when a downstream connection is
-  // established and
-  // :ref:`process_new_connection <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.ProcessingMode.process_new_connection>`
-  // is set to ``SEND``. If this is set, ``read_data`` and ``write_data`` should not be set.
-  NewConnection new_connection = 5;
 }
 
 // ProcessingResponse contains the response from the external processing server to Envoy.
@@ -160,12 +160,18 @@ message ProcessingResponse {
   // This should be sent in response to a ProcessingRequest with read_data, and the
   // previous data in ProcessingRequest will be replaced by the new data in Envoy's data plane.
   // If this is set, write_data should not be set.
+  // Should not be set when responding to a ``new_connection`` request (ignored when read
+  // processing is enabled, or causes the response to be rejected as spurious if read
+  // processing is ``SKIP``).
   Data read_data = 1;
 
   // The processed WriteData containing potentially modified data for the response path.
   // This should be sent in response to a ProcessingRequest with write_data, and the
   // previous data in ProcessingRequest will be replaced by the new data in Envoy's data plane.
   // If this is set, read_data should not be set.
+  // Should not be set when responding to a ``new_connection`` request (ignored when write
+  // processing is enabled, or causes the response to be rejected as spurious if write
+  // processing is ``SKIP``).
   Data write_data = 2;
 
   // Indicates whether the data was modified or not.
@@ -201,5 +207,9 @@ message ProcessingResponse {
   // This feature is primarily designed for tightly-coupled synchronous protocols,
   // such as reading the ClientHello during a TLS handshake, where the sender
   // naturally halts transmission while awaiting the receiver's response.
+  // It is also safe to set in response to a ``new_connection`` request because any early
+  // payload received while waiting for that response is buffered locally rather than drained
+  // to the external processor, and is forwarded down the filter chain after the stream is
+  // closed.
   bool close_stream_to_ext_proc_server = 6;
 }

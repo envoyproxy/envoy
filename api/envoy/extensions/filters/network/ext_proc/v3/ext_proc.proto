@@ -96,7 +96,7 @@ message ProcessingMode {
     // :ref:`message_timeout <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.message_timeout>`
     // and :ref:`failure_mode_allow <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.failure_mode_allow>`.
     //
-    // Closing the gRPC stream before replying to the
+    // Unlike data frames, closing the gRPC stream before replying to the
     // :ref:`new_connection <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingRequest.new_connection>`
     // request, even with gRPC status ``OK``, is treated as a failure and closes the downstream
     // connection unless ``failure_mode_allow`` is ``true``. To allow the connection to proceed

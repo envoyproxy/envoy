@@ -425,11 +425,7 @@ const std::chrono::milliseconds& NetworkExtProcFilter::getMessageTimeout() {
 }
 
 void NetworkExtProcFilter::sendNewConnectionRequest() {
-  if (stream_ == nullptr) {
-    ENVOY_CONN_LOG(debug, "Cannot send new connection request: stream is null",
-                   read_callbacks_->connection());
-    return;
-  }
+  ASSERT(stream_ != nullptr);
 
   ENVOY_CONN_LOG(debug, "Sending new connection request", read_callbacks_->connection());
 
@@ -544,9 +540,7 @@ void NetworkExtProcFilter::flushPendingDataAfterNewConnection() {
         write_callbacks_->injectWriteDataToFilterChain(buffered_write, end_stream);
       }
     } else {
-      pending_write_data_.drain(pending_write_data_.length());
-      has_pending_write_data_ = false;
-      pending_write_end_stream_ = false;
+      clearPendingData();
     }
   }
 }

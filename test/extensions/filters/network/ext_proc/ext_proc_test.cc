@@ -2741,6 +2741,129 @@ TEST_F(NetworkExtProcFilterTest, OnNewConnectionSynchronousCompletionClose) {
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
 }
 
+TEST_F(NetworkExtProcFilterTest, OnNewConnectionZeroTimeoutDisabled) {
+  auto config = createConfig(false);
+  config.mutable_message_timeout()->set_nanos(0);
+  config.mutable_processing_mode()->set_process_new_connection(
+      envoy::extensions::filters::network::ext_proc::v3::ProcessingMode::SEND);
+
+  auto filter_config = std::make_shared<Config>(config, scope_);
+  auto client = std::make_unique<NiceMock<MockExternalProcessorClient>>();
+  client_ = client.get();
+  filter_ = std::make_unique<NetworkExtProcFilter>(filter_config, std::move(client));
+  filter_->initializeReadFilterCallbacks(read_callbacks_);
+  filter_->initializeWriteFilterCallbacks(write_callbacks_);
+
+  EXPECT_EQ(filter_->getMessageTimeout().count(), 0);
+
+  auto stream = std::make_unique<NiceMock<MockExternalProcessorStream>>();
+  EXPECT_CALL(*stream, send(_, false));
+  EXPECT_CALL(*client_, start(_, _, _, _))
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
+
+  // Zero timeout should not create or enable a connection timer.
+  EXPECT_CALL(connection_.dispatcher_, createTimer_(_)).Times(0);
+
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  auto response = std::make_unique<ProcessingResponse>();
+  response->set_connection_status(ProcessingResponse::CONTINUE);
+  EXPECT_CALL(connection_, readDisable(false));
+  EXPECT_CALL(read_callbacks_, continueReading());
+  filter_->onReceiveMessage(std::move(response));
+  EXPECT_EQ(0, getCounterValue("network_ext_proc.test_ext_proc.message_timeouts"));
+}
+
+TEST_F(NetworkExtProcFilterTest, OnNewConnectionClosesDuringContinueReadingDropsBufferedData) {
+  auto config = createConfig(false);
+  config.mutable_processing_mode()->set_process_new_connection(
+      envoy::extensions::filters::network::ext_proc::v3::ProcessingMode::SEND);
+
+  auto filter_config = std::make_shared<Config>(config, scope_);
+  auto client = std::make_unique<NiceMock<MockExternalProcessorClient>>();
+  client_ = client.get();
+  filter_ = std::make_unique<NetworkExtProcFilter>(filter_config, std::move(client));
+  filter_->initializeReadFilterCallbacks(read_callbacks_);
+  filter_->initializeWriteFilterCallbacks(write_callbacks_);
+
+  auto stream = std::make_unique<NiceMock<MockExternalProcessorStream>>();
+  auto* stream_ptr = stream.get();
+  EXPECT_CALL(*client_, start(_, _, _, _))
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
+  EXPECT_CALL(*stream_ptr, send(_, false));
+
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  Buffer::OwnedImpl read_data("buffered_read");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(read_data, false));
+  Buffer::OwnedImpl write_data("buffered_write");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onWrite(write_data, false));
+
+  // Simulate downstream closing during continueReading(): buffered data must be dropped rather than
+  // flushed to the processor or filter chain.
+  EXPECT_CALL(read_callbacks_, continueReading()).WillOnce([this]() {
+    filter_->onDownstreamEvent(Network::ConnectionEvent::LocalClose);
+  });
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(_, _)).Times(0);
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(_, _)).Times(0);
+
+  auto response = std::make_unique<ProcessingResponse>();
+  response->set_connection_status(ProcessingResponse::CONTINUE);
+  filter_->onReceiveMessage(std::move(response));
+}
+
+TEST_F(NetworkExtProcFilterTest, OnNewConnectionClosesDuringReadFlushDropsBufferedWriteData) {
+  auto config = createConfig(false);
+  config.mutable_processing_mode()->set_process_new_connection(
+      envoy::extensions::filters::network::ext_proc::v3::ProcessingMode::SEND);
+
+  auto filter_config = std::make_shared<Config>(config, scope_);
+  auto client = std::make_unique<NiceMock<MockExternalProcessorClient>>();
+  client_ = client.get();
+  filter_ = std::make_unique<NetworkExtProcFilter>(filter_config, std::move(client));
+  filter_->initializeReadFilterCallbacks(read_callbacks_);
+  filter_->initializeWriteFilterCallbacks(write_callbacks_);
+
+  auto stream = std::make_unique<NiceMock<MockExternalProcessorStream>>();
+  auto* stream_ptr = stream.get();
+  EXPECT_CALL(*client_, start(_, _, _, _))
+      .WillOnce([&](ExternalProcessorCallbacks&, const Grpc::GrpcServiceConfigWithHashKey&,
+                    Http::AsyncClient::StreamOptions&,
+                    Http::StreamFilterSidestreamWatermarkCallbacks&) -> ExternalProcessorStreamPtr {
+        return std::move(stream);
+      });
+  EXPECT_CALL(*stream_ptr, send(_, false));
+
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  Buffer::OwnedImpl read_data("buffered_read");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(read_data, false));
+  Buffer::OwnedImpl write_data("buffered_write");
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onWrite(write_data, false));
+
+  // Transition the downstream connection out of Open while flushing buffered read data: buffered
+  // write data must be drained and not injected.
+  EXPECT_CALL(read_callbacks_, continueReading());
+  EXPECT_CALL(read_callbacks_, injectReadDataToFilterChain(_, false))
+      .WillOnce([this](Buffer::Instance&, bool) {
+        connection_.state_ = Network::Connection::State::Closing;
+      });
+  EXPECT_CALL(write_callbacks_, injectWriteDataToFilterChain(_, _)).Times(0);
+
+  auto response = std::make_unique<ProcessingResponse>();
+  response->set_connection_status(ProcessingResponse::CONTINUE);
+  response->set_close_stream_to_ext_proc_server(true);
+  filter_->onReceiveMessage(std::move(response));
+}
+
 } // namespace
 } // namespace ExtProc
 } // namespace NetworkFilters

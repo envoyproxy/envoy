@@ -23,9 +23,11 @@ Processing model
 The filter can independently process connection establishment, read, and write directions via
 :ref:`processing_mode <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.processing_mode>`:
 
-* ``process_new_connection: SEND`` sends connection attributes (downstream remote/local addresses,
-  SNI, ALPN), forwarded dynamic metadata, and connection attributes to the processor upon
-  connection establishment before payload forwarding begins. ``NONE`` (default) skips this event.
+* ``process_new_connection: SEND`` sends
+  :ref:`NewConnection <envoy_v3_api_msg_service.network_ext_proc.v3.NewConnection>` details
+  (downstream remote/local addresses, SNI, ALPN), forwarded dynamic metadata, and configured
+  connection attributes to the processor upon connection establishment before payload forwarding
+  begins. ``NONE`` (default) skips this event.
 * ``process_read: STREAMED`` sends downstream->upstream data to the processor.
 * ``process_write: STREAMED`` sends upstream->downstream data to the processor.
 * ``SKIP`` bypasses read or write data processing for that direction.
