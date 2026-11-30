@@ -49,18 +49,19 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
           }
 
           StreamInfo::FilterState& filter_state = cb.filterState();
-          auto has_options = filter_state.hasData<Network::UpstreamSocketOptionsFilterState>(
-              Network::UpstreamSocketOptionsFilterState::key());
-          if (!has_options) {
-            filter_state.setData(Network::UpstreamSocketOptionsFilterState::key(),
-                                 std::make_unique<Network::UpstreamSocketOptionsFilterState>(),
-                                 StreamInfo::FilterState::LifeSpan::Connection);
+          auto* upstream_options =
+              filter_state
+                  .getIndexedDataMutable<StreamInfo::FilterStateIndex::UpstreamSocketOptions>();
+          if (upstream_options == nullptr) {
+            filter_state.setIndexedData<StreamInfo::FilterStateIndex::UpstreamSocketOptions>(
+                std::make_unique<Network::UpstreamSocketOptionsFilterState>(),
+                StreamInfo::FilterState::LifeSpan::Connection);
+            upstream_options =
+                filter_state
+                    .getIndexedDataMutable<StreamInfo::FilterStateIndex::UpstreamSocketOptions>();
           }
-          filter_state
-              .getDataMutable<Network::UpstreamSocketOptionsFilterState>(
-                  Network::UpstreamSocketOptionsFilterState::key())
-              ->addOption(
-                  Network::SocketOptionFactory::buildWFPRedirectRecordsOptions(*redirect_records));
+          upstream_options->addOption(
+              Network::SocketOptionFactory::buildWFPRedirectRecordsOptions(*redirect_records));
         }
       }
 #endif

@@ -794,15 +794,15 @@ Network::UpstreamSocketOptionsFilterState*
 ensureUpstreamSocketOptionsFilterState(DynamicModuleNetworkFilter& filter) {
   auto filter_state_shared = filter.connection().streamInfo().filterState();
   StreamInfo::FilterState& filter_state = *filter_state_shared;
-  const bool has_options = filter_state.hasData<Network::UpstreamSocketOptionsFilterState>(
-      Network::UpstreamSocketOptionsFilterState::key());
-  if (!has_options) {
-    filter_state.setData(Network::UpstreamSocketOptionsFilterState::key(),
-                         std::make_unique<Network::UpstreamSocketOptionsFilterState>(),
-                         StreamInfo::FilterState::LifeSpan::Connection);
+  if (auto* existing =
+          filter_state.getIndexedDataMutable<StreamInfo::FilterStateIndex::UpstreamSocketOptions>();
+      existing != nullptr) {
+    return existing;
   }
-  return filter_state.getDataMutable<Network::UpstreamSocketOptionsFilterState>(
-      Network::UpstreamSocketOptionsFilterState::key());
+  filter_state.setIndexedData<StreamInfo::FilterStateIndex::UpstreamSocketOptions>(
+      std::make_unique<Network::UpstreamSocketOptionsFilterState>(),
+      StreamInfo::FilterState::LifeSpan::Connection);
+  return filter_state.getIndexedDataMutable<StreamInfo::FilterStateIndex::UpstreamSocketOptions>();
 }
 
 envoy::config::core::v3::SocketOption::SocketState

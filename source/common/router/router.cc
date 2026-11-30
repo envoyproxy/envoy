@@ -720,10 +720,10 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
       *callbacks_->streamInfo().filterState());
 
   if (auto downstream_connection = downstreamConnection(); downstream_connection != nullptr) {
-    if (auto typed_state = downstream_connection->streamInfo()
-                               .filterState()
-                               .getDataReadOnly<Network::UpstreamSocketOptionsFilterState>(
-                                   Network::UpstreamSocketOptionsFilterState::key());
+    if (auto typed_state =
+            downstream_connection->streamInfo()
+                .filterState()
+                .getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamSocketOptions>();
         typed_state != nullptr) {
       auto downstream_options = typed_state->value();
       if (!upstream_options_) {
