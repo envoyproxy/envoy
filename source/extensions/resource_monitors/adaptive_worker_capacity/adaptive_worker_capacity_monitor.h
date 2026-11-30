@@ -47,15 +47,18 @@ public:
   // - controller_options.refill_rate_adaptation_time > 0 and finite.
   // - controller_options.target_worker_utilization in (0.0, 1.0).
   // - controller_options.min_bucket_utilization_for_rate_increase in [0.0, 1.0].
+  // - tracker_factory must be non-null (for the 4-argument overload).
+  AdaptiveWorkerCapacityMonitor(ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
+                                const RefillRateControllerOptions& controller_options);
   AdaptiveWorkerCapacityMonitor(ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
                                 const RefillRateControllerOptions& controller_options,
-                                UtilizationTrackerFactory tracker_factory = nullptr);
+                                UtilizationTrackerFactory tracker_factory);
   AdaptiveWorkerCapacityMonitor(const AdaptiveWorkerCapacityMonitor&) = delete;
   AdaptiveWorkerCapacityMonitor& operator=(const AdaptiveWorkerCapacityMonitor&) = delete;
 
   // Server::SynchronousFeedbackResourceMonitor
   Server::ResourceUsage getResourceUsage() override;
-  void onLoadAccepted(absl::string_view load_shed_point_name) override;
+  void onLoadAccepted(absl::string_view) override;
   void updateResourceUsage(Server::ResourceUpdateCallbacks& callbacks) override;
 
 private:
