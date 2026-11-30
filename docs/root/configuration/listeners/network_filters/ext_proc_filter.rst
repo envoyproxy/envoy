@@ -45,6 +45,12 @@ the connection. Set :ref:`failure_mode_allow <envoy_v3_api_field_extensions.filt
 to ``true`` to fail-open and continue forwarding data without external processing in those failure
 cases.
 
+When ``process_new_connection: SEND`` is enabled, closing the gRPC stream before replying to the
+``new_connection`` request (even with gRPC status ``OK``) is treated as a failure and closes the
+downstream connection unless ``failure_mode_allow`` is ``true``. To allow traffic to proceed and
+end external processing, reply with ``connection_status: CONTINUE`` and
+``close_stream_to_ext_proc_server: true``.
+
 Use :ref:`message_timeout <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.message_timeout>`
 to bound per-message synchronous processing latency (default: 200ms).
 

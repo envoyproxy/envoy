@@ -95,6 +95,18 @@ message ProcessingMode {
     // until the external processor responds, fails, or times out according to
     // :ref:`message_timeout <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.message_timeout>`
     // and :ref:`failure_mode_allow <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.failure_mode_allow>`.
+    //
+    // Closing the gRPC stream before replying to the
+    // :ref:`new_connection <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingRequest.new_connection>`
+    // request, even with gRPC status ``OK``, is treated as a failure and closes the downstream
+    // connection unless ``failure_mode_allow`` is ``true``. To allow the connection to proceed
+    // and stop further external processing (for example, in a connection-only processor), send a
+    // :ref:`ProcessingResponse <envoy_v3_api_msg_service.network_ext_proc.v3.ProcessingResponse>`
+    // with
+    // :ref:`connection_status <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingResponse.connection_status>`
+    // set to ``CONTINUE`` and
+    // :ref:`close_stream_to_ext_proc_server <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingResponse.close_stream_to_ext_proc_server>`
+    // set to ``true``.
     SEND = 1;
   }
 
