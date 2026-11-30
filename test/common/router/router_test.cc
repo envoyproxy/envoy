@@ -1473,7 +1473,7 @@ TEST_F(RouterTest, EnvoyAttemptCountInRequestUpdatedInRetries) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
   expectResponseTimerCreate();
 
@@ -1508,7 +1508,7 @@ TEST_F(RouterTest, EnvoyAttemptCountInRequestUpdatedInRetries) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
   router_->retry_state_->callback_();
   EXPECT_EQ(2U,
@@ -1655,7 +1655,7 @@ TEST_F(RouterTest, EnvoyAttemptCountInResponseWithRetries) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
   expectResponseTimerCreate();
 
@@ -1680,7 +1680,7 @@ TEST_F(RouterTest, EnvoyAttemptCountInResponseWithRetries) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
   router_->retry_state_->callback_();
   EXPECT_EQ(2U,
@@ -1745,7 +1745,7 @@ TEST_F(RouterTest, NoRetriesOverflow) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
   expectResponseTimerCreate();
 
@@ -1769,7 +1769,7 @@ TEST_F(RouterTest, NoRetriesOverflow) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
   router_->retry_state_->callback_();
   EXPECT_EQ(2U,
@@ -1817,7 +1817,7 @@ TEST_F(RouterTest, ResetDuringEncodeHeaders) {
   HttpTestUtility::addDefaultHeaders(headers);
   // First connection is successful and reset happens later on.
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(Upstream::Outlier::Result::LocalOriginConnectFailed, _))
@@ -1864,6 +1864,78 @@ TEST_F(RouterTest, UpstreamTimeoutAllStatsEmission) {
   EXPECT_EQ(1UL, cm_.thread_local_cluster_.conn_pool_.host_->stats().rq_timeout_.value());
 }
 
+// With the runtime guard off, timeouts are reported as LocalOriginTimeout as before.
+TEST_F(RouterTest, ResponseTimeoutReportsLocalOriginTimeoutWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.outlier_split_local_origin_request_failures", "false"}});
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
+TEST_F(RouterTest, PerTryTimeoutReportsLocalOriginTimeoutWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.outlier_split_local_origin_request_failures", "false"}});
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  per_try_timeout_->invokeCallback();
+}
+
+// The end of the upstream response is reported once, for any status.
+TEST_F(RouterTest, UpstreamResponseEndStreamReportsRequestComplete) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  // Headers without end_stream do not complete the request.
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "500"}});
+  response_decoder->decodeHeaders(std::move(response_headers), false);
+  testing::Mock::VerifyAndClearExpectations(
+      &cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_);
+
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(1);
+  Buffer::OwnedImpl body("body");
+  response_decoder->decodeData(body, true);
+}
+
 TEST_F(RouterTest, UpstreamTimeout) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
@@ -1888,7 +1960,7 @@ TEST_F(RouterTest, UpstreamTimeout) {
   EXPECT_CALL(callbacks_, encodeData(_, true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,
@@ -1933,7 +2005,7 @@ TEST_F(RouterTest, GrpcUpstreamTimeout) {
   EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,
@@ -1977,9 +2049,9 @@ TEST_F(RouterTest, GrpcUpstreamPerTryTimeout) {
                                                    {"grpc-status", "4"},
                                                    {"grpc-message", "upstream request timeout"}};
   EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   per_try_timeout_->invokeCallback();
 
   EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
@@ -2102,7 +2174,7 @@ TEST_F(RouterTest, TimeoutBudgetHistogramStatDuringRetries) {
   Http::ResponseDecoder* response_decoder1 = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder1, Http::Protocol::Http10);
   expectPerTryTimerCreate();
   expectResponseTimerCreate();
@@ -2144,7 +2216,7 @@ TEST_F(RouterTest, TimeoutBudgetHistogramStatDuringRetries) {
   Http::ResponseDecoder* response_decoder2 = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
 
   expectPerTryTimerCreate();
@@ -2174,7 +2246,7 @@ TEST_F(RouterTest, TimeoutBudgetHistogramStatDuringRetries) {
   EXPECT_CALL(callbacks_, encodeData(_, true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   per_try_timeout_->invokeCallback();
 
   EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
@@ -2191,7 +2263,7 @@ TEST_F(RouterTest, TimeoutBudgetHistogramStatDuringGlobalTimeout) {
   Http::ResponseDecoder* response_decoder1 = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder1, Http::Protocol::Http10);
   expectPerTryTimerCreate();
   expectResponseTimerCreate();
@@ -2233,7 +2305,7 @@ TEST_F(RouterTest, TimeoutBudgetHistogramStatDuringGlobalTimeout) {
   Http::ResponseDecoder* response_decoder2 = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder2, Http::Protocol::Http10);
   expectPerTryTimerCreate();
   router_->retry_state_->callback_();
@@ -2263,7 +2335,7 @@ TEST_F(RouterTest, TimeoutBudgetHistogramStatDuringGlobalTimeout) {
   EXPECT_CALL(callbacks_, encodeData(_, true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,
@@ -2495,9 +2567,9 @@ TEST_F(RouterTest, UpstreamTimeoutWithAltResponse) {
   Http::TestResponseHeaderMapImpl response_headers{{":status", "204"}};
   EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(204)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(204)));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,
@@ -2557,7 +2629,7 @@ TEST_F(RouterTest, UpstreamPerTryIdleTimeout) {
 
   EXPECT_CALL(encoder.stream_, resetStream(Http::StreamResetReason::LocalReset));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   EXPECT_CALL(*per_try_idle_timeout_, disableTimer());
   EXPECT_CALL(callbacks_.stream_info_,
               setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout));
@@ -2658,9 +2730,9 @@ TEST_F(RouterTest, UpstreamPerTryTimeout) {
       {":status", "504"}, {"content-length", "24"}, {"content-type", "text/plain"}};
   EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
   EXPECT_CALL(callbacks_, encodeData(_, true));
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   per_try_timeout_->invokeCallback();
 
   EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
@@ -2712,7 +2784,7 @@ TEST_F(RouterTest, UpstreamPerTryTimeoutDelayedPoolReady) {
   EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
   EXPECT_CALL(callbacks_, encodeData(_, true));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   per_try_timeout_->invokeCallback();
 
   EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
@@ -2760,7 +2832,7 @@ TEST_F(RouterTest, UpstreamPerTryTimeoutExcludesNewStream) {
 
   EXPECT_CALL(encoder.stream_, resetStream(Http::StreamResetReason::LocalReset));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   EXPECT_CALL(*per_try_timeout_, disableTimer());
   EXPECT_CALL(callbacks_.stream_info_,
               setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRequestTimeout));
@@ -2801,7 +2873,7 @@ TEST_F(RouterTest, HedgedPerTryTimeoutFirstRequestSucceeds) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -2814,9 +2886,9 @@ TEST_F(RouterTest, HedgedPerTryTimeoutFirstRequestSucceeds) {
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   NiceMock<Http::MockRequestEncoder> encoder2;
   Http::ResponseDecoder* response_decoder2 = nullptr;
@@ -2876,7 +2948,7 @@ TEST_F(RouterTest, RetryUpstream5xxRefreshesClusterOnRetry) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -2903,7 +2975,7 @@ TEST_F(RouterTest, RetryUpstream5xxRefreshesClusterOnRetry) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   router_->retry_state_->callback_();
@@ -2940,7 +3012,7 @@ TEST_F(RouterTest, HedgedPerTryTimeoutResetsOnBadHeaders) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -2952,9 +3024,9 @@ TEST_F(RouterTest, HedgedPerTryTimeoutResetsOnBadHeaders) {
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   NiceMock<Http::MockRequestEncoder> encoder2;
   Http::ResponseDecoder* response_decoder2 = nullptr;
@@ -3030,7 +3102,7 @@ TEST_F(RouterTest, HedgedRetryDoesNotRefreshClusterOnRetry) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -3041,9 +3113,9 @@ TEST_F(RouterTest, HedgedRetryDoesNotRefreshClusterOnRetry) {
   router_->decodeHeaders(headers, true);
 
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   per_try_timeout_->invokeCallback();
 
   EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster()).Times(0);
@@ -3135,7 +3207,7 @@ TEST_F(RouterTest, HedgedPerTryTimeoutThirdRequestSucceeds) {
       new Http::TestResponseHeaderMapImpl{{":status", "500"}});
   // Local origin connect success happens for first and third try.
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
@@ -3168,9 +3240,9 @@ TEST_F(RouterTest, HedgedPerTryTimeoutThirdRequestSucceeds) {
 
   // Now trigger a per try timeout on the 2nd request, expect a 3rd
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   NiceMock<Http::MockRequestEncoder> encoder3;
   Http::ResponseDecoder* response_decoder3 = nullptr;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
@@ -3237,7 +3309,7 @@ TEST_F(RouterTest, RetryOnlyOnceForSameUpstreamRequest) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -3249,9 +3321,9 @@ TEST_F(RouterTest, RetryOnlyOnceForSameUpstreamRequest) {
 
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
   per_try_timeout_->invokeCallback();
 
@@ -3282,9 +3354,9 @@ TEST_F(RouterTest, RetryOnlyOnceForSameUpstreamRequest) {
   ASSERT(response_decoder1);
   response_decoder1->decodeHeaders(std::move(response_headers1), true);
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
 
   response_timeout_->invokeCallback();
 }
@@ -3309,7 +3381,7 @@ TEST_F(RouterTest, BadHeadersDroppedIfPreviousRetryScheduled) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -3321,9 +3393,9 @@ TEST_F(RouterTest, BadHeadersDroppedIfPreviousRetryScheduled) {
 
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
   per_try_timeout_->invokeCallback();
 
@@ -3965,7 +4037,7 @@ TEST_F(RouterTest, HedgedPerTryTimeoutGlobalTimeout) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -3977,9 +4049,9 @@ TEST_F(RouterTest, HedgedPerTryTimeoutGlobalTimeout) {
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   EXPECT_CALL(callbacks_, encodeHeaders_(_, _)).Times(0);
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
@@ -4007,9 +4079,9 @@ TEST_F(RouterTest, HedgedPerTryTimeoutGlobalTimeout) {
   // Now trigger global timeout, expect everything to be reset
   EXPECT_CALL(encoder1.stream_, resetStream(_));
   EXPECT_CALL(encoder2.stream_, resetStream(_));
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
 
   EXPECT_CALL(callbacks_, encodeHeaders_(_, _))
       .WillOnce([&](Http::ResponseHeaderMap& headers, bool) -> void {
@@ -4039,7 +4111,7 @@ TEST_F(RouterTest, HedgingRetriesExhaustedBadResponse) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   expectPerTryTimerCreate();
   expectResponseTimerCreate();
@@ -4050,9 +4122,9 @@ TEST_F(RouterTest, HedgingRetriesExhaustedBadResponse) {
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   EXPECT_CALL(callbacks_, encodeHeaders_(_, _)).Times(0);
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
@@ -4071,7 +4143,7 @@ TEST_F(RouterTest, HedgingRetriesExhaustedBadResponse) {
         return nullptr;
       });
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   expectPerTryTimerCreate();
   router_->retry_state_->callback_();
@@ -4135,7 +4207,7 @@ TEST_F(RouterTest, HedgingRetriesProceedAfterReset) {
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(Upstream::Outlier::Result::LocalOriginConnectFailed, _));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)))
       .Times(2);
   expectPerTryTimerCreate();
@@ -4147,9 +4219,9 @@ TEST_F(RouterTest, HedgingRetriesProceedAfterReset) {
   EXPECT_EQ(1U,
             callbacks_.route_->virtual_host_->virtual_cluster_.stats().upstream_rq_total_.value());
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   EXPECT_CALL(callbacks_, encodeHeaders_(_, _)).Times(0);
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
@@ -4217,9 +4289,9 @@ TEST_F(RouterTest, HedgingRetryImmediatelyReset) {
   router_->retry_state_->expectHedgedPerTryTimeoutRetry();
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, router_->decodeData(*body_data, true));
 
-  EXPECT_CALL(
-      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout,
+                        std::optional<uint64_t>(504)));
   EXPECT_CALL(encoder.stream_, resetStream(_)).Times(0);
   EXPECT_CALL(callbacks_, encodeHeaders_(_, _)).Times(0);
   per_try_timeout_->invokeCallback();
@@ -4378,7 +4450,7 @@ TEST_F(RouterTest, RetryUpstreamReset) {
         EXPECT_TRUE(options.can_use_http3_);
         response_decoder = &decoder;
         EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-                    putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+                    putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                               std::optional<uint64_t>(std::nullopt)));
         callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
                               upstream_stream_info_, Http::Protocol::Http10);
@@ -4451,7 +4523,7 @@ TEST_F(RouterTest, RetryHttp3UpstreamReset) {
         EXPECT_FALSE(options.can_use_http3_);
         response_decoder = &decoder;
         EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-                    putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+                    putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                               std::optional<uint64_t>(std::nullopt)));
         callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
                               upstream_stream_info_, Http::Protocol::Http10);
@@ -4567,7 +4639,7 @@ TEST_F(RouterTest, RetryUpstreamPerTryTimeout) {
 
   router_->retry_state_->expectResetRetry();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   per_try_timeout_->invokeCallback();
   EXPECT_TRUE(verifyHostUpstreamStats(0, 1));
 
@@ -4580,7 +4652,7 @@ TEST_F(RouterTest, RetryUpstreamPerTryTimeout) {
                     -> Http::ConnectionPool::Cancellable* {
         response_decoder = &decoder;
         EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-                    putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+                    putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                               std::optional<uint64_t>(std::nullopt)));
         callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
                               upstream_stream_info_, Http::Protocol::Http10);
@@ -4791,7 +4863,7 @@ TEST_F(RouterTest, RetryUpstream5xx) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -4816,7 +4888,7 @@ TEST_F(RouterTest, RetryUpstream5xx) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   router_->retry_state_->callback_();
@@ -4854,7 +4926,7 @@ TEST_F(RouterTest, RetryUpstreamExponentialBackoff) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -4876,7 +4948,7 @@ TEST_F(RouterTest, RetryUpstreamExponentialBackoff) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
   EXPECT_CALL(*router_->retry_state_, doRetryType())
       .WillOnce(Return(RetryState::DoRetryType::Exponential));
@@ -4905,7 +4977,7 @@ TEST_F(RouterTest, RetryUpstreamRateLimitedBackoff) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -4928,7 +5000,7 @@ TEST_F(RouterTest, RetryUpstreamRateLimitedBackoff) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
   EXPECT_CALL(*router_->retry_state_, doRetryType())
       .WillOnce(Return(RetryState::DoRetryType::Ratelimited));
@@ -5198,7 +5270,7 @@ TEST_F(RouterTest, RetryUpstream5xxNotComplete) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
   expectResponseTimerCreate();
 
@@ -5233,7 +5305,7 @@ TEST_F(RouterTest, RetryUpstream5xxNotComplete) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   ON_CALL(callbacks_, decodingBuffer()).WillByDefault(Return(body_data.get()));
@@ -5293,7 +5365,7 @@ TEST_F(RouterTest, RetryUpstream5xxTwoAttempts) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
   expectResponseTimerCreate();
 
@@ -5325,7 +5397,7 @@ TEST_F(RouterTest, RetryUpstream5xxTwoAttempts) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   ON_CALL(callbacks_, decodingBuffer()).WillByDefault(Return(body_data.get()));
@@ -5350,7 +5422,7 @@ TEST_F(RouterTest, RetryUpstream5xxTwoAttempts) {
   NiceMock<Http::MockRequestEncoder> encoder3;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder3, &response_decoder, Http::Protocol::Http10);
 
   EXPECT_CALL(encoder3, encodeHeaders(_, false));
@@ -5407,7 +5479,7 @@ TEST_F(RouterTest, RetryUpstreamGrpcCancelled) {
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
@@ -5435,7 +5507,7 @@ TEST_F(RouterTest, RetryUpstreamGrpcCancelled) {
   EXPECT_CALL(encoder1.stream_, resetStream(_)).Times(0);
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
@@ -5463,7 +5535,7 @@ TEST_F(RouterTest, RetryRespectsMaxHostSelectionCount) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -5500,7 +5572,7 @@ TEST_F(RouterTest, RetryRespectsMaxHostSelectionCount) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   ON_CALL(callbacks_, decodingBuffer()).WillByDefault(Return(body_data.get()));
@@ -5536,7 +5608,7 @@ TEST_F(RouterTest, RetryRespectsRetryHostPredicate) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -5573,7 +5645,7 @@ TEST_F(RouterTest, RetryRespectsRetryHostPredicate) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   ON_CALL(callbacks_, decodingBuffer()).WillByDefault(Return(body_data.get()));
@@ -8487,7 +8559,7 @@ TEST_F(RouterTest, ExpectedUpstreamTimeoutUpdatedDuringRetries) {
   Http::ResponseDecoder* response_decoder = nullptr;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
 
   expectResponseTimerCreate();
@@ -8528,7 +8600,7 @@ TEST_F(RouterTest, ExpectedUpstreamTimeoutUpdatedDuringRetries) {
   NiceMock<Http::MockRequestEncoder> encoder2;
   EXPECT_CALL(
       cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, std::optional<uint64_t>{}));
+      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, std::optional<uint64_t>{}));
   expectNewStreamWithImmediateEncoder(encoder2, &response_decoder, Http::Protocol::Http10);
 
   router_->retry_state_->callback_();
@@ -9086,7 +9158,7 @@ TEST_F(RouterTest, RemoteResetNoErrorAfterResponseStarted) {
   Http::TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   router_->decodeHeaders(headers, false);
 
@@ -9121,7 +9193,7 @@ TEST_F(RouterTest, RemoteResetNoErrorBeforeResponseStarted) {
   Http::TestRequestHeaderMapImpl headers;
   HttpTestUtility::addDefaultHeaders(headers);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
   router_->decodeHeaders(headers, true);
 
@@ -9166,7 +9238,7 @@ TEST_F(RouterTest, ProdFilterDelegatesToRetryPolicyCreateRetryState) {
   EXPECT_CALL(callbacks_, removeDownstreamWatermarkCallbacks(_));
   EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginStreamReady,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
                         std::optional<uint64_t>(std::nullopt)));
 
   Http::TestRequestHeaderMapImpl headers;

@@ -38,11 +38,15 @@ enum class Result {
                                   // protocol used by a filter. For example tcp_proxy filter
                                   // serves only tcp level. There is no other protocol on top of
                                   // tcp which the tcp_proxy filter is aware of.
-  LocalOriginStreamReady,         // An upstream stream was obtained and a request is about to be
-                                  // sent. Counts as a local origin success for success rate, but
-                                  // does not reset the consecutive local origin failure counter in
-                                  // split mode: the request may still time out. That counter is
-                                  // reset by ExtOriginRequestSuccess/Degraded instead.
+  LocalOriginRequestTimeout,      // The upstream accepted the request but timed out before
+                                  // responding. With split_external_local_origin_errors this is
+                                  // counted as a request level failure, which a successful
+                                  // connection does not reset.
+  LocalOriginRequestComplete,     // The upstream response finished (end_stream was received, with
+                                  // any status). With split_external_local_origin_errors this
+                                  // resets the consecutive local origin failure counters. It does
+                                  // not count towards success rate, so also report the response
+                                  // result as usual.
 
   // The entries below only make sense when Envoy understands requests/responses for the
   // protocol being proxied. They do not make sense for TcpProxy, for example.

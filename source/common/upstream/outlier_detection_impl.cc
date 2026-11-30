@@ -18,7 +18,6 @@
 #include "source/common/common/utility.h"
 #include "source/common/http/codes.h"
 #include "source/common/protobuf/utility.h"
-#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -115,6 +114,7 @@ std::optional<Http::Code> DetectorHostMonitorImpl::resultToHttpCode(Result resul
     http_code = Http::Code::OK;
     break;
   case Result::LocalOriginTimeout:
+  case Result::LocalOriginRequestTimeout:
     http_code = Http::Code::GatewayTimeout;
     break;
   case Result::LocalOriginConnectFailed:
@@ -132,7 +132,8 @@ std::optional<Http::Code> DetectorHostMonitorImpl::resultToHttpCode(Result resul
     // HTTP code indicating error. In order not to intervene with result of
     // higher layer protocol, this code is not mapped to HTTP code.
   case Result::LocalOriginConnectSuccess:
-  case Result::LocalOriginStreamReady:
+  // LocalOriginRequestComplete only resets local origin failure counters in split mode.
+  case Result::LocalOriginRequestComplete:
     return std::nullopt;
   }
 
@@ -169,22 +170,27 @@ void DetectorHostMonitorImpl::putResultNoLocalExternalSplit(Result result,
 // separate success rate monitor.
 void DetectorHostMonitorImpl::putResultWithLocalExternalSplit(Result result,
                                                               std::optional<uint64_t> code) {
-  const bool keep_local_origin_failures_on_stream_ready = Runtime::runtimeFeatureEnabled(
-      "envoy.reloadable_features.outlier_keep_local_origin_failures_on_stream_ready");
   switch (result) {
   // SUCCESS is used to report success for connection level. Server may still respond with
   // error, but connection to server was OK.
   case Result::LocalOriginConnectSuccess:
   case Result::LocalOriginConnectSuccessFinal:
     return localOriginNoFailure();
-  // A stream was obtained but the request has not completed. Count it for the local origin success
-  // rate, but keep the consecutive failure counter so that repeated timeouts can accumulate.
-  case Result::LocalOriginStreamReady:
-    return localOriginNoFailure(/*reset_consecutive=*/!keep_local_origin_failures_on_stream_ready);
   // Connectivity related errors.
   case Result::LocalOriginTimeout:
   case Result::LocalOriginConnectFailed:
     return localOriginFailure();
+  // The upstream accepted the request but did not respond in time. Tracked separately from
+  // connection level failures, because the connection that carried the request was fine.
+  case Result::LocalOriginRequestTimeout:
+    return localOriginRequestFailure();
+  // The upstream response finished, so both connection and request level failures are over. The
+  // response itself is reported separately as an ExtOrigin* result, which feeds the external
+  // origin success rate.
+  case Result::LocalOriginRequestComplete:
+    resetConsecutiveLocalOriginFailure();
+    resetConsecutiveLocalOriginRequestFailure();
+    return;
   // EXT_ORIGIN_REQUEST_FAILED is used when connection to server was successful, but transaction on
   // server level failed. Since it it similar to HTTP 5xx, map it to 5xx if HTTP code is not
   // provided.
@@ -196,9 +202,6 @@ void DetectorHostMonitorImpl::putResultWithLocalExternalSplit(Result result,
   // completed successfully. This means that connection and server level transactions were
   // successful. Map it to http code 200 OK if HTTP code is not provided.
   case Result::ExtOriginRequestSuccess:
-    if (keep_local_origin_failures_on_stream_ready) {
-      resetConsecutiveLocalOriginFailure();
-    }
     putHttpResponseCode(code.value_or(enumToInt(Http::Code::OK)));
     break;
   case Result::ExtOriginRequestDegraded:
@@ -206,9 +209,6 @@ void DetectorHostMonitorImpl::putResultWithLocalExternalSplit(Result result,
     std::shared_ptr<DetectorImpl> detector = detector_.lock();
     if (detector) {
       detector->setHostDegraded(host_.lock());
-    }
-    if (keep_local_origin_failures_on_stream_ready) {
-      resetConsecutiveLocalOriginFailure();
     }
     putHttpResponseCode(code.value_or(enumToInt(Http::Code::OK)));
     break;
@@ -238,7 +238,22 @@ void DetectorHostMonitorImpl::localOriginFailure() {
   }
 }
 
-void DetectorHostMonitorImpl::localOriginNoFailure(bool reset_consecutive) {
+void DetectorHostMonitorImpl::localOriginRequestFailure() {
+  std::shared_ptr<DetectorImpl> detector = detector_.lock();
+  if (!detector) {
+    // It's possible for the cluster/detector to go away while we still have a host in use.
+    return;
+  }
+  local_origin_sr_monitor_.incTotalReqCounter();
+  if (++consecutive_local_origin_request_failure_ ==
+      detector->runtime().snapshot().getInteger(
+          ConsecutiveLocalOriginFailureRuntime,
+          detector->config().consecutiveLocalOriginFailure())) {
+    detector->onConsecutiveLocalOriginFailure(host_.lock());
+  }
+}
+
+void DetectorHostMonitorImpl::localOriginNoFailure() {
   std::shared_ptr<DetectorImpl> detector = detector_.lock();
   if (!detector) {
     // It's possible for the cluster/detector to go away while we still have a host in use.
@@ -248,9 +263,7 @@ void DetectorHostMonitorImpl::localOriginNoFailure(bool reset_consecutive) {
   local_origin_sr_monitor_.incTotalReqCounter();
   local_origin_sr_monitor_.incSuccessReqCounter();
 
-  if (reset_consecutive) {
-    resetConsecutiveLocalOriginFailure();
-  }
+  resetConsecutiveLocalOriginFailure();
 }
 
 DetectorConfig::DetectorConfig(const envoy::config::cluster::v3::OutlierDetection& config)
@@ -453,6 +466,7 @@ void DetectorImpl::unejectHost(HostSharedPtr host) {
   host_monitors_[host]->resetConsecutive5xx();
   host_monitors_[host]->resetConsecutiveGatewayFailure();
   host_monitors_[host]->resetConsecutiveLocalOriginFailure();
+  host_monitors_[host]->resetConsecutiveLocalOriginRequestFailure();
   host_monitors_[host]->uneject(time_source_.monotonicTime());
   runCallbacks(host);
 
@@ -755,6 +769,7 @@ void DetectorImpl::onConsecutiveErrorWorker(HostSharedPtr host,
     break;
   case envoy::data::cluster::v3::CONSECUTIVE_LOCAL_ORIGIN_FAILURE:
     host_monitors_[host]->resetConsecutiveLocalOriginFailure();
+    host_monitors_[host]->resetConsecutiveLocalOriginRequestFailure();
     break;
   }
 }

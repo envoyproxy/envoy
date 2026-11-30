@@ -134,6 +134,9 @@ public:
   void resetConsecutive5xx() { consecutive_5xx_ = 0; }
   void resetConsecutiveGatewayFailure() { consecutive_gateway_failure_ = 0; }
   void resetConsecutiveLocalOriginFailure() { consecutive_local_origin_failure_ = 0; }
+  void resetConsecutiveLocalOriginRequestFailure() {
+    consecutive_local_origin_request_failure_ = 0;
+  }
   static std::optional<Http::Code> resultToHttpCode(Result result);
 
   // Upstream::Outlier::DetectorHostMonitor
@@ -171,7 +174,8 @@ public:
 
   // handlers for reporting local origin errors
   void localOriginFailure();
-  void localOriginNoFailure(bool reset_consecutive = true);
+  void localOriginRequestFailure();
+  void localOriginNoFailure();
 
   // handlers for setting and getting jitter, used to add a random value
   // to outlier eject time in order to prevent a connection storm when
@@ -203,8 +207,10 @@ private:
   std::atomic<uint32_t> consecutive_5xx_{0};
   std::atomic<uint32_t> consecutive_gateway_failure_{0};
 
-  // counters for local origin failures
+  // counters for local origin failures, split by level: connection level failures are reset by a
+  // successful connection, request level failures only by a completed upstream response.
   std::atomic<uint32_t> consecutive_local_origin_failure_{0};
+  std::atomic<uint32_t> consecutive_local_origin_request_failure_{0};
 
   // jitter for outlier ejection time
   std::chrono::milliseconds jitter_;

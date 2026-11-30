@@ -1508,7 +1508,7 @@ void Filter::onResponseTimeout() {
       // If this upstream request already hit a "soft" timeout, then it
       // already recorded a timeout into outlier detection. Don't do it again.
       if (!upstream_request->outlierDetectionTimeoutRecorded()) {
-        updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, *upstream_request,
+        updateOutlierDetection(requestTimeoutResult(), *upstream_request,
                                std::optional<uint64_t>(enumToInt(timeout_response_code_)));
       }
 
@@ -1527,7 +1527,7 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
   ASSERT(!upstream_request.retried());
   // Track this as a timeout for outlier detection purposes even though we didn't
   // cancel the request yet and might get a 2xx later.
-  updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, upstream_request,
+  updateOutlierDetection(requestTimeoutResult(), upstream_request,
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
@@ -1585,7 +1585,7 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
 
   upstream_request.resetStream();
 
-  updateOutlierDetection(Upstream::Outlier::Result::LocalOriginTimeout, upstream_request,
+  updateOutlierDetection(requestTimeoutResult(), upstream_request,
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
 
   if (maybeRetryReset(Http::StreamResetReason::LocalReset, upstream_request, TimeoutRetry::Yes)) {
@@ -1623,6 +1623,13 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
       Http::Utility::maybeRequestTimeoutCode(downstream_decode_complete),
       "upstream max stream duration reached", modify_headers_, std::nullopt,
       StreamInfo::ResponseCodeDetails::get().UpstreamMaxStreamDurationReached);
+}
+
+Upstream::Outlier::Result Filter::requestTimeoutResult() {
+  return Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.outlier_split_local_origin_request_failures")
+             ? Upstream::Outlier::Result::LocalOriginRequestTimeout
+             : Upstream::Outlier::Result::LocalOriginTimeout;
 }
 
 void Filter::updateOutlierDetection(Upstream::Outlier::Result result,
@@ -2241,6 +2248,12 @@ void Filter::onUpstreamMetadata(Http::MetadataMapPtr&& metadata_map) {
 }
 
 void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
+    // The upstream finished its response, so request level local origin failures are over.
+    updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
+                           absl::nullopt);
+  }
   if (!downstream_end_stream_) {
     if (upstream_half_close_enabled_) {
       // Continue request if downstream is not done yet.

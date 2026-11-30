@@ -153,6 +153,12 @@ by the :ref:`outlier_detection.consecutive_local_origin_failure
 This detection type is supported by :ref:`http router <config_http_filters_router>`,
 :ref:`tcp proxy <config_network_filters_tcp_proxy>`  and :ref:`redis proxy <config_network_filters_redis_proxy>`.
 
+Connection level failures (connect failures and connect timeouts) and request level failures (the upstream accepted
+a request but timed out before responding) are counted separately, and each counter ejects the host when it reaches the
+threshold. A successful connection resets only the connection level count. A completed upstream response (``end_stream``,
+with any status) resets both. For example, a host that accepts connections but never answers requests is ejected after
+the threshold is reached, even though every new connection succeeds.
+
 Success Rate
 ^^^^^^^^^^^^
 
