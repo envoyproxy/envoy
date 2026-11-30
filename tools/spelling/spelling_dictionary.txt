@@ -1865,6 +1865,7 @@ SynchronousFeedbackResourceMonitor
 bernoulli
 vendored
 reparent
-reparents
+reparented
 reparenting
+reparents
 linearizing

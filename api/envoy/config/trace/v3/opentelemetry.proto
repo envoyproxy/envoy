@@ -154,5 +154,6 @@ message OpenTelemetryConfig {
   //
   // Otherwise, reparented spans adopt the ``sampled`` flag and ``tracestate`` directly from the new
   // parent.
-  google.protobuf.BoolValue resample_on_update_parent = 13;
+  // [#not-implemented-hide:]
+  bool resample_on_update_parent = 13;
 }
