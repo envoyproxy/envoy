@@ -89,7 +89,9 @@ message GradientControllerConfig {
     // Defaults to 25%.
     type.v3.Percent buffer = 5;
 
-    // Minimum absolute buffer. The larger of this duration and the relative buffer is used.
+    // Minimum absolute buffer added to minRTT. The effective buffer is the larger of this duration
+    // and the relative :ref:`buffer
+    // <envoy_v3_api_field_extensions.filters.http.adaptive_concurrency.v3.GradientControllerConfig.MinimumRTTCalculationParams.buffer>`.
     // Unset or zero preserves the existing percentage-only behavior.
     google.protobuf.Duration min_latency_delta = 7 [(validate.rules).duration = {gte {}}];
   }
