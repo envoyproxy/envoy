@@ -122,12 +122,6 @@ public:
     upstream_locality_.set_zone("to_az");
     context_.server_factory_context_.cluster_manager_.initializeThreadLocalClusters(
         {"fake_cluster"});
-    // The router also reports LocalOriginRequestComplete when a response ends. Allow any call by
-    // default, expectations set later in a test take precedence.
-    EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
-                    .host_->outlier_detector_,
-                putResult(_, _))
-        .Times(testing::AnyNumber());
     ON_CALL(
         *context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_.host_,
         address())
@@ -151,6 +145,13 @@ public:
     response_timeout_ = new Event::MockTimer(&callbacks_.dispatcher_);
     EXPECT_CALL(*response_timeout_, enableTimer(_, _));
     EXPECT_CALL(*response_timeout_, disableTimer());
+  }
+
+  void allowRequestCompleteReport() {
+    EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
+                    .host_->outlier_detector_,
+                putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+        .Times(testing::AnyNumber());
   }
 
   void expectPerTryTimerCreate() {
@@ -199,6 +200,7 @@ public:
         new Http::TestResponseHeaderMapImpl(response_headers_init));
     response_headers->setStatus(response_code);
 
+    allowRequestCompleteReport();
     EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
                     .host_->outlier_detector_,
                 putResult(_, std::optional<uint64_t>(response_code)));
@@ -240,6 +242,7 @@ public:
     router_->decodeHeaders(headers, true);
 
     router_->retry_state_->expectResetRetry();
+    allowRequestCompleteReport();
     EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
                     .host_->outlier_detector_,
                 putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
@@ -592,6 +595,7 @@ TEST_F(RouterUpstreamLogTest, PeriodicLog) {
   callbacks_.stream_info_.downstream_bytes_meter_->addWireBytesReceived(6);
   encoder.stream_.bytes_meter_->addWireBytesReceived(5);
 
+  allowRequestCompleteReport();
   EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
                   .host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
