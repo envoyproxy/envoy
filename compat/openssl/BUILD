@@ -725,6 +725,7 @@ mapping_func_filegroup(
         "SSL_CTX_set_ex_data",
         "SSL_CTX_set_keylog_callback",
         "SSL_CTX_set_max_proto_version",
+        "SSL_CTX_set_max_send_fragment",
         "SSL_CTX_set_min_proto_version",
         "SSL_CTX_set_next_proto_select_cb",
         "SSL_CTX_set_next_protos_advertised_cb",
@@ -968,7 +969,8 @@ cc_library(
         "source/CRYPTO_BUFFER.h",
         "source/SSL_CTX_set_select_certificate_cb.h",
         "source/SSL_get_curve_name.cc",
-        "source/ssl_compliance_policy.h",
+        "source/custom_bio.cc",
+        "source/custom_bio.h",
         "source/err.cc",
         "source/ext_SSL_get_all_async_fds.c",
         "source/iana_2_ossl_names.cc",
@@ -980,10 +982,10 @@ cc_library(
         "source/ossl_dlutil.h",
         "source/override.cc",
         "source/override.h",
+        "source/ssl_compliance_policy.h",
         "source/stack.c",
-        "source/custom_bio.h",
-        "source/custom_bio.cc",
     ],
+    copts = ["-fvisibility=hidden"],
 
     # Add the OpenSSL shared libraries as a *data* dependency, so they get
     # propagated to dependant targets, and made available in their runfiles
@@ -995,11 +997,13 @@ cc_library(
         "source",
     ],
     linkopts = ["-ldl"],
-    local_defines = [
-        'OSSL_RUNFILES_LIB_DIR=\\"%s/%s\\"' % (repo_name() or "_main", package_name()),
-    ],
     linkstatic = True,
-    copts = ["-fvisibility=hidden"],
+    local_defines = [
+        'OSSL_RUNFILES_LIB_DIR=\\"%s/%s\\"' % (
+            repo_name() or "_main",
+            package_name(),
+        ),
+    ],
     visibility = ["//visibility:public"],
 )
 
