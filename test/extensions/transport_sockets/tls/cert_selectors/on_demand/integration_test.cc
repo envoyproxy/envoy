@@ -397,7 +397,7 @@ TEST_P(OnDemandIntegrationTest, SniNormalizationAndFallback) {
 
   // Different casing ("Server", "sErVeR.") and absent SNI (default_value: "server") all resolve
   // to the same cached subscription without triggering additional SDS requests.
-  for (const std::string& variant : {"Server", "sErVeR.", ""}) {
+  for (const char* variant : {"Server", "sErVeR.", ""}) {
     auto options = ssl_options_;
     options.setSni(variant);
     context_ = Ssl::createClientSslTransportSocketFactory(options, *context_manager_, *api_,
@@ -423,7 +423,7 @@ TEST_P(OnDemandIntegrationTest, InvalidSniRejectedWithoutCrashingOrSubscribing) 
       default_value: server
   )EOF");
 
-  for (const std::string& bad_sni :
+  for (const char* bad_sni :
        {"xdstp:x", "xdstp://x", "*", "127.0.0.1", "foo\nbar.com", "\xff\xfe.example"}) {
     auto options = ssl_options_;
     options.setSni(bad_sni);
