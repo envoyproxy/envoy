@@ -1,9 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <iostream>
 #include <string>
 
 #include "source/common/common/logger.h"
+#include "source/common/common/stderr_writer.h"
 
 #include "absl/debugging/symbolize.h"
 
@@ -50,7 +52,9 @@ public:
    */
   void logTrace() {
     if (log_to_stderr_) {
-      printTrace(std::cerr);
+      // This is used in fatal signal handlers, so it is written with write(2) from a fixed buffer.
+      writeStderr("Coroutine Backtrace:\n");
+      visitTrace(writeStderrFrame);
       return;
     }
 
@@ -80,16 +84,18 @@ public:
 
   void printTrace(std::ostream& os) {
     visitTrace([&](int index, const char* symbol, const void* address) {
+      os << "#" << index << " ";
       if (symbol != nullptr) {
-        os << "#" << index << " " << symbol << " [" << address << "]\n";
+        os << symbol << " [" << address << "]\n";
       } else {
-        os << "#" << index << " [" << address << "]\n";
+        os << "[" << address << "]\n";
       }
     });
   }
 
 private:
-  static bool log_to_stderr_;
+  // Set from the fatal signal handler, which can run on several threads at once.
+  static std::atomic<bool> log_to_stderr_;
   static bool single_line_;
 
   // Hide coroutine implementation details from this header.

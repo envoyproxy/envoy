@@ -19,7 +19,7 @@ When applying this filter multiple times within the same filter chain, this reta
 The implementation for IP Tagging provides a scalable way to compare an IP address to a large list of CIDR
 ranges efficiently. The underlying algorithm for storing tags and IP address subnets is a Level-Compressed trie
 described in the paper `IP-address lookup using
-LC-tries <https://www.csc.kth.se/~snilsson/publications/IP-address-lookup-using-LC-tries/text.pdf>`_ by S. Nilsson and
+LC-tries <https://ieeexplore.ieee.org/document/772439>`_ by S. Nilsson and
 G. Karlsson.
 
 IP tags can either be provided directly using the :ref:`ip_tags <envoy_v3_api_field_extensions.filters.http.ip_tagging.v3.IPTagging.ip_tags>` API field or

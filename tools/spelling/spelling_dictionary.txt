@@ -3,6 +3,7 @@
 # will accept title case (e.g. lyft matches Lyft). Prefixes (e.g., un-) or suffixes (e.g. -ing)
 # are allowed for any otherwise correctly spelled word.
 
+aarch
 AI
 Allshard
 FCS
@@ -57,6 +58,7 @@ ECN
 ECS
 EdDSA
 EKS
+LEB
 Millicores
 NID
 NIST
@@ -195,6 +197,7 @@ DESC
 DFATAL
 DGRAM
 DLOG
+DMA
 DNS
 DQUOTE
 DS
@@ -330,6 +333,7 @@ JWT
 JWTs
 alg
 aud
+audiobook
 crv
 iat
 iss
@@ -468,6 +472,7 @@ Prereq
 QDCOUNT
 QPACK
 QUIC
+QUIC's
 QUICHE
 QoS
 qat
@@ -555,6 +560,7 @@ SUBCOMMAND
 SVG
 SVID
 SXG
+Sym
 Symbolizer
 TBD
 TCLAP
@@ -602,6 +608,7 @@ VM
 VPN
 WAITFORONE
 WASM
+WGS
 WIP
 WKT
 WRONGPASS
@@ -648,7 +655,7 @@ alls
 alphanumerics
 amongst
 anno
-Anthropic
+anthropic
 anonymization
 anonymizing
 anys
@@ -1287,6 +1294,7 @@ precompile
 precompiled
 precompute
 precomputed
+precomputing
 preconnect
 preconnected
 preconnecting
@@ -1332,6 +1340,7 @@ quantiles
 querydetails
 quiesce
 quitquitquit
+quota
 qvalue
 radix
 radixtree
@@ -1387,6 +1396,7 @@ rele
 releasor
 reloadable
 remoting
+renormalize
 renderers
 reparse
 repeatability
@@ -1540,6 +1550,7 @@ subnets
 subobject
 suboptimal
 subprocess
+subregion
 subsecond
 subseconds
 subsegment
@@ -1561,6 +1572,7 @@ superroot
 superset
 supportability
 svc
+symbolizer
 symlink
 symlinked
 symlinks
@@ -1669,12 +1681,16 @@ util
 utils
 va
 valgrind
+valkey
 validator
 validators
+valkey
 vanishingly
 varchar
 variadic
 varint
+Vcluster
+vcluster
 vec
 vectorize
 VBC
@@ -1842,3 +1858,7 @@ X25519MLKEM768
 cpaths
 SynchronousFeedbackResourceMonitor
 bernoulli
+vendored
+reparent
+reparents
+reparenting

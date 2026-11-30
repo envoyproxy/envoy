@@ -87,6 +87,71 @@ This can be combined with actions to shed load when memory pressure increases:
            threshold:
              value: 0.95  # Trigger at 95% memory utilization
 
+.. _config_overload_manager_dynamic_modules:
+
+Dynamic Modules
+^^^^^^^^^^^^^^^
+
+A :ref:`dynamic module <arch_overview_dynamic_modules>` can implement a resource monitor through the
+:ref:`dynamic module resource monitor
+<envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`.
+At each refresh interval the module reports the pressure of the resource, right away or later from
+any thread through a scheduler. Envoy treats a pressure above 1 as 1, and a negative or non-finite
+pressure as a failed update.
+
+A module can also enable synchronous feedback. Load shed points with a trigger on the resource then
+ask the module for the pressure each time they decide whether to shed load, and tell it about the
+load they accept, so that the module can limit new load without waiting for the next refresh. In
+this mode Envoy treats a negative or NaN pressure as 0, and a pressure above 1 as 1.
+
+The following configuration sheds new requests once the pressure that the module reports for the
+``queue_latency`` resource reaches 0.9.
+
+.. code-block:: yaml
+
+   resource_monitors:
+     - name: "queue_latency"
+       typed_config:
+         "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+         dynamic_module_config:
+           name: "my_module"
+         resource_monitor_name: "latency"
+   loadshed_points:
+     - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
+       triggers:
+         - name: "queue_latency"
+           threshold:
+             value: 0.9
+
+A module built with the Rust SDK can report the memory that its Rust code allocates this way, with
+the ``TrackingAllocator`` and ``MemoryResourceMonitor`` of the ``memory`` module of the SDK. The
+resource monitor must load the same shared object as the filters of the module, by the same name or
+local file name, since a module loaded from another file is a separate instance with an allocator of
+its own. A module whose global allocator is another one reports failed updates, which the
+``failed_updates`` statistic of the resource counts. On Linux, a module that uses the allocator
+stays loaded, so a new build of the module needs a new path. The module can also give its allocator
+a hard limit, for example from the configuration of its resource monitor. A refused allocation
+aborts Envoy unless the module makes it with a fallible API such as ``Vec::try_reserve``, so the
+hard limit should leave room above the budget of the resource monitor for the overload manager to
+act first.
+
+The following configuration reports the pressure of the module ``my_module`` in the
+``overload.my_module_memory.pressure`` gauge, for a module whose ``memory`` resource monitor takes
+its budget in bytes as its configuration, here 1 GiB.
+
+.. code-block:: yaml
+
+   resource_monitors:
+     - name: "my_module_memory"
+       typed_config:
+         "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+         dynamic_module_config:
+           name: "my_module"
+         resource_monitor_name: "memory"
+         resource_monitor_config:
+           "@type": type.googleapis.com/google.protobuf.StringValue
+           value: "1073741824"
+
 .. _config_overload_manager_triggers:
 
 Triggers
@@ -218,6 +283,13 @@ Compared to overload actions, Load Shed Points are also more flexible to
 integrate custom (e.g. company inteneral) Load Shed Points as long as the extension
 has access to the Overload Manager to request the custom Load Shed Point.
 
+For example, the :ref:`dynamic module <arch_overview_dynamic_modules>` HTTP, network, listener
+and UDP listener filters can get custom Load Shed Points by name and shed load at them. A filter
+on a listener that :ref:`bypasses the overload manager
+<envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` gets no Load Shed Point,
+unless the route configuration or the Filter Chain Discovery Service (FCDS) created it, and an
+upstream HTTP filter gets none.
+
 The following core load shed points are supported:
 
 .. list-table::
@@ -247,13 +319,13 @@ The following core load shed points are supported:
 
   * - envoy.load_shed_points.hcm_ondata_creating_codec
     - Envoy will close the connections before creating codec if Envoy is under
-      pressure, typically memory. This happens once geting data from the
+      pressure, typically memory. This happens once getting data from the
       connection.
 
   * - envoy.load_shed_points.http_downstream_filter_check
     - Envoy will send local reply directly before creating an upstream request in
       the router if Envoy is under resource pressure, typically memory. This change
-      makes load shed check availabe in HTTP decoder filters.
+      makes load shed check available in HTTP decoder filters.
 
   * - envoy.load_shed_points.connection_pool_new_connection
     - Envoy will stop creating new connections in the connection pool when
@@ -268,6 +340,10 @@ The following core load shed points are supported:
       returns true for both, this takes precedence. This is a disruptive action
       (causes downstream connections to ungracefully close) that should only be
       used with a very high threshold (if at all).
+
+  * - envoy.load_shed_points.http2_server_reset_stream_on_begin_headers
+    - Envoy will reject new HTTP/2 streams at the codec level on the initial header frame
+      by sending a ``RST_STREAM(REFUSED_STREAM)`` before allocating stream or header objects.
 
   * - envoy.load_shed_points.tcp_proxy_on_data
     - Envoy will close the downstream TCP connection in the TCP proxy filter when receiving data
