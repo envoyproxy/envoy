@@ -314,6 +314,16 @@ do not see this record; consume it through :ref:`ext_proc
 (``metadata_options.forwarding_namespaces.typed``) or a filter reading typed
 dynamic metadata, sharing the proto definition for safe parsing.
 
+When at least one token count is extracted (that is, not on the status-only
+``FAILED`` path), the finalized usage is also stored in the
+``envoy.ai.token_usage`` filter state object with field access
+(``%FILTER_STATE(envoy.ai.token_usage:FIELD:<name>)%``), exposing
+``input_tokens``, ``output_tokens``, ``total_tokens``, ``cached_input_tokens``,
+``cache_creation_input_tokens``, ``tool_use_input_tokens``,
+``reasoning_tokens``, ``provider_total_tokens``, ``model``, and
+``llm_protocol``. On status-only ``FAILED`` responses or when no usage is
+present, ``envoy.ai.token_usage`` is not set in filter state.
+
 ``llm_protocol`` names the wire API the response spoke, deliberately not a
 provider identity: shape detection cannot distinguish an OpenAI-compatible
 backend (vLLM, other gateways, Gemini's compatibility endpoint) from OpenAI

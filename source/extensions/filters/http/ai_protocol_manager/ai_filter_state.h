@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,8 +41,14 @@ constexpr absl::string_view ModelRequest = "envoy.ai.model.request";
 // The model to send upstream, when it differs from the one the request names. It replaces the model
 // in the request body and in the rewritten path.
 constexpr absl::string_view ModelResolved = "envoy.ai.model.resolved";
+// The unique Model.name of the candidate target selected for the current upstream attempt.
+constexpr absl::string_view TargetResolved = "envoy.ai.target.resolved";
 // The list of LLM providers and models to try for this request.
 constexpr absl::string_view ResolvedRoutes = "envoy.ai.routes";
+// Finalized response token usage with field access for formatters and rate limit filters.
+constexpr absl::string_view TokenUsageState = "envoy.ai.token_usage";
+// Extracted request info (including estimated_input_tokens) with field access for formatters.
+constexpr absl::string_view RequestInfoState = "envoy.ai.request_info";
 } // namespace FilterStateKeys
 
 // A wire API held in filter state. It is created from and serializes as an LLMProtocol value name,
@@ -155,6 +162,8 @@ struct LlmRoute {
   std::string host_and_port;
   LlmBindingConstSharedPtr binding;
   std::string api_key;
+  // Unique Model.name from ModelRouter config (canonical target identity for quota decisions).
+  std::string target_name;
 };
 
 // An ordered list of candidate routes stored at `FilterStateKeys::ResolvedRoutes`.
@@ -168,6 +177,45 @@ private:
   const std::vector<LlmRoute> routes_;
 };
 using LlmRoutesFilterStateObjectSharedPtr = std::shared_ptr<LlmRoutesFilterStateObject>;
+
+// Finalized token usage stored at `FilterStateKeys::TokenUsageState` with field access for
+// `%FILTER_STATE(envoy.ai.token_usage:FIELD:<name>)%` consumers (e.g. rate limit `hits_addend`).
+class TokenUsageFilterStateObject : public StreamInfo::FilterState::Object {
+public:
+  explicit TokenUsageFilterStateObject(TokenUsage usage) : usage_(std::move(usage)) {}
+
+  const TokenUsage& usage() const { return usage_; }
+
+  // StreamInfo::FilterState::Object
+  bool hasFieldSupport() const override { return true; }
+  FieldType getField(absl::string_view field_name) const override;
+
+private:
+  const TokenUsage usage_;
+};
+
+struct AiRequestInfo {
+  LLMProtocol input_llm_protocol{LLMProtocol::Unspecified};
+  std::string model;
+  std::optional<uint64_t> max_output_tokens;
+  std::optional<uint64_t> estimated_input_tokens;
+};
+
+// Extracted request attributes stored at `FilterStateKeys::RequestInfoState` with field access for
+// `%FILTER_STATE(envoy.ai.request_info:FIELD:<name>)%` consumers (e.g. `estimated_input_tokens`).
+class RequestInfoFilterStateObject : public StreamInfo::FilterState::Object {
+public:
+  explicit RequestInfoFilterStateObject(AiRequestInfo info) : info_(std::move(info)) {}
+
+  const AiRequestInfo& info() const { return info_; }
+
+  // StreamInfo::FilterState::Object
+  bool hasFieldSupport() const override { return true; }
+  FieldType getField(absl::string_view field_name) const override;
+
+private:
+  const AiRequestInfo info_;
+};
 
 } // namespace AiProtocolManager
 } // namespace HttpFilters

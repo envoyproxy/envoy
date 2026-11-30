@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "envoy/registry/registry.h"
 #include "envoy/router/string_accessor.h"
 #include "envoy/stream_info/filter_state.h"
@@ -371,6 +373,81 @@ TEST(StringFromFilterStateTest, ReadsStringAccessorAtKey) {
                        StreamInfo::FilterState::LifeSpan::FilterChain);
   EXPECT_FALSE(
       stringFromFilterState(filter_state, FilterStateKeys::LlmProtocolResponse).has_value());
+}
+
+TEST(TokenUsageFilterStateObjectTest, ExposesAllFieldsAndHandlesAbsentOrOverflow) {
+  TokenUsage usage;
+  usage.input_tokens = 100;
+  usage.output_tokens = 50;
+  usage.total_tokens = 150;
+  usage.cached_input_tokens = 20;
+  usage.cache_creation_input_tokens = 10;
+  usage.tool_use_input_tokens = 5;
+  usage.reasoning_tokens = 12;
+  usage.provider_total_tokens = 155;
+  usage.model = "claude-sonnet-4-5";
+  usage.llm_protocol = LLMProtocol::AnthropicMessages;
+
+  const TokenUsageFilterStateObject obj(usage);
+  EXPECT_TRUE(obj.hasFieldSupport());
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("input_tokens")), 100);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("output_tokens")), 50);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("total_tokens")), 150);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("cached_input_tokens")), 20);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("cache_creation_input_tokens")), 10);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("tool_use_input_tokens")), 5);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("reasoning_tokens")), 12);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("provider_total_tokens")), 155);
+  EXPECT_EQ(absl::get<absl::string_view>(obj.getField("model")), "claude-sonnet-4-5");
+  EXPECT_EQ(absl::get<absl::string_view>(obj.getField("llm_protocol")), "ANTHROPIC_MESSAGES");
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(obj.getField("unknown")));
+
+  TokenUsage empty_or_overflow;
+  empty_or_overflow.input_tokens = std::numeric_limits<uint64_t>::max();
+  const TokenUsageFilterStateObject empty_obj(empty_or_overflow);
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("input_tokens")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("total_tokens")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("model")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("llm_protocol")));
+}
+
+TEST(RequestInfoFilterStateObjectTest, ExposesFieldsAndHandlesAbsent) {
+  AiRequestInfo info;
+  info.input_llm_protocol = LLMProtocol::OpenAiChatCompletions;
+  info.model = "gpt-4o";
+  info.max_output_tokens = 1024;
+  info.estimated_input_tokens = 256;
+
+  const RequestInfoFilterStateObject obj(info);
+  EXPECT_TRUE(obj.hasFieldSupport());
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("estimated_input_tokens")), 256);
+  EXPECT_EQ(absl::get<int64_t>(obj.getField("max_output_tokens")), 1024);
+  EXPECT_EQ(absl::get<absl::string_view>(obj.getField("model")), "gpt-4o");
+  EXPECT_EQ(absl::get<absl::string_view>(obj.getField("input_llm_protocol")),
+            "OPENAI_CHAT_COMPLETIONS");
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(obj.getField("unknown")));
+
+  const RequestInfoFilterStateObject empty_obj(AiRequestInfo{});
+  EXPECT_TRUE(
+      absl::holds_alternative<absl::monostate>(empty_obj.getField("estimated_input_tokens")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("max_output_tokens")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("model")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(empty_obj.getField("input_llm_protocol")));
+}
+
+TEST(ResolvedTargetFactoryTest, CreateFromBytes) {
+  const auto* factory =
+      Registry::FactoryRegistry<StreamInfo::FilterState::ObjectFactory>::getFactory(
+          FilterStateKeys::TargetResolved);
+  ASSERT_NE(factory, nullptr);
+  EXPECT_EQ(factory->createFromBytes(""), nullptr);
+  auto obj = factory->createFromBytes("val");
+  ASSERT_NE(obj, nullptr);
+  StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::FilterChain);
+  filter_state.setData(FilterStateKeys::TargetResolved,
+                       std::shared_ptr<StreamInfo::FilterState::Object>(std::move(obj)),
+                       StreamInfo::FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(stringFromFilterState(filter_state, FilterStateKeys::TargetResolved), "val");
 }
 
 } // namespace

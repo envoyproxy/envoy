@@ -121,4 +121,9 @@ message ModelRouter {
 
   // Routing rules mapping incoming requested model names to candidate targets.
   repeated RoutingEntry routes = 3;
+
+  // Typed dynamic metadata namespace where sanitized :ref:`ModelRouting
+  // <envoy_v3_api_msg_data.ai.v3.ModelRouting>` candidates are published. Defaults to
+  // ``envoy.ai.routing``.
+  string metadata_namespace = 4;
 }

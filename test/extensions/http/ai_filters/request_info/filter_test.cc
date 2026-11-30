@@ -280,6 +280,42 @@ TEST_F(RequestInfoFilterTest, FirstWriterOwnsTheNamespace) {
   EXPECT_EQ(counterValue("duplicate"), 1);
 }
 
+TEST_F(RequestInfoFilterTest, PublishesRequestInfoFilterStateWithFields) {
+  run(R"({"model":"gpt-4o","max_tokens":512,"messages":[{"role":"user","content":"hello"}]})",
+      LLMProtocol::OpenAiChatCompletions, "/v1/chat/completions", makeConfig("", 0.5));
+  const auto* fs_obj =
+      stream_info_.filterState()
+          ->getDataReadOnly<HttpFilters::AiProtocolManager::RequestInfoFilterStateObject>(
+              FilterStateKeys::RequestInfoState);
+  ASSERT_NE(fs_obj, nullptr);
+  EXPECT_EQ(absl::get<absl::string_view>(fs_obj->getField("model")), "gpt-4o");
+  EXPECT_EQ(absl::get<absl::string_view>(fs_obj->getField("input_llm_protocol")),
+            "OPENAI_CHAT_COMPLETIONS");
+  EXPECT_EQ(absl::get<int64_t>(fs_obj->getField("max_output_tokens")), 512);
+  EXPECT_GT(absl::get<int64_t>(fs_obj->getField("estimated_input_tokens")), 0);
+}
+
+TEST_F(RequestInfoFilterTest, RequestInfoFilterStateFirstWriterWinsAcrossNamespaces) {
+  run(R"({"model":"first-model","max_tokens":100})", LLMProtocol::OpenAiChatCompletions,
+      "/v1/chat/completions", makeConfig("ns.first", 0.25));
+  run(R"({"model":"second-model","max_tokens":200})", LLMProtocol::OpenAiChatCompletions,
+      "/v1/chat/completions", makeConfig("ns.second", 0.5));
+
+  // Both typed metadata namespaces are populated independently, while the singleton
+  // envoy.ai.request_info filter state keeps the first writer's values.
+  ASSERT_TRUE(published("ns.first").has_value());
+  ASSERT_TRUE(published("ns.second").has_value());
+  EXPECT_EQ(published("ns.second")->model(), "second-model");
+
+  const auto* fs_obj =
+      stream_info_.filterState()
+          ->getDataReadOnly<HttpFilters::AiProtocolManager::RequestInfoFilterStateObject>(
+              FilterStateKeys::RequestInfoState);
+  ASSERT_NE(fs_obj, nullptr);
+  EXPECT_EQ(absl::get<absl::string_view>(fs_obj->getField("model")), "first-model");
+  EXPECT_EQ(absl::get<int64_t>(fs_obj->getField("max_output_tokens")), 100);
+}
+
 } // namespace
 } // namespace RequestInfo
 } // namespace AiFilters

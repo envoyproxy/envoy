@@ -41,6 +41,7 @@ envoy_extension_cc_test(
     extension_names = ["envoy.http.ai_filters.route_selector"],
     deps = [
         "//source/common/http:headers_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/common/stream_info:stream_info_lib",
         "//source/extensions/filters/http/ai_protocol_manager:ai_filter_lib",
         "//source/extensions/filters/http/ai_protocol_manager:ai_filter_state_lib",
@@ -49,6 +50,7 @@ envoy_extension_cc_test(
         "//source/extensions/http/ai_filters/route_selector:filter_lib",
         "//test/mocks/stats:stats_mocks",
         "//test/test_common:utility_lib",
+        "@envoy_api//envoy/data/ai/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/http/ai_filters/route_selector/v3:pkg_cc_proto",
     ],
 )

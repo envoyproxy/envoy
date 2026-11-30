@@ -5,12 +5,37 @@ Route selector
 
 The route selector AI filter applies, on each upstream attempt, the candidate
 the :ref:`model router <config_http_ai_filters_model_router>` AI filter resolved
-for it: the first candidate on the first attempt, the second on the first retry,
-and so on. It sets the request's authority to the candidate's provider and
-leaves the candidate's wire API, model and binding as the
+for it: the first eligible candidate on the first attempt, the second on the
+first retry, and so on. It sets the request's authority to the candidate's
+provider and leaves the candidate's wire API, model and binding as the
 ``envoy.ai.llm_protocol.response``, ``envoy.ai.model.resolved`` and
 ``envoy.ai.binding.response`` :ref:`transcoding instructions
-<config_http_ai_filters_transcoder_instructions>`.
+<config_http_ai_filters_transcoder_instructions>`. It also publishes the
+selected candidate's :ref:`Model.name
+<envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.Model.name>` in
+the ``envoy.ai.target.resolved`` filter state object (a string value readable
+via ``%FILTER_STATE(envoy.ai.target.resolved:PLAIN)%``), and publishes an
+:ref:`envoy.data.ai.v3.SelectedRoute <envoy_v3_api_msg_data.ai.v3.SelectedRoute>`
+typed dynamic metadata record
+under :ref:`selected_route_metadata_namespace
+<envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.selected_route_metadata_namespace>`
+(default ``envoy.ai.selected_route``).
+
+Quota-aware skipping
+--------------------
+
+When a downstream filter (such as a rate limit response consumer or
+:ref:`ext_proc <config_http_filters_ext_proc>`) writes an
+:ref:`envoy.data.ai.v3.RouteQuotaStatus
+<envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` typed dynamic metadata record
+under :ref:`quota_metadata_namespace
+<envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.quota_metadata_namespace>`
+(default ``envoy.ai.route_quota``) before routing, the route selector skips any
+candidate whose ``target_name`` appears in ``over_quota_targets``. The filter
+snapshots this quota decision on the first upstream attempt of each request and
+reuses that snapshot across retries. Writers should lower
+``x-envoy-max-retries`` to ``eligible_count - 1`` when skipping candidates so
+retries do not overshoot the eligible list.
 
 The filter always removes the client's ``authorization``, ``x-api-key`` and
 ``x-goog-api-key`` headers, whether or not the candidate has a credential. It
@@ -29,7 +54,9 @@ Configuration
 The filter reads the attempt count, so it runs in an AI Protocol Manager placed
 in the router's upstream HTTP filter chain, ahead of the
 :ref:`transcoder <config_http_ai_filters_transcoder>` instances that apply its
-instructions. This is the upstream half of the configuration the
+instructions, while the :ref:`model router <config_http_ai_filters_model_router>`
+and any quota-decision writer run in the downstream HTTP filter chain. This is
+the upstream half of the configuration the
 :ref:`model router <config_http_ai_filters_model_router>` page shows:
 
 .. literalinclude:: _include/model-routing.yaml
@@ -40,8 +67,12 @@ instructions. This is the upstream half of the configuration the
     :linenos:
     :caption: :download:`model-routing.yaml <_include/model-routing.yaml>`
 
-An attempt with no candidate, because the model router did not run or the
-retries outnumber the candidates, fails with a ``500``.
+If all candidates are marked over quota, the request is rejected locally with a
+``429`` (``over_quota_rejected``). If some candidates were skipped due to quota
+and retries overshoot the remaining eligible candidates, the attempt fails with
+a ``503`` (``eligible_exhausted``). Otherwise, an attempt with no candidate
+(because the model router did not run, no wire API was set, or retries outnumber
+all candidates) fails with a ``500`` (``invalid_route_data``).
 
 Statistics
 ----------
@@ -54,3 +85,6 @@ The filter outputs statistics in the ``ai_protocol_manager.route_selector.`` nam
 
   success, Counter, The attempt's candidate was applied to the request.
   invalid_route_data, Counter, "No candidate was resolved for the attempt, or it named no wire API; the request failed with a ``500``."
+  over_quota_rejected, Counter, "All candidate targets were marked over quota in ``RouteQuotaStatus``; the request was rejected locally with a ``429``."
+  eligible_exhausted, Counter, "Retries exceeded the number of eligible candidates after quota filtering; the attempt failed with a ``503``."
+  invalid_quota_metadata, Counter, "The ``quota_metadata_namespace`` entry could not be unpacked as ``RouteQuotaStatus``; the filter failed open without skipping candidates."

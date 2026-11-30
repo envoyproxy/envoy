@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package envoy.data.ai.v3;
+
+import "xds/annotations/v3/status.proto";
+
+import "udpa/annotations/status.proto";
+
+option java_package = "io.envoyproxy.envoy.data.ai.v3";
+option java_outer_classname = "RoutingProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/data/ai/v3;aiv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+option (xds.annotations.v3.file_status).work_in_progress = true;
+
+// [#protodoc-title: AI model routing]
+
+// Sanitized candidate routing targets published as typed dynamic metadata by the
+// :ref:`Model Router AI filter <envoy_v3_api_msg_extensions.http.ai_filters.model_router.v3.ModelRouter>`.
+//
+// Sensitive credentials (such as API keys) and HTTP bindings are omitted so this message can be
+// safely forwarded to external processors (for example, ``ext_proc``) or inspected by downstream
+// filters.
+message ModelRouting {
+  // A single sanitized candidate target corresponding to a configured ``Model`` entry.
+  message Target {
+    // Unique :ref:`Model.name <envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.Model.name>`
+    // identifying this candidate target in quota decisions and rate limit descriptors.
+    string target_name = 1;
+
+    // Upstream wire model identifier sent to the provider.
+    string model = 2;
+  }
+
+  // The model name requested by the client.
+  string requested_model = 1;
+
+  // Ordered candidate targets to consider for this request.
+  repeated Target candidates = 2;
+}
+
+// Per-target quota decisions consumed by the
+// :ref:`Route Selector AI filter <envoy_v3_api_msg_extensions.http.ai_filters.route_selector.v3.RouteSelector>`
+// as typed dynamic metadata.
+//
+// Written once per request by a downstream filter before the router — such as a rate limit
+// response consumer extension or an external processor (``ext_proc``). ``RouteSelector`` snapshots
+// this metadata on the first upstream attempt of each request and reuses that snapshot across
+// retries. Writers should replace the metadata entry rather than merging into it (merging an empty
+// ``over_quota_targets`` list does not clear previously recorded values), and should lower
+// ``x-envoy-max-retries`` to ``eligible_count - 1`` when skipping candidates so retries do not
+// overshoot the eligible list.
+message RouteQuotaStatus {
+  // :ref:`Model.name <envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.Model.name>`
+  // values that are currently over quota and must be skipped by route selection.
+  repeated string over_quota_targets = 1;
+}
+
+// The candidate target selected for the most recent upstream attempt, published as typed dynamic
+// metadata by the
+// :ref:`Route Selector AI filter <envoy_v3_api_msg_extensions.http.ai_filters.route_selector.v3.RouteSelector>`
+// for downstream observers (such as ``ext_proc``). Under concurrent request hedging (for example,
+// ``hedge_on_per_try_timeout``), a later attempt may overwrite this entry while an earlier attempt
+// still serves the response; it is therefore not authoritative under hedging.
+message SelectedRoute {
+  // Unique :ref:`Model.name <envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.Model.name>`
+  // of the selected target.
+  string target_name = 1;
+
+  // Upstream wire model identifier sent to the provider.
+  string model = 2;
+}

@@ -5,9 +5,11 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/data/ai/v3/routing.pb.h"
 #include "envoy/extensions/http/ai_filters/route_selector/v3/route_selector.pb.h"
 
 #include "source/common/http/headers.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
@@ -64,6 +66,7 @@ public:
             "api.openai.com",
             parseBinding("/v1/chat/completions"),
             "Bearer sk-openai-1",
+            "openai-gpt4o",
         },
         LlmRoute{
             LLMProtocol::OpenAiResponses,
@@ -71,6 +74,7 @@ public:
             "api.openai.com",
             nullptr,
             "",
+            "openai-gpt41",
         },
         LlmRoute{
             LLMProtocol::AnthropicMessages,
@@ -78,6 +82,7 @@ public:
             "api.anthropic.com",
             parseBinding("/v1/messages"),
             "Bearer sk-anthropic",
+            "anthropic-haiku",
         },
         LlmRoute{
             LLMProtocol::GeminiGenerateContent,
@@ -85,6 +90,7 @@ public:
             "generativelanguage.googleapis.com:443",
             parseBinding("/v1beta/models/{model}:{generateContent|streamGenerateContent}"),
             "gemini-key-123",
+            "google-gemini",
         },
         LlmRoute{
             LLMProtocol::Unspecified,
@@ -92,12 +98,42 @@ public:
             "custom.llm.local",
             nullptr,
             "",
+            "custom-target",
         },
     };
     stream_info_.filterState()->setData(
         FilterStateKeys::ResolvedRoutes,
         std::make_shared<LlmRoutesFilterStateObject>(std::move(routes)),
         StreamInfo::FilterState::LifeSpan::Request);
+  }
+
+  void setOverQuotaTargets(const std::vector<std::string>& targets,
+                           const std::string& ns = "envoy.ai.route_quota") {
+    envoy::data::ai::v3::RouteQuotaStatus quota;
+    for (const std::string& t : targets) {
+      quota.add_over_quota_targets(t);
+    }
+    Protobuf::Any any;
+    MessageUtil::packFrom(any, quota);
+    (*stream_info_.dynamicMetadata().mutable_typed_filter_metadata())[ns] = std::move(any);
+  }
+
+  std::optional<std::string> resolvedTarget() {
+    const auto val =
+        stringFromFilterState(*stream_info_.filterState(), FilterStateKeys::TargetResolved);
+    return val.has_value() ? std::make_optional(std::string(*val)) : std::nullopt;
+  }
+
+  std::optional<envoy::data::ai::v3::SelectedRoute>
+  selectedRouteMetadata(const std::string& ns = "envoy.ai.selected_route") {
+    const auto& typed = stream_info_.dynamicMetadata().typed_filter_metadata();
+    const auto it = typed.find(ns);
+    if (it == typed.end()) {
+      return std::nullopt;
+    }
+    envoy::data::ai::v3::SelectedRoute selected;
+    EXPECT_TRUE(MessageUtil::unpackTo(it->second, selected).ok());
+    return selected;
   }
 
   void run(std::optional<uint32_t> attempt_count = 1,
@@ -287,6 +323,224 @@ TEST_F(RouteSelectorFilterTest, SelectsRoutesAndUpdatesHeadersAndFilterStateAcro
 
   EXPECT_EQ(counterValue("success"), 4);
   EXPECT_EQ(counterValue("invalid_route_data"), 0);
+  EXPECT_EQ(resolvedTarget(), "google-gemini");
+  const auto selected = selectedRouteMetadata();
+  ASSERT_TRUE(selected.has_value());
+  EXPECT_EQ(selected->target_name(), "google-gemini");
+  EXPECT_EQ(selected->model(), "gemini-2.5-pro");
+}
+
+TEST_F(RouteSelectorFilterTest, SkipsOverQuotaTargetsDirectly) {
+  populateRoutesInFilterState();
+  // Mark target 1 (openai-gpt4o) and target 2 (openai-gpt41) over quota.
+  setOverQuotaTargets({"openai-gpt4o", "openai-gpt41"});
+
+  // Attempt 1 should jump directly to target 3 (anthropic-haiku).
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "anthropic-haiku");
+  EXPECT_EQ(resolvedModel(), "claude-haiku-4-5");
+  const auto selected1 = selectedRouteMetadata();
+  ASSERT_TRUE(selected1.has_value());
+  EXPECT_EQ(selected1->target_name(), "anthropic-haiku");
+
+  // Attempt 2 advances to target 4 (google-gemini) and replaces SelectedRoute metadata.
+  run(2);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "google-gemini");
+  EXPECT_EQ(resolvedModel(), "gemini-2.5-pro");
+  const auto selected2 = selectedRouteMetadata();
+  ASSERT_TRUE(selected2.has_value());
+  EXPECT_EQ(selected2->target_name(), "google-gemini");
+  EXPECT_EQ(counterValue("success"), 2);
+  EXPECT_EQ(counterValue("over_quota_rejected"), 0);
+}
+
+TEST_F(RouteSelectorFilterTest, RejectsWith429WhenAllTargetsOverQuota) {
+  populateRoutesInFilterState();
+  setOverQuotaTargets(
+      {"openai-gpt4o", "openai-gpt41", "anthropic-haiku", "google-gemini", "custom-target"});
+
+  run(1);
+  expectLocalReply(Http::Code::TooManyRequests, "All candidate models are over quota");
+  expectNoOutputFilterState();
+  EXPECT_FALSE(resolvedTarget().has_value());
+  EXPECT_FALSE(selectedRouteMetadata().has_value());
+  EXPECT_EQ(counterValue("over_quota_rejected"), 1);
+  EXPECT_EQ(counterValue("invalid_route_data"), 0);
+}
+
+TEST_F(RouteSelectorFilterTest, Returns503EligibleExhaustedWhenRetriesExceedFilteredTargets) {
+  populateRoutesInFilterState();
+  setOverQuotaTargets({"openai-gpt4o", "openai-gpt41", "anthropic-haiku", "custom-target"});
+
+  // Only 1 eligible target remains (google-gemini); attempt 2 returns 503 eligible_exhausted
+  // rather than a misleading 429 over_quota_rejected.
+  run(2);
+  expectLocalReply(Http::Code::ServiceUnavailable, "All eligible models exhausted");
+  expectNoOutputFilterState();
+  EXPECT_FALSE(resolvedTarget().has_value());
+  EXPECT_FALSE(selectedRouteMetadata().has_value());
+  EXPECT_EQ(counterValue("eligible_exhausted"), 1);
+  EXPECT_EQ(counterValue("over_quota_rejected"), 0);
+  EXPECT_EQ(counterValue("invalid_route_data"), 0);
+}
+
+TEST_F(RouteSelectorFilterTest, EmptyRoutesReturnsInvalidRouteData) {
+  stream_info_.filterState()->setData(
+      FilterStateKeys::ResolvedRoutes,
+      std::make_shared<LlmRoutesFilterStateObject>(std::vector<LlmRoute>{}),
+      StreamInfo::FilterState::LifeSpan::Request);
+  run(1);
+  expectLocalReply(Http::Code::InternalServerError, "Invalid LLM request attempt");
+  EXPECT_EQ(counterValue("invalid_route_data"), 1);
+  EXPECT_EQ(counterValue("over_quota_rejected"), 0);
+  EXPECT_EQ(counterValue("eligible_exhausted"), 0);
+}
+
+TEST_F(RouteSelectorFilterTest, CustomMetadataNamespacesAndInvalidQuotaPayloadFailsOpen) {
+  RouteSelectorProto proto;
+  proto.set_quota_metadata_namespace("custom.quota");
+  proto.set_selected_route_metadata_namespace("custom.selected");
+  config_ = std::make_shared<const RouteSelectorFilterConfig>(proto, *stats_store_.rootScope());
+
+  populateRoutesInFilterState();
+  // Put wrong proto type in custom.quota -> fails open, increments invalid_quota_metadata once,
+  // and selects target 1.
+  Protobuf::Any wrong_any;
+  MessageUtil::packFrom(wrong_any, proto);
+  (*stream_info_.dynamicMetadata().mutable_typed_filter_metadata())["custom.quota"] = wrong_any;
+
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt4o");
+  EXPECT_EQ(counterValue("invalid_quota_metadata"), 1);
+  EXPECT_FALSE(selectedRouteMetadata().has_value());
+  const auto custom_selected = selectedRouteMetadata("custom.selected");
+  ASSERT_TRUE(custom_selected.has_value());
+  EXPECT_EQ(custom_selected->target_name(), "openai-gpt4o");
+
+  // Retry reuses the first-attempt snapshot without re-incrementing invalid_quota_metadata.
+  run(2);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt41");
+  EXPECT_EQ(counterValue("invalid_quota_metadata"), 1);
+
+  // On a fresh filter chain with valid RouteQuotaStatus in custom.quota, target 1 is skipped.
+  stream_info_.filter_state_ = std::make_shared<StreamInfo::FilterStateImpl>(
+      stream_info_.filter_state_->parent(), StreamInfo::FilterState::LifeSpan::FilterChain);
+  setOverQuotaTargets({"openai-gpt4o"}, "custom.quota");
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt41");
+  EXPECT_EQ(counterValue("invalid_quota_metadata"), 1);
+}
+
+TEST_F(RouteSelectorFilterTest, ClearsPerAttemptStateWhenRetryIsRejectedOrHasEmptyMetadata) {
+  populateRoutesInFilterState();
+  setOverQuotaTargets({"openai-gpt41", "anthropic-haiku", "google-gemini", "custom-target"});
+
+  // Attempt 1 succeeds on openai-gpt4o and populates all per-attempt outputs.
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt4o");
+  EXPECT_EQ(resolvedModel(), "gpt-4o");
+  ASSERT_NE(responseProtocolObject(), nullptr);
+  ASSERT_NE(responseBindingObject(), nullptr);
+  ASSERT_TRUE(selectedRouteMetadata().has_value());
+
+  // Attempt 2 exceeds the 1 eligible target -> 503 local reply and clears all attempt-1 outputs.
+  run(2);
+  expectLocalReply(Http::Code::ServiceUnavailable, "All eligible models exhausted");
+  expectNoOutputFilterState();
+  EXPECT_FALSE(resolvedTarget().has_value());
+  EXPECT_FALSE(selectedRouteMetadata().has_value());
+
+  // Separate stream where attempt 2 has empty target_name: attempt 1's value must not leak onto
+  // attempt 2.
+  stream_info_.filter_state_ =
+      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::LifeSpan::FilterChain);
+  stream_info_.dynamicMetadata().mutable_typed_filter_metadata()->clear();
+  std::vector<LlmRoute> routes = {
+      LlmRoute{LLMProtocol::OpenAiChatCompletions, "gpt-4o", "api.openai.com", nullptr, "",
+               "target-a"},
+      LlmRoute{LLMProtocol::OpenAiResponses, "gpt-4.1", "api.openai.com", nullptr, "", ""},
+  };
+  stream_info_.filterState()->setData(
+      FilterStateKeys::ResolvedRoutes,
+      std::make_shared<LlmRoutesFilterStateObject>(std::move(routes)),
+      StreamInfo::FilterState::LifeSpan::Request);
+
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "target-a");
+
+  run(2);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedModel(), "gpt-4.1");
+  EXPECT_FALSE(resolvedTarget().has_value());
+}
+
+TEST_F(RouteSelectorFilterTest, SnapshotsQuotaOnFirstAttemptAndRecomputesAfterInternalRedirect) {
+  populateRoutesInFilterState();
+
+  // Attempt 1 runs with no over-quota targets and selects openai-gpt4o.
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt4o");
+
+  // Mutating RouteQuotaStatus between attempts (e.g. an upstream filter marking attempt 1 over
+  // quota) must not shift positional indexing on retry: attempt 2 still selects openai-gpt41
+  // rather than skipping straight to anthropic-haiku.
+  setOverQuotaTargets({"openai-gpt4o"});
+  run(2);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt41");
+
+  // Simulating an internal redirect (new FilterChain FilterState sharing Request-lifespan parent
+  // that retains ResolvedRoutes) recomputes from the updated RouteQuotaStatus.
+  stream_info_.filter_state_ = std::make_shared<StreamInfo::FilterStateImpl>(
+      stream_info_.filter_state_->parent(), StreamInfo::FilterState::LifeSpan::FilterChain);
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedTarget(), "openai-gpt41");
+}
+
+TEST_F(RouteSelectorFilterTest, QuotaEdgeCasesEmptyTargetNameDuplicatesUnknownsAndMissingAttempt) {
+  std::vector<LlmRoute> routes = {
+      LlmRoute{LLMProtocol::OpenAiChatCompletions, "anon-model", "api.openai.com", nullptr, "", ""},
+      LlmRoute{LLMProtocol::OpenAiResponses, "gpt-4.1", "api.openai.com", nullptr, "",
+               "openai-gpt41"},
+  };
+  stream_info_.filterState()->setData(
+      FilterStateKeys::ResolvedRoutes,
+      std::make_shared<LlmRoutesFilterStateObject>(std::move(routes)),
+      StreamInfo::FilterState::LifeSpan::Request);
+
+  // Contains "", duplicates, and unknown target names; empty target_name candidate must not be
+  // skipped, while openai-gpt41 is skipped.
+  setOverQuotaTargets({"", "unknown-target", "openai-gpt41", "openai-gpt41"});
+
+  // Missing attempt count combined with quota metadata still returns 500 invalid_route_data.
+  run(std::nullopt);
+  expectLocalReply(Http::Code::InternalServerError, "Invalid LLM request attempt");
+  EXPECT_EQ(counterValue("invalid_route_data"), 1);
+  EXPECT_EQ(counterValue("over_quota_rejected"), 0);
+
+  // Attempt 1 selects the unnamed candidate (not skipped by "" in over_quota_targets).
+  run(1);
+  EXPECT_FALSE(reply_code_.has_value());
+  EXPECT_EQ(resolvedModel(), "anon-model");
+
+  // Out-of-bounds attempt with no skipped targets returns 500 and keeps quota counters at 0.
+  stream_info_.filter_state_ = std::make_shared<StreamInfo::FilterStateImpl>(
+      stream_info_.filter_state_->parent(), StreamInfo::FilterState::LifeSpan::FilterChain);
+  stream_info_.dynamicMetadata().mutable_typed_filter_metadata()->clear();
+  run(3);
+  expectLocalReply(Http::Code::InternalServerError, "Invalid LLM request attempt");
+  EXPECT_EQ(counterValue("invalid_route_data"), 2);
+  EXPECT_EQ(counterValue("over_quota_rejected"), 0);
+  EXPECT_EQ(counterValue("eligible_exhausted"), 0);
 }
 
 } // namespace
