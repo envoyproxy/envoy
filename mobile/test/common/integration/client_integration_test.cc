@@ -193,7 +193,7 @@ public:
     BaseClientIntegrationTest::TearDown();
   }
 
-  void basicTest();
+  void basicTest(std::string* received_body = nullptr);
   void trickleTest(bool final_chunk_has_data);
   void explicitFlowControlWithCancels(uint32_t body_size = 1000, bool terminate_engine = false);
 
@@ -238,7 +238,7 @@ INSTANTIATE_TEST_SUITE_P(
                      testing::Bool()),
     ClientIntegrationTest::testParamsToString);
 
-void ClientIntegrationTest::basicTest() {
+void ClientIntegrationTest::basicTest(std::string* received_body) {
   if (getCodecType() != Http::CodecType::HTTP1) {
     EXPECT_CALL(helper_handle_->mock_helper(), isCleartextPermitted(_)).Times(0);
     if (!getUseWorkerThread()) {
@@ -251,8 +251,14 @@ void ClientIntegrationTest::basicTest() {
                                    std::to_string(request_data.length()));
 
   EnvoyStreamCallbacks stream_callbacks = createDefaultStreamCallbacks();
-  stream_callbacks.on_data_ = [this](const Buffer::Instance&, uint64_t, bool, envoy_stream_intel) {
+  stream_callbacks.on_data_ = [this, received_body](const Buffer::Instance& buffer, uint64_t length,
+                                                    bool, envoy_stream_intel) {
     cc_.on_data_calls_++;
+    if (received_body != nullptr && length > 0) {
+      const size_t offset = received_body->size();
+      received_body->resize(offset + length);
+      buffer.copyOut(0, length, received_body->data() + offset);
+    }
   };
 
   stream_ = createNewStream(std::move(stream_callbacks));
@@ -719,8 +725,10 @@ TEST_P(ClientIntegrationTest, Http3LargeResponseWithRecvMmsg) {
   initialize();
   std::string data(1024 * 64, 'a');
   reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())->setResponseBody(data);
-  basicTest();
-  EXPECT_GE(cc_.on_complete_received_byte_count_, 64000);
+  std::string received_body;
+  basicTest(&received_body);
+  EXPECT_EQ(received_body.size(), data.size());
+  EXPECT_EQ(received_body, data);
   EXPECT_EQ(cc_.on_error_calls_, 0);
   if (supports_mmsg) {
     EXPECT_GT(sys_calls.recvmmsg_calls_.load(std::memory_order_relaxed), 0);
