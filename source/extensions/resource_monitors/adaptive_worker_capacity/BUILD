@@ -1,5 +1,6 @@
 load(
     "//bazel:envoy_build_system.bzl",
+    "envoy_cc_extension",
     "envoy_cc_library",
     "envoy_extension_package",
 )
@@ -77,5 +78,23 @@ envoy_cc_library(
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
+    ],
+)
+
+envoy_cc_extension(
+    name = "config",
+    srcs = ["config.cc"],
+    hdrs = ["config.h"],
+    deps = [
+        ":adaptive_worker_capacity_monitor_lib",
+        ":refill_rate_controller_lib",
+        "//envoy/registry",
+        "//envoy/server:factory_context_interface",
+        "//envoy/server:resource_monitor_config_interface",
+        "//source/extensions/resource_monitors/common:factory_base_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/time",
+        "@envoy_api//envoy/extensions/resource_monitors/adaptive_worker_capacity/v3:pkg_cc_proto",
     ],
 )

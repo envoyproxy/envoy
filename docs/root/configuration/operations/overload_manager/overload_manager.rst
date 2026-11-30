@@ -152,6 +152,58 @@ its budget in bytes as its configuration, here 1 GiB.
            "@type": type.googleapis.com/google.protobuf.StringValue
            value: "1073741824"
 
+.. _config_overload_manager_adaptive_worker_capacity:
+
+Adaptive Worker Capacity
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+The :ref:`adaptive worker capacity resource monitor
+<envoy_v3_api_msg_extensions.resource_monitors.adaptive_worker_capacity.v3.AdaptiveWorkerCapacityConfig>`
+tracks per-worker real-time burst capacity via a dynamic token bucket and adapts each bucket's
+refill rate automatically to keep each worker thread's event-loop utilization near
+``target_worker_utilization``. Pressure is reported as ``0.0`` when full burst headroom is
+available and ``1.0`` when burst capacity is exhausted. It implements Envoy's synchronous feedback
+resource monitor interface so that load shed points can consult worker capacity pressure and report
+accepted load directly on the worker thread without waiting for periodic refresh callbacks.
+
+On initial startup the token bucket stays uninitialized (reporting zero pressure) until worker
+utilization first exceeds ``target_worker_utilization``, at which point the refill rate snaps to
+the worker's observed token consumption rate. Subsequent overload manager refresh cycles adjust the
+refill rate log-linearly based on the error relative to ``target_worker_utilization``, scaling down
+under overload and scaling up when utilization drops below target and bucket utilization exceeds
+``min_bucket_utilization_for_rate_increase``.
+
+Because capacity is tracked per worker via synchronous feedback and ``updateResourceUsage`` reports
+``0.0`` on the main thread, pair this monitor with ``loadshed_points`` rather than periodic
+overload ``actions`` (which will not trigger, and the server-wide ``overload.<name>.pressure``
+gauge stays ``0``).
+
+All four fields on ``AdaptiveWorkerCapacityConfig`` are optional and default to ``bucket_size: 0.2s``,
+``refill_rate_adaptation_time: 1s``, ``target_worker_utilization: 0.85``, and
+``min_bucket_utilization_for_rate_increase: 0.80``, so an empty configuration works out of the box.
+A responsive OverloadManager ``refresh_interval`` such as ``0.25s`` pairs well with the ``1s``
+default adaptation time.
+
+Example configuration:
+
+.. code-block:: yaml
+
+   refresh_interval: 0.25s
+   resource_monitors:
+     - name: "envoy.resource_monitors.adaptive_worker_capacity"
+       typed_config:
+         "@type": type.googleapis.com/envoy.extensions.resource_monitors.adaptive_worker_capacity.v3.AdaptiveWorkerCapacityConfig
+         bucket_size: 0.2s
+         refill_rate_adaptation_time: 1s
+         target_worker_utilization: 0.85
+         min_bucket_utilization_for_rate_increase: 0.80
+   loadshed_points:
+     - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
+       triggers:
+         - name: "envoy.resource_monitors.adaptive_worker_capacity"
+           threshold:
+             value: 1.0
+
 .. _config_overload_manager_triggers:
 
 Triggers
