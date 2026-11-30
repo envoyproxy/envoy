@@ -341,8 +341,10 @@ envoy.filters.http.ai_protocol_manager:
 envoy.filters.http.alternate_protocols_cache:
   categories:
   - envoy.filters.http
+  - envoy.filters.http.upstream
   security_posture: unknown
   status: alpha
+  status_upstream: alpha
   type_urls:
   - envoy.extensions.filters.http.alternate_protocols_cache.v3.FilterConfig
 envoy.filters.http.aws_lambda:
@@ -510,8 +512,10 @@ envoy.filters.http.csrf:
 envoy.filters.http.decompressor:
   categories:
   - envoy.filters.http
+  - envoy.filters.http.upstream
   security_posture: robust_to_untrusted_downstream_and_upstream
   status: stable
+  status_upstream: alpha
   type_urls:
   - envoy.extensions.filters.http.decompressor.v3.Decompressor
 envoy.filters.http.dynamic_forward_proxy:
@@ -964,8 +968,8 @@ envoy.filters.network.ext_authz:
 envoy.filters.network.ext_proc:
   categories:
   - envoy.filters.network
-  security_posture: unknown
-  status: wip
+  security_posture: requires_trusted_downstream_and_upstream
+  status: stable
   type_urls:
   - envoy.extensions.filters.network.ext_proc.v3.NetworkExternalProcessor
 envoy.filters.network.reverse_tunnel:
@@ -1559,6 +1563,13 @@ envoy.resource_monitors.cgroup_memory:
   status: alpha
   type_urls:
   - envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig
+envoy.resource_monitors.dynamic_modules:
+  categories:
+  - envoy.resource_monitors
+  security_posture: requires_trusted_downstream_and_upstream
+  status: alpha
+  type_urls:
+  - envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
 envoy.retry_host_predicates.omit_canary_hosts:
   categories:
   - envoy.retry_host_predicates

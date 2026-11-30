@@ -1303,7 +1303,7 @@ envoy_dynamic_module_type_listener_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_scheduler_new(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr) {
   auto* filter = static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr);
-  return new DynamicModuleListenerFilterScheduler(filter->weak_from_this());
+  return new DynamicModuleListenerFilterScheduler(filter->schedulerTarget());
 }
 
 void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
@@ -1322,7 +1322,7 @@ envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_config_scheduler_new(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr filter_config_envoy_ptr) {
   auto* filter_config = static_cast<DynamicModuleListenerFilterConfig*>(filter_config_envoy_ptr);
-  return new DynamicModuleListenerFilterConfigScheduler(filter_config->weak_from_this());
+  return new DynamicModuleListenerFilterConfigScheduler(filter_config->scheduler_target_);
 }
 
 void envoy_dynamic_module_callback_listener_filter_config_scheduler_delete(
@@ -1335,6 +1335,22 @@ void envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(
     uint64_t event_id) {
   auto* scheduler = static_cast<DynamicModuleListenerFilterConfigScheduler*>(scheduler_module_ptr);
   scheduler->commit(event_id);
+}
+
+// -----------------------------------------------------------------------------
+// Load Shed Point ABI Callbacks
+// -----------------------------------------------------------------------------
+
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_listener_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name) {
+  auto* filter_config = static_cast<DynamicModuleListenerFilterConfig*>(filter_config_envoy_ptr);
+  if (!filter_config->load_shed_point_provider_.has_value()) {
+    return nullptr;
+  }
+  return filter_config->load_shed_point_provider_->getLoadShedPoint(
+      absl::string_view(name.ptr, name.length));
 }
 
 // -----------------------------------------------------------------------------
