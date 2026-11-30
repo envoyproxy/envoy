@@ -49,3 +49,23 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/extensions/clusters/dynamic_forward_proxy/v3:pkg_cc_proto",
     ],
 )
+
+envoy_extension_cc_test(
+    name = "tcp_proxy_integration_test",
+    size = "large",
+    srcs = ["tcp_proxy_integration_test.cc"],
+    extension_names = ["envoy.clusters.dynamic_forward_proxy"],
+    deps = [
+        "//source/extensions/clusters/dynamic_forward_proxy:cluster",
+        "//source/extensions/filters/network/set_filter_state:config",
+        "//source/extensions/filters/network/tcp_proxy:config",
+        "//source/extensions/load_balancing_policies/cluster_provided:config",
+        "//source/extensions/network/dns_resolver/getaddrinfo:config",
+        "//test/extensions/filters/http/dynamic_forward_proxy:test_resolver_lib",
+        "//test/integration:integration_lib",
+        "//test/test_common:registry_lib",
+        "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/network/tcp_proxy/v3:pkg_cc_proto",
+    ],
+)

@@ -377,6 +377,7 @@ Filter::~Filter() {
 
   ASSERT(generic_conn_pool_ == nullptr);
   ASSERT(upstream_ == nullptr);
+  ASSERT(host_selection_cancelable_ == nullptr);
 }
 
 TcpProxyStats Config::SharedConfig::generateStats(Stats::Scope& scope) {
@@ -854,16 +855,17 @@ void Filter::onClusterDiscoveryCompletion(Upstream::ClusterDiscoveryStatus clust
   onInitFailure(UpstreamFailureReason::NoRoute);
 }
 
-bool Filter::maybeTunnel(Upstream::ThreadLocalCluster& cluster) {
-  GenericConnPoolFactory* factory = nullptr;
+GenericConnPoolFactory* Filter::genericConnPoolFactory(Upstream::ThreadLocalCluster& cluster) {
   if (cluster.info()->upstreamConfig().has_value()) {
-    factory = Envoy::Config::Utility::getFactory<GenericConnPoolFactory>(
+    return Envoy::Config::Utility::getFactory<GenericConnPoolFactory>(
         cluster.info()->upstreamConfig().ref());
-  } else {
-    factory = Envoy::Config::Utility::getFactoryByName<GenericConnPoolFactory>(
-        "envoy.filters.connection_pools.tcp.generic");
   }
-  if (!factory) {
+  return Envoy::Config::Utility::getFactoryByName<GenericConnPoolFactory>(
+      "envoy.filters.connection_pools.tcp.generic");
+}
+
+bool Filter::maybeTunnel(Upstream::ThreadLocalCluster& cluster) {
+  if (genericConnPoolFactory(cluster) == nullptr) {
     return false;
   }
   if (Runtime::runtimeFeatureEnabled(
@@ -875,13 +877,46 @@ bool Filter::maybeTunnel(Upstream::ThreadLocalCluster& cluster) {
                                     config_->regexEngine()),
         std::unique_ptr<Http::NullRouteImpl>);
   }
-  Upstream::HostConstSharedPtr host =
-      Upstream::LoadBalancer::onlyAllowSynchronousHostSelection(cluster.chooseHost(this));
+  ASSERT(host_selection_cancelable_ == nullptr);
+  Upstream::HostSelectionResponse host_selection_response = cluster.chooseHost(this);
+  if (host_selection_response.cancelable &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.async_host_selection")) {
+    ENVOY_CONN_LOG(debug, "Doing asynchronous host selection", read_callbacks_->connection());
+    // onAsyncHostSelection() connects to the selected host.
+    host_selection_cancelable_ = std::move(host_selection_response.cancelable);
+    return true;
+  }
+  return connectToHost(
+      Upstream::LoadBalancer::onlyAllowSynchronousHostSelection(std::move(host_selection_response)),
+      cluster);
+}
+
+void Filter::onAsyncHostSelection(Upstream::HostConstSharedPtr&& host, std::string&& details) {
+  ENVOY_CONN_LOG(debug, "Completing asynchronous host selection [{}]",
+                 read_callbacks_->connection(), details);
+  std::unique_ptr<Upstream::AsyncHostSelectionHandle> local_scope =
+      std::move(host_selection_cancelable_);
+  // Fetch the cluster again since it may have been removed during host selection.
+  const std::string& cluster_name = route_ ? route_->clusterName() : EMPTY_STRING;
+  Upstream::ThreadLocalCluster* thread_local_cluster =
+      cluster_manager_.getThreadLocalCluster(cluster_name);
+  if (thread_local_cluster == nullptr || !connectToHost(std::move(host), *thread_local_cluster)) {
+    getStreamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::NoHealthyUpstream);
+    onInitFailure(UpstreamFailureReason::NoHealthyUpstream);
+  }
+}
+
+bool Filter::connectToHost(Upstream::HostConstSharedPtr host,
+                           Upstream::ThreadLocalCluster& cluster) {
+  GenericConnPoolFactory* factory = genericConnPoolFactory(cluster);
+  if (factory == nullptr) {
+    return false;
+  }
   if (host) {
     // Track attempted hosts for access logging
     getStreamInfo().upstreamInfo()->addUpstreamHostAttempted(host);
     generic_conn_pool_ = factory->createGenericConnPool(
-        host, cluster, config_->tunnelingConfigHelper(), this, *upstream_callbacks_,
+        std::move(host), cluster, config_->tunnelingConfigHelper(), this, *upstream_callbacks_,
         upstream_decoder_filter_callbacks_, getStreamInfo());
   }
   if (generic_conn_pool_) {
@@ -1309,6 +1344,11 @@ void Filter::onDownstreamEvent(Network::ConnectionEvent event) {
         read_callbacks_->connection().dispatcher().timeSource());
     // Cancel the potential odcds callback.
     cluster_discovery_handle_ = nullptr;
+    // Cancel the potential asynchronous host selection.
+    if (host_selection_cancelable_) {
+      host_selection_cancelable_->cancel();
+      host_selection_cancelable_.reset();
+    }
   }
 
   ENVOY_CONN_LOG(trace, "on downstream event {}, has upstream = {}", read_callbacks_->connection(),

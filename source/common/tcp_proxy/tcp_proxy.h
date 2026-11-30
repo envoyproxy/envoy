@@ -523,6 +523,8 @@ public:
     return &read_callbacks_->connection();
   }
 
+  void onAsyncHostSelection(Upstream::HostConstSharedPtr&& host, std::string&& details) override;
+
   StreamInfo::StreamInfo* requestStreamInfo() const override {
     return &read_callbacks_->connection().streamInfo();
   }
@@ -722,7 +724,11 @@ protected:
   // The callback upon on demand cluster discovery response.
   void onClusterDiscoveryCompletion(Upstream::ClusterDiscoveryStatus cluster_status);
 
+  GenericConnPoolFactory* genericConnPoolFactory(Upstream::ThreadLocalCluster& cluster);
   bool maybeTunnel(Upstream::ThreadLocalCluster& cluster);
+  // Creates the generic connection pool for the selected host and starts the upstream stream.
+  // Returns false if no pool could be created.
+  bool connectToHost(Upstream::HostConstSharedPtr host, Upstream::ThreadLocalCluster& cluster);
   void onConnectMaxAttempts();
   void onConnectTimeout();
   void onDownstreamEvent(Network::ConnectionEvent event);
@@ -773,6 +779,9 @@ protected:
 
   // A pointer to the on demand cluster lookup when lookup is in flight.
   Upstream::ClusterDiscoveryCallbackHandlePtr cluster_discovery_handle_;
+
+  // The handle to cancel asynchronous host selection when selection is in flight.
+  std::unique_ptr<Upstream::AsyncHostSelectionHandle> host_selection_cancelable_;
 
   std::shared_ptr<UpstreamCallbacks> upstream_callbacks_; // shared_ptr required for passing as a
                                                           // read filter.
