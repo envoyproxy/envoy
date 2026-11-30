@@ -105,6 +105,51 @@ pub extern "C" fn envoy_dynamic_module_callback_get_runtime_number(
     .unwrap_or(default_value)
 }
 
+static MOCK_RUNTIME_STRINGS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+  std::sync::Mutex::new(None);
+// Keeps the text last handed out alive, as Envoy's buffer is until the end of the hook. A later
+// call replaces it, so nothing is leaked.
+static MOCK_RUNTIME_STRING_RESULT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_get_runtime_string(
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  let guard = MOCK_RUNTIME_STRINGS.lock().unwrap();
+  let Some(value) = guard
+    .as_ref()
+    .and_then(|values| values.get(&module_buffer_to_string(key)))
+  else {
+    return false;
+  };
+  let mut stored = MOCK_RUNTIME_STRING_RESULT.lock().unwrap();
+  *stored = value.clone();
+  unsafe {
+    (*result).ptr = stored.as_ptr() as *const _;
+    (*result).length = stored.len();
+  }
+  true
+}
+
+#[test]
+fn test_runtime_string_callback() {
+  *MOCK_RUNTIME_STRINGS.lock().unwrap() = Some(std::collections::HashMap::from([
+    (
+      "some.mapping".to_string(),
+      "80:15100,8080:15101".to_string(),
+    ),
+    ("some.empty".to_string(), String::new()),
+  ]));
+  assert_eq!(
+    get_runtime_string("some.mapping").as_deref(),
+    Some("80:15100,8080:15101")
+  );
+  // A key that exists with an empty text is not a missing key.
+  assert_eq!(get_runtime_string("some.empty").as_deref(), Some(""));
+  assert_eq!(get_runtime_string("missing.key"), None);
+}
+
 #[test]
 fn test_runtime_callbacks() {
   *MOCK_RUNTIME_BOOLS.lock().unwrap() = Some(std::collections::HashMap::from([
@@ -2285,25 +2330,30 @@ fn test_http_get_timing_info() {
   };
 
   let timing: access_log::TimingInfo = filter.get_timing_info();
-  assert_eq!(timing.start_time_unix_ns, Some(1_000));
-  assert_eq!(timing.downstream_connection_begin_ns, Some(-4));
-  assert_eq!(timing.downstream_handshake_start_ns, Some(-3));
-  assert_eq!(timing.downstream_handshake_complete_ns, Some(-2));
-  assert_eq!(timing.last_downstream_header_rx_byte_received_ns, Some(0));
-  assert_eq!(timing.last_downstream_rx_byte_received_ns, Some(1));
-  assert_eq!(timing.upstream_connect_start_ns, Some(2));
-  assert_eq!(timing.upstream_connect_complete_ns, Some(3));
-  assert_eq!(timing.upstream_handshake_complete_ns, Some(4));
-  assert_eq!(timing.first_upstream_tx_byte_sent_ns, Some(5));
-  assert_eq!(timing.last_upstream_tx_byte_sent_ns, Some(6));
-  assert_eq!(timing.first_upstream_rx_byte_received_ns, Some(7));
-  assert_eq!(timing.first_upstream_rx_body_byte_received_ns, Some(8));
-  assert_eq!(timing.last_upstream_rx_byte_received_ns, Some(9));
-  assert_eq!(timing.first_downstream_tx_byte_sent_ns, Some(10));
-  assert_eq!(timing.last_downstream_tx_byte_sent_ns, Some(11));
-  assert_eq!(timing.last_downstream_ack_received_ns, Some(12));
-  assert_eq!(timing.request_complete_duration_ns, Some(13));
-  assert_eq!(timing.downstream_connection_end_ns, Some(14));
+  assert_eq!(
+    timing,
+    access_log::TimingInfo {
+      start_time_unix_ns: Some(1_000),
+      downstream_connection_begin_ns: Some(-4),
+      downstream_handshake_start_ns: Some(-3),
+      downstream_handshake_complete_ns: Some(-2),
+      last_downstream_header_rx_byte_received_ns: Some(0),
+      last_downstream_rx_byte_received_ns: Some(1),
+      upstream_connect_start_ns: Some(2),
+      upstream_connect_complete_ns: Some(3),
+      upstream_handshake_complete_ns: Some(4),
+      first_upstream_tx_byte_sent_ns: Some(5),
+      last_upstream_tx_byte_sent_ns: Some(6),
+      first_upstream_rx_byte_received_ns: Some(7),
+      first_upstream_rx_body_byte_received_ns: Some(8),
+      last_upstream_rx_byte_received_ns: Some(9),
+      first_downstream_tx_byte_sent_ns: Some(10),
+      last_downstream_tx_byte_sent_ns: Some(11),
+      last_downstream_ack_received_ns: Some(12),
+      request_complete_duration_ns: Some(13),
+      downstream_connection_end_ns: Some(14),
+    }
+  );
 }
 
 const HTTP_UPSTREAM_ATTEMPTS_AVAILABLE: usize = 1;
@@ -2605,6 +2655,287 @@ fn test_http_get_header_values_fast_path() {
     1
   );
   HTTP_GET_HEADER_VALUES_SUCCEEDS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+// =============================================================================
+// Stream Info Reporting Tests
+// =============================================================================
+
+// The filter that test_stream_info_reporting reports for. The stubs fail the calls for any other
+// filter, so the test sees that each method passes its filter pointer.
+const REPORTING_FILTER: abi::envoy_dynamic_module_type_network_filter_envoy_ptr = 0x5e7 as *mut _;
+
+// Holds the reporting calls in order. Only test_stream_info_reporting makes them.
+static STUB_NETWORK_REPORTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+// Records the call and returns whether it was made for REPORTING_FILTER.
+fn record_network_report(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  report: String,
+) -> bool {
+  let reporting_filter = filter_envoy_ptr == REPORTING_FILTER;
+  STUB_NETWORK_REPORTS.lock().unwrap().push(
+    if reporting_filter {
+      report
+    } else {
+      format!("{report} for another filter")
+    },
+  );
+  reporting_filter
+}
+
+// Only the cluster "compute" exists, so a test sees both the arguments and the result.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_host(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  cluster_name: abi::envoy_dynamic_module_type_module_buffer,
+  address: abi::envoy_dynamic_module_type_module_buffer,
+  port: u32,
+) -> bool {
+  let cluster_name = module_buffer_to_string(cluster_name);
+  let cluster_exists = cluster_name == "compute";
+  record_network_report(
+    filter_envoy_ptr,
+    format!(
+      "set_upstream_host {cluster_name} {} {port}",
+      module_buffer_to_string(address)
+    ),
+  ) && cluster_exists
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_cluster(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  cluster_name: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  let cluster_name = module_buffer_to_string(cluster_name);
+  let cluster_exists = cluster_name == "compute";
+  record_network_report(
+    filter_envoy_ptr,
+    format!("set_upstream_cluster {cluster_name}"),
+  ) && cluster_exists
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  address: abi::envoy_dynamic_module_type_module_buffer,
+  port: u32,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!(
+      "set_upstream_local_address {} {port}",
+      module_buffer_to_string(address)
+    ),
+  ) && port <= 65535
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  reason: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!(
+      "set_upstream_transport_failure_reason {}",
+      module_buffer_to_string(reason)
+    ),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  reason: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!(
+      "set_upstream_local_close_reason {}",
+      module_buffer_to_string(reason)
+    ),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  close_type: abi::envoy_dynamic_module_type_detected_close_type,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!("set_upstream_detected_close_type {close_type:?}"),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_upstream_request_attempt_count(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  attempt_count: u32,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!("set_upstream_request_attempt_count {attempt_count}"),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_record_upstream_timing(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  event: abi::envoy_dynamic_module_type_upstream_timing_event,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!("record_upstream_timing {event:?}"),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  bytes_received: u64,
+  bytes_sent: u64,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!("add_upstream_wire_bytes {bytes_received} {bytes_sent}"),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  bytes_received: u64,
+  bytes_sent: u64,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!("add_downstream_wire_bytes {bytes_received} {bytes_sent}"),
+  )
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_response_flag(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  flag: abi::envoy_dynamic_module_type_response_flag,
+) -> bool {
+  record_network_report(filter_envoy_ptr, format!("set_response_flag {flag:?}"))
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_add_custom_flag(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  flag: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  let flag = module_buffer_to_string(flag);
+  let valid = !flag.is_empty();
+  record_network_report(filter_envoy_ptr, format!("add_custom_flag {flag}")) && valid
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_network_filter_flush_access_log(
+  filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  access_log_type: abi::envoy_dynamic_module_type_access_log_type,
+) -> bool {
+  record_network_report(
+    filter_envoy_ptr,
+    format!("flush_access_log {access_log_type:?}"),
+  ) && access_log_type == abi::envoy_dynamic_module_type_access_log_type::TcpUpstreamConnected
+}
+
+#[test]
+fn test_stream_info_reporting() {
+  let mut filter = EnvoyNetworkFilterImpl {
+    raw: REPORTING_FILTER,
+  };
+  assert!(filter.set_upstream_host("compute", "10.1.2.3", 5432));
+  assert!(!filter.set_upstream_host("missing", "10.1.2.3", 5432));
+  assert!(filter.set_upstream_cluster("compute"));
+  assert!(!filter.set_upstream_cluster("missing"));
+  assert!(filter.set_upstream_local_address("10.1.2.4", 65535));
+  assert!(!filter.set_upstream_local_address("10.1.2.4", 65536));
+  assert!(filter.set_upstream_transport_failure_reason("connection refused"));
+  assert!(filter.set_upstream_local_close_reason("idle timeout"));
+  assert!(filter.set_upstream_detected_close_type(
+    abi::envoy_dynamic_module_type_detected_close_type::RemoteReset
+  ));
+  assert!(filter.set_upstream_request_attempt_count(2));
+  assert!(filter
+    .record_upstream_timing(abi::envoy_dynamic_module_type_upstream_timing_event::FirstByteSent));
+  assert!(filter.add_upstream_wire_bytes(1, 2));
+  assert!(filter.add_downstream_wire_bytes(3, 4));
+  assert!(filter
+    .set_response_flag(abi::envoy_dynamic_module_type_response_flag::UpstreamConnectionFailure));
+  assert!(filter.add_custom_flag("retried"));
+  assert!(!filter.add_custom_flag(""));
+  assert!(
+    filter.flush_access_log(abi::envoy_dynamic_module_type_access_log_type::TcpUpstreamConnected)
+  );
+  assert!(
+    !filter.flush_access_log(abi::envoy_dynamic_module_type_access_log_type::TcpConnectionEnd)
+  );
+
+  // The stubs fail the calls for another filter, and the methods return what the stubs return.
+  let mut other_filter = EnvoyNetworkFilterImpl {
+    raw: std::ptr::null_mut(),
+  };
+  assert!(!other_filter.set_upstream_host("compute", "10.1.2.3", 5432));
+  assert!(!other_filter.set_upstream_cluster("compute"));
+  assert!(!other_filter.set_upstream_local_address("10.1.2.4", 65535));
+  assert!(!other_filter.set_upstream_transport_failure_reason("connection refused"));
+  assert!(!other_filter.set_upstream_local_close_reason("idle timeout"));
+  assert!(!other_filter.set_upstream_detected_close_type(
+    abi::envoy_dynamic_module_type_detected_close_type::RemoteReset
+  ));
+  assert!(!other_filter.set_upstream_request_attempt_count(2));
+  assert!(!other_filter
+    .record_upstream_timing(abi::envoy_dynamic_module_type_upstream_timing_event::FirstByteSent));
+  assert!(!other_filter.add_upstream_wire_bytes(1, 2));
+  assert!(!other_filter.add_downstream_wire_bytes(3, 4));
+  assert!(!other_filter
+    .set_response_flag(abi::envoy_dynamic_module_type_response_flag::UpstreamConnectionFailure));
+  assert!(!other_filter.add_custom_flag("retried"));
+  assert!(!other_filter
+    .flush_access_log(abi::envoy_dynamic_module_type_access_log_type::TcpUpstreamConnected));
+
+  assert_eq!(
+    *STUB_NETWORK_REPORTS.lock().unwrap(),
+    [
+      "set_upstream_host compute 10.1.2.3 5432",
+      "set_upstream_host missing 10.1.2.3 5432",
+      "set_upstream_cluster compute",
+      "set_upstream_cluster missing",
+      "set_upstream_local_address 10.1.2.4 65535",
+      "set_upstream_local_address 10.1.2.4 65536",
+      "set_upstream_transport_failure_reason connection refused",
+      "set_upstream_local_close_reason idle timeout",
+      "set_upstream_detected_close_type RemoteReset",
+      "set_upstream_request_attempt_count 2",
+      "record_upstream_timing FirstByteSent",
+      "add_upstream_wire_bytes 1 2",
+      "add_downstream_wire_bytes 3 4",
+      "set_response_flag UpstreamConnectionFailure",
+      "add_custom_flag retried",
+      "add_custom_flag ",
+      "flush_access_log TcpUpstreamConnected",
+      "flush_access_log TcpConnectionEnd",
+      "set_upstream_host compute 10.1.2.3 5432 for another filter",
+      "set_upstream_cluster compute for another filter",
+      "set_upstream_local_address 10.1.2.4 65535 for another filter",
+      "set_upstream_transport_failure_reason connection refused for another filter",
+      "set_upstream_local_close_reason idle timeout for another filter",
+      "set_upstream_detected_close_type RemoteReset for another filter",
+      "set_upstream_request_attempt_count 2 for another filter",
+      "record_upstream_timing FirstByteSent for another filter",
+      "add_upstream_wire_bytes 1 2 for another filter",
+      "add_downstream_wire_bytes 3 4 for another filter",
+      "set_response_flag UpstreamConnectionFailure for another filter",
+      "add_custom_flag retried for another filter",
+      "flush_access_log TcpUpstreamConnected for another filter",
+    ]
+  );
 }
 
 // =============================================================================
@@ -3081,6 +3412,99 @@ fn test_network_filter_watermark_callbacks() {
 // Bootstrap Extension FFI stubs for testing.
 // =============================================================================
 
+pub mod config_snapshot_stubs {
+  use super::*;
+  use crate::abi::envoy_dynamic_module_type_bootstrap_config_snapshot_result as SnapshotResult;
+  use std::sync::atomic::Ordering;
+  use std::sync::Arc;
+
+  #[derive(Default)]
+  pub struct TestHost {
+    pub providers: Vec<String>,
+    pub name_regex: Option<String>,
+    pub snapshot: Option<TestSnapshot>,
+    pub result: Option<SnapshotResult>,
+  }
+
+  pub struct TestSnapshot {
+    pub json: Option<Vec<u8>>,
+    pub drops: Arc<AtomicUsize>,
+  }
+
+  impl Drop for TestSnapshot {
+    fn drop(&mut self) {
+      self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_new(
+    host: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+    providers: *const abi::envoy_dynamic_module_type_module_buffer,
+    count: usize,
+    name_regex: abi::envoy_dynamic_module_type_module_buffer,
+    output: *mut abi::envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr,
+  ) -> SnapshotResult {
+    let host = unsafe { &mut *host.cast::<TestHost>() };
+    let providers = unsafe { crate::ffi_helpers::slice_from_raw_or_empty(providers, count) };
+    host.providers = providers
+      .iter()
+      .map(|provider| {
+        let bytes = unsafe {
+          crate::ffi_helpers::slice_from_raw_or_empty(provider.ptr.cast::<u8>(), provider.length)
+        };
+        std::str::from_utf8(bytes).unwrap().to_owned()
+      })
+      .collect();
+    host.name_regex = if name_regex.ptr.is_null() {
+      None
+    } else {
+      let bytes = unsafe {
+        crate::ffi_helpers::slice_from_raw_or_empty(name_regex.ptr.cast::<u8>(), name_regex.length)
+      };
+      Some(std::str::from_utf8(bytes).unwrap().to_owned())
+    };
+    unsafe { *output = std::ptr::null_mut() };
+    if let Some(result) = host.result {
+      return result;
+    }
+    let Some(snapshot) = host.snapshot.take() else {
+      return SnapshotResult::Unavailable;
+    };
+    unsafe { *output = Box::into_raw(Box::new(snapshot)).cast() };
+    SnapshotResult::Success
+  }
+
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_serialize(
+    raw: abi::envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr,
+    callback: abi::envoy_dynamic_module_type_bootstrap_extension_config_snapshot_json_fn,
+    user_data: *mut std::ffi::c_void,
+  ) -> bool {
+    let snapshot = unsafe { &*raw.cast::<TestSnapshot>() };
+    let Some(json) = &snapshot.json else {
+      return false;
+    };
+    unsafe {
+      callback.unwrap()(
+        abi::envoy_dynamic_module_type_envoy_buffer {
+          ptr: json.as_ptr().cast(),
+          length: json.len(),
+        },
+        user_data,
+      );
+    }
+    true
+  }
+
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_delete(
+    raw: abi::envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr,
+  ) {
+    drop(unsafe { Box::from_raw(raw.cast::<TestSnapshot>()) });
+  }
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
   _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
@@ -3453,6 +3877,14 @@ pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_enable_liste
 }
 
 #[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_enable_runtime_update(
+  _extension_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_envoy_ptr,
+  _key: abi::envoy_dynamic_module_type_module_buffer,
+) -> bool {
+  false
+}
+
+#[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers(
   _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
   event_id: u64,
@@ -3489,6 +3921,86 @@ pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_cluster_writ
   _cluster_name: abi::envoy_dynamic_module_type_module_buffer,
 ) -> abi::envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result {
   abi::envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result::NotFound
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_enable_listener_writer(
+  _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+) -> bool {
+  // Differs from the cluster writer stub, so that the test notices crossed wires.
+  false
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_listener_writer_add_or_update(
+  _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+  listener_name: abi::envoy_dynamic_module_type_module_buffer,
+  listener: abi::envoy_dynamic_module_type_module_buffer,
+  version_info: abi::envoy_dynamic_module_type_module_buffer,
+  update_id_out: *mut u64,
+) -> abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_result {
+  // Reports the argument lengths through the update ID so that the test can check them.
+  unsafe {
+    *update_id_out =
+      (listener_name.length * 10000 + listener.length * 100 + version_info.length) as u64;
+  }
+  abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_listener_writer_remove(
+  _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+  listener_name: abi::envoy_dynamic_module_type_module_buffer,
+) -> abi::envoy_dynamic_module_type_bootstrap_listener_writer_removal_result {
+  // Finds only the listener that the test removes, so that the test checks the name.
+  let listener_name =
+    unsafe { std::slice::from_raw_parts(listener_name.ptr as *const u8, listener_name.length) };
+  if listener_name == b"writer.listener" {
+    abi::envoy_dynamic_module_type_bootstrap_listener_writer_removal_result::Success
+  } else {
+    abi::envoy_dynamic_module_type_bootstrap_listener_writer_removal_result::NotFound
+  }
+}
+
+// Counts its calls, since its result cannot differ from both other writer stubs.
+static FILTER_CHAIN_CONFIG_WRITER_ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_enable_filter_chain_config_writer(
+  _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+) -> bool {
+  FILTER_CHAIN_CONFIG_WRITER_ENABLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update(
+  _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+  filter_chain_name: abi::envoy_dynamic_module_type_module_buffer,
+  filter_chain: abi::envoy_dynamic_module_type_module_buffer,
+  update_id_out: *mut u64,
+) -> abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result {
+  // Reports the argument lengths through the update ID so that the test can check them.
+  unsafe {
+    *update_id_out = (filter_chain_name.length * 100 + filter_chain.length) as u64;
+  }
+  abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove(
+  _extension_config_envoy_ptr: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+  filter_chain_name: abi::envoy_dynamic_module_type_module_buffer,
+) -> abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result {
+  // Finds only the filter chain that the test removes, so that the test checks the name.
+  let filter_chain_name = unsafe {
+    std::slice::from_raw_parts(filter_chain_name.ptr as *const u8, filter_chain_name.length)
+  };
+  if filter_chain_name == b"writer.chain" {
+    abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result::Success
+  } else {
+    abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result::NotFound
+  }
 }
 
 // =============================================================================
@@ -7366,6 +7878,186 @@ pub extern "C" fn envoy_dynamic_module_callback_cluster_lb_context_get_host_stat
   0
 }
 
+// Stubs the EnvoyLbConfig metric vtable. These tests do not call metrics.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_define_counter(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _name: abi::envoy_dynamic_module_type_module_buffer,
+  _label_names: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_names_length: usize,
+  _counter_id_ptr: *mut usize,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_increment_counter(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _id: usize,
+  _label_values: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_values_length: usize,
+  _value: u64,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_define_gauge(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _name: abi::envoy_dynamic_module_type_module_buffer,
+  _label_names: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_names_length: usize,
+  _gauge_id_ptr: *mut usize,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_set_gauge(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _id: usize,
+  _label_values: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_values_length: usize,
+  _value: u64,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_increment_gauge(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _id: usize,
+  _label_values: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_values_length: usize,
+  _value: u64,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_decrement_gauge(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _id: usize,
+  _label_values: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_values_length: usize,
+  _value: u64,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_define_histogram(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _name: abi::envoy_dynamic_module_type_module_buffer,
+  _label_names: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_names_length: usize,
+  _histogram_id_ptr: *mut usize,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_record_histogram_value(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  _id: usize,
+  _label_values: *mut abi::envoy_dynamic_module_type_module_buffer,
+  _label_values_length: usize,
+  _value: u64,
+) -> abi::envoy_dynamic_module_type_metrics_result {
+  abi::envoy_dynamic_module_type_metrics_result::Success
+}
+
+thread_local! {
+  static LB_CALLOUT_CLUSTER: std::cell::RefCell<String> =
+    const { std::cell::RefCell::new(String::new()) };
+  static LB_CALLOUT_HEADERS: std::cell::RefCell<Vec<(String, Vec<u8>)>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static LB_CALLOUT_BODY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  static LB_CALLOUT_BODY_BYTES: std::cell::RefCell<Vec<u8>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static LB_CALLOUT_TIMEOUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  static LB_TIMER_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+  static LB_TIMER_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static LB_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static LB_SCHEDULE_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+  static LB_LAST_CONFIG_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_http_callout(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  callout_id_out: *mut u64,
+  cluster_name: abi::envoy_dynamic_module_type_module_buffer,
+  headers: *mut abi::envoy_dynamic_module_type_module_http_header,
+  headers_size: usize,
+  body: abi::envoy_dynamic_module_type_module_buffer,
+  timeout_milliseconds: u64,
+) -> abi::envoy_dynamic_module_type_http_callout_init_result {
+  let cluster = unsafe {
+    std::str::from_utf8(std::slice::from_raw_parts(
+      cluster_name.ptr as *const u8,
+      cluster_name.length,
+    ))
+    .unwrap()
+    .to_string()
+  };
+  LB_CALLOUT_CLUSTER.with(|recorded| *recorded.borrow_mut() = cluster);
+  let mut recorded_headers = Vec::new();
+  if !headers.is_null() && headers_size > 0 {
+    let header_slice = unsafe { std::slice::from_raw_parts(headers, headers_size) };
+    for h in header_slice {
+      let key = unsafe {
+        std::str::from_utf8(std::slice::from_raw_parts(
+          h.key_ptr as *const u8,
+          h.key_length,
+        ))
+        .unwrap()
+        .to_string()
+      };
+      let value =
+        unsafe { std::slice::from_raw_parts(h.value_ptr as *const u8, h.value_length).to_vec() };
+      recorded_headers.push((key, value));
+    }
+  }
+  LB_CALLOUT_HEADERS.with(|recorded| *recorded.borrow_mut() = recorded_headers);
+  LB_CALLOUT_BODY.with(|recorded| recorded.set(body.length));
+  let body_bytes = if !body.ptr.is_null() && body.length > 0 {
+    unsafe { std::slice::from_raw_parts(body.ptr as *const u8, body.length).to_vec() }
+  } else {
+    Vec::new()
+  };
+  LB_CALLOUT_BODY_BYTES.with(|recorded| *recorded.borrow_mut() = body_bytes);
+  LB_CALLOUT_TIMEOUT.with(|recorded| recorded.set(timeout_milliseconds));
+  unsafe {
+    *callout_id_out = 7;
+  }
+  abi::envoy_dynamic_module_type_http_callout_init_result::Success
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_timer(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  interval_milliseconds: u64,
+) {
+  LB_TIMER_MS.with(|recorded| recorded.set(Some(interval_milliseconds)));
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_disable_timer(
+  lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+) {
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
+  LB_TIMER_DISABLED.with(|recorded| recorded.set(true));
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+) -> bool {
+  LB_SCHEDULED.with(|recorded| recorded.set(true));
+  LB_SCHEDULE_RESULT.with(|recorded| recorded.get())
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_cluster_http_callout(
   _cluster_envoy_ptr: abi::envoy_dynamic_module_type_cluster_envoy_ptr,
@@ -8447,7 +9139,140 @@ fn test_bootstrap_extension_cluster_lifecycle_default_noop() {
 }
 
 #[test]
-fn test_bootstrap_extension_worker_and_cluster_writer_default_noop() {
+fn test_bootstrap_extension_runtime_update() {
+  static UPDATES: std::sync::Mutex<Vec<(String, Option<RuntimeValue>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+  struct TestBootstrapExtensionConfig;
+  impl BootstrapExtensionConfig for TestBootstrapExtensionConfig {
+    fn new_bootstrap_extension(
+      &self,
+      _envoy_extension: &mut dyn EnvoyBootstrapExtension,
+    ) -> Box<dyn BootstrapExtension> {
+      Box::new(TestBootstrapExtension)
+    }
+  }
+
+  struct TestBootstrapExtension;
+  impl BootstrapExtension for TestBootstrapExtension {
+    fn on_runtime_update(
+      &mut self,
+      _envoy_extension: &mut dyn EnvoyBootstrapExtension,
+      key: &str,
+      value: Option<RuntimeValue>,
+    ) {
+      UPDATES.lock().unwrap().push((key.to_string(), value));
+    }
+  }
+
+  let config: Box<dyn BootstrapExtensionConfig> = Box::new(TestBootstrapExtensionConfig);
+  let mut envoy_extension = bootstrap::EnvoyBootstrapExtensionImpl::new(std::ptr::null_mut());
+  let extension_ptr =
+    bootstrap::envoy_dynamic_module_on_bootstrap_extension_new_impl(&mut envoy_extension, &*config);
+  assert!(!extension_ptr.is_null());
+
+  let buffer = |s: &'static str| abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: s.as_ptr() as *const _,
+    length: s.len(),
+  };
+
+  UPDATES.lock().unwrap().clear();
+  envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update(
+    std::ptr::null_mut(),
+    extension_ptr,
+    buffer("some.flag"),
+    true,
+    false,
+  );
+  envoy_dynamic_module_on_bootstrap_extension_runtime_int_update(
+    std::ptr::null_mut(),
+    extension_ptr,
+    buffer("some.int"),
+    42,
+    false,
+  );
+  envoy_dynamic_module_on_bootstrap_extension_runtime_number_update(
+    std::ptr::null_mut(),
+    extension_ptr,
+    buffer("some.number"),
+    1.5,
+    true,
+  );
+  envoy_dynamic_module_on_bootstrap_extension_runtime_string_update(
+    std::ptr::null_mut(),
+    extension_ptr,
+    buffer("some.mapping"),
+    buffer("80:15100,8080:15101"),
+    false,
+  );
+  envoy_dynamic_module_on_bootstrap_extension_runtime_string_update(
+    std::ptr::null_mut(),
+    extension_ptr,
+    buffer("some.text"),
+    buffer("previous text"),
+    true,
+  );
+  assert_eq!(
+    *UPDATES.lock().unwrap(),
+    vec![
+      ("some.flag".to_string(), Some(RuntimeValue::Bool(true))),
+      ("some.int".to_string(), Some(RuntimeValue::Int(42))),
+      ("some.number".to_string(), None),
+      (
+        "some.mapping".to_string(),
+        Some(RuntimeValue::String("80:15100,8080:15101".to_string()))
+      ),
+      ("some.text".to_string(), None),
+    ]
+  );
+
+  envoy_dynamic_module_on_bootstrap_extension_destroy(extension_ptr);
+}
+
+#[test]
+fn test_bootstrap_extension_runtime_update_default_noop() {
+  struct TestBootstrapExtensionConfig;
+  impl BootstrapExtensionConfig for TestBootstrapExtensionConfig {
+    fn new_bootstrap_extension(
+      &self,
+      _envoy_extension: &mut dyn EnvoyBootstrapExtension,
+    ) -> Box<dyn BootstrapExtension> {
+      Box::new(TestBootstrapExtension)
+    }
+  }
+
+  struct TestBootstrapExtension;
+  impl BootstrapExtension for TestBootstrapExtension {}
+
+  let config: Box<dyn BootstrapExtensionConfig> = Box::new(TestBootstrapExtensionConfig);
+  let mut envoy_extension = bootstrap::EnvoyBootstrapExtensionImpl::new(std::ptr::null_mut());
+  let extension_ptr =
+    bootstrap::envoy_dynamic_module_on_bootstrap_extension_new_impl(&mut envoy_extension, &*config);
+  assert!(!extension_ptr.is_null());
+
+  let key = "some.flag";
+  envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update(
+    std::ptr::null_mut(),
+    extension_ptr,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: key.as_ptr() as *const _,
+      length: key.len(),
+    },
+    false,
+    true,
+  );
+
+  envoy_dynamic_module_on_bootstrap_extension_destroy(extension_ptr);
+}
+
+#[test]
+fn test_bootstrap_extension_enable_runtime_update() {
+  let envoy_extension = bootstrap::EnvoyBootstrapExtensionImpl::new(std::ptr::null_mut());
+  assert!(!envoy_extension.enable_runtime_update("some.flag"));
+}
+
+#[test]
+fn test_bootstrap_extension_worker_and_writer_default_noop() {
   struct TestBootstrapExtensionConfig;
   impl BootstrapExtensionConfig for TestBootstrapExtensionConfig {
     fn new_bootstrap_extension(
@@ -8484,7 +9309,7 @@ fn test_bootstrap_extension_worker_and_cluster_writer_default_noop() {
     length: cluster_name.len(),
   };
 
-  // Calling the worker and cluster writer hooks with default implementations should not panic.
+  // Calling the worker and writer hooks with default implementations should not panic.
   envoy_dynamic_module_on_bootstrap_extension_worker_event(std::ptr::null_mut(), config_ptr, 1);
   envoy_dynamic_module_on_bootstrap_extension_run_on_all_workers_done(
     std::ptr::null_mut(),
@@ -8502,6 +9327,28 @@ fn test_bootstrap_extension_worker_and_cluster_writer_default_noop() {
       length: 0,
     },
   );
+  envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done(
+    std::ptr::null_mut(),
+    config_ptr,
+    1,
+    cluster_name_buf,
+    abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_status::Active,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    },
+  );
+  envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done(
+    std::ptr::null_mut(),
+    config_ptr,
+    1,
+    cluster_name_buf,
+    abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status::Active,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    },
+  );
 
   // Clean up.
   unsafe {
@@ -8510,7 +9357,7 @@ fn test_bootstrap_extension_worker_and_cluster_writer_default_noop() {
 }
 
 #[test]
-fn test_bootstrap_extension_worker_event_and_cluster_writer_hooks() {
+fn test_bootstrap_extension_worker_event_and_writer_hooks() {
   use std::sync::atomic::{AtomicU64, Ordering};
   static WORKER_EVENT_ID: AtomicU64 = AtomicU64::new(0);
   static DONE_EVENT_ID: AtomicU64 = AtomicU64::new(0);
@@ -8521,6 +9368,22 @@ fn test_bootstrap_extension_worker_event_and_cluster_writer_hooks() {
     String,
   );
   static UPDATE_DONE: std::sync::Mutex<Option<UpdateDone>> = std::sync::Mutex::new(None);
+  type ListenerUpdateDone = (
+    u64,
+    String,
+    abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_status,
+    String,
+  );
+  static LISTENER_UPDATE_DONE: std::sync::Mutex<Option<ListenerUpdateDone>> =
+    std::sync::Mutex::new(None);
+  type FilterChainUpdateDone = (
+    u64,
+    String,
+    abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status,
+    String,
+  );
+  static FILTER_CHAIN_UPDATE_DONE: std::sync::Mutex<Option<FilterChainUpdateDone>> =
+    std::sync::Mutex::new(None);
 
   struct TestBootstrapExtensionConfig;
   impl BootstrapExtensionConfig for TestBootstrapExtensionConfig {
@@ -8558,6 +9421,38 @@ fn test_bootstrap_extension_worker_event_and_cluster_writer_hooks() {
       *UPDATE_DONE.lock().unwrap() = Some((
         update_id,
         cluster_name.to_string(),
+        status,
+        error_details.to_string(),
+      ));
+    }
+
+    fn on_listener_writer_update_done(
+      &self,
+      _envoy_extension_config: &mut dyn EnvoyBootstrapExtensionConfig,
+      update_id: u64,
+      listener_name: &str,
+      status: abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_status,
+      error_details: &str,
+    ) {
+      *LISTENER_UPDATE_DONE.lock().unwrap() = Some((
+        update_id,
+        listener_name.to_string(),
+        status,
+        error_details.to_string(),
+      ));
+    }
+
+    fn on_filter_chain_config_writer_update_done(
+      &self,
+      _envoy_extension_config: &mut dyn EnvoyBootstrapExtensionConfig,
+      update_id: u64,
+      filter_chain_name: &str,
+      status: abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status,
+      error_details: &str,
+    ) {
+      *FILTER_CHAIN_UPDATE_DONE.lock().unwrap() = Some((
+        update_id,
+        filter_chain_name.to_string(),
         status,
         error_details.to_string(),
       ));
@@ -8620,13 +9515,65 @@ fn test_bootstrap_extension_worker_event_and_cluster_writer_hooks() {
     ))
   );
 
+  let listener_name = "writer.listener";
+  let listener_error_details = "listener writer.listener failed to listen";
+  envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done(
+    std::ptr::null_mut(),
+    config_ptr,
+    6,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: listener_name.as_ptr() as *const _,
+      length: listener_name.len(),
+    },
+    abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_status::Failed,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: listener_error_details.as_ptr() as *const _,
+      length: listener_error_details.len(),
+    },
+  );
+  assert_eq!(
+    *LISTENER_UPDATE_DONE.lock().unwrap(),
+    Some((
+      6,
+      "writer.listener".to_string(),
+      abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_status::Failed,
+      "listener writer.listener failed to listen".to_string(),
+    ))
+  );
+
+  let filter_chain_name = "writer.chain";
+  let filter_chain_error_details = "the listener manager rejected filter chain writer.chain";
+  envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done(
+    std::ptr::null_mut(),
+    config_ptr,
+    7,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: filter_chain_name.as_ptr() as *const _,
+      length: filter_chain_name.len(),
+    },
+    abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status::Failed,
+    abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: filter_chain_error_details.as_ptr() as *const _,
+      length: filter_chain_error_details.len(),
+    },
+  );
+  assert_eq!(
+    *FILTER_CHAIN_UPDATE_DONE.lock().unwrap(),
+    Some((
+      7,
+      "writer.chain".to_string(),
+      abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_status::Failed,
+      "the listener manager rejected filter chain writer.chain".to_string(),
+    ))
+  );
+
   unsafe {
     envoy_dynamic_module_on_bootstrap_extension_config_destroy(config_ptr);
   }
 }
 
 #[test]
-fn test_bootstrap_extension_config_run_on_all_workers_and_cluster_writer() {
+fn test_bootstrap_extension_config_run_on_all_workers_and_writers() {
   let envoy_config = bootstrap::EnvoyBootstrapExtensionConfigImpl::new(std::ptr::null_mut());
   assert!(envoy_config.run_on_all_workers(7));
   assert!(!envoy_config.run_on_all_workers(8));
@@ -8643,6 +9590,38 @@ fn test_bootstrap_extension_config_run_on_all_workers_and_cluster_writer() {
   assert_eq!(
     envoy_config.cluster_writer_remove("writer.a"),
     abi::envoy_dynamic_module_type_bootstrap_cluster_writer_removal_result::NotFound
+  );
+
+  // The stub encodes the lengths of the name, the listener and the version in the update ID.
+  assert!(!envoy_config.enable_listener_writer());
+  assert_eq!(
+    envoy_config.listener_writer_add_or_update("writer.listener", b"xyz", "v1"),
+    (
+      abi::envoy_dynamic_module_type_bootstrap_listener_writer_update_result::Success,
+      150302
+    )
+  );
+  assert_eq!(
+    envoy_config.listener_writer_remove("writer.listener"),
+    abi::envoy_dynamic_module_type_bootstrap_listener_writer_removal_result::Success
+  );
+
+  assert!(envoy_config.enable_filter_chain_config_writer());
+  assert_eq!(
+    FILTER_CHAIN_CONFIG_WRITER_ENABLE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+    1
+  );
+  // The stub encodes the lengths of the name and the filter chain in the update ID.
+  assert_eq!(
+    envoy_config.filter_chain_config_writer_add_or_update("writer.chain", b"xyz"),
+    (
+      abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_update_result::Success,
+      1203
+    )
+  );
+  assert_eq!(
+    envoy_config.filter_chain_config_writer_remove("writer.chain"),
+    abi::envoy_dynamic_module_type_bootstrap_filter_chain_config_writer_removal_result::Success
   );
 }
 
@@ -15285,4 +16264,510 @@ fn test_load_shed_point_mock() {
     .get_load_shed_point("shedding")
     .unwrap()
     .should_shed_load());
+}
+
+#[test]
+fn noop_scheduler_as_boxed_trait_object() {
+  use crate::http::EnvoyHttpFilterConfigScheduler;
+  use crate::NoopScheduler;
+
+  fn use_scheduler(s: &dyn EnvoyHttpFilterConfigScheduler) {
+    s.commit(42);
+  }
+
+  let scheduler: Box<dyn EnvoyHttpFilterConfigScheduler> = Box::new(NoopScheduler);
+  use_scheduler(&*scheduler);
+
+  bootstrap::EnvoyBootstrapExtensionConfigScheduler::commit(&NoopScheduler, 1);
+  cluster::EnvoyClusterScheduler::commit(&NoopScheduler, 2);
+  stats_sink::EnvoyStatSinkConfigScheduler::commit(&NoopScheduler, 3);
+}
+
+#[cfg(test)]
+mod ecds_tests {
+  use crate::abi;
+  use crate::bootstrap::*;
+
+  #[derive(Default)]
+  struct TestHost {
+    subscription: Option<(String, String)>,
+  }
+
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_subscribe_ecds(
+    host: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+    name: abi::envoy_dynamic_module_type_module_buffer,
+    source: abi::envoy_dynamic_module_type_module_buffer,
+  ) -> bool {
+    let host = unsafe { &mut *host.cast::<TestHost>() };
+    let read = |buffer: abi::envoy_dynamic_module_type_module_buffer| {
+      let bytes = unsafe {
+        crate::ffi_helpers::slice_from_raw_or_empty(buffer.ptr.cast::<u8>(), buffer.length)
+      };
+      std::str::from_utf8(bytes).unwrap().to_owned()
+    };
+    host.subscription = Some((read(name), read(source)));
+    true
+  }
+
+  #[test]
+  fn subscribes_with_borrowed_config_source() {
+    let mut host = TestHost::default();
+    let envoy = EnvoyBootstrapExtensionConfigImpl::new(std::ptr::from_mut(&mut host).cast());
+    let source = r#"{"config_source":{"ads":{},"resource_api_version":"V3"},"type_urls":["type.googleapis.com/test.Config"]}"#;
+    assert!(envoy.subscribe_ecds(EcdsSubscription {
+      name: "test-config",
+      source_json: source,
+    }));
+    assert_eq!(
+      host.subscription,
+      Some(("test-config".to_owned(), source.to_owned()))
+    );
+  }
+}
+
+mod xds_tests {
+  use crate::abi;
+  use crate::abi::envoy_dynamic_module_type_bootstrap_xds_update_status as Status;
+  use crate::bootstrap::*;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::sync::Arc;
+
+  #[derive(Default)]
+  struct TestHost {
+    enabled: bool,
+  }
+
+  #[no_mangle]
+  extern "C" fn envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications(
+    host: abi::envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr,
+    enabled: bool,
+  ) -> bool {
+    let host = unsafe { &mut *host.cast::<TestHost>() };
+    host.enabled = enabled;
+    true
+  }
+
+  #[test]
+  fn notification_opt_in_crosses_abi() {
+    let mut host = TestHost::default();
+    let envoy = EnvoyBootstrapExtensionConfigImpl::new(std::ptr::from_mut(&mut host).cast());
+    assert!(envoy.set_xds_notifications(true));
+    assert!(host.enabled);
+    assert!(envoy.set_xds_notifications(false));
+    assert!(!host.enabled);
+  }
+
+  #[derive(Clone, Copy, Default)]
+  struct XdsInput<'a> {
+    type_url: &'a [u8],
+    error_details: &'a [u8],
+    version: &'a [u8],
+    nonce: &'a [u8],
+    resource_name: &'a [u8],
+  }
+
+  fn check_xds_update(status: Status, input: XdsInput<'_>, expected: Option<XdsUpdate<'static>>) {
+    struct Observer {
+      expected: Option<XdsUpdate<'static>>,
+      called: Arc<AtomicBool>,
+    }
+    impl BootstrapExtensionConfig for Observer {
+      fn new_bootstrap_extension(
+        &self,
+        _: &mut dyn EnvoyBootstrapExtension,
+      ) -> Box<dyn BootstrapExtension> {
+        panic!("not used by the xDS hook test")
+      }
+      fn on_xds_update(
+        &self,
+        envoy: &mut dyn EnvoyBootstrapExtensionConfig,
+        type_url: &str,
+        update: XdsUpdate<'_>,
+      ) {
+        assert_eq!(type_url, "type");
+        assert_eq!(Some(update), self.expected);
+        assert!(envoy.set_xds_notifications(false));
+        assert!(!self.called.swap(true, Ordering::Relaxed));
+      }
+    }
+    let called = Arc::new(AtomicBool::new(false));
+    let config: Box<dyn BootstrapExtensionConfig> = Box::new(Observer {
+      expected,
+      called: Arc::clone(&called),
+    });
+    let config_ptr = std::ptr::from_ref(&config).cast();
+    let mut host = TestHost { enabled: true };
+    let envoy_ptr = std::ptr::from_mut(&mut host).cast();
+    let buffer = |bytes: &[u8]| abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: if bytes.is_empty() {
+        std::ptr::null()
+      } else {
+        bytes.as_ptr().cast()
+      },
+      length: bytes.len(),
+    };
+    let XdsInput {
+      type_url,
+      error_details,
+      version,
+      nonce,
+      resource_name,
+    } = input;
+    // the boxed config and input buffers remain live for the synchronous hook
+    unsafe {
+      envoy_dynamic_module_on_bootstrap_extension_xds_update(
+        envoy_ptr,
+        config_ptr,
+        buffer(type_url),
+        status,
+        buffer(error_details),
+        buffer(version),
+        buffer(nonce),
+        buffer(resource_name),
+      );
+    }
+    assert_eq!(called.load(Ordering::Relaxed), expected.is_some());
+    assert_eq!(host.enabled, expected.is_none());
+  }
+
+  #[test]
+  fn xds_hook_forwards_response_metadata_and_unsubscribe_names() {
+    let response = XdsInput {
+      type_url: b"type",
+      version: b"version",
+      nonce: b"nonce",
+      ..XdsInput::default()
+    };
+    check_xds_update(
+      Status::Accepted,
+      response,
+      Some(XdsUpdate::Accepted {
+        version: "version",
+        nonce: "nonce",
+      }),
+    );
+    for (error_details, expected) in [
+      (b"rejected".as_slice(), "rejected"),
+      (b"".as_slice(), ""),
+      (b"\xff".as_slice(), "\u{fffd}"),
+    ] {
+      check_xds_update(
+        Status::Rejected,
+        XdsInput {
+          error_details,
+          ..response
+        },
+        Some(XdsUpdate::Rejected {
+          version: "version",
+          nonce: "nonce",
+          error_details: expected,
+        }),
+      );
+    }
+    check_xds_update(
+      Status::Unsubscribed,
+      XdsInput {
+        type_url: b"type",
+        resource_name: b"resource",
+        ..XdsInput::default()
+      },
+      Some(XdsUpdate::Unsubscribed {
+        resource_name: "resource",
+      }),
+    );
+  }
+
+  #[test]
+  fn xds_hook_preserves_empty_response_metadata() {
+    check_xds_update(
+      Status::Accepted,
+      XdsInput {
+        type_url: b"type",
+        ..XdsInput::default()
+      },
+      Some(XdsUpdate::Accepted {
+        version: "",
+        nonce: "",
+      }),
+    );
+  }
+
+  #[test]
+  fn xds_hook_rejects_invalid_utf8_identifiers() {
+    let input = XdsInput {
+      type_url: b"type",
+      ..XdsInput::default()
+    };
+    for invalid in [
+      XdsInput {
+        type_url: b"\xff",
+        ..input
+      },
+      XdsInput {
+        version: b"\xff",
+        ..input
+      },
+      XdsInput {
+        nonce: b"\xff",
+        ..input
+      },
+    ] {
+      check_xds_update(Status::Accepted, invalid, None);
+    }
+    check_xds_update(
+      Status::Unsubscribed,
+      XdsInput {
+        resource_name: b"\xff",
+        ..input
+      },
+      None,
+    );
+  }
+}
+
+// =============================================================================
+// Load Balancer Config HTTP Callout and Timer tests.
+// =============================================================================
+
+struct RecordingLbConfig {
+  callout_done: std::sync::Arc<AtomicBool>,
+  timer: std::sync::Arc<AtomicBool>,
+  server_initialized: std::sync::Arc<AtomicBool>,
+}
+
+impl LoadBalancerConfig for RecordingLbConfig {
+  fn new_load_balancer(&self, _envoy_lb: &dyn EnvoyLoadBalancer) -> Box<dyn LoadBalancer> {
+    unimplemented!()
+  }
+
+  fn on_http_callout_done(
+    &self,
+    _envoy_config: &dyn EnvoyLbConfig,
+    callout_id: u64,
+    result: abi::envoy_dynamic_module_type_http_callout_result,
+    response_headers: Option<&[(EnvoyBuffer, EnvoyBuffer)]>,
+    response_body: Option<&[EnvoyBuffer]>,
+  ) {
+    assert_eq!(4, callout_id);
+    assert_eq!(
+      abi::envoy_dynamic_module_type_http_callout_result::Reset,
+      result
+    );
+    let headers = response_headers.expect("headers should be present");
+    assert_eq!(2, headers.len());
+    assert_eq!(b":status", headers[0].0.as_slice());
+    assert_eq!(b"200", headers[0].1.as_slice());
+    assert_eq!(b"x-foo", headers[1].0.as_slice());
+    assert_eq!(b"bar", headers[1].1.as_slice());
+    let body = response_body.expect("body should be present");
+    assert_eq!(1, body.len());
+    assert_eq!(b"ok", body[0].as_slice());
+    self
+      .callout_done
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+  }
+
+  fn on_timer(&self, envoy_config: &dyn EnvoyLbConfig) {
+    envoy_config.disable_timer();
+    self.timer.store(true, std::sync::atomic::Ordering::SeqCst);
+  }
+
+  fn on_server_initialized(&self, _envoy_config: &dyn EnvoyLbConfig) {
+    self
+      .server_initialized
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+  }
+}
+
+/// Tests that FFI hooks correctly dispatch to the LoadBalancerConfig trait.
+#[test]
+fn test_lb_config_hooks_dispatch_to_the_trait() {
+  let callout_done = std::sync::Arc::new(AtomicBool::new(false));
+  let timer = std::sync::Arc::new(AtomicBool::new(false));
+  let server_initialized = std::sync::Arc::new(AtomicBool::new(false));
+  let inner: Box<dyn LoadBalancerConfig> = Box::new(RecordingLbConfig {
+    callout_done: callout_done.clone(),
+    timer: timer.clone(),
+    server_initialized: server_initialized.clone(),
+  });
+  let module_ptr = Box::into_raw(Box::new(inner));
+  let dummy_config_ptr = 0x5678 as abi::envoy_dynamic_module_type_lb_config_envoy_ptr;
+  unsafe {
+    let headers = [
+      abi::envoy_dynamic_module_type_envoy_http_header {
+        key_ptr: b":status".as_ptr() as *const _,
+        key_length: 7,
+        value_ptr: b"200".as_ptr() as *const _,
+        value_length: 3,
+      },
+      abi::envoy_dynamic_module_type_envoy_http_header {
+        key_ptr: b"x-foo".as_ptr() as *const _,
+        key_length: 5,
+        value_ptr: b"bar".as_ptr() as *const _,
+        value_length: 3,
+      },
+    ];
+    let body = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: b"ok".as_ptr() as *const _,
+      length: 2,
+    };
+    envoy_dynamic_module_on_lb_config_http_callout_done(
+      dummy_config_ptr,
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+      4,
+      abi::envoy_dynamic_module_type_http_callout_result::Reset,
+      headers.as_ptr(),
+      headers.len(),
+      &body as *const _,
+      1,
+    );
+    assert!(callout_done.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!timer.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!server_initialized.load(std::sync::atomic::Ordering::SeqCst));
+
+    LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
+    envoy_dynamic_module_on_lb_config_timer(
+      dummy_config_ptr,
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    );
+    assert!(timer.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!server_initialized.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+      dummy_config_ptr as usize,
+      LB_LAST_CONFIG_PTR.with(|recorded| recorded.get())
+    );
+
+    envoy_dynamic_module_on_lb_config_server_initialized(
+      dummy_config_ptr,
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    );
+    assert!(server_initialized.load(std::sync::atomic::Ordering::SeqCst));
+
+    drop(Box::from_raw(module_ptr));
+  }
+}
+
+struct DefaultLbConfig;
+
+impl LoadBalancerConfig for DefaultLbConfig {
+  fn new_load_balancer(&self, _envoy_lb: &dyn EnvoyLoadBalancer) -> Box<dyn LoadBalancer> {
+    unimplemented!()
+  }
+}
+
+/// Tests that default implementations of the LoadBalancerConfig hooks are no-ops.
+#[test]
+fn test_lb_config_default_hooks_are_noops() {
+  let inner: Box<dyn LoadBalancerConfig> = Box::new(DefaultLbConfig);
+  let dummy_envoy_config = EnvoyLbConfigImpl::new(std::ptr::null_mut());
+  inner.on_http_callout_done(
+    &dummy_envoy_config,
+    1,
+    abi::envoy_dynamic_module_type_http_callout_result::Success,
+    None,
+    None,
+  );
+  inner.on_timer(&dummy_envoy_config);
+  inner.on_server_initialized(&dummy_envoy_config);
+
+  let module_ptr = Box::into_raw(Box::new(inner));
+  unsafe {
+    envoy_dynamic_module_on_lb_config_http_callout_done(
+      std::ptr::null_mut(),
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+      1,
+      abi::envoy_dynamic_module_type_http_callout_result::Success,
+      std::ptr::null(),
+      0,
+      std::ptr::null(),
+      0,
+    );
+    envoy_dynamic_module_on_lb_config_timer(
+      std::ptr::null_mut(),
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    );
+    envoy_dynamic_module_on_lb_config_server_initialized(
+      std::ptr::null_mut(),
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    );
+    drop(Box::from_raw(module_ptr));
+  }
+}
+
+/// Tests that send_http_callout forwards parameters to the Envoy ABI callback.
+#[test]
+fn test_lb_config_send_http_callout_forwards_to_the_abi() {
+  let config = EnvoyLbConfigImpl::new(std::ptr::null_mut());
+  let (result, callout_id) = config.send_http_callout(
+    "test-cluster",
+    &[
+      (":method", b"GET"),
+      (":path", b"/"),
+      ("host", b"example.com"),
+    ],
+    Some(b"hi"),
+    25,
+  );
+  assert_eq!(
+    abi::envoy_dynamic_module_type_http_callout_init_result::Success,
+    result
+  );
+  assert_eq!(7, callout_id);
+  LB_CALLOUT_CLUSTER.with(|recorded| assert_eq!("test-cluster", recorded.borrow().as_str()));
+  LB_CALLOUT_HEADERS.with(|recorded| {
+    let headers = recorded.borrow();
+    assert_eq!(3, headers.len());
+    assert_eq!(":method", headers[0].0);
+    assert_eq!(b"GET", headers[0].1.as_slice());
+    assert_eq!(":path", headers[1].0);
+    assert_eq!(b"/", headers[1].1.as_slice());
+    assert_eq!("host", headers[2].0);
+    assert_eq!(b"example.com", headers[2].1.as_slice());
+  });
+  LB_CALLOUT_BODY.with(|recorded| assert_eq!(2, recorded.get()));
+  LB_CALLOUT_BODY_BYTES.with(|recorded| assert_eq!(b"hi", recorded.borrow().as_slice()));
+  LB_CALLOUT_TIMEOUT.with(|recorded| assert_eq!(25, recorded.get()));
+
+  let (result, _) = config.send_http_callout(
+    "test-cluster",
+    &[
+      (":method", b"GET"),
+      (":path", b"/"),
+      ("host", b"example.com"),
+    ],
+    None,
+    25,
+  );
+  assert_eq!(
+    abi::envoy_dynamic_module_type_http_callout_init_result::Success,
+    result
+  );
+  LB_CALLOUT_BODY.with(|recorded| assert_eq!(0, recorded.get()));
+  LB_CALLOUT_BODY_BYTES.with(|recorded| assert_eq!(b"", recorded.borrow().as_slice()));
+}
+
+/// Tests that timer and schedule callbacks forward to the Envoy ABI.
+#[test]
+fn test_lb_config_timer_and_schedule_forward_to_the_abi() {
+  LB_TIMER_MS.with(|recorded| recorded.set(None));
+  LB_TIMER_DISABLED.with(|recorded| recorded.set(false));
+  LB_SCHEDULED.with(|recorded| recorded.set(false));
+  let config = EnvoyLbConfigImpl::new(std::ptr::null_mut());
+
+  config.enable_timer(40);
+  LB_TIMER_MS.with(|recorded| assert_eq!(Some(40), recorded.get()));
+  LB_TIMER_DISABLED.with(|recorded| assert!(!recorded.get()));
+  LB_SCHEDULED.with(|recorded| assert!(!recorded.get()));
+
+  config.disable_timer();
+  LB_TIMER_DISABLED.with(|recorded| assert!(recorded.get()));
+  LB_SCHEDULED.with(|recorded| assert!(!recorded.get()));
+
+  LB_SCHEDULE_RESULT.with(|recorded| recorded.set(false));
+  assert!(!config.schedule_on_server_initialized());
+
+  LB_SCHEDULE_RESULT.with(|recorded| recorded.set(true));
+  assert!(config.schedule_on_server_initialized());
+  LB_SCHEDULED.with(|recorded| assert!(recorded.get()));
 }
