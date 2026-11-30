@@ -99,6 +99,7 @@ message Validation {
 // Typed config of the ``envoy.reverse_tunnel.responder_handshake.http1`` extension. The fields
 // mean the same as the top-level ``request_path``, ``request_method``, and ``use_http_upgrade``
 // fields of ``ReverseTunnel``.
+// [#extension: envoy.reverse_tunnel.responder_handshake.http1]
 message HttpHandshakeConfig {
   // HTTP path to match for reverse tunnel requests.
   // If not specified, defaults to ``/reverse_connections/request``.
