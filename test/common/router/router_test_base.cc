@@ -15,6 +15,12 @@ using ::testing::Eq;
 using ::testing::Return;
 using ::testing::ReturnRef;
 
+void RouterTestBase::allowRequestCompleteReport() {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(testing::AnyNumber());
+}
+
 RouterTestBase::RouterTestBase(bool start_child_span, bool suppress_envoy_headers,
                                bool suppress_grpc_request_failure_code_stats,
                                bool flush_upstream_log_on_upstream_stream,
@@ -32,11 +38,6 @@ RouterTestBase::RouterTestBase(bool start_child_span, bool suppress_envoy_header
   router_->setDecoderFilterCallbacks(callbacks_);
   upstream_locality_.set_zone("to_az");
   cm_.initializeThreadLocalClusters({"fake_cluster"});
-  // The router also reports LocalOriginRequestComplete when a response ends. Most tests set
-  // strict putResult expectations for something else, so allow any call by default. Expectations
-  // set later in a test take precedence.
-  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_, putResult(_, _))
-      .Times(testing::AnyNumber());
   ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, address())
       .WillByDefault(Return(host_address_));
   ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, locality())
@@ -155,6 +156,7 @@ void RouterTestBase::verifyAttemptCountInResponseBasic(bool set_include_attempt_
     response_headers->setEnvoyAttemptCount(preset_count.value());
   }
 
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   EXPECT_CALL(callbacks_, encodeHeaders_(_, true))
