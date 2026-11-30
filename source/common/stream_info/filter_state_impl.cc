@@ -1,58 +1,12 @@
 #include "source/common/stream_info/filter_state_impl.h"
 
 #include "envoy/common/exception.h"
-#include "envoy/common/execution_context.h"
 
 #include "source/common/common/compiled_string_map.h"
 #include "source/common/common/macros.h"
-#include "source/common/http/local_reply_owner_object.h"
-#include "source/common/network/downstream_network_namespace.h"
-#include "source/common/network/upstream_server_name.h"
-#include "source/common/network/upstream_socket_options_filter_state.h"
-#include "source/common/network/upstream_subject_alt_names.h"
-#include "source/common/router/original_connect_port.h"
 
 namespace Envoy {
 namespace StreamInfo {
-namespace {
-
-template <typename T>
-const FilterState::Object* canonicalObjectBase(const FilterState::Object* data) {
-  const T* typed = dynamic_cast<const T*>(data);
-  return typed != nullptr ? static_cast<const FilterState::Object*>(typed) : nullptr;
-}
-
-const FilterState::Object* findCanonicalObjectBase(FilterStateIndex index,
-                                                   const FilterState::Object* data) {
-  const size_t idx = static_cast<size_t>(index);
-  if (data == nullptr || idx >= FilterStateIndexCount) {
-    return nullptr;
-  }
-  using Canonicalizer = const FilterState::Object* (*)(const FilterState::Object*);
-  static constexpr std::array<Canonicalizer, FilterStateIndexCount> canonicalizers = {
-#define GENERATE_CANONICALIZER(enum_val, string_val, obj_type) &canonicalObjectBase<obj_type>,
-      FOR_EACH_FILTER_STATE_INDEX(GENERATE_CANONICALIZER)
-#undef GENERATE_CANONICALIZER
-  };
-  return canonicalizers[idx](data);
-}
-
-std::shared_ptr<FilterState::Object>
-canonicalizeForIndex(FilterStateIndex index, std::shared_ptr<FilterState::Object>& data) {
-  const FilterState::Object* canonical = findCanonicalObjectBase(index, data.get());
-  if (canonical == nullptr) {
-    return nullptr;
-  }
-  if (canonical == data.get()) {
-    return std::move(data);
-  }
-  // Re-alias to the canonical T's FilterState::Object base subobject so static_cast<T*> on lookup
-  // returns the right pointer even for multiple-inheritance classes with multiple Object bases.
-  return std::shared_ptr<FilterState::Object>(std::move(data),
-                                              const_cast<FilterState::Object*>(canonical));
-}
-
-} // namespace
 
 absl::string_view FilterState::indexToName(FilterStateIndex index) {
   const size_t idx = static_cast<size_t>(index);
@@ -65,10 +19,6 @@ absl::string_view FilterState::indexToName(FilterStateIndex index) {
 #undef GENERATE_NAMES
   };
   return names[idx];
-}
-
-bool FilterState::isValidObjectForIndex(FilterStateIndex index, const Object* data) {
-  return data != nullptr && findCanonicalObjectBase(index, data) == data;
 }
 
 std::optional<FilterStateIndex> FilterState::nameToIndex(absl::string_view name) {
@@ -120,7 +70,8 @@ void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Objec
                               StreamSharingMayImpactPooling stream_sharing) {
   const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
-    setIndexedData(index.value(), std::move(data), life_span, stream_sharing);
+    storeIndexedData(index.value(), std::move(data), /*is_canonical=*/false, life_span,
+                     stream_sharing);
     return;
   }
   if (life_span > life_span_) {
@@ -147,6 +98,8 @@ void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Objec
   }
 
   StoredObject& stored = data_storage_[data_name];
+  // Keep the previous object alive until all fields are updated in case its destructor re-enters.
+  std::shared_ptr<Object> old_data = std::move(stored.data_);
   stored.data_ = std::move(data);
   stored.stream_sharing_ = stream_sharing;
 }
@@ -163,7 +116,7 @@ const FilterState::Object*
 FilterStateImpl::getDataReadOnlyGeneric(absl::string_view data_name) const {
   const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
-    return getIndexedDataReadOnlyAnyType(index.value());
+    return getIndexedDataReadOnlyGeneric(index.value());
   }
   if (!data_storage_.empty()) {
     const auto it = data_storage_.find(data_name);
@@ -185,7 +138,7 @@ std::shared_ptr<FilterState::Object>
 FilterStateImpl::getDataSharedMutableGeneric(absl::string_view data_name) {
   const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
-    return getIndexedDataSharedMutableAnyType(index.value());
+    return getIndexedDataSharedMutableGeneric(index.value());
   }
   if (!data_storage_.empty()) {
     const auto it = data_storage_.find(data_name);
@@ -253,11 +206,7 @@ void FilterStateImpl::setIndexedData(FilterStateIndex index, std::shared_ptr<Obj
                                      FilterState::LifeSpan life_span,
                                      StreamSharingMayImpactPooling stream_sharing) {
   const size_t idx = static_cast<size_t>(index);
-  if (idx >= FilterStateIndexCount || data == nullptr) {
-    return;
-  }
-  if (auto canonical = canonicalizeForIndex(index, data); canonical != nullptr) {
-    storeIndexedData(index, std::move(canonical), /*is_canonical=*/true, life_span, stream_sharing);
+  if (idx >= FilterStateIndexCount) {
     return;
   }
   storeIndexedData(index, std::move(data), /*is_canonical=*/false, life_span, stream_sharing);
@@ -268,14 +217,11 @@ void FilterStateImpl::setIndexedDataGeneric(FilterStateIndex index, std::shared_
                                             StreamSharingMayImpactPooling stream_sharing) {
   const size_t idx = static_cast<size_t>(index);
   ASSERT(idx < FilterStateIndexCount);
-  if (data == nullptr) {
-    return;
-  }
-  ASSERT(FilterState::isValidObjectForIndex(index, data.get()));
-  storeIndexedData(index, std::move(data), /*is_canonical=*/true, life_span, stream_sharing);
+  const bool is_canonical = data != nullptr;
+  storeIndexedData(index, std::move(data), is_canonical, life_span, stream_sharing);
 }
 
-void FilterStateImpl::storeIndexedData(FilterStateIndex index, std::shared_ptr<Object> data,
+void FilterStateImpl::storeIndexedData(FilterStateIndex index, std::shared_ptr<Object>&& data,
                                        bool is_canonical, FilterState::LifeSpan life_span,
                                        StreamSharingMayImpactPooling stream_sharing) {
   const size_t idx = static_cast<size_t>(index);
@@ -305,9 +251,14 @@ void FilterStateImpl::storeIndexedData(FilterStateIndex index, std::shared_ptr<O
 
   if (indexed_data_storage_[idx] == nullptr) {
     ++indexed_count_;
-    indexed_data_storage_[idx] = std::make_unique<StoredObject>();
+    indexed_data_storage_[idx] =
+        std::make_unique<StoredObject>(StoredObject{std::move(data), stream_sharing, is_canonical});
+    return;
   }
   StoredObject& filter_object = *indexed_data_storage_[idx];
+  // Keep the previous object alive until all fields are updated so a re-entrant destructor
+  // cannot observe a stale is_canonical_ flag paired with the new data_ pointer.
+  std::shared_ptr<Object> old_data = std::move(filter_object.data_);
   filter_object.data_ = std::move(data);
   filter_object.stream_sharing_ = stream_sharing;
   filter_object.is_canonical_ = is_canonical;
@@ -320,7 +271,7 @@ FilterStateImpl::getIndexedDataReadOnlyGeneric(FilterStateIndex index) const {
     return nullptr;
   }
   if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
-    return obj->is_canonical_ ? obj->data_.get() : nullptr;
+    return obj->data_.get();
   }
   if (parent_) {
     return parent_->getIndexedDataReadOnlyGeneric(index);
@@ -334,7 +285,7 @@ FilterState::Object* FilterStateImpl::getIndexedDataMutableGeneric(FilterStateIn
     return nullptr;
   }
   if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
-    return obj->is_canonical_ ? obj->data_.get() : nullptr;
+    return obj->data_.get();
   }
   if (parent_) {
     return parent_->getIndexedDataMutableGeneric(index);
@@ -349,7 +300,7 @@ FilterStateImpl::getIndexedDataSharedMutableGeneric(FilterStateIndex index) {
     return nullptr;
   }
   if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
-    return obj->is_canonical_ ? obj->data_ : nullptr;
+    return obj->data_;
   }
   if (parent_) {
     return parent_->getIndexedDataSharedMutableGeneric(index);
@@ -366,32 +317,38 @@ bool FilterStateImpl::hasIndexedData(FilterStateIndex index) const {
 }
 
 const FilterState::Object*
-FilterStateImpl::getIndexedDataReadOnlyAnyType(FilterStateIndex index) const {
+FilterStateImpl::getIndexedDataReadOnlyCanonical(FilterStateIndex index, bool& is_canonical) const {
   const size_t idx = static_cast<size_t>(index);
   if (idx >= FilterStateIndexCount) {
+    is_canonical = false;
     return nullptr;
   }
   if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
+    is_canonical = obj->is_canonical_;
     return obj->data_.get();
   }
   if (parent_) {
-    return parent_->getIndexedDataReadOnlyAnyType(index);
+    return parent_->getIndexedDataReadOnlyCanonical(index, is_canonical);
   }
+  is_canonical = false;
   return nullptr;
 }
 
-std::shared_ptr<FilterState::Object>
-FilterStateImpl::getIndexedDataSharedMutableAnyType(FilterStateIndex index) {
+FilterState::Object* FilterStateImpl::getIndexedDataMutableCanonical(FilterStateIndex index,
+                                                                     bool& is_canonical) {
   const size_t idx = static_cast<size_t>(index);
   if (idx >= FilterStateIndexCount) {
+    is_canonical = false;
     return nullptr;
   }
   if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
-    return obj->data_;
+    is_canonical = obj->is_canonical_;
+    return obj->data_.get();
   }
   if (parent_) {
-    return parent_->getIndexedDataSharedMutableAnyType(index);
+    return parent_->getIndexedDataMutableCanonical(index, is_canonical);
   }
+  is_canonical = false;
   return nullptr;
 }
 

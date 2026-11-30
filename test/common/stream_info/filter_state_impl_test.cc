@@ -1,13 +1,14 @@
+#include <functional>
 #include <type_traits>
 
 #include "envoy/common/exception.h"
 
-#include "source/common/http/local_reply_owner_object.h"
+#include "source/common/http/filter_manager.h"
 #include "source/common/network/downstream_network_namespace.h"
 #include "source/common/network/upstream_server_name.h"
 #include "source/common/network/upstream_socket_options_filter_state.h"
 #include "source/common/network/upstream_subject_alt_names.h"
-#include "source/common/router/original_connect_port.h"
+#include "source/common/router/config_impl.h"
 #include "source/common/stream_info/filter_state_impl.h"
 
 #include "test/test_common/utility.h"
@@ -131,6 +132,18 @@ template <FilterStateIndex Index> void expectMismatchedStringWriteRejected(Filte
   EXPECT_EQ(nullptr, state.getIndexedDataMutable<Index>());
   ASSERT_NE(nullptr, state.getDataReadOnly<SimpleType>(name));
   EXPECT_EQ(91, state.getDataReadOnly<SimpleType>(name)->access());
+}
+
+bool isCanonicalReadOnly(const FilterState& state, FilterStateIndex index) {
+  bool is_canonical = false;
+  state.getIndexedDataReadOnlyCanonical(index, is_canonical);
+  return is_canonical;
+}
+
+bool isCanonicalMutable(FilterState& state, FilterStateIndex index) {
+  bool is_canonical = false;
+  state.getIndexedDataMutableCanonical(index, is_canonical);
+  return is_canonical;
 }
 
 } // namespace
@@ -646,31 +659,73 @@ TEST_F(FilterStateImplTest, TypedIndexedFilterStateBasicCrud) {
   EXPECT_EQ(nullptr, filterState().getIndexedDataMutable<Router::OriginalConnectPort>(
                          FilterStateIndex::OriginalConnectPort));
 
-  // Nullptr writes are no-ops across compile-time, legacy runtime-indexed, and string-keyed APIs.
+  // Nullptr writes store a null entry (matching unindexed setData()) across compile-time,
+  // legacy runtime-indexed, and string-keyed APIs, overwriting any earlier same-lifespan value.
+  filterState().setIndexedData<FilterStateIndex::OriginalConnectPort>(
+      std::make_shared<Router::OriginalConnectPort>(42), FilterState::LifeSpan::FilterChain);
+  ASSERT_NE(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
+  filterState().setData(name, nullptr, FilterState::LifeSpan::FilterChain);
+  EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_TRUE(filterState().hasDataWithName(name));
+  EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
+  EXPECT_EQ(nullptr, filterState().getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>());
+  EXPECT_EQ(nullptr, filterState().getDataReadOnlyGeneric(name));
+
+  resetFilterState();
   filterState().setIndexedData<FilterStateIndex::OriginalConnectPort>(
       nullptr, FilterState::LifeSpan::FilterChain);
+  EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::OriginalConnectPort));
+  EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
+  EXPECT_ENVOY_BUG(
+      filterState().setIndexedData<FilterStateIndex::OriginalConnectPort>(
+          std::make_shared<Router::OriginalConnectPort>(1), FilterState::LifeSpan::Connection),
+      "FilterStateAccessViolation: FilterState::setIndexedData<T> called twice");
+
+  resetFilterState();
   filterState().setIndexedData(FilterStateIndex::OriginalConnectPort, nullptr,
                                FilterState::LifeSpan::FilterChain);
-  filterState().setData(name, nullptr, FilterState::LifeSpan::FilterChain);
-  EXPECT_FALSE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
-  EXPECT_FALSE(filterState().hasDataWithName(name));
+  EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
 
-  // Test basic set/get by compile-time index.
+  // Nullptr at a child lifespan shadows a canonical parent object (matching unindexed setData()).
+  {
+    auto null_parent = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Connection);
+    FilterStateImpl null_child(null_parent, FilterState::LifeSpan::FilterChain);
+    null_child.setIndexedData<FilterStateIndex::OriginalConnectPort>(
+        nullptr, FilterState::LifeSpan::FilterChain);
+    null_parent->setIndexedData<FilterStateIndex::OriginalConnectPort>(
+        std::make_shared<Router::OriginalConnectPort>(8080), FilterState::LifeSpan::Connection);
+    EXPECT_EQ(nullptr, null_child.getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
+    EXPECT_EQ(nullptr, null_child.getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>());
+    EXPECT_EQ(
+        8080u,
+        null_parent->getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>()->value());
+  }
+
+  // Test basic set/get by compile-time index (marked canonical for static_cast).
+  resetFilterState();
   filterState().setIndexedData<FilterStateIndex::OriginalConnectPort>(
       std::make_shared<Router::OriginalConnectPort>(42), FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_TRUE(isCanonicalReadOnly(filterState(), FilterStateIndex::OriginalConnectPort));
+  EXPECT_TRUE(isCanonicalMutable(filterState(), FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(42u,
             filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>()->value());
   EXPECT_EQ(42u,
             filterState().getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>()->value());
 
-  // Test set by name (legacy) with matching bound type and retrieve by compile-time index.
+  // Test set by name (legacy) with matching bound type: slot is unmarked and typed getters
+  // retrieve it via dynamic_cast fallback.
   resetFilterState();
   filterState().setData(name, std::make_shared<Router::OriginalConnectPort>(100),
                         FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(100u,
             filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>()->value());
+  EXPECT_EQ(100u,
+            filterState().getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>()->value());
 
   // Test set by compile-time index and retrieve by name (transparent optimization).
   resetFilterState();
@@ -693,13 +748,14 @@ TEST_F(FilterStateImplTest, TypedIndexedFilterStateBasicCrud) {
       std::make_shared<Router::OriginalConnectPort>(42), FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasDataWithName(name));
 
-  // Backwards-compatible runtime-indexed overloads store canonical and non-canonical objects in
-  // the single indexed slot with an is_canonical_ bit so compile-time typed getters only see
-  // canonical objects.
+  // Backwards-compatible runtime-indexed overloads store objects unmarked in the single indexed
+  // slot so compile-time typed getters fall back to dynamic_cast while generic getters return any
+  // stored Object.
   resetFilterState();
   filterState().setIndexedData(FilterStateIndex::OriginalConnectPort,
                                std::make_shared<Router::OriginalConnectPort>(77),
                                FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(77u,
             filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>()->value());
   EXPECT_EQ(77u, filterState()
@@ -715,15 +771,20 @@ TEST_F(FilterStateImplTest, TypedIndexedFilterStateBasicCrud) {
   EXPECT_EQ(nullptr,
             filterState().getIndexedDataMutable<SimpleType>(FilterStateIndex::OriginalConnectPort));
 
-  // Same-lifespan overwrite from canonical to non-canonical via legacy setIndexedData marks the
-  // indexed slot non-canonical while remaining readable through legacy and by-name getters.
+  // Same-lifespan overwrite from canonical to non-canonical via legacy setIndexedData clears the
+  // canonical bit while remaining readable through generic, legacy, and by-name getters.
   filterState().setIndexedData(FilterStateIndex::OriginalConnectPort,
                                std::make_shared<SimpleType>(99),
                                FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
   EXPECT_EQ(nullptr, filterState().getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>());
-  EXPECT_EQ(nullptr, filterState().getIndexedDataSharedMutableGeneric(
+  EXPECT_NE(nullptr,
+            filterState().getIndexedDataReadOnlyGeneric(FilterStateIndex::OriginalConnectPort));
+  EXPECT_NE(nullptr,
+            filterState().getIndexedDataMutableGeneric(FilterStateIndex::OriginalConnectPort));
+  EXPECT_NE(nullptr, filterState().getIndexedDataSharedMutableGeneric(
                          FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<Router::OriginalConnectPort>(
                          FilterStateIndex::OriginalConnectPort));
@@ -738,14 +799,17 @@ TEST_F(FilterStateImplTest, IndexedFilterStateMismatchedStringWriteSafety) {
   const std::string name =
       std::string(FilterState::indexToName(FilterStateIndex::UpstreamServerName));
 
-  // Writing an unrelated Object subtype via string setData marks the indexed slot non-canonical,
-  // preventing static_cast type confusion on getIndexedDataReadOnly / getIndexedDataMutable, while
-  // hasIndexedData still reports key occupancy consistently with hasDataWithName.
+  // Writing an unrelated Object subtype via string setData leaves the indexed slot unmarked, so
+  // typed getters fall back to dynamic_cast and return nullptr, while generic/by-name getters and
+  // hasIndexedData still observe the stored Object.
   filterState().setData(name, std::make_shared<SimpleType>(77), FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
   EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
   EXPECT_EQ(nullptr, filterState().getIndexedDataMutable<FilterStateIndex::UpstreamServerName>());
-  EXPECT_EQ(nullptr,
+  EXPECT_NE(nullptr,
+            filterState().getIndexedDataReadOnlyGeneric(FilterStateIndex::UpstreamServerName));
+  EXPECT_NE(nullptr,
             filterState().getIndexedDataSharedMutableGeneric(FilterStateIndex::UpstreamServerName));
 
   // Name-based lookup still sees the stored SimpleType object.
@@ -754,21 +818,23 @@ TEST_F(FilterStateImplTest, IndexedFilterStateMismatchedStringWriteSafety) {
   EXPECT_EQ(77, filterState().getDataReadOnly<SimpleType>(name)->access());
   EXPECT_EQ(77, filterState().getDataMutable<SimpleType>(name)->access());
 
-  // Same-lifespan overwrite with the canonical indexed type flips the slot to canonical.
+  // Same-lifespan overwrite with compile-time setIndexedData marks the slot canonical.
   filterState().setIndexedData<FilterStateIndex::UpstreamServerName>(
       std::make_shared<Network::UpstreamServerName>("example.com"),
       FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_TRUE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
   EXPECT_EQ("example.com",
             filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>()->value());
   EXPECT_NE(nullptr,
             filterState().getIndexedDataSharedMutableGeneric(FilterStateIndex::UpstreamServerName));
   EXPECT_EQ(nullptr, filterState().getDataReadOnly<SimpleType>(name));
 
-  // Same-lifespan overwrite back to an unrelated type marks the slot non-canonical while
-  // keeping hasIndexedData consistent with key occupancy.
+  // Same-lifespan overwrite back to an unrelated type clears the canonical bit while keeping
+  // hasIndexedData consistent with key occupancy.
   filterState().setData(name, std::make_shared<SimpleType>(88), FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
   EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
   EXPECT_EQ(88, filterState().getDataReadOnly<SimpleType>(name)->access());
 
@@ -784,15 +850,15 @@ TEST_F(FilterStateImplTest, IndexedFilterStateMismatchedStringWriteSafety) {
         FilterState::LifeSpan::Connection);
     EXPECT_EQ(nullptr, shadow_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
     EXPECT_EQ(nullptr, shadow_child.getIndexedDataMutable<FilterStateIndex::UpstreamServerName>());
-    EXPECT_EQ(nullptr,
-              shadow_child.getIndexedDataReadOnlyGeneric(FilterStateIndex::UpstreamServerName));
-    EXPECT_EQ(nullptr,
-              shadow_child.getIndexedDataMutableGeneric(FilterStateIndex::UpstreamServerName));
-    EXPECT_EQ(nullptr, shadow_child.getIndexedDataSharedMutableGeneric(
-                           FilterStateIndex::UpstreamServerName));
+    EXPECT_FALSE(isCanonicalReadOnly(shadow_child, FilterStateIndex::UpstreamServerName));
+    EXPECT_FALSE(isCanonicalMutable(shadow_child, FilterStateIndex::UpstreamServerName));
     EXPECT_EQ(nullptr, shadow_child.getDataReadOnly<Network::UpstreamServerName>(name));
     ASSERT_NE(nullptr, shadow_child.getDataReadOnly<SimpleType>(name));
     EXPECT_EQ(33, shadow_child.getDataReadOnly<SimpleType>(name)->access());
+    EXPECT_EQ(shadow_child.getDataReadOnlyGeneric(name),
+              shadow_child.getIndexedDataReadOnlyGeneric(FilterStateIndex::UpstreamServerName));
+    EXPECT_EQ(shadow_child.getDataMutableGeneric(name),
+              shadow_child.getIndexedDataMutableGeneric(FilterStateIndex::UpstreamServerName));
     ASSERT_NE(nullptr,
               shadow_parent->getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
     EXPECT_EQ(
@@ -963,34 +1029,12 @@ TEST_F(FilterStateImplTest, IndexedFilterStateTypeValidationUtilities) {
   EXPECT_EQ(nullptr, filterState().getIndexedDataMutableGeneric(invalid_index));
   EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnly<SimpleType>(invalid_index));
   EXPECT_EQ(nullptr, filterState().getIndexedDataMutable<SimpleType>(invalid_index));
-
-  // isValidObjectForIndex pairwise & negative checks across all default-enabled indices.
-  const SimpleType wrong_type(1);
-  const Http::LocalReplyOwnerObject local_reply_owner("filter");
-  const Network::UpstreamServerName upstream_server_name("example.com");
-  const Network::UpstreamSocketOptionsFilterState upstream_socket_options;
-  const Network::UpstreamSubjectAltNames upstream_sans({"example.com"});
-  const Network::DownstreamNetworkNamespace netns("/var/run/netns/test");
-  const Router::OriginalConnectPort connect_port(443);
-
-  const std::array<FilterStateIndex, 6> indices = {
-      FilterStateIndex::LocalReplyOwner,       FilterStateIndex::UpstreamServerName,
-      FilterStateIndex::UpstreamSocketOptions, FilterStateIndex::UpstreamSubjectAltNames,
-      FilterStateIndex::NetworkNamespace,      FilterStateIndex::OriginalConnectPort,
-  };
-  const std::array<const FilterState::Object*, 6> canonical_objects = {
-      &local_reply_owner, &upstream_server_name, &upstream_socket_options, &upstream_sans, &netns,
-      &connect_port,
-  };
-
-  EXPECT_FALSE(FilterState::isValidObjectForIndex(invalid_index, &local_reply_owner));
-  for (size_t i = 0; i < indices.size(); ++i) {
-    EXPECT_FALSE(FilterState::isValidObjectForIndex(indices[i], nullptr));
-    EXPECT_FALSE(FilterState::isValidObjectForIndex(indices[i], &wrong_type));
-    for (size_t j = 0; j < canonical_objects.size(); ++j) {
-      EXPECT_EQ(i == j, FilterState::isValidObjectForIndex(indices[i], canonical_objects[j]));
-    }
-  }
+  bool is_canonical = true;
+  EXPECT_EQ(nullptr, filterState().getIndexedDataReadOnlyCanonical(invalid_index, is_canonical));
+  EXPECT_FALSE(is_canonical);
+  is_canonical = true;
+  EXPECT_EQ(nullptr, filterState().getIndexedDataMutableCanonical(invalid_index, is_canonical));
+  EXPECT_FALSE(is_canonical);
 
   // Verify indexToName and nameToIndex match each canonical class's key definition.
   const std::array<std::pair<FilterStateIndex, absl::string_view>, 6> expected_keys = {{
@@ -1042,17 +1086,11 @@ TEST_F(FilterStateImplTest, IndexedFilterStateDualObjectBaseCanonicalization) {
         dual, static_cast<Network::UpstreamServerName*>(dual.get()));
     ASSERT_NE(via_other_base.get(), via_canonical_base.get());
 
-    // isValidObjectForIndex requires the pointer to already refer to T's Object base subobject.
-    EXPECT_FALSE(FilterState::isValidObjectForIndex(FilterStateIndex::UpstreamServerName,
-                                                    via_other_base.get()));
-    EXPECT_TRUE(FilterState::isValidObjectForIndex(FilterStateIndex::UpstreamServerName,
-                                                   via_canonical_base.get()));
-
-    // 1. Insert via string setData through the non-canonical Object base; FilterStateImpl must
-    // re-alias to UpstreamServerName's Object base so typed static_cast getters return the exact
-    // UpstreamServerName subobject.
+    // 1. Insert via string setData through the non-canonical Object base; the slot stays unmarked
+    // so typed getters fall back to dynamic_cast and cross-cast to UpstreamServerName.
     filterState().setData(key, via_other_base, FilterState::LifeSpan::FilterChain);
     EXPECT_TRUE(filterState().hasIndexedData(FilterStateIndex::UpstreamServerName));
+    EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
     const auto* ro_sni =
         filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>();
     ASSERT_EQ(expected_sni, ro_sni);
@@ -1075,13 +1113,26 @@ TEST_F(FilterStateImplTest, IndexedFilterStateDualObjectBaseCanonicalization) {
     resetFilterState();
     filterState().setIndexedData(FilterStateIndex::UpstreamServerName, via_other_base,
                                  FilterState::LifeSpan::FilterChain);
+    EXPECT_FALSE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
     const auto* legacy_ro_sni =
         filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>();
     ASSERT_EQ(expected_sni, legacy_ro_sni);
     EXPECT_EQ("dual.example.com", legacy_ro_sni->value());
     EXPECT_EQ(expected_prefix, filterState().getDataReadOnly<DualObjectPrefix>(key));
 
-    // Verify ownership is retained by the aliased shared_ptr inside FilterStateImpl.
+    // 3. Insert via compile-time setIndexedData<UpstreamServerName>; static conversion selects
+    // UpstreamServerName's own Object base and marks the slot canonical for static_cast lookup.
+    resetFilterState();
+    filterState().setIndexedData<FilterStateIndex::UpstreamServerName>(
+        dual, FilterState::LifeSpan::FilterChain);
+    EXPECT_TRUE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
+    ASSERT_EQ(expected_sni,
+              filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
+    ASSERT_EQ(expected_sni,
+              filterState().getIndexedDataMutable<FilterStateIndex::UpstreamServerName>());
+    EXPECT_EQ(expected_prefix, filterState().getDataReadOnly<DualObjectPrefix>(key));
+
+    // Verify ownership is retained by the stored shared_ptr inside FilterStateImpl.
     EXPECT_FALSE(destroyed);
   }
   EXPECT_FALSE(destroyed);
@@ -1089,9 +1140,79 @@ TEST_F(FilterStateImplTest, IndexedFilterStateDualObjectBaseCanonicalization) {
   EXPECT_TRUE(destroyed);
 }
 
+TEST_F(FilterStateImplTest, IndexedFilterStateReentrantDestructorOverwrite) {
+  class ReentrantUpstreamServerName : public Network::UpstreamServerName {
+  public:
+    ReentrantUpstreamServerName(absl::string_view name, FilterState& state,
+                                std::function<void(FilterState&)> on_destroy)
+        : Network::UpstreamServerName(name), state_(state), on_destroy_(std::move(on_destroy)) {}
+    ~ReentrantUpstreamServerName() override {
+      if (on_destroy_) {
+        on_destroy_(state_);
+      }
+    }
+
+  private:
+    FilterState& state_;
+    std::function<void(FilterState&)> on_destroy_;
+  };
+
+  // 1. Overwriting a canonical entry with a non-canonical entry must update is_canonical_ and
+  // stream_sharing_ before running the previous object's destructor.
+  bool observed_in_destructor = false;
+  filterState().setIndexedData<FilterStateIndex::UpstreamServerName>(
+      std::make_shared<ReentrantUpstreamServerName>(
+          "old.example.com", filterState(),
+          [&observed_in_destructor](FilterState& state) {
+            observed_in_destructor = true;
+            bool is_canonical = true;
+            const auto* obj = state.getIndexedDataReadOnlyCanonical(
+                FilterStateIndex::UpstreamServerName, is_canonical);
+            EXPECT_NE(nullptr, obj);
+            EXPECT_FALSE(is_canonical);
+            EXPECT_EQ(nullptr,
+                      state.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
+            ASSERT_NE(nullptr,
+                      state.getDataReadOnly<SimpleType>(Network::UpstreamServerName::key()));
+            EXPECT_EQ(
+                77,
+                state.getDataReadOnly<SimpleType>(Network::UpstreamServerName::key())->access());
+          }),
+      FilterState::LifeSpan::FilterChain,
+      StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+
+  filterState().setData(Network::UpstreamServerName::key(), std::make_shared<SimpleType>(77),
+                        FilterState::LifeSpan::FilterChain, StreamSharingMayImpactPooling::None);
+  EXPECT_TRUE(observed_in_destructor);
+  EXPECT_TRUE(filterState().objectsSharedWithUpstreamConnection()->empty());
+
+  // 2. A re-entrant write from the previous object's destructor must not be clobbered by stale
+  // metadata updates from the outer overwrite.
+  resetFilterState();
+  filterState().setIndexedData<FilterStateIndex::UpstreamServerName>(
+      std::make_shared<ReentrantUpstreamServerName>(
+          "first.example.com", filterState(),
+          [](FilterState& state) {
+            state.setIndexedData<FilterStateIndex::UpstreamServerName>(
+                std::make_shared<Network::UpstreamServerName>("from-destructor.example.com"),
+                FilterState::LifeSpan::FilterChain,
+                StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+          }),
+      FilterState::LifeSpan::FilterChain, StreamSharingMayImpactPooling::None);
+
+  filterState().setData(Network::UpstreamServerName::key(), std::make_shared<SimpleType>(12),
+                        FilterState::LifeSpan::FilterChain, StreamSharingMayImpactPooling::None);
+  EXPECT_TRUE(isCanonicalReadOnly(filterState(), FilterStateIndex::UpstreamServerName));
+  ASSERT_NE(nullptr, filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
+  EXPECT_EQ("from-destructor.example.com",
+            filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>()->value());
+  EXPECT_EQ(1u, filterState().objectsSharedWithUpstreamConnection()->size());
+}
+
 TEST_F(FilterStateImplTest, MinimalFilterStateSubclassCompatibility) {
   // Verifies external FilterState subclasses do not need to override setIndexedDataGeneric or
-  // getIndexedData*AnyType, and that default implementations delegate cleanly.
+  // getIndexedData*Canonical, and that default implementations safely fall back to dynamic_cast
+  // for both canonical and non-canonical objects.
   class MinimalFilterState : public FilterState {
   public:
     explicit MinimalFilterState(FilterStateSharedPtr inner) : inner_(std::move(inner)) {}
@@ -1147,18 +1268,30 @@ TEST_F(FilterStateImplTest, MinimalFilterStateSubclassCompatibility) {
 
   fs.setIndexedData<FilterStateIndex::OriginalConnectPort>(
       std::make_shared<Router::OriginalConnectPort>(8443), FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(isCanonicalReadOnly(fs, FilterStateIndex::OriginalConnectPort));
+  EXPECT_FALSE(isCanonicalMutable(fs, FilterStateIndex::OriginalConnectPort));
   ASSERT_NE(nullptr, fs.getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
   EXPECT_EQ(8443u, fs.getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>()->value());
+  ASSERT_NE(nullptr, fs.getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>());
+  EXPECT_EQ(8443u, fs.getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>()->value());
   ASSERT_NE(nullptr, fs.getIndexedDataReadOnly<Router::OriginalConnectPort>(
                          FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(8443u, fs.getIndexedDataReadOnly<Router::OriginalConnectPort>(
                          FilterStateIndex::OriginalConnectPort)
                        ->value());
-  ASSERT_NE(nullptr, fs.getIndexedDataMutable<Router::OriginalConnectPort>(
-                         FilterStateIndex::OriginalConnectPort));
-  EXPECT_EQ(8443u, fs.getIndexedDataMutable<Router::OriginalConnectPort>(
-                         FilterStateIndex::OriginalConnectPort)
-                       ->value());
+
+  // Non-canonical writes through MinimalFilterState must safely return nullptr from typed getters
+  // while remaining readable through runtime-indexed and by-name getters.
+  fs.setData(Router::OriginalConnectPort::key(), std::make_shared<SimpleType>(55),
+             FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(nullptr, fs.getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>());
+  EXPECT_EQ(nullptr, fs.getIndexedDataMutable<FilterStateIndex::OriginalConnectPort>());
+  ASSERT_NE(nullptr, fs.getIndexedDataReadOnly<SimpleType>(FilterStateIndex::OriginalConnectPort));
+  EXPECT_EQ(55,
+            fs.getIndexedDataReadOnly<SimpleType>(FilterStateIndex::OriginalConnectPort)->access());
+  ASSERT_NE(nullptr, fs.getIndexedDataMutable<SimpleType>(FilterStateIndex::OriginalConnectPort));
+  EXPECT_EQ(55,
+            fs.getIndexedDataMutable<SimpleType>(FilterStateIndex::OriginalConnectPort)->access());
 }
 
 } // namespace StreamInfo

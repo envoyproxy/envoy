@@ -312,16 +312,9 @@ public:
   static std::optional<FilterStateIndex> nameToIndex(absl::string_view name);
 
   /**
-   * @return whether data is non-null, index is valid, and data points directly to the
-   * FilterState::Object base subobject of the canonical type bound to index (so static_cast to the
-   * bound type is valid without cross-cast adjustment).
-   */
-  static bool isValidObjectForIndex(FilterStateIndex index, const Object* data);
-
-  /**
-   * Stores a canonical IndexedFilterStateType<Index> object under Index.
-   * Non-canonical types are rejected at compile time so indexed lookups can safely downcast via
-   * static_cast. Passing nullptr is a no-op.
+   * Stores a canonical IndexedFilterStateType<Index> object under Index, marking the slot
+   * canonical so typed indexed getters can safely downcast via static_cast.
+   * Passing nullptr stores a null entry, matching setData() behavior.
    *
    * Note that it is an error to call setIndexedData() twice on the same index with different
    * life_span.
@@ -336,37 +329,50 @@ public:
 
   /**
    * @return a const pointer to the canonical IndexedFilterStateType<Index> object, or nullptr if
-   * the key is unset or holds a non-canonical Object type (in which case hasIndexedData(Index) may
-   * still be true; use getDataReadOnly<T>() to read non-canonical types). Casts via static_cast
-   * relying on the getIndexedDataReadOnlyGeneric() contract.
+   * the key is unset, null, or holds an incompatible Object type. Downcasts via static_cast when
+   * the slot was written through compile-time setIndexedData<Index>(), and falls back to
+   * dynamic_cast for unmarked slots (e.g., objects written via setData() or legacy
+   * setIndexedData()).
    */
   template <FilterStateIndex Index>
   const IndexedFilterStateType<Index>* getIndexedDataReadOnly() const {
-    const Object* data = getIndexedDataReadOnlyGeneric(Index);
-    ASSERT(data == nullptr ||
-           static_cast<const Object*>(dynamic_cast<const IndexedFilterStateType<Index>*>(data)) ==
-               data);
-    return static_cast<const IndexedFilterStateType<Index>*>(data);
+    bool is_canonical = false;
+    const Object* object = getIndexedDataReadOnlyCanonical(Index, is_canonical);
+    if (object == nullptr) {
+      return nullptr;
+    }
+    if (is_canonical) {
+      SLOW_ASSERT(static_cast<const Object*>(
+                      dynamic_cast<const IndexedFilterStateType<Index>*>(object)) == object);
+      return static_cast<const IndexedFilterStateType<Index>*>(object);
+    }
+    return dynamic_cast<const IndexedFilterStateType<Index>*>(object);
   }
 
   /**
-   * Implementations must return either nullptr or an Object* satisfying
-   * isValidObjectForIndex(index, ptr) (pointing directly to the bound type's own Object base
-   * subobject) so that getIndexedDataReadOnly<Index>() can safely static_cast the result.
-   * Non-canonical objects stored under index must not be returned here.
+   * @return a const pointer to any Object stored under index (canonical or non-canonical), or
+   * nullptr if unset or null.
    */
   virtual const Object* getIndexedDataReadOnlyGeneric(FilterStateIndex index) const PURE;
 
   /**
    * @return a mutable pointer to the canonical IndexedFilterStateType<Index> object, or nullptr if
-   * the key is unset or holds a non-canonical Object type. Casts via static_cast relying on the
-   * getIndexedDataMutableGeneric() contract.
+   * the key is unset, null, or holds an incompatible Object type. Downcasts via static_cast when
+   * the slot was written through compile-time setIndexedData<Index>(), and falls back to
+   * dynamic_cast for unmarked slots.
    */
   template <FilterStateIndex Index> IndexedFilterStateType<Index>* getIndexedDataMutable() {
-    Object* data = getIndexedDataMutableGeneric(Index);
-    ASSERT(data == nullptr ||
-           static_cast<const Object*>(dynamic_cast<IndexedFilterStateType<Index>*>(data)) == data);
-    return static_cast<IndexedFilterStateType<Index>*>(data);
+    bool is_canonical = false;
+    Object* object = getIndexedDataMutableCanonical(Index, is_canonical);
+    if (object == nullptr) {
+      return nullptr;
+    }
+    if (is_canonical) {
+      SLOW_ASSERT(static_cast<const Object*>(
+                      dynamic_cast<IndexedFilterStateType<Index>*>(object)) == object);
+      return static_cast<IndexedFilterStateType<Index>*>(object);
+    }
+    return dynamic_cast<IndexedFilterStateType<Index>*>(object);
   }
 
   // Legacy runtime-indexed overloads retained for downstream migration compatibility; prefer the
@@ -377,48 +383,54 @@ public:
       StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) PURE;
 
   template <typename T> const T* getIndexedDataReadOnly(FilterStateIndex index) const {
-    return dynamic_cast<const T*>(getIndexedDataReadOnlyAnyType(index));
+    return dynamic_cast<const T*>(getIndexedDataReadOnlyGeneric(index));
   }
 
   template <typename T> T* getIndexedDataMutable(FilterStateIndex index) {
-    return dynamic_cast<T*>(getIndexedDataSharedMutableAnyType(index).get());
+    return dynamic_cast<T*>(getIndexedDataMutableGeneric(index));
   }
 
   /**
-   * Implementations must return either nullptr or an Object* satisfying
-   * isValidObjectForIndex(index, ptr) so that getIndexedDataMutable<Index>() can safely
-   * static_cast the result. Non-canonical objects stored under index must not be returned here.
+   * @return a mutable pointer to any Object stored under index (canonical or non-canonical), or
+   * nullptr if unset or null.
    */
   virtual Object* getIndexedDataMutableGeneric(FilterStateIndex index) PURE;
 
   /**
-   * Same canonical-object contract as getIndexedDataMutableGeneric(), returning a shared_ptr.
+   * @return a shared pointer to any Object stored under index (canonical or non-canonical), or
+   * nullptr if unset or null.
    */
   virtual std::shared_ptr<Object> getIndexedDataSharedMutableGeneric(FilterStateIndex index) PURE;
 
   /**
-   * @return whether data of any Object type (canonical or non-canonical) exists under index,
-   * matching hasDataWithName(indexToName(index)).
+   * @return whether an entry of any Object type (including nullptr, matching setData()) exists
+   * under index, matching hasDataWithName(indexToName(index)).
    */
   virtual bool hasIndexedData(FilterStateIndex index) const PURE;
 
   /**
-   * Single-walk lookups returning any Object (canonical or non-canonical) stored under index,
-   * used by getData*Generic(), legacy runtime-indexed getters, and generic callers that accept
-   * arbitrary FilterState::Object types under a well-known key.
+   * Returns the stored Object* at index and sets is_canonical to true only if the slot was written
+   * via compile-time setIndexedData<Index>() (guaranteeing the returned pointer points directly to
+   * IndexedFilterStateType<index>'s own FilterState::Object base subobject).
+   * Defaults to setting is_canonical = false and delegating to getIndexedData*Generic(index) so
+   * external subclasses and mocks safely fall back to dynamic_cast without needing to override.
    */
-  virtual const Object* getIndexedDataReadOnlyAnyType(FilterStateIndex index) const {
+  virtual const Object* getIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                        bool& is_canonical) const {
+    is_canonical = false;
     return getIndexedDataReadOnlyGeneric(index);
   }
-  virtual std::shared_ptr<Object> getIndexedDataSharedMutableAnyType(FilterStateIndex index) {
-    return getIndexedDataSharedMutableGeneric(index);
+  virtual Object* getIndexedDataMutableCanonical(FilterStateIndex index, bool& is_canonical) {
+    is_canonical = false;
+    return getIndexedDataMutableGeneric(index);
   }
 
 protected:
   friend class FilterStateImpl;
 
   /**
-   * Stores an object already validated to satisfy isValidObjectForIndex(index, data.get()).
+   * Stores an object already converted to the canonical IndexedFilterStateType<Index>'s own
+   * FilterState::Object base subobject by compile-time setIndexedData<Index>().
    * Defaults to setIndexedData() so external subclasses and mocks do not need to override it.
    */
   virtual void setIndexedDataGeneric(

@@ -133,13 +133,13 @@ TEST_F(ExecutionContextTest, TypedIndexedFilterState) {
       ->setIndexedData<StreamInfo::FilterStateIndex::ConnectionExecutionContext>(
           context_, StreamInfo::FilterState::LifeSpan::Connection);
 
-  const NonExecutionContextObject wrong_object;
-  EXPECT_TRUE(StreamInfo::FilterState::isValidObjectForIndex(
-      StreamInfo::FilterStateIndex::ConnectionExecutionContext, context_.get()));
-  EXPECT_FALSE(StreamInfo::FilterState::isValidObjectForIndex(
-      StreamInfo::FilterStateIndex::ConnectionExecutionContext, &wrong_object));
   EXPECT_TRUE(stream_info_.filter_state_->hasIndexedData(
       StreamInfo::FilterStateIndex::ConnectionExecutionContext));
+  bool is_canonical = false;
+  const auto* canonical_object = stream_info_.filter_state_->getIndexedDataReadOnlyCanonical(
+      StreamInfo::FilterStateIndex::ConnectionExecutionContext, is_canonical);
+  EXPECT_EQ(context_.get(), canonical_object);
+  EXPECT_TRUE(is_canonical);
   EXPECT_EQ(ExecutionContext::fromStreamInfo(OptRef<const StreamInfo::StreamInfo>(stream_info_)),
             context_.get());
 
@@ -191,6 +191,11 @@ TEST_F(ExecutionContextTest, DualObjectBaseCanonicalization) {
   stream_info_.filter_state_->setData(kConnectionExecutionContextFilterStateName, via_other_base,
                                       StreamInfo::FilterState::LifeSpan::Connection);
 
+  // By-name write leaves the slot unmarked so typed lookup safely falls back to dynamic_cast.
+  bool is_canonical = true;
+  EXPECT_NE(nullptr, stream_info_.filter_state_->getIndexedDataReadOnlyCanonical(
+                         StreamInfo::FilterStateIndex::ConnectionExecutionContext, is_canonical));
+  EXPECT_FALSE(is_canonical);
   EXPECT_EQ(static_cast<ExecutionContext*>(dual.get()),
             ExecutionContext::fromStreamInfo(OptRef<const StreamInfo::StreamInfo>(stream_info_)));
   EXPECT_EQ(7, stream_info_.filter_state_
@@ -204,6 +209,17 @@ TEST_F(ExecutionContextTest, DualObjectBaseCanonicalization) {
     EXPECT_EQ(1, dual->activationGenerations());
   }
   EXPECT_EQ(0, dual->activationDepth());
+
+  // Compile-time setIndexedData converts to ExecutionContext's own Object base and marks canonical.
+  stream_info_.filter_state_
+      ->setIndexedData<StreamInfo::FilterStateIndex::ConnectionExecutionContext>(
+          dual, StreamInfo::FilterState::LifeSpan::Connection);
+  is_canonical = false;
+  EXPECT_NE(nullptr, stream_info_.filter_state_->getIndexedDataReadOnlyCanonical(
+                         StreamInfo::FilterStateIndex::ConnectionExecutionContext, is_canonical));
+  EXPECT_TRUE(is_canonical);
+  EXPECT_EQ(static_cast<ExecutionContext*>(dual.get()),
+            ExecutionContext::fromStreamInfo(OptRef<const StreamInfo::StreamInfo>(stream_info_)));
 }
 
 TEST_F(ExecutionContextTest, NullContext) {

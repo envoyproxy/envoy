@@ -54,8 +54,9 @@ public:
   Object* getIndexedDataMutableGeneric(FilterStateIndex index) override;
   std::shared_ptr<Object> getIndexedDataSharedMutableGeneric(FilterStateIndex index) override;
   bool hasIndexedData(FilterStateIndex index) const override;
-  const Object* getIndexedDataReadOnlyAnyType(FilterStateIndex index) const override;
-  std::shared_ptr<Object> getIndexedDataSharedMutableAnyType(FilterStateIndex index) override;
+  const Object* getIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                bool& is_canonical) const override;
+  Object* getIndexedDataMutableCanonical(FilterStateIndex index, bool& is_canonical) override;
 
   FilterState::LifeSpan lifeSpan() const override { return life_span_; }
   FilterStateSharedPtr parent() const override { return parent_; }
@@ -70,7 +71,7 @@ private:
   // This only checks the local data_storage_ for data_name existence.
   bool hasDataWithNameInternally(absl::string_view data_name) const;
   void maybeCreateParent(FilterStateSharedPtr ancestor);
-  void storeIndexedData(FilterStateIndex index, std::shared_ptr<Object> data, bool is_canonical,
+  void storeIndexedData(FilterStateIndex index, std::shared_ptr<Object>&& data, bool is_canonical,
                         FilterState::LifeSpan life_span,
                         StreamSharingMayImpactPooling stream_sharing);
 
