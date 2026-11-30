@@ -122,6 +122,12 @@ public:
     upstream_locality_.set_zone("to_az");
     context_.server_factory_context_.cluster_manager_.initializeThreadLocalClusters(
         {"fake_cluster"});
+    // The router also reports LocalOriginRequestComplete when a response ends. Allow any call by
+    // default, expectations set later in a test take precedence.
+    EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
+                    .host_->outlier_detector_,
+                putResult(_, _))
+        .Times(testing::AnyNumber());
     ON_CALL(
         *context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_.host_,
         address())
@@ -236,7 +242,7 @@ public:
     router_->retry_state_->expectResetRetry();
     EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_
                     .host_->outlier_detector_,
-                putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+                putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
     per_try_timeout_->invokeCallback();
 
     // We expect this reset to kick off a new request.
@@ -249,7 +255,7 @@ public:
           response_decoder = &decoder;
           EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_
                           .conn_pool_.host_->outlier_detector_,
-                      putResult(Upstream::Outlier::Result::LocalOriginStreamReady, _));
+                      putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, _));
           EXPECT_CALL(encoder2.stream_, connectionInfoProvider())
               .WillRepeatedly(ReturnRef(connection_info2_));
           callbacks.onPoolReady(encoder2,

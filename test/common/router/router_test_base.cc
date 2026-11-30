@@ -32,6 +32,11 @@ RouterTestBase::RouterTestBase(bool start_child_span, bool suppress_envoy_header
   router_->setDecoderFilterCallbacks(callbacks_);
   upstream_locality_.set_zone("to_az");
   cm_.initializeThreadLocalClusters({"fake_cluster"});
+  // The router also reports LocalOriginRequestComplete when a response ends. Most tests set
+  // strict putResult expectations for something else, so allow any call by default. Expectations
+  // set later in a test take precedence.
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_, putResult(_, _))
+      .Times(testing::AnyNumber());
   ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, address())
       .WillByDefault(Return(host_address_));
   ON_CALL(*cm_.thread_local_cluster_.conn_pool_.host_, locality())
