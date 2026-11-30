@@ -65,8 +65,8 @@ DynamicModuleHeaderFormatterConfig::~DynamicModuleHeaderFormatterConfig() {
 Envoy::Http::StatefulHeaderKeyFormatterPtr DynamicModuleHeaderFormatterConfig::create() {
   auto formatter = std::make_unique<DynamicModuleHeaderFormatter>(shared_from_this());
   if (!formatter->initializeInModuleFormatter()) {
-    // This runs once per HTTP/1 message, so a module that always declines would otherwise log on
-    // every request.
+    // This runs once per HTTP/1 message and connection, so a module that always declines would
+    // otherwise log on every request.
     ENVOY_LOG_EVERY_POW_2(warn, "Dynamic module header formatter declined to create a formatter; "
                                 "falling back to the default header casing");
     return nullptr;

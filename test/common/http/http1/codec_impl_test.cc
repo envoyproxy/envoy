@@ -31,6 +31,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
@@ -156,9 +157,48 @@ private:
 };
 } // namespace
 
+namespace {
+
+// A stateful formatter that upper-cases every key it formats and never remembers any, so it
+// stands in for a configured formatter that never saw the headers being encoded.
+class UpperCaseStatefulFormatter : public StatefulHeaderKeyFormatter {
+public:
+  std::string format(absl::string_view key) const override { return absl::AsciiStrToUpper(key); }
+  void processKey(absl::string_view) override {}
+  void setReasonPhrase(absl::string_view) override {}
+  absl::string_view getReasonPhrase() const override { return {}; }
+};
+
+// A stateful formatter attached to a header map, distinguishable from the codec's fallback.
+class ProperCaseStatefulFormatter : public StatefulHeaderKeyFormatter {
+public:
+  std::string format(absl::string_view key) const override { return proper_case_.format(key); }
+  void processKey(absl::string_view) override {}
+  void setReasonPhrase(absl::string_view) override {}
+  absl::string_view getReasonPhrase() const override { return {}; }
+
+private:
+  const Http1::ProperCaseHeaderKeyFormatter proper_case_;
+};
+
+class UpperCaseStatefulFormatterFactory : public StatefulHeaderKeyFormatterFactory {
+public:
+  StatefulHeaderKeyFormatterPtr create() override {
+    return std::make_unique<UpperCaseStatefulFormatter>();
+  }
+};
+
+} // namespace
+
 class Http1CodecTestBase : public ::testing::Test {
 protected:
   Http1CodecTestBase() = default;
+
+  void useStatefulFormatter() {
+    codec_settings_.header_key_format_ = Http1Settings::HeaderKeyFormat::StatefulFormatter;
+    codec_settings_.stateful_header_key_formatter_ =
+        std::make_shared<UpperCaseStatefulFormatterFactory>();
+  }
 
   Http::Http1::CodecStats& http1CodecStats() {
     return Http::Http1::CodecStats::atomicGet(http1_codec_stats_, *store_.rootScope());
@@ -1839,6 +1879,88 @@ TEST_F(Http1ServerConnectionImplTest, HeaderOnlyResponseTrainProperHeaders) {
             output);
 }
 
+// A response header map built by Envoy carries no formatter. With a stateful formatter
+// configured on the codec, the codec's own instance formats it.
+TEST_F(Http1ServerConnectionImplTest, HeaderOnlyResponseStatefulFormatterFallback) {
+  useStatefulFormatter();
+  initialize();
+
+  NiceMock<MockRequestDecoder> decoder;
+  Http::ResponseEncoder* response_encoder = nullptr;
+  EXPECT_CALL(callbacks_, newStream(_, _))
+      .WillOnce([&](ResponseEncoder& encoder, bool) -> RequestDecoder& {
+        response_encoder = &encoder;
+        return decoder;
+      });
+
+  Buffer::OwnedImpl buffer("GET / HTTP/1.1\r\n\r\n");
+  auto status = codec_->dispatch(buffer);
+  EXPECT_OK(status);
+  EXPECT_EQ(0U, buffer.length());
+
+  std::string output;
+  ON_CALL(connection_, write(_, _)).WillByDefault(AddBufferToString(&output));
+
+  TestResponseHeaderMapImpl headers{{":status", "200"}, {"some-header", "foo"}};
+  response_encoder->encodeHeaders(headers, true);
+  EXPECT_EQ("HTTP/1.1 200 OK\r\nSOME-HEADER: foo\r\nCONTENT-LENGTH: 0\r\n\r\n", output);
+}
+
+// A header map that has its own formatter keeps using it.
+TEST_F(Http1ServerConnectionImplTest, HeaderOnlyResponseStatefulFormatterOnMapWins) {
+  useStatefulFormatter();
+  initialize();
+
+  NiceMock<MockRequestDecoder> decoder;
+  Http::ResponseEncoder* response_encoder = nullptr;
+  EXPECT_CALL(callbacks_, newStream(_, _))
+      .WillOnce([&](ResponseEncoder& encoder, bool) -> RequestDecoder& {
+        response_encoder = &encoder;
+        return decoder;
+      });
+
+  Buffer::OwnedImpl buffer("GET / HTTP/1.1\r\n\r\n");
+  auto status = codec_->dispatch(buffer);
+  EXPECT_OK(status);
+
+  std::string output;
+  ON_CALL(connection_, write(_, _)).WillByDefault(AddBufferToString(&output));
+
+  auto headers = ResponseHeaderMapImpl::create();
+  headers->setFormatter(std::make_unique<ProperCaseStatefulFormatter>());
+  headers->setStatus(200);
+  headers->addCopy(LowerCaseString("some-header"), "foo");
+  response_encoder->encodeHeaders(*headers, true);
+  EXPECT_EQ("HTTP/1.1 200 OK\r\nSome-Header: foo\r\nContent-Length: 0\r\n\r\n", output);
+}
+
+TEST_F(Http1ServerConnectionImplTest, HeaderOnlyResponseStatefulFormatterFallbackDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http1_stateful_formatter_on_generated_headers", "false"}});
+  useStatefulFormatter();
+  initialize();
+
+  NiceMock<MockRequestDecoder> decoder;
+  Http::ResponseEncoder* response_encoder = nullptr;
+  EXPECT_CALL(callbacks_, newStream(_, _))
+      .WillOnce([&](ResponseEncoder& encoder, bool) -> RequestDecoder& {
+        response_encoder = &encoder;
+        return decoder;
+      });
+
+  Buffer::OwnedImpl buffer("GET / HTTP/1.1\r\n\r\n");
+  auto status = codec_->dispatch(buffer);
+  EXPECT_OK(status);
+
+  std::string output;
+  ON_CALL(connection_, write(_, _)).WillByDefault(AddBufferToString(&output));
+
+  TestResponseHeaderMapImpl headers{{":status", "200"}, {"some-header", "foo"}};
+  response_encoder->encodeHeaders(headers, true);
+  EXPECT_EQ("HTTP/1.1 200 OK\r\nsome-header: foo\r\ncontent-length: 0\r\n\r\n", output);
+}
+
 TEST_F(Http1ServerConnectionImplTest, 304ResponseTransferEncodingNotAddedWhenContentLengthPresent) {
   initialize();
 
@@ -2767,6 +2889,23 @@ TEST_F(Http1ClientConnectionImplTest, SimpleGetWithHeaderCasing) {
   EXPECT_GT(request_encoder.getStream().bytesMeter()->headerBytesSent(), 0);
   EXPECT_GE(request_encoder.getStream().bytesMeter()->decompressedHeaderBytesSent(),
             request_encoder.getStream().bytesMeter()->headerBytesSent());
+}
+
+// A request that arrived over HTTP/2 carries no formatter; the codec's stateful instance
+// formats it the same way it formats any header it has no original casing for.
+TEST_F(Http1ClientConnectionImplTest, SimpleGetStatefulFormatterFallback) {
+  useStatefulFormatter();
+  initialize();
+
+  MockResponseDecoder response_decoder;
+  Http::RequestEncoder& request_encoder = codec_->newStream(response_decoder);
+
+  std::string output;
+  ON_CALL(connection_, write(_, _)).WillByDefault(AddBufferToString(&output));
+
+  TestRequestHeaderMapImpl headers{{":method", "GET"}, {":path", "/"}, {"my-custom-header", "hey"}};
+  EXPECT_OK(request_encoder.encodeHeaders(headers, true));
+  EXPECT_EQ("GET / HTTP/1.1\r\nMY-CUSTOM-HEADER: hey\r\n\r\n", output);
 }
 
 TEST_F(Http1ClientConnectionImplTest, FullyQualifiedGet) {

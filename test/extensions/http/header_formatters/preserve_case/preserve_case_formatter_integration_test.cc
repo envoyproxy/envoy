@@ -180,5 +180,36 @@ TEST_P(PreserveCaseIntegrationTest, EndToEnd) {
   tcp_client->close();
 }
 
+// A direct response is built by Envoy and never passed through a decoder, so the formatter
+// configured on the connection manager is the only thing that can set its header case.
+TEST_P(PreserveCaseIntegrationTest, DirectResponse) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+        route->clear_route();
+        route->mutable_direct_response()->set_status(200);
+        route->mutable_direct_response()->mutable_body()->set_inline_string("hello");
+      });
+  initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\n\r\n", false));
+
+  switch (GetParam().formatter_type_on_envoy_headers) {
+  case envoy::extensions::http::header_formatters::preserve_case::v3::PreserveCaseFormatterConfig::
+      PROPER_CASE:
+    tcp_client->waitForData("Content-Type: text/plain", false);
+    tcp_client->waitForData("Content-Length: 5", false);
+    break;
+  default:
+    tcp_client->waitForData("content-type: text/plain", false);
+    tcp_client->waitForData("content-length: 5", false);
+    break;
+  }
+
+  tcp_client->close();
+}
+
 } // namespace
 } // namespace Envoy

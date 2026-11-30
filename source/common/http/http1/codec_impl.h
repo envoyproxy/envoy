@@ -257,6 +257,7 @@ public:
   CodecStats& stats() { return stats_; }
   bool enableTrailers() const { return codec_settings_.enable_trailers_; }
   virtual bool sendFullyQualifiedUrl() const { return codec_settings_.send_fully_qualified_url_; }
+  // Formatter used for header maps that do not carry their own formatter.
   HeaderKeyFormatterOptConstRef formatter() const {
     return makeOptRefFromPtr(encode_only_header_key_formatter_.get());
   }
@@ -308,6 +309,8 @@ protected:
   Buffer::Instance* current_dispatching_buffer_{};
   Buffer::Instance* output_buffer_ = nullptr; // Not owned
   Http::Code error_code_{Http::Code::BadRequest};
+  // Formats keys on encode when the header map has no formatter of its own: the stateless proper
+  // case formatter, or a stateful formatter instance that never processed any decoded keys.
   const HeaderKeyFormatterConstPtr encode_only_header_key_formatter_;
   HeaderString current_header_field_;
   HeaderString current_header_value_;
