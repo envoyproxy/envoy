@@ -1087,9 +1087,9 @@ case $CI_TARGET in
         # Compress the debug sections of the released binaries (lld, with the link's cores): the
         # debug binaries, and the debug images built from them, are several times smaller, and
         # quicker to package, upload and push. Only the release links change (not the tests', above).
-        # With zlib, which the debug images' gdb (12, Ubuntu 22.04) reads; it reads zstd only from 13.
-        # TODO(phlax): zstd (smaller, and ~3x faster to compress) once the images are based on
-        # Ubuntu 24.04 (gdb 15), along with the `.dwp`s (distribution/BUILD); see #49222.
+        # With zlib.
+        # TODO(phlax): zstd (smaller, and ~3x faster to compress), which the debug images' gdb
+        # (15, Ubuntu 24.04) reads, along with the `.dwp`s (distribution/BUILD).
         BAZEL_RELEASE_OPTIONS+=("--linkopt=-Wl,--compress-debug-sections=zlib")
 
         RELEASE_IMAGES=(

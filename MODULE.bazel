@@ -653,8 +653,8 @@ oci.pull(
 )
 oci.pull(
     name = "ubuntu_base",
-    # tag: 22.04
-    digest = "sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11",
+    # tag: 24.04
+    digest = "sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b",
     image = "mirror.gcr.io/library/ubuntu",
     platforms = [
         "linux/amd64",
@@ -681,15 +681,15 @@ apt.sources_list(
     ],
     components = ["main"],
     suites = [
-        "jammy",
-        "jammy-security",
-        "jammy-updates",
+        "noble",
+        "noble-security",
+        "noble-updates",
     ],
     types = ["deb"],
     uris = ["https://snapshot.ubuntu.com/ubuntu/20261113T000000Z"],
 )
 apt.install(
-    dependency_set = "ubuntu_jammy",
+    dependency_set = "ubuntu_noble",
     include_transitive = False,
     packages = [
         "ca-certificates",
@@ -697,9 +697,9 @@ apt.install(
         "tzdata",
     ],
     suites = [
-        "jammy",
-        "jammy-security",
-        "jammy-updates",
+        "noble",
+        "noble-security",
+        "noble-updates",
     ],
 )
-use_repo(apt, "ubuntu_jammy")
+use_repo(apt, "ubuntu_noble")
