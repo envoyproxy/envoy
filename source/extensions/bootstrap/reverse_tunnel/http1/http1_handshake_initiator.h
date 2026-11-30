@@ -147,7 +147,7 @@ public:
 
   std::chrono::milliseconds handshakeTimeout() const override { return handshake_timeout_; }
 
-  const Http1InitiatorFraming& framing() const { return *framing_; }
+  const Http1InitiatorFraming& framingForTest() const { return *framing_; }
 
 private:
   const Http1InitiatorFramingConstSharedPtr framing_;
@@ -170,7 +170,7 @@ public:
   std::string category() const override { return "envoy.reverse_tunnel.initiator_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.initiator_handshake.http1"; }
 
-  absl::StatusOr<InitiatorHandshakeConfiguratorSharedPtr>
+  absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::ServerFactoryContext& context) override;
 };

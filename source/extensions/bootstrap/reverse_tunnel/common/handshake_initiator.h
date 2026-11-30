@@ -238,7 +238,7 @@ public:
   }
 };
 
-using InitiatorHandshakeConfiguratorSharedPtr =
+using InitiatorHandshakeConfiguratorConstSharedPtr =
     std::shared_ptr<const InitiatorHandshakeConfigurator>;
 
 /**
@@ -252,7 +252,7 @@ public:
 
   // Creates a configurator from the extension's typed config. Called once per socket interface
   // config, on the main thread, at configuration load.
-  virtual absl::StatusOr<InitiatorHandshakeConfiguratorSharedPtr>
+  virtual absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::ServerFactoryContext& context) PURE;
 };

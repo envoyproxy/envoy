@@ -206,10 +206,12 @@ public:
   }
 
 private:
-  // Resolves the ``custom_handshake`` extension into a configurator. Throws on an unknown or
-  // invalid extension.
-  InitiatorHandshakeConfiguratorSharedPtr createCustomHandshakeConfigurator(
-      const envoy::config::core::v3::TypedExtensionConfig& custom_handshake);
+  // Resolves the ``custom_handshake`` extension into a configurator. Throws on an unknown
+  // extension; returns an error when ``http_handshake`` is also set or the extension rejects its
+  // config.
+  absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr> createCustomHandshakeConfigurator(
+      const envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+          DownstreamReverseConnectionSocketInterface& config);
 
   Server::Configuration::ServerFactoryContext& context_;
   // Captured in onServerInitialized() to reach hotRestart(); not owned. Null until then.

@@ -76,7 +76,7 @@ ReverseTunnelInitiatorExtension::ReverseTunnelInitiatorExtension(
       config, maintain_interval, ReverseConnectionUtility::kDefaultMaintainIntervalMs);
   if (config.has_custom_handshake()) {
     // A custom handshake owns its framing; the response deadline comes from its configurator.
-    handshake_configurator_ = createCustomHandshakeConfigurator(config.custom_handshake());
+    handshake_configurator_ = returnOrThrow(createCustomHandshakeConfigurator(config));
     handshake_timeout_ms_ = handshake_configurator_->handshakeTimeout().count();
   } else {
     // Deadline for receiving the handshake response. Defaults to 15s.
@@ -114,14 +114,19 @@ ReverseTunnelInitiatorExtension::ReverseTunnelInitiatorExtension(
             stat_prefix_, access_logs_.size());
 }
 
-InitiatorHandshakeConfiguratorSharedPtr
+absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
 ReverseTunnelInitiatorExtension::createCustomHandshakeConfigurator(
-    const envoy::config::core::v3::TypedExtensionConfig& custom_handshake) {
-  auto& factory = Config::Utility::getAndCheckFactoryByName<InitiatorHandshakeConfiguratorFactory>(
-      custom_handshake.name());
+    const envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+        DownstreamReverseConnectionSocketInterface& config) {
+  if (config.has_http_handshake()) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: custom_handshake cannot be set together with http_handshake");
+  }
+  auto& factory = Config::Utility::getAndCheckFactory<InitiatorHandshakeConfiguratorFactory>(
+      config.custom_handshake());
   auto typed_config = Config::Utility::translateAnyToFactoryConfig(
-      custom_handshake.typed_config(), context_.messageValidationVisitor(), factory);
-  return returnOrThrow(factory.createConfigurator(*typed_config, context_));
+      config.custom_handshake().typed_config(), context_.messageValidationVisitor(), factory);
+  return factory.createConfigurator(*typed_config, context_);
 }
 
 void ReverseTunnelInitiatorExtension::emitAccessLog(

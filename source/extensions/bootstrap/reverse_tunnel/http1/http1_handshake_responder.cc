@@ -92,7 +92,7 @@ Http1HandshakeResponderConfigurator::createHandshake(ResponderHandshakeCallbacks
   return std::make_unique<Http1HandshakeResponder>(callbacks, codec_stats_, spec_);
 }
 
-absl::StatusOr<ResponderHandshakeConfiguratorSharedPtr>
+absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>
 Http1ResponderHandshakeConfiguratorFactory::createConfigurator(
     const Protobuf::Message& config, Server::Configuration::FactoryContext& context) {
   const auto& http1_config = MessageUtil::downcastAndValidate<

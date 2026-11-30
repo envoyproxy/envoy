@@ -1,4 +1,4 @@
-Added a ``handshake_type`` oneof to the reverse tunnel initiator
+Added a ``custom_handshake`` field to the reverse tunnel initiator
 (``DownstreamReverseConnectionSocketInterface``) and responder (``ReverseTunnel`` filter)
 configurations, so the reverse tunnel handshake can be provided by an extension registered under
 the ``envoy.reverse_tunnel.initiator_handshake`` or ``envoy.reverse_tunnel.responder_handshake``

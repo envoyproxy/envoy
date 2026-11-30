@@ -96,9 +96,9 @@ message Validation {
   string dynamic_metadata_namespace = 4 [(validate.rules).string = {max_len: 255}];
 }
 
-// Explicit HTTP/1.1 handshake configuration. When set, these fields replace the
-// top-level ``request_path``, ``request_method``, and ``use_http_upgrade`` fields; setting both
-// forms together is rejected at configuration load.
+// Typed config of the ``envoy.reverse_tunnel.responder_handshake.http1`` extension. The fields
+// mean the same as the top-level ``request_path``, ``request_method``, and ``use_http_upgrade``
+// fields of ``ReverseTunnel``.
 message HttpHandshakeConfig {
   // HTTP path to match for reverse tunnel requests.
   // If not specified, defaults to ``/reverse_connections/request``.
@@ -119,7 +119,7 @@ message HttpHandshakeConfig {
 // Configuration for the reverse tunnel network filter.
 // This filter handles reverse tunnel connection acceptance and rejection by processing
 // HTTP requests where required identification values are provided via HTTP headers.
-// [#next-free-field: 14]
+// [#next-free-field: 13]
 message ReverseTunnel {
   // Ping interval for health checks on established reverse tunnel connections.
   // If not specified, defaults to ``2 seconds``.
@@ -206,19 +206,13 @@ message ReverseTunnel {
     gt {}
   }];
 
-  // Selection of the handshake protocol this filter accepts. If unset, the HTTP/1.1 handshake is
-  // derived from the top-level ``request_path``, ``request_method``, and ``use_http_upgrade``
-  // fields.
-  oneof handshake_type {
-    // Explicit HTTP/1.1 handshake configuration. Setting this field together with any of the
-    // top-level ``request_path``, ``request_method``, or ``use_http_upgrade`` fields is rejected.
-    HttpHandshakeConfig http_handshake = 12;
-
-    // Handshake provided by an extension registered under the
-    // ``envoy.reverse_tunnel.responder_handshake`` category. The extension receives ``typed_config``
-    // and owns the handshake framing; the top-level ``request_path``, ``request_method``, and
-    // ``use_http_upgrade`` fields must not be set. The filter's identifier validation, cluster-name
-    // enforcement, JWT authentication, and connection limits still apply.
-    config.core.v3.TypedExtensionConfig custom_handshake = 13;
-  }
+  // Handshake provided by an extension registered under the
+  // ``envoy.reverse_tunnel.responder_handshake`` category. If unset, the filter uses the HTTP/1.1
+  // handshake configured by the top-level ``request_path``, ``request_method``, and
+  // ``use_http_upgrade`` fields. The extension receives ``typed_config`` and owns the handshake
+  // framing; setting this field together with any of those top-level fields is rejected. The
+  // filter's identifier validation, cluster-name enforcement, JWT authentication, and connection
+  // limits still apply.
+  // [#extension-category: envoy.reverse_tunnel.responder_handshake]
+  config.core.v3.TypedExtensionConfig custom_handshake = 12;
 }

@@ -122,9 +122,9 @@ public:
 
   // Returns the responder handshake factory; HTTP/1.1 is the default, or a custom handshake when
   // ``custom_handshake`` is configured.
-  const Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorSharedPtr&
+  const Bootstrap::ReverseConnection::ResponderHandshakeConfigurator&
   handshakeConfigurator() const {
-    return handshake_configurator_;
+    return *handshake_configurator_;
   }
 
 private:
@@ -134,12 +134,11 @@ private:
       Formatter::FormatterConstSharedPtr cluster_id_formatter,
       Formatter::FormatterConstSharedPtr tenant_id_formatter,
       JwtHandshakeValidatorPtr jwt_validator,
-      Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorSharedPtr handshake_configurator);
+      Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorConstSharedPtr
+          handshake_configurator);
 
   const std::chrono::milliseconds ping_interval_;
   const std::chrono::milliseconds handshake_timeout_;
-  const std::string request_path_;
-  const std::string request_method_string_;
 
   // Validation configuration.
   Formatter::FormatterConstSharedPtr node_id_formatter_;
@@ -151,9 +150,6 @@ private:
   // Required cluster name for validation (empty means no validation).
   const std::string required_cluster_name_;
 
-  // When true, expect `Connection: Upgrade` + `Upgrade: reverse-tunnel` and respond `101`.
-  const bool use_http_upgrade_{false};
-
   const bool skip_rebalancing_{false};
 
   // Whether this filter enforces the per-node concurrent connection cap (owned by the upstream
@@ -163,7 +159,8 @@ private:
   // JWT handshake authentication (experimental). nullptr when `jwt_validator` is not set.
   const JwtHandshakeValidatorPtr jwt_validator_;
 
-  Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorSharedPtr handshake_configurator_;
+  Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorConstSharedPtr
+      handshake_configurator_;
 };
 
 using ReverseTunnelFilterConfigSharedPtr = std::shared_ptr<ReverseTunnelFilterConfig>;

@@ -255,7 +255,7 @@ Buffer::InstancePtr Http1HandshakeInitiator::takeResidual() {
   return std::move(handshake_residual_);
 }
 
-absl::StatusOr<InitiatorHandshakeConfiguratorSharedPtr>
+absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
 Http1InitiatorHandshakeConfiguratorFactory::createConfigurator(
     const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context) {
   const auto& http_config = MessageUtil::downcastAndValidate<

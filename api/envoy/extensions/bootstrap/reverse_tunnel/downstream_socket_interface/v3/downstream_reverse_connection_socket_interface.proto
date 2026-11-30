@@ -64,19 +64,16 @@ message DownstreamReverseConnectionSocketInterface {
   // Defaults to ``false``.
   bool enable_detailed_stats = 2;
 
-  // Selection of the handshake protocol used to establish each reverse tunnel. If unset, the
-  // defaults of ``HttpHandshakeConfig`` apply.
-  oneof handshake_type {
-    // Optional HTTP handshake configuration. When unset, the initiator envoy uses the defaults
-    // provided by ``HttpHandshakeConfig``.
-    HttpHandshakeConfig http_handshake = 3;
+  // Optional HTTP handshake configuration. When unset, the initiator envoy uses the defaults
+  // provided by ``HttpHandshakeConfig``.
+  HttpHandshakeConfig http_handshake = 3;
 
-    // Handshake provided by an extension registered under the
-    // ``envoy.reverse_tunnel.initiator_handshake`` category. The extension receives ``typed_config``
-    // and supplies the handshake implementation, including the deadline for receiving the
-    // handshake response.
-    config.core.v3.TypedExtensionConfig custom_handshake = 7;
-  }
+  // Handshake provided by an extension registered under the
+  // ``envoy.reverse_tunnel.initiator_handshake`` category. The extension receives ``typed_config``
+  // and supplies the handshake implementation, including the deadline for receiving the
+  // handshake response. Setting this field together with ``http_handshake`` is rejected.
+  // [#extension-category: envoy.reverse_tunnel.initiator_handshake]
+  config.core.v3.TypedExtensionConfig custom_handshake = 7;
 
   // Access log configuration for reverse tunnel initiator lifecycle events.
   // Logs are emitted on handshake success, handshake failure, connection draining, and

@@ -32,7 +32,6 @@ envoy_cc_library(
         "//envoy/formatter:substitution_formatter_interface",
         "//envoy/network:connection_interface",
         "//envoy/network:filter_interface",
-        "//envoy/registry",
         "//envoy/ssl:connection_interface",
         "//envoy/thread_local:thread_local_interface",
         "//source/common/buffer:buffer_lib",

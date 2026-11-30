@@ -112,7 +112,7 @@ public:
 
   ResponderHandshakePtr createHandshake(ResponderHandshakeCallbacks& callbacks) const override;
 
-  const HandshakeRequestSpec& spec() const { return spec_; }
+  const HandshakeRequestSpec& specForTest() const { return spec_; }
 
 private:
   // Shared by every per-connection codec this factory creates, so it outlives each of them.
@@ -122,7 +122,8 @@ private:
 
 /**
  * Registered under the name ``envoy.reverse_tunnel.responder_handshake.http1``. Its typed config
- * is ``HttpHandshakeConfig``, applied as ``http_handshake`` on the filter config.
+ * is ``HttpHandshakeConfig``, whose fields mean the same as the filter's top-level
+ * ``request_path``, ``request_method``, and ``use_http_upgrade`` fields.
  */
 class Http1ResponderHandshakeConfiguratorFactory : public ResponderHandshakeConfiguratorFactory {
 public:
@@ -133,7 +134,7 @@ public:
   std::string category() const override { return "envoy.reverse_tunnel.responder_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.responder_handshake.http1"; }
 
-  absl::StatusOr<ResponderHandshakeConfiguratorSharedPtr>
+  absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::FactoryContext& context) override;
 };

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -112,15 +111,9 @@ public:
 
   // Never returns null.
   virtual ResponderHandshakePtr createHandshake(ResponderHandshakeCallbacks& callbacks) const = 0;
-
-  // Deadline the filter arms for completing the handshake. Returns 0 when the handshake has no
-  // deadline of its own and the filter's configured ``handshake_timeout`` applies.
-  virtual std::chrono::milliseconds handshakeTimeout() const {
-    return std::chrono::milliseconds{0};
-  }
 };
 
-using ResponderHandshakeConfiguratorSharedPtr =
+using ResponderHandshakeConfiguratorConstSharedPtr =
     std::shared_ptr<const ResponderHandshakeConfigurator>;
 
 /**
@@ -134,7 +127,7 @@ public:
 
   // Creates a configurator from the extension's typed config. Called once per filter config, on
   // the main thread, at configuration load.
-  virtual absl::StatusOr<ResponderHandshakeConfiguratorSharedPtr>
+  virtual absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::FactoryContext& context) PURE;
 };

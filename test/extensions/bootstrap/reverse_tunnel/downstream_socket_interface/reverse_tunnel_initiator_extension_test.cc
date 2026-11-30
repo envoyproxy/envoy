@@ -1468,7 +1468,7 @@ public:
   std::string category() const override { return "envoy.reverse_tunnel.initiator_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.initiator_handshake.test"; }
 
-  absl::StatusOr<InitiatorHandshakeConfiguratorSharedPtr>
+  absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::ServerFactoryContext&) override {
     MessageUtil::downcastAndValidate<const envoy::config::core::v3::KeepaliveSettings&>(
@@ -1501,7 +1501,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeTimeoutOverride) {
             custom_extension->handshakeConfigurator()->handshakeTimeout());
 }
 
-// A custom_handshake extension selects its factory by name and the response deadline comes from
+// A custom_handshake extension selects its factory by type URL and the response deadline comes from
 // the factory's configurator.
 TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeSelectsFactory) {
   TestInitiatorHandshakeConfiguratorFactory test_factory;
@@ -1539,10 +1539,10 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigFrami
   const auto* http1 =
       dynamic_cast<const Http1HandshakeConfigurator*>(extension->handshakeConfigurator().get());
   ASSERT_NE(http1, nullptr);
-  EXPECT_EQ(http1->framing().request_path, "/explicit");
-  EXPECT_TRUE(http1->framing().use_http_upgrade);
-  ASSERT_EQ(http1->framing().additional_headers.size(), 1);
-  EXPECT_EQ(http1->framing().additional_headers[0].header().key(), "x-explicit");
+  EXPECT_EQ(http1->framingForTest().request_path, "/explicit");
+  EXPECT_TRUE(http1->framingForTest().use_http_upgrade);
+  ASSERT_EQ(http1->framingForTest().additional_headers.size(), 1);
+  EXPECT_EQ(http1->framingForTest().additional_headers[0].header().key(), "x-explicit");
 }
 
 // Formatted headers are only built for http_handshake, so the HTTP/1 typed config rejects them.
@@ -1565,16 +1565,36 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigForma
       "'envoy.reverse_tunnel.initiator_handshake.http1' does not support formatters");
 }
 
-TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeUnknownFactoryNameThrows) {
+// A typed_config type that no initiator handshake factory registers is rejected.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeUnknownFactoryTypeThrows) {
   auto custom_config = config_;
-  custom_config.mutable_custom_handshake()->set_name(
-      "envoy.reverse_tunnel.initiator_handshake.unknown");
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.unknown");
+  std::ignore =
+      custom->mutable_typed_config()->PackFrom(envoy::config::core::v3::KeepaliveSettings());
 
   EXPECT_THROW_WITH_MESSAGE(
       std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
       EnvoyException,
-      "Didn't find a registered implementation for name: "
-      "'envoy.reverse_tunnel.initiator_handshake.unknown'");
+      "Didn't find a registered implementation for "
+      "'envoy.reverse_tunnel.initiator_handshake.unknown' with type URL: "
+      "'envoy.config.core.v3.KeepaliveSettings'");
+}
+
+// custom_handshake and http_handshake cannot both be set.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeWithHttpHandshakeThrows) {
+  auto custom_config = config_;
+  custom_config.mutable_http_handshake()->set_request_path("/explicit");
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.http1");
+  std::ignore = custom->mutable_typed_config()->PackFrom(
+      envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+          DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig());
+
+  EXPECT_THROW_WITH_MESSAGE(
+      std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+      EnvoyException,
+      "reverse_tunnel: custom_handshake cannot be set together with http_handshake");
 }
 
 } // namespace ReverseConnection
