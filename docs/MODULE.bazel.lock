@@ -205,9 +205,9 @@
     "https://bcr.bazel.build/modules/elfutils/0.196.envoy/MODULE.bazel": "not found",
     "https://bcr.bazel.build/modules/emsdk/4.0.23.envoy.1/MODULE.bazel": "not found",
     "https://bcr.bazel.build/modules/emsdk/4.0.23.envoy/MODULE.bazel": "not found",
-    "https://bcr.bazel.build/modules/envoy-example-filter-cc/0.2.12.envoy/MODULE.bazel": "not found",
-    "https://bcr.bazel.build/modules/envoy-example-wasm-cc/0.2.12.envoy/MODULE.bazel": "not found",
-    "https://bcr.bazel.build/modules/envoy-examples/0.2.12.envoy/MODULE.bazel": "not found",
+    "https://bcr.bazel.build/modules/envoy-example-filter-cc/0.2.13.envoy/MODULE.bazel": "not found",
+    "https://bcr.bazel.build/modules/envoy-example-wasm-cc/0.2.13.envoy/MODULE.bazel": "not found",
+    "https://bcr.bazel.build/modules/envoy-examples/0.2.13.envoy/MODULE.bazel": "not found",
     "https://bcr.bazel.build/modules/envoy_toolshed/0.5.27.envoy/MODULE.bazel": "not found",
     "https://bcr.bazel.build/modules/envoy_toolshed_jq/0.5.27.envoy/MODULE.bazel": "not found",
     "https://bcr.bazel.build/modules/fast_float/8.0.2/MODULE.bazel": "43504664efdfa4c6cf1349626c87135c9b87926325c720458f396eee25568eda",
@@ -819,12 +819,12 @@
     "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/emsdk/4.0.23.envoy.1/MODULE.bazel": "293566de2519f183284579b634683f114c1f6d296dbf3ba8ec68fe2bfe7e5076",
     "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/emsdk/4.0.23.envoy.1/source.json": "f351528327bab793f60b7f99bae8c613d95d814e24f688dbc613aa7d1cd5c933",
     "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/emsdk/4.0.23.envoy/MODULE.bazel": "f764bb57c935c9fb4dc72263dd92c48c50e21367983fb1edf402fb43717752b5",
-    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-filter-cc/0.2.12.envoy/MODULE.bazel": "f3318f0c129d741b1f95b54afcb94fb2e7010f589f0a245851a083f906b1b090",
-    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-filter-cc/0.2.12.envoy/source.json": "982e1f05d3ebe7a7aceaca7f4f465e0e2450ca3e78c8be18ffaf645f9ec21660",
-    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-wasm-cc/0.2.12.envoy/MODULE.bazel": "1b477c8f5fa97dc4f8fa90d254a7e56250b97057bb7598918adb14a249e48e60",
-    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-wasm-cc/0.2.12.envoy/source.json": "c643e89c78d6e8b436ae49b0e14a5e7537a3bf2f6a99123775da7600701b107c",
-    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-examples/0.2.12.envoy/MODULE.bazel": "82428ced13d51437db03d2720d66e3d670046c56067894538a30703ab5768e4a",
-    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-examples/0.2.12.envoy/source.json": "1a26b570647a6fd21a9b1007d1da7c001eb57627e4d6f9808b3ecf90c17ad6ae",
+    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-filter-cc/0.2.13.envoy/MODULE.bazel": "168456fd19ed1de2780c2c78d85a573d618b6ae3de3c7a554a93b2d6c90f90f4",
+    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-filter-cc/0.2.13.envoy/source.json": "aba1bb2fb4f276a03cfc11b3b82092814503421103caea9fb2f22d26a50be3b7",
+    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-wasm-cc/0.2.13.envoy/MODULE.bazel": "7e942ef20d91be179e220c68c841c82cfe06f12e28b07825ebe28ca521c3bdfb",
+    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-example-wasm-cc/0.2.13.envoy/source.json": "e544e0090d10a62260bcc84e77bc1f13463aa5ac73a8518d89b8f5bb1f9463ef",
+    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-examples/0.2.13.envoy/MODULE.bazel": "c4e3c66c4d0e28a63e8c89796431971492698ac5b3420e0d570f611a65278f93",
+    "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy-examples/0.2.13.envoy/source.json": "bd78dcb0431cafff806e20082089fceef5ab1124410f2679b8d70e213d9b18f8",
     "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy_toolshed/0.5.27.envoy/MODULE.bazel": "be6ebd972e7be6bc9f686c873f919b348bbe962b54a691d3e4315ea3e9873fee",
     "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy_toolshed/0.5.27.envoy/source.json": "7bb6a79fa5f9d9e40e782619f9c4db4274ce03bea5057fc0737201a10c485d2b",
     "https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c/modules/envoy_toolshed_jq/0.5.27.envoy/MODULE.bazel": "26d59eca6395132cca20de26060964a62b50b16dad2919f32a48e0a2903bf6c5",
@@ -1264,7 +1264,7 @@
     "@@envoy+//bazel:extensions.bzl%envoy_build_config_ext": {
       "general": {
         "bzlTransitiveDigest": "3BFB3LcZN9W3+UdESgz5Ri6P/fpjP0McCPoph8pu88g=",
-        "usagesDigest": "iRgxnptZHdfqPmZEWoeM4LhuDxpCKfX26EEGaDvoBEo=",
+        "usagesDigest": "UmCV0Ix9bSoQGRBJgT0Nf3oC83DQCmmevrw28yeRqv0=",
         "recordedInputs": [
           "REPO_MAPPING:envoy+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:envoy+,bazel_tools bazel_tools",
@@ -1326,7 +1326,7 @@
     "@@envoy+//bazel:extensions.bzl%envoy_toolchains_extension": {
       "general": {
         "bzlTransitiveDigest": "3BFB3LcZN9W3+UdESgz5Ri6P/fpjP0McCPoph8pu88g=",
-        "usagesDigest": "rliiyDi/pmX8tzhdsOHzFLBr+k0puCLoHwl1gbH282M=",
+        "usagesDigest": "awQ3PoSw7TrcZHco5VJCXlYA3zGqTvKNpbB/DqO82/o=",
         "recordedInputs": [
           "REPO_MAPPING:envoy+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:envoy+,bazel_tools bazel_tools",
