@@ -1,5 +1,6 @@
 #include "source/server/admin/prometheus_stats.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -134,7 +135,7 @@ public:
     generateTypeOutput(output, "gauge", prefixed_tag_extracted_name);
 
     for (const auto* text_readout : text_readouts) {
-      auto tags = text_readout->tags();
+      auto tags = withGlobalTags(text_readout->tags());
       tags.push_back(Stats::Tag{"text_value", text_readout->value()});
       const std::string formattedTags = PrometheusStatsFormatter::formattedTags(std::move(tags));
       output.add(fmt::format("{0}{{{1}}} 0\n", prefixed_tag_extracted_name, formattedTags));
@@ -161,7 +162,8 @@ private:
 
     generateTypeOutput(output, type, prefixed_tag_extracted_name);
     for (const auto* metric : metrics) {
-      const std::string formatted_tags = PrometheusStatsFormatter::formattedTags(metric->tags());
+      const std::string formatted_tags =
+          PrometheusStatsFormatter::formattedTags(withGlobalTags(metric->tags()));
       output.add(fmt::format("{0}{{{1}}} {2}\n", prefixed_tag_extracted_name, formatted_tags,
                              metric->value()));
     }
@@ -182,7 +184,7 @@ private:
     generateTypeOutput(output, type, prefixed_tag_extracted_name);
     for (auto* metric : metrics) {
       const std::string formatted_tags =
-          PrometheusStatsFormatter::formattedTags(metric->getAndClearTags());
+          PrometheusStatsFormatter::formattedTags(withGlobalTags(metric->getAndClearTags()));
       output.add(fmt::format("{0}{{{1}}} {2}\n", prefixed_tag_extracted_name, formatted_tags,
                              metric->value()));
     }
@@ -199,7 +201,7 @@ private:
     generateTypeOutput(output, "histogram", prefixed_tag_extracted_name);
 
     for (const auto* histogram : histograms) {
-      auto histogram_tags = histogram->tags();
+      auto histogram_tags = withGlobalTags(histogram->tags());
       const bool empty_tags = histogram_tags.empty();
 
       const std::string tags = PrometheusStatsFormatter::formattedTags(std::move(histogram_tags));
@@ -240,8 +242,10 @@ private:
     generateTypeOutput(output, "summary", prefixed_tag_extracted_name);
 
     for (const auto* histogram : histograms) {
-      const std::string tags = PrometheusStatsFormatter::formattedTags(histogram->tags());
-      const std::string hist_tags = histogram->tags().empty() ? EMPTY_STRING : (tags + ",");
+      auto histogram_tags = withGlobalTags(histogram->tags());
+      const bool empty_tags = histogram_tags.empty();
+      const std::string tags = PrometheusStatsFormatter::formattedTags(std::move(histogram_tags));
+      const std::string hist_tags = empty_tags ? EMPTY_STRING : (tags + ",");
 
       const Stats::HistogramStatistics& stats = histogram->intervalStatistics();
       Stats::ConstSupportedBuckets& supported_quantiles = stats.supportedQuantiles();
@@ -303,7 +307,7 @@ public:
 
     for (const auto* text_readout : text_readouts) {
       auto* metric = metric_family.add_metric();
-      addLabelsToMetric(metric, text_readout->tags());
+      addLabelsToMetric(metric, withGlobalTags(text_readout->tags()));
 
       // Add text_value tag
       auto* text_label = metric->add_label();
@@ -376,7 +380,7 @@ private:
 
     for (const auto* metric : metrics) {
       auto* prom_metric = metric_family.add_metric();
-      addLabelsToMetric(prom_metric, metric->tags());
+      addLabelsToMetric(prom_metric, withGlobalTags(metric->tags()));
 
       // Set value based on type
       if (type == io::prometheus::client::MetricType::COUNTER) {
@@ -406,7 +410,7 @@ private:
       auto* prom_metric = metric_family.add_metric();
 
       uint64_t value = metric->value();
-      auto tags = metric->getAndClearTags();
+      auto tags = withGlobalTags(metric->getAndClearTags());
 
       addLabelsToMetric(prom_metric, std::move(tags));
 
@@ -430,7 +434,7 @@ private:
 
     for (const auto* histogram : histograms) {
       auto* metric = metric_family.add_metric();
-      addLabelsToMetric(metric, histogram->tags());
+      addLabelsToMetric(metric, withGlobalTags(histogram->tags()));
 
       const Stats::HistogramStatistics& stats = histogram->cumulativeStatistics();
       Stats::ConstSupportedBuckets& supported_buckets = stats.supportedBuckets();
@@ -456,7 +460,7 @@ private:
 
     for (const auto* histogram : histograms) {
       auto* metric = metric_family.add_metric();
-      addLabelsToMetric(metric, histogram->tags());
+      addLabelsToMetric(metric, withGlobalTags(histogram->tags()));
 
       const Stats::HistogramStatistics& stats = histogram->intervalStatistics();
       Stats::ConstSupportedBuckets& supported_quantiles = stats.supportedQuantiles();
@@ -515,7 +519,7 @@ private:
       const Stats::HistogramStatistics& stats = histogram->cumulativeStatistics();
 
       auto* metric = metric_family.add_metric();
-      addLabelsToMetric(metric, histogram->tags());
+      addLabelsToMetric(metric, withGlobalTags(histogram->tags()));
 
       auto* proto_histogram = metric->mutable_histogram();
 
@@ -971,6 +975,31 @@ PrometheusStatsFormatter::metricName(std::string&& extracted_name,
   return absl::StrCat("envoy_", extracted_name);
 }
 
+Stats::TagVector
+PrometheusStatsFormatter::OutputFormat::withGlobalTags(Stats::TagVector&& tags) const {
+  if (global_tags_.empty()) {
+    return std::move(tags);
+  }
+  // Tag names are emitted sanitized, so the sanitized names are compared to avoid duplicate labels.
+  for (Stats::Tag& tag : tags) {
+    sanitizeNameInPlace(tag.name_);
+  }
+  Stats::TagVector merged;
+  merged.reserve(global_tags_.size() + tags.size());
+  for (const Stats::Tag& global_tag : global_tags_) {
+    std::string name = global_tag.name_;
+    sanitizeNameInPlace(name);
+    const auto same_name = [&name](const Stats::Tag& tag) { return tag.name_ == name; };
+    if (std::none_of(tags.begin(), tags.end(), same_name) &&
+        std::none_of(merged.begin(), merged.end(), same_name)) {
+      merged.push_back(Stats::Tag{std::move(name), global_tag.value_});
+    }
+  }
+  merged.insert(merged.end(), std::make_move_iterator(tags.begin()),
+                std::make_move_iterator(tags.end()));
+  return merged;
+}
+
 uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
     const std::vector<Stats::CounterSharedPtr>& counters,
     const std::vector<Stats::GaugeSharedPtr>& gauges,
@@ -978,7 +1007,7 @@ uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
-    OutputFormat& output_format) {
+    OutputFormat& output_format, Stats::TagSpan global_tags) {
 
   OutputFormat::HistogramType hist_type;
 
@@ -1004,6 +1033,7 @@ uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
   }
 
   output_format.setHistogramType(hist_type);
+  output_format.setGlobalTags(global_tags);
 
   uint64_t metric_name_count = 0;
   metric_name_count +=
@@ -1044,11 +1074,12 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
     const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces) {
+    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
+    Stats::TagSpan global_tags) {
 
   TextFormat output_format;
   return generateWithOutputFormat(counters, gauges, histograms, text_readouts, cluster_manager,
-                                  response, params, custom_namespaces, output_format);
+                                  response, params, custom_namespaces, output_format, global_tags);
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
@@ -1058,7 +1089,7 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
     Buffer::Instance& response, const StatsParams& params,
-    const Stats::CustomStatNamespaces& custom_namespaces) {
+    const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan global_tags) {
 
   response_headers.setReferenceContentType(
       "application/vnd.google.protobuf; "
@@ -1066,7 +1097,7 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
 
   ProtobufFormat output_format(params.native_histogram_max_buckets_);
   return generateWithOutputFormat(counters, gauges, histograms, text_readouts, cluster_manager,
-                                  response, params, custom_namespaces, output_format);
+                                  response, params, custom_namespaces, output_format, global_tags);
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheus(
@@ -1076,14 +1107,15 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheus(
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, const Http::RequestHeaderMap& request_headers,
     Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces) {
+    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
+    Stats::TagSpan global_tags) {
 
   return useProtobufFormat(params, request_headers)
              ? statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                          cluster_manager, response_headers, response, params,
-                                         custom_namespaces)
+                                         custom_namespaces, global_tags)
              : statsAsPrometheusText(counters, gauges, histograms, text_readouts, cluster_manager,
-                                     response, params, custom_namespaces);
+                                     response, params, custom_namespaces, global_tags);
 }
 
 } // namespace Server

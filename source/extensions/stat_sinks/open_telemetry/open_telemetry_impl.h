@@ -364,10 +364,12 @@ public:
    * @param snapshot supplies the metrics snapshot to send.
    * @param delta_start_time_ns supplies the start time for the delta aggregation.
    * @param cumulative_start_time_ns supplies the start time for the cumulative aggregation.
+   * @param global_tags supplies the tags added to every metric, unless the metric has its own tag
+   *        with the same name.
    * @param send_callback supplies the callback to invoke to send a single metrics export request.
    */
   virtual void flush(Stats::MetricSnapshot& snapshot, int64_t delta_start_time_ns,
-                     int64_t cumulative_start_time_ns,
+                     int64_t cumulative_start_time_ns, Stats::TagSpan global_tags,
                      absl::AnyInvocable<void(MetricsExportRequestPtr)> send_callback) const PURE;
 };
 
@@ -395,7 +397,7 @@ public:
                                          AGGREGATION_TEMPORALITY_CUMULATIVE) {}
 
   void flush(Stats::MetricSnapshot& snapshot, int64_t delta_start_time_ns,
-             int64_t cumulative_start_time_ns,
+             int64_t cumulative_start_time_ns, Stats::TagSpan global_tags,
              absl::AnyInvocable<void(MetricsExportRequestPtr)> send_callback) const override;
 
 private:
@@ -424,7 +426,8 @@ private:
   template <class StatType>
   DataPointAttributes getCombinedAttributes(const StatType& stat,
                                             const ConversionAction* conversion_action,
-                                            ResourceRegistry& resources) const;
+                                            ResourceRegistry& resources,
+                                            Stats::TagSpan global_tags) const;
 
   /**
    * Processes all metrics (gauges, counters, histograms) from the snapshot and
@@ -434,10 +437,11 @@ private:
    * are added.
    * @param sink supplies the sink to add the metrics to (e.g., MetricAggregator or
    * RequestStreamer).
+   * @param global_tags supplies the tags added to every metric.
    */
   template <typename SinkType>
-  void sinkMetrics(Stats::MetricSnapshot& snapshot, ResourceRegistry& resources,
-                   SinkType& sink) const;
+  void sinkMetrics(Stats::MetricSnapshot& snapshot, ResourceRegistry& resources, SinkType& sink,
+                   Stats::TagSpan global_tags) const;
 
   template <class GaugeType>
   void addGaugeDataPoint(opentelemetry::proto::metrics::v1::Metric& metric,
@@ -533,17 +537,17 @@ public:
         last_flush_time_ns_(create_time_ns), proxy_start_time_ns_(create_time_ns) {}
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot& snapshot) override {
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override {
     const int64_t current_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         snapshot.snapshotTime().time_since_epoch())
                                         .count();
     metrics_flusher_->flush(
-        snapshot, last_flush_time_ns_, proxy_start_time_ns_,
+        snapshot, last_flush_time_ns_, proxy_start_time_ns_, global_tags,
         [this](MetricsExportRequestPtr request) { metrics_exporter_->send(std::move(request)); });
     last_flush_time_ns_ = current_time_ns;
   }
 
-  void onHistogramComplete(const Stats::Histogram&, uint64_t) override {}
+  void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 
 private:
   const OtlpMetricsFlusherSharedPtr metrics_flusher_;

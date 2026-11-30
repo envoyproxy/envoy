@@ -28,6 +28,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_split.h"
 #include "gmock/gmock.h"
+using testing::_;
 using testing::NiceMock;
 using testing::Ref;
 using testing::ReturnRef;
@@ -97,14 +98,8 @@ protected:
     textReadouts_.push_back(textReadout);
   }
 
-  void addClusterEndpoints(const std::string& cluster_name, uint32_t num_hosts,
-                           const Stats::TagVector& tags) {
-    auto& cluster = endpoints_helper_->makeCluster(cluster_name, num_hosts);
-
-    // Create a persistent copy of the tags so a reference can be captured that remains valid.
-    endpoints_tags_.push_back(std::make_unique<Stats::TagVector>(tags));
-    EXPECT_CALL(cluster.info_->stats_store_, fixedTags())
-        .WillRepeatedly(ReturnRef(*endpoints_tags_.back()));
+  void addClusterEndpoints(const std::string& cluster_name, uint32_t num_hosts) {
+    endpoints_helper_->makeCluster(cluster_name, num_hosts);
   }
 
   using MockHistogramSharedPtr = Stats::RefcountPtr<NiceMock<Stats::MockParentHistogram>>;
@@ -162,7 +157,6 @@ protected:
   std::vector<Stats::ParentHistogramSharedPtr> histograms_;
   std::vector<Stats::TextReadoutSharedPtr> textReadouts_;
   std::unique_ptr<Upstream::PerEndpointMetricsTestHelper> endpoints_helper_;
-  std::vector<std::unique_ptr<Stats::TagVector>> endpoints_tags_;
 };
 
 TEST_F(PrometheusStatsFormatterTest, MetricName) {
@@ -535,8 +529,8 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithAllMetricTypes) {
   addGauge("promtest.MYAPP.test.bar", {{makeStat("tag_name"), makeStat("tag-value")}});
   // Metric with invalid prometheus namespace in the custom metric must be excluded in the output.
   addGauge("promtest.1234abcd.test.bar", {{makeStat("tag_name"), makeStat("tag-value")}});
-  addClusterEndpoints("cluster1", 1, {{"a.tag-name", "a.tag-value"}});
-  addClusterEndpoints("cluster2", 2, {{"another_tag_name", "another_tag-value"}});
+  addClusterEndpoints("cluster1", 1);
+  addClusterEndpoints("cluster2", 2);
 
   const std::vector<uint64_t> h1_values = {50, 20, 30, 70, 100, 5000, 200};
   HistogramWrapper h1_cumulative;
@@ -592,25 +586,25 @@ envoy_cluster_test_1_upstream_rq_time_bucket{key1="value1",key2="value2",le="+In
 envoy_cluster_test_1_upstream_rq_time_sum{key1="value1",key2="value2"} 5531.1160155998386471765115857124
 envoy_cluster_test_1_upstream_rq_time_count{key1="value1",key2="value2"} 7
 # TYPE envoy_cluster_endpoint_c1 counter
-envoy_cluster_endpoint_c1{a_tag_name="a.tag-value",envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 11
-envoy_cluster_endpoint_c1{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 21
-envoy_cluster_endpoint_c1{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 31
+envoy_cluster_endpoint_c1{envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 11
+envoy_cluster_endpoint_c1{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 21
+envoy_cluster_endpoint_c1{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 31
 # TYPE envoy_cluster_endpoint_c2 counter
-envoy_cluster_endpoint_c2{a_tag_name="a.tag-value",envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 12
-envoy_cluster_endpoint_c2{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 22
-envoy_cluster_endpoint_c2{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 32
+envoy_cluster_endpoint_c2{envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 12
+envoy_cluster_endpoint_c2{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 22
+envoy_cluster_endpoint_c2{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 32
 # TYPE envoy_cluster_endpoint_g1 gauge
-envoy_cluster_endpoint_g1{a_tag_name="a.tag-value",envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 13
-envoy_cluster_endpoint_g1{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 23
-envoy_cluster_endpoint_g1{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 33
+envoy_cluster_endpoint_g1{envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 13
+envoy_cluster_endpoint_g1{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 23
+envoy_cluster_endpoint_g1{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 33
 # TYPE envoy_cluster_endpoint_g2 gauge
-envoy_cluster_endpoint_g2{a_tag_name="a.tag-value",envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 14
-envoy_cluster_endpoint_g2{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 24
-envoy_cluster_endpoint_g2{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 34
+envoy_cluster_endpoint_g2{envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 14
+envoy_cluster_endpoint_g2{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 24
+envoy_cluster_endpoint_g2{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 34
 # TYPE envoy_cluster_endpoint_healthy gauge
-envoy_cluster_endpoint_healthy{a_tag_name="a.tag-value",envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 1
-envoy_cluster_endpoint_healthy{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 1
-envoy_cluster_endpoint_healthy{another_tag_name="another_tag-value",envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 1
+envoy_cluster_endpoint_healthy{envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 1
+envoy_cluster_endpoint_healthy{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.2:80"} 1
+envoy_cluster_endpoint_healthy{envoy_cluster_name="cluster2",envoy_endpoint_address="127.0.0.3:80"} 1
 )EOF";
 
   EXPECT_EQ(expected_output, response.toString());
@@ -642,6 +636,77 @@ envoy_cluster_upstream_cx_total{cluster="c1"} 0
 envoy_control_plane_identifier{cluster="c1",text_value="CP-1"} 0
 # TYPE envoy_invalid_tag_values gauge
 envoy_invalid_tag_values{tag1="\\",tag2="\n",tag3="\"",text_value="test"} 0
+)EOF";
+
+  EXPECT_EQ(expected_output, response.toString());
+}
+
+TEST_F(PrometheusStatsFormatterTest, OutputWithGlobalTags) {
+  Stats::CustomStatNamespacesImpl custom_namespaces;
+
+  addCounter("cluster.upstream_cx_total_count", {{makeStat("cluster"), makeStat("c1")}});
+  // The metric's own tag takes precedence over the global tag with the same name.
+  addGauge("cluster.upstream_cx_total", {{makeStat("region"), makeStat("own-region")}});
+  addTextReadout("control_plane.identifier", "CP-1", {});
+  HistogramWrapper h1_interval;
+  Stats::HistogramStatisticsImpl h1_interval_statistics(h1_interval.getHistogram());
+  auto histogram = makeHistogram("histogram1", {});
+  ON_CALL(*histogram, intervalStatistics()).WillByDefault(ReturnRef(h1_interval_statistics));
+  addHistogram(histogram);
+  addClusterEndpoints("cluster1", 1);
+
+  Buffer::OwnedImpl response;
+  StatsParams params;
+  // Keep a single endpoint stat to check the host metrics.
+  ASSERT_EQ(Http::Code::OK,
+            params.parse("/stats?filter=(cluster.upstream|control_plane|histogram1|endpoint.*c1)",
+                         response));
+  params.histogram_buckets_mode_ = Utility::HistogramBucketsMode::Summary;
+  const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
+      counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
+      custom_namespaces, {{"region", "us-east"}, {"zone", "a"}});
+  EXPECT_EQ(5UL, size);
+
+  const std::string expected_output = R"EOF(# TYPE envoy_cluster_upstream_cx_total_count counter
+envoy_cluster_upstream_cx_total_count{region="us-east",zone="a",cluster="c1"} 0
+# TYPE envoy_cluster_upstream_cx_total gauge
+envoy_cluster_upstream_cx_total{zone="a",region="own-region"} 0
+# TYPE envoy_control_plane_identifier gauge
+envoy_control_plane_identifier{region="us-east",zone="a",text_value="CP-1"} 0
+# TYPE envoy_histogram1 summary
+envoy_histogram1{region="us-east",zone="a",quantile="0"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.25"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.5"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.75"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.9"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.95"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.99"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.995"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="0.999"} nan
+envoy_histogram1{region="us-east",zone="a",quantile="1"} nan
+envoy_histogram1_sum{region="us-east",zone="a"} 0
+envoy_histogram1_count{region="us-east",zone="a"} 0
+# TYPE envoy_cluster_endpoint_c1 counter
+envoy_cluster_endpoint_c1{region="us-east",zone="a",envoy_cluster_name="cluster1",envoy_endpoint_address="127.0.0.1:80"} 11
+)EOF";
+
+  EXPECT_EQ(expected_output, response.toString());
+}
+
+TEST_F(PrometheusStatsFormatterTest, OutputWithGlobalTagsSanitizedNameCollision) {
+  Stats::CustomStatNamespacesImpl custom_namespaces;
+
+  addCounter("cluster.upstream_cx_total_count", {{makeStat("a_b"), makeStat("own")}});
+
+  Buffer::OwnedImpl response;
+  const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
+      counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
+      StatsParams(), custom_namespaces, {{"a.b", "global"}, {"c-d", "first"}, {"c.d", "second"}});
+  EXPECT_EQ(1UL, size);
+
+  // Global "a.b" collides with the own "a_b" label, and "c.d" with the earlier global "c-d".
+  const std::string expected_output = R"EOF(# TYPE envoy_cluster_upstream_cx_total_count counter
+envoy_cluster_upstream_cx_total_count{c_d="first",a_b="own"} 0
 )EOF";
 
   EXPECT_EQ(expected_output, response.toString());
@@ -998,7 +1063,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithRegexp) {
            {{makeStat("another_tag_name_3"), makeStat("another_tag_3-value")}});
   addGauge("cluster.test_4.upstream_cx_total",
            {{makeStat("another_tag_name_4"), makeStat("another_tag_4-value")}});
-  addClusterEndpoints("test_1", 1, {{"a.tag-name", "a.tag-value"}});
+  addClusterEndpoints("test_1", 1);
 
   const std::vector<uint64_t> h1_values = {50, 20, 30, 70, 100, 5000, 200};
   HistogramWrapper h1_cumulative;
@@ -1049,7 +1114,7 @@ envoy_cluster_test_1_upstream_cx_total{a_tag_name="a.tag-value"} 0
         custom_namespaces);
     const std::string expected =
         R"EOF(# TYPE envoy_cluster_endpoint_c1 counter
-envoy_cluster_endpoint_c1{a_tag_name="a.tag-value",envoy_cluster_name="test_1",envoy_endpoint_address="127.0.0.1:80"} 11
+envoy_cluster_endpoint_c1{envoy_cluster_name="test_1",envoy_endpoint_address="127.0.0.1:80"} 11
 )EOF";
     EXPECT_EQ(1UL, size);
     EXPECT_EQ(expected, response.toString());
@@ -1398,17 +1463,60 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithMultipleTags) {
   EXPECT_EQ(42, metric.counter().value());
 }
 
+TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithGlobalTags) {
+  Stats::CustomStatNamespacesImpl custom_namespaces;
+
+  addCounter("cluster.upstream_cx_total_count", {{makeStat("region"), makeStat("own-region")}});
+  addGauge("cluster.upstream_cx_total", {{makeStat("a_b"), makeStat("own")}});
+  counters_[0]->add(7);
+
+  Http::TestResponseHeaderMapImpl response_headers;
+  Buffer::OwnedImpl response;
+  PrometheusStatsFormatter::statsAsPrometheusProtobuf(
+      counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
+      response, StatsParams(), custom_namespaces,
+      {{"region", "us-east"}, {"zone", "a"}, {"a.b", "global"}});
+
+  auto families = parsePrometheusProtobuf(response.toString());
+  ASSERT_EQ(2, families.size());
+  std::map<std::string, io::prometheus::client::Metric> metrics;
+  for (const auto& family : families) {
+    ASSERT_EQ(1, family.metric_size());
+    metrics[family.name()] = family.metric(0);
+  }
+
+  // The own region tag wins over the global one.
+  const auto& counter = metrics["envoy_cluster_upstream_cx_total_count"];
+  ASSERT_EQ(3, counter.label_size());
+  EXPECT_EQ("zone", counter.label(0).name());
+  EXPECT_EQ("a", counter.label(0).value());
+  EXPECT_EQ("a_b", counter.label(1).name());
+  EXPECT_EQ("global", counter.label(1).value());
+  EXPECT_EQ("region", counter.label(2).name());
+  EXPECT_EQ("own-region", counter.label(2).value());
+  EXPECT_EQ(7, counter.counter().value());
+
+  // The own a_b tag wins over the global a.b tag after sanitization.
+  const auto& gauge = metrics["envoy_cluster_upstream_cx_total"];
+  ASSERT_EQ(3, gauge.label_size());
+  EXPECT_EQ("region", gauge.label(0).name());
+  EXPECT_EQ("us-east", gauge.label(0).value());
+  EXPECT_EQ("zone", gauge.label(1).name());
+  EXPECT_EQ("a_b", gauge.label(2).name());
+  EXPECT_EQ("own", gauge.label(2).value());
+}
+
 TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithClusterEndpoints) {
   Stats::CustomStatNamespacesImpl custom_namespaces;
 
-  addClusterEndpoints("cluster1", 1, {{"region", "us-east"}});
-  addClusterEndpoints("cluster2", 2, {{"region", "us-west"}});
+  addClusterEndpoints("cluster1", 1);
+  addClusterEndpoints("cluster2", 2);
 
   Http::TestResponseHeaderMapImpl response_headers;
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, StatsParams(), custom_namespaces);
+      response, StatsParams(), custom_namespaces, {{"region", "us-east"}});
   EXPECT_EQ(5UL, size);
 
   auto prom_families = parsePrometheusProtobuf(response.toString());
@@ -1731,7 +1839,7 @@ public:
   }
 
   void recordValue(Stats::Histogram& histogram, uint64_t value) {
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), value));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), value, _));
     histogram.recordValue(value);
   }
 

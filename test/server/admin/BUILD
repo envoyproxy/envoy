@@ -150,6 +150,7 @@ envoy_cc_test(
     deps = [
         ":admin_instance_lib",
         "//source/common/common:regex_lib",
+        "//source/common/stats:tag_producer_lib",
         "//source/common/stats:thread_local_store_lib",
         "//source/common/thread_local:thread_local_lib",
         "//source/server/admin:utils_lib",

@@ -280,8 +280,9 @@ public:
   MockSink();
   ~MockSink() override;
 
-  MOCK_METHOD(void, flush, (MetricSnapshot & snapshot));
-  MOCK_METHOD(void, onHistogramComplete, (const Histogram& histogram, uint64_t value));
+  MOCK_METHOD(void, flush, (MetricSnapshot & snapshot, TagSpan global_tags));
+  MOCK_METHOD(void, onHistogramComplete,
+              (const Histogram& histogram, uint64_t value, TagSpan global_tags));
 };
 
 class MockSinkPredicates : public SinkPredicates {
@@ -386,7 +387,6 @@ public:
   ~MockIsolatedStatsStore() override;
 
   MOCK_METHOD(void, deliverHistogramToSinks, (const Histogram& histogram, uint64_t value));
-  MOCK_METHOD(const TagVector&, fixedTags, ());
 };
 
 class MockStatsMatcher : public StatsMatcher {

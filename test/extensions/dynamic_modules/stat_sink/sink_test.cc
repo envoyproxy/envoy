@@ -120,7 +120,7 @@ TEST_F(DynamicModuleStatsSinkTest, FlushCallsModule) {
   // MockMetricSnapshot's default constructor wires every accessor except
   // textReadouts(), so set it up explicitly.
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
 
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
@@ -140,7 +140,7 @@ TEST_F(DynamicModuleStatsSinkTest, FlushWithEmptySnapshot) {
   // textReadouts() is not wired in MockMetricSnapshot's default constructor.
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
 
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
 }
@@ -183,7 +183,7 @@ TEST_F(DynamicModuleStatsSinkTest, FlushPassesSnapshotContext) {
   snapshot.text_readouts_.push_back(t0);
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
 
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
 }
@@ -206,8 +206,8 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompletePassesNameAndValue) {
   NiceMock<Stats::MockHistogram> h;
   h.name_ = "my_histogram";
 
-  sink.onHistogramComplete(h, 123);
-  sink.onHistogramComplete(h, 456);
+  sink.onHistogramComplete(h, 123, {});
+  sink.onHistogramComplete(h, 456, {});
 
   ASSERT_EQ(2, recorder.histogram_complete_calls);
   EXPECT_EQ("my_histogram", recorder.histogram_names[0]);
@@ -237,9 +237,9 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompleteReusesAndGrowsNameBuffer) 
   NiceMock<Stats::MockHistogram> long_histogram;
   long_histogram.name_ = "a_much_longer_histogram_name_than_before";
 
-  sink.onHistogramComplete(short_histogram, 1);
-  sink.onHistogramComplete(long_histogram, 2);
-  sink.onHistogramComplete(short_histogram, 3);
+  sink.onHistogramComplete(short_histogram, 1, {});
+  sink.onHistogramComplete(long_histogram, 2, {});
+  sink.onHistogramComplete(short_histogram, 3, {});
 
   ASSERT_EQ(3, recorder.histogram_names.size());
   EXPECT_EQ("hh", recorder.histogram_names[0]);
@@ -270,14 +270,14 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompleteReentrantCallKeepsOuterNam
     if (g_recorder->reentrant_histogram != nullptr) {
       Stats::Histogram* nested = g_recorder->reentrant_histogram;
       g_recorder->reentrant_histogram = nullptr;
-      g_recorder->sink->onHistogramComplete(*nested, 999);
+      g_recorder->sink->onHistogramComplete(*nested, 999, {});
     }
     g_recorder->histogram_complete_calls++;
     g_recorder->histogram_names.emplace_back(name.ptr, name.length);
     g_recorder->histogram_values.push_back(value);
   };
 
-  sink.onHistogramComplete(outer_histogram, 123);
+  sink.onHistogramComplete(outer_histogram, 123, {});
 
   ASSERT_EQ(2, recorder.histogram_complete_calls);
   // The nested call is recorded first, and the outer name survives it intact.

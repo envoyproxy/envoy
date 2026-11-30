@@ -142,6 +142,19 @@ TEST_F(JsonFlusherTest, TagsEmitted) {
   EXPECT_NE(messages[0].find("\"region\":\"us-east\""), std::string::npos);
 }
 
+TEST_F(JsonFlusherTest, GlobalTagsEmitted) {
+  setupCounterAndGauge();
+  wireSnapshot();
+
+  // The metric's own env tag takes precedence over the global tag with the same name.
+  auto messages = flusher_.flush(snapshot_, 0, {{"env", "global"}, {"zone", "a"}});
+  ASSERT_EQ(1, messages.size());
+
+  EXPECT_NE(messages[0].find("\"env\":\"prod\""), std::string::npos);
+  EXPECT_EQ(messages[0].find("\"env\":\"global\""), std::string::npos);
+  EXPECT_NE(messages[0].find("\"zone\":\"a\""), std::string::npos);
+}
+
 TEST_F(JsonFlusherTest, TagsDisabled) {
   KafkaMetricsFlusher no_tags_flusher(true, false, SerializationFormat::Json);
 
@@ -291,6 +304,22 @@ TEST_F(ProtobufFlusherTest, LabelsEmitted) {
   EXPECT_TRUE(found_region);
 }
 
+TEST_F(ProtobufFlusherTest, GlobalLabelsEmitted) {
+  setupCounterAndGauge();
+  wireSnapshot();
+
+  auto messages = flusher_.flush(snapshot_, 0, {{"region", "global"}, {"zone", "a"}});
+  auto msg = parseMessage(messages[0]);
+
+  const auto& counter_metric = msg.envoy_metrics(0).metric(0);
+  ASSERT_EQ(3, counter_metric.label_size());
+  EXPECT_EQ("zone", counter_metric.label(0).name());
+  EXPECT_EQ("a", counter_metric.label(0).value());
+  EXPECT_EQ("env", counter_metric.label(1).name());
+  EXPECT_EQ("region", counter_metric.label(2).name());
+  EXPECT_EQ("us-east", counter_metric.label(2).value());
+}
+
 TEST_F(ProtobufFlusherTest, LabelsDisabled) {
   KafkaMetricsFlusher no_labels_flusher(true, false, SerializationFormat::Protobuf);
 
@@ -362,7 +391,7 @@ TEST_F(KafkaStatsSinkTest, ProduceCalledOnFlush) {
 
   KafkaMetricsFlusher flusher(true, true);
   KafkaStatsSink sink(std::move(mock_producer), "test-topic", 0, std::move(flusher));
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 TEST_F(KafkaStatsSinkTest, ProduceFailureLogged) {
@@ -378,7 +407,7 @@ TEST_F(KafkaStatsSinkTest, ProduceFailureLogged) {
   EXPECT_CALL(*producer_ptr, poll(_)).Times(testing::AtLeast(1));
 
   KafkaStatsSink sink(std::move(mock_producer), "test-topic", 0, KafkaMetricsFlusher(true, true));
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 TEST_F(KafkaStatsSinkTest, BatchingProducesMultipleMessages) {
@@ -395,7 +424,7 @@ TEST_F(KafkaStatsSinkTest, BatchingProducesMultipleMessages) {
 
   KafkaMetricsFlusher flusher(true, true);
   KafkaStatsSink sink(std::move(mock_producer), "test-topic", 1, std::move(flusher));
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 TEST_F(KafkaStatsSinkTest, ProtobufFormatProducesToKafka) {
@@ -411,7 +440,7 @@ TEST_F(KafkaStatsSinkTest, ProtobufFormatProducesToKafka) {
 
   KafkaMetricsFlusher flusher(true, true, SerializationFormat::Protobuf);
   KafkaStatsSink sink(std::move(mock_producer), "test-topic", 0, std::move(flusher));
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 } // namespace

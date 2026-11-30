@@ -169,7 +169,6 @@ public:
     ENVOY_LOG_MISC(error, "Initializing cluster info; slow to construct and destruct...");
     endpoint_stats_initialized_ = true;
 
-    cm_.store_.fixed_tags_ = Stats::TagVector{{"fixed-tag", "fixed-value"}};
     for (uint32_t i = 0; i < NumClusters; i++) {
       std::string name = absl::StrCat("cluster_", i);
       cm_.clusters_storage_.push_back(std::make_unique<FastMockCluster>(name, cm_));

@@ -404,7 +404,7 @@ public:
 
   void extractAndAppendTags(StatName, StatNamePool&, StatNameTagVector&) override {};
   void extractAndAppendTags(absl::string_view, StatNamePool&, StatNameTagVector&) override {};
-  const Stats::TagVector& fixedTags() override { CONSTRUCT_ON_FIRST_USE(Stats::TagVector); }
+  Stats::TagSpan globalTags() const override { return store_.globalTags(); }
 
   void evictUnused() override {
     Thread::LockGuard lock(lock_);

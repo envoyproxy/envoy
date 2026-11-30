@@ -34,6 +34,9 @@ public:
 
     HistogramType histogramType() const { return histogram_type_; }
 
+    // The global tags must outlive the output generation.
+    void setGlobalTags(Stats::TagSpan global_tags) { global_tags_ = global_tags; }
+
     // Return the prometheus output for a group of Counters.
     virtual void generateOutput(Buffer::Instance& output,
                                 const std::vector<const Stats::Counter*>& counters,
@@ -64,14 +67,23 @@ public:
                                 const std::vector<const Stats::ParentHistogram*>& histograms,
                                 const std::string& prefixed_tag_extracted_name) const PURE;
 
+  protected:
+    // Returns the global tags whose sanitized names are not already used by the metric, followed
+    // by the given metric tags. Names are compared after sanitization because that is how they are
+    // emitted, e.g. a global tag "a.b" collides with a metric tag "a_b".
+    Stats::TagVector withGlobalTags(Stats::TagVector&& tags) const;
+
   private:
     HistogramType histogram_type_;
+    Stats::TagSpan global_tags_;
   };
 
   /**
    * Extracts counters and gauges and relevant tags, appending them to
    * the response buffer after sanitizing the metric / label names.
    * Detects based on request headers whether to emit text or protobuf format.
+   * The global_tags are added to every emitted metric unless the metric has its own tag with the
+   * same name.
    * @return uint64_t total number of metric types inserted in response.
    */
   static uint64_t statsAsPrometheus(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -82,7 +94,8 @@ public:
                                     const Http::RequestHeaderMap& request_headers,
                                     Http::ResponseHeaderMap& response_headers,
                                     Buffer::Instance& response, const StatsParams& params,
-                                    const Stats::CustomStatNamespaces& custom_namespaces);
+                                    const Stats::CustomStatNamespaces& custom_namespaces,
+                                    Stats::TagSpan global_tags = {});
 
   static uint64_t
   statsAsPrometheusText(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -91,17 +104,17 @@ public:
                         const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
                         const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
                         const StatsParams& params,
-                        const Stats::CustomStatNamespaces& custom_namespaces);
+                        const Stats::CustomStatNamespaces& custom_namespaces,
+                        Stats::TagSpan global_tags = {});
 
-  static uint64_t
-  statsAsPrometheusProtobuf(const std::vector<Stats::CounterSharedPtr>& counters,
-                            const std::vector<Stats::GaugeSharedPtr>& gauges,
-                            const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-                            const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-                            const Upstream::ClusterManager& cluster_manager,
-                            Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
-                            const StatsParams& params,
-                            const Stats::CustomStatNamespaces& custom_namespaces);
+  static uint64_t statsAsPrometheusProtobuf(
+      const std::vector<Stats::CounterSharedPtr>& counters,
+      const std::vector<Stats::GaugeSharedPtr>& gauges,
+      const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
+      const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+      const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
+      Buffer::Instance& response, const StatsParams& params,
+      const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan global_tags = {});
 
   static uint64_t
   generateWithOutputFormat(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -111,7 +124,7 @@ public:
                            const Upstream::ClusterManager& cluster_manager,
                            Buffer::Instance& response, const StatsParams& params,
                            const Stats::CustomStatNamespaces& custom_namespaces,
-                           OutputFormat& output_format);
+                           OutputFormat& output_format, Stats::TagSpan global_tags = {});
 
   /**
    * Format the given tags, returning a string as a comma-separated list
