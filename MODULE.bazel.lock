@@ -7890,6 +7890,22 @@
         }
       }
     },
+    "@@rules_rust+//rust:miri.bzl%miri": {
+      "general": {
+        "bzlTransitiveDigest": "2GJeTJ4jZKDuZQ2Im+4p/hQ6W/nF1CASrYKgvAwzPE4=",
+        "usagesDigest": "FsxuOQACiaM+YKJSCPaMpf2knMaa03XFmqBoRgT+c54=",
+        "recordedInputs": [],
+        "generatedRepoSpecs": {
+          "rust_miri": {
+            "repoRuleId": "@@rules_rust+//rust/private:miri_repository.bzl%_repository",
+            "attributes": {
+              "iso_date": "2026-11-26",
+              "sha256s": {}
+            }
+          }
+        }
+      }
+    },
     "@@rules_shellcheck+//shellcheck/internal:extensions.bzl%shellcheck": {
       "general": {
         "bzlTransitiveDigest": "UvNMgFXQJpAxVrgBVTw31S0QzH49Ratmk6KTSzBpl/0=",

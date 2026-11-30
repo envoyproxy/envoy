@@ -140,6 +140,12 @@ local_path_override(
 )
 
 single_version_override(
+    module_name = "rules_rust",
+    patch_strip = 1,
+    patches = ["//bazel:rules_rust_miri.patch"],
+)
+
+single_version_override(
     module_name = "proxy-wasm-cpp-sdk",
     version = "0.0.0-250925-e5256b0.envoy.1",
 )
@@ -526,11 +532,15 @@ rust.toolchain(
         "2026-10-01/rustfmt-nightly-aarch64-unknown-linux-gnu.tar.xz": "b295395704fbd7af046cbd495a1f3313b1d78e75a61d4c5b337af889a71d8dd9",
         "2026-10-01/rustc-nightly-aarch64-unknown-linux-gnu.tar.xz": "a7faaf267839af1bf2364a3a4aae36486de340c26f61ae6c31575802231cee41",
     },
-    versions = ["1.97.1"],
+    versions = ["1.97.1", "nightly/2026-11-26"],
 )
 use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")
+
+miri = use_extension("@rules_rust//rust:miri.bzl", "miri", dev_dependency = True)
+miri.toolchain(iso_date = "2026-11-26")
+use_repo(miri, "rust_miri")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 crate.annotation(
