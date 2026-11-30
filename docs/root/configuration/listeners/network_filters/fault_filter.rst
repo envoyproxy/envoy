@@ -15,8 +15,9 @@ subsequent network filters (such as :ref:`tcp_proxy <config_network_filters_tcp_
 
 When an incoming connection matches an enforced abort fault:
 
-* The connection is closed immediately (``ConnectionCloseType::NoFlush``) before subsequent
+* The connection is closed immediately without flushing pending writes before subsequent
   network filters run, preventing upstream connection attempts.
+* The ``aborts_injected`` stat is incremented.
 * The ``FI`` (``FaultInjected``) response flag and ``fault_filter_abort`` response code /
   connection termination details are recorded on the connection's stream info.
 * If :ref:`filter_metadata <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.filter_metadata>`

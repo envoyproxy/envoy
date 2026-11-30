@@ -40,6 +40,7 @@ message FaultAbort {
 // Configuration for the network fault injection filter.
 message NetworkFault {
   // If specified, the filter will abort incoming connections based on the values in the object.
+  // If not specified, no faults are injected and connections pass through unchanged.
   FaultAbort abort = 1;
 
   // The prefix to use when emitting :ref:`statistics
@@ -47,8 +48,10 @@ message NetworkFault {
   // ``fault.<stat_prefix>.``.
   string stat_prefix = 2 [(validate.rules).string = {min_len: 1}];
 
-  // The runtime key to override the abort percentage. The default is
-  // ``fault.network.abort.abort_percent``.
+  // The runtime key to override the abort percentage. If unset or empty, falls back to
+  // ``fault.network.abort.abort_percent``. Envoy only evaluates this key when :ref:`abort
+  // <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.abort>` is set; if
+  // ``abort`` is unset, this runtime key has no effect.
   string abort_percent_runtime = 3;
 
   // When an abort fault is executed, the metadata struct provided here will be added to the
