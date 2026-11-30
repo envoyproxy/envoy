@@ -21933,7 +21933,8 @@ unsafe extern "C" {
     /** envoy_dynamic_module_on_header_formatter_new is called to create a formatter instance for a
  single HTTP/1 message. Envoy creates one instance each time it begins decoding a message, on the
  worker thread owning the connection, so this is called concurrently against the one shared
- configuration and must be thread-safe.
+ configuration and must be thread-safe. Envoy also creates one instance per HTTP/1 connection
+ that never sees process_key: it formats messages Envoy builds itself, such as local replies.
 
  @param config_module_ptr is the pointer to the in-module header formatter configuration.
  @param formatter_envoy_ptr is the pointer to the DynamicModuleHeaderFormatter object of the

@@ -46,9 +46,9 @@ The following is an example configuration which will preserve HTTP/1 header case
 .. note::
 
    A stateful formatter can only restore the case of headers it saw being decoded. Headers added by
-   Envoy or by filters (e.g. the Lua filter), and messages Envoy builds itself such as local replies,
-   direct responses, or upstream requests that arrived over HTTP/2, are formatted according to the
-   formatter's own rule for unknown headers, e.g. :ref:`formatter_type_on_envoy_headers
+   Envoy or by filters (e.g. the Lua filter), and messages the formatter did not decode, such as local
+   replies, direct responses, or messages that arrived over HTTP/2 or HTTP/3 and leave over HTTP/1, are
+   formatted according to the formatter's own rule for unknown headers, e.g. :ref:`formatter_type_on_envoy_headers
    <envoy_v3_api_field_extensions.http.header_formatters.preserve_case.v3.PreserveCaseFormatterConfig.formatter_type_on_envoy_headers>`
    for the preserve case formatter. Without such a rule they are lowercased.
 
