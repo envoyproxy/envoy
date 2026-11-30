@@ -124,8 +124,8 @@ typed_config:
   EXPECT_EQ(0U, test_server_->counter("fault.tcp_test.aborts_injected")->value());
 
   const std::string log_entry = waitForAccessLog(listener_access_log_name_);
-  // Response flags must not contain FI in dry_run mode, and dynamic metadata must contain the
-  // dry_run_abort marker instead of user-configured filter_metadata.
+  // Response flags must not contain FaultInjected (`FI`) in dry_run mode, and dynamic metadata
+  // must contain the dry_run_abort marker instead of user-configured filter_metadata.
   EXPECT_THAT(log_entry, HasSubstr("-|-|-|-|"));
   EXPECT_THAT(log_entry, HasSubstr("\"dry_run_abort\":true"));
   EXPECT_THAT(log_entry, Not(HasSubstr("experiment_name")));
