@@ -60,9 +60,10 @@ public:
   absl::StatusOr<Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
   create(const ProtoConfig& config,
          std::vector<Upstream::UpstreamLocalAddress> addresses = bindAddresses(nullptr),
-         std::optional<std::string> cluster_name = "cluster_0") {
+         absl::string_view cluster_name = "cluster_0", bool uses_bootstrap_bind_config = false) {
     return factory_.createLocalAddressSelectorWithConfig(
-        config, context_, *stats_store_.rootScope(), std::move(addresses), std::move(cluster_name));
+        config, context_, *stats_store_.rootScope(), std::move(addresses), cluster_name,
+        uses_bootstrap_bind_config);
   }
 
   static bool hasFailOption(const Network::ConnectionSocket::OptionsSharedPtr& options) {
@@ -118,7 +119,8 @@ TEST_F(DynamicModuleLocalAddressSelectorTest, FactoryName) {
 TEST_F(DynamicModuleLocalAddressSelectorTest, RequiresConfig) {
   const auto selector = factory_.createLocalAddressSelector(bindAddresses(nullptr), "cluster_0");
   EXPECT_FALSE(selector.ok());
-  EXPECT_THAT(selector.status().message(), testing::HasSubstr("requires its configuration"));
+  EXPECT_THAT(selector.status().message(),
+              testing::HasSubstr("must override createLocalAddressSelectorWithConfig()"));
 }
 
 TEST_F(DynamicModuleLocalAddressSelectorTest, UseDefault) {
@@ -193,6 +195,18 @@ TEST_F(DynamicModuleLocalAddressSelectorTest, BindWithoutPortFollowsRuntimeGuard
   EXPECT_EQ(0, countBindAddressNoPort(result.socket_options_));
 }
 
+// The selected address is created in the bind config's network namespace.
+TEST_F(DynamicModuleLocalAddressSelectorTest, SelectedAddressKeepsNetworkNamespace) {
+  const auto selector = create(makeConfig("select", "127.0.0.2"),
+                               bindAddresses(std::make_shared<Network::Address::Ipv4Instance>(
+                                   "127.0.0.3", 0, nullptr, "/var/run/netns/upstream")));
+  ASSERT_TRUE(selector.ok()) << selector.status();
+  const auto result = selector.value()->getUpstreamLocalAddress(endpoint_, nullptr, {});
+  ASSERT_NE(nullptr, result.address_);
+  EXPECT_EQ("127.0.0.2:0", result.address_->asString());
+  EXPECT_EQ("/var/run/netns/upstream", result.address_->networkNamespace());
+}
+
 // The connection's own socket options survive every result.
 TEST_F(DynamicModuleLocalAddressSelectorTest, KeepsConnectionSocketOptions) {
   auto connection_options = std::make_shared<Network::ConnectionSocket::Options>();
@@ -253,9 +267,29 @@ TEST_F(DynamicModuleLocalAddressSelectorTest, NonIpEndpointUsesDefault) {
 TEST_F(DynamicModuleLocalAddressSelectorTest, ClusterNameIsPassedToModule) {
   EXPECT_TRUE(create(makeConfig("expect_cluster", "cluster_0")).ok());
 
+  // A cluster that uses the bootstrap's bind config still passes its own name.
+  EXPECT_TRUE(
+      create(makeConfig("expect_cluster", "cluster_0"), bindAddresses(nullptr), "cluster_0", true)
+          .ok());
+
   EXPECT_FALSE(
       create(makeConfig("expect_cluster", "cluster_0"), bindAddresses(nullptr), "cluster_1").ok());
   EXPECT_EQ(1U, failureCounter(context_.serverScope(), "config_init_error", "expect_cluster"));
+}
+
+// A remote module is rejected before loading, even if it is cached.
+TEST_F(DynamicModuleLocalAddressSelectorTest, RemoteModuleRejected) {
+  ProtoConfig config = makeConfig("default");
+  config.mutable_dynamic_module_config()->clear_name();
+  auto* remote = config.mutable_dynamic_module_config()->mutable_module()->mutable_remote();
+  remote->mutable_http_uri()->set_uri("https://example.com/module.so");
+  remote->mutable_http_uri()->set_cluster("cluster_1");
+  remote->mutable_http_uri()->mutable_timeout()->set_seconds(5);
+  remote->set_sha256("abc123");
+  const auto selector = create(config);
+  EXPECT_FALSE(selector.ok());
+  EXPECT_THAT(selector.status().message(), testing::HasSubstr("remote module sources"));
+  EXPECT_EQ(1U, failureCounter(context_.serverScope(), "remote_fetch_error", "default"));
 }
 
 TEST_F(DynamicModuleLocalAddressSelectorTest, ConfigNewRejected) {

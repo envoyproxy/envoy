@@ -11,12 +11,9 @@ namespace DynamicModules {
 
 namespace {
 
-// Mirrors when parseBindConfig() adds IP_BIND_ADDRESS_NO_PORT to a bind config address.
-bool bindAddressNoPortApplies(const Network::Address::InstanceConstSharedPtr& address) {
-  return Runtime::runtimeFeatureEnabled(
-             "envoy.reloadable_features.upstream_bind_config_fix_port_exhaustion") &&
-         ENVOY_SOCKET_IP_BIND_ADDRESS_NO_PORT.hasValue() && address != nullptr &&
-         address->ip() != nullptr && address->ip()->port() == 0;
+// parseBindConfig() adds IP_BIND_ADDRESS_NO_PORT to the bind config addresses that have port 0.
+bool hasPortZero(const Network::Address::InstanceConstSharedPtr& address) {
+  return address != nullptr && address->ip() != nullptr && address->ip()->port() == 0;
 }
 
 Network::ConnectionSocket::OptionsSharedPtr
@@ -91,7 +88,10 @@ DynamicModuleLocalAddressSelector::DynamicModuleLocalAddressSelector(
     Upstream::UpstreamLocalAddressSelectorConstSharedPtr default_selector,
     DynamicModuleLocalAddressSelectorStats stats)
     : config_(std::move(config)), default_selector_(std::move(default_selector)),
-      stats_(std::move(stats)) {}
+      stats_(std::move(stats)),
+      bind_address_no_port_options_(ENVOY_SOCKET_IP_BIND_ADDRESS_NO_PORT.hasValue()
+                                        ? Network::SocketOptionFactory::buildBindAddressNoPort()
+                                        : nullptr) {}
 
 Upstream::UpstreamLocalAddress DynamicModuleLocalAddressSelector::getUpstreamLocalAddress(
     const Network::Address::InstanceConstSharedPtr& endpoint_address,
@@ -124,15 +124,28 @@ Upstream::UpstreamLocalAddress DynamicModuleLocalAddressSelector::getUpstreamLoc
 
 Upstream::UpstreamLocalAddress DynamicModuleLocalAddressSelector::useSelected(
     const Upstream::UpstreamLocalAddress& default_address,
-    const Network::Address::InstanceConstSharedPtr& selected_address) {
+    const Network::Address::InstanceConstSharedPtr& selected_address) const {
+  // The bind config's network namespace is where the socket is created, so it applies to the
+  // selected address too.
+  Network::Address::InstanceConstSharedPtr address = selected_address;
+  if (default_address.address_ != nullptr) {
+    const std::optional<std::string> network_namespace =
+        default_address.address_->networkNamespace();
+    if (network_namespace.has_value()) {
+      address = selected_address->withNetworkNamespace(*network_namespace);
+    }
+  }
+
   Network::ConnectionSocket::OptionsSharedPtr options =
       copyOptions(default_address.socket_options_);
-  // The default address already carries IP_BIND_ADDRESS_NO_PORT when it applies to it.
-  if (bindAddressNoPortApplies(selected_address) &&
-      !bindAddressNoPortApplies(default_address.address_)) {
-    Network::Socket::appendOptions(options, Network::SocketOptionFactory::buildBindAddressNoPort());
+  // The default address already carries IP_BIND_ADDRESS_NO_PORT when it has port 0.
+  if (bind_address_no_port_options_ != nullptr && hasPortZero(address) &&
+      !hasPortZero(default_address.address_) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.upstream_bind_config_fix_port_exhaustion")) {
+    Network::Socket::appendOptions(options, bind_address_no_port_options_);
   }
-  return {selected_address, options};
+  return {address, options};
 }
 
 Upstream::UpstreamLocalAddress DynamicModuleLocalAddressSelector::failConnection(

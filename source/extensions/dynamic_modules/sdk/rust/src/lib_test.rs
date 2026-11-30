@@ -16500,6 +16500,25 @@ fn test_local_address_selector_select_passes_the_endpoint() {
 }
 
 #[test]
+fn test_local_address_selector_select_passes_a_scoped_endpoint() {
+  let (result, _) = run_local_address_selector_select(
+    local_address_selector::LocalAddressSelection::Default,
+    "fe80::1%2",
+    443,
+  );
+  assert!(result);
+  assert_eq!(
+    Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+      "fe80::1".parse().unwrap(),
+      443,
+      0,
+      2
+    ))),
+    LOCAL_ADDRESS_SELECTOR_ENDPOINT.with(|seen| seen.get())
+  );
+}
+
+#[test]
 fn test_local_address_selector_select_results() {
   use local_address_selector::LocalAddressSelection;
 
@@ -16557,6 +16576,14 @@ fn test_local_address_selector_select_rejects_an_invalid_endpoint() {
   assert_eq!(
     (false, None),
     run_local_address_selector_select(LocalAddressSelection::Default, "10.0.0.1", 65536)
+  );
+  assert_eq!(
+    (false, None),
+    run_local_address_selector_select(LocalAddressSelection::Default, "10.0.0.1%2", 443)
+  );
+  assert_eq!(
+    (false, None),
+    run_local_address_selector_select(LocalAddressSelection::Default, "fe80::1%eth0", 443)
   );
   // The module is not asked about an endpoint it cannot represent.
   assert!(LOCAL_ADDRESS_SELECTOR_ENDPOINT

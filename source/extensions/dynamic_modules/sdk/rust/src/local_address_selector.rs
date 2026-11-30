@@ -7,7 +7,7 @@
 
 use crate::{abi, envoy_log_warn, ffi_export};
 use std::ffi::c_void;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::ptr;
 
 /// The source address of an upstream connection, as selected by
@@ -19,13 +19,14 @@ pub enum LocalAddressSelection {
   Default,
   /// Bind the connection to this source address and port. A port of 0 lets the kernel pick the
   /// port at connect time. The address must have the same IP family as the endpoint, or the
-  /// connection fails.
+  /// connection fails. The socket keeps the bind config's network namespace and socket options.
   Address(IpAddr, u16),
-  /// Fail the connection. Envoy closes it before it connects, and the connection pool handles it
-  /// as a local origin connect failure of the host. It fails the requests waiting for a
-  /// connection to the host, and outlier detection counts the failure against the host, as a 503
-  /// response unless the cluster's outlier detection sets `split_external_local_origin_errors`.
-  /// A module that fails the connections of a healthy host can therefore get the host ejected.
+  /// Fail the connection. Envoy closes it without connecting, and the connection pool handles it
+  /// as a local origin connect failure of the host. It fails every request waiting for a
+  /// connection to the host, and outlier detection counts each of them against the host, as a 503
+  /// response, or as a local origin failure if the cluster's outlier detection sets
+  /// `split_external_local_origin_errors`. Either way, failing one connection with several
+  /// requests waiting can get a healthy host ejected. Active health checks of the host fail too.
   Fail,
 }
 
@@ -39,7 +40,10 @@ pub trait LocalAddressSelectorConfig: Send + Sync {
   /// Selects the source address of an upstream connection to `endpoint`.
   ///
   /// Envoy calls this once per connection attempt, including each happy eyeballs attempt, and only
-  /// for IP endpoints.
+  /// for IP endpoints. A scoped IPv6 endpoint keeps its scope ID in the `SocketAddrV6`.
+  ///
+  /// It runs on the worker's event loop, or on the main thread for health checks, so it must not
+  /// block.
   fn select(&self, endpoint: SocketAddr) -> LocalAddressSelection;
 }
 
@@ -140,9 +144,15 @@ ffi_export! {
 }
 
 fn parse_endpoint(ip: &str, port: u32) -> Option<SocketAddr> {
-  let ip = ip.parse::<IpAddr>().ok()?;
   let port = u16::try_from(port).ok()?;
-  Some(SocketAddr::new(ip, port))
+  // Envoy appends the numeric scope ID to a scoped IPv6 address, as in `fe80::1%2`, which `IpAddr`
+  // does not parse.
+  if let Some((ip, scope_id)) = ip.split_once('%') {
+    let ip = ip.parse::<Ipv6Addr>().ok()?;
+    let scope_id = scope_id.parse::<u32>().ok()?;
+    return Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)));
+  }
+  Some(SocketAddr::new(ip.parse::<IpAddr>().ok()?, port))
 }
 
 /// Translates a selection into the return value of the select hook, recording the address with

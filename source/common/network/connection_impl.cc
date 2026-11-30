@@ -1181,6 +1181,16 @@ ClientConnectionImpl::~ClientConnectionImpl() {
 }
 
 void ClientConnectionImpl::connect() {
+  // A failed pre-bind socket option or bind has already scheduled the close. Connecting anyway
+  // would reach the remote host from a source address the kernel picks.
+  if (immediate_error_event_ == ConnectionEvent::LocalClose &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.client_connection_skip_connect_after_local_error")) {
+    ENVOY_CONN_LOG_EVENT(debug, "client_connection_skip_connect",
+                         "not connecting to {} after a local error", *this,
+                         socket_->connectionInfoProvider().remoteAddress()->asString());
+    return;
+  }
   ENVOY_CONN_LOG_EVENT(debug, "client_connection", "connecting to {}", *this,
                        socket_->connectionInfoProvider().remoteAddress()->asString());
   const Api::SysCallIntResult result = transport_socket_->connect(*socket_);

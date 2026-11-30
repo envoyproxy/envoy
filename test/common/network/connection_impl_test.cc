@@ -1985,6 +1985,39 @@ TEST_P(ConnectionImplTest, BindFailureTest) {
   EXPECT_THAT(client_connection_->transportFailureReason(), StartsWith("failed to bind to"));
 }
 
+// A client connection whose pre-bind socket option failed closes without connecting.
+TEST_P(ConnectionImplTest, PreBindFailureSkipsConnect) {
+  for (const bool skip_connect : {true, false}) {
+    SCOPED_TRACE(skip_connect);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.client_connection_skip_connect_after_local_error",
+          skip_connect ? "true" : "false"}});
+    dispatcher_ = api_->allocateDispatcher("test_thread");
+
+    auto option = std::make_shared<NiceMock<MockSocketOption>>();
+    EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    auto options = std::make_shared<Socket::Options>();
+    options->push_back(option);
+    auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+    if (skip_connect) {
+      EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+    } else {
+      EXPECT_CALL(*transport_socket, connect(_)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+    }
+
+    ClientConnectionPtr client_connection =
+        dispatcher_->createClientConnection(Network::Test::getCanonicalLoopbackAddress(GetParam()),
+                                            nullptr, std::move(transport_socket), options, nullptr);
+    StrictMock<MockConnectionCallbacks> callbacks;
+    client_connection->addConnectionCallbacks(callbacks);
+    client_connection->connect();
+    EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+}
+
 // ReadOnCloseTest verifies that the read filter's onData function is invoked with available data
 // when the connection is closed.
 TEST_P(ConnectionImplTest, ReadOnCloseTest) {

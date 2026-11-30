@@ -37,6 +37,9 @@ using DynamicModuleLocalAddressSelectorConfigSharedPtr =
  * configuration is destroyed before the module is unloaded.
  */
 class DynamicModuleLocalAddressSelectorConfig {
+  // Declared first so it is destroyed after every other member.
+  Extensions::DynamicModules::DynamicModulePtr module_;
+
 public:
   /**
    * Resolves the selector symbols and creates the in-module configuration.
@@ -45,7 +48,7 @@ public:
    * @param module is the loaded dynamic module.
    * @param selector_name is passed to the module's config_new hook.
    * @param selector_config is passed to the module's config_new hook.
-   * @param cluster_name is passed to the module's config_new hook. Empty for the bootstrap.
+   * @param cluster_name is passed to the module's config_new hook.
    */
   static absl::StatusOr<DynamicModuleLocalAddressSelectorConfigSharedPtr>
   create(Extensions::DynamicModules::DynamicModulePtr module, absl::string_view selector_name,
@@ -61,8 +64,6 @@ private:
       Extensions::DynamicModules::DynamicModulePtr module);
 
   OnLocalAddressSelectorConfigDestroyType on_config_destroy_{nullptr};
-  // Declared last so it is destroyed after every other member.
-  Extensions::DynamicModules::DynamicModulePtr module_;
 };
 
 /**
@@ -127,16 +128,19 @@ public:
       OptRef<const Network::TransportSocketOptions> transport_socket_options) const override;
 
 private:
-  // Keeps the default selection's socket options so the bind config's options still apply.
-  static Upstream::UpstreamLocalAddress
+  // Applies the bind config's network namespace and socket options to the selected address.
+  Upstream::UpstreamLocalAddress
   useSelected(const Upstream::UpstreamLocalAddress& default_address,
-              const Network::Address::InstanceConstSharedPtr& selected_address);
+              const Network::Address::InstanceConstSharedPtr& selected_address) const;
   static Upstream::UpstreamLocalAddress
   failConnection(const Upstream::UpstreamLocalAddress& default_address);
 
   const DynamicModuleLocalAddressSelectorConfigSharedPtr config_;
   const Upstream::UpstreamLocalAddressSelectorConstSharedPtr default_selector_;
   const DynamicModuleLocalAddressSelectorStats stats_;
+  // IP_BIND_ADDRESS_NO_PORT, built once and shared by every connection. Null if the platform lacks
+  // it.
+  const Network::Socket::OptionsSharedPtr bind_address_no_port_options_;
 };
 
 } // namespace DynamicModules

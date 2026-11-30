@@ -19,17 +19,12 @@ public:
     return "envoy.upstream.local_address_selector.dynamic_modules";
   }
 
-  // The selector needs its config, so Envoy must go through createLocalAddressSelectorWithConfig().
-  absl::StatusOr<Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
-  createLocalAddressSelector(std::vector<Upstream::UpstreamLocalAddress> upstream_local_addresses,
-                             std::optional<std::string> cluster_name) const override;
-
   absl::StatusOr<Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
   createLocalAddressSelectorWithConfig(
       const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context,
       Stats::Scope& stats_scope,
       std::vector<Upstream::UpstreamLocalAddress> upstream_local_addresses,
-      std::optional<std::string> cluster_name) const override;
+      absl::string_view cluster_name, bool uses_bootstrap_bind_config) const override;
 
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
     return std::make_unique<envoy::extensions::local_address_selectors::dynamic_modules::v3::

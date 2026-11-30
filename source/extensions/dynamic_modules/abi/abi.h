@@ -21356,8 +21356,9 @@ typedef void* envoy_dynamic_module_type_local_address_selector_envoy_ptr;
  * @param config_envoy_ptr is the pointer to the DynamicModuleLocalAddressSelectorConfig object.
  * @param name is the selector_name from the configuration.
  * @param config is the selector_config from the configuration.
- * @param cluster_name is the name of the cluster whose upstream_bind_config sets the selector.
- *        It is empty when the selector comes from the bootstrap bind config.
+ * @param cluster_name is the name of the cluster that the selector is created for. A selector set
+ *        in the bootstrap bind config is created for every cluster without its own bind config,
+ *        including the xDS clusters, each with its own name.
  * @return a pointer to the in-module selector configuration. Returning nullptr rejects the
  *         configuration, and with it the cluster.
  */
@@ -21381,28 +21382,32 @@ void envoy_dynamic_module_on_local_address_selector_config_destroy(
  * envoy_dynamic_module_on_local_address_selector_select is called before Envoy creates each
  * upstream connection of the cluster, to pick its source address. Envoy calls it once per attempt,
  * including each happy eyeballs attempt. It is called on worker threads and on the main thread, for
- * example for health checks, so it can run concurrently for the same configuration.
+ * example for health checks, so it can run concurrently for the same configuration. It runs on the
+ * thread's event loop, so the module must not block.
  *
- * Envoy only calls this hook for IP endpoints. A non-IP endpoint uses the default selection.
+ * Envoy only calls this hook for IP endpoints. A non-IP endpoint uses the default selection. The
+ * DynamicModuleLocalAddressSelector API docs list the connections that do not follow the result,
+ * such as those redirected to an HTTP/1.1 proxy.
  *
  * To use its own address, the module calls
  * envoy_dynamic_module_callback_local_address_selector_set_address and returns true. Returning true
  * without setting an address keeps the address that the default local address selector picks from
  * the bind config.
  *
- * Returning false fails the connection. Envoy closes it before it connects, and the connection pool
+ * Returning false fails the connection. Envoy closes it without connecting, and the connection pool
  * handles it as a local origin connect failure of the host. The pool counts
- * upstream_cx_connect_fail and fails the requests waiting for a connection to the host, unless
- * another connection that is being established can serve them. Outlier detection counts the
- * failure against the host. Unless the cluster's outlier detection sets
- * split_external_local_origin_errors, it counts as a 503 response, so failing connections for an
- * endpoint can eject a healthy host.
+ * upstream_cx_connect_fail and fails every request waiting for a connection to the host. Outlier
+ * detection counts each of those requests against the host, as a 503 response, or as a local origin
+ * failure if the cluster's outlier detection sets split_external_local_origin_errors. Either way,
+ * failing one connection with several requests waiting can eject a healthy host. Active health
+ * checks of the host fail too.
  *
  * @param config_module_ptr is the pointer to the in-module selector configuration.
  * @param selector_envoy_ptr is the pointer to the Envoy selection context. It is only valid during
  *        this call.
- * @param endpoint_address is the IP address of the upstream endpoint, without brackets for IPv6.
- *        The buffer is owned by Envoy and is only valid during this call.
+ * @param endpoint_address is the IP address of the upstream endpoint, without brackets for IPv6. A
+ *        scoped IPv6 address ends with ``%`` and its numeric scope ID, as in ``fe80::1%2``. The
+ *        buffer is owned by Envoy and is only valid during this call.
  * @param endpoint_port is the port of the upstream endpoint.
  * @return true to create the connection, false to fail it.
  */
@@ -21422,8 +21427,8 @@ bool envoy_dynamic_module_on_local_address_selector_select(
  *
  * The address must have the same IP family as the endpoint. Otherwise binding the socket fails and
  * Envoy fails the connection. When the port is 0, the kernel picks the port at connect time, as for
- * a ``source_address`` with port 0. Envoy keeps the socket options of the bind config, so options
- * such as freebind and keepalive still apply.
+ * a ``source_address`` with port 0. Envoy keeps the network namespace and the socket options of the
+ * bind config, so options such as freebind and keepalive still apply.
  *
  * @param selector_envoy_ptr is the pointer to the Envoy selection context.
  * @param address is the source IP address, without brackets for IPv6. The buffer is owned by the

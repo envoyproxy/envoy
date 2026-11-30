@@ -19,17 +19,10 @@ using ProtoConfig = envoy::extensions::local_address_selectors::dynamic_modules:
     DynamicModuleLocalAddressSelector;
 
 absl::StatusOr<Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
-DynamicModuleLocalAddressSelectorFactory::createLocalAddressSelector(
-    std::vector<Upstream::UpstreamLocalAddress>, std::optional<std::string>) const {
-  return absl::InvalidArgumentError(
-      "envoy.upstream.local_address_selector.dynamic_modules requires its configuration");
-}
-
-absl::StatusOr<Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
 DynamicModuleLocalAddressSelectorFactory::createLocalAddressSelectorWithConfig(
     const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context,
     Stats::Scope& stats_scope, std::vector<Upstream::UpstreamLocalAddress> upstream_local_addresses,
-    std::optional<std::string> cluster_name) const {
+    absl::string_view cluster_name, bool uses_bootstrap_bind_config) const {
   const auto& proto_config = MessageUtil::downcastAndValidate<const ProtoConfig&>(
       config, context.messageValidationVisitor());
   const std::string& selector_name = proto_config.selector_name();
@@ -40,21 +33,24 @@ DynamicModuleLocalAddressSelectorFactory::createLocalAddressSelectorWithConfig(
       Registry::FactoryRegistry<Upstream::UpstreamLocalAddressSelectorFactory>::getFactory(
           "envoy.upstream.local_address_selector.default_local_address_selector");
   ASSERT(default_factory != nullptr);
-  auto default_selector = default_factory->createLocalAddressSelector(
-      std::move(upstream_local_addresses), cluster_name);
+  auto default_selector = default_factory->createLocalAddressSelectorWithConfig(
+      Protobuf::Empty(), context, stats_scope, std::move(upstream_local_addresses), cluster_name,
+      uses_bootstrap_bind_config);
   RETURN_IF_NOT_OK_REF(default_selector.status());
 
-  // No init manager is passed, so only the synchronous local-file and by-name module sources can
-  // succeed here.
-  auto load_result = Extensions::DynamicModules::newDynamicModuleByConfig(
-      proto_config.dynamic_module_config(), selector_name, context);
-  RETURN_IF_NOT_OK_REF(load_result.status());
-  if (load_result->loaded == nullptr) {
+  // The selector is created synchronously with its cluster, so a remote module cannot be fetched.
+  // Reject it even when it is cached, so that the config does not depend on the cache.
+  const auto& module_config = proto_config.dynamic_module_config();
+  if (module_config.has_module() && module_config.module().has_remote()) {
     Extensions::DynamicModules::incrementLoadFailure(
-        context, selector_name, Extensions::DynamicModules::ModuleLoadErrorStat);
+        context, selector_name, Extensions::DynamicModules::RemoteFetchErrorStat);
     return absl::InvalidArgumentError(
         "dynamic module local address selectors do not support remote module sources");
   }
+  auto load_result =
+      Extensions::DynamicModules::newDynamicModuleByConfig(module_config, selector_name, context);
+  RETURN_IF_NOT_OK_REF(load_result.status());
+  ASSERT(load_result->loaded != nullptr);
 
   std::string selector_config;
   if (proto_config.has_selector_config()) {
@@ -69,7 +65,7 @@ DynamicModuleLocalAddressSelectorFactory::createLocalAddressSelectorWithConfig(
   }
 
   auto selector_module_config = DynamicModuleLocalAddressSelectorConfig::create(
-      std::move(load_result->loaded), selector_name, selector_config, cluster_name.value_or(""));
+      std::move(load_result->loaded), selector_name, selector_config, cluster_name);
   if (!selector_module_config.ok()) {
     // A missing symbol is a module problem and a rejected config_new is a config problem.
     Extensions::DynamicModules::incrementLoadFailure(

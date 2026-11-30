@@ -523,7 +523,8 @@ createUpstreamLocalAddressSelector(
         local_address_selector_config->typed_config(), validation_visitor, *selector_config));
   }
   auto selector_or_error = local_address_selector_factory->createLocalAddressSelectorWithConfig(
-      *selector_config, server_context, stats_scope, config_or_error.value(), cluster_name);
+      *selector_config, server_context, stats_scope, config_or_error.value(), cluster_config.name(),
+      !cluster_config.has_upstream_bind_config());
   RETURN_IF_NOT_OK_REF(selector_or_error.status());
   return selector_or_error.value();
 }

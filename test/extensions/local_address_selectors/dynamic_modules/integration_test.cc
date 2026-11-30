@@ -29,6 +29,25 @@ public:
   // Sets the dynamic module selector on the upstream cluster's bind config and starts Envoy.
   void initializeWithSelector(const std::string& selector_name,
                               const std::string& selector_config = "") {
+    addSelector(selector_name, selector_config);
+    initialize();
+  }
+
+  // Like initializeWithSelector(), but moves the bind config to the bootstrap, which the cluster
+  // then uses since it has none of its own.
+  void initializeWithBootstrapSelector(const std::string& selector_name,
+                                       const std::string& selector_config = "") {
+    addSelector(selector_name, selector_config);
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
+      *bootstrap.mutable_cluster_manager()->mutable_upstream_bind_config() =
+          cluster->upstream_bind_config();
+      cluster->clear_upstream_bind_config();
+    });
+    initialize();
+  }
+
+  void addSelector(const std::string& selector_name, const std::string& selector_config) {
     const std::string& language = std::get<1>(GetParam());
     const std::string module_name =
         language == "rust" ? "local_address_selector_integration_test" : "local_address_selector";
@@ -56,7 +75,6 @@ public:
       selector->set_name("envoy.upstream.local_address_selector.dynamic_modules");
       std::ignore = selector->mutable_typed_config()->PackFrom(proto);
     });
-    initialize();
   }
 
   // Sets a source address in the upstream cluster's bind config.
@@ -148,6 +166,17 @@ TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, UseDefault) {
   EXPECT_EQ(1, counter("dynamic_module_local_address_selector.default"));
 }
 
+// A selector from the bootstrap's bind config gets the name of the cluster it is created for.
+TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, BootstrapSelectorGetsClusterName) {
+  initializeWithBootstrapSelector("expect_cluster", "cluster_0");
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1, counter("dynamic_module_local_address_selector.default"));
+}
+
 // A failed selection closes the upstream connection before it connects.
 TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, FailsConnection) {
   initializeWithSelector("fail");
@@ -156,9 +185,12 @@ TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, FailsConnection) {
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("503", response->headers().getStatusValue());
-  test_server_->waitForCounterGe("cluster.cluster_0.upstream_cx_connect_fail", 1);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_connect_fail", testing::Ge(1));
   EXPECT_EQ(counter("upstream_cx_total"), counter("dynamic_module_local_address_selector.failed"));
   EXPECT_EQ(0, counter("dynamic_module_local_address_selector.selected"));
+  // Envoy closed the connection without connecting, so the upstream never saw it.
+  EXPECT_FALSE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_,
+                                                         std::chrono::milliseconds(100)));
 }
 
 // With preconnect, a selector that fails every connection makes the pool open at most the
@@ -179,7 +211,8 @@ TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, FailWithPreconnectDoesN
     auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
     ASSERT_TRUE(response->waitForEndStream());
     EXPECT_EQ("503", response->headers().getStatusValue());
-    test_server_->waitForCounterGe("cluster.cluster_0.upstream_cx_connect_fail", request);
+    test_server_->waitForCounter("cluster.cluster_0.upstream_cx_connect_fail",
+                                 testing::Ge(request));
 
     // Give a churning pool time to show itself, then check it stopped.
     const uint64_t connections = counter("upstream_cx_total");

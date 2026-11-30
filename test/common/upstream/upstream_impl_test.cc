@@ -4533,22 +4533,17 @@ TEST_F(StaticClusterImplTest, CustomUpstreamLocalAddressSelector) {
 // Records what createLocalAddressSelectorWithConfig() receives.
 class ConfigRecordingLocalAddressSelectorFactory : public UpstreamLocalAddressSelectorFactory {
 public:
-  absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
-  createLocalAddressSelector(std::vector<UpstreamLocalAddress>,
-                             std::optional<std::string>) const override {
-    return absl::InternalError("createLocalAddressSelectorWithConfig was not called");
-  }
-
   absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr> createLocalAddressSelectorWithConfig(
       const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context,
       Stats::Scope& stats_scope, std::vector<UpstreamLocalAddress> upstream_local_addresses,
-      std::optional<std::string> cluster_name) const override {
+      absl::string_view cluster_name, bool uses_bootstrap_bind_config) const override {
     config_value_ = dynamic_cast<const Protobuf::StringValue&>(config).value();
     context_ = &context;
     stats_scope_ = &stats_scope;
-    cluster_name_ = cluster_name;
+    cluster_name_ = std::string(cluster_name);
+    uses_bootstrap_bind_config_ = uses_bootstrap_bind_config;
     return TestUpstreamLocalAddressSelectorFactory().createLocalAddressSelector(
-        std::move(upstream_local_addresses), std::move(cluster_name));
+        std::move(upstream_local_addresses), cluster_name_);
   }
 
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
@@ -4560,8 +4555,18 @@ public:
   mutable std::string config_value_;
   mutable Server::Configuration::ServerFactoryContext* context_{};
   mutable Stats::Scope* stats_scope_{};
-  mutable std::optional<std::string> cluster_name_;
+  mutable std::string cluster_name_;
+  mutable std::optional<bool> uses_bootstrap_bind_config_;
 };
+
+void setRecordingLocalAddressSelector(envoy::config::core::v3::BindConfig& bind_config) {
+  bind_config.mutable_source_address()->set_address("1.2.3.5");
+  auto* selector_config = bind_config.mutable_local_address_selector();
+  selector_config->set_name("test.config.recording.local.address.selector");
+  Protobuf::StringValue value;
+  value.set_value("selector-config");
+  std::ignore = selector_config->mutable_typed_config()->PackFrom(value);
+}
 
 // A selector factory that overrides createLocalAddressSelectorWithConfig() gets its unpacked
 // typed_config, the server context, the cluster's stats scope, and the cluster name.
@@ -4571,13 +4576,7 @@ TEST_F(StaticClusterImplTest, LocalAddressSelectorReceivesConfig) {
   envoy::config::cluster::v3::Cluster config;
   config.set_name("staticcluster");
   config.mutable_connect_timeout();
-  auto* bind_config = config.mutable_upstream_bind_config();
-  bind_config->mutable_source_address()->set_address("1.2.3.5");
-  auto* selector_config = bind_config->mutable_local_address_selector();
-  selector_config->set_name("test.config.recording.local.address.selector");
-  Protobuf::StringValue value;
-  value.set_value("selector-config");
-  std::ignore = selector_config->mutable_typed_config()->PackFrom(value);
+  setRecordingLocalAddressSelector(*config.mutable_upstream_bind_config());
 
   Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
                                                              false);
@@ -4587,12 +4586,57 @@ TEST_F(StaticClusterImplTest, LocalAddressSelectorReceivesConfig) {
   EXPECT_EQ(&server_context_, factory.context_);
   EXPECT_EQ(&cluster->info()->statsScope(), factory.stats_scope_);
   EXPECT_EQ("staticcluster", factory.cluster_name_);
+  EXPECT_EQ(false, factory.uses_bootstrap_bind_config_);
   Network::Address::InstanceConstSharedPtr remote_address =
       std::make_shared<Network::Address::Ipv4Instance>("3.4.5.6", 80, nullptr);
   EXPECT_EQ("1.2.3.5:0", cluster->info()
                              ->getUpstreamLocalAddressSelector()
                              ->getUpstreamLocalAddress(remote_address, nullptr, {})
                              .address_->asString());
+}
+
+// A cluster without its own bind config gets a selector from the bootstrap's bind config, which
+// still receives the name of the cluster.
+TEST_F(StaticClusterImplTest, BootstrapLocalAddressSelectorReceivesClusterName) {
+  ConfigRecordingLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  setRecordingLocalAddressSelector(server_context_.cluster_manager_.mutableBindConfig());
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+
+  EXPECT_EQ("selector-config", factory.config_value_);
+  EXPECT_EQ("staticcluster", factory.cluster_name_);
+  EXPECT_EQ(true, factory.uses_bootstrap_bind_config_);
+}
+
+// A factory that overrides neither creation method fails the cluster instead of crashing.
+TEST_F(StaticClusterImplTest, LocalAddressSelectorWithoutCreateMethodIsRejected) {
+  class NoCreateLocalAddressSelectorFactory : public UpstreamLocalAddressSelectorFactory {
+  public:
+    ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+      return std::make_unique<Protobuf::StringValue>();
+    }
+    std::string name() const override { return "test.no.create.local.address.selector"; }
+  };
+  NoCreateLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  auto* selector_config = config.mutable_upstream_bind_config()->mutable_local_address_selector();
+  selector_config->set_name("test.no.create.local.address.selector");
+  std::ignore = selector_config->mutable_typed_config()->PackFrom(Protobuf::StringValue());
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  EXPECT_THAT_THROWS_MESSAGE(
+      createCluster(config, factory_context), EnvoyException,
+      testing::HasSubstr("must override createLocalAddressSelectorWithConfig()"));
 }
 
 TEST_F(StaticClusterImplTest, HappyEyeballsConfig) {
