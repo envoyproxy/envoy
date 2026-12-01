@@ -60,7 +60,6 @@ TEST_F(NullOverloadManagerTest, NullOverloadManagerOverloadState) {
 
 TEST_F(NullOverloadManagerTest, NullOverloadManagerNoOpOperations) {
   NullOverloadManager overload_manager(thread_local_, false);
-  EXPECT_EQ(nullptr, overload_manager.httpRequestExemptionMatcher());
   EXPECT_TRUE(overload_manager.registerForAction("envoy.overload_actions.shrink_heap", dispatcher_,
                                                  [](OverloadActionState) {}));
   auto* point = overload_manager.getLoadShedPoint("envoy.load_shed_point.dummy_point");

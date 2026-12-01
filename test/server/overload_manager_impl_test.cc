@@ -885,25 +885,6 @@ TEST_F(OverloadManagerImplTest, ActionWithUnexpectedTypedConfig) {
                           ".* unexpected .* typed_config .*");
 }
 
-TEST_F(OverloadManagerImplTest, HttpRequestExemptionMatcher) {
-  auto config = parseConfig(kRegularStateConfig);
-  auto* predicate = config.mutable_http_request_exemption_matcher();
-  auto* single = predicate->mutable_single_predicate();
-  single->mutable_input()->set_name("envoy.matching.inputs.request_headers");
-  single->mutable_input()->mutable_typed_config()->set_type_url(
-      "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput");
-  single->mutable_value_match()->set_exact("true");
-  auto manager = createOverloadManager(config);
-  ASSERT_NE(nullptr, manager->httpRequestExemptionMatcher());
-  EXPECT_EQ(MessageUtil::hash(*predicate),
-            MessageUtil::hash(*manager->httpRequestExemptionMatcher()));
-}
-
-TEST_F(OverloadManagerImplTest, NoHttpRequestExemptionByDefault) {
-  auto manager = createOverloadManager(kRegularStateConfig);
-  EXPECT_EQ(nullptr, manager->httpRequestExemptionMatcher());
-}
-
 TEST_F(OverloadManagerImplTest, ShrinkHeapWithTypedConfig) {
   const std::string config = R"EOF(
     resource_monitors:

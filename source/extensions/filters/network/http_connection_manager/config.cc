@@ -530,14 +530,14 @@ HttpConnectionManagerConfig::HttpConnectionManagerConfig(
   }
 
   auto& server_context = context.serverFactoryContext();
-  if (const auto* predicate = server_context.overloadManager().httpRequestExemptionMatcher();
-      predicate != nullptr) {
+  if (config.has_overload_exemption_matcher()) {
+    const auto& predicate = config.overload_exemption_matcher();
     OverloadExemptionValidationVisitor validation_visitor;
-    SET_AND_RETURN_IF_NOT_OK(validation_visitor.validate(*predicate), creation_status);
-    MessageUtil::validate(*predicate, server_context.messageValidationVisitor());
+    SET_AND_RETURN_IF_NOT_OK(validation_visitor.validate(predicate), creation_status);
+    MessageUtil::validate(predicate, server_context.messageValidationVisitor());
     Matcher::MatchTreeFactory<Http::HttpMatchingData, Server::Configuration::ServerFactoryContext>
         factory(server_context, server_context, validation_visitor);
-    auto matcher_factory = factory.createPredicate(*predicate);
+    auto matcher_factory = factory.createPredicate(predicate);
     overload_exemption_matcher_ = matcher_factory();
   }
 
