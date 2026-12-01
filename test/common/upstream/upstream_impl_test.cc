@@ -1919,19 +1919,30 @@ TEST_F(HostImplTest, HostCluster) {
   EXPECT_EQ("", host->locality().zone());
 }
 
-// Recording a custom load metric on a host counts as a host load update of its cluster, which is
-// how the load stats reporter detects clusters with load to report.
-TEST_F(HostImplTest, LoadMetricStatsUpdateClusterHostLoadUpdates) {
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class HostImplHostLoadUpdatesTest : public HostImplTest,
+                                    public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(LrsSkipIdleClusters, HostImplHostLoadUpdatesTest, testing::Bool());
+
+// Recording a custom load metric on a host counts as a host load update of its cluster if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled, which is how the load stats reporter
+// then detects clusters with load to report. The metric is recorded on the host either way.
+TEST_P(HostImplHostLoadUpdatesTest, LoadMetricStatsUpdateClusterHostLoadUpdates) {
+  const bool count_host_load_updates = GetParam();
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters",
+                               count_host_load_updates ? "true" : "false"}});
   MockClusterMockPrioritySet cluster;
   HostSharedPtr host = makeTestHost(cluster.info_, "tcp://10.0.0.1:1234", 1);
   Stats::Counter& host_load_updates = cluster.info_->load_report_stats_.upstream_host_load_updates_;
   EXPECT_EQ(0U, host_load_updates.value());
 
   host->loadMetricStats().add("metric_a", 1.0);
-  EXPECT_EQ(1U, host_load_updates.value());
+  EXPECT_EQ(count_host_load_updates ? 1U : 0U, host_load_updates.value());
   host->loadMetricStats().add("metric_a", 2.0);
   host->loadMetricStats().add("metric_b", 3.0);
-  EXPECT_EQ(3U, host_load_updates.value());
+  EXPECT_EQ(count_host_load_updates ? 3U : 0U, host_load_updates.value());
 
   // Latching the host metrics does not affect the cluster counter, which is latched by the load
   // stats reporter.
@@ -1940,13 +1951,16 @@ TEST_F(HostImplTest, LoadMetricStatsUpdateClusterHostLoadUpdates) {
   EXPECT_EQ(2U, latched->size());
   EXPECT_EQ(2U, (*latched)["metric_a"].num_requests_with_metric);
   EXPECT_EQ(3.0, (*latched)["metric_a"].total_metric_value);
-  EXPECT_EQ(3U, host_load_updates.value());
-  EXPECT_EQ(3U, host_load_updates.latch());
+  EXPECT_EQ(count_host_load_updates ? 3U : 0U, host_load_updates.value());
+  EXPECT_EQ(count_host_load_updates ? 3U : 0U, host_load_updates.latch());
   EXPECT_EQ(nullptr, host->loadMetricStats().latch());
 }
 
-// A LoadMetricStatsImpl that is not attached to a cluster counter works standalone.
+// A LoadMetricStatsImpl that is not attached to a cluster counter works standalone, also when host
+// load updates are counted (envoy.restart_features.lrs_skip_idle_clusters).
 TEST(LoadMetricStatsImplTest, WithoutUpdateCounter) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters", "true"}});
   LoadMetricStatsImpl stats;
   EXPECT_EQ(nullptr, stats.latch());
   stats.add("metric_a", 1.5);

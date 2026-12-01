@@ -128,7 +128,7 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
   request->MergeFrom(request_template_);
   // Runtime features are evaluated once per report rather than once per cluster or host.
   const bool skip_idle_clusters =
-      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.lrs_skip_idle_clusters");
+      Runtime::runtimeFeatureEnabled("envoy.restart_features.lrs_skip_idle_clusters");
   const bool report_load_for_non_zero_stats =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.report_load_for_non_zero_stats");
   if (message_ != nullptr && message_->send_all_clusters()) {

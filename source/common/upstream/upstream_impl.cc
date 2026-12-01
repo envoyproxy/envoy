@@ -598,8 +598,10 @@ void LoadMetricStatsImpl::add(const absl::string_view key, double value) {
   }
   // Must happen after the host-level update, see
   // ClusterLoadReportStats::upstream_host_load_updates_.
-  if (update_counter_ != nullptr) {
-    update_counter_->inc();
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.restart_features.lrs_skip_idle_clusters")) {
+    if (update_counter_ != nullptr) {
+      update_counter_->inc();
+    }
   }
 }
 

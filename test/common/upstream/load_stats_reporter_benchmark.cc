@@ -6,7 +6,7 @@
 //   bazel run -c opt //test/common/upstream:load_stats_reporter_benchmark
 //     -- --benchmark_filter=SendLoadStatsRequest
 //
-// The runtime feature envoy.reloadable_features.lrs_skip_idle_clusters controls whether the hosts
+// The runtime feature envoy.restart_features.lrs_skip_idle_clusters controls whether the hosts
 // of clusters without load to report are visited.
 
 #include <functional>
@@ -227,7 +227,7 @@ void bmSendLoadStatsRequest(::benchmark::State& state, bool skip_idle_clusters,
   }
   TestScopedRuntime scoped_runtime;
   if (skip_idle_clusters) {
-    scoped_runtime.mergeValues({{"envoy.reloadable_features.lrs_skip_idle_clusters", "true"}});
+    scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters", "true"}});
   }
 
   BenchmarkFixture fixture;
@@ -249,7 +249,7 @@ void bmSendLoadStatsRequest(::benchmark::State& state, bool skip_idle_clusters,
            cluster.prioritySet().hostSetsPerPriority()[0]->hostsPerLocality().get()[0]) {
         // What the data plane records for a request that was issued, completed successfully and
         // carried an ORCA load report. The hosts are real HostImpls, so recording the load metric
-        // also counts a host load update on the cluster.
+        // also counts a host load update on the cluster when idle clusters are skipped.
         host->stats().rq_total_.inc();
         host->stats().rq_success_.inc();
         host->loadMetricStats().add("cpu_utilization", 0.5);

@@ -43,15 +43,15 @@ void recordHostLoadUpdate(const Cluster& cluster) {
 }
 
 // Base of the fixtures below, which run every test with the skipping of idle clusters
-// (envoy.reloadable_features.lrs_skip_idle_clusters) both enabled and disabled. The reports must
+// (envoy.restart_features.lrs_skip_idle_clusters) both enabled and disabled. The reports must
 // be identical in both cases.
 class LoadStatsReporterImplTestBase : public testing::Test {
 public:
   explicit LoadStatsReporterImplTestBase(bool skip_idle_clusters)
       : skip_idle_clusters_(skip_idle_clusters), retry_timer_(new Event::MockTimer()),
         response_timer_(new Event::MockTimer()), async_client_(new Grpc::MockAsyncClient()) {
-    scoped_runtime_.mergeValues({{"envoy.reloadable_features.lrs_skip_idle_clusters",
-                                  skip_idle_clusters ? "true" : "false"}});
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
   }
 
   bool skipIdleClusters() const { return skip_idle_clusters_; }

@@ -32,7 +32,7 @@ namespace {
 
 // Parameterized over IP version, gRPC client type and whether the load stats reporter skips
 // visiting the hosts of clusters without load to report
-// (envoy.reloadable_features.lrs_skip_idle_clusters). The load reports must be the same either way.
+// (envoy.restart_features.lrs_skip_idle_clusters). The load reports must be the same either way.
 class LoadStatsIntegrationParamTest
     : public Grpc::BaseGrpcClientIntegrationParamTest,
       public testing::TestWithParam<
@@ -184,7 +184,7 @@ public:
         cluster_0->mutable_common_lb_config()->mutable_locality_weighted_lb_config();
       }
     });
-    config_helper_.addRuntimeOverride("envoy.reloadable_features.lrs_skip_idle_clusters",
+    config_helper_.addRuntimeOverride("envoy.restart_features.lrs_skip_idle_clusters",
                                       skipIdleClusters() ? "true" : "false");
     HttpIntegrationTest::initialize();
     load_report_upstream_ = fake_upstreams_[0].get();

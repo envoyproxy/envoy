@@ -90,6 +90,12 @@ void setHealthFlag(Upstream::Host::HealthFlag flag, const Host& host, std::strin
   }
 }
 
+void countHostLoadUpdate(const HostDescription& host) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.restart_features.lrs_skip_idle_clusters")) {
+    host.cluster().loadReportStats().upstream_host_load_updates_.inc();
+  }
+}
+
 } // namespace
 
 std::string HostUtility::healthFlagsToString(const Host& host) {
@@ -257,17 +263,17 @@ void HostUtility::forEachOrcaLoadReportRecipient(
 void HostUtility::chargeRequestIssued(const HostDescription& host) {
   host.stats().rq_total_.inc();
   host.stats().rq_active_.inc();
-  host.cluster().loadReportStats().upstream_host_load_updates_.inc();
+  countHostLoadUpdate(host);
 }
 
 void HostUtility::chargeRequestSuccess(const HostDescription& host) {
   host.stats().rq_success_.inc();
-  host.cluster().loadReportStats().upstream_host_load_updates_.inc();
+  countHostLoadUpdate(host);
 }
 
 void HostUtility::chargeRequestError(const HostDescription& host) {
   host.stats().rq_error_.inc();
-  host.cluster().loadReportStats().upstream_host_load_updates_.inc();
+  countHostLoadUpdate(host);
 }
 
 } // namespace Upstream
