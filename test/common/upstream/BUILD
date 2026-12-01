@@ -198,8 +198,10 @@ envoy_cc_test(
         ":cluster_manager_impl_test_common",
         ":test_cluster_manager",
         "//envoy/config:config_validator_interface",
+        "//source/common/http:message_lib",
         "//source/common/router:context_lib",
         "//source/common/upstream:load_balancer_factory_base_lib",
+        "//source/extensions/access_loggers/file:config",
         "//source/extensions/clusters/dns:dns_cluster_lib",
         "//source/extensions/clusters/eds:eds_lib",
         "//source/extensions/clusters/original_dst:original_dst_cluster_lib",
@@ -218,6 +220,7 @@ envoy_cc_test(
         "//test/common/quic:test_utils_lib",
         "//test/config:v2_link_hacks",
         "//test/integration/load_balancers:custom_lb_policy",
+        "//test/mocks/http:http_mocks",
         "//test/mocks/matcher:matcher_mocks",
         "//test/mocks/protobuf:protobuf_mocks",
         "//test/mocks/upstream:cluster_priority_set_mocks",
@@ -274,6 +277,9 @@ envoy_cc_test(
     },
     deps = [
         ":cluster_manager_impl_test_common",
+        "//source/common/common:base64_lib",
+        "//source/common/common:hash_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/clusters/dns:dns_cluster_lib",
         "//source/extensions/clusters/static:static_cluster_lib",
         "//source/extensions/load_balancing_policies/ring_hash:config",
@@ -848,6 +854,7 @@ envoy_cc_test(
         "//envoy/api:api_interface",
         "//envoy/http:client_codec_factory_interface",
         "//envoy/http:codec_interface",
+        "//envoy/router:router_interface",
         "//envoy/upstream:cluster_manager_interface",
         "//source/common/common:hash_lib",
         "//source/common/config:metadata_lib",
@@ -1166,4 +1173,38 @@ envoy_cc_test_library(
 envoy_proto_library(
     name = "metadata_writer_lb_proto",
     srcs = ["metadata_writer_lb.proto"],
+)
+
+envoy_cc_benchmark_binary(
+    name = "load_stats_reporter_benchmark",
+    srcs = ["load_stats_reporter_benchmark.cc"],
+    deps = [
+        "//envoy/common:optref_lib",
+        "//envoy/event:timer_interface",
+        "//envoy/upstream:cluster_manager_interface",
+        "//envoy/upstream:upstream_interface",
+        "//source/common/stats:isolated_store_lib",
+        "//source/common/upstream:load_stats_reporter_lib",
+        "//test/common/upstream:utility_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/grpc:grpc_mocks",
+        "//test/mocks/local_info:local_info_mocks",
+        "//test/mocks/upstream:cluster_info_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/mocks/upstream:cluster_priority_set_mocks",
+        "//test/mocks/upstream:host_set_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:test_runtime_lib",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:string_view",
+        "@benchmark",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/load_stats/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "load_stats_reporter_benchmark_test",
+    benchmark_binary = "load_stats_reporter_benchmark",
 )

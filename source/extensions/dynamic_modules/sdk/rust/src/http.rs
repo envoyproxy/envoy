@@ -452,6 +452,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
 
 /// An opaque object that represents the underlying Envoy Http filter config. This has one to one
 /// mapping with the Envoy Http filter config object as well as [`HttpFilterConfig`] object.
+///
+/// Envoy does not check the header and trailer names and values given to callouts and streams.
+/// Check any that come from request data or other untrusted input with
+/// [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
 pub trait EnvoyHttpFilterConfig {
   /// Define a new counter scoped to this filter config with the given name.
   fn define_counter(
@@ -612,6 +616,9 @@ pub trait EnvoyHttpFilterConfig {
   /// Create a new implementation of the [`EnvoyHttpFilterConfigScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the filter config is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyHttpFilterConfigScheduler>;
 
   /// Perform an HTTP callout from the config context. The result will be delivered to
@@ -1149,6 +1156,10 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
 ///
 /// The Envoy filter object is inherently not thread-safe, and it is always recommended to
 /// access it from the same thread as the one that [`HttpFilter`] event hooks are called.
+///
+/// Envoy does not check the header and trailer names and values given to the setters, local
+/// replies, callouts and streams. Check any that come from request data or other untrusted input
+/// with [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
 #[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)] // Explicit lifetime specifiers are needed for mockall.
 pub trait EnvoyHttpFilter {
@@ -2010,6 +2021,9 @@ pub trait EnvoyHttpFilter {
   fn continue_encoding(&mut self);
 
   /// Create a new implementation of the [`EnvoyHttpFilterScheduler`] trait.
+  ///
+  /// This must only be called on the worker thread that processes the request, i.e. from within
+  /// the HTTP filter callbacks. Only the returned scheduler can be used from any thread.
   ///
   /// ## Example Usage
   ///
