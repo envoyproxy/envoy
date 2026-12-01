@@ -3,4 +3,4 @@ Added the built-in :ref:`WORKER_ID <config_access_log_format_worker_id>` substit
 as ``"-"`` if we are not able to determine the worker id.
 
 The value is unspecified on non-worker threads (rendering as ``"-"`` in text format unless
-omit_empty_values is enabled, or as null/omitted in JSON)
+omit_empty_values is enabled, or as null/omitted in JSON).
