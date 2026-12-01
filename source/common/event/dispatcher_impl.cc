@@ -307,6 +307,7 @@ void DispatcherImpl::deleteInDispatcherThread(DispatcherThreadDeletableConstPtr 
 }
 
 void DispatcherImpl::run(RunType type) {
+  WorkerIdGuard guard(worker_id_);
   run_tid_ = thread_factory_.currentThreadId();
   // Flush all post callbacks before we run the event loop. We do this because there are post
   // callbacks that have to get run before the initial event loop starts running. libevent does

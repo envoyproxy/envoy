@@ -1568,6 +1568,38 @@ TEST(WorkerIdFromThreadNameTest, All) {
   EXPECT_FALSE(workerIdFromThreadName("").has_value());
 }
 
+TEST(WorkerIdGuardTest, Simple) {
+  EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), std::nullopt);
+  {
+    WorkerIdGuard guard(3);
+    EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), 3);
+  }
+  EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), std::nullopt);
+}
+
+TEST(WorkerIdGuardTest, NestedGuards) {
+  EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), std::nullopt);
+
+  {
+    WorkerIdGuard outer_guard(3);
+    EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), 3);
+
+    {
+      WorkerIdGuard inner_guard(7);
+      EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), 7);
+    }
+    EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), 3);
+
+    {
+      WorkerIdGuard non_worker_guard(std::nullopt);
+      EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), std::nullopt);
+    }
+    EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), 3);
+  }
+
+  EXPECT_EQ(WorkerIdGuard::getCurrentWorkerId(), std::nullopt);
+}
+
 TEST(DispatcherWorkerIdTest, ParsedFromNameOnce) {
   Api::ApiPtr api = Api::createApiForTest();
   EXPECT_EQ(api->allocateDispatcher("worker_3")->workerId(), 3);
