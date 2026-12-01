@@ -3677,11 +3677,6 @@ TEST_F(FilterManagerTrailersTest, ResponseTrailersAddedWithoutStopAreEncodedOnce
   filter_manager_->destroyFilters();
 }
 
-<<<<<<< HEAD
-FilterManagerTest::EncoderTrailerChain FilterManagerTest::setupEncoderTrailerChain(
-    bool with_middle_filter, FilterHeadersStatus last_headers_status,
-    FilterHeadersStatus first_headers_status, bool request_end_stream) {
-=======
 TEST_F(FilterManagerTrailersTest,
        RequestTrailersNotForwardedAfterTooLargeReplyEndsStreamWithoutGuard) {
   initializeChain(false);
@@ -3713,11 +3708,9 @@ TEST_F(FilterManagerTrailersTest,
   EXPECT_EQ(0, records_[2].decoded_trailers);
 }
 
-FilterManagerTest::EncoderTrailerChain
-FilterManagerTest::setupEncoderTrailerChain(bool with_middle_filter,
-                                            FilterHeadersStatus last_headers_status,
-                                            FilterHeadersStatus first_headers_status) {
->>>>>>> upstream/main
+FilterManagerTest::EncoderTrailerChain FilterManagerTest::setupEncoderTrailerChain(
+    bool with_middle_filter, FilterHeadersStatus last_headers_status,
+    FilterHeadersStatus first_headers_status, bool request_end_stream) {
   EncoderTrailerChain chain;
   if (with_middle_filter) {
     chain.middle_filter = std::make_shared<NiceMock<MockStreamEncoderFilter>>();
