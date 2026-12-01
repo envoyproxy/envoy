@@ -9,6 +9,7 @@ import "envoy/config/core/v3/proxy_protocol.proto";
 import "envoy/config/core/v3/substitution_format_string.proto";
 import "envoy/type/matcher/v3/address.proto";
 import "envoy/type/matcher/v3/filter_state.proto";
+import "envoy/type/matcher/v3/header.proto";
 import "envoy/type/matcher/v3/metadata.proto";
 import "envoy/type/matcher/v3/regex.proto";
 import "envoy/type/matcher/v3/string.proto";
@@ -2882,7 +2883,7 @@ message RateLimit {
 //   value.
 //
 //  [#next-major-version: HeaderMatcher should be refactored to use StringMatcher.]
-// [#next-free-field: 15]
+// [#next-free-field: 16]
 message HeaderMatcher {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.route.HeaderMatcher";
 
@@ -2991,6 +2992,9 @@ message HeaderMatcher {
 
     // If specified, header match will be performed based on the string match of the header value.
     type.matcher.v3.StringMatcher string_match = 13;
+
+    // If specified, header match will be performed based on the multivalue header matcher.
+    type.matcher.v3.HttpHeaderMatcher multivalue_header_match = 15;
   }
 
   // If specified, the match result will be inverted before checking.

@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package envoy.type.matcher.v3;
+
+import "envoy/type/matcher/v3/string.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.type.matcher.v3";
+option java_outer_classname = "HeaderProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3;matcherv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: HTTP header matcher]
+
+// Specifies the way to match an HTTP header.
+message HttpHeaderMatcher {
+  enum MatchBehavior {
+    // Envoy's default behavior is FULL_SET_MATCH.
+    DEFAULT = 0;
+
+    // Every matcher in the ``values`` option must match. In addition the number
+    // of matchers must be the same as the number of values in the multivalue header.
+    FULL_SET_MATCH = 1;
+
+    // Every matcher in the ``values`` option must match. The number
+    // of matchers must less or equal to the number of values in the multivalue header.
+    SUBSET_MATCH = 2;
+
+    // At least one matcher in the ``values`` option must match. The number
+    // of matchers can be different than the number of values in the multivalue header.
+    INTERSECTION_MATCH = 3;
+  }
+
+  // List of matchers for header values. The outcome of the match is also determined by the ``match_behavior``
+  // and the ``order_must_match`` options.
+  repeated StringMatcher values = 1 [(validate.rules).repeated = {min_items: 1}];
+
+  // ``match_behavior`` determines how multiple values of the header are matched to the ``values`` matchers.
+  MatchBehavior match_behavior = 2;
+
+  // When set to ``true`` the header values must mutch in the order of the ``values`` matchers list.
+  // The default value is ``false``, such that values can match in any order.
+  bool order_must_match = 3;
+}
