@@ -5805,6 +5805,8 @@ TEST_F(HttpConnectionManagerImplTest, PerWorkerRequestStatsDisabledByDefault) {
   ON_CALL(filter_callbacks_.connection_, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
   setup(SetupOpts().setTracing(false));
   EXPECT_FALSE(fake_stats_.findCounterByString("worker_0.downstream_rq_total").has_value());
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->createCodec(fake_input);
   conn_manager_.reset();
 }
 
@@ -5814,6 +5816,8 @@ TEST_F(HttpConnectionManagerImplTest, PerWorkerRequestStatsSkippedOnNonWorkerDis
   // The test dispatcher, like the admin dispatcher, has no worker ID.
   EXPECT_FALSE(filter_callbacks_.connection_.dispatcher_.workerId().has_value());
   EXPECT_FALSE(fake_stats_.findCounterByString("worker.downstream_rq_total").has_value());
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->createCodec(fake_input);
   conn_manager_.reset();
 }
 
