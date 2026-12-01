@@ -49,9 +49,11 @@ public:
   // - controller_options.refill_rate_adaptation_time > 0 and finite.
   // - controller_options.target_worker_utilization in (0.0, 1.0).
   // - controller_options.min_bucket_utilization_for_rate_increase in [0.0, 1.0].
-  AdaptiveWorkerCapacityMonitor(ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
-                                const RefillRateControllerOptions& controller_options,
-                                UtilizationTrackerFactory tracker_factory = nullptr);
+  // - tracker_factory must be non-null.
+  AdaptiveWorkerCapacityMonitor(
+      ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
+      const RefillRateControllerOptions& controller_options,
+      absl_nonnull UtilizationTrackerFactory tracker_factory = defaultTrackerFactory);
   AdaptiveWorkerCapacityMonitor(const AdaptiveWorkerCapacityMonitor&) = delete;
   AdaptiveWorkerCapacityMonitor& operator=(const AdaptiveWorkerCapacityMonitor&) = delete;
 
@@ -61,6 +63,9 @@ public:
   void updateResourceUsage(Server::ResourceUpdateCallbacks& callbacks) override;
 
 private:
+  static absl_nonnull std::unique_ptr<WorkerUtilizationTrackerInterface>
+  defaultTrackerFactory(Event::Dispatcher& dispatcher);
+
   ThreadLocal::TypedSlotPtr<ThreadLocalWorkerContext> tls_;
 };
 

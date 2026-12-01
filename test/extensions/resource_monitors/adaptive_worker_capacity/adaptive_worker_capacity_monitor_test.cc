@@ -123,6 +123,14 @@ TEST_F(AdaptiveWorkerCapacityMonitorTest, InvalidOptionsAssertOnConstructionWith
       { AdaptiveWorkerCapacityMonitor monitor(tls_, absl::Seconds(1), invalid_target); },
       "target_worker_utilization > 0.0");
 
+  EXPECT_DEBUG_DEATH(
+      {
+        AdaptiveWorkerCapacityMonitor monitor(
+            tls_, absl::Seconds(1), defaultTestConfig(),
+            AdaptiveWorkerCapacityMonitor::UtilizationTrackerFactory{});
+      },
+      "tracker_factory != nullptr");
+
   tls_.shutdownGlobalThreading();
   tls_.shutdownThread();
 }

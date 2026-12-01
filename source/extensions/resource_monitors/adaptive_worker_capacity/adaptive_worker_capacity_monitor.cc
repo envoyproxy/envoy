@@ -14,6 +14,7 @@
 #include "source/extensions/resource_monitors/adaptive_worker_capacity/thread_local_worker_context.h"
 #include "source/extensions/resource_monitors/adaptive_worker_capacity/worker_utilization_tracker.h"
 
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 
@@ -22,10 +23,15 @@ namespace Extensions {
 namespace ResourceMonitors {
 namespace AdaptiveWorkerCapacity {
 
+absl_nonnull std::unique_ptr<WorkerUtilizationTrackerInterface>
+AdaptiveWorkerCapacityMonitor::defaultTrackerFactory(Event::Dispatcher& dispatcher) {
+  return std::make_unique<WorkerUtilizationTracker>(dispatcher);
+}
+
 AdaptiveWorkerCapacityMonitor::AdaptiveWorkerCapacityMonitor(
     ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
     const RefillRateControllerOptions& controller_options,
-    UtilizationTrackerFactory tracker_factory)
+    absl_nonnull UtilizationTrackerFactory tracker_factory)
     : tls_(ThreadLocal::TypedSlot<ThreadLocalWorkerContext>::makeUnique(tls)) {
   ASSERT(bucket_size > absl::ZeroDuration() && bucket_size < absl::InfiniteDuration());
   ASSERT(controller_options.refill_rate_adaptation_time > absl::ZeroDuration() &&
@@ -34,11 +40,7 @@ AdaptiveWorkerCapacityMonitor::AdaptiveWorkerCapacityMonitor(
          controller_options.target_worker_utilization < 1.0);
   ASSERT(controller_options.min_bucket_utilization_for_rate_increase >= 0.0 &&
          controller_options.min_bucket_utilization_for_rate_increase <= 1.0);
-  if (!tracker_factory) {
-    tracker_factory = [](Event::Dispatcher& dispatcher) {
-      return std::make_unique<WorkerUtilizationTracker>(dispatcher);
-    };
-  }
+  ASSERT(tracker_factory != nullptr);
   // tracker_factory is captured by value.
   tls_->set(
       [tracker_factory = std::move(tracker_factory), bucket_size, options = controller_options](
