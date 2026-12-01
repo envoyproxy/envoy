@@ -8,6 +8,7 @@
 #include "source/common/config/null_grpc_mux_impl.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/config/xds_resource.h"
+#include "source/common/http/message_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/resolver_impl.h"
 #include "source/common/network/transport_socket_options_impl.h"
@@ -21,6 +22,7 @@
 #include "test/config/v2_link_hacks.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/http/conn_pool.h"
+#include "test/mocks/http/mocks.h"
 #include "test/mocks/matcher/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/instance.h"
@@ -655,6 +657,72 @@ TEST_F(ClusterManagerImplTest, EdsClustersRequireEdsConfig) {
 
   EXPECT_THROW_WITH_MESSAGE(create(parseBootstrapFromV3Yaml(yaml)), EnvoyException,
                             "cannot create an EDS cluster without an EDS config");
+}
+
+// gRPC/OTLP access loggers would recursively log their own async client exports.
+TEST_F(ClusterManagerImplTest, AsyncClientUpstreamLogRejectsUnsupportedLogger) {
+  Bootstrap bootstrap;
+  auto* log = bootstrap.mutable_cluster_manager()->add_async_client_upstream_log();
+  log->set_name("grpc");
+  log->mutable_typed_config()->set_type_url(
+      "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig");
+
+  EXPECT_THROW_WITH_MESSAGE(
+      create(bootstrap), EnvoyException,
+      "async_client_upstream_log: unsupported access logger type "
+      "'envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig'; only file and "
+      "stdout/stderr access loggers are supported");
+}
+
+TEST_F(ClusterManagerImplTest, AsyncClientUpstreamLogTypedStructAndShutdown) {
+  auto bootstrap = parseBootstrapFromV3Json(fmt::sprintf(
+      "{\"static_resources\":{%s}}", clustersJson({defaultStaticClusterJson("cluster_1")})));
+  bootstrap.mutable_cluster_manager()->set_local_cluster_name("cluster_1");
+  TestUtility::loadFromYaml(R"EOF(
+name: envoy.access_loggers.file
+typed_config:
+  "@type": type.googleapis.com/xds.type.v3.TypedStruct
+  type_url: type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+  value:
+    path: async_client.log
+    log_format:
+      text_format_source:
+        inline_string: "async client\n"
+)EOF",
+                            *bootstrap.mutable_cluster_manager()->add_async_client_upstream_log());
+
+  auto& log_manager = factory_.server_context_.access_log_manager_;
+  EXPECT_CALL(log_manager, createAccessLog(_)).WillOnce([&](const auto&) {
+    EXPECT_EQ(cluster_manager_->clusters().active_clusters_.size(), 1);
+    EXPECT_NE(cluster_manager_->getThreadLocalCluster("cluster_1"), nullptr);
+    return log_manager.file_;
+  });
+  create(bootstrap);
+
+  auto* pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _)).WillOnce(Return(pool));
+  testing::StrictMock<ConnectionPool::MockCancellable> pending;
+  EXPECT_CALL(*pool, newStream(_, _, _)).Times(2).WillRepeatedly(Return(&pending));
+  EXPECT_CALL(pending, cancel(_)).Times(2);
+  NiceMock<Http::MockAsyncClientCallbacks> callbacks;
+  auto& client = cluster_manager_->getThreadLocalCluster("cluster_1")->httpAsyncClient();
+  const auto send_request = [&]() {
+    return client.send(std::make_unique<Http::RequestMessageImpl>(
+                           Http::RequestHeaderMapPtr{new Http::TestRequestHeaderMapImpl{
+                               {":method", "GET"}, {":path", "/"}, {":authority", "host"}}}),
+                       callbacks, Http::AsyncClient::RequestOptions());
+  };
+
+  auto* request = send_request();
+  ASSERT_NE(request, nullptr);
+  EXPECT_CALL(*log_manager.file_, write("async client\n"));
+  request->cancel();
+  factory_.tls_.dispatcher_.clearDeferredDeleteList();
+  Mock::VerifyAndClearExpectations(log_manager.file_.get());
+
+  ASSERT_NE(send_request(), nullptr);
+  EXPECT_CALL(*log_manager.file_, write(_)).Times(0);
+  factory_.tls_.shutdownThread();
 }
 
 // Verify that specifying a cluster provided LB, but the cluster doesn't provide one is an error.
@@ -3303,6 +3371,276 @@ TEST_F(ClusterManagerImplTest, ShutdownCancelsCdsPauseBeforeMuxTeardown) {
   // original resume callback is never invoked.
   cluster_manager_->shutdown();
   EXPECT_FALSE(cds_resumed);
+}
+
+TEST_F(ClusterManagerImplTest, StaticClusterWireFormatAny) {
+  time_system_.setSystemTime(std::chrono::milliseconds(1234567891234));
+  const std::string yaml = R"EOF(
+  static_resources:
+    clusters:
+    - name: static_cluster
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: static_cluster
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+  )EOF";
+  const auto bootstrap = parseBootstrapFromV3Yaml(yaml);
+  const auto& expected_cluster = bootstrap.static_resources().clusters(0);
+  create(bootstrap);
+
+  const auto& active_clusters = cluster_manager_->activeClusterData();
+  auto it = active_clusters.find("static_cluster");
+  ASSERT_NE(it, active_clusters.end());
+
+  const Protobuf::Any& cluster_any = it->second->clusterConfigAny();
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster", cluster_any.type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", cluster_any.type_url());
+#endif
+
+  Protobuf::Any expected_any;
+  MessageUtil::packFrom(expected_any, expected_cluster);
+  EXPECT_EQ(expected_any.type_url(), cluster_any.type_url());
+  EXPECT_EQ(expected_any.value(), cluster_any.value());
+
+  checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: static_cluster
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: static_cluster
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+dynamic_warming_clusters:
+)EOF");
+
+  Matchers::MockStringMatcher mock_matcher;
+  EXPECT_CALL(mock_matcher, match("static_cluster")).WillOnce(Return(false));
+  checkConfigDump(R"EOF(
+static_clusters:
+dynamic_active_clusters:
+dynamic_warming_clusters:
+)EOF",
+                  mock_matcher);
+}
+
+TEST_F(ClusterManagerImplTest, DynamicWarmingClusterWireFormatAny) {
+  time_system_.setSystemTime(std::chrono::milliseconds(1234567891234));
+  createWithBasicStaticCluster();
+
+  const std::string warming_cluster_yaml_v1 = R"EOF(
+    name: warming_cluster
+    connect_timeout: 0.25s
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        path_config_source:
+          path: /dev/null
+  )EOF";
+  auto warming_cluster_config_v1 = parseClusterFromV3Yaml(warming_cluster_yaml_v1);
+
+  // Mock the cluster creation for the initial warming cluster.
+  std::shared_ptr<MockClusterMockPrioritySet> warming_cluster_v1 =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  warming_cluster_v1->info_->name_ = "warming_cluster";
+  std::function<void()> cluster_init_callback_v1;
+  EXPECT_CALL(*warming_cluster_v1, initialize(_)).WillOnce(SaveArg<0>(&cluster_init_callback_v1));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(warming_cluster_config_v1), _, true))
+      .WillOnce(Return(std::make_pair(warming_cluster_v1, nullptr)));
+
+  // Add the cluster.
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(warming_cluster_config_v1, "version1"));
+
+  // Verify it is in warmingClusterData().
+  EXPECT_EQ(1, cluster_manager_->warmingClusterData().size());
+  auto it_v1 = cluster_manager_->warmingClusterData().find("warming_cluster");
+  ASSERT_NE(it_v1, cluster_manager_->warmingClusterData().end());
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            it_v1->second->clusterConfigAny().type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", it_v1->second->clusterConfigAny().type_url());
+#endif
+
+  // Replace the already-warming cluster to exercise the cluster_entry_it != cluster_map.end()
+  // branch of loadCluster.
+  const std::string warming_cluster_yaml_v2 = R"EOF(
+    name: warming_cluster
+    connect_timeout: 1s
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        path_config_source:
+          path: /dev/null
+  )EOF";
+  auto warming_cluster_config_v2 = parseClusterFromV3Yaml(warming_cluster_yaml_v2);
+  std::shared_ptr<MockClusterMockPrioritySet> warming_cluster_v2 =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  warming_cluster_v2->info_->name_ = "warming_cluster";
+  std::function<void()> cluster_init_callback_v2;
+  EXPECT_CALL(*warming_cluster_v2, initialize(_)).WillOnce(SaveArg<0>(&cluster_init_callback_v2));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(warming_cluster_config_v2), _, true))
+      .WillOnce(Return(std::make_pair(warming_cluster_v2, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(warming_cluster_config_v2, "version2"));
+
+  // Verify warmingClusterData() holds updated clusterConfigAny().
+  EXPECT_EQ(1, cluster_manager_->warmingClusterData().size());
+  auto it_v2 = cluster_manager_->warmingClusterData().find("warming_cluster");
+  ASSERT_NE(it_v2, cluster_manager_->warmingClusterData().end());
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            it_v2->second->clusterConfigAny().type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", it_v2->second->clusterConfigAny().type_url());
+#endif
+  Protobuf::Any expected_v2_any;
+  MessageUtil::packFrom(expected_v2_any, warming_cluster_config_v2);
+  EXPECT_EQ(expected_v2_any.value(), it_v2->second->clusterConfigAny().value());
+
+  // Verify checkConfigDump outputs dynamic_warming_clusters.
+  checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: cluster_1
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_1
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+dynamic_warming_clusters:
+  - version_info: version2
+    cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: warming_cluster
+      connect_timeout: 1s
+      type: EDS
+      eds_cluster_config:
+        eds_config:
+          path_config_source:
+            path: /dev/null
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+)EOF");
+
+  // Verify name_matcher filtering on warming clusters.
+  {
+    Matchers::MockStringMatcher mock_matcher;
+    EXPECT_CALL(mock_matcher, match("cluster_1")).WillOnce(Return(true));
+    EXPECT_CALL(mock_matcher, match("warming_cluster")).WillOnce(Return(false));
+    checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: cluster_1
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_1
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+dynamic_warming_clusters:
+)EOF",
+                    mock_matcher);
+  }
+
+  // Finish initialization. This moves the cluster from warming to active.
+  cluster_init_callback_v2();
+
+  // Verify warmingClusterData() is now empty and activeClusterData() has warming_cluster.
+  EXPECT_TRUE(cluster_manager_->warmingClusterData().empty());
+  auto active_it = cluster_manager_->activeClusterData().find("warming_cluster");
+  ASSERT_NE(active_it, cluster_manager_->activeClusterData().end());
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            active_it->second->clusterConfigAny().type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", active_it->second->clusterConfigAny().type_url());
+#endif
+  EXPECT_EQ(expected_v2_any.value(), active_it->second->clusterConfigAny().value());
+
+  // Verify checkConfigDump populates dynamic_active_clusters.
+  checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: cluster_1
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_1
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+  - version_info: version2
+    cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: warming_cluster
+      connect_timeout: 1s
+      type: EDS
+      eds_cluster_config:
+        eds_config:
+          path_config_source:
+            path: /dev/null
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_warming_clusters:
+)EOF");
 }
 
 } // namespace
