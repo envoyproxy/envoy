@@ -30,6 +30,13 @@ public:
                StreamInfo::FilterState::LifeSpan life_span,
                StreamInfo::StreamSharingMayImpactPooling /*stream_sharing*/) override {
     if (life_span >= StreamInfo::FilterState::LifeSpan::Connection) {
+      if (parent_->local_filter_state_.hasDataWithName(data_name)) {
+        IS_ENVOY_BUG(absl::StrCat("FilterStateAccessViolation: FilterState::setData<T> "
+                                  "called twice with conflicting life_span on the same "
+                                  "data_name: ",
+                                  data_name, "."));
+        return;
+      }
       parent_->ensureUpstreamConnFilterState().setData(
           data_name, std::move(data), StreamInfo::FilterState::LifeSpan::Connection,
           StreamInfo::StreamSharingMayImpactPooling::None);
@@ -198,8 +205,7 @@ void UpstreamFilterState::setData(absl::string_view data_name, std::shared_ptr<O
   }
 
   if (life_span == StreamInfo::FilterState::LifeSpan::Request) {
-    if (local_filter_state_.hasDataWithName(data_name) &&
-        !local_filter_state_.parent()->hasDataWithName(data_name)) {
+    if (local_filter_state_.hasDataWithNameAtOwnLifeSpan(data_name)) {
       IS_ENVOY_BUG(absl::StrCat("FilterStateAccessViolation: FilterState::setData<T> "
                                 "called twice with conflicting life_span on the same "
                                 "data_name: ",
@@ -208,9 +214,18 @@ void UpstreamFilterState::setData(absl::string_view data_name, std::shared_ptr<O
     }
     downstream_filter_state_->setData(data_name, data, StreamInfo::FilterState::LifeSpan::Request,
                                       StreamInfo::StreamSharingMayImpactPooling::None);
-    // Only mirror into shared upstream Request storage if downstream accepted the write.
-    if (downstream_filter_state_->hasDataWithName(data_name) &&
-        downstream_filter_state_->getDataReadOnlyGeneric(data_name) == data.get()) {
+    // Only mirror into shared upstream Request storage if downstream actually stored the write
+    // at LifeSpan::Request (not rejected due to an existing FilterChain or Connection entry,
+    // including when the caller re-passed the same Object pointer).
+    const StreamInfo::FilterStateSharedPtr ds_req =
+        downstream_filter_state_->lifeSpan() == StreamInfo::FilterState::LifeSpan::Request
+            ? downstream_filter_state_
+            : downstream_filter_state_->parent();
+    const StreamInfo::FilterStateSharedPtr ds_conn = ds_req != nullptr ? ds_req->parent() : nullptr;
+    if (ds_req != nullptr && ds_req->lifeSpan() == StreamInfo::FilterState::LifeSpan::Request &&
+        ds_req->hasDataWithName(data_name) &&
+        (ds_conn == nullptr || !ds_conn->hasDataWithName(data_name)) &&
+        ds_req->getDataReadOnlyGeneric(data_name) == data.get()) {
       local_filter_state_.setData(data_name, std::move(data),
                                   StreamInfo::FilterState::LifeSpan::Request,
                                   StreamInfo::StreamSharingMayImpactPooling::None);
@@ -218,13 +233,27 @@ void UpstreamFilterState::setData(absl::string_view data_name, std::shared_ptr<O
     return;
   }
 
-  local_filter_state_.setData(data_name, data, life_span,
-                              StreamInfo::StreamSharingMayImpactPooling::None);
-  // Skip write-through if local_filter_state_.setData() rejected a Request lifespan collision.
-  if (committed_ && !local_filter_state_.parent()->hasDataWithName(data_name)) {
-    downstream_filter_state_->setData(data_name, std::move(data), life_span,
+  if (committed_) {
+    if (local_filter_state_.parent()->hasDataWithName(data_name)) {
+      // Let local_filter_state_.setData() emit the standard FilterStateAccessViolation without
+      // mutating downstream_filter_state_.
+      local_filter_state_.setData(data_name, std::move(data), life_span,
+                                  StreamInfo::StreamSharingMayImpactPooling::None);
+      return;
+    }
+    if (const StreamInfo::FilterStateSharedPtr ds_parent = downstream_filter_state_->parent();
+        ds_parent != nullptr && ds_parent->hasDataWithName(data_name)) {
+      // Let downstream_filter_state_->setData() emit the standard FilterStateAccessViolation
+      // without mutating local_filter_state_.
+      downstream_filter_state_->setData(data_name, std::move(data), life_span,
+                                        StreamInfo::StreamSharingMayImpactPooling::None);
+      return;
+    }
+    downstream_filter_state_->setData(data_name, data, life_span,
                                       StreamInfo::StreamSharingMayImpactPooling::None);
   }
+  local_filter_state_.setData(data_name, std::move(data), life_span,
+                              StreamInfo::StreamSharingMayImpactPooling::None);
 }
 
 bool UpstreamFilterState::hasDataWithName(absl::string_view data_name) const {

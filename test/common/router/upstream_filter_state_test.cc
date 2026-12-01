@@ -674,6 +674,125 @@ TEST_F(UpstreamFilterStateTest, CrossTierLifeSpanCollisionsTriggerEnvoyBug) {
   }
 }
 
+// Guards against post-commit FilterChain writes mutating local_filter_state_ when
+// downstream_filter_state_ rejects a lifespan collision (detectable in NDEBUG builds where
+// IS_ENVOY_BUG continues in-process).
+TEST_F(UpstreamFilterStateTest, PostCommitFilterChainCollisionDoesNotDivergeLocalState) {
+  downstream_fs_->setData("ds_req_key", std::make_unique<SimpleIntObject>(1),
+                          FilterState::LifeSpan::Request);
+  downstream_fs_->setIndexedData(FilterStateIndex::LocalReplyOwner,
+                                 std::make_unique<SimpleIntObject>(1),
+                                 FilterState::LifeSpan::Connection);
+
+  auto ufs = std::make_shared<UpstreamFilterState>(downstream_fs_);
+  auto upstream_only = ufs->upstreamOnlyFilterState();
+  ufs->commitToDownstream();
+
+  EXPECT_ENVOY_BUG(ufs->setData("ds_req_key", std::make_unique<SimpleIntObject>(2),
+                                FilterState::LifeSpan::FilterChain),
+                   "FilterStateAccessViolation");
+  EXPECT_EQ(1, downstream_fs_->getDataReadOnly<SimpleIntObject>("ds_req_key")->value());
+  EXPECT_EQ(1, ufs->getDataReadOnly<SimpleIntObject>("ds_req_key")->value());
+  EXPECT_FALSE(upstream_only->hasDataWithName("ds_req_key"));
+
+  Assert::resetEnvoyBugCountersForTest();
+  EXPECT_ENVOY_BUG(ufs->setIndexedData(FilterStateIndex::LocalReplyOwner,
+                                       std::make_unique<SimpleIntObject>(2),
+                                       FilterState::LifeSpan::FilterChain),
+                   "FilterStateAccessViolation");
+  EXPECT_EQ(
+      1, downstream_fs_->getIndexedDataReadOnly<SimpleIntObject>(FilterStateIndex::LocalReplyOwner)
+             ->value());
+  EXPECT_EQ(
+      1, ufs->getIndexedDataReadOnly<SimpleIntObject>(FilterStateIndex::LocalReplyOwner)->value());
+  EXPECT_FALSE(upstream_only->hasIndexedData(FilterStateIndex::LocalReplyOwner));
+}
+
+// Guards against mirroring a rejected LifeSpan::Request write into
+// shared_request_lifespan_filter_state when the caller re-passes the same Object pointer already
+// stored at FilterChain or Connection on downstream_fs_.
+TEST_F(UpstreamFilterStateTest,
+       RequestCollisionWithSamePointerDoesNotMirrorIntoSharedRequestState) {
+  auto fc_obj = std::make_shared<SimpleIntObject>(10);
+  auto conn_obj = std::make_shared<SimpleIntObject>(20);
+  downstream_fs_->setData("ds_fc_key", fc_obj, FilterState::LifeSpan::FilterChain);
+  downstream_fs_->setData("ds_conn_key", conn_obj, FilterState::LifeSpan::Connection);
+
+  auto shared_req_fs = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  auto attempt1 = std::make_shared<UpstreamFilterState>(downstream_fs_, shared_req_fs);
+  auto attempt1_up_only = attempt1->upstreamOnlyFilterState();
+
+  EXPECT_ENVOY_BUG(attempt1->setData("ds_fc_key", fc_obj, FilterState::LifeSpan::Request),
+                   "FilterStateAccessViolation");
+  EXPECT_FALSE(shared_req_fs->hasDataWithName("ds_fc_key"));
+  EXPECT_FALSE(attempt1_up_only->hasDataWithName("ds_fc_key"));
+
+  Assert::resetEnvoyBugCountersForTest();
+  EXPECT_ENVOY_BUG(attempt1->setData("ds_conn_key", conn_obj, FilterState::LifeSpan::Request),
+                   "FilterStateAccessViolation");
+  EXPECT_FALSE(shared_req_fs->hasDataWithName("ds_conn_key"));
+  EXPECT_FALSE(attempt1_up_only->hasDataWithName("ds_conn_key"));
+
+  // A subsequent retry attempt must not see rejected writes on upstreamOnlyFilterState() or fail
+  // when legitimately updating the FilterChain key.
+  auto attempt2 = std::make_shared<UpstreamFilterState>(downstream_fs_, shared_req_fs);
+  auto attempt2_up_only = attempt2->upstreamOnlyFilterState();
+  EXPECT_FALSE(attempt2_up_only->hasDataWithName("ds_fc_key"));
+  EXPECT_FALSE(attempt2_up_only->hasDataWithName("ds_conn_key"));
+
+  attempt2->setData("ds_fc_key", std::make_shared<SimpleIntObject>(11),
+                    FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(11, attempt2->getDataReadOnly<SimpleIntObject>("ds_fc_key")->value());
+}
+
+// Guards against concurrent hedged attempts bypassing the local FilterChain collision check when
+// another attempt has already written the same key into shared_request_lifespan_filter_state.
+TEST_F(UpstreamFilterStateTest, HedgedAttemptRequestCollisionDoesNotMutateDownstream) {
+  auto shared_req_fs = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  auto attempt1 = std::make_shared<UpstreamFilterState>(downstream_fs_, shared_req_fs);
+  auto attempt2 = std::make_shared<UpstreamFilterState>(downstream_fs_, shared_req_fs);
+
+  attempt1->setData("hedged_key", std::make_shared<SimpleIntObject>(1),
+                    FilterState::LifeSpan::FilterChain);
+  attempt2->setData("hedged_key", std::make_shared<SimpleIntObject>(2),
+                    FilterState::LifeSpan::Request);
+
+  EXPECT_ENVOY_BUG(attempt1->setData("hedged_key", std::make_shared<SimpleIntObject>(3),
+                                     FilterState::LifeSpan::Request),
+                   "FilterStateAccessViolation");
+  EXPECT_EQ(2, downstream_fs_->getDataReadOnly<SimpleIntObject>("hedged_key")->value());
+  EXPECT_EQ(2, shared_req_fs->getDataReadOnly<SimpleIntObject>("hedged_key")->value());
+  EXPECT_EQ(2, attempt2->getDataReadOnly<SimpleIntObject>("hedged_key")->value());
+  EXPECT_EQ(1, attempt1->getDataReadOnly<SimpleIntObject>("hedged_key")->value());
+}
+
+// Guards against upstreamOnlyFilterState() Connection writes bypassing collision checks against
+// local_filter_state_ and silently mutating the shared backend connection FilterState.
+TEST_F(UpstreamFilterStateTest,
+       UpstreamOnlyConnectionWriteCollidingWithLocalStateTriggersEnvoyBug) {
+  auto ufs = std::make_shared<UpstreamFilterState>(downstream_fs_);
+  auto upstream_only = ufs->upstreamOnlyFilterState();
+  ufs->bindUpstreamConnectionFilterState(upstream_conn_fs_);
+
+  ufs->setData("local_fc_key", std::make_shared<SimpleIntObject>(1),
+               FilterState::LifeSpan::FilterChain);
+  ufs->setData("local_req_key", std::make_shared<SimpleIntObject>(10),
+               FilterState::LifeSpan::Request);
+
+  EXPECT_ENVOY_BUG(upstream_only->setData("local_fc_key", std::make_shared<SimpleIntObject>(2),
+                                          FilterState::LifeSpan::Connection),
+                   "FilterStateAccessViolation");
+  EXPECT_FALSE(upstream_conn_fs_->hasDataWithName("local_fc_key"));
+  EXPECT_EQ(1, upstream_only->getDataReadOnly<SimpleIntObject>("local_fc_key")->value());
+
+  Assert::resetEnvoyBugCountersForTest();
+  EXPECT_ENVOY_BUG(upstream_only->setData("local_req_key", std::make_shared<SimpleIntObject>(20),
+                                          FilterState::LifeSpan::Connection),
+                   "FilterStateAccessViolation");
+  EXPECT_FALSE(upstream_conn_fs_->hasDataWithName("local_req_key"));
+  EXPECT_EQ(10, upstream_only->getDataReadOnly<SimpleIntObject>("local_req_key")->value());
+}
+
 } // namespace
 } // namespace Router
 } // namespace Envoy

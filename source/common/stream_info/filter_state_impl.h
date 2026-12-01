@@ -57,6 +57,10 @@ public:
   FilterState::LifeSpan lifeSpan() const override { return life_span_; }
   FilterStateSharedPtr parent() const override { return parent_; }
 
+  // Returns true if data_name (string or indexed) is stored directly at this instance's
+  // life_span_, without checking parent_.
+  bool hasDataWithNameAtOwnLifeSpan(absl::string_view data_name) const;
+
   // Merges entries from this hierarchy with life_span_ <= max_life_span (parent tiers first)
   // into target via standard target.setData() and target.setIndexedData().
   void mergeInto(FilterState& target, FilterState::LifeSpan max_life_span) const;

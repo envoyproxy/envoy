@@ -615,5 +615,27 @@ TEST_F(FilterStateImplTest, MergeIntoCopiesUpToMaxLifeSpanAndEnforcesLifespanCon
                    "FilterStateAccessViolation");
 }
 
+TEST_F(FilterStateImplTest, HasDataWithNameAtOwnLifeSpan) {
+  auto parent = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  parent->setData("parent_only", std::make_shared<SimpleType>(1), FilterState::LifeSpan::Request);
+  parent->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleType>(2),
+                         FilterState::LifeSpan::Request);
+
+  FilterStateImpl child(parent, FilterState::LifeSpan::FilterChain);
+  child.setData("child_only", std::make_shared<SimpleType>(3), FilterState::LifeSpan::FilterChain);
+  child.setIndexedData(FilterStateIndex::UpstreamServerName, std::make_shared<SimpleType>(4),
+                       FilterState::LifeSpan::FilterChain);
+
+  EXPECT_TRUE(child.hasDataWithNameAtOwnLifeSpan("child_only"));
+  EXPECT_TRUE(child.hasDataWithNameAtOwnLifeSpan(
+      FilterState::indexToName(FilterStateIndex::UpstreamServerName)));
+  EXPECT_FALSE(child.hasDataWithNameAtOwnLifeSpan("parent_only"));
+  EXPECT_FALSE(child.hasDataWithNameAtOwnLifeSpan(
+      FilterState::indexToName(FilterStateIndex::LocalReplyOwner)));
+  EXPECT_TRUE(parent->hasDataWithNameAtOwnLifeSpan("parent_only"));
+  EXPECT_TRUE(parent->hasDataWithNameAtOwnLifeSpan(
+      FilterState::indexToName(FilterStateIndex::LocalReplyOwner)));
+}
+
 } // namespace StreamInfo
 } // namespace Envoy

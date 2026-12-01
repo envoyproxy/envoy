@@ -219,6 +219,14 @@ void FilterStateImpl::mergeInto(FilterState& target, FilterState::LifeSpan max_l
   }
 }
 
+bool FilterStateImpl::hasDataWithNameAtOwnLifeSpan(absl::string_view data_name) const {
+  if (auto index = FilterState::nameToIndex(data_name); index.has_value()) {
+    const size_t idx = static_cast<size_t>(index.value());
+    return idx < FilterStateIndexCount && indexed_data_storage_[idx] != nullptr;
+  }
+  return hasDataWithNameInternally(data_name);
+}
+
 bool FilterStateImpl::hasDataWithNameInternally(absl::string_view data_name) const {
   return data_storage_.contains(data_name);
 }
