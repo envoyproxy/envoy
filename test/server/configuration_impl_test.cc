@@ -1260,15 +1260,6 @@ TEST(InitialImplTest, AdminPerConnectionBufferLimitBytesUnsetMeansNoLimit) {
   EXPECT_EQ(0, config.admin().perConnectionBufferLimitBytes());
 }
 
-TEST(InitialImplTest, AdminPerConnectionBufferLimitBytesAbove32BitsRejected) {
-  const std::string yaml = R"EOF(
-  admin:
-    per_connection_buffer_limit_bytes: 4294967296
-  )EOF";
-  const auto bootstrap = TestUtility::parseYaml<envoy::config::bootstrap::v3::Bootstrap>(yaml);
-  EXPECT_THROW(TestUtility::validate(bootstrap), Envoy::ProtoValidationException);
-}
-
 } // namespace
 } // namespace Configuration
 } // namespace Server

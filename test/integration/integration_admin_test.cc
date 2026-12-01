@@ -1006,4 +1006,17 @@ TEST_P(AdminFlowControlIntegrationTest, NoBufferLimitProducesWholeResponse) {
   EXPECT_EQ(NumChunks * ChunkSize, response->body().size());
 }
 
+TEST_P(AdminFlowControlIntegrationTest, OversizedRequestBodyRejected) {
+  initializeWithBufferLimit(BufferLimit);
+  codec_client_ = makeHttpConnection(lookupPort("admin"));
+  // Larger than the HTTP/2 stream window, which is clamped to its 65535 byte minimum here.
+  IntegrationStreamDecoderPtr response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{
+          {":method", "POST"}, {":path", "/chunks"}, {":scheme", "http"}, {":authority", "admin"}},
+      128 * 1024);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("413", response->headers().getStatusValue());
+  EXPECT_EQ(0u, produced_.load());
+}
+
 } // namespace Envoy

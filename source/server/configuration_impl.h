@@ -219,7 +219,7 @@ private:
     Network::Socket::OptionsSharedPtr socketOptions() override { return socket_options_; }
     AccessLog::InstanceSharedPtrVector accessLogs() const override { return access_logs_; }
     bool ignoreGlobalConnLimit() const override { return ignore_global_conn_limit_; }
-    uint64_t perConnectionBufferLimitBytes() const override {
+    uint32_t perConnectionBufferLimitBytes() const override {
       return per_connection_buffer_limit_bytes_;
     }
 
@@ -228,7 +228,7 @@ private:
     Network::Address::InstanceConstSharedPtr address_;
     Network::Socket::OptionsSharedPtr socket_options_;
     bool ignore_global_conn_limit_;
-    uint64_t per_connection_buffer_limit_bytes_{};
+    uint32_t per_connection_buffer_limit_bytes_{};
   };
 
   AdminImpl admin_;
