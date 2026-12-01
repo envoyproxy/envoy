@@ -329,7 +329,7 @@ public:
 
   /**
    * @return a const pointer to the canonical IndexedFilterStateType<Index> object, or nullptr if
-   * the key is unset, null, or holds an incompatible Object type. Downcasts via static_cast when
+   * the key is unset, null, or holds an incompatible Object type. Casts via static_cast when
    * the slot was written through compile-time setIndexedData<Index>(), and falls back to
    * dynamic_cast for unmarked slots (e.g., objects written via setData() or legacy
    * setIndexedData()).
@@ -357,7 +357,7 @@ public:
 
   /**
    * @return a mutable pointer to the canonical IndexedFilterStateType<Index> object, or nullptr if
-   * the key is unset, null, or holds an incompatible Object type. Downcasts via static_cast when
+   * the key is unset, null, or holds an incompatible Object type. Casts via static_cast when
    * the slot was written through compile-time setIndexedData<Index>(), and falls back to
    * dynamic_cast for unmarked slots.
    */
