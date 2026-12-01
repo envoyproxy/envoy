@@ -39,7 +39,7 @@
 #include "source/common/network/upstream_socket_options_filter_state.h"
 #include "source/common/router/metadatamatchcriteria_impl.h"
 #include "source/common/router/shadow_writer_impl.h"
-#include "source/common/stream_info/connection_state_publisher.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/common/stream_info/stream_id_provider_impl.h"
 #include "source/common/stream_info/uint64_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
@@ -1084,11 +1084,12 @@ std::string TunnelingConfigHelperImpl::host(const StreamInfo::StreamInfo& stream
 void TunnelingConfigHelperImpl::propagateResponseHeaders(
     Http::ResponseHeaderMapPtr&& headers, const StreamInfo::FilterStateSharedPtr& filter_state,
     bool tunnel_established) const {
-  const auto* publisher = propagate_response_headers_to_upstream_connection_ && tunnel_established
-                              ? filter_state->getDataReadOnly<StreamInfo::ConnectionStatePublisher>(
-                                    StreamInfo::ConnectionStatePublisher::key())
-                              : nullptr;
-  if (!propagate_response_headers_ && publisher == nullptr) {
+  auto* tunnel_state =
+      propagate_response_headers_to_upstream_connection_ && tunnel_established
+          ? filter_state->getDataMutable<StreamInfo::InternalConnectionTunnelState>(
+                StreamInfo::InternalConnectionTunnelState::key())
+          : nullptr;
+  if (!propagate_response_headers_ && tunnel_state == nullptr) {
     return;
   }
   auto response = std::make_shared<TunnelResponseHeaders>(std::move(headers));
@@ -1096,8 +1097,8 @@ void TunnelingConfigHelperImpl::propagateResponseHeaders(
     filter_state->setData(TunnelResponseHeaders::key(), response,
                           StreamInfo::FilterState::LifeSpan::Connection);
   }
-  if (publisher != nullptr) {
-    publisher->publish(TunnelResponseHeaders::key(), std::move(response));
+  if (tunnel_state != nullptr) {
+    tunnel_state->setResponseHeaders(std::move(response));
   }
 }
 

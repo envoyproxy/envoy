@@ -16873,7 +16873,7 @@ pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_upstream_filte
   result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
 ) -> bool {
   assert!(!logger.is_null());
-  if module_buffer_to_string(key) != "envoy.tcp_proxy.propagate_response_headers"
+  if module_buffer_to_string(key) != "envoy.internal_listener.tunnel_state"
     || module_buffer_to_string(field) != "x-destination-ip"
   {
     unsafe {
@@ -16896,7 +16896,7 @@ pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_upstream_filte
 
 #[test]
 fn test_access_logger_upstream_connection_field() {
-  let key = "envoy.tcp_proxy.propagate_response_headers";
+  let key = "envoy.internal_listener.tunnel_state";
   for ip in ["192.0.2.7", "2001:db8::7", ""] {
     let mut value = ip.to_owned();
     let ctx = access_log::LogContext::new(

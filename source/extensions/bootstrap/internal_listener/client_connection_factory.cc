@@ -5,7 +5,7 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_impl.h"
 #include "source/common/network/listen_socket_impl.h"
-#include "source/common/stream_info/connection_state_publisher.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/extensions/io_socket/user_space/io_handle_impl.h"
 
 namespace Envoy {
@@ -21,13 +21,13 @@ public:
   void mergeInto(envoy::config::core::v3::Metadata& metadata,
                  StreamInfo::FilterState& filter_state) override {
     PassthroughStateImpl::mergeInto(metadata, filter_state);
-    // Install after the forward transfer so a request cannot supply a publisher belonging to a
-    // different connection. Do not forward this publisher to another upstream connection.
-    filter_state.setData(StreamInfo::ConnectionStatePublisher::key(), std::move(publisher_),
+    // Install after the forward transfer so a request cannot supply tunnel state belonging to a
+    // different connection. Do not forward this state to another upstream connection.
+    filter_state.setData(StreamInfo::InternalConnectionTunnelState::key(), std::move(tunnel_state_),
                          StreamInfo::FilterState::LifeSpan::Connection);
   }
 
-  std::shared_ptr<StreamInfo::ConnectionStatePublisher> publisher_;
+  std::shared_ptr<StreamInfo::InternalConnectionTunnelState> tunnel_state_;
 };
 
 } // namespace
@@ -62,9 +62,12 @@ Network::ClientConnectionPtr InternalClientConnectionFactory::createClientConnec
       source_address, std::move(transport_socket), options, transport_options);
 
   // ClientConnectionImpl's StreamInfo does not exist during transport socket construction.
-  // Initialize the return path after construction and before the listener can run filters.
-  state.publisher_ = std::make_shared<StreamInfo::ConnectionStatePublisher>(
-      client_conn->streamInfo().filterState());
+  // Install the same object on both sides after construction and before the listener can run
+  // filters. The server side receives it in mergeInto().
+  state.tunnel_state_ = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+  client_conn->streamInfo().filterState()->setData(StreamInfo::InternalConnectionTunnelState::key(),
+                                                   state.tunnel_state_,
+                                                   StreamInfo::FilterState::LifeSpan::Connection);
 
   if (registry_tls_slot_ == nullptr || !registry_tls_slot_->get().has_value()) {
     ENVOY_LOG_MISC(debug,

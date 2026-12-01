@@ -1243,7 +1243,7 @@ impl LogContext {
   ///
   /// Returns `None` before a connection is selected or when the object or string field is absent.
   /// The value is borrowed for this log callback; copy it before retaining it asynchronously.
-  /// For tunnel response headers, use key `envoy.tcp_proxy.propagate_response_headers` and the
+  /// For tunnel response headers, use key `envoy.internal_listener.tunnel_state` and the
   /// header name as the field. The TCP proxy must enable propagation to the upstream connection.
   pub fn get_upstream_filter_state_string_field(
     &self,

@@ -208,9 +208,9 @@ message TcpProxy {
     // [#extension-category: envoy.formatter]
     repeated config.core.v3.TypedExtensionConfig formatters = 10;
 
-    // For an internal listener, publish the headers of an established tunnel to the client
-    // side of the internal connection. Requests using that connection can read them via
-    // ``UPSTREAM_FILTER_STATE(envoy.tcp_proxy.propagate_response_headers:FIELD:<header-name>)``.
+    // For an internal listener, save the headers of an established tunnel to the tunnel state
+    // shared by both sides of the internal connection. Requests using that connection can read
+    // them via ``UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:<header-name>)``.
     // Header names are case-insensitive; missing or repeated headers have no field value.
     // No headers are inserted into application requests or responses.
     //

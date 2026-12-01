@@ -9,8 +9,8 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
-    name = "connection_state_publisher_lib",
-    hdrs = ["connection_state_publisher.h"],
+    name = "internal_connection_tunnel_state_lib",
+    hdrs = ["internal_connection_tunnel_state.h"],
     deps = ["//envoy/stream_info:filter_state_interface"],
 )
 

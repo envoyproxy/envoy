@@ -6,8 +6,8 @@
 #include "source/common/common/fine_grain_logger.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/router/string_accessor_impl.h"
-#include "source/common/stream_info/connection_state_publisher.h"
 #include "source/common/stream_info/filter_state_impl.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/extensions/bootstrap/internal_listener/client_connection_factory.h"
 #include "source/extensions/io_socket/user_space/io_handle_impl.h"
 
@@ -194,7 +194,7 @@ TEST_F(ClientConnectionFactoryTest, ConnectSucceeds) {
   client_conn->close(Network::ConnectionCloseType::NoFlush);
   server_socket->close();
 }
-TEST_F(ClientConnectionFactoryTest, PublishesToTheActualConnectionWithoutRetainingIt) {
+TEST_F(ClientConnectionFactoryTest, SharesTunnelStateWithTheActualConnection) {
   setupTlsSlot();
   registry_->setInternalListenerManager(internal_listener_manager_);
   testing::StrictMock<MockInternalListener> internal_listener;
@@ -202,20 +202,20 @@ TEST_F(ClientConnectionFactoryTest, PublishesToTheActualConnectionWithoutRetaini
       .Times(2)
       .WillRepeatedly(testing::Return(Network::InternalListenerOptRef{internal_listener}));
 
-  auto unrelated_state =
-      std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
+  const auto key = StreamInfo::InternalConnectionTunnelState::key();
+  auto unrelated_tunnel_state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
   std::vector<Network::ConnectionSocketPtr> server_sockets;
   std::vector<StreamInfo::FilterStateSharedPtr> server_states;
   EXPECT_CALL(internal_listener, onAccept(_)).Times(2).WillRepeatedly([&](auto&& socket) {
     auto& handle = dynamic_cast<IoSocket::UserSpace::IoHandle&>(socket->ioHandle());
     auto state = std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
     envoy::config::core::v3::Metadata metadata;
-    // Simulate a forwarded publisher from a different hop. The newly created connection must
-    // replace it, and must not forward its own publisher transitively.
+    // Simulate forwarded tunnel state from a different hop. The newly created connection must
+    // replace it, and must not forward its own tunnel state transitively.
     StreamInfo::FilterState::Objects forwarded{
-        {std::make_shared<StreamInfo::ConnectionStatePublisher>(unrelated_state),
+        {unrelated_tunnel_state,
          StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection,
-         std::string(StreamInfo::ConnectionStatePublisher::key())}};
+         std::string(key)}};
     handle.passthroughState()->initialize(nullptr, forwarded);
     handle.passthroughState()->mergeInto(metadata, *state);
     server_states.push_back(std::move(state));
@@ -226,35 +226,41 @@ TEST_F(ClientConnectionFactoryTest, PublishesToTheActualConnectionWithoutRetaini
     clients.push_back(dispatcher_->createClientConnection(
         std::make_shared<Network::Address::EnvoyInternalInstance>(listener_addr), nullptr,
         Network::Test::createRawBufferSocket(), nullptr, nullptr));
-    const auto* publisher = server_states[i]->getDataReadOnly<StreamInfo::ConnectionStatePublisher>(
-        StreamInfo::ConnectionStatePublisher::key());
-    ASSERT_NE(nullptr, publisher);
-    publisher->publish("destination",
-                       std::make_shared<Router::StringAccessorImpl>(std::to_string(i)));
+    auto* server_tunnel_state =
+        server_states[i]->getDataMutable<StreamInfo::InternalConnectionTunnelState>(key);
+    ASSERT_NE(nullptr, server_tunnel_state);
+    // Both sides hold the same object, and each connection has its own.
+    EXPECT_EQ(server_tunnel_state,
+              clients[i]->streamInfo().filterState()->getDataReadOnlyGeneric(key));
+    EXPECT_NE(server_tunnel_state, unrelated_tunnel_state.get());
     EXPECT_TRUE(server_states[i]->objectsSharedWithUpstreamConnection()->empty());
-    EXPECT_FALSE(clients[i]->streamInfo().filterState()->hasDataWithName(
-        StreamInfo::ConnectionStatePublisher::key()));
+    // Readers see an empty field until the server side sets the response.
+    EXPECT_TRUE(server_tunnel_state->hasFieldSupport());
+    EXPECT_TRUE(absl::holds_alternative<absl::monostate>(server_tunnel_state->getField("any")));
+    server_tunnel_state->setResponseHeaders(
+        std::make_shared<Router::StringAccessorImpl>(std::to_string(i)));
   }
-  EXPECT_FALSE(unrelated_state->hasDataWithName("destination"));
+  EXPECT_NE(server_states[0]->getDataReadOnlyGeneric(key),
+            server_states[1]->getDataReadOnlyGeneric(key));
+  EXPECT_EQ(nullptr, unrelated_tunnel_state->responseHeaders());
   for (int i = 0; i < 2; ++i) {
-    EXPECT_EQ(std::to_string(i), clients[i]
-                                     ->streamInfo()
-                                     .filterState()
-                                     ->getDataReadOnly<Router::StringAccessorImpl>("destination")
-                                     ->asString());
     // Access logs may retain connection state after the connection itself is destroyed.
     auto retained_state = clients[i]->streamInfo().filterState();
     clients[i]->close(Network::ConnectionCloseType::NoFlush);
     clients[i].reset();
-    EXPECT_TRUE(retained_state->hasDataWithName("destination"));
+    const auto* client_tunnel_state =
+        retained_state->getDataReadOnly<StreamInfo::InternalConnectionTunnelState>(key);
+    ASSERT_NE(nullptr, client_tunnel_state);
+    EXPECT_EQ(std::to_string(i), client_tunnel_state->serializeAsString());
+    // The shared object does not keep the client connection state alive.
     std::weak_ptr<StreamInfo::FilterState> weak_state = retained_state;
     retained_state.reset();
     EXPECT_TRUE(weak_state.expired());
-    // The server can finish after the client, without a dangling connection pointer.
-    server_states[i]
-        ->getDataReadOnly<StreamInfo::ConnectionStatePublisher>(
-            StreamInfo::ConnectionStatePublisher::key())
-        ->publish("late", std::make_shared<Router::StringAccessorImpl>("ignored"));
+    // The server can finish after the client; the value lives as long as either side holds it.
+    auto* server_tunnel_state =
+        server_states[i]->getDataMutable<StreamInfo::InternalConnectionTunnelState>(key);
+    server_tunnel_state->setResponseHeaders(std::make_shared<Router::StringAccessorImpl>("late"));
+    EXPECT_EQ("late", server_tunnel_state->serializeAsString());
     server_sockets[i]->close();
   }
 }

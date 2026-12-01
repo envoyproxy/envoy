@@ -99,11 +99,13 @@ The option defaults to false and is independent of ``propagate_response_headers`
 For example, if the tunnel proxy reports its destination in ``x-destination-ip``, the outer access
 log can use::
 
-  %UPSTREAM_FILTER_STATE(envoy.tcp_proxy.propagate_response_headers:FIELD:x-destination-ip)%
+  %UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:x-destination-ip)%
 
-The headers are published once, when a response establishes an open tunnel. Each request using that
-internal connection reads the same immutable header object through its upstream connection's filter
-state. This also works when an access log retains the connection state after the connection closes.
+Each internal connection has one tunnel state object, shared by its client and server sides under
+the filter state key ``envoy.internal_listener.tunnel_state``. The internal TCP proxy sets the
+headers on it once, when a response establishes an open tunnel. Each request using that internal
+connection reads the same headers through its upstream connection's filter state. This also works
+when an access log retains the connection state after the connection closes.
 No application HTTP headers are added or changed. A different upstream connection has independent
 state, including when a request is retried.
 

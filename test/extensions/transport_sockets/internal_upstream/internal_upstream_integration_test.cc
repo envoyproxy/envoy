@@ -406,8 +406,8 @@ public:
         });
     log_path_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
     ASSERT_TRUE(config_helper_.setAccessLog(
-        log_path_, "%UPSTREAM_FILTER_STATE(envoy.tcp_proxy.propagate_"
-                   "response_headers:FIELD:x-destination-ip)%|%RESP(x-destination-ip)%"));
+        log_path_, "%UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:"
+                   "x-destination-ip)%|%RESP(x-destination-ip)%"));
     HttpIntegrationTest::initialize();
     codec_client_ = makeHttpConnection(lookupPort("http"));
   }
