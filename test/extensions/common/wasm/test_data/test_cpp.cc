@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <utility>
 
 #ifndef NULL_PLUGIN
 #include "proxy_wasm_intrinsics.h"
@@ -191,6 +192,33 @@ WASM_EXPORT(uint32_t, proxy_on_vm_start, (uint32_t context_id, uint32_t configur
     }
     if (result) {
       ::free(result);
+    }
+  } else if (configuration == "generic_secret") {
+    // Each pair is a label for the log and the argument of the foreign function.
+    const std::pair<std::string, std::string> lookups[] = {
+        {"api_key", "api_key"},
+        {"oauth.client_id", std::string("oauth\0client_id", 15)},
+        {"undeclared", "undeclared"},
+    };
+    std::string function = "get_generic_secret";
+    for (const auto& [label, argument] : lookups) {
+      char* value = nullptr;
+      size_t value_size = 0;
+      WasmResult result = proxy_call_foreign_function(function.data(), function.size(),
+                                                      argument.data(), argument.size(), &value,
+                                                      &value_size);
+      std::string message = "secret " + label;
+      if (result == WasmResult::Ok) {
+        message += " = " + std::string(value == nullptr ? "" : value, value_size);
+      } else if (result == WasmResult::NotFound) {
+        message += " not found";
+      } else {
+        message += " failed";
+      }
+      proxy_log(LogLevel::info, message.c_str(), message.size());
+      if (value != nullptr) {
+        ::free(value);
+      }
     }
   } else if (configuration == "configuration") {
     std::string message = "configuration";

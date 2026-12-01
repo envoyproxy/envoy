@@ -4,12 +4,15 @@
 #include "source/common/tcp_proxy/tcp_proxy.h"
 #include "source/extensions/clusters/original_dst/original_dst_cluster.h"
 #include "source/extensions/common/wasm/ext/set_envoy_filter_state.pb.h"
+#include "source/extensions/common/wasm/generic_secrets.h"
 #include "source/extensions/common/wasm/wasm.h"
 
 #include "test/extensions/common/wasm/wasm_runtime.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/local_info/mocks.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_manager.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 #include "test/test_common/wasm_base.h"
 
@@ -140,6 +143,130 @@ TEST_P(StreamForeignTest, ForeignFunctionClearRouteCache) {
 
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
   function(*plugin_config_->wasm(), "", [](size_t size) { return malloc(size); });
+}
+
+class GetGenericSecretTest : public testing::Test {
+protected:
+  void SetUp() override {
+    addStaticSecret(R"EOF(
+name: api-key
+generic_secret:
+  secret:
+    inline_string: "s3cr3t"
+)EOF");
+    addStaticSecret(R"EOF(
+name: credentials
+generic_secret:
+  secrets:
+    client_id:
+      inline_string: "id"
+)EOF");
+    envoy::extensions::wasm::v3::PluginConfig config;
+    TestUtility::loadFromYaml(R"EOF(
+name: plugin
+generic_secrets:
+  key:
+    name: api-key
+  oauth:
+    name: credentials
+)EOF",
+                              config);
+    auto secrets = GenericSecrets::create(config, server_context_, std::nullopt);
+    ASSERT_OK(secrets);
+    plugin_ = std::make_shared<Plugin>(config, local_info_, std::move(secrets.value()));
+
+    api_ = Api::createApiForTest(stats_store_);
+    dispatcher_ = api_->allocateDispatcher("wasm_test");
+    wasm_ = std::make_unique<Wasm>(plugin_->wasmConfig(), "", stats_store_.rootScope(), *api_,
+                                   cluster_manager_, *dispatcher_);
+    root_context_ = std::make_unique<Context>(wasm_.get(), plugin_);
+    proxy_wasm::current_context_ = root_context_.get();
+
+    function_ = proxy_wasm::getForeignFunction("get_generic_secret");
+    ASSERT_NE(nullptr, function_);
+  }
+
+  void TearDown() override { proxy_wasm::current_context_ = nullptr; }
+
+  void addStaticSecret(const std::string& yaml) {
+    envoy::extensions::transport_sockets::tls::v3::Secret secret;
+    TestUtility::loadFromYaml(yaml, secret);
+    ASSERT_OK(server_context_.secretManager().addStaticSecret(secret));
+  }
+
+  WasmResult call(absl::string_view arguments, std::string& result) {
+    result.clear();
+    return function_(*wasm_, arguments, [&result](size_t size) {
+      result.resize(size);
+      return result.data();
+    });
+  }
+
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  Api::ApiPtr api_;
+  Event::DispatcherPtr dispatcher_;
+  testing::NiceMock<Upstream::MockClusterManager> cluster_manager_;
+  testing::NiceMock<LocalInfo::MockLocalInfo> local_info_;
+  PluginSharedPtr plugin_;
+  std::unique_ptr<Wasm> wasm_;
+  std::unique_ptr<Context> root_context_;
+  proxy_wasm::WasmForeignFunction function_;
+};
+
+TEST_F(GetGenericSecretTest, SingleValue) {
+  std::string result;
+  EXPECT_EQ(WasmResult::Ok, call("key", result));
+  EXPECT_EQ("s3cr3t", result);
+}
+
+TEST_F(GetGenericSecretTest, Entry) {
+  std::string result;
+  EXPECT_EQ(WasmResult::Ok, call(absl::string_view("oauth\0client_id", 15), result));
+  EXPECT_EQ("id", result);
+  // A missing entry yields Ok without data, like a secret that has not been delivered yet.
+  EXPECT_EQ(WasmResult::Ok, call(absl::string_view("oauth\0absent", 12), result));
+  EXPECT_EQ("", result);
+}
+
+TEST_F(GetGenericSecretTest, UndeclaredName) {
+  std::string result;
+  // Secrets are looked up by their key in the plugin configuration, not by the secret name.
+  EXPECT_EQ(WasmResult::NotFound, call("api-key", result));
+  EXPECT_EQ(WasmResult::NotFound, call("other", result));
+}
+
+TEST_F(GetGenericSecretTest, EmptyName) {
+  std::string result;
+  EXPECT_EQ(WasmResult::BadArgument, call("", result));
+  EXPECT_EQ(WasmResult::BadArgument, call(absl::string_view("\0client_id", 10), result));
+}
+
+TEST_F(GetGenericSecretTest, NoContext) {
+  proxy_wasm::current_context_ = nullptr;
+  std::string result;
+  EXPECT_EQ(WasmResult::BadArgument, call("key", result));
+}
+
+TEST_F(GetGenericSecretTest, ContextWithoutPlugin) {
+  Context context;
+  proxy_wasm::current_context_ = &context;
+  std::string result;
+  EXPECT_EQ(WasmResult::BadArgument, call("key", result));
+}
+
+TEST_F(GetGenericSecretTest, PluginWithoutSecrets) {
+  envoy::extensions::wasm::v3::PluginConfig config;
+  auto plugin = std::make_shared<Plugin>(config, local_info_);
+  Context context(wasm_.get(), plugin);
+  proxy_wasm::current_context_ = &context;
+  std::string result;
+  EXPECT_EQ(WasmResult::NotFound, call("key", result));
+}
+
+TEST_F(GetGenericSecretTest, AllocationFailure) {
+  EXPECT_EQ(WasmResult::InternalFailure,
+            function_(*wasm_, "key", [](size_t) -> void* { return nullptr; }));
 }
 
 } // namespace Wasm

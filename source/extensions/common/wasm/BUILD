@@ -77,11 +77,13 @@ envoy_cc_extension(
     srcs = [
         "context.cc",
         "foreign.cc",
+        "generic_secrets.cc",
         "plugin.cc",
         "stats_handler.cc",
         "wasm.cc",
         "wasm_vm.cc",
     ],
+    hdrs = ["generic_secrets.h"],
     copts = select({
         "//bazel:windows_x86_64": [],  # TODO: fix the windows ANTLR build
         "//conditions:default": [
@@ -98,6 +100,10 @@ envoy_cc_extension(
         ":wasm_hdr",
         ":wasm_runtime_factory_interface",
         "//bazel:zlib",
+        "//envoy/common:optref_lib",
+        "//envoy/init:manager_interface",
+        "//envoy/secret:secret_manager_interface",
+        "//envoy/server:factory_context_interface",
         "//envoy/server:lifecycle_notifier_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:enum_to_int",
@@ -106,6 +112,7 @@ envoy_cc_extension(
         "//source/common/http:message_lib",
         "//source/common/http:utility_lib",
         "//source/common/network/dns_resolver:dns_factory_util_lib",
+        "//source/common/secret:secret_provider_impl_lib",
         "//source/common/tracing:http_tracer_lib",
         "//source/extensions/common/wasm:remote_async_datasource_lib",
         "//source/extensions/common/wasm/ext:declare_property_cc_proto",
@@ -115,7 +122,10 @@ envoy_cc_extension(
         "//source/extensions/common/wasm/ext:verify_signature_cc_proto",
         "//source/extensions/filters/common/expr:context_lib",
         "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:node_hash_map",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
         "@cel-cpp//eval/public:builtin_func_registrar",
         "@cel-cpp//eval/public:cel_expr_builder_factory",
         "@cel-cpp//eval/public:cel_value",

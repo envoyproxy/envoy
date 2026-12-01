@@ -10,6 +10,7 @@
 #include "source/common/common/logger.h"
 #include "source/common/network/dns_resolver/dns_factory_util.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/extensions/common/wasm/generic_secrets.h"
 #include "source/extensions/common/wasm/plugin.h"
 #include "source/extensions/common/wasm/remote_async_datasource.h"
 #include "source/extensions/common/wasm/stats_handler.h"
@@ -669,7 +670,22 @@ PluginConfig::PluginConfig(const envoy::extensions::wasm::v3::PluginConfig& conf
   }
 
   stats_handler_ = std::make_shared<StatsHandler>(scope, absl::StrCat("wasm.", config.name(), "."));
-  plugin_ = std::make_shared<Plugin>(config, context.localInfo());
+  // The secrets are subscribed before the Wasm is created, so they are in place before any plugin
+  // code runs. SDS secrets only join the init manager while it is still initializing: adding a
+  // target to an initialized manager is an error, e.g. for the bootstrap Wasm service or for an
+  // upstream filter of a cluster added after the server started. The subscriptions then start
+  // right away.
+  OptRef<Init::Manager> secrets_init_manager;
+  if (init_manager.state() != Init::Manager::State::Initialized) {
+    secrets_init_manager = init_manager;
+  }
+  auto generic_secrets = GenericSecrets::create(config, context, secrets_init_manager);
+  if (!generic_secrets.ok()) {
+    // Consistent with the other configuration errors of this constructor.
+    throw EnvoyException(
+        fmt::format("Wasm plugin {}: {}", config.name(), generic_secrets.status().message()));
+  }
+  plugin_ = std::make_shared<Plugin>(config, context.localInfo(), std::move(*generic_secrets));
 
   auto callback = [this, &context](WasmHandleSharedPtr base_wasm) {
     base_wasm_ = base_wasm;

@@ -3,6 +3,7 @@
 #include "source/extensions/common/wasm/ext/set_envoy_filter_state.pb.h"
 #include "source/extensions/common/wasm/ext/sign.pb.h"
 #include "source/extensions/common/wasm/ext/verify_signature.pb.h"
+#include "source/extensions/common/wasm/generic_secrets.h"
 #include "source/extensions/common/wasm/wasm.h"
 
 #if defined(WASM_USE_CEL_PARSER)
@@ -222,6 +223,43 @@ RegisterForeignFunction registerClearRouteCacheForeignFunction(
     [](WasmBase&, std::string_view, const std::function<void*(size_t size)>&) -> WasmResult {
       auto context = static_cast<Context*>(proxy_wasm::contextOrEffectiveContext());
       context->clearRouteCache();
+      return WasmResult::Ok;
+    });
+
+// Reads a secret declared in PluginConfig.generic_secrets. The argument is the secret name,
+// optionally followed by a NUL byte and the name of an entry of a multi-entry secret. Returns Ok
+// with the current value, which has no data while the secret has not been delivered yet. Empty is
+// deliberately never returned, because proxy-wasm SDKs such as the Rust one do not expect it.
+RegisterForeignFunction registerGetGenericSecretForeignFunction(
+    "get_generic_secret",
+    [](WasmBase&, std::string_view arguments,
+       const std::function<void*(size_t size)>& alloc_result) -> WasmResult {
+      auto context = static_cast<Context*>(proxy_wasm::contextOrEffectiveContext());
+      if (context == nullptr || context->plugin() == nullptr) {
+        return WasmResult::BadArgument;
+      }
+      absl::string_view name = arguments;
+      absl::string_view entry;
+      if (const size_t separator = name.find('\0'); separator != absl::string_view::npos) {
+        entry = name.substr(separator + 1);
+        name = name.substr(0, separator);
+      }
+      if (name.empty()) {
+        return WasmResult::BadArgument;
+      }
+
+      const GenericSecrets* secrets = context->plugin()->genericSecrets();
+      const std::string* value = secrets != nullptr ? secrets->get(name, entry) : nullptr;
+      if (value == nullptr) {
+        return WasmResult::NotFound;
+      }
+      if (!value->empty()) {
+        auto result = alloc_result(value->size());
+        if (result == nullptr) {
+          return WasmResult::InternalFailure;
+        }
+        memcpy(result, value->data(), value->size()); // NOLINT(safe-memcpy)
+      }
       return WasmResult::Ok;
     });
 

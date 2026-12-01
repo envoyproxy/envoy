@@ -1,9 +1,12 @@
 #include <memory>
 #include <string>
 
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/http/filter.h"
 #include "envoy/network/connection.h"
 #include "envoy/server/filter_config.h"
+#include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/extensions/common/wasm/wasm.h"
 #include "source/extensions/filters/http/common/pass_through_filter.h"
@@ -50,8 +53,10 @@ public:
 
   void TearDown() override { fake_upstream_connection_.reset(); }
 
+  // `extra_plugin_config` is YAML for more PluginConfig fields, indented by 14 spaces.
   void setupWasmFilter(const std::string& config, const std::string& root_id = "",
-                       const std::string& module_override = "", bool allow_precompiled = true) {
+                       const std::string& module_override = "", bool allow_precompiled = true,
+                       const std::string& extra_plugin_config = "") {
     bool downstream = std::get<2>(GetParam());
     const std::string module =
         module_override.empty() ? absl::StrCat(root_id.empty() ? "headers" : root_id, "_cpp.wasm")
@@ -64,8 +69,7 @@ public:
             config:
               name: "plugin_name"
               root_id: ")EOF",
-        root_id, R"EOF("
-              vm_config:
+        root_id, "\"\n", extra_plugin_config, R"EOF(              vm_config:
                 vm_id: "vm_id"
                 runtime: envoy.wasm.runtime.)EOF",
         std::get<0>(GetParam()),
@@ -191,6 +195,104 @@ TEST_P(WasmFilterIntegrationTest, LoadFromSourceWithoutPrecompiled) {
       {":status", "200"}, {"content-type", "application/json"}, {"test-status", "OK"}};
   runTest(request_headers, {}, expected_request_headers, "", upstream_response_headers, {},
           expected_response_headers, "");
+}
+
+class WasmGenericSecretIntegrationTest : public WasmFilterIntegrationTest {
+public:
+  void SetUp() override {
+    if (std::get<3>(GetParam()) != Http::CodecType::HTTP1) {
+      GTEST_SKIP() << "Reading secrets does not depend on the codec";
+    }
+    WasmFilterIntegrationTest::SetUp();
+  }
+
+  void TearDown() override {
+    cleanUpXdsConnection();
+    WasmFilterIntegrationTest::TearDown();
+  }
+
+  // Sends a request and returns the secret the plugin forwarded to the upstream.
+  std::string requestSecret() {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+    const auto header = upstream_request_->headers().get(Http::LowerCaseString("x-generic-secret"));
+    std::string value =
+        header.empty() ? "<missing>" : std::string(header[0]->value().getStringView());
+    codec_client_->close();
+    return value;
+  }
+
+  void sendSdsSecret(const std::string& version, const std::string& value) {
+    envoy::extensions::transport_sockets::tls::v3::Secret secret;
+    secret.set_name("api-key");
+    secret.mutable_generic_secret()->mutable_secret()->set_inline_string(value);
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    response.set_type_url(Config::TestTypeUrl::get().Secret);
+    std::ignore = response.add_resources()->PackFrom(secret);
+    xds_stream_->sendGrpcMessage(response);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Runtimes, WasmGenericSecretIntegrationTest,
+                         Common::Wasm::dual_filter_with_codecs_sandbox_runtime_and_cpp_values,
+                         Common::Wasm::wasmDualFilterWithCodecsTestParamsToString);
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(WasmGenericSecretIntegrationTest);
+
+// The plugin reads a static secret defined in the bootstrap.
+TEST_P(WasmGenericSecretIntegrationTest, StaticSecret) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* secret = bootstrap.mutable_static_resources()->add_secrets();
+    secret->set_name("api-key");
+    secret->mutable_generic_secret()->mutable_secret()->set_inline_string("s3cr3t");
+  });
+  setupWasmFilter("generic_secret", "", "", true, R"EOF(              generic_secrets:
+                api_key:
+                  name: api-key
+)EOF");
+  HttpIntegrationTest::initialize();
+
+  EXPECT_EQ("s3cr3t", requestSecret());
+}
+
+// The plugin reads a secret fetched through SDS, and sees new versions without any update of its
+// configuration.
+TEST_P(WasmGenericSecretIntegrationTest, SdsSecretRotation) {
+  create_xds_upstream_ = true;
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* sds_cluster = bootstrap.mutable_static_resources()->add_clusters();
+    sds_cluster->MergeFrom(bootstrap.static_resources().clusters()[0]);
+    sds_cluster->set_name("sds_cluster");
+    ConfigHelper::setHttp2(*sds_cluster);
+  });
+  setupWasmFilter("generic_secret", "", "", true, R"EOF(              generic_secrets:
+                api_key:
+                  name: api-key
+                  sds_config:
+                    resource_api_version: V3
+                    api_config_source:
+                      api_type: GRPC
+                      transport_api_version: V3
+                      grpc_services:
+                      - envoy_grpc:
+                          cluster_name: sds_cluster
+)EOF");
+  // The listener waits for the first version of the secret before it starts accepting requests.
+  on_server_init_function_ = [this]() {
+    createXdsConnection();
+    AssertionResult result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+    RELEASE_ASSERT(result, result.message());
+    xds_stream_->startGrpcStream();
+    sendSdsSecret("1", "v1");
+  };
+  HttpIntegrationTest::initialize();
+  EXPECT_EQ("v1", requestSecret());
+
+  sendSdsSecret("2", "v2");
+  test_server_->waitForCounter("sds.api-key.update_success", Ge(2));
+  // The new value is posted to the workers before the counter is incremented, so it is applied
+  // before the next request is handled.
+  EXPECT_EQ("v2", requestSecret());
 }
 
 TEST_P(WasmFilterIntegrationTest, HeadersManipulation) {
