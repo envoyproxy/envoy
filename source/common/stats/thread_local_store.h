@@ -208,6 +208,10 @@ public:
     ASSERT_IS_MAIN_OR_TEST_THREAD();
     use_explicit_tags_ = use_explicit_tags;
   }
+  void setEvictionEnabled(bool eviction_enabled) override {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+    eviction_enabled_ = eviction_enabled;
+  }
   // Whether the store is using the explicit-tags logic. Exposed primarily so tests can verify the
   // value selected during server initialization.
   bool useExplicitTags() const { return use_explicit_tags_; }
@@ -668,6 +672,17 @@ private:
   // (e.g. when a scope is deleted), it is more efficient to batch their cleanup,
   // which would otherwise entail a post() per scope per thread.
   std::vector<uint64_t> scopes_to_cleanup_ ABSL_GUARDED_BY(lock_);
+
+  // True when evictUnused() is expected to run periodically. See setEvictionEnabled().
+  std::atomic<bool> eviction_enabled_{false};
+
+  // Counters of destroyed evictable scopes. Holding a reference here keeps the counter (and its
+  // value) in the allocator, so a scope created later that looks up the same name gets the same
+  // counter instead of a new one starting at zero. Entries are released by evictUnused() once they
+  // have not been used for a whole eviction interval, and on shutdown. Only counters are retained:
+  // gauges represent live state that the owner is expected to have already reset, and histograms
+  // are owned by the store-wide histogram set and per-thread caches.
+  std::vector<CounterSharedPtr> retained_counters_ ABSL_GUARDED_BY(lock_);
   std::vector<CentralCacheEntrySharedPtr> central_cache_entries_to_cleanup_ ABSL_GUARDED_BY(lock_);
 
   // Histograms IDs that are queued for cross-scope release. Because there

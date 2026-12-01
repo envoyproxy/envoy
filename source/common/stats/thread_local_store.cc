@@ -60,6 +60,9 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
   ASSERT(histograms_to_cleanup_.empty());
+  // Free any retained counters before the rest of the store is torn down.
+  Thread::LockGuard lock(lock_);
+  retained_counters_.clear();
 }
 
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
@@ -294,6 +297,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     Thread::LockGuard lock(lock_);
     scopes_to_cleanup_.clear();
     central_cache_entries_to_cleanup_.clear();
+    retained_counters_.clear();
   }
 
   Thread::LockGuard lock(hist_mutex_);
@@ -374,6 +378,16 @@ void ThreadLocalStoreImpl::releaseScopeCrossThread(ScopeImpl* scope) {
     scopes_to_cleanup_.push_back(scope->scope_id_);
     assertLocked(*scope);
     central_cache_entries_to_cleanup_.push_back(scope->centralCacheLockHeld());
+    // Keep the counters of an evictable scope alive until a later eviction pass finds them unused.
+    // Otherwise, counters that the replacement of this scope (e.g. the one of a new filter chain
+    // after a listener update) has not looked up yet would be deleted, losing their value.
+    if (scope->evictable_ && eviction_enabled_ &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.retain_evictable_scope_stats_until_eviction")) {
+      for (const auto& [name, counter] : scope->centralCacheLockHeld()->counters_) {
+        retained_counters_.push_back(counter);
+      }
+    }
     lock.release();
 
     if (need_post) {
@@ -1432,6 +1446,26 @@ void ThreadLocalStoreImpl::evictUnused() {
       return true;
     });
   }
+
+  // Release the retained counters of destroyed scopes that have not been used for a whole eviction
+  // interval. This must run after the scope loop above: that loop marks as unused the counters that
+  // a live scope still references, so they are released from here but stay alive through the scope.
+  // The counters are destroyed outside of the lock. Any counter that a live scope looked up in the
+  // meantime is still referenced by that scope's central cache, so correctness does not depend on
+  // the reference count of the counter.
+  std::vector<CounterSharedPtr> released_counters;
+  {
+    Thread::LockGuard lock(lock_);
+    std::erase_if(retained_counters_, [&released_counters](const CounterSharedPtr& counter) {
+      if (counter->used()) {
+        counter->markUnused();
+        return false;
+      }
+      released_counters.push_back(counter);
+      return true;
+    });
+  }
+  released_counters.clear();
 
   // At this point, central caches no longer return the evicted stats, but we
   // need to keep the storage for the evicted stats until after the thread

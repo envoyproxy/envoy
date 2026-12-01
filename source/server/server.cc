@@ -317,6 +317,7 @@ void InstanceBase::flushStatsInternal() {
                 evict_ms, runtime_key);
     }
   }
+  stats_store_.setEvictionEnabled(evict_on_flush > 0);
   if (evict_on_flush > 0) {
     stats_eviction_counter_ = (stats_eviction_counter_ + 1) % evict_on_flush;
     if (stats_eviction_counter_ == 0) {
@@ -866,6 +867,19 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // Now that the worker thread are initialized, notify the bootstrap extensions.
   for (auto&& bootstrap_extension : bootstrap_extensions_) {
     bootstrap_extension->onWorkerThreadInitialized();
+  }
+
+  // Evictable scopes may be created while the configuration is loaded, so tell the store whether
+  // eviction is going to run before that happens.
+  {
+    uint64_t evict_ms = bootstrap_.has_runtime_stats_eviction_interval()
+                            ? bootstrap_.runtime_stats_eviction_interval().default_value()
+                            : PROTOBUF_GET_MS_OR_DEFAULT(bootstrap_, stats_eviction_interval, 0);
+    if (const auto& runtime_key = bootstrap_.runtime_stats_eviction_interval().runtime_key();
+        !runtime_key.empty()) {
+      evict_ms = runtime_->snapshot().getInteger(runtime_key, evict_ms);
+    }
+    stats_store_.setEvictionEnabled(evict_ms > 0);
   }
 
   // Now the configuration gets parsed. The configuration may start setting

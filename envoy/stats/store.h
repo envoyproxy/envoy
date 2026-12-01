@@ -112,6 +112,8 @@ public:
 
   /**
    * Delete unused metrics from all the evictable scope caches, and mark the rest as unused.
+   * Implementations that retain counters of destroyed evictable scopes (see
+   * StoreRoot::setEvictionEnabled()) apply the same used/unused rule to them.
    */
   virtual void evictUnused() PURE;
 
@@ -251,6 +253,16 @@ public:
    * afterwards is unsupported.
    */
   virtual void setUseExplicitTags(bool use_explicit_tags) PURE;
+
+  /**
+   * Tells the store whether stat eviction is configured, i.e. whether evictUnused() is going to be
+   * called periodically. When enabled, the store keeps the counters of a destroyed evictable scope
+   * alive until they are evicted (see evictUnused()), so that a replacement scope that looks up the
+   * same name continues from the existing value. When disabled (the default), the counters of a
+   * destroyed scope that nothing else references are deleted immediately. Must be called on the
+   * main thread.
+   */
+  virtual void setEvictionEnabled(bool eviction_enabled) PURE;
 
   /**
    * Initialize the store for threading. This will be called once after all worker threads have

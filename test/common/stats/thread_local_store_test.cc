@@ -2,6 +2,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 
@@ -28,6 +29,7 @@
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_split.h"
@@ -850,6 +852,150 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
   tls_.shutdownThread();
+}
+
+// Fixture for the retention of the counters of destroyed evictable scopes.
+class StatsThreadLocalStoreRetentionTest : public StatsThreadLocalStoreTest {
+public:
+  StatsThreadLocalStoreRetentionTest() {
+    store_->initializeThreading(main_thread_dispatcher_, tls_);
+    store_->setEvictionEnabled(true);
+  }
+
+  // Returns the value of the counter if it is present in the store (and therefore visible to
+  // sinks and the admin interface), or std::nullopt.
+  std::optional<uint64_t> counterValue(const std::string& name) {
+    CounterSharedPtr counter = TestUtility::findCounter(*store_, name);
+    return counter == nullptr ? std::nullopt : std::optional<uint64_t>(counter->value());
+  }
+};
+
+TEST_F(StatsThreadLocalStoreRetentionTest, EvictableScopeCountersAreRetainedUntilUnused) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+
+  // The counter outlives its scope, with its value, and is still visible in the store.
+  EXPECT_EQ(5UL, counterValue("scope.c1"));
+
+  // The counter was used since the last eviction pass: the first pass only marks it as unused.
+  store_->evictUnused();
+  EXPECT_EQ(5UL, counterValue("scope.c1"));
+
+  // The second pass finds it unused and releases it.
+  store_->evictUnused();
+  EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
+  EXPECT_EQ(0UL, store_->counters().size());
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, CounterUnusedBeforeScopeDestructionIsReleasedNextPass) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  store_->evictUnused(); // Marks the counter as unused.
+  scope.reset();
+  EXPECT_EQ(5UL, counterValue("scope.c1"));
+
+  store_->evictUnused();
+  EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, ReplacementScopeContinuesFromRetainedValue) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("touched").add(3);
+  scope->counterFromString("untouched").add(7);
+  scope.reset();
+
+  // The replacement scope only looks up one of the counters, as a new filter chain would.
+  ScopeSharedPtr replacement = store_->createScope("scope.", true);
+  replacement->counterFromString("touched").add(1);
+  EXPECT_EQ(4UL, counterValue("scope.touched"));
+  EXPECT_EQ(7UL, counterValue("scope.untouched"));
+
+  // A series that is looked up after the old scope is gone continues from its previous value
+  // instead of starting at zero.
+  replacement->counterFromString("untouched").add(1);
+  EXPECT_EQ(8UL, counterValue("scope.untouched"));
+
+  // Retention ends at the first pass that finds the counters unused. The counters that the
+  // replacement scope references are not affected.
+  store_->evictUnused();
+  store_->evictUnused();
+  store_->evictUnused();
+  EXPECT_EQ(std::nullopt, counterValue("scope.touched"));
+  EXPECT_EQ(std::nullopt, counterValue("scope.untouched"));
+  replacement->counterFromString("touched").add(1);
+  EXPECT_EQ(1UL, counterValue("scope.touched"));
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, ReferencedCounterSurvivesRetentionRelease) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+
+  ScopeSharedPtr replacement = store_->createScope("scope.", true);
+  replacement->counterFromString("c1").add(1);
+
+  // The first pass marks the counter as unused in the replacement scope and releases the retained
+  // reference, since the counter is not used anymore. The counter stays in the replacement scope.
+  store_->evictUnused();
+  EXPECT_EQ(6UL, counterValue("scope.c1"));
+  replacement->counterFromString("c1").add(1);
+  EXPECT_EQ(7UL, counterValue("scope.c1"));
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, GaugesAreNotRetained) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->gaugeFromString("g1", Gauge::ImportMode::Accumulate).set(5);
+  scope->counterFromString("c1").add(1);
+  scope.reset();
+  EXPECT_EQ(0UL, store_->gauges().size());
+  EXPECT_EQ(1UL, store_->counters().size());
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, NonEvictableScopeCountersAreNotRetained) {
+  ScopeSharedPtr scope = store_->createScope("scope.", false);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+  EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
+  EXPECT_EQ(0UL, store_->counters().size());
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, NothingRetainedWhenEvictionIsNotEnabled) {
+  store_->setEvictionEnabled(false);
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+  EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, NothingRetainedWhenRuntimeGuardIsDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.retain_evictable_scope_stats_until_eviction", "false"}});
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+  EXPECT_EQ(std::nullopt, counterValue("scope.c1"));
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, ShutdownReleasesRetainedCounters) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+  EXPECT_EQ(5UL, counterValue("scope.c1"));
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  EXPECT_EQ(0UL, store_->counters().size());
+  tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreRetentionTest, DestroyStoreWithRetainedCounters) {
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("c1").add(5);
+  scope.reset();
+  // The store is destroyed with the retained counter by the fixture, which also checks that the
+  // allocator has no counters left.
 }
 
 TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {

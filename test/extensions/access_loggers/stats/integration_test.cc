@@ -1,3 +1,4 @@
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
 #include "test/integration/ads_integration.h"
@@ -606,6 +607,95 @@ typed_config:
 
   client2->close();
   test_server_->waitForGauge("test_stat_prefix.active_connections", Eq(0));
+}
+
+// Counters of an evictable scope are created lazily by the access logger. A listener update that
+// only changes the route configuration replaces the filter chain, and the old chain (with the
+// scope that owns the counters) is destroyed when its drain ends. Counters that the new chain has
+// not looked up by then must keep their value, and are only deleted by eviction.
+TEST_P(StatsAccessLogIntegrationTest, EvictableScopeCountersSurviveInPlaceListenerUpdate) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_stats_eviction_interval()->set_seconds(3600);
+  });
+  setDrainTime(std::chrono::seconds(1));
+  const std::string config_yaml = R"EOF(
+              name: envoy.access_loggers.stats
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+                stats_scope:
+                  prefix: test_stat_prefix
+                  enable_eviction: true
+                counters:
+                  - stat:
+                      name: request_count
+                      tags:
+                        - name: series
+                          value_format: '%REQUEST_HEADER(series)%'
+                    value_fixed: 1
+)EOF";
+  init(config_yaml);
+
+  auto send_request = [this](const std::string& series) {
+    IntegrationCodecClientPtr codec_client = makeHttpConnection(lookupPort("http"));
+    Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                   {":authority", "envoyproxy.io"},
+                                                   {":path", "/"},
+                                                   {":scheme", "http"},
+                                                   {"series", series}};
+    IntegrationStreamDecoderPtr response = codec_client->makeHeaderOnlyRequest(request_headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    codec_client->close();
+  };
+  const std::string idle_counter = "test_stat_prefix.request_count.series.idle";
+  const std::string busy_counter = "test_stat_prefix.request_count.series.busy";
+
+  for (int i = 0; i < 3; ++i) {
+    send_request("idle");
+  }
+  send_request("busy");
+  test_server_->waitForCounter(idle_counter, Eq(3));
+  test_server_->waitForCounter(busy_counter, Eq(1));
+
+  // Update the listener in place, changing only the route configuration of the connection manager.
+  ConfigHelper new_config(version_, config_helper_.bootstrap());
+  new_config.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* header = hcm.mutable_route_config()->add_response_headers_to_add()->mutable_header();
+        header->set_key("x-route-version");
+        header->set_value("2");
+      });
+  new_config.setLds("1");
+  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1));
+
+  // Only the "busy" series is used by the new filter chain while the old one drains.
+  send_request("busy");
+  test_server_->waitForCounter(busy_counter, Eq(2));
+
+  // Once the drain ends the old filter chain and its scope are gone.
+  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+
+  // The "idle" series keeps its value even though no request used it since the update.
+  Stats::CounterSharedPtr idle = test_server_->counter(idle_counter);
+  ASSERT_NE(nullptr, idle);
+  EXPECT_EQ(3UL, idle->value());
+  idle.reset();
+  EXPECT_EQ(2UL, test_server_->counter(busy_counter)->value());
+
+  // The retained counter is not kept forever: the first eviction pass marks it as unused, and the
+  // next one releases it.
+  for (int i = 0; i < 2; ++i) {
+    absl::Notification evict_done;
+    test_server_->server().dispatcher().post([this, &evict_done]() {
+      test_server_->statStore().evictUnused();
+      evict_done.Notify();
+    });
+    evict_done.WaitForNotification();
+  }
+  // The cross-thread cleanup of the destroyed scope may still hold a reference to the counter for
+  // a short time after the passes.
+  test_server_->waitForCounterNonexistent(idle_counter, TestUtility::DefaultTimeout);
 }
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, StatsAccessLogTcpIntegrationTest,

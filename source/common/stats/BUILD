@@ -276,6 +276,7 @@ envoy_cc_library(
         ":tag_utility_lib",
         "//envoy/stats:stats_matcher_interface",
         "//envoy/thread_local:thread_local_interface",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 
