@@ -94,6 +94,7 @@ private:
  */
 class AsyncStreamImpl : public virtual AsyncClient::Stream,
                         public StreamDecoderFilterCallbacks,
+                        public DownstreamWatermarkCallbacks,
                         public Event::DeferredDeletable,
                         public Logger::Loggable<Logger::Id::http>,
                         public LinkedObject<AsyncStreamImpl>,
@@ -142,13 +143,13 @@ public:
       watermark_callbacks_->onSidestreamBelowLowWatermark();
     }
 
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.async_client_downstream_flow_control2")) {
-      if (downstream_watermark_callbacks_ != nullptr) {
-        watermark_callbacks_->removeDownstreamWatermarkCallbacks(*downstream_watermark_callbacks_);
-      }
-    }
+    auto watermark_callbacks = watermark_callbacks_;
     watermark_callbacks_.reset();
+    if (downstream_watermark_callbacks_ != nullptr) {
+      // Clear after removal so FilterManager's unwind forwards to the live UpstreamRequest.
+      watermark_callbacks->removeDownstreamWatermarkCallbacks(*this);
+      downstream_watermark_callbacks_ = nullptr;
+    }
   }
 
   // Http::AsyncClient::Stream
@@ -246,17 +247,20 @@ private:
     if (Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.async_client_downstream_flow_control2")) {
       if (watermark_callbacks_.has_value()) {
+        ASSERT(downstream_watermark_callbacks_ == nullptr);
         downstream_watermark_callbacks_ = &callbacks;
-        watermark_callbacks_->addDownstreamWatermarkCallbacks(callbacks);
+        watermark_callbacks_->addDownstreamWatermarkCallbacks(*this);
       }
     }
   }
   void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) override {
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.async_client_downstream_flow_control2")) {
+    if (downstream_watermark_callbacks_ != nullptr) {
+      ASSERT(downstream_watermark_callbacks_ == &callbacks);
+      // Clear before removal so FilterManager's unwind is swallowed during UpstreamRequest
+      // teardown.
+      downstream_watermark_callbacks_ = nullptr;
       if (watermark_callbacks_.has_value()) {
-        watermark_callbacks_->removeDownstreamWatermarkCallbacks(callbacks);
-        downstream_watermark_callbacks_ = nullptr;
+        watermark_callbacks_->removeDownstreamWatermarkCallbacks(*this);
       }
     }
   }
@@ -308,6 +312,18 @@ private:
     const char* spaces = spacesForLevel(indent_level);
     os << spaces << "AsyncClient " << this << DUMP_MEMBER(stream_id_) << "\n";
     DUMP_DETAILS(&stream_info_);
+  }
+
+  // Forward downstream watermark events from FilterManager (L7) to Router::UpstreamRequest.
+  void onAboveWriteBufferHighWatermark() override {
+    if (downstream_watermark_callbacks_ != nullptr) {
+      downstream_watermark_callbacks_->onAboveWriteBufferHighWatermark();
+    }
+  }
+  void onBelowWriteBufferLowWatermark() override {
+    if (downstream_watermark_callbacks_ != nullptr) {
+      downstream_watermark_callbacks_->onBelowWriteBufferLowWatermark();
+    }
   }
 
   // AsyncStream only gets 1 set of downstream watermark callbacks.
