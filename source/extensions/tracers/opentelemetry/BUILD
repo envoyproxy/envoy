@@ -52,6 +52,7 @@ envoy_cc_library(
         "//source/common/tracing:http_tracer_lib",
         "//source/common/tracing:trace_context_lib",
         "//source/common/tracing:tracer_config_lib",
+        "//source/common/tracing:tracing_validation_lib",
         "//source/extensions/tracers/common:factory_base_lib",
         "//source/extensions/tracers/opentelemetry/resource_detectors:resource_detector_lib",
         "//source/extensions/tracers/opentelemetry/samplers:sampler_lib",
