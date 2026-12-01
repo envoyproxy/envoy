@@ -264,8 +264,11 @@ void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOp
   // Same as pauseListening() because all we want is to stop accepting new
   // connections.
   quic_dispatcher_->StopAcceptingNewConnections();
-  if (non_dispatched_udp_packet_handler_.has_value()) {
-    checkHotRestartDrain();
+  if (non_dispatched_udp_packet_handler_.has_value() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.hot_restart_terminate_drained_parent") &&
+      quic_dispatcher_->isDrained()) {
+    hot_restart_drain_tracker_.reset();
   }
 }
 

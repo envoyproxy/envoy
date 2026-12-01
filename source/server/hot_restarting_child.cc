@@ -425,11 +425,9 @@ void HotRestartingChild::mergeParentStats(Stats::Store& stats_store,
     if (stats_proto.udp_listeners_drained()) {
       allDrainsImplicitlyComplete();
     }
-    if (stats_proto.ready_to_terminate()) {
-      // The parent's final forwarding flush precedes its readiness reply.
-      if (parent_udp_forwarding_ && !onSocketEventUdpForwarding().ok()) {
-        return;
-      }
+    // The parent's final forwarding flush precedes its readiness reply.
+    if (stats_proto.ready_to_terminate() &&
+        (!parent_udp_forwarding_ || onSocketEventUdpForwarding().ok())) {
       sendParentTerminateRequest();
     }
   }
