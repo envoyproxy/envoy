@@ -8089,10 +8089,10 @@ TEST_P(StrictDnsClusterImplParamTest, WarnSkipDrainingOnResolutionWithoutSingleE
   // Explicitly enabled on a logical DNS cluster.
   EXPECT_LOG_NOT_CONTAINS(
       "warn", "skip_draining_on_resolution is set to true but only takes effect", {
-        auto cluster = *createStrictDnsCluster(
-            parseClusterFromV3Yaml(
-                fmt::format(yaml_template, true, "skip_draining_on_resolution: true")),
-            factory_context, dns_resolver_);
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
+                                        yaml_template, true, "skip_draining_on_resolution: true")),
+                                    factory_context, dns_resolver_);
       });
 }
 
