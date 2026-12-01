@@ -1244,7 +1244,7 @@ envoy.health_checkers.dynamic_modules:
   categories:
   - envoy.health_checkers
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.health_checkers.dynamic_modules.v3.DynamicModuleHealthCheck
 envoy.health_checkers.redis:
