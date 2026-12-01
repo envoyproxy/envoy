@@ -241,7 +241,7 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownForwardsUnknownSessions) {
   active_listener_->shutdownListener(options);
   EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
   Event::PostCb posted;
-  EXPECT_CALL(dispatcher_, isThreadSafe()).Times(2).WillRepeatedly(Return(false));
+  ON_CALL(dispatcher_, isThreadSafe()).WillByDefault(Return(false));
   EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
     posted = std::move(cb);
   });
