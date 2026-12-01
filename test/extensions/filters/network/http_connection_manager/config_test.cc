@@ -915,9 +915,6 @@ protected:
     initialize(predicate);
   }
   void initialize(const xds::type::matcher::v3::Matcher::MatcherList::Predicate& predicate) {
-    predicate_ = predicate;
-    EXPECT_CALL(context_.server_factory_context_.overload_manager_, httpRequestExemptionMatcher())
-        .WillRepeatedly(Return(&predicate_));
     const std::string yaml = R"EOF(
       stat_prefix: ingress_http
       route_config:
@@ -927,12 +924,13 @@ protected:
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
     )EOF";
+    auto proto = parseHttpConnectionManagerFromYaml(yaml);
+    *proto.mutable_overload_exemption_matcher() = predicate;
     config_ = std::make_unique<HttpConnectionManagerConfig>(
-        parseHttpConnectionManagerFromYaml(yaml), context_, date_provider_,
-        route_config_provider_manager_, &scoped_routes_config_provider_manager_, tracer_manager_,
-        *filter_config_provider_manager_, creation_status_);
+        proto, context_, date_provider_, route_config_provider_manager_,
+        &scoped_routes_config_provider_manager_, tracer_manager_, *filter_config_provider_manager_,
+        creation_status_);
   }
-  xds::type::matcher::v3::Matcher::MatcherList::Predicate predicate_;
   std::unique_ptr<HttpConnectionManagerConfig> config_;
 };
 

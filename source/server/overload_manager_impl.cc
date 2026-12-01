@@ -586,9 +586,6 @@ OverloadManagerImpl::OverloadManagerImpl(Event::Dispatcher& dispatcher, Stats::S
       proactive_resources_(
           std::make_unique<
               absl::node_hash_map<OverloadProactiveResourceName, ProactiveResource>>()) {
-  if (config.has_http_request_exemption_matcher()) {
-    http_request_exemption_matcher_ = config.http_request_exemption_matcher();
-  }
   Configuration::ResourceMonitorFactoryContextImpl context(dispatcher, options, api,
                                                            validation_visitor, runtime);
   SynchronousFeedbackResourceMonitorMap synchronous_feedback_resources;

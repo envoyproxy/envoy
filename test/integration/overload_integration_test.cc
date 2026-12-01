@@ -47,8 +47,12 @@ protected:
                                  absl::string_view exemption = "") {
     setupOverloadManagerConfig(overload_action);
     if (!exemption.empty()) {
-      TestUtility::loadFromYaml(std::string(exemption),
-                                *overload_manager_config_.mutable_http_request_exemption_matcher());
+      config_helper_.addConfigModifier(
+          [exemption = std::string(exemption)](
+              envoy::extensions::filters::network::http_connection_manager::v3::
+                  HttpConnectionManager& hcm) {
+            TestUtility::loadFromYaml(exemption, *hcm.mutable_overload_exemption_matcher());
+          });
     }
     config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       *bootstrap.mutable_overload_manager() = this->overload_manager_config_;
@@ -322,6 +326,34 @@ TEST_P(OverloadIntegrationTest, StopAcceptingConnectionsWhenOverloaded) {
 
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("202", response->headers().getStatusValue());
+  codec_client_->close();
+}
+
+TEST_P(OverloadIntegrationTest, ListenerBypassWithNonMatchingExemption) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        TestUtility::loadFromYaml(std::string(ProbeHeaderExemption),
+                                  *hcm.mutable_overload_exemption_matcher());
+      });
+  initializeWithBypassOverloadManager(
+      TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+      name: envoy.overload_actions.stop_accepting_requests
+      triggers:
+      - name: envoy.resource_monitors.testonly.fake_resource_monitor
+        threshold:
+          value: 0.9
+    )EOF"));
+  updateResource(1);
+  test_server_->waitForGauge("overload.envoy.overload_actions.stop_accepting_requests.active",
+                             Eq(1));
+
+  // No probe header: the HCM matcher does not match, but the listener bypass still applies.
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
   codec_client_->close();
 }
 
@@ -1248,8 +1280,12 @@ protected:
                                  absl::string_view exemption = "") {
     setupOverloadManagerConfig(config);
     if (!exemption.empty()) {
-      TestUtility::loadFromYaml(std::string(exemption),
-                                *overload_manager_config_.mutable_http_request_exemption_matcher());
+      config_helper_.addConfigModifier(
+          [exemption = std::string(exemption)](
+              envoy::extensions::filters::network::http_connection_manager::v3::
+                  HttpConnectionManager& hcm) {
+            TestUtility::loadFromYaml(exemption, *hcm.mutable_overload_exemption_matcher());
+          });
     }
     config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       *bootstrap.mutable_overload_manager() = this->overload_manager_config_;
