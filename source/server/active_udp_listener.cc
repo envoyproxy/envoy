@@ -1,5 +1,6 @@
 #include "source/server/active_udp_listener.h"
 
+#include <algorithm>
 #include <functional>
 
 #include "envoy/network/exception.h"
@@ -32,7 +33,7 @@ ActiveUdpListenerBase::ActiveUdpListenerBase(uint32_t worker_index, uint32_t con
                                              Network::ListenerConfig* config)
     : ActiveListenerImplBase(parent, config), worker_index_(worker_index),
       concurrency_(concurrency), parent_(parent), listen_socket_(listen_socket),
-      udp_listener_(std::move(listener)),
+      udp_dispatcher_(listener->dispatcher()), udp_listener_(std::move(listener)),
       udp_stats_({ALL_UDP_LISTENER_STATS(POOL_COUNTER_PREFIX(config->listenerScope(), "udp"))}),
       udp_listener_worker_router_(config_->udpListenerConfig()->listenerWorkerRouter(
           *listen_socket.connectionInfoProvider().localAddress())) {
@@ -44,13 +45,31 @@ ActiveUdpListenerBase::~ActiveUdpListenerBase() {
   udp_listener_worker_router_.unregisterWorkerForListener(*this);
 }
 
+void ActiveUdpListenerBase::startHotRestartDrain() {
+  if (hot_restart_drain_timer_ != nullptr ||
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.hot_restart_terminate_drained_parent")) {
+    return;
+  }
+  hot_restart_drain_timer_ = udp_dispatcher_.createTimer([this]() {
+    if (isDrained()) {
+      hot_restart_drain_tracker_.reset();
+    } else {
+      hot_restart_drain_timer_->enableTimer(std::chrono::milliseconds(100));
+    }
+  });
+  hot_restart_drain_timer_->enableTimer(std::chrono::milliseconds(100));
+}
+
 void ActiveUdpListenerBase::post(Network::UdpRecvData&& data) {
-  ASSERT(!udp_listener_->dispatcher().isThreadSafe(),
+  ASSERT(!udp_dispatcher_.isThreadSafe(),
          "Shouldn't be posting if thread safe; use onWorkerData() instead.");
 
   auto address = listen_socket_.connectionInfoProvider().localAddress();
-  udp_listener_->dispatcher().post([data = std::move(data), tag = config_->listenerTag(),
-                                    &parent = parent_, address]() mutable {
+  // Posts can race the start of draining on the destination worker.
+  udp_dispatcher_.post([data = std::move(data), tag = config_->listenerTag(), &parent = parent_,
+                        address,
+                        pending = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
     Network::UdpListenerCallbacksOptRef listener = parent.getUdpListenerCallbacks(tag, *address);
     if (listener.has_value()) {
       listener->onDataWorker(std::move(data));
@@ -117,7 +136,7 @@ ActiveRawUdpListener::ActiveRawUdpListener(uint32_t worker_index, uint32_t concu
 }
 
 void ActiveRawUdpListener::onDataWorker(Network::UdpRecvData&& data) {
-  if (udp_listener_ == nullptr) {
+  if (udp_listener_ == nullptr && !non_dispatched_udp_packet_handler_.has_value()) {
     // Already shut down.
     return;
   }
@@ -163,6 +182,13 @@ void ActiveRawUdpListener::addReadFilter(Network::UdpListenerReadFilterPtr&& fil
 }
 
 Network::UdpListener& ActiveRawUdpListener::udpListener() { return *udp_listener_; }
+
+bool ActiveRawUdpListener::isDrained() {
+  return active_sessions_.empty() &&
+         std::all_of(read_filters_.begin(), read_filters_.end(),
+                     [](const auto& filter) { return filter->isDrained(); }) &&
+         udp_packet_writer_->flush().ok();
+}
 
 Network::UdpHotRestartSessionHandlePtr ActiveRawUdpListener::registerHotRestartSession(
     const Network::Address::InstanceConstSharedPtr& local_address,

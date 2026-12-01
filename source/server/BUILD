@@ -96,6 +96,7 @@ envoy_cc_library(
     ],
     deps = [
         "//envoy/event:dispatcher_interface",
+        "//envoy/event:timer_interface",
         "//envoy/network:connection_handler_interface",
         "//envoy/network:exception_interface",
         "//envoy/network:filter_interface",
@@ -195,6 +196,7 @@ envoy_cc_library(
     deps = [
         ":hot_restarting_base",
         "//envoy/network:parent_drained_callback_registrar_interface",
+        "//source/common/network:utility_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:stat_merger_lib",
     ],
@@ -210,6 +212,7 @@ envoy_cc_library(
         "//envoy/stats:stats_interface",
         "//source/common/common:hash_lib",
         "//source/common/memory:stats_lib",
+        "//source/common/network:utility_lib",
         "//source/common/stats:stat_merger_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",

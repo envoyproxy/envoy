@@ -33,10 +33,14 @@ public:
   UpstreamFlushTracker& operator=(const UpstreamFlushTracker&) = delete;
 
   static bool hasPendingFlushes() { return pending_flushes_.load() != 0; }
+  static bool hasPendingWork() { return hasPendingFlushes(); }
 
 private:
   inline static std::atomic<uint64_t> pending_flushes_{0};
 };
+
+// UDP listeners and forwarding use the same process-wide drain accounting.
+using HotRestartDrainTracker = UpstreamFlushTracker;
 
 /**
  * A callback interface used by readFromSocket() to pass packets read from

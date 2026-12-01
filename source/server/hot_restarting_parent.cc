@@ -59,7 +59,8 @@ HotRestartingParent::HotRestartingParent(int base_id, int restart_epoch,
 
 void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) {
   ASSERT(dispatcher_.has_value());
-  dispatcher_->post([this, msg = std::move(msg)]() {
+  dispatcher_->post([this, msg = std::move(msg),
+                     pending = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
     if (!udp_forwarding_rpc_stream_.queueHotRestartMessage(child_address_udp_forwarding_, msg)) {
       udp_forwarding_dropped_->inc();
       ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(5),
@@ -69,6 +70,7 @@ void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) 
                          udp_forwarding_rpc_stream_.sendQueueDatagrams());
       return;
     }
+    pending_udp_forwarding_ = std::move(pending);
     flushUdpForwarding();
   });
 }
@@ -78,6 +80,7 @@ void HotRestartingParent::flushUdpForwarding() {
   const bool flushed = udp_forwarding_rpc_stream_.flushSendQueue();
   const uint64_t queued_after = udp_forwarding_rpc_stream_.sendQueueDatagrams();
   if (flushed) {
+    pending_udp_forwarding_.reset();
     // Either everything went, or the stream dropped its queue on a fatal send error.
     udp_forwarding_datagrams_->add(queued_before - queued_after -
                                    udp_forwarding_rpc_stream_.lastFlushDropped());
@@ -158,6 +161,9 @@ void HotRestartingParent::onSocketEvent() {
     }
 
     case HotRestartMessage::Request::kStats: {
+      if (wrapped_request->request().stats().stop_udp_listeners()) {
+        internal_->stopUdpListeners();
+      }
       HotRestartMessage wrapped_reply;
       internal_->exportStatsToChild(wrapped_reply.mutable_reply()->mutable_stats());
       main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
@@ -279,16 +285,22 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
   stats->set_memory_allocated(Memory::Stats::totalCurrentlyAllocated());
   stats->set_num_connections(server_->listenerManager().numConnections());
   stats->set_ready_to_terminate(false);
+  stats->set_udp_listeners_drained(false);
   if (!draining_ || stats->num_connections() != 0 ||
       !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
     return;
   }
+  bool has_udp_listener = false;
   for (Network::ListenerConfig& listener :
        server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
     // These paths need drain accounting beyond TCP connection resources.
-    if (listener.udpListenerConfig().has_value() || listener.internalListenerConfig().has_value() ||
+    if (listener.internalListenerConfig().has_value() ||
         listener.handOffRestoredDestinationConnections()) {
       return;
+    }
+    if (listener.udpListenerConfig().has_value()) {
+      has_udp_listener = true;
+      continue;
     }
     for (auto& factory : listener.listenSocketFactories()) {
       for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
@@ -302,7 +314,20 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
       return;
     }
   }
-  stats->set_ready_to_terminate(!Network::UpstreamFlushTracker::hasPendingFlushes());
+  if (!Network::HotRestartDrainTracker::hasPendingWork()) {
+    stats->set_udp_listeners_drained(has_udp_listener && !udp_stop_requested_);
+    stats->set_ready_to_terminate(!has_udp_listener || udp_stop_requested_);
+  }
+}
+
+void HotRestartingParent::Internal::stopUdpListeners() {
+  if (udp_stop_requested_) {
+    return;
+  }
+  udp_stop_requested_ = true;
+  Network::ExtraShutdownListenerOptions options;
+  options.udp_listener_stop_tracker_ = std::make_shared<Network::HotRestartDrainTracker>();
+  server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
 }
 
 void HotRestartingParent::Internal::recordDynamics(HotRestartMessage::Reply::Stats* stats,

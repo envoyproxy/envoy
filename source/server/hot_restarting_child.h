@@ -6,6 +6,7 @@
 #include "envoy/network/parent_drained_callback_registrar.h"
 #include "envoy/server/instance.h"
 
+#include "source/common/network/utility.h"
 #include "source/common/stats/stat_merger.h"
 #include "source/server/hot_restarting_base.h"
 
@@ -117,6 +118,8 @@ private:
   absl::Mutex registry_mu_;
   const int restart_epoch_;
   bool parent_terminated_;
+  // Include packets still being forwarded by our own parent in drain readiness.
+  std::optional<Network::HotRestartDrainTracker> parent_udp_forwarding_;
   // Set once the parent failed to answer a request in time; see onParentUnreachable().
   bool parent_unresponsive_{false};
   std::chrono::milliseconds parent_reply_timeout_{PARENT_REPLY_TIMEOUT};

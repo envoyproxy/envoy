@@ -52,6 +52,7 @@ public:
     void recordDynamics(envoy::HotRestartMessage::Reply::Stats* stats, const std::string& name,
                         Stats::StatName stat_name);
     void drainListeners();
+    void stopUdpListeners();
 
     // Network::NonDispatchedUdpPacketHandler
     void handle(uint32_t worker_index, const Network::Address::Instance& listener_address,
@@ -61,6 +62,7 @@ public:
     Server::Instance* const server_{};
     HotRestartMessageSender& udp_sender_;
     bool draining_{false};
+    bool udp_stop_requested_{false};
   };
 
 private:
@@ -75,6 +77,7 @@ private:
   Event::TimerPtr udp_forwarding_retry_timer_;
   OptRef<Event::Dispatcher> dispatcher_;
   std::unique_ptr<Internal> internal_;
+  std::shared_ptr<void> pending_udp_forwarding_;
   // Forwarded UDP datagrams handed to the child's socket, flush attempts that found it full, and
   // datagrams dropped (queue full, or the child gone). See sendHotRestartMessage().
   Stats::Counter* udp_forwarding_datagrams_{};

@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 
+#include "envoy/event/timer.h"
 #include "envoy/network/connection_handler.h"
 #include "envoy/network/filter.h"
 #include "envoy/network/listen_socket.h"
@@ -45,6 +47,9 @@ public:
   Network::Listener* listener() override { return udp_listener_.get(); }
 
 protected:
+  void startHotRestartDrain();
+  virtual bool isDrained() { return false; }
+
   uint32_t destination(const Network::UdpRecvData& /*data*/) const override {
     // By default, route to the current worker.
     return worker_index_;
@@ -54,9 +59,12 @@ protected:
   const uint32_t concurrency_;
   Network::UdpConnectionHandler& parent_;
   Network::Socket& listen_socket_;
+  Event::Dispatcher& udp_dispatcher_;
   Network::UdpListenerPtr udp_listener_;
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
+  std::optional<Network::HotRestartDrainTracker> hot_restart_drain_tracker_{std::in_place};
+  Event::TimerPtr hot_restart_drain_timer_;
 };
 
 /**
@@ -107,6 +115,7 @@ public:
       if (Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
         non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
+        startHotRestartDrain();
       }
       return;
     }
@@ -144,6 +153,8 @@ public:
                             const Network::Address::InstanceConstSharedPtr& peer_address) override;
 
 private:
+  bool isDrained() override;
+
   // Sessions a filter has registered on this worker. During a hot restart the parent keeps serving
   // these and forwards datagrams of any other 4-tuple to the child instance.
   absl::flat_hash_set<Network::UdpRecvData::LocalPeerAddresses> active_sessions_;
