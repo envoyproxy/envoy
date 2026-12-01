@@ -159,6 +159,12 @@ public:
     return createOnMatchBase(on_match);
   }
 
+  // Creates a boolean predicate without requiring a match tree or leaf actions.
+  template <class PredicateType>
+  FieldMatcherFactoryCb<DataType> createPredicate(const PredicateType& predicate) {
+    return createFieldMatcher<PredicateType>(predicate);
+  }
+
 private:
   template <class MatcherType>
   MatchTreeFactoryCb<DataType> createAnyMatcher(const MatcherType& config) {

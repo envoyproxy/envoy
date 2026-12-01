@@ -587,6 +587,11 @@ public:
   virtual bool appendLocalOverload() const PURE;
 
   /**
+   * @return whether this request is exempt from overload rejection at header decoding.
+   */
+  virtual bool isOverloadExempt(const RequestHeaderMap&, const StreamInfo::StreamInfo&) const PURE;
+
+  /**
    * @return whether the HCM will insert ProxyProtocolFilterState into the filter state at the
    *         Connection Lifetime.
    */

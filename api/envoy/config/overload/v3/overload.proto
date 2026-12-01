@@ -8,6 +8,8 @@ import "google/protobuf/any.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/wrappers.proto";
 
+import "xds/type/matcher/v3/matcher.proto";
+
 import "udpa/annotations/status.proto";
 import "udpa/annotations/versioning.proto";
 import "validate/validate.proto";
@@ -226,7 +228,7 @@ message BufferFactoryConfig {
   uint32 minimum_account_to_track_power_of_two = 1 [(validate.rules).uint32 = {lte: 56 gte: 10}];
 }
 
-// [#next-free-field: 6]
+// [#next-free-field: 7]
 message OverloadManager {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.overload.v2alpha.OverloadManager";
@@ -242,6 +244,25 @@ message OverloadManager {
 
   // The set of load shed points.
   repeated LoadShedPoint loadshed_points = 5;
+
+  // Requests matching this predicate are exempt from rejection by
+  // ``envoy.overload_actions.stop_accepting_requests`` and
+  // ``envoy.load_shed_points.http_connection_manager_decode_headers`` in HTTP connection managers.
+  // If unset, no requests are exempt. Other overload actions and load shed points still apply,
+  // including connection rejection, codec creation shedding, keepalive disabling and timeout reduction.
+  // A listener with ``bypass_overload_manager`` enabled already bypasses these checks.
+  //
+  // The predicate is evaluated after decoding request headers and before running HTTP filters,
+  // when the overload action is active or the load shed point is configured. Only the ``direct_source_ip`` and
+  // ``request_headers`` matching inputs are supported. They can be combined with AND, OR and NOT
+  // predicates. Unsupported inputs cause HTTP connection manager configuration rejection.
+  // A predicate that cannot be evaluated with the available data does not grant an exemption.
+  //
+  // The direct source IP is the connected peer's address, unaffected by PROXY protocol or
+  // ``x-forwarded-for``. Request headers have not been sanitized by HTTP filters, so a header-only
+  // exemption should only be used when untrusted clients cannot supply the matching header.
+  // Consider requiring both a trusted direct source IP and a probe header.
+  xds.type.matcher.v3.Matcher.MatcherList.Predicate http_request_exemption_matcher = 6;
 
   // Configuration for buffer factory.
   BufferFactoryConfig buffer_factory_config = 4;

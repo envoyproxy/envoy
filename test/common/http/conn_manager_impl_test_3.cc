@@ -1,4 +1,5 @@
 #include <chrono>
+#include <tuple>
 
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/common/http/custom_header_extension.h"
@@ -1011,6 +1012,73 @@ TEST_F(HttpConnectionManagerImplTest, NoNewStreamWhenOverloaded) {
   startRequest();
 
   EXPECT_EQ("envoy overloaded", response_body);
+  EXPECT_EQ(1U, stats_.named_.downstream_rq_overload_close_.value());
+}
+
+class OverloadRequestRejectionTest : public HttpConnectionManagerImplTest,
+                                     public testing::WithParamInterface<std::tuple<bool, bool>> {
+public:
+  bool isOverloadExempt(const RequestHeaderMap&, const StreamInfo::StreamInfo&) const override {
+    return std::get<1>(GetParam());
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(OverloadMechanisms, OverloadRequestRejectionTest,
+                         testing::Combine(testing::Bool(), testing::Bool()));
+
+TEST_P(OverloadRequestRejectionTest, BypassOnlyWhenConfigured) {
+  const auto [use_load_shed_point, bypass] = GetParam();
+  Server::OverloadActionState stop_accepting_requests = Server::OverloadActionState::saturated();
+  Server::MockLoadShedPoint load_shed_point;
+  ON_CALL(overload_manager_.overload_state_,
+          getState(Server::OverloadActionNames::get().StopAcceptingRequests))
+      .WillByDefault(ReturnRef(stop_accepting_requests));
+  EXPECT_CALL(overload_manager_, getLoadShedPoint(_)).WillRepeatedly(Return(nullptr));
+  if (use_load_shed_point) {
+    stop_accepting_requests = Server::OverloadActionState::inactive();
+    EXPECT_CALL(overload_manager_,
+                getLoadShedPoint(Server::LoadShedPointName::get().HcmDecodeHeaders))
+        .WillOnce(Return(&load_shed_point));
+    EXPECT_CALL(load_shed_point, shouldShedLoad())
+        .Times(bypass ? 0 : 1)
+        .WillRepeatedly(Return(true));
+  }
+  setup();
+  ON_CALL(random_, random()).WillByDefault(Return(0));
+
+  if (bypass) {
+    setupFilterChain(1, 0);
+    EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true));
+  } else {
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
+        .WillOnce([](const ResponseHeaderMap& headers, bool) {
+          EXPECT_EQ("503", headers.getStatusValue());
+        });
+    EXPECT_CALL(response_encoder_, encodeData(_, true));
+  }
+  startRequest(true);
+  EXPECT_EQ(bypass ? 0U : 1U, stats_.named_.downstream_rq_overload_close_.value());
+  if (bypass) {
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, true));
+    expectOnDestroy();
+    decoder_filters_[0]->callbacks_->encodeHeaders(
+        ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true, "details");
+  }
+}
+
+TEST_P(OverloadRequestRejectionTest, CodecCreationSheddingStillApplies) {
+  Server::MockLoadShedPoint load_shed_point;
+  EXPECT_CALL(overload_manager_, getLoadShedPoint(_)).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(overload_manager_,
+              getLoadShedPoint(Server::LoadShedPointName::get().HcmCodecCreation))
+      .WillOnce(Return(&load_shed_point));
+  setup();
+  EXPECT_CALL(load_shed_point, shouldShedLoad()).WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _));
+
+  Buffer::OwnedImpl fake_input("hello");
+  conn_manager_->onData(fake_input, false);
+  delete codec_;
   EXPECT_EQ(1U, stats_.named_.downstream_rq_overload_close_.value());
 }
 

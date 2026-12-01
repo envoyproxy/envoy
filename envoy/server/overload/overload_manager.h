@@ -119,6 +119,14 @@ public:
    */
   virtual std::optional<envoy::config::overload::v3::ShrinkHeapConfig>
   getShrinkHeapConfig() const PURE;
+
+  /**
+   * @return the optional predicate used by HTTP connection managers to exempt requests from
+   *         header-decoding overload rejection. The pointer remains valid for this manager's
+   * lifetime.
+   */
+  virtual const xds::type::matcher::v3::Matcher::MatcherList::Predicate*
+  httpRequestExemptionMatcher() const PURE;
 };
 
 } // namespace Server
