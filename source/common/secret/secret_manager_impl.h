@@ -10,6 +10,7 @@
 
 #include "source/common/common/callback_impl.h"
 #include "source/common/common/logger.h"
+#include "source/common/common/thread.h"
 #include "source/common/secret/sds_api.h"
 
 #include "absl/container/node_hash_map.h"
@@ -178,6 +179,7 @@ private:
                        SecretType& secret_provider) {
       ++names_[name].providers_;
       tracked_providers_[map_key] = {name, secret_provider.addUpdateCallback([this, name]() {
+                                       ASSERT_IS_MAIN_OR_TEST_THREAD();
                                        names_[name].delivered_ = true;
                                        lifecycle_cb_(name, false);
                                        return absl::OkStatus();
@@ -205,6 +207,7 @@ private:
       const bool delivered = state->second.delivered_;
       names_.erase(state);
       if (delivered) {
+        ASSERT_IS_MAIN_OR_TEST_THREAD();
         lifecycle_cb_(name, true);
       }
     }

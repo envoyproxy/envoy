@@ -10174,7 +10174,8 @@ void envoy_dynamic_module_on_bootstrap_extension_listener_removal(
  * object.
  * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
  * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
- * @param secret_name is the name of the secret that became active or was updated.
+ * @param secret_name is the name of the secret that became active or was updated. It is owned by
+ * Envoy and valid only during this call.
  */
 void envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
@@ -10203,7 +10204,8 @@ void envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update(
  * object.
  * @param extension_config_module_ptr is the pointer to the in-module bootstrap extension
  * configuration created by envoy_dynamic_module_on_bootstrap_extension_config_new.
- * @param secret_name is the name of the secret that was removed.
+ * @param secret_name is the name of the secret that was removed. It is owned by Envoy and valid
+ * only during this call.
  */
 void envoy_dynamic_module_on_bootstrap_extension_secret_removal(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
