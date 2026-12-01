@@ -32,7 +32,7 @@ namespace Upstream {
  * reporting interval. Reporting on non-zero `rq_active_` is needed to report long-lived
  * connections/requests (e.g., when web-sockets are used).
  *
- * The following runtime feature controls the behavior of the load reporter:
+ * The following runtime features control the behavior of the load reporter:
  * - envoy.reloadable_features.report_load_for_non_zero_stats: If true, load reports for a
  *   locality are sent if any of the following conditions are met for the sum of host stats in that
  *   locality:
@@ -94,10 +94,11 @@ private:
   void sendLoadStatsRequest();
   void handleFailure();
   void startLoadReportPeriod();
+
   // Appends the ClusterStats of a tracked cluster to request and starts its next measurement
   // interval.
   void addClusterStats(envoy::service::load_stats::v3::LoadStatsRequest& request,
-                       const std::string& cluster_name, const Cluster& cluster,
+                       absl::string_view cluster_name, const Cluster& cluster,
                        ClusterLoadReportState& state, bool skip_idle_clusters,
                        bool report_load_for_non_zero_stats);
   // Latches the load stats of all hosts of cluster and appends the resulting locality (and

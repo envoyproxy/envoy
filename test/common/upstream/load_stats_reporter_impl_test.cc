@@ -1,13 +1,11 @@
-#include <functional>
 #include <memory>
+#include <string>
+#include <tuple>
 
 #include "envoy/config/endpoint/v3/load_report.pb.h"
 #include "envoy/service/load_stats/v3/lrs.pb.h"
-#include "envoy/upstream/cluster_manager.h"
-#include "envoy/upstream/upstream.h"
 
 #include "source/common/network/address_impl.h"
-#include "source/common/protobuf/protobuf.h"
 #include "source/common/upstream/load_stats_reporter_impl.h"
 
 #include "test/common/upstream/utility.h"
@@ -44,18 +42,19 @@ void recordHostLoadUpdate(const Cluster& cluster) {
   cluster.info()->loadReportStats().upstream_host_load_updates_.inc();
 }
 
-// All tests run with the skipping of idle clusters both enabled and disabled; the reports must be
-// identical in both cases.
-class LoadStatsReporterImplTest : public testing::TestWithParam<bool> {
+// Base of the fixtures below, which run every test with the skipping of idle clusters
+// (envoy.reloadable_features.lrs_skip_idle_clusters) both enabled and disabled. The reports must
+// be identical in both cases.
+class LoadStatsReporterImplTestBase : public testing::Test {
 public:
-  LoadStatsReporterImplTest()
-      : retry_timer_(new Event::MockTimer()), response_timer_(new Event::MockTimer()),
-        async_client_(new Grpc::MockAsyncClient()) {
+  explicit LoadStatsReporterImplTestBase(bool skip_idle_clusters)
+      : skip_idle_clusters_(skip_idle_clusters), retry_timer_(new Event::MockTimer()),
+        response_timer_(new Event::MockTimer()), async_client_(new Grpc::MockAsyncClient()) {
     scoped_runtime_.mergeValues({{"envoy.reloadable_features.lrs_skip_idle_clusters",
-                                  skipIdleClusters() ? "true" : "false"}});
+                                  skip_idle_clusters ? "true" : "false"}});
   }
 
-  bool skipIdleClusters() const { return GetParam(); }
+  bool skipIdleClusters() const { return skip_idle_clusters_; }
 
   void TearDown() override {
     if (load_stats_reporter_ != nullptr) {
@@ -110,22 +109,6 @@ public:
     load_stats_reporter_->onReceiveMessage(std::move(response));
   }
 
-  // Fires the response timer, i.e. sends a load report and starts the next load report period.
-  void sendLoadReport() {
-    EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
-    response_timer_cb_();
-  }
-
-  // Makes the mock cluster manager expose the given clusters, keyed by their info()->name(), to
-  // forEachActiveCluster().
-  void setActiveClusters(const std::vector<std::reference_wrapper<const Cluster>>& clusters) {
-    ClusterManager::ClusterInfoMaps cluster_maps;
-    for (const Cluster& cluster : clusters) {
-      cluster_maps.active_clusters_.emplace(cluster.info()->name(), cluster);
-    }
-    ON_CALL(cm_, clusters()).WillByDefault(Return(cluster_maps));
-  }
-
   void
   addEndpointStatExpectation(envoy::config::endpoint::v3::UpstreamEndpointStats* endpoint_stats,
                              const std::string& metric_name, uint64_t rq_count,
@@ -142,13 +125,40 @@ public:
     dropped_request->set_dropped_count(count);
   }
 
-  envoy::config::endpoint::v3::ClusterStats makeClusterStats(const std::string& cluster_name,
-                                                             uint64_t interval_us) {
+  // Returns the ClusterStats that are expected to be reported for a cluster without hosts that
+  // dropped the given number of requests during the given measurement interval.
+  envoy::config::endpoint::v3::ClusterStats
+  makeClusterStats(const std::string& cluster_name, uint64_t total_dropped_requests,
+                   std::chrono::microseconds load_report_interval) {
     envoy::config::endpoint::v3::ClusterStats cluster_stats;
     cluster_stats.set_cluster_name(cluster_name);
+    cluster_stats.set_total_dropped_requests(total_dropped_requests);
     cluster_stats.mutable_load_report_interval()->MergeFrom(
-        Protobuf::util::TimeUtil::MicrosecondsToDuration(interval_us));
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(load_report_interval.count()));
     return cluster_stats;
+  }
+
+  // Adds cluster to the active clusters of cm_ under the given name. Unlike stubbing
+  // getActiveCluster() on its own, this keeps clusters(), forEachActiveCluster(),
+  // getActiveCluster() and the name of the cluster consistent with each other, as they are for a
+  // real cluster manager.
+  void addActiveCluster(const std::string& name, MockClusterMockPrioritySet& cluster) {
+    cluster.info_->name_ = name;
+    cluster_info_maps_.active_clusters_.emplace(name, cluster);
+    ON_CALL(cm_, clusters()).WillByDefault([this]() { return cluster_info_maps_; });
+    ON_CALL(cm_, getActiveCluster(_))
+        .WillByDefault([this](absl::string_view cluster_name) -> OptRef<const Upstream::Cluster> {
+          const auto it = cluster_info_maps_.active_clusters_.find(cluster_name);
+          if (it == cluster_info_maps_.active_clusters_.end()) {
+            return std::nullopt;
+          }
+          return it->second.get();
+        });
+  }
+
+  // Removes a cluster that was added with addActiveCluster() from the active clusters of cm_.
+  void removeActiveCluster(const std::string& name) {
+    cluster_info_maps_.active_clusters_.erase(name);
   }
 
   // Expects that the hosts of host_set are (not) visited by the next load report, depending on
@@ -170,9 +180,12 @@ public:
     host_sets_with_expectations_.clear();
   }
 
+  const bool skip_idle_clusters_;
   TestScopedRuntime scoped_runtime_;
   Event::SimulatedTimeSystem time_system_;
   NiceMock<Upstream::MockClusterManager> cm_;
+  // The active clusters of cm_, see addActiveCluster().
+  ClusterManager::ClusterInfoMaps cluster_info_maps_;
   Event::MockDispatcher dispatcher_;
   Stats::IsolatedStoreImpl stats_store_;
   Event::MockTimer* retry_timer_;
@@ -185,6 +198,18 @@ public:
   std::unique_ptr<LoadStatsReporterImpl> load_stats_reporter_;
   std::vector<MockHostSet*> host_sets_with_expectations_;
 };
+
+// The tests of this fixture are run with the skipping of idle clusters enabled and disabled.
+class LoadStatsReporterImplTest : public LoadStatsReporterImplTestBase,
+                                  public testing::WithParamInterface<bool> {
+public:
+  LoadStatsReporterImplTest() : LoadStatsReporterImplTestBase(GetParam()) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, LoadStatsReporterImplTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
 
 // Validate that stream creation results in a timer based retry.
 TEST_P(LoadStatsReporterImplTest, StreamCreationFailure) {
@@ -213,23 +238,20 @@ TEST_P(LoadStatsReporterImplTest, TestPubSub) {
   response_timer_cb_();
 }
 
-// Validate treatment of existing clusters across updates. The stats of a cluster are latched when
-// it starts being tracked, so that load incurred before that is not reported.
+// Validate treatment of existing clusters across updates.
 TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   // Initially, we have no clusters to report on.
   expectSendMessage({});
   createLoadStatsReporter();
-  // Start reporting on foo. The drops that happened before are latched away.
   time_system_.advanceTimeWait(std::chrono::microseconds(3));
+  // Start reporting on foo.
   NiceMock<MockClusterMockPrioritySet> foo_cluster;
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   foo_cluster.info_->eds_service_name_ = "bar";
   NiceMock<MockClusterMockPrioritySet> bar_cluster;
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(foo_cluster)));
-  ON_CALL(cm_, getActiveCluster("bar"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(bar_cluster)));
+  addActiveCluster("foo", foo_cluster);
+  addActiveCluster("bar", bar_cluster);
   deliverLoadStatsResponse({"foo"});
   // Initial stats report for foo on timer tick.
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
@@ -239,6 +261,7 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
     envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
     foo_cluster_stats.set_cluster_name("foo");
     foo_cluster_stats.set_cluster_service_name("bar");
+    // The requests dropped before foo was tracked are not reported.
     foo_cluster_stats.set_total_dropped_requests(5);
     setDropOverload(foo_cluster_stats, 7);
     foo_cluster_stats.mutable_load_report_interval()->MergeFrom(
@@ -248,8 +271,7 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
   EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
   response_timer_cb_();
 
-  // Some traffic on foo/bar in between previous request and next response. bar is not tracked
-  // yet, so its drops are latched away when it starts being tracked below.
+  // Some traffic on foo/bar in between previous request and next response.
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
   bar_cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(5);
@@ -271,6 +293,7 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
         Protobuf::util::TimeUtil::MicrosecondsToDuration(24));
     envoy::config::endpoint::v3::ClusterStats bar_cluster_stats;
     bar_cluster_stats.set_cluster_name("bar");
+    // The requests dropped before bar was tracked are not reported.
     bar_cluster_stats.set_total_dropped_requests(1);
     setDropOverload(bar_cluster_stats, 3);
     bar_cluster_stats.mutable_load_report_interval()->MergeFrom(
@@ -323,6 +346,7 @@ TEST_P(LoadStatsReporterImplTest, ExistingClusters) {
     envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
     foo_cluster_stats.set_cluster_name("foo");
     foo_cluster_stats.set_cluster_service_name("bar");
+    // The requests dropped before foo was tracked again are not reported.
     foo_cluster_stats.set_total_dropped_requests(1);
     setDropOverload(foo_cluster_stats, 9);
     foo_cluster_stats.mutable_load_report_interval()->MergeFrom(
@@ -394,9 +418,12 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReporting) {
   ::envoy::config::core::v3::Locality locality;
   locality.set_region("test_region");
 
-  // Create two hosts with different metric values
+  // Create two hosts.
   HostSharedPtr host1 = makeTestHost("host1", locality);
   HostSharedPtr host2 = makeTestHost("host2", locality);
+  // The hosts are also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host1, host2};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1, host2}});
 
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
@@ -404,6 +431,8 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReporting) {
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"}, true);
+  // Give the hosts different metric values. The load is recorded after foo is tracked, as request
+  // stats from before that are discarded.
   addStats(cluster, host1, 10.0); // metric_a = 10.0
   addStats(cluster, host2, 20.0); // metric_a = 20.0
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -465,6 +494,9 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReportingNoUpdate) {
   // Create two hosts, but only one will have stats.
   HostSharedPtr host1 = makeTestHost("host1", locality);
   HostSharedPtr host2 = makeTestHost("host2", locality);
+  // The hosts are also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host1, host2};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1, host2}});
 
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
@@ -472,6 +504,7 @@ TEST_P(LoadStatsReporterImplTest, EndpointLevelLoadStatsReportingNoUpdate) {
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"}, true);
+  // The load is recorded after foo is tracked, as request stats from before that are discarded.
   addStats(cluster, host1, 10.0);
   // Host2 has no updates. Its stats are all 0 and will be latched as such.
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -515,7 +548,7 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   createLoadStatsReporter();
   time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
-  // Set up some load metrics
+  // Set up a cluster with hosts in two localities.
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set_ = *cluster.prioritySet().getMockHostSet(0);
 
@@ -524,6 +557,9 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   locality1.set_region("jupiter");
   HostSharedPtr host0 = makeTestHost("host0", locality0), host1 = makeTestHost("host1", locality0),
                 host2 = makeTestHost("host2", locality1);
+  // The hosts are also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set_.hosts_ = {host0, host1, host2};
   host_set_.hosts_per_locality_ = makeHostsPerLocality({{host0, host1}, {host2}});
 
   cluster.info_->eds_service_name_ = "bar";
@@ -531,6 +567,8 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
 
+  // Set up some load metrics. The load is recorded after foo is tracked, as request stats from
+  // before that are discarded.
   addStats(cluster, host0, 0.11111, 1.0);
   addStats(cluster, host0, 0.33333, 0, 3.14159);
   addStats(cluster, host1, 0.44444, 0.12345);
@@ -631,8 +669,7 @@ TEST_P(LoadStatsReporterImplTest, RemoteStreamGracefulClose) {
 
 // Validate that when rq_active is non-zero, a load report is sent even if rq_issued is 0.
 TEST_P(LoadStatsReporterImplTest, ReportLoadWhenRqActiveIsNonZero) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
+  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.report_load_for_non_zero_stats", "false"}});
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
@@ -648,14 +685,15 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadWhenRqActiveIsNonZero) {
   HostSharedPtr host1 = makeTestHost("host1", locality);
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1}});
 
+  // Set rq_active to non-zero, rq_issued to zero.
+  host1->stats().rq_active_.set(5);
+  // Do not call addStats to ensure rq_issued and rq_success remain 0.
+
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
 
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
-  // Set rq_active to non-zero, rq_issued to zero.
-  host1->stats().rq_active_.set(5);
-  // Do not call addStats to ensure rq_issued and rq_success remain 0.
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
@@ -685,8 +723,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadWhenRqActiveIsNonZero) {
 // Validate that when envoy.reloadable_features.report_load_for_non_zero_stats is true, a load
 // report is sent if only rq_success is non-zero.
 TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
+  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
@@ -700,6 +737,9 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
   locality.set_region("test_region");
 
   HostSharedPtr host1 = makeTestHost("host1", locality);
+  // The host is also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host1};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1}});
 
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
@@ -707,7 +747,9 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
-  // Set rq_success to non-zero, all others to zero.
+
+  // Set rq_success to non-zero, all others to zero. This is done after foo is tracked, as request
+  // stats from before that are discarded.
   host1->stats().rq_success_.inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -739,8 +781,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
 // Validate that when envoy.reloadable_features.report_load_for_non_zero_stats is true, a load
 // report is sent if only rq_error is non-zero.
 TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
+  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
@@ -754,6 +795,9 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
   locality.set_region("test_region");
 
   HostSharedPtr host1 = makeTestHost("host1", locality);
+  // The host is also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host1};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1}});
 
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
@@ -761,7 +805,9 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
-  // Set rq_error to non-zero, all others to zero.
+
+  // Set rq_error to non-zero, all others to zero. This is done after foo is tracked, as request
+  // stats from before that are discarded.
   host1->stats().rq_error_.inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -793,8 +839,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
 // Validate that when envoy.reloadable_features.report_load_for_non_zero_stats is true, a load
 // report is sent if only custom metrics are present.
 TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsCustomMetric) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
+  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
@@ -810,14 +855,15 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsCustomMetric) {
   HostSharedPtr host1 = makeTestHost("host1", locality);
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1}});
 
+  // Add a custom metric, all other counters zero.
+  host1->loadMetricStats().add("metric_a", 1.0);
+  recordHostLoadUpdate(cluster);
+
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
 
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
-  // Add a custom metric, all other counters zero.
-  host1->loadMetricStats().add("metric_a", 1.0);
-  recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
@@ -848,8 +894,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsCustomMetric) {
 // Validate that when envoy.reloadable_features.report_load_for_non_zero_stats is false, a load
 // report is NOT sent if only rq_success is non-zero.
 TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
+  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.report_load_for_non_zero_stats", "false"}});
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
@@ -863,6 +908,9 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
   locality.set_region("test_region");
 
   HostSharedPtr host1 = makeTestHost("host1", locality);
+  // The host is also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host1};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1}});
 
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
@@ -870,7 +918,9 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
-  // Set rq_success to non-zero, all others to zero.
+
+  // Set rq_success to non-zero, all others to zero. This is done after foo is tracked, as request
+  // stats from before that are discarded.
   host1->stats().rq_success_.inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -907,11 +957,15 @@ TEST_P(LoadStatsReporterImplTest, EmptyLocalityGroupDoesNotCrash) {
   HostSharedPtr host0 = makeTestHost("host0", locality0);
   HostSharedPtr host1 = makeTestHost("host1", locality1);
 
+  // The hosts are also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host0, host1};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host0}, {host1}});
 
   ON_CALL(cm_, getActiveCluster("foo"))
       .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
   deliverLoadStatsResponse({"foo"});
+  // The load is recorded after foo is tracked, as request stats from before that are discarded.
   addStats(cluster, host0, 1.0);
   addStats(cluster, host1, 2.0);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -939,6 +993,7 @@ TEST_P(LoadStatsReporterImplTest, EmptyLocalityGroupDoesNotCrash) {
   response_timer_cb_();
 
   // Simulate state produced when the last host is removed from a locality group.
+  host_set.hosts_ = {host0};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host0}, {}});
 
   addStats(cluster, host0, 3.0);
@@ -963,6 +1018,685 @@ TEST_P(LoadStatsReporterImplTest, EmptyLocalityGroupDoesNotCrash) {
   response_timer_cb_();
 }
 
+// Validate that the request and drop stats that a cluster accumulated before it was tracked are
+// discarded when tracking starts. The custom load metrics of its hosts are not discarded: with
+// envoy.reloadable_features.report_load_for_non_zero_stats they are sent on their own with the
+// first report.
+TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatched) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("test_region");
+  HostSharedPtr host = makeTestHost("host", locality);
+  // The host is also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
+  addActiveCluster("foo", cluster);
+
+  // Load from before foo is tracked: a successful and a failed request, and some drops.
+  addStats(cluster, host, 10.0);
+  host->stats().rq_total_.inc();
+  host->stats().rq_error_.inc();
+  recordHostLoadUpdate(cluster);
+  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
+
+  deliverLoadStatsResponse({"foo"});
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    // Of the load from before foo was tracked, only the custom metric is reported.
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(1));
+
+    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
+    expected_locality_stats->mutable_locality()->MergeFrom(locality);
+    addStatExpectation(expected_locality_stats, "metric_a", 1, 10.0);
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // Load from after foo is tracked is reported in full.
+  addStats(cluster, host, 20.0);
+  host->stats().rq_total_.inc();
+  host->stats().rq_error_.inc();
+  recordHostLoadUpdate(cluster);
+  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
+  cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  {
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.set_total_dropped_requests(5);
+    setDropOverload(expected_cluster_stats, 7);
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(2));
+
+    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
+    expected_locality_stats->mutable_locality()->MergeFrom(locality);
+    expected_locality_stats->set_total_successful_requests(1);
+    expected_locality_stats->set_total_error_requests(1);
+    expected_locality_stats->set_total_issued_requests(2);
+    addStatExpectation(expected_locality_stats, "metric_a", 1, 20.0);
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that without envoy.reloadable_features.report_load_for_non_zero_stats, the custom load
+// metrics that the hosts of a newly tracked cluster accumulated before it was tracked are held
+// back until the hosts have requests to report, and are then sent together with them. The request
+// and drop stats from before the cluster was tracked are discarded just the same.
+TEST_P(LoadStatsReporterImplTest,
+       NewlyTrackedClusterStatsAreLatchedReportLoadForNonZeroStatsDisabled) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "false"}});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("test_region");
+  HostSharedPtr host = makeTestHost("host", locality);
+  // The host is also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  host_set.hosts_ = {host};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
+  addActiveCluster("foo", cluster);
+
+  // Load from before foo is tracked: a successful and a failed request, and some drops.
+  addStats(cluster, host, 10.0);
+  host->stats().rq_total_.inc();
+  host->stats().rq_error_.inc();
+  recordHostLoadUpdate(cluster);
+  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
+
+  deliverLoadStatsResponse({"foo"});
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    // Nothing of the load from before foo was tracked is reported.
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(1));
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // Load from after foo is tracked.
+  addStats(cluster, host, 20.0);
+  host->stats().rq_total_.inc();
+  host->stats().rq_error_.inc();
+  recordHostLoadUpdate(cluster);
+  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
+  cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  {
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.set_total_dropped_requests(5);
+    setDropOverload(expected_cluster_stats, 7);
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(2));
+
+    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
+    expected_locality_stats->mutable_locality()->MergeFrom(locality);
+    expected_locality_stats->set_total_successful_requests(1);
+    expected_locality_stats->set_total_error_requests(1);
+    expected_locality_stats->set_total_issued_requests(2);
+    // The custom metric also covers the request from before foo was tracked.
+    addStatExpectation(expected_locality_stats, "metric_a", 2, 30.0);
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that with send_all_clusters, the request and drop stats that a cluster accumulated
+// before it was tracked are discarded when tracking starts, both for a cluster that is active
+// when the response arrives and for a cluster that becomes active later.
+TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClusters) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("test_region");
+
+  // The hosts are also listed in hosts(), which is what is walked to discard the stats of a newly
+  // tracked cluster.
+  NiceMock<MockClusterMockPrioritySet> foo_cluster;
+  MockHostSet& foo_host_set = *foo_cluster.prioritySet().getMockHostSet(0);
+  HostSharedPtr foo_host = makeTestHost("foo_host", locality);
+  foo_host_set.hosts_ = {foo_host};
+  foo_host_set.hosts_per_locality_ = makeHostsPerLocality({{foo_host}});
+
+  NiceMock<MockClusterMockPrioritySet> bar_cluster;
+  MockHostSet& bar_host_set = *bar_cluster.prioritySet().getMockHostSet(0);
+  HostSharedPtr bar_host = makeTestHost("bar_host", locality);
+  bar_host_set.hosts_ = {bar_host};
+  bar_host_set.hosts_per_locality_ = makeHostsPerLocality({{bar_host}});
+
+  // Only foo is active when the response arrives. Its load so far is discarded.
+  addActiveCluster("foo", foo_cluster);
+  foo_host->stats().rq_total_.inc();
+  foo_host->stats().rq_success_.inc();
+  recordHostLoadUpdate(foo_cluster);
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
+
+  // bar becomes active. It is not tracked until the next load report period starts, which is
+  // right after the next report. That report therefore only has the load of foo.
+  addActiveCluster("bar", bar_cluster);
+  bar_host->stats().rq_total_.inc();
+  bar_host->stats().rq_success_.inc();
+  recordHostLoadUpdate(bar_cluster);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(3);
+  foo_host->stats().rq_total_.inc();
+  foo_host->stats().rq_success_.inc();
+  recordHostLoadUpdate(foo_cluster);
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
+    foo_cluster_stats.set_cluster_name("foo");
+    foo_cluster_stats.set_total_dropped_requests(5);
+    foo_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(1));
+
+    auto* foo_locality_stats = foo_cluster_stats.add_upstream_locality_stats();
+    foo_locality_stats->mutable_locality()->MergeFrom(locality);
+    foo_locality_stats->set_total_successful_requests(1);
+    foo_locality_stats->set_total_issued_requests(1);
+
+    expectSendMessage({foo_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // bar is tracked now, and its load so far has been discarded as well.
+  bar_host->stats().rq_total_.inc();
+  bar_host->stats().rq_success_.inc();
+  recordHostLoadUpdate(bar_cluster);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(7);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  {
+    // There was no load on foo since the previous report.
+    envoy::config::endpoint::v3::ClusterStats foo_cluster_stats;
+    foo_cluster_stats.set_cluster_name("foo");
+    foo_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(2));
+
+    envoy::config::endpoint::v3::ClusterStats bar_cluster_stats;
+    bar_cluster_stats.set_cluster_name("bar");
+    bar_cluster_stats.set_total_dropped_requests(7);
+    bar_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(2));
+
+    auto* bar_locality_stats = bar_cluster_stats.add_upstream_locality_stats();
+    bar_locality_stats->mutable_locality()->MergeFrom(locality);
+    bar_locality_stats->set_total_successful_requests(1);
+    bar_locality_stats->set_total_issued_requests(1);
+
+    expectSendMessage({foo_cluster_stats, bar_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that with send_all_clusters, a cluster that is removed from the cluster manager is no
+// longer reported or tracked, and that it is tracked as a new cluster when it is added again: it
+// is missing from the first report after that, and the load from before it was tracked again is
+// discarded. A cluster that is replaced under the same name between two reports, as happens when
+// a cluster is updated, stays tracked instead.
+TEST_P(LoadStatsReporterImplTest, ClusterRemovedAndReAddedSendAllClusters) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  // foo and bar are active when the response arrives. The load of foo so far is discarded.
+  auto foo_cluster = std::make_unique<NiceMock<MockClusterMockPrioritySet>>();
+  NiceMock<MockClusterMockPrioritySet> bar_cluster;
+  foo_cluster->info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  addActiveCluster("foo", *foo_cluster);
+  addActiveCluster("bar", bar_cluster);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
+
+  // Both clusters are reported.
+  foo_cluster->info_->load_report_stats_.upstream_rq_dropped_.add(3);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 3, std::chrono::microseconds(1)),
+                     makeClusterStats("bar", 1, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is removed and destroyed. Its load since the previous report is lost with it, and the
+  // next report does not have it. The load report period that starts after that report stops
+  // tracking it.
+  foo_cluster->info_->load_report_stats_.upstream_rq_dropped_.add(4);
+  removeActiveCluster("foo");
+  foo_cluster.reset();
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  expectSendMessage({makeClusterStats("bar", 1, std::chrono::microseconds(2))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is added again, as a new cluster. It is not tracked until the next load report period
+  // starts, which is right after the next report, so that report does not have it either. Its
+  // load so far is discarded when it is tracked.
+  NiceMock<MockClusterMockPrioritySet> readded_foo_cluster;
+  readded_foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
+  addActiveCluster("foo", readded_foo_cluster);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+  expectSendMessage({makeClusterStats("bar", 1, std::chrono::microseconds(3))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is reported again, for a measurement interval that started when it was tracked again.
+  readded_foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(6);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
+  expectSendMessage({makeClusterStats("foo", 6, std::chrono::microseconds(4)),
+                     makeClusterStats("bar", 1, std::chrono::microseconds(4))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is replaced by another cluster with the same name between two reports, which is what
+  // happens when a cluster is updated. foo was never found to be missing, so it stays tracked:
+  // the load of its replacement is reported in full, and its measurement interval continues.
+  NiceMock<MockClusterMockPrioritySet> replaced_foo_cluster;
+  replaced_foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(7);
+  removeActiveCluster("foo");
+  addActiveCluster("foo", replaced_foo_cluster);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(5));
+  expectSendMessage({makeClusterStats("foo", 7, std::chrono::microseconds(5)),
+                     makeClusterStats("bar", 1, std::chrono::microseconds(5))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that with an explicit list of clusters, a cluster stays tracked while it does not
+// exist: nothing is reported for it then, and once it is added, or removed and added again, its
+// load is reported in full for a measurement interval that includes the time during which it did
+// not exist.
+TEST_P(LoadStatsReporterImplTest, ClusterRemovedAndReAddedExplicitList) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  // foo is selected before it exists. Nothing is reported for it.
+  deliverLoadStatsResponse({"foo"});
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is added. All of its load is reported, for a measurement interval that started when foo
+  // was selected.
+  auto foo_cluster = std::make_unique<NiceMock<MockClusterMockPrioritySet>>();
+  foo_cluster->info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  addActiveCluster("foo", *foo_cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  expectSendMessage({makeClusterStats("foo", 2, std::chrono::microseconds(3))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is removed and destroyed. Its load since the previous report is lost with it, and nothing
+  // is reported for it, but it stays tracked.
+  foo_cluster->info_->load_report_stats_.upstream_rq_dropped_.add(3);
+  removeActiveCluster("foo");
+  foo_cluster.reset();
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
+  expectSendMessage({});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // foo is added again, as a new cluster. All of its load is reported, for a measurement interval
+  // that started with the last report that had foo.
+  NiceMock<MockClusterMockPrioritySet> readded_foo_cluster;
+  readded_foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
+  addActiveCluster("foo", readded_foo_cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(8));
+  expectSendMessage({makeClusterStats("foo", 5, std::chrono::microseconds(12))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that with send_all_clusters, the clusters that were tracked when the stream was closed
+// are reported with the first request on the re-established stream, for a measurement interval
+// that includes the time without a stream. Reporting then resumes with the settings of the last
+// response: the response timer is armed again, clusters that were added in the meantime are
+// tracked as new clusters, and clusters that were removed are no longer tracked.
+TEST_P(LoadStatsReporterImplTest, StreamReestablishedSendAllClusters) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  NiceMock<MockClusterMockPrioritySet> foo_cluster;
+  NiceMock<MockClusterMockPrioritySet> bar_cluster;
+  NiceMock<MockClusterMockPrioritySet> baz_cluster;
+  addActiveCluster("foo", foo_cluster);
+  addActiveCluster("bar", bar_cluster);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
+
+  // The stream is closed. While there is no stream, foo keeps accumulating load, bar is removed
+  // and baz is added.
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  EXPECT_CALL(*response_timer_, disableTimer());
+  EXPECT_CALL(*retry_timer_, enableTimer(_, _));
+  load_stats_reporter_->onRemoteClose(Grpc::Status::WellKnownGrpcStatus::Canceled, "");
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
+  removeActiveCluster("bar");
+  baz_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(8);
+  addActiveCluster("baz", baz_cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+
+  // The first request on the new stream has the load of foo since it was tracked. bar no longer
+  // exists, and baz is not tracked yet.
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({makeClusterStats("foo", 3, std::chrono::microseconds(3))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  retry_timer_cb_();
+
+  // baz is tracked since the stream was re-established, and its load from before was discarded.
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(16);
+  baz_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(32);
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
+  expectSendMessage({makeClusterStats("foo", 16, std::chrono::microseconds(4)),
+                     makeClusterStats("baz", 32, std::chrono::microseconds(4))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that with an explicit list of clusters, the clusters that were tracked when the stream
+// was closed are reported with the first request on the re-established stream as well, including
+// a cluster that was selected before it existed and was added while there was no stream.
+TEST_P(LoadStatsReporterImplTest, StreamReestablishedExplicitList) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  NiceMock<MockClusterMockPrioritySet> foo_cluster;
+  NiceMock<MockClusterMockPrioritySet> bar_cluster;
+  addActiveCluster("foo", foo_cluster);
+  deliverLoadStatsResponse({"foo", "bar"});
+
+  // The stream is closed. While there is no stream, foo keeps accumulating load and bar is added.
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  EXPECT_CALL(*response_timer_, disableTimer());
+  EXPECT_CALL(*retry_timer_, enableTimer(_, _));
+  load_stats_reporter_->onRemoteClose(Grpc::Status::WellKnownGrpcStatus::Canceled, "");
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
+  addActiveCluster("bar", bar_cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+
+  // The first request on the new stream has all the load of both clusters, for a measurement
+  // interval that started when they were selected.
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({makeClusterStats("foo", 3, std::chrono::microseconds(3)),
+                     makeClusterStats("bar", 4, std::chrono::microseconds(3))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  retry_timer_cb_();
+
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(8);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(16);
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
+  expectSendMessage({makeClusterStats("foo", 8, std::chrono::microseconds(4)),
+                     makeClusterStats("bar", 16, std::chrono::microseconds(4))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that a cluster that stays selected when the LRS server switches between
+// send_all_clusters and an explicit list of clusters stays tracked: its load is not discarded and
+// its measurement interval continues. Clusters that are no longer selected are forgotten, also if
+// they were selected by name and never existed.
+TEST_P(LoadStatsReporterImplTest, SwitchBetweenSendAllClustersAndExplicitList) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  NiceMock<MockClusterMockPrioritySet> foo_cluster;
+  NiceMock<MockClusterMockPrioritySet> bar_cluster;
+  NiceMock<MockClusterMockPrioritySet> baz_cluster;
+  addActiveCluster("foo", foo_cluster);
+  addActiveCluster("bar", bar_cluster);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
+
+  // Switch to an explicit list with foo and baz, which does not exist. foo stays tracked, and bar
+  // is forgotten.
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  deliverLoadStatsResponse({"foo", "baz"});
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(8);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  expectSendMessage({makeClusterStats("foo", 5, std::chrono::microseconds(3))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // Switch back to send_all_clusters. foo stays tracked, bar is tracked as a new cluster, so its
+  // load so far is discarded, and baz is forgotten.
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(16);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(32);
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(64);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(128);
+  time_system_.advanceTimeWait(std::chrono::microseconds(8));
+  expectSendMessage({makeClusterStats("foo", 80, std::chrono::microseconds(12)),
+                     makeClusterStats("bar", 128, std::chrono::microseconds(8))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // baz is added. That it was selected by name earlier does not matter anymore: it is tracked as
+  // a new cluster when the next load report period starts, and its load so far is discarded.
+  baz_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(256);
+  addActiveCluster("baz", baz_cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(16));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(16)),
+                     makeClusterStats("bar", 0, std::chrono::microseconds(16))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  baz_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(512);
+  time_system_.advanceTimeWait(std::chrono::microseconds(32));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(32)),
+                     makeClusterStats("bar", 0, std::chrono::microseconds(32)),
+                     makeClusterStats("baz", 512, std::chrono::microseconds(32))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that a cluster that is listed more than once in the response is tracked and reported
+// once.
+TEST_P(LoadStatsReporterImplTest, DuplicateClusterNamesInExplicitList) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  NiceMock<MockClusterMockPrioritySet> foo_cluster;
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  addActiveCluster("foo", foo_cluster);
+  deliverLoadStatsResponse({"foo", "foo"});
+
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 2, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  expectSendMessage({makeClusterStats("foo", 4, std::chrono::microseconds(2))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that with send_all_clusters, a warming cluster is not tracked or reported, and that it
+// is tracked as a new cluster once it is active.
+TEST_P(LoadStatsReporterImplTest, WarmingClusterSendAllClusters) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  NiceMock<MockClusterMockPrioritySet> foo_cluster;
+  NiceMock<MockClusterMockPrioritySet> bar_cluster;
+  addActiveCluster("foo", foo_cluster);
+  bar_cluster.info_->name_ = "bar";
+  cluster_info_maps_.warming_clusters_.emplace("bar", bar_cluster);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(1);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
+
+  // Only foo is reported while bar is warming.
+  foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 4, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // bar becomes active. It is tracked when the next load report period starts, which is right
+  // after the next report, and its load so far is discarded.
+  cluster_info_maps_.warming_clusters_.erase("bar");
+  addActiveCluster("bar", bar_cluster);
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(8);
+  time_system_.advanceTimeWait(std::chrono::microseconds(2));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(2))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(16);
+  time_system_.advanceTimeWait(std::chrono::microseconds(4));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(4)),
+                     makeClusterStats("bar", 16, std::chrono::microseconds(4))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that the reporter can be destroyed while it has no stream and is waiting to retry.
+TEST_P(LoadStatsReporterImplTest, DestroyedWithoutStream) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(nullptr));
+  EXPECT_CALL(*retry_timer_, enableTimer(_, _));
+  createLoadStatsReporter();
+  EXPECT_CALL(*retry_timer_, disableTimer());
+  EXPECT_CALL(*response_timer_, disableTimer());
+  load_stats_reporter_.reset();
+}
+
+// Validate that when envoy.reloadable_features.report_load_for_non_zero_stats is true, a load
+// report is sent if only rq_active is non-zero.
+TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqActive) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("test_region");
+  HostSharedPtr host = makeTestHost("host", locality);
+  host_set.hosts_ = {host};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
+  addActiveCluster("foo", cluster);
+  deliverLoadStatsResponse({"foo"});
+
+  // Set rq_active to non-zero, all others to zero.
+  host->stats().rq_active_.set(5);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(1));
+
+    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
+    expected_locality_stats->mutable_locality()->MergeFrom(locality);
+    expected_locality_stats->set_total_requests_in_progress(5);
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
+// Validate that when envoy.reloadable_features.report_load_for_non_zero_stats is true, a load
+// report is sent if only rq_total is non-zero.
+TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqIssued) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(100));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("test_region");
+  HostSharedPtr host = makeTestHost("host", locality);
+  host_set.hosts_ = {host};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
+  addActiveCluster("foo", cluster);
+  deliverLoadStatsResponse({"foo"});
+
+  // Set rq_total to non-zero, all others to zero.
+  host->stats().rq_total_.inc();
+  recordHostLoadUpdate(cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(1));
+
+    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
+    expected_locality_stats->mutable_locality()->MergeFrom(locality);
+    expected_locality_stats->set_total_issued_requests(1);
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
+
 // Validate that the hosts of a cluster are only visited when the cluster had host load updates
 // since the last report (if idle clusters are skipped), and that the reports are the same either
 // way.
@@ -970,44 +1704,43 @@ TEST_P(LoadStatsReporterImplTest, IdleClusterHostsAreNotVisited) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
   ::envoy::config::core::v3::Locality locality;
   locality.set_region("mars");
   HostSharedPtr host = makeTestHost("host", locality);
+  host_set.hosts_ = {host};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
+  addActiveCluster("foo", cluster);
   deliverLoadStatsResponse({"foo"});
 
   // A newly tracked cluster is always visited once, even without any updates.
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Without any host load updates the hosts are not visited again. Dropped requests are still
   // reported, they are tracked at the cluster level.
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(3);
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, false);
-  {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
-    expected_cluster_stats.set_total_dropped_requests(3);
-    expectSendMessage({expected_cluster_stats});
-  }
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 3, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // A host load update makes the hosts be visited again.
   addStats(cluster, host, 1.0);
-  time_system_.setMonotonicTime(std::chrono::microseconds(3));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
   {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     expected_locality_stats->set_total_successful_requests(1);
@@ -1015,92 +1748,100 @@ TEST_P(LoadStatsReporterImplTest, IdleClusterHostsAreNotVisited) {
     addStatExpectation(expected_locality_stats, "metric_a", 1, 1.0);
     expectSendMessage({expected_cluster_stats});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // And the cluster is idle again afterwards.
-  time_system_.setMonotonicTime(std::chrono::microseconds(4));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, false);
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 }
 
 // Validate that a request that completes in a later period than it was issued in is reported
 // in the period it completed, regardless of whether idle clusters are skipped.
 TEST_P(LoadStatsReporterImplTest, RequestCompletionIsReportedWhenIdleClustersAreSkipped) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
+  scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
 
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
   ::envoy::config::core::v3::Locality locality;
   locality.set_region("mars");
   HostSharedPtr host = makeTestHost("host", locality);
+  host_set.hosts_ = {host};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
+  addActiveCluster("foo", cluster);
   deliverLoadStatsResponse({"foo"});
 
   // Period 1: a request is issued and stays in progress.
   host->stats().rq_total_.inc();
   host->stats().rq_active_.inc();
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
   {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     expected_locality_stats->set_total_issued_requests(1);
     expected_locality_stats->set_total_requests_in_progress(1);
     expectSendMessage({expected_cluster_stats});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Period 2: the request completes successfully, nothing new is issued.
   host->stats().rq_active_.dec();
   host->stats().rq_success_.inc();
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
   {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     expected_locality_stats->set_total_successful_requests(1);
     expectSendMessage({expected_cluster_stats});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Period 3: a custom load metric is recorded after the fact (e.g. by an access logger).
   host->loadMetricStats().add("metric_a", 7.0);
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(3));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
   {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     addStatExpectation(expected_locality_stats, "metric_a", 1, 7.0);
     expectSendMessage({expected_cluster_stats});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Period 4: idle.
-  time_system_.setMonotonicTime(std::chrono::microseconds(4));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, false);
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 }
 
@@ -1110,284 +1851,206 @@ TEST_P(LoadStatsReporterImplTest, RequestsInProgressKeepClusterVisited) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
   MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
   ::envoy::config::core::v3::Locality locality;
   locality.set_region("mars");
   HostSharedPtr host = makeTestHost("host", locality);
+  host_set.hosts_ = {host};
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
+  addActiveCluster("foo", cluster);
   deliverLoadStatsResponse({"foo"});
 
   // Period 1: a long-lived request is issued.
   host->stats().rq_total_.inc();
   host->stats().rq_active_.inc();
   recordHostLoadUpdate(cluster);
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
   {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     expected_locality_stats->set_total_issued_requests(1);
     expected_locality_stats->set_total_requests_in_progress(1);
     expectSendMessage({expected_cluster_stats});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Period 2: no updates, but the request is still in progress and must be reported as such.
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
   {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     expected_locality_stats->set_total_requests_in_progress(1);
     expectSendMessage({expected_cluster_stats});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Period 3: the request ends without being counted as a success or error (e.g. a reset), so
   // there is no host load update. The cluster is visited once more and has nothing to report.
   host->stats().rq_active_.dec();
-  time_system_.setMonotonicTime(std::chrono::microseconds(3));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 
   // Period 4: idle.
-  time_system_.setMonotonicTime(std::chrono::microseconds(4));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, false);
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
 }
 
-// Validate that the stats of a cluster are latched when it starts being tracked, so that load
-// incurred before that is not reported, and that load incurred afterwards is.
-TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatched) {
-  // Custom load metrics are only reported together with request stats when this is false.
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "false"}});
+// Validate that with send_all_clusters, the hosts of a cluster without host load updates since
+// the last report are not visited either (if idle clusters are skipped), and that the reports are
+// the same either way.
+TEST_P(LoadStatsReporterImplTest, IdleClusterHostsAreNotVisitedSendAllClusters) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
-
-  NiceMock<MockClusterMockPrioritySet> cluster;
-  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
-  ::envoy::config::core::v3::Locality locality;
-  locality.set_region("mars");
-  HostSharedPtr host = makeTestHost("host", locality);
-  host_set.hosts_ = {host};
-  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
-
-  // Load before the cluster is tracked.
-  addStats(cluster, host, 1.0);
-  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
-  deliverLoadStatsResponse({"foo"});
-
-  // Only custom load metrics are not latched when a cluster starts being tracked; they are
-  // reported with the first report that includes the locality.
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
-
-  // Load after the cluster is tracked.
-  addStats(cluster, host, 3.0);
-  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
-  {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
-    expected_cluster_stats.set_total_dropped_requests(4);
-    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
-    expected_locality_stats->mutable_locality()->set_region("mars");
-    expected_locality_stats->set_total_successful_requests(1);
-    expected_locality_stats->set_total_issued_requests(1);
-    addStatExpectation(expected_locality_stats, "metric_a", 2, 4.0);
-    expectSendMessage({expected_cluster_stats});
-  }
-  sendLoadReport();
-}
-
-// Same as NewlyTrackedClusterStatsAreLatched with
-// envoy.reloadable_features.report_load_for_non_zero_stats enabled: the custom load metrics
-// recorded before the cluster was tracked are then reported on their own by the first report.
-TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedReportLoadForNonZeroStats) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
-  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
-  expectSendMessage({});
-  createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
-
-  NiceMock<MockClusterMockPrioritySet> cluster;
-  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
-  ::envoy::config::core::v3::Locality locality;
-  locality.set_region("mars");
-  HostSharedPtr host = makeTestHost("host", locality);
-  host_set.hosts_ = {host};
-  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
-
-  // Load before the cluster is tracked.
-  addStats(cluster, host, 1.0);
-  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
-  deliverLoadStatsResponse({"foo"});
-
-  // The request stats and dropped requests are latched, the custom load metrics are not.
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
-  {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
-    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
-    expected_locality_stats->mutable_locality()->set_region("mars");
-    addStatExpectation(expected_locality_stats, "metric_a", 1, 1.0);
-    expectSendMessage({expected_cluster_stats});
-  }
-  sendLoadReport();
-
-  // Load after the cluster is tracked.
-  addStats(cluster, host, 3.0);
-  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
-  {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 1);
-    expected_cluster_stats.set_total_dropped_requests(4);
-    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
-    expected_locality_stats->mutable_locality()->set_region("mars");
-    expected_locality_stats->set_total_successful_requests(1);
-    expected_locality_stats->set_total_issued_requests(1);
-    addStatExpectation(expected_locality_stats, "metric_a", 1, 3.0);
-    expectSendMessage({expected_cluster_stats});
-  }
-  sendLoadReport();
-}
-
-// Validate that a cluster selected by the LRS server that does not exist yet is reported once it
-// exists, including the load incurred since it was selected.
-TEST_P(LoadStatsReporterImplTest, SelectedClusterAppearsLater) {
-  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
-  expectSendMessage({});
-  createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
-  deliverLoadStatsResponse({"foo"});
-
-  // foo does not exist: nothing is reported.
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
-  expectSendMessage({});
-  sendLoadReport();
-
-  // foo appears, with load that is not latched away because its measurement interval already
-  // started.
-  NiceMock<MockClusterMockPrioritySet> cluster;
-  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
-  ON_CALL(cm_, getActiveCluster("foo"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(cluster)));
-  time_system_.setMonotonicTime(std::chrono::microseconds(5));
-  {
-    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats = makeClusterStats("foo", 5);
-    expected_cluster_stats.set_total_dropped_requests(2);
-    expectSendMessage({expected_cluster_stats});
-  }
-  sendLoadReport();
-}
-
-// Validate load reporting for all clusters of the cluster manager, including clusters that are
-// added and removed while reporting.
-TEST_P(LoadStatsReporterImplTest, SendAllClusters) {
-  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
-  expectSendMessage({});
-  createLoadStatsReporter();
-  time_system_.setMonotonicTime(std::chrono::microseconds(0));
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
   NiceMock<MockClusterMockPrioritySet> foo_cluster;
-  foo_cluster.info_->name_ = "foo";
   MockHostSet& foo_host_set = *foo_cluster.prioritySet().getMockHostSet(0);
   ::envoy::config::core::v3::Locality locality;
   locality.set_region("mars");
   HostSharedPtr foo_host = makeTestHost("foo_host", locality);
+  foo_host_set.hosts_ = {foo_host};
   foo_host_set.hosts_per_locality_ = makeHostsPerLocality({{foo_host}});
   NiceMock<MockClusterMockPrioritySet> bar_cluster;
-  bar_cluster.info_->name_ = "bar";
-  setActiveClusters({foo_cluster, bar_cluster});
-  deliverLoadStatsResponse({}, false, /*send_all_clusters=*/true);
+  addActiveCluster("foo", foo_cluster);
+  addActiveCluster("bar", bar_cluster);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
 
   // Both clusters are tracked and reported.
   addStats(foo_cluster, foo_host, 1.0);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
-  time_system_.setMonotonicTime(std::chrono::microseconds(1));
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
-    envoy::config::endpoint::v3::ClusterStats foo_cluster_stats = makeClusterStats("foo", 1);
+    envoy::config::endpoint::v3::ClusterStats foo_cluster_stats =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
     auto* expected_locality_stats = foo_cluster_stats.add_upstream_locality_stats();
     expected_locality_stats->mutable_locality()->set_region("mars");
     expected_locality_stats->set_total_successful_requests(1);
     expected_locality_stats->set_total_issued_requests(1);
     addStatExpectation(expected_locality_stats, "metric_a", 1, 1.0);
-    envoy::config::endpoint::v3::ClusterStats bar_cluster_stats = makeClusterStats("bar", 1);
-    bar_cluster_stats.set_total_dropped_requests(2);
-    expectSendMessage({foo_cluster_stats, bar_cluster_stats});
+    expectSendMessage(
+        {foo_cluster_stats, makeClusterStats("bar", 2, std::chrono::microseconds(1))});
   }
-  sendLoadReport();
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
 
-  // bar is removed and baz is added, with load that is latched away when baz starts being
-  // tracked right after the next report. baz is not reported before it is tracked.
-  NiceMock<MockClusterMockPrioritySet> baz_cluster;
-  baz_cluster.info_->name_ = "baz";
-  baz_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(3);
-  setActiveClusters({foo_cluster, baz_cluster});
-  time_system_.setMonotonicTime(std::chrono::microseconds(2));
+  // foo had no host load updates since the previous report, so its hosts are not visited again.
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(foo_host_set, false);
-  expectSendMessage({makeClusterStats("foo", 1)});
-  sendLoadReport();
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1)),
+                     makeClusterStats("bar", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
   verifyHostVisitExpectations();
-
-  // baz is now tracked and only the load since then is reported.
-  // bar is re-added to the cluster manager with load incurred while it was absent: because bar was
-  // erased from clusters_ at t=2, it is not reported at t=3, and its pre-tracking load is latched
-  // away when startLoadReportPeriod() starts tracking it again at t=3.
-  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
-  setActiveClusters({foo_cluster, bar_cluster, baz_cluster});
-  baz_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(4);
-  time_system_.setMonotonicTime(std::chrono::microseconds(3));
-  {
-    envoy::config::endpoint::v3::ClusterStats baz_cluster_stats = makeClusterStats("baz", 1);
-    baz_cluster_stats.set_total_dropped_requests(4);
-    expectSendMessage({makeClusterStats("foo", 1), baz_cluster_stats});
-  }
-  sendLoadReport();
-
-  // bar is now tracked again from t=3, with only load since t=3 reported.
-  bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(6);
-  time_system_.setMonotonicTime(std::chrono::microseconds(4));
-  {
-    envoy::config::endpoint::v3::ClusterStats bar_cluster_stats = makeClusterStats("bar", 1);
-    bar_cluster_stats.set_total_dropped_requests(6);
-    expectSendMessage({makeClusterStats("foo", 1), bar_cluster_stats, makeClusterStats("baz", 1)});
-  }
-  sendLoadReport();
-
-  // Switching to an explicit list of clusters drops the clusters that are not listed.
-  deliverLoadStatsResponse({"baz"});
-  time_system_.setMonotonicTime(std::chrono::microseconds(5));
-  ON_CALL(cm_, getActiveCluster("baz"))
-      .WillByDefault(Return(OptRef<const Upstream::Cluster>(baz_cluster)));
-  expectSendMessage({makeClusterStats("baz", 1)});
-  sendLoadReport();
 }
 
-INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, LoadStatsReporterImplTest, testing::Bool(),
-                         [](const testing::TestParamInfo<bool>& info) {
-                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+// The tests below are run with envoy.reloadable_features.report_load_for_non_zero_stats enabled
+// and disabled, each with the skipping of idle clusters enabled and disabled.
+class LoadStatsReporterImplNonZeroStatsTest
+    : public LoadStatsReporterImplTestBase,
+      public testing::WithParamInterface<std::tuple<bool, bool>> {
+public:
+  LoadStatsReporterImplNonZeroStatsTest()
+      : LoadStatsReporterImplTestBase(std::get<0>(GetParam())) {}
+
+  bool reportLoadForNonZeroStats() const { return std::get<1>(GetParam()); }
+};
+
+INSTANTIATE_TEST_SUITE_P(ReportLoadForNonZeroStats, LoadStatsReporterImplNonZeroStatsTest,
+                         testing::Combine(testing::Bool(), testing::Bool()),
+                         [](const testing::TestParamInfo<std::tuple<bool, bool>>& info) {
+                           return std::string(std::get<0>(info.param) ? "SkipIdleClusters"
+                                                                      : "VisitAllClusters") +
+                                  (std::get<1>(info.param) ? "_NonZeroStatsEnabled"
+                                                           : "_NonZeroStatsDisabled");
                          });
+
+// Validate that with send_all_clusters, the request stats, custom load metrics and drops of a
+// cluster are reported in the same way as with an explicit list of clusters, including the stats
+// per endpoint when reporting with endpoint granularity.
+TEST_P(LoadStatsReporterImplNonZeroStatsTest, SendAllClustersEndpointGranularityAndCustomMetrics) {
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.report_load_for_non_zero_stats",
+                                reportLoadForNonZeroStats() ? "true" : "false"}});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("test_region");
+  HostSharedPtr host1 = makeTestHost("host1", locality);
+  HostSharedPtr host2 = makeTestHost("host2", locality);
+  host_set.hosts_ = {host1, host2};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host1, host2}});
+  cluster.info_->eds_service_name_ = "eds_service_for_foo";
+  addActiveCluster("foo", cluster);
+  deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/true, /*send_all_clusters=*/true);
+
+  addStats(cluster, host1, 10.0);
+  addStats(cluster, host2, 20.0, 2.0);
+  cluster.info_->load_report_stats_.upstream_rq_dropped_.add(3);
+  cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(4);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
+    expected_cluster_stats.set_cluster_name("foo");
+    expected_cluster_stats.set_cluster_service_name("eds_service_for_foo");
+    expected_cluster_stats.set_total_dropped_requests(3);
+    setDropOverload(expected_cluster_stats, 4);
+    expected_cluster_stats.mutable_load_report_interval()->MergeFrom(
+        Protobuf::util::TimeUtil::MicrosecondsToDuration(1));
+
+    auto* expected_locality_stats = expected_cluster_stats.add_upstream_locality_stats();
+    expected_locality_stats->mutable_locality()->MergeFrom(locality);
+    expected_locality_stats->set_total_successful_requests(2);
+    expected_locality_stats->set_total_issued_requests(2);
+    addStatExpectation(expected_locality_stats, "metric_a", 2, 30.0);
+    addStatExpectation(expected_locality_stats, "metric_b", 1, 2.0);
+
+    auto* endpoint_stats1 = expected_locality_stats->add_upstream_endpoint_stats();
+    endpoint_stats1->mutable_address()->mutable_socket_address()->set_address("127.0.0.1");
+    endpoint_stats1->mutable_address()->mutable_socket_address()->set_port_value(80);
+    endpoint_stats1->set_total_successful_requests(1);
+    endpoint_stats1->set_total_issued_requests(1);
+    addEndpointStatExpectation(endpoint_stats1, "metric_a", 1, 10.0);
+
+    auto* endpoint_stats2 = expected_locality_stats->add_upstream_endpoint_stats();
+    endpoint_stats2->mutable_address()->mutable_socket_address()->set_address("127.0.0.1");
+    endpoint_stats2->mutable_address()->mutable_socket_address()->set_port_value(80);
+    endpoint_stats2->set_total_successful_requests(1);
+    endpoint_stats2->set_total_issued_requests(1);
+    addEndpointStatExpectation(endpoint_stats2, "metric_a", 1, 20.0);
+    addEndpointStatExpectation(endpoint_stats2, "metric_b", 1, 2.0);
+
+    expectSendMessage({expected_cluster_stats});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+}
 
 } // namespace
 } // namespace Upstream

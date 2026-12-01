@@ -121,6 +121,7 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
   // One possible way to deal with this would be to get a notification whenever a new cluster is
   // added to the cluster manager. When we get the notification, we record the current time in
   // clusters_ as the start time for the load reporting window for that cluster.
+
   Envoy::Protobuf::Arena arena;
   auto* request =
       Envoy::Protobuf::Arena::Create<envoy::service::load_stats::v3::LoadStatsRequest>(&arena);
@@ -164,7 +165,7 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
 }
 
 void LoadStatsReporterImpl::addClusterStats(
-    envoy::service::load_stats::v3::LoadStatsRequest& request, const std::string& cluster_name,
+    envoy::service::load_stats::v3::LoadStatsRequest& request, absl::string_view cluster_name,
     const Cluster& cluster, ClusterLoadReportState& state, bool skip_idle_clusters,
     bool report_load_for_non_zero_stats) {
   auto* cluster_stats = request.add_cluster_stats();
@@ -377,8 +378,9 @@ void LoadStatsReporterImpl::startLoadReportPeriod() {
   } else {
     for (const std::string& cluster_name : message_->clusters()) {
       if (trackCluster(cluster_name, now)) {
-        // The cluster may not exist (yet). Its stats are then not latched when it appears, so that
-        // all of its load is reported, consistent with the measurement interval starting now.
+        // The cluster may not exist (yet). Its stats are then not latched when it appears, so
+        // that all of its load is reported, consistent with the measurement interval starting
+        // now.
         if (OptRef<const Cluster> cluster = cm_.getActiveCluster(cluster_name);
             cluster.has_value()) {
           latchClusterLoadStats(*cluster);
