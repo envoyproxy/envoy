@@ -2446,6 +2446,8 @@ envoy_cc_test(
         ":base_overload_integration_test_lib",
         ":downstream_connection_tracker_lib",
         ":http_protocol_integration_lib",
+        "//envoy/registry",
+        "//envoy/server:filter_config_interface",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//test/common/config:dummy_config_proto_cc_proto",
         "//test/integration/filters:block_filter_lib",

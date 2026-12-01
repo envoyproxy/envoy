@@ -2,6 +2,8 @@
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/overload/v3/overload.pb.h"
+#include "envoy/registry/registry.h"
+#include "envoy/server/filter_config.h"
 
 #include "source/common/protobuf/utility.h"
 
@@ -25,6 +27,41 @@ using testing::Ge;
 namespace Envoy {
 
 using testing::HasSubstr;
+
+namespace {
+// Set connection metadata before HCM sees any bytes, as a downstream extension would.
+class OverloadMetadataFilter : public Network::ReadFilter {
+public:
+  Network::FilterStatus onNewConnection() override { return Network::FilterStatus::Continue; }
+  Network::FilterStatus onData(Buffer::Instance&, bool) override {
+    return Network::FilterStatus::Continue;
+  }
+  void initializeReadFilterCallbacks(Network::ReadFilterCallbacks& callbacks) override {
+    Protobuf::Struct metadata;
+    (*metadata.mutable_fields())["bypass_overload"].set_bool_value(false);
+    callbacks.connection().streamInfo().setDynamicMetadata("envoy.http_connection_manager",
+                                                           metadata);
+  }
+};
+
+class OverloadMetadataFilterFactory
+    : public Server::Configuration::NamedNetworkFilterConfigFactory {
+public:
+  absl::StatusOr<Network::FilterFactoryCb>
+  createFilterFactoryFromProto(const Protobuf::Message&,
+                               Server::Configuration::FactoryContext&) override {
+    return [](Network::FilterManager& manager) {
+      manager.addReadFilter(std::make_shared<OverloadMetadataFilter>());
+    };
+  }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return "test.overload_metadata"; }
+};
+REGISTER_FACTORY(OverloadMetadataFilterFactory,
+                 Server::Configuration::NamedNetworkFilterConfigFactory);
+} // namespace
 
 class OverloadIntegrationTest : public BaseOverloadIntegrationTest,
                                 public HttpProtocolIntegrationTest {
@@ -126,6 +163,39 @@ TEST_P(OverloadIntegrationTest, CloseStreamsWhenOverloaded) {
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ(0U, response->body().size());
+}
+
+TEST_P(OverloadIntegrationTest, ConnectionMetadataExemption) {
+  // This test producer is a TCP network filter. QUIC has a separate filter chain.
+  if (downstreamProtocol() == Http::CodecClient::Type::HTTP3) {
+    GTEST_SKIP();
+  }
+  config_helper_.addNetworkFilter(R"EOF(
+name: test.overload_metadata
+typed_config:
+  "@type": type.googleapis.com/google.protobuf.Struct
+)EOF");
+  initializeOverloadManager(
+      TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+name: envoy.overload_actions.stop_accepting_requests
+triggers:
+- name: envoy.resource_monitors.testonly.fake_resource_monitor
+  threshold:
+    value: 0.9
+)EOF"));
+  updateResource(1);
+  test_server_->waitForGauge("overload.envoy.overload_actions.stop_accepting_requests.active",
+                             Eq(1));
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  // The marker belongs to the connection, so subsequent requests are exempt too.
+  for (int i = 0; i < 2; ++i) {
+    auto response =
+        sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+    ASSERT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+  EXPECT_EQ(0, test_server_->counter("http.config_test.downstream_rq_overload_close")->value());
+  codec_client_->close();
 }
 
 TEST_P(OverloadIntegrationTest, AppendLocalOverloadHeader) {

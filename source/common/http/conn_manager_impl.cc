@@ -1642,12 +1642,26 @@ void ConnectionManagerImpl::ActiveStream::decodeHeaders(RequestHeaderMapSharedPt
     snapped_route_config_ = connection_manager_.config_->routeConfigProvider()->configCast();
   }
 
-  // Drop new requests when overloaded as soon as we have decoded the headers.
+  // Listener or network filters can mark a connection before HCM runs. HTTP filters run too late
+  // to affect this check. Presence alone grants the exemption, regardless of the marker's value.
+  const bool can_shed_request = connection_manager_.accept_new_http_stream_ != nullptr ||
+                                connection_manager_.overload_stop_accepting_requests_ref_.phase() !=
+                                    Server::OverloadActionState::Phase::Inactive;
+  const bool bypass_overload = can_shed_request && [this]() {
+    const auto& metadata = connection_manager_.read_callbacks_->connection()
+                               .streamInfo()
+                               .dynamicMetadata()
+                               .filter_metadata();
+    const auto it = metadata.find("envoy.http_connection_manager");
+    return it != metadata.end() && it->second.fields().contains("bypass_overload");
+  }();
+
+  // Check the exemption before shouldShedLoad(), which records load shedding decisions.
   const bool drop_request_due_to_overload =
-      (connection_manager_.accept_new_http_stream_ != nullptr &&
-       connection_manager_.accept_new_http_stream_->shouldShedLoad()) ||
-      connection_manager_.random_generator_.bernoulli(
-          connection_manager_.overload_stop_accepting_requests_ref_.value());
+      !bypass_overload && ((connection_manager_.accept_new_http_stream_ != nullptr &&
+                            connection_manager_.accept_new_http_stream_->shouldShedLoad()) ||
+                           connection_manager_.random_generator_.bernoulli(
+                               connection_manager_.overload_stop_accepting_requests_ref_.value()));
 
   if (drop_request_due_to_overload) {
     // In this one special case, do not create the filter chain. If there is a risk of memory

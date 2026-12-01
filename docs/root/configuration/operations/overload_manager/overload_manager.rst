@@ -43,6 +43,30 @@ TCP connections when memory usage reaches 95% (configured via
             threshold:
               value: 0.95
 
+.. _config_overload_manager_http_metadata_exemption:
+
+HTTP connection metadata exemption
+----------------------------------
+
+A listener or network filter can exempt a connection from HTTP request rejection by setting
+connection dynamic metadata in the ``envoy.http_connection_manager`` namespace with a
+``bypass_overload`` field before the HTTP connection manager processes request headers.
+The field's presence grants the exemption; its value is ignored, including ``false`` or ``null``.
+Omit the field to retain normal overload rejection.
+
+This exempts every request on that connection from ``envoy.overload_actions.stop_accepting_requests``
+and ``envoy.load_shed_points.http_connection_manager_decode_headers``. Exempt requests do not
+increment the decode-headers load-shed counter. Earlier connection and codec shedding, keepalive
+disabling, timeout reduction, and other overload controls still apply. The listener's
+:ref:`bypass_overload_manager <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`
+remains a broader exemption for the entire listener and does not require metadata.
+
+HTTP filters run after this rejection point and cannot set the marker in time. Request dynamic
+metadata is separate from connection dynamic metadata. A custom listener or network extension
+can classify trusted direct peers and set the connection marker; no HTTP header automatically
+grants an exemption. Only trusted classification should produce the marker, since all requests
+sharing the connection receive the exemption.
+
 Resource monitors
 -----------------
 

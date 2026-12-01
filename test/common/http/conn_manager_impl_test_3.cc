@@ -1014,6 +1014,68 @@ TEST_F(HttpConnectionManagerImplTest, NoNewStreamWhenOverloaded) {
   EXPECT_EQ(1U, stats_.named_.downstream_rq_overload_close_.value());
 }
 
+// Test both rejection mechanisms and the presence-only connection metadata contract.
+class HttpConnectionManagerMetadataOverloadTest
+    : public HttpConnectionManagerImplTest,
+      public testing::WithParamInterface<std::tuple<bool, int>> {};
+
+INSTANTIATE_TEST_SUITE_P(Metadata, HttpConnectionManagerMetadataOverloadTest,
+                         testing::Combine(testing::Bool(), testing::Range(0, 7)));
+
+TEST_P(HttpConnectionManagerMetadataOverloadTest, ConnectionMarker) {
+  const auto [load_shed_point, marker] = GetParam();
+  Server::OverloadActionState stop_accepting_requests =
+      load_shed_point ? Server::OverloadActionState(UnitFloat(0))
+                      : Server::OverloadActionState::saturated();
+  ON_CALL(overload_manager_.overload_state_,
+          getState(Server::OverloadActionNames::get().StopAcceptingRequests))
+      .WillByDefault(ReturnRef(stop_accepting_requests));
+  testing::StrictMock<Server::MockLoadShedPoint> shed_point;
+  ON_CALL(overload_manager_, getLoadShedPoint(Server::LoadShedPointName::get().HcmDecodeHeaders))
+      .WillByDefault(Return(load_shed_point ? &shed_point : nullptr));
+  setup();
+  setupFilterChain(1, 0);
+
+  // 0: absent namespace; 1: wrong namespace; 2: wrong key; 3-6: true, false, null, empty.
+  if (marker != 0) {
+    Protobuf::Struct metadata;
+    auto& value = (*metadata.mutable_fields())[marker == 2 ? "other" : "bypass_overload"];
+    if (marker <= 3) {
+      value.set_bool_value(true);
+    } else if (marker == 4) {
+      value.set_bool_value(false);
+    } else if (marker == 5) {
+      value.set_null_value(Protobuf::NULL_VALUE);
+    } else {
+      value.set_string_value("");
+    }
+    filter_callbacks_.connection_.stream_info_.setDynamicMetadata(
+        marker == 1 ? "other" : "envoy.http_connection_manager", metadata);
+  }
+  const bool exempt = marker >= 3;
+  if (load_shed_point) {
+    EXPECT_CALL(shed_point, shouldShedLoad()).Times(exempt ? 0 : 1).WillRepeatedly(Return(true));
+  }
+  if (exempt) {
+    EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true));
+    EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+    startRequest(true);
+    EXPECT_EQ(0U, stats_.named_.downstream_rq_overload_close_.value());
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, true));
+    expectOnDestroy();
+    decoder_filters_[0]->callbacks_->encodeHeaders(
+        ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true, "details");
+  } else {
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
+        .WillOnce([](const ResponseHeaderMap& headers, bool) {
+          EXPECT_EQ("503", headers.getStatusValue());
+        });
+    EXPECT_CALL(response_encoder_, encodeData(_, true));
+    startRequest();
+    EXPECT_EQ(1U, stats_.named_.downstream_rq_overload_close_.value());
+  }
+}
+
 TEST_F(HttpConnectionManagerImplTest, DisableHttp1KeepAliveWhenOverloaded) {
   Server::OverloadActionState disable_http_keep_alive(UnitFloat(0.8));
   ON_CALL(overload_manager_.overload_state_,
@@ -1118,6 +1180,12 @@ TEST_F(HttpConnectionManagerImplTest, CodecCreationLoadShedPointCanCloseConnecti
   EXPECT_CALL(overload_manager_,
               getLoadShedPoint(Server::LoadShedPointName::get().H2ServerGoAwayAndCloseOnDispatch))
       .WillOnce(Return(nullptr));
+
+  // A request-rejection exemption must not bypass earlier codec shedding.
+  Protobuf::Struct metadata;
+  (*metadata.mutable_fields())["bypass_overload"].set_bool_value(true);
+  filter_callbacks_.connection_.stream_info_.setDynamicMetadata("envoy.http_connection_manager",
+                                                                metadata);
 
   setup();
 
