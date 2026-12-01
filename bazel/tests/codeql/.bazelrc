@@ -1,5 +1,5 @@
 common --registry=https://bcr.bazel.build/
-common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/7e50f7527fde1d4ce9111a2272a935c82d494f3c
+common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/f2b4a5dd0cba8196d25eb52a67350542244b8140
 
 common --noincompatible_disallow_empty_glob
 common --noincompatible_disallow_ctx_resolve_tools

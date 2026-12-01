@@ -1319,12 +1319,25 @@ case $CI_TARGET in
 
     verify_examples)
         pushd "$ENVOY_DOCS_PATH"
-        DEV_CONTAINER_ID=$(docker inspect --format='{{.Id}}' envoyproxy/envoy:dev)
+        # The examples are run with the images that were built here, which are loaded before this
+        # is run. The ids are given to the examples, so that a pass is only cached for these images.
+        # An image that Docker does not have is pulled when an example is built, and that is not
+        # the one that was built here.
+        EXAMPLE_IMAGES=()
+        for tag in dev distroless-dev contrib-dev contrib-distroless-dev; do
+            if image_id="$(docker inspect --format='{{.Id}}' "envoyproxy/envoy:${tag}" 2> /dev/null)"; then
+                EXAMPLE_IMAGES+=("$image_id")
+            else
+                echo "WARNING: envoyproxy/envoy:${tag} is not loaded, the published image will be used" >&2
+                EXAMPLE_IMAGES+=("$tag")
+            fi
+        done
+        EXAMPLE_IMAGE_IDS="$(IFS=,; echo "${EXAMPLE_IMAGES[*]}")"
         bazel test \
               --config=ci \
               --config=examples \
-              --action_env="DEV_CONTAINER_ID=${DEV_CONTAINER_ID}" \
-              --host_action_env="DEV_CONTAINER_ID=${DEV_CONTAINER_ID}" \
+              --@envoy-examples//:envoy-version=dev \
+              --@envoy-examples//:envoy-image-id="${EXAMPLE_IMAGE_IDS}" \
               @envoy-examples//:verify_examples
         popd
         ;;
