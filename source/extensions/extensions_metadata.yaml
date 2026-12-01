@@ -1121,7 +1121,7 @@ envoy.filters.udp_listener.dynamic_modules:
   categories:
   - envoy.filters.udp_listener
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.filters.udp.dynamic_modules.v3.DynamicModuleUdpListenerFilter
 envoy.filters.udp_listener.udp_proxy:
