@@ -58,7 +58,10 @@ How existing and new HTTP/3 connections are handled depends on how a listener is
   <envoy_v3_api_field_config.listener.v3.QuicProtocolOptions.connection_id_generator_config>` across
   a hot restart is not supported.
 * A listener update that only changes the filter chains keeps the listener, its sockets and its
-  connections, and drains only the connections of the removed or changed filter chains.
+  connections, and drains only the connections of the removed or changed filter chains, provided
+  the new configuration has a nonempty ``filter_chains`` list. If the new configuration uses only
+  ``default_filter_chain``, the update replaces the listener and has the packet-loss risk described
+  below.
 * Adding and removing listeners works, as long as a new listener doesn't use an address of a
   listener that is still draining.
 * Any other listener update, including adding or removing addresses of a listener, isn't supported.
