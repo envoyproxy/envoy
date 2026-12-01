@@ -725,6 +725,8 @@ WEAK_STUB(BootstrapExtensionConfigSnapshotDelete,
           envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_delete(nullptr))
 WEAK_STUB(BootstrapExtensionEnableListenerLifecycle,
           envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle(nullptr))
+WEAK_STUB(BootstrapExtensionEnableSecretLifecycle,
+          envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(nullptr))
 WEAK_STUB(BootstrapExtensionSetXdsNotifications,
           envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications(nullptr, true))
 WEAK_STUB(BootstrapExtensionEnableRuntimeUpdate,
@@ -1166,6 +1168,13 @@ WEAK_STUB(LbConfigDefineHistogram,
 WEAK_STUB(LbConfigRecordHistogramValue,
           envoy_dynamic_module_callback_lb_config_record_histogram_value(nullptr, 0, nullptr, 0,
                                                                          100))
+WEAK_STUB(LbConfigHttpCallout,
+          envoy_dynamic_module_callback_lb_config_http_callout(nullptr, nullptr, {nullptr, 0},
+                                                               nullptr, 0, {nullptr, 0}, 0))
+WEAK_STUB(LbConfigEnableTimer, envoy_dynamic_module_callback_lb_config_enable_timer(nullptr, 0))
+WEAK_STUB(LbConfigDisableTimer, envoy_dynamic_module_callback_lb_config_disable_timer(nullptr))
+WEAK_STUB(LbConfigScheduleOnServerInitialized,
+          envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(nullptr))
 
 WEAK_STUB(MatcherGetHeadersSize,
           envoy_dynamic_module_callback_matcher_get_headers_size(
@@ -1875,6 +1884,9 @@ WEAK_STUB(UpstreamBridgeSendResponseData,
 WEAK_STUB(UpstreamBridgeSendResponseTrailers,
           envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_trailers(nullptr,
                                                                                         nullptr, 0))
+WEAK_STUB(UpstreamBridgeEnableUpstreamConnectionReuse,
+          envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse(
+              nullptr))
 
 WEAK_STUB(NetworkSetDynamicMetadataBool,
           envoy_dynamic_module_callback_network_set_dynamic_metadata_bool(nullptr, {nullptr, 0},

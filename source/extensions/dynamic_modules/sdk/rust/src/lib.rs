@@ -793,20 +793,12 @@ macro_rules! wrap_into_c_void_ptr {
 
 /// This macro is used to drop the Box<dyn T> and the underlying object when the C code calls the
 /// destroy function. This is a counterpart to [`wrap_into_c_void_ptr!`].
-//
-// Implementation note: this cannot be a function as we need to cast as *mut *mut dyn T which is
-// not feasible via usual function type params.
 #[macro_export]
 macro_rules! drop_wrapped_c_void_ptr {
   ($ptr:expr, $trait_:ident $(< $($args:ident),* >)?) => {{
-    let config = $ptr as *mut *mut dyn $trait_$(< $($args),* >)?;
-
-    // Drop the Box<*mut $t>, and then the Box<$t>, which also
-    // drops the underlying object.
-    unsafe {
-      let _outer = Box::from_raw(config);
-      let _inner = Box::from_raw(*config);
-    }
+    // `wrap_into_c_void_ptr!` made a `Box<Box<dyn T>>`, so dropping the outer box drops both.
+    let outer = $ptr as *mut Box<dyn $trait_$(< $($args),* >)?>;
+    unsafe { drop(Box::from_raw(outer)) }
   }};
 }
 
