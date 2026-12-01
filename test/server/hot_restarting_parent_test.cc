@@ -658,7 +658,15 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
   NiceMock<Network::MockUdpListenerConfig> udp_config;
   ON_CALL(listener_, udpListenerConfig())
       .WillByDefault(Return(Network::UdpListenerConfigOptRef{udp_config}));
+  auto worker = std::make_unique<Network::HotRestartDrainTracker>();
+  EXPECT_CALL(server_.listener_manager_, stopListeners(ListenerManager::StopListenersType::All, _))
+      .WillOnce([](auto, const Network::ExtraShutdownListenerOptions& options) {
+        EXPECT_TRUE(options.non_dispatched_udp_packet_handler_.has_value());
+      })
+      .WillOnce([&](auto, auto&) { worker.reset(); });
   HotRestartMessage::Reply::Stats stats;
+  hot_restarting_parent_.exportStatsToChild(&stats);
+  EXPECT_FALSE(stats.udp_listeners_drained());
   hot_restarting_parent_.exportStatsToChild(&stats);
   EXPECT_TRUE(stats.udp_listeners_drained());
   EXPECT_FALSE(stats.ready_to_terminate());
@@ -668,8 +676,8 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
       .WillOnce([&](auto, const Network::ExtraShutdownListenerOptions& options) {
         pending_worker = options.udp_listener_stop_tracker_;
       });
-  hot_restarting_parent_.stopUdpListeners();
-  hot_restarting_parent_.stopUdpListeners();
+  hot_restarting_parent_.exportStatsToChild(&stats, true);
+  hot_restarting_parent_.exportStatsToChild(&stats, true);
   EXPECT_FALSE(readyToTerminate());
   pending_worker.reset();
   hot_restarting_parent_.exportStatsToChild(&stats);

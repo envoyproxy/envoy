@@ -45,22 +45,6 @@ ActiveUdpListenerBase::~ActiveUdpListenerBase() {
   udp_listener_worker_router_.unregisterWorkerForListener(*this);
 }
 
-void ActiveUdpListenerBase::startHotRestartDrain() {
-  if (hot_restart_drain_timer_ != nullptr ||
-      !Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.hot_restart_terminate_drained_parent")) {
-    return;
-  }
-  hot_restart_drain_timer_ = udp_dispatcher_.createTimer([this]() {
-    if (isDrained()) {
-      hot_restart_drain_tracker_.reset();
-    } else {
-      hot_restart_drain_timer_->enableTimer(std::chrono::milliseconds(100));
-    }
-  });
-  hot_restart_drain_timer_->enableTimer(std::chrono::milliseconds(100));
-}
-
 void ActiveUdpListenerBase::post(Network::UdpRecvData&& data) {
   ASSERT(!udp_dispatcher_.isThreadSafe(),
          "Shouldn't be posting if thread safe; use onWorkerData() instead.");
