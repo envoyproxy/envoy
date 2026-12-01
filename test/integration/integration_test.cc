@@ -234,13 +234,15 @@ TEST_P(IntegrationTest, PerWorkerRequestStatsSeparateHcmPrefixes) {
         first_filter->typed_config());
     hcm.set_stat_prefix("first");
     hcm.set_emit_per_worker_stats(true);
-    first_filter->mutable_typed_config()->PackFrom(hcm);
+    ASSERT_TRUE(first_filter->mutable_typed_config()->PackFrom(hcm));
 
     auto* second = bootstrap.mutable_static_resources()->add_listeners();
     second->CopyFrom(*first);
     second->set_name("second");
     hcm.set_stat_prefix("second");
-    second->mutable_filter_chains(0)->mutable_filters(0)->mutable_typed_config()->PackFrom(hcm);
+    ASSERT_TRUE(
+        second->mutable_filter_chains(0)->mutable_filters(0)->mutable_typed_config()->PackFrom(
+            hcm));
   });
   initialize();
 
