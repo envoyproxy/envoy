@@ -1647,14 +1647,13 @@ void ConnectionManagerImpl::ActiveStream::decodeHeaders(RequestHeaderMapSharedPt
   const bool can_shed_request = connection_manager_.accept_new_http_stream_ != nullptr ||
                                 connection_manager_.overload_stop_accepting_requests_ref_.phase() !=
                                     Server::OverloadActionState::Phase::Inactive;
-  const bool bypass_overload = can_shed_request && [this]() {
-    const auto& metadata = connection_manager_.read_callbacks_->connection()
-                               .streamInfo()
-                               .dynamicMetadata()
-                               .filter_metadata();
+  bool bypass_overload = false;
+  if (can_shed_request) {
+    const auto& connection = connection_manager_.read_callbacks_->connection();
+    const auto& metadata = connection.streamInfo().dynamicMetadata().filter_metadata();
     const auto it = metadata.find("envoy.http_connection_manager");
-    return it != metadata.end() && it->second.fields().contains("bypass_overload");
-  }();
+    bypass_overload = it != metadata.end() && it->second.fields().contains("bypass_overload");
+  }
 
   // Check the exemption before shouldShedLoad(), which records load shedding decisions.
   const bool drop_request_due_to_overload =
