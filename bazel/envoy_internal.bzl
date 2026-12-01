@@ -36,7 +36,7 @@ _JEMALLOC = Label("//bazel/deps:jemalloc")
 _JEMALLOC_ENABLED = Label("//bazel:jemalloc_enabled")
 _LINUX = Label("//bazel:linux")
 _LINUX_AARCH64 = Label("//bazel:linux_aarch64")
-_LINUX_X86_64 = Label("//bazel:linux_x86_64")
+_LINUX_X86_64_GCC = Label("//bazel:linux_x86_64_gcc")
 _NO_DEBUG_INFO = Label("//bazel:no_debug_info")
 _OPT_BUILD = Label("//bazel:opt_build")
 _STATIC_STDLIB = Label("//bazel:static_stdlib")
@@ -132,8 +132,9 @@ def envoy_copts(test = False):
                _APPLE: ["-Wno-range-loop-analysis"],
                "//conditions:default": [],
            }) + selects.with_or({
-               # Probe large stack allocations on supported Linux target architectures.
-               (_LINUX_AARCH64, _LINUX_X86_64): ["-fstack-clash-protection"],
+               # LLVM 22.1.8 can miscompile large x86-64 variadic frames with this flag:
+               # https://github.com/llvm/llvm-project/issues/178268
+               (_LINUX_AARCH64, _LINUX_X86_64_GCC): ["-fstack-clash-protection"],
                "//conditions:default": [],
            }) + select({
                _NO_DEBUG_INFO: ["-g0"],
