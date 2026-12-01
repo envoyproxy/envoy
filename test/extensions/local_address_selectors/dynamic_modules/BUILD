@@ -16,6 +16,8 @@ envoy_extension_cc_dyn_module_test(
     srcs = ["selector_test.cc"],
     data = [
         "//test/extensions/dynamic_modules/test_data/c:local_address_selector",
+        "//test/extensions/dynamic_modules/test_data/c:local_address_selector_missing_config_destroy",
+        "//test/extensions/dynamic_modules/test_data/c:local_address_selector_missing_config_new",
         "//test/extensions/dynamic_modules/test_data/c:local_address_selector_missing_select",
     ],
     extension_names = ["envoy.upstream.local_address_selector.dynamic_modules"],

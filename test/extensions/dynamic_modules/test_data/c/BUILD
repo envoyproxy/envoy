@@ -293,6 +293,10 @@ test_program(name = "lb_invalid_priority")
 
 test_program(name = "local_address_selector")
 
+test_program(name = "local_address_selector_missing_config_destroy")
+
+test_program(name = "local_address_selector_missing_config_new")
+
 test_program(name = "local_address_selector_missing_select")
 
 test_program(name = "matcher_no_op")

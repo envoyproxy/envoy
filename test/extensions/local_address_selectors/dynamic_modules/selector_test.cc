@@ -240,6 +240,16 @@ TEST_F(DynamicModuleLocalAddressSelectorTest, Fail) {
   EXPECT_TRUE(Network::Socket::applyOptions(result.socket_options_, socket_,
                                             envoy::config::core::v3::SocketOption::STATE_BOUND));
   expectCounts(0, 0, 1);
+
+  // The option is never applied at the OS level, so it reports no details and adds no hash key.
+  const FailConnectionSocketOption option;
+  EXPECT_TRUE(option.isSupported());
+  EXPECT_FALSE(
+      option.getOptionDetails(socket_, envoy::config::core::v3::SocketOption::STATE_PREBIND)
+          .has_value());
+  std::vector<uint8_t> key;
+  option.hashKey(key);
+  EXPECT_TRUE(key.empty());
 }
 
 // The select mode fails the connection when set_address rejects the configured address.
@@ -299,12 +309,34 @@ TEST_F(DynamicModuleLocalAddressSelectorTest, ConfigNewRejected) {
   EXPECT_EQ(0U, failureCounter(context_.serverScope(), "module_load_error", "reject"));
 }
 
-TEST_F(DynamicModuleLocalAddressSelectorTest, MissingSelectSymbol) {
-  const auto selector = create(makeConfig("default", "", "local_address_selector_missing_select"));
+// A module that lacks any of the selector's hooks is rejected as a load error.
+TEST_F(DynamicModuleLocalAddressSelectorTest, MissingSymbol) {
+  for (const auto& [module, symbol] : std::vector<std::pair<std::string, std::string>>{
+           {"local_address_selector_missing_config_new",
+            "envoy_dynamic_module_on_local_address_selector_config_new"},
+           {"local_address_selector_missing_config_destroy",
+            "envoy_dynamic_module_on_local_address_selector_config_destroy"},
+           {"local_address_selector_missing_select",
+            "envoy_dynamic_module_on_local_address_selector_select"},
+       }) {
+    SCOPED_TRACE(module);
+    const auto selector = create(makeConfig(module, "", module));
+    EXPECT_FALSE(selector.ok());
+    EXPECT_THAT(selector.status().message(), testing::HasSubstr(symbol));
+    EXPECT_EQ(1U, failureCounter(context_.serverScope(), "module_load_error", module));
+  }
+}
+
+// A selector_config that cannot be converted to bytes is rejected before the module sees it.
+TEST_F(DynamicModuleLocalAddressSelectorTest, MalformedSelectorConfig) {
+  ProtoConfig config = makeConfig("default");
+  config.mutable_selector_config()->set_type_url("type.googleapis.com/google.protobuf.StringValue");
+  config.mutable_selector_config()->set_value(std::string("\x0a\x05\x41", 3));
+  const auto selector = create(config);
   EXPECT_FALSE(selector.ok());
   EXPECT_THAT(selector.status().message(),
-              testing::HasSubstr("envoy_dynamic_module_on_local_address_selector_select"));
-  EXPECT_EQ(1U, failureCounter(context_.serverScope(), "module_load_error", "default"));
+              testing::HasSubstr("Failed to parse local address selector config"));
+  EXPECT_EQ(1U, failureCounter(context_.serverScope(), "config_init_error", "default"));
 }
 
 TEST_F(DynamicModuleLocalAddressSelectorTest, ModuleNotFound) {
