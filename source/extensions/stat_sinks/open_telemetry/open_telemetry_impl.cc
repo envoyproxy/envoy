@@ -465,14 +465,14 @@ namespace {
 // the stat is reported under, which is added to `resources` if it is new. If the stat lacks one of
 // the tags of `conversion`, or has it with an empty value, the stat is reported as if it had no
 // resource conversion: under the sink resource, with all of its tags.
-uint32_t addTagAttributes(const Stats::TagVector& tags,
+uint32_t addTagAttributes(const Stats::TagVector& tags, Stats::TagSpan fixed_tags,
                           const ConversionAction::ResourceConversion& conversion,
                           bool emit_tags_as_attributes,
                           MetricAggregator::AttributesVector& attributes,
                           ResourceRegistry& resources) {
   ResourceRegistry::TagValues tag_values(conversion.tags.size());
   size_t num_tag_values = 0;
-  for (const Stats::Tag& tag : tags) {
+  auto process_tag = [&](const Stats::Tag& tag) {
     const auto it = conversion.tag_indexes.find(tag.name_);
     if (it == conversion.tag_indexes.end()) {
       if (emit_tags_as_attributes) {
@@ -482,12 +482,26 @@ uint32_t addTagAttributes(const Stats::TagVector& tags,
       tag_values[it->second] = tag.value_;
       ++num_tag_values;
     }
+  };
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    if (!Stats::hasTag(tags, fixed_tag.name_)) {
+      process_tag(fixed_tag);
+    }
+  }
+  for (const Stats::Tag& tag : tags) {
+    process_tag(tag);
   }
   if (num_tag_values == tag_values.size()) {
     return resources.findOrAdd(conversion, tag_values);
   }
 
   if (emit_tags_as_attributes) {
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(tags, fixed_tag.name_) &&
+          conversion.tag_indexes.contains(fixed_tag.name_)) {
+        attributes.emplace_back(fixed_tag.name_, fixed_tag.value_);
+      }
+    }
     for (const Stats::Tag& tag : tags) {
       if (conversion.tag_indexes.contains(tag.name_)) {
         attributes.emplace_back(tag.name_, tag.value_);
@@ -509,18 +523,8 @@ OtlpMetricsFlusherImpl::DataPointAttributes OtlpMetricsFlusherImpl::getCombinedA
       conversion_action != nullptr ? conversion_action->resourceConversion() : nullptr;
   if (resource_conversion != nullptr) {
     // The fixed tags act as tags of every stat, so they can also set resource attributes.
-    Stats::TagVector own_tags = stat.tags();
-    Stats::TagVector tags;
-    tags.reserve(fixed_tags.size() + own_tags.size());
-    for (const Stats::Tag& fixed_tag : fixed_tags) {
-      if (!Stats::hasTag(own_tags, fixed_tag.name_)) {
-        tags.push_back(fixed_tag);
-      }
-    }
-    tags.insert(tags.end(), std::make_move_iterator(own_tags.begin()),
-                std::make_move_iterator(own_tags.end()));
-    resource_index = addTagAttributes(tags, *resource_conversion, config_->emitTagsAsAttributes(),
-                                      attrs, resources);
+    resource_index = addTagAttributes(stat.tags(), fixed_tags, *resource_conversion,
+                                      config_->emitTagsAsAttributes(), attrs, resources);
   } else if (config_->emitTagsAsAttributes()) {
     Stats::TagVector tags = stat.tags();
     attrs.reserve(fixed_tags.size() + tags.size());
