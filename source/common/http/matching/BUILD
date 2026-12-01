@@ -31,6 +31,7 @@ envoy_cc_library(
         "//envoy/http:filter_interface",
         "//envoy/http:header_map_interface",
         "//source/common/http:header_utility_lib",
+        "//source/common/http:path_utility_lib",
         "//source/common/http:utility_lib",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",
     ],

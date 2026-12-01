@@ -1808,6 +1808,347 @@ virtual_hosts:
   }
 }
 
+// Validates route matcher trees using HttpRequestPathMatchInput and HttpRequestQueryParamMatchInput
+// across case-sensitive/case-insensitive exact and path-separated prefix maps, explicit
+// trailing-slash guards, prefix backtracking, regex path matching without query strings, and
+// chained fallback stages.
+TEST_F(RouteMatcherTest, TestMatchTreePathAndQueryParamInputs) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: vh_merged
+  domains:
+  - app.example.com
+  matcher:
+    matcher_tree:
+      input:
+        name: envoy.matching.inputs.request_path
+        typed_config:
+          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+          ignore_case: false
+          ensure_trailing_slash: false
+      exact_match_map:
+        map:
+          "/exact":
+            matcher:
+              matcher_list:
+                matchers:
+                - predicate:
+                    and_matcher:
+                      predicate:
+                      - single_predicate:
+                          input:
+                            name: envoy.matching.inputs.request_headers
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                              header_name: ":method"
+                          value_match:
+                            exact: "POST"
+                      - single_predicate:
+                          input:
+                            name: query_params
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
+                              query_param: "version"
+                          value_match:
+                            exact: "2"
+                  on_match:
+                    action:
+                      name: route
+                      typed_config:
+                        "@type": type.googleapis.com/envoy.config.route.v3.Route
+                        match:
+                          path: "/exact"
+                        route:
+                          cluster: exact_post_v2_cluster
+              on_no_match:
+                action:
+                  name: route
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match:
+                      path: "/exact"
+                    route:
+                      cluster: exact_fallback_cluster
+    on_no_match:
+      matcher:
+        matcher_tree:
+          input:
+            name: envoy.matching.inputs.request_path
+            typed_config:
+              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+              ignore_case: true
+              ensure_trailing_slash: false
+          exact_match_map:
+            map:
+              "/case-exact":
+                action:
+                  name: route
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                    match:
+                      path: "/Case-Exact"
+                      case_sensitive: false
+                    route:
+                      cluster: exact_ci_cluster
+        on_no_match:
+          matcher:
+            matcher_tree:
+              input:
+                name: envoy.matching.inputs.request_path
+                typed_config:
+                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                  ignore_case: false
+                  ensure_trailing_slash: true
+              prefix_match_map:
+                map:
+                  "/api/":
+                    matcher:
+                      matcher_list:
+                        matchers:
+                        - predicate:
+                            single_predicate:
+                              input:
+                                name: envoy.matching.inputs.request_headers
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                  header_name: "x-tier"
+                              value_match:
+                                exact: "gold"
+                          on_match:
+                            action:
+                              name: route
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                                match:
+                                  path_separated_prefix: "/api"
+                                route:
+                                  cluster: api_gold_cluster
+                                  prefix_rewrite: "/v2"
+                  "/strict/":
+                    matcher:
+                      matcher_list:
+                        matchers:
+                        - predicate:
+                            single_predicate:
+                              input:
+                                name: envoy.matching.inputs.request_path
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                  ignore_case: false
+                                  ensure_trailing_slash: false
+                              value_match:
+                                prefix: "/strict/"
+                          on_match:
+                            action:
+                              name: route
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                                match:
+                                  prefix: "/strict/"
+                                route:
+                                  cluster: strict_slash_cluster
+                  "/":
+                    matcher:
+                      matcher_list:
+                        matchers:
+                        - predicate:
+                            and_matcher:
+                              predicate:
+                              - single_predicate:
+                                  input:
+                                    name: envoy.matching.inputs.request_headers
+                                    typed_config:
+                                      "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                      header_name: "x-env"
+                                  value_match:
+                                    safe_regex:
+                                      google_re2: {}
+                                      regex: "(?s).*"
+                              - not_matcher:
+                                  single_predicate:
+                                    input:
+                                      name: envoy.matching.inputs.request_headers
+                                      typed_config:
+                                        "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                        header_name: "x-env"
+                                    value_match:
+                                      exact: "prod"
+                          on_match:
+                            action:
+                              name: route
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.config.route.v3.Route
+                                match:
+                                  prefix: "/"
+                                route:
+                                  cluster: root_inverted_env_cluster
+            on_no_match:
+              matcher:
+                matcher_tree:
+                  input:
+                    name: envoy.matching.inputs.request_path
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                      ignore_case: true
+                      ensure_trailing_slash: true
+                  prefix_match_map:
+                    map:
+                      "/ci-prefix/":
+                        action:
+                          name: route
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.config.route.v3.Route
+                            match:
+                              path_separated_prefix: "/CI-Prefix"
+                              case_sensitive: false
+                            route:
+                              cluster: ci_prefix_cluster
+                              prefix_rewrite: "/rewritten"
+                on_no_match:
+                  matcher:
+                    matcher_list:
+                      matchers:
+                      - predicate:
+                          single_predicate:
+                            input:
+                              name: envoy.matching.inputs.request_path
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                                ignore_case: false
+                                ensure_trailing_slash: false
+                            value_match:
+                              safe_regex:
+                                google_re2: {}
+                                regex: "^/items/[0-9]+$"
+                        on_match:
+                          action:
+                            name: route
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.config.route.v3.Route
+                              match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: "^/items/[0-9]+$"
+                              route:
+                                cluster: regex_cluster
+                    on_no_match:
+                      matcher:
+                        matcher_tree:
+                          input:
+                            name: envoy.matching.inputs.request_path
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                              ignore_case: false
+                              ensure_trailing_slash: true
+                          prefix_match_map:
+                            map:
+                              "/":
+                                action:
+                                  name: route
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.config.route.v3.Route
+                                    match:
+                                      prefix: "/"
+                                    route:
+                                      cluster: wildcard_host_fallback_cluster
+  )EOF";
+
+  NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info;
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok()) << creation_status_.message();
+
+  // 1. Exact match with query string + method + query_param match, plus fallback on query mismatch.
+  {
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("app.example.com", "/exact?version=2&other=1", "POST");
+    EXPECT_EQ("exact_post_v2_cluster", config.route(headers, 0)->routeEntry()->clusterName());
+  }
+  {
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("app.example.com", "/exact?version=1", "POST");
+    EXPECT_EQ("exact_fallback_cluster", config.route(headers, 0)->routeEntry()->clusterName());
+  }
+
+  // 2. Case-insensitive exact match with query parameters.
+  {
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("app.example.com", "/CASE-EXACT?foo=bar", "GET");
+    EXPECT_EQ("exact_ci_cluster", config.route(headers, 0)->routeEntry()->clusterName());
+  }
+
+  // 3. Path-separated prefix '/api' + prefix_rewrite:
+  // '/api?q=1' and '/api/users' match when x-tier=gold, and '/apix' does NOT match.
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/api?q=1", "GET");
+    headers.addCopy("x-tier", "gold");
+    RouteConstSharedPtr route = config.route(headers, 0);
+    ASSERT_NE(nullptr, route);
+    EXPECT_EQ("api_gold_cluster", route->routeEntry()->clusterName());
+    const Formatter::Context formatter_context(&headers);
+    route->routeEntry()->finalizeRequestHeaders(headers, formatter_context, stream_info, true);
+    EXPECT_EQ("/v2?q=1", headers.getPathValue());
+  }
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/api/users", "GET");
+    headers.addCopy("x-tier", "gold");
+    RouteConstSharedPtr route = config.route(headers, 0);
+    ASSERT_NE(nullptr, route);
+    EXPECT_EQ("api_gold_cluster", route->routeEntry()->clusterName());
+    const Formatter::Context formatter_context(&headers);
+    route->routeEntry()->finalizeRequestHeaders(headers, formatter_context, stream_info, true);
+    EXPECT_EQ("/v2/users", headers.getPathValue());
+  }
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/apix", "GET");
+    headers.addCopy("x-tier", "gold");
+    EXPECT_EQ("wildcard_host_fallback_cluster",
+              config.route(headers, 0)->routeEntry()->clusterName());
+  }
+  // Backtracking in prefix_match_map: '/api/users' without x-tier=gold backtracks to '/' in
+  // Stage 3.
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/api/users", "GET");
+    headers.addCopy("x-env", "staging");
+    EXPECT_EQ("root_inverted_env_cluster", config.route(headers, 0)->routeEntry()->clusterName());
+  }
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/api/users", "GET");
+    EXPECT_EQ("wildcard_host_fallback_cluster",
+              config.route(headers, 0)->routeEntry()->clusterName());
+  }
+
+  // 4. Explicit trailing slash '/strict/' matches '/strict/' and '/strict/a', NOT '/strict'.
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/strict/", "GET");
+    EXPECT_EQ("strict_slash_cluster", config.route(headers, 0)->routeEntry()->clusterName());
+  }
+  {
+    Http::TestRequestHeaderMapImpl headers = genHeaders("app.example.com", "/strict", "GET");
+    EXPECT_EQ("wildcard_host_fallback_cluster",
+              config.route(headers, 0)->routeEntry()->clusterName());
+  }
+
+  // 5. Case-insensitive prefix '/CI-Prefix' + prefix_rewrite.
+  {
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("app.example.com", "/ci-PREFIX/sub?x=1", "GET");
+    RouteConstSharedPtr route = config.route(headers, 0);
+    ASSERT_NE(nullptr, route);
+    EXPECT_EQ("ci_prefix_cluster", route->routeEntry()->clusterName());
+    const Formatter::Context formatter_context(&headers);
+    route->routeEntry()->finalizeRequestHeaders(headers, formatter_context, stream_info, true);
+    EXPECT_EQ("/rewritten/sub?x=1", headers.getPathValue());
+  }
+
+  // 6. Regex match ignores query string via HttpRequestPathMatchInput.
+  {
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("app.example.com", "/items/42?filter=active", "GET");
+    EXPECT_EQ("regex_cluster", config.route(headers, 0)->routeEntry()->clusterName());
+  }
+}
+
 // Validates using RouteList as the mapper action.
 TEST_F(RouteMatcherTest, TestRouteList) {
   const std::string yaml = R"EOF(

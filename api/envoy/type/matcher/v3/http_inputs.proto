@@ -69,3 +69,18 @@ message HttpRequestQueryParamMatchInput {
   // The query parameter to match on.
   string query_param = 1 [(validate.rules).string = {min_len: 1}];
 }
+
+// Match input indicates that matching should be done on the HTTP request path
+// with query parameters and URL fragment stripped.
+// [#extension: envoy.matching.inputs.request_path]
+message HttpRequestPathMatchInput {
+  // If true, the clean request path is converted to ASCII lowercase before
+  // matching.
+  bool ignore_case = 1;
+
+  // If true, a trailing '/' is appended to any non-empty clean path that does
+  // not already end with '/'. This supports path-separated prefix matching (for
+  // example, matching prefix "/api/" against both "/api" and "/api/v1" while
+  // not matching "/apix").
+  bool ensure_trailing_slash = 2;
+}

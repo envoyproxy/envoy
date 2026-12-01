@@ -231,6 +231,92 @@ TEST(MatchingData, FilterStateInput) {
   }
 }
 
+TEST(MatchingData, HttpRequestPathDataInput) {
+  StreamInfo::StreamInfoImpl stream_info(createStreamInfo());
+  HttpMatchingDataImpl data(stream_info);
+
+  // Request headers not available yet.
+  {
+    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::NotAvailable);
+    EXPECT_EQ(result.stringData(), std::nullopt);
+  }
+
+  // Missing :path header when request headers are present.
+  {
+    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    TestRequestHeaderMapImpl request_headers({{"host", "example.com"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    EXPECT_EQ(result.stringData(), std::nullopt);
+  }
+
+  // Case-sensitive clean path strips query parameters and fragment.
+  {
+    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/false);
+    TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1/Items?foo=bar&baz=1#section"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    EXPECT_EQ(result.stringData().value(), "/Api/V1/Items");
+  }
+
+  // Case-insensitive clean path lowercases ASCII characters and strips query/fragment.
+  {
+    HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/false);
+    TestRequestHeaderMapImpl request_headers({{":path", "/Api/V1/Items?Foo=Bar#Top"}});
+    data.onRequestHeaders(request_headers);
+    const auto result = input.get(data);
+    EXPECT_EQ(result.availability(), Matcher::DataAvailability::AllDataAvailable);
+    EXPECT_EQ(result.stringData().value(), "/api/v1/items");
+  }
+
+  // ensure_trailing_slash appends '/' when missing, preserves existing '/', and handles root '/'.
+  {
+    HttpRequestPathDataInput input(/*ignore_case=*/false, /*ensure_trailing_slash=*/true);
+
+    TestRequestHeaderMapImpl root_headers({{":path", "/?q=1"}});
+    data.onRequestHeaders(root_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "/");
+
+    TestRequestHeaderMapImpl no_slash_headers({{":path", "/api?q=1#frag"}});
+    data.onRequestHeaders(no_slash_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "/api/");
+
+    TestRequestHeaderMapImpl with_slash_headers({{":path", "/api/?q=1"}});
+    data.onRequestHeaders(with_slash_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "/api/");
+
+    TestRequestHeaderMapImpl empty_path_headers({{":path", "?q=1"}});
+    data.onRequestHeaders(empty_path_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "");
+  }
+
+  // Combined ignore_case + ensure_trailing_slash.
+  {
+    HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/true);
+    TestRequestHeaderMapImpl request_headers({{":path", "/ApI/V1?Query=Upper"}});
+    data.onRequestHeaders(request_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "/api/v1/");
+  }
+
+  // Factory creation and registration.
+  {
+    HttpRequestPathDataInputFactory factory;
+    EXPECT_EQ(factory.name(), "envoy.matching.inputs.request_path");
+    envoy::type::matcher::v3::HttpRequestPathMatchInput config;
+    config.set_ignore_case(true);
+    config.set_ensure_trailing_slash(true);
+    ProtobufMessage::NullValidationVisitorImpl validation_visitor;
+    auto data_input = factory.createDataInputFactoryCb(config, validation_visitor)();
+    TestRequestHeaderMapImpl request_headers({{":path", "/Users?id=7"}});
+    data.onRequestHeaders(request_headers);
+    EXPECT_EQ(data_input->get(data).stringData().value(), "/users/");
+  }
+}
+
 } // namespace Matching
 } // namespace Http
 } // namespace Envoy

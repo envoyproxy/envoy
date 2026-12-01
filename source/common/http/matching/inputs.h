@@ -7,7 +7,11 @@
 #include "envoy/type/matcher/v3/http_inputs.pb.validate.h"
 
 #include "source/common/http/header_utility.h"
+#include "source/common/http/path_utility.h"
 #include "source/common/http/utility.h"
+
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 
 namespace Envoy {
 namespace Http {
@@ -200,6 +204,66 @@ public:
 };
 
 DECLARE_FACTORY(HttpRequestQueryParamsDataInputFactory);
+
+class HttpRequestPathDataInput : public Matcher::DataInput<HttpMatchingData> {
+public:
+  HttpRequestPathDataInput(bool ignore_case, bool ensure_trailing_slash)
+      : ignore_case_(ignore_case), ensure_trailing_slash_(ensure_trailing_slash) {}
+
+  Matcher::DataInputGetResult get(const HttpMatchingData& data) const override {
+    const auto maybe_headers = data.requestHeaders();
+    if (!maybe_headers) {
+      return Matcher::DataInputGetResult::NoData(Matcher::DataAvailability::NotAvailable);
+    }
+
+    const auto path_entry = maybe_headers->Path();
+    if (path_entry == nullptr) {
+      return Matcher::DataInputGetResult::NoData();
+    }
+
+    const absl::string_view clean_path =
+        PathUtil::removeQueryAndFragment(path_entry->value().getStringView());
+    const bool needs_trailing_slash =
+        ensure_trailing_slash_ && !clean_path.empty() && !absl::EndsWith(clean_path, "/");
+    if (!ignore_case_ && !needs_trailing_slash) {
+      // View into the request header map, which outlives the match evaluation.
+      return Matcher::DataInputGetResult::CreateStringView(clean_path);
+    }
+
+    std::string result = ignore_case_ ? absl::AsciiStrToLower(clean_path) : std::string(clean_path);
+    if (needs_trailing_slash) {
+      result.push_back('/');
+    }
+    return Matcher::DataInputGetResult::CreateString(std::move(result));
+  }
+
+private:
+  const bool ignore_case_;
+  const bool ensure_trailing_slash_;
+};
+
+class HttpRequestPathDataInputFactory : public Matcher::DataInputFactory<HttpMatchingData> {
+public:
+  std::string name() const override { return "envoy.matching.inputs.request_path"; }
+
+  Matcher::DataInputFactoryCb<HttpMatchingData>
+  createDataInputFactoryCb(const Protobuf::Message& config,
+                           ProtobufMessage::ValidationVisitor& validation_visitor) override {
+    const auto& typed_config = MessageUtil::downcastAndValidate<
+        const envoy::type::matcher::v3::HttpRequestPathMatchInput&>(config, validation_visitor);
+
+    return [ignore_case = typed_config.ignore_case(),
+            ensure_trailing_slash = typed_config.ensure_trailing_slash()] {
+      return std::make_unique<HttpRequestPathDataInput>(ignore_case, ensure_trailing_slash);
+    };
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<envoy::type::matcher::v3::HttpRequestPathMatchInput>();
+  }
+};
+
+DECLARE_FACTORY(HttpRequestPathDataInputFactory);
 
 } // namespace Matching
 } // namespace Http
