@@ -86,6 +86,8 @@ protected:
 private:
   friend class ActiveQuicListenerPeer;
 
+  bool isDrained() override { return quic_dispatcher_->isDrained(); }
+
   void closeConnectionsWithFilterChain(const Network::FilterChain* filter_chain);
 
   uint8_t random_seed_[16];

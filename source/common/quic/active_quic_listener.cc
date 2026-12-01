@@ -248,14 +248,25 @@ void ActiveQuicListener::onWriteReady(const Network::Socket& /*socket*/) {
 
 void ActiveQuicListener::pauseListening() { quic_dispatcher_->StopAcceptingNewConnections(); }
 
-void ActiveQuicListener::resumeListening() { quic_dispatcher_->StartAcceptingNewConnections(); }
+void ActiveQuicListener::resumeListening() {
+  if (!non_dispatched_udp_packet_handler_.has_value()) {
+    quic_dispatcher_->StartAcceptingNewConnections();
+  }
+}
 
 void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOptions& options) {
+  if (options.udp_listener_stop_tracker_) {
+    udp_listener_->disable();
+    return;
+  }
   non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
 
   // Same as pauseListening() because all we want is to stop accepting new
   // connections.
   quic_dispatcher_->StopAcceptingNewConnections();
+  if (non_dispatched_udp_packet_handler_.has_value()) {
+    startHotRestartDrain();
+  }
 }
 
 uint32_t ActiveQuicListener::destination(const Network::UdpRecvData& data) const {

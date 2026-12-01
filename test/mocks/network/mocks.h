@@ -748,6 +748,7 @@ public:
 
   MOCK_METHOD(Network::FilterStatus, onData, (UdpRecvData&));
   MOCK_METHOD(Network::FilterStatus, onReceiveError, (Api::IoError::IoErrorCode));
+  MOCK_METHOD(bool, isDrained, (), (const));
 };
 
 class MockUdpListenerFilterManager : public UdpListenerFilterManager {

@@ -235,6 +235,7 @@ void HotRestartingChild::onParentUnreachable(absl::string_view reason) {
 }
 
 void HotRestartingChild::onParentGone(absl::string_view reason) {
+  parent_udp_forwarding_.reset();
   ENVOY_LOG(error, "hot restart parent is gone ({}); completing the drain from it", reason);
   onParentUnreachable(reason);
   if (parent_terminated_) {
@@ -254,7 +255,10 @@ std::unique_ptr<HotRestartMessage> HotRestartingChild::getParentStats() {
   }
 
   HotRestartMessage wrapped_request;
-  wrapped_request.mutable_request()->mutable_stats();
+  {
+    absl::MutexLock lock(registry_mu_);
+    wrapped_request.mutable_request()->mutable_stats()->set_stop_udp_listeners(parent_drained_);
+  }
   if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request)) {
     onParentUnreachable("the stats request could not be sent");
     return nullptr;
@@ -289,6 +293,9 @@ void HotRestartingChild::registerUdpForwardingListener(
     Network::Address::InstanceConstSharedPtr address,
     std::shared_ptr<Network::UdpListenerConfig> listener_config) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  if (!parent_terminated_ && !parent_udp_forwarding_) {
+    parent_udp_forwarding_.emplace();
+  }
   udp_forwarding_context_.registerListener(address, listener_config);
 }
 
@@ -349,6 +356,7 @@ void HotRestartingChild::sendParentTerminateRequest() {
   // A parent that is already gone cannot be told, and one that is wedged will not listen.
   main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
                                          /*allow_failure=*/true);
+  parent_udp_forwarding_.reset();
   parent_terminated_ = true;
 
   // Note that the 'generation' counter needs to retain the contribution from
@@ -412,10 +420,18 @@ void HotRestartingChild::mergeParentStats(Stats::Store& stats_store,
 
   stat_merger_->mergeStats(stats_proto.counter_deltas(), stats_proto.gauges(), dynamics,
                            counter_tags, gauge_tags);
-  if (stats_proto.ready_to_terminate() &&
-      Runtime::runtimeFeatureEnabled(
+  if (Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.hot_restart_terminate_drained_parent")) {
-    sendParentTerminateRequest();
+    if (stats_proto.udp_listeners_drained()) {
+      allDrainsImplicitlyComplete();
+    }
+    if (stats_proto.ready_to_terminate()) {
+      // The parent's final forwarding flush precedes its readiness reply.
+      if (parent_udp_forwarding_ && !onSocketEventUdpForwarding().ok()) {
+        return;
+      }
+      sendParentTerminateRequest();
+    }
   }
 }
 

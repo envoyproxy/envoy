@@ -486,6 +486,7 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = mock_packet_forwarding;
   quic_listener_->shutdownListener(options);
+  quic_listener_->resumeListening();
   quic::QuicBufferedPacketStore* const buffered_packets =
       quic::test::QuicDispatcherPeer::GetBufferedPackets(quic_dispatcher_);
   maybeConfigureMocks(/* connection_count = */ 0);
@@ -496,6 +497,42 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   EXPECT_FALSE(buffered_packets->HasChlosBuffered());
   EXPECT_EQ(0u, quic_dispatcher_->NumSessions());
+}
+
+TEST_P(ActiveQuicListenerTest, EarlyTerminationWaitsForQuicTimeWait) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  initialize();
+  maybeConfigureMocks(/* connection_count = */ 1);
+  const auto connection_id = quic::test::TestConnectionId(1);
+  sendCHLO(connection_id);
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  quic_listener_->shutdownListener(options);
+
+  simulated_time_system_.advanceTimeAndRun(std::chrono::milliseconds(100), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  auto* session = const_cast<quic::QuicSession*>(
+      quic::test::QuicDispatcherPeer::FindSession(quic_dispatcher_, connection_id));
+  ASSERT_NE(session, nullptr);
+  session->connection()->CloseConnection(
+      quic::QUIC_NO_ERROR, "closed by test",
+      quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+  EXPECT_EQ(0, quic_dispatcher_->NumSessions());
+  EXPECT_FALSE(quic_dispatcher_->isDrained());
+  simulated_time_system_.advanceTimeAndRun(std::chrono::milliseconds(100), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+
+  simulated_time_system_.advanceTimeAndRun(std::chrono::seconds(300), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  simulated_time_system_.advanceTimeAndRun(std::chrono::milliseconds(100), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  EXPECT_TRUE(quic_dispatcher_->isDrained());
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_P(ActiveQuicListenerTest, NormalizeTimeouts) {

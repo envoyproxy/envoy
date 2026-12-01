@@ -47,6 +47,8 @@ public:
 // is isolated rather than cascading through all layers, mocks, etc.
 struct ExtraShutdownListenerOptions {
   OptRef<NonDispatchedUdpPacketHandler> non_dispatched_udp_packet_handler_;
+  // When set, stop UDP readers; worker copies keep the stop operation in drain accounting.
+  std::shared_ptr<void> udp_listener_stop_tracker_;
 };
 
 /**

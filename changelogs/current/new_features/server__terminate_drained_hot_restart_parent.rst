@@ -1,4 +1,4 @@
-Added experimental early termination of drained hot restart parents with only TCP listeners,
+Added experimental early termination of drained TCP, UDP proxy, and HTTP/3 hot restart parents,
 enabled with ``envoy.reloadable_features.hot_restart_terminate_drained_parent`` (disabled by default).
-The child terminates the parent after merging a stats response confirming that all acceptors are
-closed and no pending or active connections remain. Other parents retain the existing shutdown timeout.
+Termination follows a stats response confirming that connections, sessions, and pending forwarding
+have drained. Unsupported listeners and UDP filters retain the existing shutdown timeout.

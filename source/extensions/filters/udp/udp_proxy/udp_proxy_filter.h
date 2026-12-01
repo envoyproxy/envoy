@@ -518,6 +518,7 @@ public:
   }
 
   Network::FilterStatus onReceiveError(Api::IoError::IoErrorCode error_code) override;
+  bool isDrained() const override { return sessions_.empty(); }
 
 protected:
   class ActiveSession;

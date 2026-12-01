@@ -13,6 +13,8 @@ message HotRestartMessage {
     message ShutdownAdmin {
     }
     message Stats {
+      // The child has enabled its inherited UDP sockets.
+      bool stop_udp_listeners = 1;
     }
     message DrainListeners {
     }
@@ -108,9 +110,11 @@ message HotRestartMessage {
       map<string, MetricTags> counter_tags = 6;
       map<string, MetricTags> gauge_tags = 7;
 
-      // All TCP listening sockets are closed and no pending or active connections remain.
-      // False for UDP/internal listeners, restored-destination handoff, or older parents.
+      // TCP listening sockets are closed; connections, UDP sessions and pending work have drained.
+      // False for unsupported listener/filter types or older parents.
       bool ready_to_terminate = 8;
+      // UDP sessions have drained; the child may enable its inherited sockets.
+      bool udp_listeners_drained = 9;
     }
     oneof reply {
       // When this oneof is of the PassListenSocketReply type, there is a special
