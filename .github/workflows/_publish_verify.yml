@@ -69,7 +69,7 @@ jobs:
                 # Install expected host packages
                 export DEBIAN_FRONTEND=noninteractive
                 sudo apt-get -qq update -y
-                sudo apt-get -qq install -y --no-install-recommends expect gettext yq whois
+                sudo apt-get -qq install -y --no-install-recommends gettext yq
               shell: bash
             - run: |
                 IMAGES=(
