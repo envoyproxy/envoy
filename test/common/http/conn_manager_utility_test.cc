@@ -2399,6 +2399,222 @@ TEST_F(ConnectionManagerUtilityTest, RandomSamplingWhenGlobalSet) {
   EXPECT_EQ(Tracing::Reason::Sampling, request_id_extension_->getTraceReason(request_headers));
 }
 
+// Parent sampling is only allowed for requests that random sampling did not select and that pass
+// overall sampling.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingAllowedOnlyAfterRandomSamplingMiss) {
+  struct TestCase {
+    bool random_sampled;
+    bool overall_sampled;
+    Tracing::Reason expected_reason;
+    bool expected_allowed;
+  };
+  const std::vector<TestCase> test_cases = {
+      {true, true, Tracing::Reason::Sampling, false},
+      {true, false, Tracing::Reason::NotTraceable, false},
+      {false, true, Tracing::Reason::NotTraceable, true},
+      {false, false, Tracing::Reason::NotTraceable, false},
+  };
+  for (const auto& test_case : test_cases) {
+    EXPECT_CALL(runtime_.snapshot_,
+                featureEnabled("tracing.random_sampling",
+                               An<const envoy::type::v3::FractionalPercent&>(), _))
+        .WillOnce(Return(test_case.random_sampled));
+    EXPECT_CALL(runtime_.snapshot_,
+                featureEnabled("tracing.global_enabled",
+                               An<const envoy::type::v3::FractionalPercent&>(), _))
+        .WillOnce(Return(test_case.overall_sampled));
+
+    Http::TestRequestHeaderMapImpl request_headers{
+        {"x-request-id", "125a4afb-6f55-44ba-ad80-413f09f48a28"}};
+    bool parent_sampling_allowed = !test_case.expected_allowed;
+    EXPECT_EQ(test_case.expected_reason,
+              ConnectionManagerUtility::mutateTracingRequestHeader(
+                  request_headers, runtime_, config_, &route_, &parent_sampling_allowed));
+    EXPECT_EQ(test_case.expected_allowed, parent_sampling_allowed);
+  }
+}
+
+// A request ID marked as not traceable by a previous hop does not record why, so the request is
+// evaluated again like a request that was not traced yet.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingForRequestIdMarkedNotTraceableByPreviousHop) {
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-request-id", "125a4afb-6f55-44ba-ad80-413f09f48a28"}};
+  request_id_extension_->setTraceReason(request_headers, Tracing::Reason::NotTraceable);
+  ASSERT_EQ(Tracing::Reason::NotTraceable, request_id_extension_->getTraceReason(request_headers));
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.random_sampling", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .WillOnce(Return(false));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .WillOnce(Return(true));
+  bool parent_sampling_allowed = false;
+  EXPECT_EQ(Tracing::Reason::NotTraceable,
+            ConnectionManagerUtility::mutateTracingRequestHeader(
+                request_headers, runtime_, config_, &route_, &parent_sampling_allowed));
+  EXPECT_TRUE(parent_sampling_allowed);
+}
+
+// A request with x-client-trace-id that is rejected by client sampling is an explicit rejection,
+// even if random sampling did not select it either.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingNotAllowedAfterClientSamplingRejection) {
+  EXPECT_CALL(runtime_.snapshot_, featureEnabled("tracing.client_enabled",
+                                                 An<const envoy::type::v3::FractionalPercent&>()))
+      .WillOnce(Return(false));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.random_sampling", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .WillOnce(Return(false));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .Times(0);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-request-id", "125a4afb-6f55-44ba-ad80-413f09f48a28"},
+      {"x-client-trace-id", "f4dca0a9-12c7-4307-8002-969403baf480"}};
+  bool parent_sampling_allowed = true;
+  EXPECT_EQ(Tracing::Reason::NotTraceable,
+            ConnectionManagerUtility::mutateTracingRequestHeader(
+                request_headers, runtime_, config_, &route_, &parent_sampling_allowed));
+  EXPECT_FALSE(parent_sampling_allowed);
+}
+
+// Without a usable request ID no sampling decision is computed, so parent sampling is not
+// allowed.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingNotAllowedWithoutValidRequestId) {
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .Times(0);
+  for (const auto& request_id : std::vector<std::string>{"", "not-a-uuid"}) {
+    Http::TestRequestHeaderMapImpl request_headers;
+    if (!request_id.empty()) {
+      request_headers.setRequestId(request_id);
+    }
+    bool parent_sampling_allowed = true;
+    EXPECT_EQ(Tracing::Reason::NotTraceable,
+              ConnectionManagerUtility::mutateTracingRequestHeader(
+                  request_headers, runtime_, config_, &route_, &parent_sampling_allowed));
+    EXPECT_FALSE(parent_sampling_allowed);
+  }
+}
+
+// The request ID only needs to be usable for random sampling. A request ID that is not a UUID, such
+// as 32 hex digits without hyphens, can follow its parent like a UUID.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingAllowedWithNonUuidRequestId) {
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.random_sampling", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .WillOnce(Return(false));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .WillOnce(Return(true));
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-request-id", "125a4afb6f5544baad80413f09f48a28"}};
+  ASSERT_TRUE(request_id_extension_->getInteger(request_headers).has_value());
+  bool parent_sampling_allowed = false;
+  EXPECT_EQ(Tracing::Reason::NotTraceable,
+            ConnectionManagerUtility::mutateTracingRequestHeader(
+                request_headers, runtime_, config_, &route_, &parent_sampling_allowed));
+  EXPECT_TRUE(parent_sampling_allowed);
+}
+
+// When the request ID is not used for sampling, every request is traced and overall sampling is
+// not applied, so parent sampling is not needed.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingNotAllowedWithoutRequestIdSampling) {
+  EXPECT_CALL(*request_id_extension_, useRequestIdForTraceSampling()).WillOnce(Return(false));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .Times(0);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-request-id", "125a4afb-6f55-44ba-ad80-413f09f48a28"}};
+  bool parent_sampling_allowed = true;
+  EXPECT_EQ(Tracing::Reason::Sampling,
+            ConnectionManagerUtility::mutateTracingRequestHeader(
+                request_headers, runtime_, config_, &route_, &parent_sampling_allowed));
+  EXPECT_FALSE(parent_sampling_allowed);
+}
+
+// Without the optional output, overall sampling is not evaluated for requests that were not
+// selected by any sampling check, as before.
+TEST_F(ConnectionManagerUtilityTest, OverallSamplingNotEvaluatedWithoutOutput) {
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.random_sampling", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .WillOnce(Return(false));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("tracing.global_enabled", An<const envoy::type::v3::FractionalPercent&>(), _))
+      .Times(0);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {"x-request-id", "125a4afb-6f55-44ba-ad80-413f09f48a28"}};
+  EXPECT_EQ(Tracing::Reason::NotTraceable, ConnectionManagerUtility::mutateTracingRequestHeader(
+                                               request_headers, runtime_, config_, &route_));
+}
+
+// Random and overall sampling are evaluated against the same value derived from the request ID, so
+// overall sampling stays an upper limit on all traced requests. Only requests whose value is at
+// least random_sampling and below overall_sampling may follow their parent.
+TEST_F(ConnectionManagerUtilityTest, ParentSamplingUsesSameRequestIdValueAsRandomSampling) {
+  // Evaluates the percentages like the runtime does when no override is set.
+  ON_CALL(runtime_.snapshot_,
+          featureEnabled(_, An<const envoy::type::v3::FractionalPercent&>(), An<uint64_t>()))
+      .WillByDefault([](absl::string_view, const envoy::type::v3::FractionalPercent& percent,
+                        uint64_t random_value) {
+        EXPECT_EQ(envoy::type::v3::FractionalPercent::TEN_THOUSAND, percent.denominator());
+        return random_value % 10000 < percent.numerator();
+      });
+  const auto set_sampling = [this](uint32_t random_sampling, uint32_t overall_sampling) {
+    tracing_config_.random_sampling_.set_numerator(random_sampling);
+    tracing_config_.random_sampling_.set_denominator(
+        envoy::type::v3::FractionalPercent::TEN_THOUSAND);
+    tracing_config_.overall_sampling_.set_numerator(overall_sampling);
+    tracing_config_.overall_sampling_.set_denominator(
+        envoy::type::v3::FractionalPercent::TEN_THOUSAND);
+  };
+  // The first 8 hex digits of the UUID give 500, 3000 and 7000 out of 10000.
+  struct TestCase {
+    std::string request_id;
+    Tracing::Reason expected_reason;
+    bool expected_allowed;
+  };
+
+  // random_sampling 10% and overall_sampling 50%.
+  set_sampling(1000, 5000);
+  for (const auto& test_case : std::vector<TestCase>{
+           {"000001f4-6f55-44ba-ad80-413f09f48a28", Tracing::Reason::Sampling, false},
+           {"00000bb8-6f55-44ba-ad80-413f09f48a28", Tracing::Reason::NotTraceable, true},
+           {"00001b58-6f55-44ba-ad80-413f09f48a28", Tracing::Reason::NotTraceable, false},
+       }) {
+    Http::TestRequestHeaderMapImpl request_headers{{"x-request-id", test_case.request_id}};
+    bool parent_sampling_allowed = !test_case.expected_allowed;
+    EXPECT_EQ(test_case.expected_reason,
+              ConnectionManagerUtility::mutateTracingRequestHeader(
+                  request_headers, runtime_, config_, nullptr, &parent_sampling_allowed));
+    EXPECT_EQ(test_case.expected_allowed, parent_sampling_allowed) << test_case.request_id;
+  }
+
+  // When overall_sampling is not above random_sampling, no request may follow its parent.
+  set_sampling(5000, 1000);
+  for (const auto& request_id : std::vector<std::string>{"00000bb8-6f55-44ba-ad80-413f09f48a28",
+                                                         "00001b58-6f55-44ba-ad80-413f09f48a28"}) {
+    Http::TestRequestHeaderMapImpl request_headers{{"x-request-id", request_id}};
+    bool parent_sampling_allowed = true;
+    EXPECT_EQ(Tracing::Reason::NotTraceable,
+              ConnectionManagerUtility::mutateTracingRequestHeader(
+                  request_headers, runtime_, config_, nullptr, &parent_sampling_allowed));
+    EXPECT_FALSE(parent_sampling_allowed) << request_id;
+  }
+}
+
 TEST_F(ConnectionManagerUtilityTest, SamplingWithoutRouteOverride) {
   EXPECT_CALL(
       runtime_.snapshot_,
