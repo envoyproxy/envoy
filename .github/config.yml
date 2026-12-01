@@ -80,11 +80,6 @@ checks:
     on-run:
     - mobile-ios
     - mobile-ios-tests
-  mobile-release-validation:
-    name: Mobile/Release validation
-    required: true
-    on-run:
-    - mobile-release-validation
   prechecks:
     name: Envoy/Prechecks
     on-run:
@@ -595,15 +590,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - .github/workflows/mobile-checks.yml
-    - bazel/external/quiche.BUILD
-    - mobile/.bazelrc
-    - mobile/**/*
-    - tools/code_format/check_format.py
-  mobile-release-validation:
-    paths:
-    - .bazelrc
-    - .bazelversion
-    - .github/config.yml
     - bazel/external/quiche.BUILD
     - mobile/.bazelrc
     - mobile/**/*
