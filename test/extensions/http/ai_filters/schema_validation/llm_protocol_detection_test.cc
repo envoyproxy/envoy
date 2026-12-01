@@ -84,17 +84,57 @@ TEST(DetectLlmProtocolTest, GeminiPayloadOnAnotherMethodDetectsNothing) {
 // Messages requires `max_tokens`. Token counting takes the same body without it, and for Claude
 // on Vertex AI the path names no API.
 TEST(DetectLlmProtocolTest, MessagesPayloadWithoutMaxTokensDetectsNothing) {
-  constexpr absl::string_view payload =
-      R"({"model":"m","system":"be terse","messages":[{"role":"user","content":"hi"}]})";
-  for (const absl::string_view path : {
-           "/v1/projects/p/locations/us-east5/publishers/anthropic/models/count-tokens:rawPredict",
-           "/generate",
+  for (const absl::string_view payload : {
+           R"({"model":"m","system":"be terse","messages":[{"role":"user","content":"hi"}]})",
+           R"({"anthropic_version":"vertex-2023-10-16","model":"claude-sonnet-4-5",)"
+           R"("messages":[{"role":"user","content":"hi"}]})",
        }) {
-    for (const bool anthropic_version : {false, true}) {
-      EXPECT_EQ(detect(path, payload, anthropic_version), LLMProtocol::Unspecified)
-          << path << " anthropic-version: " << anthropic_version;
+    for (const absl::string_view path : {
+             "/v1/projects/p/locations/us-east5/publishers/anthropic/models/"
+             "count-tokens:rawPredict",
+             "/generate",
+         }) {
+      for (const bool anthropic_version : {false, true}) {
+        EXPECT_EQ(detect(path, payload, anthropic_version), LLMProtocol::Unspecified)
+            << path << " " << payload << " anthropic-version: " << anthropic_version;
+      }
     }
   }
+}
+
+// Hosted providers such as Vertex AI and Bedrock carry `anthropic_version` and `anthropic_beta` in
+// the JSON body rather than in request headers.
+TEST(DetectLlmProtocolTest, AnthropicBodyVersionAndBetaMarkers) {
+  constexpr absl::string_view vertex_payload =
+      R"({"anthropic_version":"vertex-2023-10-16","stream":true,"max_tokens":4096,)"
+      R"("messages":[{"role":"user","content":"hi"}]})";
+  EXPECT_EQ(detect("/v1/projects/p/locations/us-central1/publishers/anthropic/models/"
+                   "claude-sonnet-4-5:rawPredict",
+                   vertex_payload),
+            LLMProtocol::AnthropicMessages);
+  EXPECT_EQ(detect("/v1/projects/p/locations/us-central1/publishers/anthropic/models/"
+                   "claude-sonnet-4-5:streamRawPredict",
+                   vertex_payload),
+            LLMProtocol::AnthropicMessages);
+  EXPECT_EQ(detect("/model/anthropic.claude-3-5-sonnet-20241022-v2:0/invoke",
+                   R"({"anthropic_version":"bedrock-2023-05-31","max_tokens":1024,)"
+                   R"("messages":[{"role":"user","content":"hi"}]})"),
+            LLMProtocol::AnthropicMessages);
+  EXPECT_EQ(detect("/generate", R"({"anthropic_beta":["computer-use-2024-10-22"],"max_tokens":8,)"
+                                R"("messages":[{"role":"user","content":"hi"}]})"),
+            LLMProtocol::AnthropicMessages);
+
+  // Without `messages`, a body version marker still detects nothing (e.g. legacy completions).
+  EXPECT_EQ(detect("/model/anthropic.claude-v2/invoke",
+                   R"({"anthropic_version":"bedrock-2023-05-31","prompt":"hi",)"
+                   R"("max_tokens_to_sample":8})"),
+            LLMProtocol::Unspecified);
+  // Conflicting OpenAI markers still leave detection undecided.
+  EXPECT_EQ(detect("/generate", R"({"anthropic_version":"vertex-2023-10-16","max_tokens":8,)"
+                                R"("messages":[],"response_format":{}})"),
+            LLMProtocol::Unspecified);
+  // Path suffix still takes precedence over body markers.
+  EXPECT_EQ(detect("/v1/chat/completions", vertex_payload), LLMProtocol::OpenAiChatCompletions);
 }
 
 // Anthropic clients send the header to every endpoint, so it names the provider, not the API.
@@ -127,6 +167,8 @@ TEST(DetectLlmProtocolTest, ExclusivePayloadMarkers) {
   for (const std::string body : {
            R"({"max_tokens":8,"messages":[],"system":"be terse"})",
            R"({"max_tokens":8,"messages":[],"top_k":5})",
+           R"({"max_tokens":8,"messages":[],"anthropic_version":"vertex-2023-10-16"})",
+           R"({"max_tokens":8,"messages":[],"anthropic_beta":["computer-use-2024-10-22"]})",
            R"({"max_tokens":8,"messages":[],"tools":[{"name":"t","input_schema":{}}]})",
        }) {
     EXPECT_EQ(fromPayload(body), LLMProtocol::AnthropicMessages) << body;
