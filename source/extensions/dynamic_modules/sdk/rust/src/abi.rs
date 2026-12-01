@@ -22305,13 +22305,15 @@ unsafe extern "C" {
  the bind config.
 
  Returning false fails the connection. Envoy closes it without connecting, and the connection pool
- handles it as a local origin connect failure of the host. The pool counts
- upstream_cx_connect_fail and fails every request waiting for a connection to the host. Outlier
- detection counts each of those requests against the host, as a 503 response, or as a local origin
- failure if the cluster's outlier detection sets split_external_local_origin_errors. Either way,
- failing one connection with several requests waiting can eject a healthy host. The TCP proxy is
- the exception: it does not report local connect failures to outlier detection. Active health
- checks of the host fail too.
+ handles it as a local origin connect failure of the host. Envoy only skips the connect while the
+ runtime guard envoy.reloadable_features.client_connection_skip_connect_after_local_error is on.
+ With it off, Envoy still connects to the host from a source address the kernel picks before
+ closing. The pool counts upstream_cx_connect_fail and fails every request waiting for a
+ connection to the host. Outlier detection counts each of those requests against the host, as a
+ 503 response, or as a local origin failure if the cluster's outlier detection sets
+ split_external_local_origin_errors. Either way, failing one connection with several requests
+ waiting can eject a healthy host. The TCP proxy is the exception: it does not report local
+ connect failures to outlier detection. Active health checks of the host fail too.
 
  @param config_module_ptr is the pointer to the in-module selector configuration.
  @param selector_envoy_ptr is the pointer to the Envoy selection context. It is only valid during

@@ -23,13 +23,15 @@ pub enum LocalAddressSelection {
   /// socket keeps the bind config's socket options, and for TCP and HTTP/3 its network namespace.
   Address(SocketAddr),
   /// Fail the connection. Envoy closes it without connecting, and the connection pool handles it
-  /// as a local origin connect failure of the host. It fails every request waiting for a
-  /// connection to the host, and outlier detection counts each of them against the host, as a 503
-  /// response, or as a local origin failure if the cluster's outlier detection sets
-  /// `split_external_local_origin_errors`. Either way, failing one connection with several
-  /// requests waiting can get a healthy host ejected. The TCP proxy is the exception: it does not
-  /// report local connect failures to outlier detection. Active health checks of the host fail
-  /// too.
+  /// as a local origin connect failure of the host. Envoy only skips the connect while the
+  /// runtime guard `envoy.reloadable_features.client_connection_skip_connect_after_local_error`
+  /// is on. With it off, Envoy still connects to the host from a source address the kernel picks
+  /// before closing. It fails every request waiting for a connection to the host, and outlier
+  /// detection counts each of them against the host, as a 503 response, or as a local origin
+  /// failure if the cluster's outlier detection sets `split_external_local_origin_errors`.
+  /// Either way, failing one connection with several requests waiting can get a healthy host
+  /// ejected. The TCP proxy is the exception: it does not report local connect failures to
+  /// outlier detection. Active health checks of the host fail too.
   Fail,
 }
 
