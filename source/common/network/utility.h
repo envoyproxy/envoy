@@ -23,24 +23,20 @@
 namespace Envoy {
 namespace Network {
 
-// Upstream flushes can outlive their downstream connections and listener configurations.
-// Keep process-wide drain accounting independent of stats filtering.
-class UpstreamFlushTracker {
+// Connections, UDP sessions, and forwarding can outlive their listener configurations.
+// Keep process-wide hot restart drain accounting independent of stats filtering.
+class HotRestartDrainTracker {
 public:
-  UpstreamFlushTracker() { ++pending_flushes_; }
-  ~UpstreamFlushTracker() { --pending_flushes_; }
-  UpstreamFlushTracker(const UpstreamFlushTracker&) = delete;
-  UpstreamFlushTracker& operator=(const UpstreamFlushTracker&) = delete;
+  HotRestartDrainTracker() { ++pending_work_; }
+  ~HotRestartDrainTracker() { --pending_work_; }
+  HotRestartDrainTracker(const HotRestartDrainTracker&) = delete;
+  HotRestartDrainTracker& operator=(const HotRestartDrainTracker&) = delete;
 
-  static bool hasPendingFlushes() { return pending_flushes_.load() != 0; }
-  static bool hasPendingWork() { return hasPendingFlushes(); }
+  static bool hasPendingWork() { return pending_work_.load() != 0; }
 
 private:
-  inline static std::atomic<uint64_t> pending_flushes_{0};
+  inline static std::atomic<uint64_t> pending_work_{0};
 };
-
-// UDP listeners and forwarding use the same process-wide drain accounting.
-using HotRestartDrainTracker = UpstreamFlushTracker;
 
 /**
  * A callback interface used by readFromSocket() to pass packets read from

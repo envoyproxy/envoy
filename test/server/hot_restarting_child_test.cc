@@ -178,31 +178,19 @@ TEST_F(HotRestartingChildTest, TerminatesDrainedParentAfterMergingStats) {
   hot_restarting_child_->sendParentTerminateRequest();
 }
 
-TEST_F(HotRestartingChildTest, KeepsParentWhenEarlyTerminationIsDisabled) {
+TEST_F(HotRestartingChildTest, RequiresEnabledGuardAndReadinessAcknowledgement) {
   TestScopedRuntime runtime;
-  runtime.mergeValues(
-      {{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "false"}});
-  Stats::TestUtil::TestStore store;
-  HotRestartMessage::Reply::Stats stats;
-  stats.set_ready_to_terminate(true);
-  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
-
-  hot_restarting_child_->mergeParentStats(store, stats);
-
-  EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
-  hot_restarting_child_.reset();
-}
-
-TEST_F(HotRestartingChildTest, KeepsParentWithoutReadinessAcknowledgement) {
-  TestScopedRuntime runtime;
-  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
   Stats::TestUtil::TestStore store;
   HotRestartMessage::Reply::Stats stats;
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
-
-  hot_restarting_child_->mergeParentStats(store, stats);
-
-  EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent",
+                          enabled ? "true" : "false"}});
+    stats.set_ready_to_terminate(!enabled);
+    hot_restarting_child_->mergeParentStats(store, stats);
+    EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  }
   hot_restarting_child_.reset();
 }
 
