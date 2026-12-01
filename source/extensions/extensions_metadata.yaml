@@ -2119,7 +2119,7 @@ envoy.matching.inputs.dynamic_module_data_input:
   categories:
   - envoy.matching.http.input
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
 envoy.matching.inputs.dynamic_module_string_data_input:
