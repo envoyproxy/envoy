@@ -194,6 +194,11 @@ void HeaderParser::evaluateHeaders(Http::HeaderMap& headers, const Formatter::Co
   absl::InlinedVector<PendingHeader, 4> headers_to_add, headers_to_overwrite;
   absl::InlinedVector<std::string, 4> formatted_values;
   for (const auto& [key, entry] : headers_to_add_) {
+    if ((entry->append_action_ == HeaderValueOption::ADD_IF_ABSENT && !headers.get(key).empty()) ||
+        (entry->append_action_ == HeaderValueOption::OVERWRITE_IF_EXISTS &&
+         headers.get(key).empty())) {
+      continue;
+    }
     absl::string_view value;
     PendingHeader pending{key, {}, std::nullopt};
     if (stream_info != nullptr && entry->formatter_ != nullptr) {
@@ -211,18 +216,10 @@ void HeaderParser::evaluateHeaders(Http::HeaderMap& headers, const Formatter::Co
       switch (entry->append_action_) {
         PANIC_ON_PROTO_ENUM_SENTINEL_VALUES;
       case HeaderValueOption::APPEND_IF_EXISTS_OR_ADD:
+      case HeaderValueOption::ADD_IF_ABSENT:
         headers_to_add.push_back(pending);
         break;
-      case HeaderValueOption::ADD_IF_ABSENT:
-        if (auto header_entry = headers.get(key); header_entry.empty()) {
-          headers_to_add.push_back(pending);
-        }
-        break;
       case HeaderValueOption::OVERWRITE_IF_EXISTS:
-        if (headers.get(key).empty()) {
-          break;
-        }
-        FALLTHRU;
       case HeaderValueOption::OVERWRITE_IF_EXISTS_OR_ADD:
         headers_to_overwrite.push_back(pending);
         break;

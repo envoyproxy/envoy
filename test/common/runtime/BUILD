@@ -42,7 +42,13 @@ envoy_cc_test(
     name = "runtime_impl_test",
     srcs = ["runtime_impl_test.cc"],
     data = glob(["test_data/**"]),
-    rbe_pool = {"build": "linux_x64_small"},
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/common/config:runtime_utility_lib",
         "//source/common/runtime:runtime_lib",
@@ -78,6 +84,19 @@ envoy_cc_test(
     args = [
         "--envoy_reloadable_features_test_feature_false=true",
         "--envoy_reloadable_features_test_feature_true=false",
+    ],
+    coverage = False,
+    deps = [
+        "//source/common/runtime:runtime_lib",
+    ],
+)
+
+envoy_cc_test(
+    name = "runtime_flag_for_tests_test",
+    srcs = ["runtime_flag_for_tests_test.cc"],
+    args = [
+        "--runtime-feature-override-for-tests=envoy.reloadable_features.test_feature_false",
+        "--runtime-feature-disable-for-tests=envoy.reloadable_features.test_feature_true",
     ],
     coverage = False,
     deps = [
