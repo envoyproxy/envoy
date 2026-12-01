@@ -1397,7 +1397,7 @@ envoy.matching.matchers.dynamic_modules:
   categories:
   - envoy.matching.input_matchers
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
 envoy.matching.matchers.uri_template:
