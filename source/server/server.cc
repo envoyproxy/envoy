@@ -246,7 +246,7 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot, store.globalTags());
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 

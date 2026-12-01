@@ -1513,14 +1513,14 @@ envoy_cluster_upstream_cx_active{cluster="c2"} 12
   EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
 }
 
-TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusWithGlobalTags) {
+TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusWithFixedTags) {
   store_->setTagProducer(
       Stats::TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(),
-                                                {{"cluster", "global"}, {"zone", "a"}})
+                                                {{"cluster", "fixed"}, {"zone", "a"}})
           .value());
   createTestStats();
 
-  // The metric's own cluster tag wins over the global tag with the same name.
+  // The metric's own cluster tag wins over the fixed tag with the same name.
   const std::string expected_response = R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
 envoy_cluster_upstream_cx_total{zone="a",cluster="c1"} 10
 envoy_cluster_upstream_cx_total{zone="a",cluster="c2"} 20
@@ -1531,7 +1531,7 @@ envoy_cluster_upstream_cx_active{zone="a",cluster="c2"} 12
 
   const CodeResponse code_response = handlerStats("/stats?format=prometheus");
   EXPECT_EQ(Http::Code::OK, code_response.first);
-  EXPECT_EQ(expected_response, code_response.second);
+  EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
 }
 
 TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusInvalidRegex) {

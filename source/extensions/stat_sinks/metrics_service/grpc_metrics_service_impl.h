@@ -105,27 +105,27 @@ public:
                         histogram_emit_mode == HistogramEmitMode::HISTOGRAM),
         predicate_(predicate) {}
 
-  // The global_tags are added as labels to every metric, unless the metric has its own tag with
+  // The fixed_tags are added as labels to every metric, unless the metric has its own tag with
   // the same name.
-  MetricsPtr flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags = {}) const;
+  MetricsPtr flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags = {}) const;
 
 private:
   void flushCounter(io::prometheus::client::MetricFamily& metrics_family,
                     const Stats::MetricSnapshot::CounterSnapshot& counter_snapshot,
-                    int64_t snapshot_time_ms, Stats::TagSpan global_tags) const;
+                    int64_t snapshot_time_ms, Stats::TagSpan fixed_tags) const;
   void flushGauge(io::prometheus::client::MetricFamily& metrics_family, const Stats::Gauge& gauge,
-                  int64_t snapshot_time_ms, Stats::TagSpan global_tags) const;
+                  int64_t snapshot_time_ms, Stats::TagSpan fixed_tags) const;
   void flushHistogram(io::prometheus::client::MetricFamily& metrics_family,
                       const Stats::ParentHistogram& envoy_histogram, int64_t snapshot_time_ms,
-                      Stats::TagSpan global_tags) const;
+                      Stats::TagSpan fixed_tags) const;
   void flushSummary(io::prometheus::client::MetricFamily& metrics_family,
                     const Stats::ParentHistogram& envoy_histogram, int64_t snapshot_time_ms,
-                    Stats::TagSpan global_tags) const;
+                    Stats::TagSpan fixed_tags) const;
 
   io::prometheus::client::Metric*
   populateMetricsFamily(io::prometheus::client::MetricFamily& metrics_family,
                         io::prometheus::client::MetricType type, int64_t snapshot_time_ms,
-                        const Stats::Metric& metric, Stats::TagSpan global_tags) const;
+                        const Stats::Metric& metric, Stats::TagSpan fixed_tags) const;
 
   const bool report_counters_as_deltas_;
   const bool emit_labels_;
@@ -152,8 +152,8 @@ public:
       : flusher_(std::move(flusher)), grpc_metrics_streamer_(std::move(grpc_metrics_streamer)) {}
 
   // MetricsService::Sink
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override {
-    grpc_metrics_streamer_->send(flusher_.flush(snapshot, global_tags));
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override {
+    grpc_metrics_streamer_->send(flusher_.flush(snapshot, fixed_tags));
   }
   void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 

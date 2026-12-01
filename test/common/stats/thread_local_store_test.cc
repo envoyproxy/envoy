@@ -38,7 +38,6 @@ using testing::_;
 using testing::ElementsAre;
 using testing::HasSubstr;
 using testing::InSequence;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Ref;
 using testing::Return;
@@ -1551,14 +1550,14 @@ TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsFixedValue) {
   StatNameTagVector tags{{pool.add("a"), pool.add("b")}};
   store_->extractAndAppendTags(pool.add("c1"), pool, tags);
 
-  // Fixed values are global tags of the store, not extracted into each stat.
+  // Fixed values are fixed tags of the store, not extracted into each stat.
   ASSERT_EQ(1, tags.size());
   EXPECT_EQ("a", symbol_table_.toString(tags[0].first));
   EXPECT_EQ("b", symbol_table_.toString(tags[0].second));
-  EXPECT_THAT(store_->globalTags(), ElementsAre(Tag{"foo", "bar"}));
+  EXPECT_THAT(store_->fixedTags(), ElementsAre(Tag{"foo", "bar"}));
 }
 
-TEST_F(StatsThreadLocalStoreTest, GlobalTagsAreNotStoredInStats) {
+TEST_F(StatsThreadLocalStoreTest, FixedTagsAreNotStoredInStats) {
   store_->initializeThreading(main_thread_dispatcher_, tls_);
   store_->setTagProducer(TagProducerImpl::createTagProducer(
                              envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
@@ -1572,10 +1571,10 @@ TEST_F(StatsThreadLocalStoreTest, GlobalTagsAreNotStoredInStats) {
   Counter& with_tags = scope_.counterFromStatNameWithTags(pool.add("c2"), explicit_tags);
   EXPECT_THAT(with_tags.tags(), ElementsAre(Tag{"k", "v"}));
 
-  EXPECT_THAT(store_->globalTags(), ElementsAre(Tag{"cli_tag", "cli_value"}));
+  EXPECT_THAT(store_->fixedTags(), ElementsAre(Tag{"cli_tag", "cli_value"}));
 }
 
-TEST_F(StatsThreadLocalStoreTest, GlobalTagsDeliveredWithHistogramSample) {
+TEST_F(StatsThreadLocalStoreTest, FixedTagsDeliveredWithHistogramSample) {
   store_->initializeThreading(main_thread_dispatcher_, tls_);
   store_->setTagProducer(TagProducerImpl::createTagProducer(
                              envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
@@ -1583,21 +1582,21 @@ TEST_F(StatsThreadLocalStoreTest, GlobalTagsDeliveredWithHistogramSample) {
 
   Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 7, _))
-      .WillOnce(Invoke([](const Histogram&, uint64_t, TagSpan global_tags) {
-        EXPECT_THAT(global_tags, ElementsAre(Tag{"cli_tag", "cli_value"}));
-      }));
+      .WillOnce([](const Histogram&, uint64_t, TagSpan fixed_tags) {
+        EXPECT_THAT(fixed_tags, ElementsAre(Tag{"cli_tag", "cli_value"}));
+      });
   h1.recordValue(7);
 }
 
-TEST_F(StatsThreadLocalStoreTest, GlobalTagsReplacedWithTagProducer) {
+TEST_F(StatsThreadLocalStoreTest, FixedTagsReplacedWithTagProducer) {
   store_->setTagProducer(TagProducerImpl::createTagProducer(
                              envoy::config::metrics::v3::StatsConfig(), {{"a", "1"}, {"b", "2"}})
                              .value());
-  EXPECT_EQ(2, store_->globalTags().size());
+  EXPECT_EQ(2, store_->fixedTags().size());
 
   store_->setTagProducer(
       TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(), {}).value());
-  EXPECT_TRUE(store_->globalTags().empty());
+  EXPECT_TRUE(store_->fixedTags().empty());
 }
 
 TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsRegexValueNoMatch) {

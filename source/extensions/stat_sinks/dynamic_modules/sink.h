@@ -18,9 +18,9 @@ public:
   explicit DynamicModuleStatsSink(DynamicModuleStatsSinkConfigSharedPtr config);
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override;
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override;
   void onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
-                           Stats::TagSpan global_tags) override;
+                           Stats::TagSpan fixed_tags) override;
 
 private:
   DynamicModuleStatsSinkConfigSharedPtr config_;

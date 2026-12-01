@@ -783,7 +783,7 @@ void ThreadLocalStoreImpl::deliverHistogramToSinks(const Histogram& histogram, u
   }
 
   for (Sink& sink : timer_sinks_) {
-    sink.onHistogramComplete(histogram, value, globalTags());
+    sink.onHistogramComplete(histogram, value, fixedTags());
   }
 }
 

@@ -50,18 +50,18 @@ class DynamicModuleStatsSinkRetainedSnapshot;
  * linear.
  */
 struct DynamicModuleStatsSinkFlushContext {
-  DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags)
-      : snapshot_(snapshot), global_tags_(global_tags) {}
-  DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags,
+  DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags)
+      : snapshot_(snapshot), fixed_tags_(fixed_tags) {}
+  DynamicModuleStatsSinkFlushContext(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags,
                                      const DynamicModuleStatsSinkFrozenValues& frozen,
                                      DynamicModuleStatsSinkRetainedSnapshot& owner)
-      : snapshot_(snapshot), global_tags_(global_tags), frozen_(&frozen), owner_(&owner) {}
+      : snapshot_(snapshot), fixed_tags_(fixed_tags), frozen_(&frozen), owner_(&owner) {}
 
   Stats::MetricSnapshot& snapshot_;
   // Tags that apply to every metric. They are reported before each metric's own tags. For the
-  // flush hook's handle they borrow the store's global tags for the duration of the hook; for a
+  // flush hook's handle they borrow the store's fixed tags for the duration of the hook; for a
   // retained snapshot they borrow the snapshot's own copy.
-  Stats::TagSpan global_tags_;
+  Stats::TagSpan fixed_tags_;
   // Set only for a retained snapshot.
   const DynamicModuleStatsSinkFrozenValues* frozen_ = nullptr;
   DynamicModuleStatsSinkRetainedSnapshot* owner_ = nullptr;
@@ -71,9 +71,9 @@ struct DynamicModuleStatsSinkFlushContext {
   // O(T) for a full read. The StatNames borrow the metric, which the snapshot keeps alive.
   const Stats::Metric* cached_metric_ = nullptr;
   std::vector<Stats::StatNameTag> cached_tags_;
-  // The global tags whose names the cached metric does not already use. They are reported before
-  // cached_tags_. The pointers borrow global_tags_.
-  std::vector<const Stats::Tag*> cached_global_tags_;
+  // The fixed tags whose names the cached metric does not already use. They are reported before
+  // cached_tags_. The pointers borrow fixed_tags_.
+  std::vector<const Stats::Tag*> cached_fixed_tags_;
 };
 
 /**
@@ -134,11 +134,11 @@ private:
   const std::vector<Stats::PrimitiveCounterSnapshot> host_counters_;
   const std::vector<Stats::PrimitiveGaugeSnapshot> host_gauges_;
   const SystemTime snapshot_time_;
-  // A copy of the source's global tags, since the store's span is only valid during the flush. It
+  // A copy of the source's fixed tags, since the store's span is only valid during the flush. It
   // is declared before context_, which borrows it.
-  const Stats::TagVector global_tags_;
+  const Stats::TagVector fixed_tags_;
   DynamicModuleStatsSinkFrozenValues frozen_;
-  DynamicModuleStatsSinkFlushContext context_{*this, global_tags_, frozen_, *this};
+  DynamicModuleStatsSinkFlushContext context_{*this, fixed_tags_, frozen_, *this};
 };
 
 } // namespace DynamicModules

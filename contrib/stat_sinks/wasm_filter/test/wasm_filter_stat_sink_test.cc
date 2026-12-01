@@ -896,10 +896,10 @@ TEST_F(GetMetricTagsTest, GetCounterTags) {
   EXPECT_EQ(tag_count, 1);
 }
 
-TEST_F(GetMetricTagsTest, StoreGlobalTagsPrependedToCounterTags) {
-  // The counter's own envoy.cluster_name tag takes precedence over the global tag.
-  const Stats::TagVector store_global_tags{{"envoy.cluster_name", "global"}, {"zone", "a"}};
-  ctx_.store_global_tags = store_global_tags;
+TEST_F(GetMetricTagsTest, FixedTagsPrependedToCounterTags) {
+  // The counter's own envoy.cluster_name tag takes precedence over the fixed tag.
+  const Stats::TagVector fixed_tags{{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  ctx_.fixed_tags = fixed_tags;
   std::string wire;
   appendU32(wire, 1);
   appendU32(wire, 0);
@@ -1246,15 +1246,15 @@ TEST_F(ProcessFilterDecisionsTest, NoDecisionsNoEnrichments_Passthrough) {
   processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
 }
 
-TEST_F(ProcessFilterDecisionsTest, StoreGlobalTagsPassedToInnerSink) {
+TEST_F(ProcessFilterDecisionsTest, FixedTagsPassedToInnerSink) {
   StatsFilterContext ctx;
   Stats::TagVector global_tags;
-  const Stats::TagVector store_global_tags{{"zone", "a"}};
+  const Stats::TagVector fixed_tags{{"zone", "a"}};
 
   EXPECT_CALL(inner_sink_,
               flush(testing::Ref(snapshot_), testing::ElementsAre(Stats::Tag{"zone", "a"})));
   processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_,
-                                 store_global_tags);
+                                 fixed_tags);
 }
 
 TEST_F(ProcessFilterDecisionsTest, GlobalTagsOnly_KeepAllAndEnrich) {

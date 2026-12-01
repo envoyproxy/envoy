@@ -204,11 +204,11 @@ public:
                                     StatNameTagVector& stat_tags) PURE;
 
   /**
-   * Returns the configured global tags (which don't depend on the name of the stat). These are
+   * Returns the configured fixed tags (which don't depend on the name of the stat). These are
    * not stored in the individual metrics; exporters add them to every metric they emit. The
-   * returned span stays valid until the tag producer is replaced.
+   * returned reference stays valid until the tag producer is replaced.
    */
-  virtual TagSpan globalTags() const PURE;
+  virtual const TagVector& fixedTags() const PURE;
 };
 
 using StorePtr = std::unique_ptr<Store>;

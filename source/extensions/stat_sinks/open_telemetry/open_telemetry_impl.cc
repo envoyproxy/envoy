@@ -502,19 +502,19 @@ uint32_t addTagAttributes(const Stats::TagVector& tags,
 template <class StatType>
 OtlpMetricsFlusherImpl::DataPointAttributes OtlpMetricsFlusherImpl::getCombinedAttributes(
     const StatType& stat, const ConversionAction* conversion_action, ResourceRegistry& resources,
-    Stats::TagSpan global_tags) const {
+    Stats::TagSpan fixed_tags) const {
   MetricAggregator::AttributesVector attrs;
   uint32_t resource_index = ResourceRegistry::SinkResourceIndex;
   const ConversionAction::ResourceConversion* resource_conversion =
       conversion_action != nullptr ? conversion_action->resourceConversion() : nullptr;
   if (resource_conversion != nullptr) {
-    // The global tags act as tags of every stat, so they can also set resource attributes.
+    // The fixed tags act as tags of every stat, so they can also set resource attributes.
     Stats::TagVector own_tags = stat.tags();
     Stats::TagVector tags;
-    tags.reserve(global_tags.size() + own_tags.size());
-    for (const Stats::Tag& global_tag : global_tags) {
-      if (!Stats::hasTag(own_tags, global_tag.name_)) {
-        tags.push_back(global_tag);
+    tags.reserve(fixed_tags.size() + own_tags.size());
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(own_tags, fixed_tag.name_)) {
+        tags.push_back(fixed_tag);
       }
     }
     tags.insert(tags.end(), std::make_move_iterator(own_tags.begin()),
@@ -523,11 +523,11 @@ OtlpMetricsFlusherImpl::DataPointAttributes OtlpMetricsFlusherImpl::getCombinedA
                                       attrs, resources);
   } else if (config_->emitTagsAsAttributes()) {
     Stats::TagVector tags = stat.tags();
-    attrs.reserve(global_tags.size() + tags.size());
-    // Skip the global tags the metric overrides with its own tag.
-    for (const Stats::Tag& global_tag : global_tags) {
-      if (!Stats::hasTag(tags, global_tag.name_)) {
-        attrs.emplace_back(global_tag.name_, global_tag.value_);
+    attrs.reserve(fixed_tags.size() + tags.size());
+    // Skip the fixed tags the metric overrides with its own tag.
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(tags, fixed_tag.name_)) {
+        attrs.emplace_back(fixed_tag.name_, fixed_tag.value_);
       }
     }
     for (auto& tag : tags) {
@@ -549,7 +549,7 @@ OtlpMetricsFlusherImpl::DataPointAttributes OtlpMetricsFlusherImpl::getCombinedA
 template <typename SinkType>
 void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
                                          ResourceRegistry& resources, SinkType& sink,
-                                         Stats::TagSpan global_tags) const {
+                                         Stats::TagSpan fixed_tags) const {
   // Process Gauges
   for (const auto& gauge : snapshot.gauges()) {
     const auto& g = gauge.get();
@@ -559,7 +559,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
         continue;
       }
       auto [attributes, resource_index] =
-          getCombinedAttributes(g, metric_config.conversion_action, resources, global_tags);
+          getCombinedAttributes(g, metric_config.conversion_action, resources, fixed_tags);
       sink.addGauge(getMetricName(g, metric_config.conversion_action), g.value(),
                     std::move(attributes), resource_index);
     }
@@ -570,7 +570,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
       continue;
     }
     auto [attributes, resource_index] =
-        getCombinedAttributes(gauge, metric_config.conversion_action, resources, global_tags);
+        getCombinedAttributes(gauge, metric_config.conversion_action, resources, fixed_tags);
     sink.addGauge(getMetricName(gauge, metric_config.conversion_action), gauge.value(),
                   std::move(attributes), resource_index);
   }
@@ -586,7 +586,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
       }
       const uint64_t counter_value = report_counters_as_deltas ? counter.delta_ : c.value();
       auto [attributes, resource_index] =
-          getCombinedAttributes(c, metric_config.conversion_action, resources, global_tags);
+          getCombinedAttributes(c, metric_config.conversion_action, resources, fixed_tags);
       sink.addCounter(getMetricName(c, metric_config.conversion_action), counter_value,
                       std::move(attributes), resource_index);
     }
@@ -598,7 +598,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
     }
     const uint64_t counter_value = report_counters_as_deltas ? counter.delta() : counter.value();
     auto [attributes, resource_index] =
-        getCombinedAttributes(counter, metric_config.conversion_action, resources, global_tags);
+        getCombinedAttributes(counter, metric_config.conversion_action, resources, fixed_tags);
     sink.addCounter(getMetricName(counter, metric_config.conversion_action), counter_value,
                     std::move(attributes), resource_index);
   }
@@ -615,7 +615,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
       const Stats::HistogramStatistics& histogram_stats =
           report_histograms_as_deltas ? h.intervalStatistics() : h.cumulativeStatistics();
       auto [attributes, resource_index] =
-          getCombinedAttributes(h, metric_config.conversion_action, resources, global_tags);
+          getCombinedAttributes(h, metric_config.conversion_action, resources, fixed_tags);
       sink.addHistogram(getMetricName(h, metric_config.conversion_action), histogram_stats,
                         std::move(attributes), resource_index);
     }
@@ -624,7 +624,7 @@ void OtlpMetricsFlusherImpl::sinkMetrics(Stats::MetricSnapshot& snapshot,
 
 void OtlpMetricsFlusherImpl::flush(
     Stats::MetricSnapshot& snapshot, int64_t delta_start_time_ns, int64_t cumulative_start_time_ns,
-    Stats::TagSpan global_tags,
+    Stats::TagSpan fixed_tags,
     absl::AnyInvocable<void(MetricsExportRequestPtr)> send_callback) const {
 
   const int64_t snapshot_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -638,13 +638,13 @@ void OtlpMetricsFlusherImpl::flush(
                            config_->enableMetricAggregation());
 
   if (!config_->enableMetricAggregation()) {
-    sinkMetrics(snapshot, resources, streamer, global_tags);
+    sinkMetrics(snapshot, resources, streamer, fixed_tags);
     streamer.send();
     return;
   }
 
   MetricAggregator aggregator(counter_temporality_, histogram_temporality_);
-  sinkMetrics(snapshot, resources, aggregator, global_tags);
+  sinkMetrics(snapshot, resources, aggregator, fixed_tags);
   streamer.addAggregationResults(aggregator.releaseResults());
   streamer.send();
 }

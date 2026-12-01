@@ -104,11 +104,11 @@ void writeStr(char* out, size_t& pos, const std::string& s) {
 }
 
 // Returns the serialized size of a metric's tags as written by writeTags().
-size_t tagsSize(Stats::TagSpan global_tags, const Stats::TagVector& tags) {
+size_t tagsSize(Stats::TagSpan fixed_tags, const Stats::TagVector& tags) {
   size_t size = kU32;
-  for (const Stats::Tag& global_tag : global_tags) {
-    if (!Stats::hasTag(tags, global_tag.name_)) {
-      size += kU32 + global_tag.name_.size() + kU32 + global_tag.value_.size();
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    if (!Stats::hasTag(tags, fixed_tag.name_)) {
+      size += kU32 + fixed_tag.name_.size() + kU32 + fixed_tag.value_.size();
     }
   }
   for (const Stats::Tag& tag : tags) {
@@ -117,20 +117,20 @@ size_t tagsSize(Stats::TagSpan global_tags, const Stats::TagVector& tags) {
   return size;
 }
 
-// Writes [tag_count: u32] followed by [name_len][name][value_len][value] for each tag. The global
+// Writes [tag_count: u32] followed by [name_len][name][value_len][value] for each tag. The fixed
 // tags the metric does not override come first, followed by the metric's own tags.
-void writeTags(char* out, size_t& pos, Stats::TagSpan global_tags, const Stats::TagVector& tags) {
+void writeTags(char* out, size_t& pos, Stats::TagSpan fixed_tags, const Stats::TagVector& tags) {
   uint32_t tag_count = static_cast<uint32_t>(tags.size());
-  for (const Stats::Tag& global_tag : global_tags) {
-    if (!Stats::hasTag(tags, global_tag.name_)) {
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    if (!Stats::hasTag(tags, fixed_tag.name_)) {
       ++tag_count;
     }
   }
   writeU32(out, pos, tag_count);
-  for (const Stats::Tag& global_tag : global_tags) {
-    if (!Stats::hasTag(tags, global_tag.name_)) {
-      writeStr(out, pos, global_tag.name_);
-      writeStr(out, pos, global_tag.value_);
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    if (!Stats::hasTag(tags, fixed_tag.name_)) {
+      writeStr(out, pos, fixed_tag.name_);
+      writeStr(out, pos, fixed_tag.value_);
     }
   }
   for (const Stats::Tag& tag : tags) {
@@ -380,9 +380,9 @@ RegisterForeignFunction registerStatsFilterGetMetricTags(
         return WasmResult::BadArgument;
       }
 
-      auto* out = static_cast<char*>(alloc_result(tagsSize(ctx->store_global_tags, tags)));
+      auto* out = static_cast<char*>(alloc_result(tagsSize(ctx->fixed_tags, tags)));
       size_t pos = 0;
-      writeTags(out, pos, ctx->store_global_tags, tags);
+      writeTags(out, pos, ctx->fixed_tags, tags);
 
       return WasmResult::Ok;
     });
@@ -429,11 +429,11 @@ RegisterForeignFunction registerStatsFilterGetAllMetricTags(
         histogram_tags.push_back(h.get().tags());
       }
 
-      const Stats::TagSpan global_tags = ctx->store_global_tags;
-      auto blockSize = [global_tags](const std::vector<Stats::TagVector>& tag_groups) -> size_t {
+      const Stats::TagSpan fixed_tags = ctx->fixed_tags;
+      auto blockSize = [fixed_tags](const std::vector<Stats::TagVector>& tag_groups) -> size_t {
         size_t sz = kU32;
         for (const auto& tags : tag_groups) {
-          sz += tagsSize(global_tags, tags);
+          sz += tagsSize(fixed_tags, tags);
         }
         return sz;
       };
@@ -445,7 +445,7 @@ RegisterForeignFunction registerStatsFilterGetAllMetricTags(
       auto writeBlock = [&](const std::vector<Stats::TagVector>& tag_groups) {
         writeU32(out, pos, static_cast<uint32_t>(tag_groups.size()));
         for (const auto& tags : tag_groups) {
-          writeTags(out, pos, global_tags, tags);
+          writeTags(out, pos, fixed_tags, tags);
         }
       };
 
@@ -517,7 +517,7 @@ void buildBufferToSnapshotMaps(Stats::MetricSnapshot& snapshot, StatsFilterConte
 
 void processFilterDecisionsAndFlush(Stats::MetricSnapshot& snapshot, StatsFilterContext& context,
                                     Stats::TagVector& global_tags, Stats::SymbolTable& symbol_table,
-                                    Stats::Sink& inner_sink, Stats::TagSpan store_global_tags) {
+                                    Stats::Sink& inner_sink, Stats::TagSpan fixed_tags) {
   auto translateIndices = [](absl::flat_hash_set<uint32_t>& indices,
                              const std::vector<uint32_t>& mapping) {
     absl::flat_hash_set<uint32_t> translated;
@@ -548,7 +548,7 @@ void processFilterDecisionsAndFlush(Stats::MetricSnapshot& snapshot, StatsFilter
                          !context.synthetic_counters.empty() || !context.synthetic_gauges.empty();
 
   if (!context.emit_called && !has_enrichments) {
-    inner_sink.flush(snapshot, store_global_tags);
+    inner_sink.flush(snapshot, fixed_tags);
     return;
   }
 
@@ -577,7 +577,7 @@ void processFilterDecisionsAndFlush(Stats::MetricSnapshot& snapshot, StatsFilter
   }
 
   EnrichedMetricSnapshot enriched(snapshot, context, global_tags, symbol_table);
-  inner_sink.flush(enriched, store_global_tags);
+  inner_sink.flush(enriched, fixed_tags);
 }
 
 // ---------------------------------------------------------------------------
@@ -689,18 +689,18 @@ WasmFilterStatsSink::WasmFilterStatsSink(Common::Wasm::PluginConfigPtr plugin_co
     : plugin_config_(std::move(plugin_config)), inner_sink_(std::move(inner_sink)),
       symbol_table_(symbol_table), global_tags_(std::move(initial_global_tags)) {}
 
-void WasmFilterStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan store_global_tags) {
+void WasmFilterStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) {
   context_.clear();
   context_.snapshot = &snapshot;
 
   Common::Wasm::Wasm* wasm = plugin_config_->wasm();
   if (wasm == nullptr) {
-    inner_sink_->flush(snapshot, store_global_tags);
+    inner_sink_->flush(snapshot, fixed_tags);
     return;
   }
 
   // The span is only valid for this call, so it is cleared once the plugin has run.
-  context_.store_global_tags = store_global_tags;
+  context_.fixed_tags = fixed_tags;
   buildBufferToSnapshotMaps(snapshot, context_);
 
   setActiveContext(&context_);
@@ -710,10 +710,10 @@ void WasmFilterStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan 
 
   setActiveContext(nullptr);
   setGlobalTags(nullptr);
-  context_.store_global_tags = {};
+  context_.fixed_tags = {};
 
   processFilterDecisionsAndFlush(snapshot, context_, global_tags_, symbol_table_, *inner_sink_,
-                                 store_global_tags);
+                                 fixed_tags);
 }
 
 } // namespace WasmFilter

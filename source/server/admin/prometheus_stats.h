@@ -1,11 +1,13 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "envoy/buffer/buffer.h"
 #include "envoy/stats/custom_stat_namespaces.h"
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/stats.h"
+#include "envoy/stats/tag.h"
 
 #include "source/server/admin/stats_params.h"
 
@@ -34,8 +36,10 @@ public:
 
     HistogramType histogramType() const { return histogram_type_; }
 
-    // The global tags must outlive the output generation.
-    void setGlobalTags(Stats::TagSpan global_tags) { global_tags_ = global_tags; }
+    // Sets the tags added to every metric unless the metric has its own tag with the same name.
+    // Their names are sanitized once here, keeping the first of the tags whose sanitized names
+    // collide.
+    void setFixedTags(Stats::TagSpan fixed_tags);
 
     // Return the prometheus output for a group of Counters.
     virtual void generateOutput(Buffer::Instance& output,
@@ -68,21 +72,20 @@ public:
                                 const std::string& prefixed_tag_extracted_name) const PURE;
 
   protected:
-    // Returns the global tags whose sanitized names are not already used by the metric, followed
-    // by the given metric tags. Names are compared after sanitization because that is how they are
-    // emitted, e.g. a global tag "a.b" collides with a metric tag "a_b".
-    Stats::TagVector withGlobalTags(Stats::TagVector&& tags) const;
+    // The fixed tags with sanitized names. Names are compared after sanitization because that is
+    // how they are emitted, e.g. a fixed tag "a.b" is overridden by a metric tag "a_b".
+    Stats::TagSpan sanitizedFixedTags() const { return sanitized_fixed_tags_; }
 
   private:
     HistogramType histogram_type_;
-    Stats::TagSpan global_tags_;
+    std::vector<Stats::Tag> sanitized_fixed_tags_;
   };
 
   /**
    * Extracts counters and gauges and relevant tags, appending them to
    * the response buffer after sanitizing the metric / label names.
    * Detects based on request headers whether to emit text or protobuf format.
-   * The global_tags are added to every emitted metric unless the metric has its own tag with the
+   * The fixed_tags are added to every emitted metric unless the metric has its own tag with the
    * same name.
    * @return uint64_t total number of metric types inserted in response.
    */
@@ -95,7 +98,7 @@ public:
                                     Http::ResponseHeaderMap& response_headers,
                                     Buffer::Instance& response, const StatsParams& params,
                                     const Stats::CustomStatNamespaces& custom_namespaces,
-                                    Stats::TagSpan global_tags = {});
+                                    Stats::TagSpan fixed_tags = {});
 
   static uint64_t
   statsAsPrometheusText(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -105,7 +108,7 @@ public:
                         const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
                         const StatsParams& params,
                         const Stats::CustomStatNamespaces& custom_namespaces,
-                        Stats::TagSpan global_tags = {});
+                        Stats::TagSpan fixed_tags = {});
 
   static uint64_t statsAsPrometheusProtobuf(
       const std::vector<Stats::CounterSharedPtr>& counters,
@@ -114,7 +117,7 @@ public:
       const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
       const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
       Buffer::Instance& response, const StatsParams& params,
-      const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan global_tags = {});
+      const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags = {});
 
   static uint64_t
   generateWithOutputFormat(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -124,13 +127,15 @@ public:
                            const Upstream::ClusterManager& cluster_manager,
                            Buffer::Instance& response, const StatsParams& params,
                            const Stats::CustomStatNamespaces& custom_namespaces,
-                           OutputFormat& output_format, Stats::TagSpan global_tags = {});
+                           OutputFormat& output_format, Stats::TagSpan fixed_tags = {});
 
   /**
    * Format the given tags, returning a string as a comma-separated list
-   * of <tag_name>="<tag_value>" pairs.
+   * of <tag_name>="<tag_value>" pairs. The sanitized_fixed_tags, whose names must already be
+   * sanitized, come first, except those the given tags override.
    */
-  static std::string formattedTags(std::vector<Stats::Tag>&& tags);
+  static std::string formattedTags(std::vector<Stats::Tag>&& tags,
+                                   Stats::TagSpan sanitized_fixed_tags = {});
 
   /**
    * Validate the given params, returning an error on invalid arguments

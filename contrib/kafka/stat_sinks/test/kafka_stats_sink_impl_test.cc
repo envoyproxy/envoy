@@ -142,16 +142,16 @@ TEST_F(JsonFlusherTest, TagsEmitted) {
   EXPECT_NE(messages[0].find("\"region\":\"us-east\""), std::string::npos);
 }
 
-TEST_F(JsonFlusherTest, GlobalTagsEmitted) {
+TEST_F(JsonFlusherTest, FixedTagsEmitted) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  // The metric's own env tag takes precedence over the global tag with the same name.
-  auto messages = flusher_.flush(snapshot_, 0, {{"env", "global"}, {"zone", "a"}});
+  // The metric's own env tag takes precedence over the fixed tag with the same name.
+  auto messages = flusher_.flush(snapshot_, 0, {{"env", "fixed"}, {"zone", "a"}});
   ASSERT_EQ(1, messages.size());
 
   EXPECT_NE(messages[0].find("\"env\":\"prod\""), std::string::npos);
-  EXPECT_EQ(messages[0].find("\"env\":\"global\""), std::string::npos);
+  EXPECT_EQ(messages[0].find("\"env\":\"fixed\""), std::string::npos);
   EXPECT_NE(messages[0].find("\"zone\":\"a\""), std::string::npos);
 }
 
@@ -304,11 +304,11 @@ TEST_F(ProtobufFlusherTest, LabelsEmitted) {
   EXPECT_TRUE(found_region);
 }
 
-TEST_F(ProtobufFlusherTest, GlobalLabelsEmitted) {
+TEST_F(ProtobufFlusherTest, FixedLabelsEmitted) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0, {{"region", "global"}, {"zone", "a"}});
+  auto messages = flusher_.flush(snapshot_, 0, {{"region", "fixed"}, {"zone", "a"}});
   auto msg = parseMessage(messages[0]);
 
   const auto& counter_metric = msg.envoy_metrics(0).metric(0);

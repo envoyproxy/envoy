@@ -50,7 +50,7 @@ public:
   HystrixSink(Server::Configuration::ServerFactoryContext& server, uint64_t num_buckets);
   Http::Code handlerHystrixEventStream(Http::ResponseHeaderMap& response_headers, Buffer::Instance&,
                                        Server::AdminStream& admin_stream);
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override;
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override;
   void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {};
 
   /**

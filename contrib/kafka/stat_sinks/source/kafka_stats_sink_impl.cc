@@ -15,11 +15,11 @@ namespace Kafka {
 
 std::vector<std::string> KafkaMetricsFlusher::flush(Stats::MetricSnapshot& snapshot,
                                                     uint32_t batch_size,
-                                                    Stats::TagSpan global_tags) const {
+                                                    Stats::TagSpan fixed_tags) const {
   if (format_ == SerializationFormat::Protobuf) {
-    return flushProtobuf(snapshot, batch_size, global_tags);
+    return flushProtobuf(snapshot, batch_size, fixed_tags);
   }
-  return flushJson(snapshot, batch_size, global_tags);
+  return flushJson(snapshot, batch_size, fixed_tags);
 }
 
 // --- JSON serialization ---
@@ -27,20 +27,20 @@ std::vector<std::string> KafkaMetricsFlusher::flush(Stats::MetricSnapshot& snaps
 void KafkaMetricsFlusher::addMetricCommonFields(Json::StringStreamer::Map& map,
                                                 const Stats::Metric& metric,
                                                 int64_t snapshot_time_ms,
-                                                Stats::TagSpan global_tags) const {
+                                                Stats::TagSpan fixed_tags) const {
   if (emit_tags_as_labels_) {
     map.addKey("name");
     map.addString(metric.tagExtractedName());
 
     const Stats::TagVector tags = metric.tags();
-    if (!tags.empty() || !global_tags.empty()) {
+    if (!tags.empty() || !fixed_tags.empty()) {
       map.addKey("tags");
       auto tags_map = map.addMap();
-      // The global tags come first, skipping those the metric overrides with its own tag.
-      for (const Stats::Tag& global_tag : global_tags) {
-        if (!Stats::hasTag(tags, global_tag.name_)) {
-          tags_map->addKey(global_tag.name_);
-          tags_map->addString(global_tag.value_);
+      // The fixed tags come first, skipping those the metric overrides with its own tag.
+      for (const Stats::Tag& fixed_tag : fixed_tags) {
+        if (!Stats::hasTag(tags, fixed_tag.name_)) {
+          tags_map->addKey(fixed_tag.name_);
+          tags_map->addString(fixed_tag.value_);
         }
       }
       for (const auto& tag : tags) {
@@ -87,7 +87,7 @@ struct JsonBatch {
 
 std::vector<std::string> KafkaMetricsFlusher::flushJson(Stats::MetricSnapshot& snapshot,
                                                         uint32_t batch_size,
-                                                        Stats::TagSpan global_tags) const {
+                                                        Stats::TagSpan fixed_tags) const {
   std::vector<std::string> messages;
   int64_t snapshot_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  snapshot.snapshotTime().time_since_epoch())
@@ -109,7 +109,7 @@ std::vector<std::string> KafkaMetricsFlusher::flushJson(Stats::MetricSnapshot& s
       auto entry = batch->metrics_array->addMap();
       entry->addKey("type");
       entry->addString("counter");
-      addMetricCommonFields(*entry, counter.counter_.get(), snapshot_time_ms, global_tags);
+      addMetricCommonFields(*entry, counter.counter_.get(), snapshot_time_ms, fixed_tags);
       if (report_counters_as_deltas_) {
         entry->addKey("value");
         entry->addNumber(counter.delta_);
@@ -130,7 +130,7 @@ std::vector<std::string> KafkaMetricsFlusher::flushJson(Stats::MetricSnapshot& s
       auto entry = batch->metrics_array->addMap();
       entry->addKey("type");
       entry->addString("gauge");
-      addMetricCommonFields(*entry, gauge.get(), snapshot_time_ms, global_tags);
+      addMetricCommonFields(*entry, gauge.get(), snapshot_time_ms, fixed_tags);
       entry->addKey("value");
       entry->addNumber(gauge.get().value());
       entry.reset();
@@ -145,7 +145,7 @@ std::vector<std::string> KafkaMetricsFlusher::flushJson(Stats::MetricSnapshot& s
       auto entry = batch->metrics_array->addMap();
       entry->addKey("type");
       entry->addString("histogram");
-      addMetricCommonFields(*entry, histogram.get(), snapshot_time_ms, global_tags);
+      addMetricCommonFields(*entry, histogram.get(), snapshot_time_ms, fixed_tags);
 
       entry->addKey("sample_count");
       entry->addNumber(hist_stats.sampleCount());
@@ -195,7 +195,7 @@ void KafkaMetricsFlusher::populateMetricsFamily(io::prometheus::client::MetricFa
                                                 io::prometheus::client::MetricType type,
                                                 int64_t snapshot_time_ms,
                                                 const Stats::Metric& metric,
-                                                Stats::TagSpan global_tags) const {
+                                                Stats::TagSpan fixed_tags) const {
   family.set_type(type);
   auto* prometheus_metric = family.add_metric();
   prometheus_metric->set_timestamp_ms(snapshot_time_ms);
@@ -203,12 +203,12 @@ void KafkaMetricsFlusher::populateMetricsFamily(io::prometheus::client::MetricFa
   if (emit_tags_as_labels_) {
     family.set_name(metric.tagExtractedName());
     Stats::TagVector tags = metric.tags();
-    // The global tags come first, skipping those the metric overrides with its own tag.
-    for (const Stats::Tag& global_tag : global_tags) {
-      if (!Stats::hasTag(tags, global_tag.name_)) {
+    // The fixed tags come first, skipping those the metric overrides with its own tag.
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(tags, fixed_tag.name_)) {
         auto* label = prometheus_metric->add_label();
-        label->set_name(global_tag.name_);
-        label->set_value(global_tag.value_);
+        label->set_name(fixed_tag.name_);
+        label->set_value(fixed_tag.value_);
       }
     }
     for (auto& tag : tags) {
@@ -223,7 +223,7 @@ void KafkaMetricsFlusher::populateMetricsFamily(io::prometheus::client::MetricFa
 
 std::vector<std::string> KafkaMetricsFlusher::flushProtobuf(Stats::MetricSnapshot& snapshot,
                                                             uint32_t batch_size,
-                                                            Stats::TagSpan global_tags) const {
+                                                            Stats::TagSpan fixed_tags) const {
   std::vector<std::string> messages;
   int64_t snapshot_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  snapshot.snapshotTime().time_since_epoch())
@@ -244,7 +244,7 @@ std::vector<std::string> KafkaMetricsFlusher::flushProtobuf(Stats::MetricSnapsho
     if (counter.counter_.get().used()) {
       auto* family = current_message.add_envoy_metrics();
       populateMetricsFamily(*family, io::prometheus::client::MetricType::COUNTER, snapshot_time_ms,
-                            counter.counter_.get(), global_tags);
+                            counter.counter_.get(), fixed_tags);
       auto* counter_metric = family->mutable_metric(0)->mutable_counter();
       if (report_counters_as_deltas_) {
         counter_metric->set_value(counter.delta_);
@@ -260,7 +260,7 @@ std::vector<std::string> KafkaMetricsFlusher::flushProtobuf(Stats::MetricSnapsho
     if (gauge.get().used()) {
       auto* family = current_message.add_envoy_metrics();
       populateMetricsFamily(*family, io::prometheus::client::MetricType::GAUGE, snapshot_time_ms,
-                            gauge.get(), global_tags);
+                            gauge.get(), fixed_tags);
       family->mutable_metric(0)->mutable_gauge()->set_value(gauge.get().value());
       metric_count++;
       maybe_flush_batch();
@@ -271,7 +271,7 @@ std::vector<std::string> KafkaMetricsFlusher::flushProtobuf(Stats::MetricSnapsho
     if (histogram.get().used()) {
       auto* family = current_message.add_envoy_metrics();
       populateMetricsFamily(*family, io::prometheus::client::MetricType::HISTOGRAM,
-                            snapshot_time_ms, histogram.get(), global_tags);
+                            snapshot_time_ms, histogram.get(), fixed_tags);
       const Stats::HistogramStatistics& hist_stats = histogram.get().intervalStatistics();
       auto* proto_hist = family->mutable_metric(0)->mutable_histogram();
       proto_hist->set_sample_count(hist_stats.sampleCount());
@@ -307,8 +307,8 @@ KafkaStatsSink::~KafkaStatsSink() {
   }
 }
 
-void KafkaStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) {
-  auto messages = flusher_.flush(snapshot, batch_size_, global_tags);
+void KafkaStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) {
+  auto messages = flusher_.flush(snapshot, batch_size_, fixed_tags);
   for (const auto& message : messages) {
     produce(message);
   }

@@ -57,9 +57,9 @@ struct StatsFilterContext {
   // Non-owning pointer to the snapshot currently being flushed.
   Stats::MetricSnapshot* snapshot{};
 
-  // The store's global tags for the current flush. They are not stored in the metrics, so they are
+  // The store's fixed tags for the current flush. They are not stored in the metrics, so they are
   // added to the tags reported to the plugin.
-  Stats::TagSpan store_global_tags;
+  Stats::TagSpan fixed_tags;
 
   // Maps buffer-order index → snapshot-order index. Built before calling into
   // WASM because onStatsUpdate only serializes used() metrics, but
@@ -79,7 +79,7 @@ struct StatsFilterContext {
     counter_buffer_to_snapshot.clear();
     gauge_buffer_to_snapshot.clear();
     snapshot = nullptr;
-    store_global_tags = {};
+    fixed_tags = {};
   }
 };
 
@@ -99,11 +99,11 @@ void setGlobalTags(Stats::TagVector* tags);
 void buildBufferToSnapshotMaps(Stats::MetricSnapshot& snapshot, StatsFilterContext& ctx);
 
 // Translates WASM filter decisions from buffer-order indices to snapshot-order
-// indices, applies enrichment, and flushes to the inner sink. The store_global_tags are passed
+// indices, applies enrichment, and flushes to the inner sink. The fixed_tags are passed
 // through to the inner sink unchanged.
 void processFilterDecisionsAndFlush(Stats::MetricSnapshot& snapshot, StatsFilterContext& context,
                                     Stats::TagVector& global_tags, Stats::SymbolTable& symbol_table,
-                                    Stats::Sink& inner_sink, Stats::TagSpan store_global_tags = {});
+                                    Stats::Sink& inner_sink, Stats::TagSpan fixed_tags = {});
 
 // Wraps an existing MetricSnapshot, applying:
 //   - Filtering by kept indices
@@ -162,11 +162,11 @@ public:
   WasmFilterStatsSink(Common::Wasm::PluginConfigPtr plugin_config, Stats::SinkPtr inner_sink,
                       Stats::SymbolTable& symbol_table, Stats::TagVector initial_global_tags = {});
 
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override;
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override;
 
   void onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
-                           Stats::TagSpan global_tags) override {
-    inner_sink_->onHistogramComplete(histogram, value, global_tags);
+                           Stats::TagSpan fixed_tags) override {
+    inner_sink_->onHistogramComplete(histogram, value, fixed_tags);
   }
 
   Stats::TagVector& globalTags() { return global_tags_; }

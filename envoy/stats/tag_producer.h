@@ -32,7 +32,7 @@ public:
 
   /**
    * @return the fixed tags (from the CLI and from stats_tags with a fixed_value). These are not
-   * produced by produceTags(); the store exposes them as global tags that exporters add to every
+   * produced by produceTags(); the store exposes them as fixed tags that exporters add to every
    * metric.
    */
   virtual const TagVector& fixedTags() const PURE;

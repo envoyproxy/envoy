@@ -28,23 +28,23 @@ public:
       : report_counters_as_deltas_(report_counters_as_deltas),
         emit_tags_as_labels_(emit_tags_as_labels), format_(format) {}
 
-  // The global_tags are added to the tags of every metric, unless the metric has its own tag with
+  // The fixed_tags are added to the tags of every metric, unless the metric has its own tag with
   // the same name.
   std::vector<std::string> flush(Stats::MetricSnapshot& snapshot, uint32_t batch_size,
-                                 Stats::TagSpan global_tags = {}) const;
+                                 Stats::TagSpan fixed_tags = {}) const;
 
 private:
   std::vector<std::string> flushJson(Stats::MetricSnapshot& snapshot, uint32_t batch_size,
-                                     Stats::TagSpan global_tags) const;
+                                     Stats::TagSpan fixed_tags) const;
   std::vector<std::string> flushProtobuf(Stats::MetricSnapshot& snapshot, uint32_t batch_size,
-                                         Stats::TagSpan global_tags) const;
+                                         Stats::TagSpan fixed_tags) const;
 
   void addMetricCommonFields(Json::StringStreamer::Map& map, const Stats::Metric& metric,
-                             int64_t snapshot_time_ms, Stats::TagSpan global_tags) const;
+                             int64_t snapshot_time_ms, Stats::TagSpan fixed_tags) const;
 
   void populateMetricsFamily(io::prometheus::client::MetricFamily& family,
                              io::prometheus::client::MetricType type, int64_t snapshot_time_ms,
-                             const Stats::Metric& metric, Stats::TagSpan global_tags) const;
+                             const Stats::Metric& metric, Stats::TagSpan fixed_tags) const;
 
   const bool report_counters_as_deltas_{};
   const bool emit_tags_as_labels_{};
@@ -58,7 +58,7 @@ public:
 
   ~KafkaStatsSink() override;
 
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override;
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override;
   void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 
 private:

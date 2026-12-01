@@ -641,11 +641,11 @@ envoy_invalid_tag_values{tag1="\\",tag2="\n",tag3="\"",text_value="test"} 0
   EXPECT_EQ(expected_output, response.toString());
 }
 
-TEST_F(PrometheusStatsFormatterTest, OutputWithGlobalTags) {
+TEST_F(PrometheusStatsFormatterTest, OutputWithFixedTags) {
   Stats::CustomStatNamespacesImpl custom_namespaces;
 
   addCounter("cluster.upstream_cx_total_count", {{makeStat("cluster"), makeStat("c1")}});
-  // The metric's own tag takes precedence over the global tag with the same name.
+  // The metric's own tag takes precedence over the fixed tag with the same name.
   addGauge("cluster.upstream_cx_total", {{makeStat("region"), makeStat("own-region")}});
   addTextReadout("control_plane.identifier", "CP-1", {});
   HistogramWrapper h1_interval;
@@ -693,20 +693,25 @@ envoy_cluster_endpoint_c1{region="us-east",zone="a",envoy_cluster_name="cluster1
   EXPECT_EQ(expected_output, response.toString());
 }
 
-TEST_F(PrometheusStatsFormatterTest, OutputWithGlobalTagsSanitizedNameCollision) {
+TEST_F(PrometheusStatsFormatterTest, OutputWithFixedTagsSanitizedNameCollision) {
   Stats::CustomStatNamespacesImpl custom_namespaces;
 
   addCounter("cluster.upstream_cx_total_count", {{makeStat("a_b"), makeStat("own")}});
+  addTextReadout("control_plane.identifier", "CP-1", {});
 
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces, {{"a.b", "global"}, {"c-d", "first"}, {"c.d", "second"}});
-  EXPECT_EQ(1UL, size);
+      StatsParams(), custom_namespaces,
+      {{"a.b", "fixed"}, {"c-d", "first"}, {"c.d", "second"}, {"text_value", "fixed"}});
+  EXPECT_EQ(2UL, size);
 
-  // Global "a.b" collides with the own "a_b" label, and "c.d" with the earlier global "c-d".
+  // Fixed "a.b" collides with the own "a_b" label, "c.d" with the earlier fixed "c-d", and the
+  // fixed "text_value" with the text readout's value.
   const std::string expected_output = R"EOF(# TYPE envoy_cluster_upstream_cx_total_count counter
-envoy_cluster_upstream_cx_total_count{c_d="first",a_b="own"} 0
+envoy_cluster_upstream_cx_total_count{c_d="first",text_value="fixed",a_b="own"} 0
+# TYPE envoy_control_plane_identifier gauge
+envoy_control_plane_identifier{a_b="fixed",c_d="first",text_value="CP-1"} 0
 )EOF";
 
   EXPECT_EQ(expected_output, response.toString());
@@ -1463,7 +1468,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithMultipleTags) {
   EXPECT_EQ(42, metric.counter().value());
 }
 
-TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithGlobalTags) {
+TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithFixedTags) {
   Stats::CustomStatNamespacesImpl custom_namespaces;
 
   addCounter("cluster.upstream_cx_total_count", {{makeStat("region"), makeStat("own-region")}});
@@ -1475,7 +1480,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithGlobalTags) {
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
       response, StatsParams(), custom_namespaces,
-      {{"region", "us-east"}, {"zone", "a"}, {"a.b", "global"}});
+      {{"region", "us-east"}, {"zone", "a"}, {"a.b", "fixed"}});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(2, families.size());
@@ -1485,18 +1490,18 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithGlobalTags) {
     metrics[family.name()] = family.metric(0);
   }
 
-  // The own region tag wins over the global one.
+  // The own region tag wins over the fixed one.
   const auto& counter = metrics["envoy_cluster_upstream_cx_total_count"];
   ASSERT_EQ(3, counter.label_size());
   EXPECT_EQ("zone", counter.label(0).name());
   EXPECT_EQ("a", counter.label(0).value());
   EXPECT_EQ("a_b", counter.label(1).name());
-  EXPECT_EQ("global", counter.label(1).value());
+  EXPECT_EQ("fixed", counter.label(1).value());
   EXPECT_EQ("region", counter.label(2).name());
   EXPECT_EQ("own-region", counter.label(2).value());
   EXPECT_EQ(7, counter.counter().value());
 
-  // The own a_b tag wins over the global a.b tag after sanitization.
+  // The own a_b tag wins over the fixed a.b tag after sanitization.
   const auto& gauge = metrics["envoy_cluster_upstream_cx_total"];
   ASSERT_EQ(3, gauge.label_size());
   EXPECT_EQ("region", gauge.label(0).name());
@@ -3296,7 +3301,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputUnordered) {
     addCounter("cluster.upstream_cx_connect_fail", tags);
     addGauge("cluster.upstream_cx_active", tags);
   }
-  addClusterEndpoints("cluster1", 2, {{"a.tag-name", "a.tag-value"}});
+  addClusterEndpoints("cluster1", 2);
 
   Buffer::OwnedImpl sorted_response;
   PrometheusStatsFormatter::statsAsPrometheusText(counters_, gauges_, histograms_, textReadouts_,

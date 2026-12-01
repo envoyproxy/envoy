@@ -28,7 +28,7 @@ TagProducerImpl::TagProducerImpl(const envoy::config::metrics::v3::StatsConfig& 
   reserveResources(config);
   creation_status = addDefaultExtractors(config);
 
-  // Fixed tags are not extracted into every stat. They are kept as global tags of the store and
+  // Fixed tags are not extracted into every stat. They are kept as fixed tags of the store and
   // added by the exporters (sinks and admin endpoints) to every metric they emit. The first fixed
   // tag of a given name wins, so a repeated CLI tag is dropped and a CLI tag takes precedence over
   // a bootstrap fixed tag with the same name.

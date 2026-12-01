@@ -223,7 +223,7 @@ TEST_F(TagProducerTest, OverrideWithFixedValueReplacesDefaultTag) {
   auto producer = TagProducerImpl::createTagProducer(stats_config_, {}).value();
   TagVector tags;
   producer->produceTags(kClusterStatName, tags);
-  // The fixed value is exported as a global tag, and the default extractor is skipped.
+  // The fixed value is exported as a fixed tag of the store, and the default extractor is skipped.
   EXPECT_EQ(findTag(tags, tag_name_values_.CLUSTER_NAME), std::nullopt);
   EXPECT_THAT(producer->fixedTags(),
               testing::ElementsAre(Tag{tag_name_values_.CLUSTER_NAME, "fixed-cluster"}));

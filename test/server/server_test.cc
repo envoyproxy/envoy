@@ -136,7 +136,7 @@ TEST(ServerInstanceUtil, flushHelper) {
   InstanceUtil::flushMetricsToSinks(sinks, mock_store, cm, time_system);
 }
 
-TEST(ServerInstanceUtil, FlushPassesGlobalTagsToSinks) {
+TEST(ServerInstanceUtil, FlushPassesFixedTagsToSinks) {
   NiceMock<Upstream::MockClusterManager> cm;
   Stats::SymbolTableImpl symbol_table;
   Stats::Allocator alloc(symbol_table);
@@ -149,8 +149,8 @@ TEST(ServerInstanceUtil, FlushPassesGlobalTagsToSinks) {
   std::list<Stats::SinkPtr> sinks;
   Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
   sinks.emplace_back(sink);
-  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot&, Stats::TagSpan global_tags) {
-    EXPECT_THAT(global_tags, ElementsAre(Stats::Tag{"cli_tag", "cli_value"}));
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot&, Stats::TagSpan fixed_tags) {
+    EXPECT_THAT(fixed_tags, ElementsAre(Stats::Tag{"cli_tag", "cli_value"}));
   });
   InstanceUtil::flushMetricsToSinks(sinks, store, cm, time_system);
   store.shutdownThreading();

@@ -77,9 +77,9 @@ public:
   }
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override;
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override;
   void onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
-                           Stats::TagSpan global_tags) override;
+                           Stats::TagSpan fixed_tags) override;
 
   bool getUseTagForTest() { return use_tag_; }
   uint64_t getBufferSizeForTest() { return buffer_size_; }
@@ -108,9 +108,9 @@ private:
 
   template <class StatType, typename ValueType>
   const std::string buildMessage(const StatType& metric, ValueType value, const std::string& type,
-                                 Stats::TagSpan global_tags) const;
+                                 Stats::TagSpan fixed_tags) const;
   template <class StatType> const std::string getName(const StatType& metric) const;
-  const std::string buildTagStr(Stats::TagSpan metric_tags, Stats::TagSpan global_tags) const;
+  const std::string buildTagStr(Stats::TagSpan metric_tags, Stats::TagSpan fixed_tags) const;
 
   const ThreadLocal::SlotSharedPtr tls_;
   const Network::Address::InstanceConstSharedPtr server_address_;
@@ -139,9 +139,9 @@ public:
          const bool scale_histogram_units = false);
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) override;
+  void flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) override;
   void onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
-                           Stats::TagSpan global_tags) override;
+                           Stats::TagSpan fixed_tags) override;
 
   const std::string& getPrefix() { return prefix_; }
   bool getScaleHistogramUnitsForTest() { return scale_histogram_units_; }

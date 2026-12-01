@@ -531,16 +531,16 @@ TEST(UdpStatsdSinkWithTagsTest, CheckActualStats) {
   tls_.shutdownThread();
 }
 
-TEST(UdpStatsdSinkWithTagsTest, GlobalTags) {
+TEST(UdpStatsdSinkWithTagsTest, FixedTags) {
   NiceMock<Stats::MockMetricSnapshot> snapshot;
   auto writer_ptr = std::make_shared<NiceMock<MockWriter>>();
   writer_ptr->delegateBufferFake();
   NiceMock<ThreadLocal::MockInstance> tls_;
   UdpStatsdSink sink(tls_, writer_ptr, true, getDefaultPrefix(), 1024);
 
-  const Stats::TagVector global_tags{{"key1", "global1"}, {"zone", "a"}};
+  const Stats::TagVector fixed_tags{{"key1", "fixed1"}, {"zone", "a"}};
 
-  // The metric's own key1 tag takes precedence over the global key1 tag.
+  // The metric's own key1 tag takes precedence over the fixed key1 tag.
   NiceMock<Stats::MockCounter> counter;
   counter.name_ = "test_counter";
   counter.used_ = true;
@@ -555,31 +555,31 @@ TEST(UdpStatsdSinkWithTagsTest, GlobalTags) {
   host_counter_snap.setTagExtractedName("test_host_counter");
   snapshot.host_counters_.push_back(host_counter_snap);
 
-  sink.flush(snapshot, global_tags);
+  sink.flush(snapshot, fixed_tags);
   ASSERT_EQ(writer_ptr->buffer_writes.size(), 1);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter:1|c|#zone:a,key1:value1\n"
-                                             "envoy.test_host_counter:3|c|#key1:global1,zone:a");
+                                             "envoy.test_host_counter:3|c|#key1:fixed1,zone:a");
 
   NiceMock<Stats::MockHistogram> timer;
   timer.name_ = "test_timer";
-  EXPECT_CALL(*writer_ptr, write("envoy.test_timer:5|ms|#key1:global1,zone:a"));
-  sink.onHistogramComplete(timer, 5, global_tags);
+  EXPECT_CALL(*writer_ptr, write("envoy.test_timer:5|ms|#key1:fixed1,zone:a"));
+  sink.onHistogramComplete(timer, 5, fixed_tags);
 
   tls_.shutdownThread();
 }
 
-TEST(UdpStatsdSinkTest, GlobalTagsIgnoredWithoutTagSupport) {
+TEST(UdpStatsdSinkTest, FixedTagsIgnoredWithoutTagSupport) {
   NiceMock<Stats::MockMetricSnapshot> snapshot;
   auto writer_ptr = std::make_shared<NiceMock<MockWriter>>();
   NiceMock<ThreadLocal::MockInstance> tls_;
   UdpStatsdSink sink(tls_, writer_ptr, false);
 
-  const Stats::TagVector global_tags{{"zone", "a"}};
+  const Stats::TagVector fixed_tags{{"zone", "a"}};
 
   NiceMock<Stats::MockHistogram> timer;
   timer.name_ = "test_timer";
   EXPECT_CALL(*writer_ptr, write("envoy.test_timer:5|ms"));
-  sink.onHistogramComplete(timer, 5, global_tags);
+  sink.onHistogramComplete(timer, 5, fixed_tags);
 
   tls_.shutdownThread();
 }

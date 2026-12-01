@@ -15,13 +15,13 @@ namespace DynamicModules {
 DynamicModuleStatsSink::DynamicModuleStatsSink(DynamicModuleStatsSinkConfigSharedPtr config)
     : config_(std::move(config)) {}
 
-void DynamicModuleStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan global_tags) {
+void DynamicModuleStatsSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) {
   ASSERT(config_->on_flush_ != nullptr);
-  DynamicModuleStatsSinkFlushContext context(snapshot, global_tags);
+  DynamicModuleStatsSinkFlushContext context(snapshot, fixed_tags);
   config_->on_flush_(config_->in_module_config_, &context);
 }
 
-// The histogram sample hook only reports the flat stat name, so the global tags are not used.
+// The histogram sample hook only reports the flat stat name, so the fixed tags are not used.
 void DynamicModuleStatsSink::onHistogramComplete(const Stats::Histogram& histogram, uint64_t value,
                                                  Stats::TagSpan) {
   // The config members are written once during config creation on the main thread

@@ -121,7 +121,7 @@ public:
 
   void extractAndAppendTags(StatName, StatNamePool&, StatNameTagVector&) override {}
   void extractAndAppendTags(absl::string_view, StatNamePool&, StatNameTagVector&) override {}
-  TagSpan globalTags() const override { return {}; }
+  const TagVector& fixedTags() const override { CONSTRUCT_ON_FIRST_USE(TagVector); }
 
 protected:
   /**

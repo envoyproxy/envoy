@@ -44,8 +44,8 @@ public:
   envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshotHandle() { return &context_; }
 
   NiceMock<Stats::MockMetricSnapshot> snapshot_;
-  Stats::TagVector global_tags_;
-  DynamicModuleStatsSinkFlushContext context_{snapshot_, global_tags_};
+  Stats::TagVector fixed_tags_;
+  DynamicModuleStatsSinkFlushContext context_{snapshot_, fixed_tags_};
 
   NiceMock<Stats::MockCounter> c0_, c1_, c2_;
   NiceMock<Stats::MockGauge> g0_, g1_;
@@ -354,9 +354,9 @@ TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagExtractedNameAndTags) {
   }
 }
 
-TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagsIncludeGlobalTags) {
-  global_tags_ = {{"envoy.cluster_name", "global"}, {"zone", "a"}};
-  context_.global_tags_ = global_tags_;
+TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagsIncludeFixedTags) {
+  fixed_tags_ = {{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  context_.fixed_tags_ = fixed_tags_;
   c0_.name_ = "cluster.foo.rq_total";
   c0_.setTags({{"envoy.cluster_name", "foo"}});
   snapshot_.counters_.push_back({/*delta=*/1, c0_});
@@ -366,7 +366,7 @@ TEST_F(DynamicModuleStatsSinkAbiTest, GetCounterTagsIncludeGlobalTags) {
       snapshotHandle(), 0, &tag_count));
   EXPECT_EQ(2u, tag_count);
 
-  // The counter's own envoy.cluster_name tag wins over the global tag with the same name.
+  // The counter's own envoy.cluster_name tag wins over the fixed tag with the same name.
   struct Expected {
     const char* name;
     const char* value;
@@ -940,21 +940,21 @@ public:
   NiceMock<Stats::MockParentHistogram> h1_;
 };
 
-TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleKeepsGlobalTags) {
-  global_tags_ = {{"envoy.cluster_name", "global"}, {"zone", "a"}};
-  context_.global_tags_ = global_tags_;
+TEST_F(DynamicModuleStatsSinkRetainAbiTest, RetainedHandleKeepsFixedTags) {
+  fixed_tags_ = {{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  context_.fixed_tags_ = fixed_tags_;
   populateSnapshot();
 
   auto* retained = envoy_dynamic_module_callback_stat_sink_snapshot_retain(snapshotHandle());
   ASSERT_NE(nullptr, retained);
-  // The store's global tags are only valid during the flush, so the retained handle has its copy.
-  global_tags_ = {{"other", "x"}};
-  context_.global_tags_ = {};
+  // The store's fixed tags are only valid during the flush, so the retained handle has its copy.
+  fixed_tags_ = {{"other", "x"}};
+  context_.fixed_tags_ = {};
   advanceLiveStats();
 
   size_t tag_count = 0;
   EXPECT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(retained, 0,
-                                                                                    &tag_count));
+                                                                                     &tag_count));
   EXPECT_EQ(2u, tag_count);
   const std::vector<Stats::Tag> expected{{"zone", "a"}, {"envoy.cluster_name", "foo"}};
   for (size_t i = 0; i < expected.size(); i++) {

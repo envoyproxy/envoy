@@ -298,15 +298,15 @@ TEST_F(MetricsServiceSinkTest, ReportMetricsWithTags) {
   sink.flush(snapshot_, {});
 }
 
-TEST_F(MetricsServiceSinkTest, ReportMetricsWithGlobalTags) {
+TEST_F(MetricsServiceSinkTest, ReportMetricsWithFixedTags) {
   addCounterToSnapshot("full-counter-name", 1, 100);
   counter_storage_.back()->setTagExtractedName("tag-counter-name");
-  // The metric's own tag takes precedence over the global tag with the same name.
+  // The metric's own tag takes precedence over the fixed tag with the same name.
   counter_storage_.back()->setTags({{"a", "b"}});
   addHistogramToSnapshot("full-histogram-name");
   histogram_storage_.back()->setTagExtractedName("tag-histogram-name");
 
-  const Stats::TagVector global_tags{{"a", "global"}, {"zone", "z1"}};
+  const Stats::TagVector fixed_tags{{"a", "fixed"}, {"zone", "z1"}};
 
   MetricsServiceSink<envoy::service::metrics::v3::StreamMetricsMessage,
                      envoy::service::metrics::v3::StreamMetricsResponse>
@@ -325,10 +325,10 @@ TEST_F(MetricsServiceSinkTest, ReportMetricsWithGlobalTags) {
     const auto& histogram_labels = (*metrics)[1].metric(0).label();
     ASSERT_EQ(2, histogram_labels.size());
     EXPECT_EQ("a", histogram_labels[0].name());
-    EXPECT_EQ("global", histogram_labels[0].value());
+    EXPECT_EQ("fixed", histogram_labels[0].value());
     EXPECT_EQ("zone", histogram_labels[1].name());
   });
-  sink.flush(snapshot_, global_tags);
+  sink.flush(snapshot_, fixed_tags);
 }
 
 TEST_F(MetricsServiceSinkTest, FlushPredicate) {

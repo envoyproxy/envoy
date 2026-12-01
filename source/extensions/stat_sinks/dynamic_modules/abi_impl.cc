@@ -76,7 +76,7 @@ bool getTagExtractedName(const MetricRefs& metrics, size_t index, char* name_buf
 }
 
 // Fills the flush context tag cache for the metric if it is not already cached. The metric's tags
-// are the global tags whose names it does not already use, followed by its own tags. A module reads
+// are the fixed tags whose names it does not already use, followed by its own tags. A module reads
 // a metric's tags in order, so caching the last metric collapses the repeated per-index tag walks
 // from O(T^2) to O(T) for a full read. Returns the total number of tags.
 size_t cacheTags(DynamicModuleStatsSinkFlushContext& context, const Envoy::Stats::Metric& metric) {
@@ -85,29 +85,29 @@ size_t cacheTags(DynamicModuleStatsSinkFlushContext& context, const Envoy::Stats
     // to a partial tag list.
     context.cached_metric_ = nullptr;
     context.cached_tags_.clear();
-    context.cached_global_tags_.clear();
+    context.cached_fixed_tags_.clear();
     metric.iterateTagStatNames(
         [&context](Envoy::Stats::StatName name, Envoy::Stats::StatName value) {
           context.cached_tags_.emplace_back(name, value);
           return true;
         });
-    if (!context.global_tags_.empty()) {
-      // The own tag names are only decoded when there are global tags to deduplicate against.
+    if (!context.fixed_tags_.empty()) {
+      // The own tag names are only decoded when there are fixed tags to deduplicate against.
       const Envoy::Stats::SymbolTable& symbol_table = metric.constSymbolTable();
       std::vector<std::string> own_names;
       own_names.reserve(context.cached_tags_.size());
       for (const auto& tag : context.cached_tags_) {
         own_names.push_back(symbol_table.toString(tag.first));
       }
-      for (const Envoy::Stats::Tag& global_tag : context.global_tags_) {
-        if (std::find(own_names.begin(), own_names.end(), global_tag.name_) == own_names.end()) {
-          context.cached_global_tags_.push_back(&global_tag);
+      for (const Envoy::Stats::Tag& fixed_tag : context.fixed_tags_) {
+        if (std::find(own_names.begin(), own_names.end(), fixed_tag.name_) == own_names.end()) {
+          context.cached_fixed_tags_.push_back(&fixed_tag);
         }
       }
     }
     context.cached_metric_ = &metric;
   }
-  return context.cached_tags_.size() + context.cached_global_tags_.size();
+  return context.cached_tags_.size() + context.cached_fixed_tags_.size();
 }
 
 // Copies a string into a module buffer with the same truncation contract as serializeToBuffer:
@@ -147,14 +147,14 @@ bool getTag(DynamicModuleStatsSinkFlushContext& context, const MetricRefs& metri
   if (tag_index >= cacheTags(context, *metric)) {
     return false;
   }
-  const size_t num_global_tags = context.cached_global_tags_.size();
-  if (tag_index < num_global_tags) {
-    const Envoy::Stats::Tag& global_tag = *context.cached_global_tags_[tag_index];
-    *name_size = copyToBuffer(global_tag.name_, name_buffer, name_buffer_capacity);
-    *value_size = copyToBuffer(global_tag.value_, value_buffer, value_buffer_capacity);
+  const size_t num_fixed_tags = context.cached_fixed_tags_.size();
+  if (tag_index < num_fixed_tags) {
+    const Envoy::Stats::Tag& fixed_tag = *context.cached_fixed_tags_[tag_index];
+    *name_size = copyToBuffer(fixed_tag.name_, name_buffer, name_buffer_capacity);
+    *value_size = copyToBuffer(fixed_tag.value_, value_buffer, value_buffer_capacity);
     return true;
   }
-  const Envoy::Stats::StatNameTag& tag = context.cached_tags_[tag_index - num_global_tags];
+  const Envoy::Stats::StatNameTag& tag = context.cached_tags_[tag_index - num_fixed_tags];
   const Envoy::Stats::SymbolTable& symbol_table = metric->constSymbolTable();
   *name_size = symbol_table.serializeToBuffer(tag.first, name_buffer, name_buffer_capacity);
   *value_size = symbol_table.serializeToBuffer(tag.second, value_buffer, value_buffer_capacity);
@@ -210,7 +210,7 @@ namespace DynamicModules {
 DynamicModuleStatsSinkRetainedSnapshot::DynamicModuleStatsSinkRetainedSnapshot(
     DynamicModuleStatsSinkFlushContext& source)
     : snapshot_time_(source.snapshot_.snapshotTime()),
-      global_tags_(source.global_tags_.begin(), source.global_tags_.end()) {
+      fixed_tags_(source.fixed_tags_.begin(), source.fixed_tags_.end()) {
   // The flush hook's handle reads live stats, and its histogram statistics are only stable on the
   // main thread. A retained source only exposes its frozen values and stats it already references,
   // so adding references to them is a lock-free increment from a count of at least one, which is
