@@ -48,7 +48,7 @@ absl::Status RouteActionValidationVisitor::performDataInputValidation(
   }
 
   return absl::InvalidArgumentError(
-      fmt::format("Route table can only match on request headers, saw {}", type_url));
+      fmt::format("Route table cannot match on unsupported data input, saw {}", type_url));
 }
 
 } // namespace Router

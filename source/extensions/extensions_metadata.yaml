@@ -2111,7 +2111,7 @@ envoy.matching.inputs.query_params:
 envoy.matching.inputs.request_path:
   categories:
   - envoy.matching.http.input
-  security_posture: robust_to_untrusted_downstream
+  security_posture: robust_to_untrusted_downstream_and_upstream
   status: stable
   type_urls:
   - envoy.type.matcher.v3.HttpRequestPathMatchInput

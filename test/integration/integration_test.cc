@@ -950,6 +950,92 @@ TEST_P(IntegrationTest, PrefixMatchTreeRouting) {
   codec_client_->close();
 }
 
+// Verifies routing via the match tree API using HttpRequestPathMatchInput and
+// HttpRequestQueryParamMatchInput.
+TEST_P(IntegrationTest, PathAndQueryParamMatchTreeRouting) {
+  const std::string vhost_yaml = R"EOF(
+    name: vhost
+    domains: ["matcher.com"]
+    matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.request_path
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+            ignore_case: true
+            ensure_trailing_slash: true
+        prefix_match_map:
+          map:
+            "/api/":
+              matcher:
+                matcher_list:
+                  matchers:
+                  - predicate:
+                      single_predicate:
+                        input:
+                          name: query_params
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
+                            query_param: "version"
+                        value_match:
+                          exact: "2"
+                    on_match:
+                      action:
+                        name: route
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.config.route.v3.Route
+                          match:
+                            prefix: /
+                          route:
+                            cluster: cluster_0
+  )EOF";
+
+  envoy::config::route::v3::VirtualHost virtual_host;
+  TestUtility::loadFromYaml(vhost_yaml, virtual_host);
+
+  config_helper_.addVirtualHost(virtual_host);
+  autonomous_upstream_ = true;
+
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  // Case-insensitive segment prefix '/API' with matching query param routes to cluster_0.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/API?version=2&other=1"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("200"));
+  }
+
+  // Non-segment-boundary '/apix' does not match '/api/'.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/apix?version=2"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("404"));
+  }
+
+  // Mismatched query param returns 404.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/api/items?version=1"},
+                                           {":scheme", "http"},
+                                           {":authority", "matcher.com"}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), HttpStatusIs("404"));
+  }
+
+  codec_client_->close();
+}
+
 // This is a regression for https://github.com/envoyproxy/envoy/issues/2715 and validates that a
 // pending request is not sent on a connection that has been half-closed.
 TEST_P(IntegrationTest, UpstreamDisconnectWithTwoRequests) {

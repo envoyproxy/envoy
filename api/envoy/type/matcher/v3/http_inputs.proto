@@ -72,15 +72,22 @@ message HttpRequestQueryParamMatchInput {
 
 // Match input indicates that matching should be done on the HTTP request path
 // with query parameters and URL fragment stripped.
+//
+// Unlike legacy :ref:`RouteMatch <envoy_v3_api_msg_config.route.v3.RouteMatch>`,
+// this input does not strip ``;param`` path matrix parameters even when
+// :ref:`ignore_path_parameters_in_path_matching
+// <envoy_v3_api_field_config.route.v3.RouteConfiguration.ignore_path_parameters_in_path_matching>`
+// is enabled.
 // [#extension: envoy.matching.inputs.request_path]
 message HttpRequestPathMatchInput {
   // If true, the clean request path is converted to ASCII lowercase before
-  // matching.
+  // matching. Note that this also lowercases ASCII hex digits inside
+  // percent-encoded octets (for example, ``%2F`` becomes ``%2f``).
   bool ignore_case = 1;
 
-  // If true, a trailing '/' is appended to any non-empty clean path that does
-  // not already end with '/'. This supports path-separated prefix matching (for
-  // example, matching prefix "/api/" against both "/api" and "/api/v1" while
-  // not matching "/apix").
+  // If true, a trailing ``/`` is appended to any non-empty clean path that does
+  // not already end with ``/``. This supports path-separated prefix matching
+  // (for example, matching prefix ``/api/`` against both ``/api`` and
+  // ``/api/v1`` while not matching ``/apix``).
   bool ensure_trailing_slash = 2;
 }

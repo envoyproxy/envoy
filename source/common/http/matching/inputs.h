@@ -1,5 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <utility>
+
 #include "envoy/http/filter.h"
 #include "envoy/matcher/matcher.h"
 #include "envoy/server/factory_context.h"
@@ -12,6 +18,7 @@
 
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Http {
@@ -166,17 +173,50 @@ public:
 
     const auto ret = maybe_headers->Path();
     if (!ret) {
-      return Matcher::DataInputGetResult::NoData(Matcher::DataAvailability::NotAvailable);
-    }
-
-    auto params =
-        Http::Utility::QueryParamsMulti::parseAndDecodeQueryString(ret->value().getStringView());
-
-    auto ItParam = params.getFirstValue(query_param_);
-    if (!ItParam.has_value()) {
       return Matcher::DataInputGetResult::NoData();
     }
-    return Matcher::DataInputGetResult::CreateString(std::move(ItParam.value()));
+
+    const absl::string_view path = ret->value().getStringView();
+    // Strip URL fragment before locating the query string so a '?' inside a fragment is ignored
+    // and the last query parameter value does not include a trailing '#fragment'.
+    const absl::string_view path_without_fragment = path.substr(0, path.find('#'));
+    const size_t query_start = path_without_fragment.find('?');
+    if (query_start == absl::string_view::npos) {
+      return Matcher::DataInputGetResult::NoData();
+    }
+
+    const absl::string_view query = path_without_fragment.substr(query_start + 1);
+    size_t start = 0;
+    while (start < query.size()) {
+      size_t end = query.find('&', start);
+      if (end == absl::string_view::npos) {
+        end = query.size();
+      }
+      const absl::string_view param = query.substr(start, end - start);
+      const size_t equal = param.find('=');
+      const absl::string_view raw_name =
+          equal != absl::string_view::npos ? param.substr(0, equal) : param;
+
+      const bool name_matches = raw_name.find('%') == absl::string_view::npos
+                                    ? raw_name == query_param_
+                                    : Utility::PercentEncoding::decode(raw_name) == query_param_;
+      if (name_matches) {
+        if (equal == absl::string_view::npos) {
+          return Matcher::DataInputGetResult::CreateStringView("");
+        }
+        const absl::string_view raw_value = param.substr(equal + 1);
+        if (raw_value.find('%') == absl::string_view::npos) {
+          // View into the request header map, which outlives the match evaluation.
+          return Matcher::DataInputGetResult::CreateStringView(raw_value);
+        }
+        return Matcher::DataInputGetResult::CreateString(
+            Utility::PercentEncoding::decode(raw_value));
+      }
+
+      start = end + 1;
+    }
+
+    return Matcher::DataInputGetResult::NoData();
   }
 
 private:
@@ -225,12 +265,24 @@ public:
         PathUtil::removeQueryAndFragment(path_entry->value().getStringView());
     const bool needs_trailing_slash =
         ensure_trailing_slash_ && !clean_path.empty() && !absl::EndsWith(clean_path, "/");
-    if (!ignore_case_ && !needs_trailing_slash) {
+    const bool needs_lowercase =
+        ignore_case_ && std::any_of(clean_path.begin(), clean_path.end(), [](char c) {
+          return absl::ascii_isupper(static_cast<unsigned char>(c));
+        });
+    if (!needs_lowercase && !needs_trailing_slash) {
       // View into the request header map, which outlives the match evaluation.
       return Matcher::DataInputGetResult::CreateStringView(clean_path);
     }
 
-    std::string result = ignore_case_ ? absl::AsciiStrToLower(clean_path) : std::string(clean_path);
+    std::string result;
+    result.reserve(clean_path.size() + (needs_trailing_slash ? 1 : 0));
+    if (needs_lowercase) {
+      for (const char c : clean_path) {
+        result.push_back(absl::ascii_tolower(static_cast<unsigned char>(c)));
+      }
+    } else {
+      result.append(clean_path.data(), clean_path.size());
+    }
     if (needs_trailing_slash) {
       result.push_back('/');
     }
