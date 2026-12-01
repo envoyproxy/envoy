@@ -8042,7 +8042,7 @@ TEST_P(StrictDnsClusterImplParamTest, WarnSkipDrainingOnResolutionWithoutSingleE
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
 
-  const std::string yaml_template = R"EOF(
+  constexpr absl::string_view yaml_template = R"EOF(
     name: name
     connect_timeout: 0.25s
     cluster_type:
@@ -8063,35 +8063,37 @@ TEST_P(StrictDnsClusterImplParamTest, WarnSkipDrainingOnResolutionWithoutSingleE
   )EOF";
   Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
                                                              false);
-  const std::string warning = "skip_draining_on_resolution is set to true but only takes effect";
 
   // Explicitly enabled on a strict DNS cluster: misconfiguration.
-  EXPECT_LOG_CONTAINS("warn", warning, {
+  EXPECT_LOG_CONTAINS("warn", "skip_draining_on_resolution is set to true but only takes effect", {
     auto cluster =
         *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
                                     yaml_template, false, "skip_draining_on_resolution: true")),
                                 factory_context, dns_resolver_);
   });
   // Unset defaults to true but is not a misconfiguration.
-  EXPECT_LOG_NOT_CONTAINS("warn", warning, {
-    auto cluster =
-        *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, false, "")),
-                                factory_context, dns_resolver_);
-  });
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, false, "")),
+                                    factory_context, dns_resolver_);
+      });
   // Explicitly disabled on a strict DNS cluster.
-  EXPECT_LOG_NOT_CONTAINS("warn", warning, {
-    auto cluster =
-        *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
-                                    yaml_template, false, "skip_draining_on_resolution: false")),
-                                factory_context, dns_resolver_);
-  });
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster = *createStrictDnsCluster(
+            parseClusterFromV3Yaml(
+                fmt::format(yaml_template, false, "skip_draining_on_resolution: false")),
+            factory_context, dns_resolver_);
+      });
   // Explicitly enabled on a logical DNS cluster.
-  EXPECT_LOG_NOT_CONTAINS("warn", warning, {
-    auto cluster =
-        *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
-                                    yaml_template, true, "skip_draining_on_resolution: true")),
-                                factory_context, dns_resolver_);
-  });
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster = *createStrictDnsCluster(
+            parseClusterFromV3Yaml(
+                fmt::format(yaml_template, true, "skip_draining_on_resolution: true")),
+            factory_context, dns_resolver_);
+      });
 }
 
 } // namespace
