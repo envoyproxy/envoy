@@ -18,13 +18,10 @@ namespace DynamicModules {
  * object is always destroyed by its own thread rather than by a module thread that commits an
  * event.
  *
- * The owner initializes the target once it is held by a shared pointer and its dispatcher is known,
- * and clears it at the start of its teardown. Configuration owners create and initialize the target
- * when they are created, so it is never written afterwards, while per-stream and per-connection
- * owners create it on their own thread when the module creates the first scheduler. Events
- * committed before the target is initialized or after it is cleared are dropped, and so are events
- * that run after the owner is destroyed. Events that are delivered call
- * Owner::onScheduled(uint64_t) on the owner's thread.
+ * The owner initializes the target once it is held by a shared pointer and before the module can
+ * commit an event, and clears it at the start of its teardown. Events committed before the target
+ * is initialized or after it is cleared are dropped, and so are events that run after the owner is
+ * destroyed. Events that are delivered call Owner::onScheduled(uint64_t) on the owner's thread.
  */
 template <class Owner> class DynamicModuleSchedulerTarget {
 public:
