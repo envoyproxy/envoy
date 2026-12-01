@@ -1,5 +1,6 @@
 #include <atomic>
 #include <thread>
+#include <vector>
 
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/common/regex.h"
@@ -37,6 +38,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -252,9 +254,9 @@ TEST_F(BootstrapAbiImplTest, OnScheduledCallback) {
   envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(scheduler_ptr);
 }
 
-// Test that onScheduled handles the case when config is already destroyed.
 TEST_F(BootstrapAbiImplTest, OnScheduledAfterConfigDestroyed) {
   Event::PostCb captured_cb;
+  std::weak_ptr<DynamicModuleBootstrapExtensionConfig> weak_config;
 
   {
     auto dynamic_module = Extensions::DynamicModules::newDynamicModule(
@@ -265,28 +267,81 @@ TEST_F(BootstrapAbiImplTest, OnScheduledAfterConfigDestroyed) {
         "test", "config", DefaultMetricsNamespace, std::move(dynamic_module.value()), dispatcher_,
         context_, context_.store_);
     ASSERT_OK(config);
-    // Create a scheduler via the ABI callback.
+    weak_config = config.value();
     auto* scheduler_ptr = envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
         config.value()->thisAsVoidPtr());
     EXPECT_NE(scheduler_ptr, nullptr);
 
-    // Capture the posted callback.
     EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
       captured_cb = std::move(cb);
     });
 
-    // Commit an event via the ABI callback.
     envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_commit(scheduler_ptr, 456);
-
-    // Delete the scheduler before the callback is executed.
     envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(scheduler_ptr);
-
-    // Config goes out of scope here and is destroyed.
   }
 
-  // Execute the captured callback after config is destroyed.
-  // This should not crash - the weak_ptr should be expired.
+  // The pending event does not keep the config alive, and is dropped when it runs.
+  EXPECT_TRUE(weak_config.expired());
   captured_cb();
+}
+
+TEST_F(BootstrapAbiImplTest, SchedulerDoesNotExtendConfigLifetime) {
+  auto config = newOptionalHooksConfig();
+  std::weak_ptr<DynamicModuleBootstrapExtensionConfig> weak_config = config;
+  auto* scheduler_ptr = envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
+      config->thisAsVoidPtr());
+
+  Event::PostCb captured_cb;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    captured_cb = std::move(cb);
+  });
+  std::thread module_thread([&]() {
+    envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_commit(scheduler_ptr, 1);
+  });
+  module_thread.join();
+  ASSERT_TRUE(captured_cb);
+
+  // The config is destroyed on this thread as soon as its last reference is dropped.
+  config.reset();
+  EXPECT_TRUE(weak_config.expired());
+
+  EXPECT_CALL(dispatcher_, post(_)).Times(0);
+  envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_commit(scheduler_ptr, 2);
+  captured_cb();
+  envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(scheduler_ptr);
+}
+
+TEST_F(BootstrapAbiImplTest, SchedulerCommitRacesConfigDestruction) {
+  auto config = newOptionalHooksConfig();
+  std::weak_ptr<DynamicModuleBootstrapExtensionConfig> weak_config = config;
+  auto* scheduler_ptr = envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
+      config->thisAsVoidPtr());
+
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_commit(scheduler_ptr, i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  config.reset();
+  EXPECT_TRUE(weak_config.expired());
+  module_thread.join();
+  envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(scheduler_ptr);
+
+  // Every event posted before the config was destroyed is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
 }
 
 // `commit` must not touch the dispatcher once the owning config has been destroyed. Exercises
@@ -2264,6 +2319,8 @@ TEST_F(BootstrapAbiImplTest, ConfigSnapshotUnavailableDuringResourceLifecycleHoo
   config->on_bootstrap_extension_cluster_add_or_update_ = check_unavailable;
   config->on_bootstrap_extension_cluster_removal_ = check_unavailable;
   config->on_bootstrap_extension_listener_add_or_update_ = check_unavailable;
+  config->on_bootstrap_extension_secret_add_or_update_ = check_unavailable;
+  config->on_bootstrap_extension_secret_removal_ = check_unavailable;
   config->on_bootstrap_extension_listener_removal_ = [](void* envoy, const void*,
                                                         envoy_dynamic_module_type_envoy_buffer) {
     static_cast<DynamicModuleBootstrapExtensionConfig*>(envoy)->onClusterRemoval("nested");
@@ -2283,6 +2340,8 @@ TEST_F(BootstrapAbiImplTest, ConfigSnapshotUnavailableDuringResourceLifecycleHoo
   testing::NiceMock<Network::MockListenerConfig> listener;
   config->onListenerAddOrUpdate("listener", listener);
   config->onListenerRemoval("listener");
+  config->onSecretAddOrUpdate("secret");
+  config->onSecretRemoval("secret");
   config->in_module_config_ = original_module_config;
 
   Server::ConfigTrackerImpl tracker;
@@ -2621,8 +2680,11 @@ TEST_F(BootstrapAbiImplTest, EnableListenerLifecycleBeforeServerInit) {
 // since nothing would release the registrations before the server frees what they refer to.
 TEST_F(BootstrapAbiImplTest, LifecycleRefusedOnceShutdownStartedAndInInitOnlyMode) {
   testing::NiceMock<Server::MockListenerManager> listener_manager;
+  testing::NiceMock<Secret::MockSecretManager> secret_manager;
+  ON_CALL(context_, secretManager()).WillByDefault(testing::ReturnRef(secret_manager));
   EXPECT_CALL(context_.cluster_manager_, addThreadLocalClusterUpdateCallbacks_(_)).Times(0);
   EXPECT_CALL(listener_manager, addListenerUpdateCallbacks_(_)).Times(0);
+  EXPECT_CALL(secret_manager, addSecretLifecycleCallbacks(_)).Times(0);
   for (const bool init_only : {false, true}) {
     ON_CALL(context_.options_, mode())
         .WillByDefault(testing::Return(init_only ? Server::Mode::InitOnly : Server::Mode::Serve));
@@ -2639,6 +2701,11 @@ TEST_F(BootstrapAbiImplTest, LifecycleRefusedOnceShutdownStartedAndInInitOnlyMod
     EXPECT_LOG_CONTAINS(
         "error", "cannot enable listener lifecycle once shutdown started or in init only mode", {
           EXPECT_FALSE(envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle(
+              config->thisAsVoidPtr()));
+        });
+    EXPECT_LOG_CONTAINS(
+        "error", "cannot enable secret lifecycle once shutdown started or in init only mode", {
+          EXPECT_FALSE(envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(
               config->thisAsVoidPtr()));
         });
   }
@@ -2671,8 +2738,8 @@ TEST_F(BootstrapAbiImplTest, RuntimeUpdateReportsWatchedKeys) {
 }
 
 // Test that a value is reported through the hook of its type, that a change of type is a change,
-// that a NaN that stays NaN is not reported, and that a value that is neither a boolean nor a
-// number counts as unset.
+// that a NaN that stays NaN is not reported, that a string that is neither a boolean nor a number
+// is reported as a string, and that an empty string counts as unset.
 TEST_F(BootstrapAbiImplTest, RuntimeUpdateReportsTypedValues) {
   setRuntimeLayers({{}});
   auto extension = initializeExtension(newOptionalHooksConfig("watch_runtime_keys:k"));
@@ -2687,8 +2754,11 @@ TEST_F(BootstrapAbiImplTest, RuntimeUpdateReportsTypedValues) {
            {"false", "k=b:false;"},
            {"nan", "k=n:nan;"},
            {"nan", ""},
-           {"text", "k!n:nan;"},
-           {"other text", ""},
+           {"text", "k=s:text;"},
+           {"text", ""},
+           {"other text", "k=s:other text;"},
+           {"", "k!s:other text;"},
+           {"80:15100,8080:15101", "k=s:80:15100,8080:15101;"},
            {"true", "k=b:true;"},
        }) {
     setRuntimeLayers({{{"k", value}}});
@@ -2704,9 +2774,10 @@ TEST_F(BootstrapAbiImplTest, RuntimeUpdateSkipsTypesWithoutAHook) {
   auto config = newOptionalHooksConfig("watch_runtime_keys:k");
   config->on_bootstrap_extension_runtime_bool_update_ = nullptr;
   config->on_bootstrap_extension_runtime_int_update_ = nullptr;
+  config->on_bootstrap_extension_runtime_string_update_ = nullptr;
   auto extension = initializeExtension(config);
   EXPECT_EQ("+k;", runtimeWatchResults());
-  for (absl::string_view value : {"true", "1", "1.5"}) {
+  for (absl::string_view value : {"true", "1", "text", "1.5", "more text"}) {
     setRuntimeLayers({{{"k", std::string(value)}}});
     loadRuntimeSnapshot();
   }
@@ -3279,6 +3350,11 @@ TEST_F(BootstrapAbiImplTest, MainThreadCallbacksOffMainThreadFailClosed) {
        [] {
          EXPECT_FALSE(
              envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle(nullptr));
+       }},
+      {"envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle",
+       [] {
+         EXPECT_FALSE(
+             envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(nullptr));
        }},
       {"envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications",
        [] {

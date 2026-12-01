@@ -44,7 +44,9 @@ independently.
 .. note::
 
  Currently, updating a listener's :ref:`socket_options <envoy_v3_api_field_config.listener.v3.Listener.socket_options>` during a hot restart isn't supported.
- The old process socket options will be used. If it is required to update socket options either do a full restart or perform an LDS based listener updated.
+ The old process socket options will be used. If it is required to update socket options either do a full restart or perform an LDS based listener update.
+ For HTTP/3 listeners, an LDS based listener update may drop traffic, see :ref:`HTTP/3 hot restarts and listener updates
+ <arch_overview_http3_downstream_hot_restart>`.
 
 .. note::
 
@@ -55,7 +57,7 @@ Socket handling
 
 By default, Envoy uses :ref:`reuse_port
 <envoy_v3_api_field_config.listener.v3.Listener.enable_reuse_port>` sockets on Linux for better
-performance. This feature workers correctly during hot restart because Envoy passes each socket
+performance. This feature works correctly during hot restart because Envoy passes each socket
 to the new process by worker index. Thus, no connections are dropped in the accept queues of
 the draining process.
 
