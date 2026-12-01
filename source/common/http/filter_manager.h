@@ -1106,6 +1106,10 @@ protected:
     // A clean upstream reset waiting for encoder filters to deliver the complete response.
     bool deferred_no_error_reset_{};
 
+    // Latched when end_stream enters the encoder chain from the response producer. Unlike
+    // observed_encode_end_stream_, partial data injection cannot clear this flag.
+    bool received_encode_end_stream_{};
+
     // Set `true` when the filter manager observes end stream on the decoder path (from downstream
     // client) before iteration of the decoder filter chain begins. This flag is used for setting
     // end_stream value when resuming decoder filter chain iteration.

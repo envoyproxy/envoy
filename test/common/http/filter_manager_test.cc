@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "envoy/common/optref.h"
@@ -3761,18 +3762,25 @@ FilterManagerTest::EncoderTrailerChain FilterManagerTest::setupEncoderTrailerCha
 }
 
 class FilterManagerDeferredResetTest : public FilterManagerTest,
-                                       public testing::WithParamInterface<bool> {
+                                       public testing::WithParamInterface<std::tuple<bool, bool>> {
 public:
   void SetUp() override {
-    runtime_.mergeValues({{"envoy.reloadable_features.filter_manager_defer_no_error_reset",
-                           GetParam() ? "true" : "false"}});
+    runtime_.mergeValues(
+        {{"envoy.reloadable_features.filter_manager_defer_no_error_reset",
+          deferReset() ? "true" : "false"},
+         {"envoy.reloadable_features.filter_manager_per_filter_buffer",
+          std::get<1>(GetParam()) ? "true" : "false"},
+         {"envoy.reloadable_features.ext_proc_inject_data_with_state_update", "true"}});
     initialize();
   }
+
+  bool deferReset() const { return std::get<0>(GetParam()); }
 
   TestScopedRuntime runtime_;
 };
 
-INSTANTIATE_TEST_SUITE_P(RuntimeGuard, FilterManagerDeferredResetTest, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(RuntimeGuard, FilterManagerDeferredResetTest,
+                         testing::Combine(testing::Bool(), testing::Bool()));
 
 TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForInjectedResponseData) {
   ON_CALL(filter_manager_callbacks_, isHalfCloseEnabled()).WillByDefault(Return(true));
@@ -3787,12 +3795,23 @@ TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForInjectedResponseData) {
   Buffer::OwnedImpl payload("payload");
   chain.router_filter->callbacks_->encodeData(payload, true);
 
+  // Release a partial chunk before the reset. With the legacy buffer this updates the
+  // stream's observed end_stream flag, but the upstream response has still been fully received.
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, false))
+      .WillOnce([](Buffer::Instance& data, bool) {
+        EXPECT_EQ("pay", data.toString());
+        data.drain(data.length());
+      });
+  Buffer::OwnedImpl first_chunk;
+  first_chunk.move(held_data, 3);
+  chain.first_filter->callbacks_->injectEncodedDataToFilterChain(first_chunk, false);
+
   EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""))
-      .Times(GetParam() ? 0 : 1);
+      .Times(deferReset() ? 0 : 1);
   chain.router_filter->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
   testing::Mock::VerifyAndClearExpectations(&filter_manager_callbacks_);
 
-  if (GetParam()) {
+  if (deferReset()) {
     // The upstream has closed, so further request data must not reach the router.
     EXPECT_CALL(*chain.router_filter, decodeData(_, _)).Times(0);
     Buffer::OwnedImpl late_request_data("late request data");
@@ -3800,12 +3819,19 @@ TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForInjectedResponseData) {
 
     InSequence sequence;
     // A rate limiter can release multiple chunks before its final end_stream.
-    EXPECT_CALL(filter_manager_callbacks_, encodeData(_, false));
-    EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+    EXPECT_CALL(filter_manager_callbacks_, encodeData(_, false))
+        .WillOnce([](Buffer::Instance& data, bool) {
+          EXPECT_EQ("lo", data.toString());
+          data.drain(data.length());
+        });
+    EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true))
+        .WillOnce([](Buffer::Instance& data, bool) {
+          EXPECT_EQ("ad", data.toString());
+          data.drain(data.length());
+        });
     EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""));
     EXPECT_CALL(filter_manager_callbacks_, endStream()).Times(0);
-    Buffer::OwnedImpl first_chunk;
-    first_chunk.move(held_data, 3);
+    first_chunk.move(held_data, 2);
     chain.first_filter->callbacks_->injectEncodedDataToFilterChain(first_chunk, false);
     chain.first_filter->callbacks_->injectEncodedDataToFilterChain(held_data, true);
   }
@@ -3821,11 +3847,11 @@ TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForResponseTrailers) {
   chain.router_filter->callbacks_->encodeTrailers(std::move(trailers));
 
   EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""))
-      .Times(GetParam() ? 0 : 1);
+      .Times(deferReset() ? 0 : 1);
   chain.router_filter->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
   testing::Mock::VerifyAndClearExpectations(&filter_manager_callbacks_);
 
-  if (GetParam()) {
+  if (deferReset()) {
     InSequence sequence;
     EXPECT_CALL(filter_manager_callbacks_, encodeTrailers(ContainsHeader("x-trailer", "value")));
     EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""));
@@ -3843,10 +3869,27 @@ TEST_P(FilterManagerDeferredResetTest, ErrorResetDoesNotWaitForResponse) {
   chain.router_filter->callbacks_->encodeData(payload, true);
 
   EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""))
-      .Times(GetParam() ? 0 : 1);
+      .Times(deferReset() ? 0 : 1);
   chain.router_filter->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
   EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::LocalReset, "error"));
   chain.router_filter->callbacks_->resetStream(StreamResetReason::LocalReset, "error");
+  filter_manager_->destroyFilters();
+}
+
+TEST_P(FilterManagerDeferredResetTest, CleanResetBeforeResponseDoesNotWait) {
+  EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""));
+  filter_manager_->resetStream(StreamResetReason::RemoteResetNoError, "");
+  filter_manager_->destroyFilters();
+}
+
+TEST_P(FilterManagerDeferredResetTest, CleanResetDuringResponseDoesNotWait) {
+  EncoderTrailerChain chain = setupEncoderTrailerChain(/*with_middle_filter=*/false);
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, false));
+  Buffer::OwnedImpl payload("partial response");
+  chain.router_filter->callbacks_->encodeData(payload, false);
+
+  EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""));
+  chain.router_filter->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
   filter_manager_->destroyFilters();
 }
 
