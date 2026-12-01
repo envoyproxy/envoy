@@ -24,14 +24,6 @@ namespace AdaptiveWorkerCapacity {
 
 AdaptiveWorkerCapacityMonitor::AdaptiveWorkerCapacityMonitor(
     ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
-    const RefillRateControllerOptions& controller_options)
-    : AdaptiveWorkerCapacityMonitor(tls, bucket_size, controller_options,
-                                    [](Event::Dispatcher& dispatcher) {
-                                      return std::make_unique<WorkerUtilizationTracker>(dispatcher);
-                                    }) {}
-
-AdaptiveWorkerCapacityMonitor::AdaptiveWorkerCapacityMonitor(
-    ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
     const RefillRateControllerOptions& controller_options,
     UtilizationTrackerFactory tracker_factory)
     : tls_(ThreadLocal::TypedSlot<ThreadLocalWorkerContext>::makeUnique(tls)) {
@@ -42,7 +34,11 @@ AdaptiveWorkerCapacityMonitor::AdaptiveWorkerCapacityMonitor(
          controller_options.target_worker_utilization < 1.0);
   ASSERT(controller_options.min_bucket_utilization_for_rate_increase >= 0.0 &&
          controller_options.min_bucket_utilization_for_rate_increase <= 1.0);
-  ASSERT(tracker_factory != nullptr);
+  if (!tracker_factory) {
+    tracker_factory = [](Event::Dispatcher& dispatcher) {
+      return std::make_unique<WorkerUtilizationTracker>(dispatcher);
+    };
+  }
   // tracker_factory is captured by value.
   tls_->set(
       [tracker_factory = std::move(tracker_factory), bucket_size, options = controller_options](

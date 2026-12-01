@@ -11,6 +11,7 @@
 #include "source/extensions/resource_monitors/adaptive_worker_capacity/thread_local_worker_context.h"
 #include "source/extensions/resource_monitors/adaptive_worker_capacity/worker_utilization_tracker.h"
 
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 
@@ -39,7 +40,8 @@ namespace AdaptiveWorkerCapacity {
 class AdaptiveWorkerCapacityMonitor : public Server::SynchronousFeedbackResourceMonitor {
 public:
   using UtilizationTrackerFactory =
-      std::function<std::unique_ptr<WorkerUtilizationTrackerInterface>(Event::Dispatcher&)>;
+      std::function<absl_nonnull std::unique_ptr<WorkerUtilizationTrackerInterface>(
+          Event::Dispatcher&)>;
 
   // Constructs an AdaptiveWorkerCapacityMonitor using per-worker TLS contexts.
   // Preconditions:
@@ -47,12 +49,9 @@ public:
   // - controller_options.refill_rate_adaptation_time > 0 and finite.
   // - controller_options.target_worker_utilization in (0.0, 1.0).
   // - controller_options.min_bucket_utilization_for_rate_increase in [0.0, 1.0].
-  // - tracker_factory must be non-null (for the 4-argument overload).
-  AdaptiveWorkerCapacityMonitor(ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
-                                const RefillRateControllerOptions& controller_options);
   AdaptiveWorkerCapacityMonitor(ThreadLocal::SlotAllocator& tls, absl::Duration bucket_size,
                                 const RefillRateControllerOptions& controller_options,
-                                UtilizationTrackerFactory tracker_factory);
+                                UtilizationTrackerFactory tracker_factory = nullptr);
   AdaptiveWorkerCapacityMonitor(const AdaptiveWorkerCapacityMonitor&) = delete;
   AdaptiveWorkerCapacityMonitor& operator=(const AdaptiveWorkerCapacityMonitor&) = delete;
 

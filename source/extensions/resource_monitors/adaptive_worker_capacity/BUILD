@@ -56,6 +56,7 @@ envoy_cc_library(
         "//envoy/common:time_interface",
         "//envoy/server:resource_monitor_interface",
         "//envoy/thread_local:thread_local_object",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/time",
     ],
 )
@@ -73,6 +74,7 @@ envoy_cc_library(
         "//envoy/server:resource_monitor_interface",
         "//envoy/thread_local:thread_local_interface",
         "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
     ],
