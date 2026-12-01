@@ -32,9 +32,9 @@ The hot restart functionality has the following general architecture:
   must be closed, and connections, UDP sessions, QUIC time-wait state, and pending writes must drain.
   UDP drain state is checked on workers through the existing stats exchange. The child
   takes over UDP sockets before the parent stops reading them and finishes forwarding; termination
-  follows a later stats response. UDP requires the guard in both processes, and raw UDP also requires
-  ``envoy.reloadable_features.udp_hot_restart_session_handoff``. Disabling parent stats merging
-  disables early termination. Internal listeners, restored-destination handoff, UDP filters without
+  follows a later stats response. UDP requires the guard in both processes; enabling it also enables
+  UDP session handoff. Disabling parent stats merging disables early termination.
+  Internal listeners, restored-destination handoff, UDP filters without
   drain readiness, and older parent binaries retain the configured shutdown timeout.
 * Any remaining connections to the old Envoy process are closed. The hot restart functionality
   does not transfer existing connections to the new process.

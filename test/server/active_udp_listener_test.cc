@@ -200,7 +200,8 @@ TEST_P(ActiveUdpListenerTest, MultipleFiltersOnReceiveErrorStopIteration) {
 
 TEST_P(ActiveUdpListenerTest, HotRestartShutdownForwardsUnknownSessions) {
   TestScopedRuntime runtime;
-  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"},
+                       {"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"}});
   setup();
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
@@ -265,7 +266,7 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.udp_hot_restart_session_handoff", "false"},
-       {"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+       {"envoy.reloadable_features.hot_restart_terminate_drained_parent", "false"}});
   setup();
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
@@ -282,6 +283,12 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
   EXPECT_NE(active_listener_->listener(), nullptr);
   EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   active_listener_->onData(makeRecvData(1000));
+  active_listener_->onData(makeRecvData(2000));
+
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.udp_hot_restart_session_handoff", "true"}});
+  EXPECT_CALL(packet_handler, handle(0, _, _));
+  active_listener_->shutdownListener(options);
   active_listener_->onData(makeRecvData(2000));
 }
 
