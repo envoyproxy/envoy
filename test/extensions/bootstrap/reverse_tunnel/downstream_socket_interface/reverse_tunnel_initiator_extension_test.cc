@@ -1223,21 +1223,46 @@ TEST_F(ReverseTunnelInitiatorExtensionTest,
   EXPECT_TRUE(after_close.empty());
 }
 
-// Worker indices at or beyond active_tunnels.size() must be skipped safely.
+// Dropping the worker-local registry while a tunnel is still alive must not leave a dangling
+// reference when the tunnel subsequently closes and is destroyed.
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelDestructionIsSafeAfterLocalRegistryDestroyed) {
+  setupThreadLocalSlot();
+  const size_t slot_index = thread_local_.data_.size() - 1;
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-c";
+  config.src_node_id = "node-c";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "c1");
+
+  absl::flat_hash_map<std::string, size_t> before_drop;
+  registry->activeTunnels(before_drop);
+  EXPECT_THAT(before_drop, UnorderedElementsAre(Pair("node-c:cluster-c:", 1)));
+
+  // Destroy the thread-local registry while the tunnel is still alive.
+  thread_local_.data_[slot_index].reset();
+  EXPECT_EQ(extension_->getLocalRegistry(), nullptr);
+
+  // Closing and destroying the tunnel must safely observe the expired weak_ptr.
+  tunnel.reset();
+  parent.reset();
+}
+
+// Worker indices at or beyond active_tunnels.size() must trigger an ENVOY_BUG and be skipped.
 TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsOutOfRangeWorkerIndex) {
   setupThreadLocalSlot();
   const size_t slot_index = thread_local_.data_.size() - 1;
 
   absl::InlinedVector<absl::flat_hash_map<std::string, size_t>, 3> active_tunnels(1);
-  bool callback_ran = false;
-  auto callback = [&callback_ran] { callback_ran = true; };
+  auto callback = [] {};
 
-  NiceMock<Event::MockDispatcher> out_of_range{"worker_5"};
+  NiceMock<Event::MockDispatcher> out_of_range{"worker_1"};
   thread_local_.data_[slot_index] =
       std::make_shared<DownstreamSocketThreadLocal>(out_of_range, *stats_scope_);
-  extension_->activeTunnels(callback, active_tunnels);
-  EXPECT_TRUE(callback_ran);
-  EXPECT_TRUE(active_tunnels[0].empty());
+  EXPECT_ENVOY_BUG(extension_->activeTunnels(callback, active_tunnels),
+                   "worker index 1 out of range for active_tunnels size 1");
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsNonWorkerAndUninitializedSlots) {

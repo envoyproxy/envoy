@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
@@ -32,6 +33,8 @@ DownstreamReverseConnectionIOHandle::DownstreamReverseConnectionIOHandle(
     if (extension != nullptr) {
       if (auto* local_registry = extension->getLocalRegistry(); local_registry != nullptr) {
         local_registry_ = local_registry->weak_from_this();
+        ASSERT(!local_registry_.expired(),
+               "DownstreamSocketThreadLocal must be owned by a shared_ptr");
         local_registry->registerIoHandle(this);
       }
     }
