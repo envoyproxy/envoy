@@ -334,6 +334,13 @@ TEST(DynamicModuleLocalAddressSelectorAbiTest, SetAddress) {
   EXPECT_TRUE(envoy_dynamic_module_callback_local_address_selector_set_address(
       &selection, {v6.data(), v6.size()}, 1234));
   EXPECT_EQ("[2001:db8::10]:1234", selection.selected_address_->asString());
+
+  // A scoped IPv6 address keeps its scope ID.
+  const std::string scoped = "fe80::10%3";
+  EXPECT_TRUE(envoy_dynamic_module_callback_local_address_selector_set_address(
+      &selection, {scoped.data(), scoped.size()}, 0));
+  ASSERT_NE(nullptr, selection.selected_address_->ip()->ipv6());
+  EXPECT_EQ(3, selection.selected_address_->ip()->ipv6()->scopeId());
 }
 
 TEST(DynamicModuleLocalAddressSelectorAbiTest, SetAddressRejectsInvalidInput) {

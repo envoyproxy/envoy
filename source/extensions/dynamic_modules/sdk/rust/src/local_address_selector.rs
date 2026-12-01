@@ -19,14 +19,17 @@ pub enum LocalAddressSelection {
   Default,
   /// Bind the connection to this source address and port. A port of 0 lets the kernel pick the
   /// port at connect time. The address must have the same IP family as the endpoint, or the
-  /// connection fails. The socket keeps the bind config's network namespace and socket options.
-  Address(IpAddr, u16),
+  /// connection fails. An IPv6 scope ID is kept, so a module can bind a link-local address. The
+  /// socket keeps the bind config's socket options, and for TCP and HTTP/3 its network namespace.
+  Address(SocketAddr),
   /// Fail the connection. Envoy closes it without connecting, and the connection pool handles it
   /// as a local origin connect failure of the host. It fails every request waiting for a
   /// connection to the host, and outlier detection counts each of them against the host, as a 503
   /// response, or as a local origin failure if the cluster's outlier detection sets
   /// `split_external_local_origin_errors`. Either way, failing one connection with several
-  /// requests waiting can get a healthy host ejected. Active health checks of the host fail too.
+  /// requests waiting can get a healthy host ejected. The TCP proxy is the exception: it does not
+  /// report local connect failures to outlier detection. Active health checks of the host fail
+  /// too.
   Fail,
 }
 
@@ -164,9 +167,12 @@ fn apply_selection(
   match selection {
     LocalAddressSelection::Default => true,
     LocalAddressSelection::Fail => false,
-    LocalAddressSelection::Address(ip, port) => {
-      // `IpAddr` formats IPv6 without brackets, which is what Envoy expects.
-      let ip = ip.to_string();
+    LocalAddressSelection::Address(address) => {
+      // Envoy expects IPv6 without brackets, with the scope ID after `%`.
+      let ip = match address {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => format!("{}%{}", v6.ip(), v6.scope_id()),
+        _ => address.ip().to_string(),
+      };
       unsafe {
         abi::envoy_dynamic_module_callback_local_address_selector_set_address(
           selector_envoy_ptr,
@@ -174,7 +180,7 @@ fn apply_selection(
             ptr: ip.as_ptr() as *const _,
             length: ip.len(),
           },
-          u32::from(port),
+          u32::from(address.port()),
         )
       }
     },

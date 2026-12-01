@@ -16718,7 +16718,7 @@ fn test_local_address_selector_select_results() {
   assert_eq!(
     (true, Some(("127.0.0.2".to_string(), 0))),
     run_local_address_selector_select(
-      LocalAddressSelection::Address("127.0.0.2".parse().unwrap(), 0),
+      LocalAddressSelection::Address("127.0.0.2:0".parse().unwrap()),
       "10.0.0.1",
       443
     )
@@ -16726,8 +16726,22 @@ fn test_local_address_selector_select_results() {
   assert_eq!(
     (true, Some(("2001:db8::2".to_string(), 1234))),
     run_local_address_selector_select(
-      LocalAddressSelection::Address("2001:db8::2".parse().unwrap(), 1234),
+      LocalAddressSelection::Address("[2001:db8::2]:1234".parse().unwrap()),
       "2001:db8::1",
+      443
+    )
+  );
+  // A scoped IPv6 address keeps its scope ID.
+  assert_eq!(
+    (true, Some(("fe80::2%3".to_string(), 0))),
+    run_local_address_selector_select(
+      LocalAddressSelection::Address(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::2".parse().unwrap(),
+        0,
+        0,
+        3
+      ))),
+      "fe80::1%3",
       443
     )
   );
@@ -16735,7 +16749,7 @@ fn test_local_address_selector_select_results() {
   // An address that Envoy rejects fails the connection.
   LOCAL_ADDRESS_SELECTOR_SET_ADDRESS_ACCEPTS.with(|accepts| accepts.set(false));
   let (result, recorded) = run_local_address_selector_select(
-    LocalAddressSelection::Address("127.0.0.2".parse().unwrap(), 0),
+    LocalAddressSelection::Address("127.0.0.2:0".parse().unwrap()),
     "10.0.0.1",
     443,
   );

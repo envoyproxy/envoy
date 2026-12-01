@@ -33,8 +33,9 @@ DynamicModuleLocalAddressSelectorFactory::createLocalAddressSelectorWithConfig(
       Registry::FactoryRegistry<Upstream::UpstreamLocalAddressSelectorFactory>::getFactory(
           "envoy.upstream.local_address_selector.default_local_address_selector");
   ASSERT(default_factory != nullptr);
+  const ProtobufTypes::MessagePtr default_config = default_factory->createEmptyConfigProto();
   auto default_selector = default_factory->createLocalAddressSelectorWithConfig(
-      Protobuf::Empty(), context, stats_scope, std::move(upstream_local_addresses), cluster_name,
+      *default_config, context, stats_scope, std::move(upstream_local_addresses), cluster_name,
       uses_bootstrap_bind_config);
   RETURN_IF_NOT_OK_REF(default_selector.status());
 

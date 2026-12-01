@@ -32,7 +32,7 @@ fn new_local_address_selector_config_fn(
   let selection = match name {
     "select" => {
       let address = std::str::from_utf8(config).ok()?.parse::<IpAddr>().ok()?;
-      LocalAddressSelection::Address(address, 0)
+      LocalAddressSelection::Address(SocketAddr::new(address, 0))
     },
     "default" | "expect_cluster" => LocalAddressSelection::Default,
     "fail" => LocalAddressSelection::Fail,

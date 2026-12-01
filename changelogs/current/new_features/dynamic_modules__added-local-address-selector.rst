@@ -3,5 +3,4 @@ Added a dynamic modules :ref:`local address selector
 that lets a module pick the source address of each upstream connection, defer to the default
 selection, or fail the connection. Local address selector factories can now receive their typed
 config, the server context, the cluster's stats scope and the cluster's name, also for a selector
-from the bootstrap bind config, by overriding ``createLocalAddressSelectorWithConfig``. Overriding
-``createLocalAddressSelector`` is deprecated.
+from the bootstrap bind config, by overriding ``createLocalAddressSelectorWithConfig``.

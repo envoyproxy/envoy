@@ -2013,9 +2013,46 @@ TEST_P(ConnectionImplTest, PreBindFailureSkipsConnect) {
     StrictMock<MockConnectionCallbacks> callbacks;
     client_connection->addConnectionCallbacks(callbacks);
     client_connection->connect();
+    if (skip_connect) {
+      // Callers such as the TCP health checker read the local address before the close.
+      const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+      ASSERT_NE(nullptr, local_address);
+      ASSERT_NE(nullptr, local_address->ip());
+      EXPECT_EQ(GetParam(), local_address->ip()->version());
+      EXPECT_EQ(0, local_address->ip()->port());
+      EXPECT_EQ("failed to apply pre-bind socket options",
+                client_connection->transportFailureReason());
+    }
     EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   }
+}
+
+// A client connection whose bind failed closes without connecting, and still has a local address.
+TEST_P(ConnectionImplTest, BindFailureSkipsConnect) {
+  // Bind to an address of the other family, which fails.
+  const Address::InstanceConstSharedPtr source_address =
+      GetParam() == Network::Address::IpVersion::v6
+          ? Address::InstanceConstSharedPtr{new Address::Ipv4Instance(
+                TestUtility::getIpv4Loopback(), 0, nullptr)}
+          : Address::InstanceConstSharedPtr{new Address::Ipv6Instance("::1", 0, nullptr)};
+  dispatcher_ = api_->allocateDispatcher("test_thread");
+  auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+
+  ClientConnectionPtr client_connection = dispatcher_->createClientConnection(
+      Network::Test::getCanonicalLoopbackAddress(GetParam()), source_address,
+      std::move(transport_socket), nullptr, nullptr);
+  StrictMock<MockConnectionCallbacks> callbacks;
+  client_connection->addConnectionCallbacks(callbacks);
+  client_connection->connect();
+  const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+  ASSERT_NE(nullptr, local_address);
+  ASSERT_NE(nullptr, local_address->ip());
+  EXPECT_EQ(GetParam(), local_address->ip()->version());
+  EXPECT_THAT(client_connection->transportFailureReason(), StartsWith("failed to bind to"));
+  EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
 // ReadOnCloseTest verifies that the read filter's onData function is invoked with available data

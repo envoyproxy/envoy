@@ -193,10 +193,31 @@ TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, FailsConnection) {
                                                          std::chrono::milliseconds(100)));
 }
 
-// With preconnect, a selector that fails every connection makes the pool open at most the
-// connections it preconnects for the request. The failure fails the request, so the pool has no
-// stream left to preconnect for and stops.
-TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, FailWithPreconnectDoesNotChurn) {
+// A TCP health check that sends a PROXY protocol v1 header reads the connection's local address,
+// which a failed connection still has.
+TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest, FailedHealthCheckWithProxyProtocol) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* health_check =
+        bootstrap.mutable_static_resources()->mutable_clusters(0)->add_health_checks();
+    health_check->mutable_timeout()->set_seconds(30);
+    health_check->mutable_interval()->set_seconds(30);
+    health_check->mutable_unhealthy_threshold()->set_value(1);
+    health_check->mutable_healthy_threshold()->set_value(1);
+    health_check->mutable_tcp_health_check()->mutable_proxy_protocol_config()->set_version(
+        envoy::config::core::v3::ProxyProtocolConfig::V1);
+  });
+  initializeWithSelector("fail");
+
+  test_server_->waitForCounter("cluster.cluster_0.health_check.failure", testing::Ge(1));
+  EXPECT_LE(1, counter("dynamic_module_local_address_selector.failed"));
+}
+
+// With preconnect and no active streams, a selector that fails every connection makes the pool
+// open at most the connections it preconnects for the request. The failure fails the request, so
+// the pool has no stream left to preconnect for and stops. With an active stream on another
+// connection the pool keeps replacing failed connections, as the API docs describe.
+TEST_P(DynamicModuleLocalAddressSelectorIntegrationTest,
+       FailWithPreconnectAndNoActiveStreamsStopsConnecting) {
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     bootstrap.mutable_static_resources()
         ->mutable_clusters(0)

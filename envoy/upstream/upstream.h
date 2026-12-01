@@ -134,8 +134,7 @@ public:
   ~UpstreamLocalAddressSelectorFactory() override = default;
 
   /**
-   * DEPRECATED: override createLocalAddressSelectorWithConfig() instead. Envoy only calls this
-   * through the default implementation of createLocalAddressSelectorWithConfig().
+   * DEPRECATED: override createLocalAddressSelectorWithConfig() instead.
    * @param cluster_name is set to the name of the cluster if ``bind_config`` is
    *   from cluster config. If the bind config from the cluster manager, the param
    *   is empty.

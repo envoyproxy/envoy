@@ -21662,7 +21662,8 @@ void envoy_dynamic_module_on_local_address_selector_config_destroy(
  * upstream_cx_connect_fail and fails every request waiting for a connection to the host. Outlier
  * detection counts each of those requests against the host, as a 503 response, or as a local origin
  * failure if the cluster's outlier detection sets split_external_local_origin_errors. Either way,
- * failing one connection with several requests waiting can eject a healthy host. Active health
+ * failing one connection with several requests waiting can eject a healthy host. The TCP proxy is
+ * the exception: it does not report local connect failures to outlier detection. Active health
  * checks of the host fail too.
  *
  * @param config_module_ptr is the pointer to the in-module selector configuration.
@@ -21690,12 +21691,12 @@ bool envoy_dynamic_module_on_local_address_selector_select(
  *
  * The address must have the same IP family as the endpoint. Otherwise binding the socket fails and
  * Envoy fails the connection. When the port is 0, the kernel picks the port at connect time, as for
- * a ``source_address`` with port 0. Envoy keeps the network namespace and the socket options of the
- * bind config, so options such as freebind and keepalive still apply.
+ * a ``source_address`` with port 0. Envoy keeps the socket options of the bind config, so options
+ * such as freebind and keepalive still apply, and for TCP and HTTP/3 its network namespace.
  *
  * @param selector_envoy_ptr is the pointer to the Envoy selection context.
- * @param address is the source IP address, without brackets for IPv6. The buffer is owned by the
- *        module.
+ * @param address is the source IP address, without brackets for IPv6. A scoped IPv6 address ends
+ *        with ``%`` and its scope ID, as in ``fe80::1%2``. The buffer is owned by the module.
  * @param port is the source port.
  * @return true if the address was recorded, false if the address is not a valid IP address or the
  *         port is above 65535.

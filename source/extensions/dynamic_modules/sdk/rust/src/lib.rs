@@ -2180,9 +2180,10 @@ pub static NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION: OnceLock<
 /// The `name` is the value of `selector_name` from the `dynamic_modules` local address selector
 /// configuration, allowing a single module to dispatch to different implementations. The `config`
 /// is the raw bytes from the `selector_config` field. `cluster_name` is the name of the cluster
-/// whose `upstream_bind_config` sets the selector, and is empty when the selector comes from the
-/// bootstrap bind config. Envoy calls this once per cluster on the main thread. Returning `None`
-/// causes Envoy to reject the cluster.
+/// that the selector is created for. A selector set in the bootstrap bind config is created for
+/// every cluster without its own bind config, including the xDS clusters, each with its own name.
+/// Envoy calls this once per cluster on the main thread. Returning `None` causes Envoy to reject
+/// the cluster.
 pub type NewLocalAddressSelectorConfigFunction =
   fn(
     name: &str,
