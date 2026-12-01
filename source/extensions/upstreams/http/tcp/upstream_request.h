@@ -95,6 +95,8 @@ private:
   StreamInfo::BytesMeterSharedPtr bytes_meter_{std::make_shared<StreamInfo::BytesMeter>()};
   bool downstream_complete_ = false;
   const bool force_reset_on_upstream_half_close_{};
+  bool downstream_headers_sent_{false};
+  bool saw_end_stream_{false};
 };
 
 } // namespace Tcp
