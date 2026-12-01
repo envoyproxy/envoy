@@ -74,7 +74,9 @@ jobs:
             - run: |
                 IMAGES=(
                     envoy:dev
-                    envoy-contrib:contrib-dev)
+                    envoy-distroless:distroless-dev
+                    envoy-contrib:contrib-dev
+                    envoy-contrib-distroless:contrib-distroless-dev)
                 RUNNER_TEMP="%{{ runner.temp }}"
                 . ./.github/workflows/docker_utils.sh
                 skopeo_copy "${IMAGES[*]}"
