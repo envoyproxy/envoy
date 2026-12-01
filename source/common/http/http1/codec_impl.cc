@@ -81,6 +81,16 @@ HeaderKeyFormatterConstPtr encodeOnlyFormatterFromSettings(const Http::Http1Sett
     return std::make_unique<ProperCaseHeaderKeyFormatter>();
   }
 
+  // A stateful formatter normally rides on the header map it was created for while decoding.
+  // Maps it did not decode (local replies, direct responses, or messages that arrived over HTTP/2
+  // or HTTP/3) carry no formatter, so keep one instance that never saw any keys and let it format
+  // those the way it formats any other header it has no original casing for.
+  if (settings.header_key_format_ == Http1Settings::HeaderKeyFormat::StatefulFormatter &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http1_stateful_formatter_on_generated_headers")) {
+    return settings.stateful_header_key_formatter_->create();
+  }
+
   return nullptr;
 }
 

@@ -134,6 +134,9 @@ RUNTIME_GUARD(envoy_reloadable_features_hide_transport_failure_reason_in_respons
 RUNTIME_GUARD(envoy_reloadable_features_hot_restart_propagate_stat_tags);
 RUNTIME_GUARD(envoy_reloadable_features_http1_allow_query_method);
 RUNTIME_GUARD(envoy_reloadable_features_http1_skip_delayed_close_on_idle_drain);
+// Apply a configured HTTP/1 stateful header formatter to headers Envoy generates itself (local
+// replies, direct responses, requests received over HTTP/2) instead of leaving them lowercase.
+RUNTIME_GUARD(envoy_reloadable_features_http1_stateful_formatter_on_generated_headers);
 RUNTIME_GUARD(envoy_reloadable_features_http2_discard_host_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_fix_goaway_loadshed_point);
 RUNTIME_GUARD(envoy_reloadable_features_http2_flood_protection_active_streams);
