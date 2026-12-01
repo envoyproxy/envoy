@@ -265,7 +265,7 @@ void ActiveQuicListener::shutdownListener(const Network::ExtraShutdownListenerOp
   // connections.
   quic_dispatcher_->StopAcceptingNewConnections();
   if (non_dispatched_udp_packet_handler_.has_value()) {
-    startHotRestartDrain();
+    checkHotRestartDrain();
   }
 }
 

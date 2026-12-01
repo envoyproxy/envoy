@@ -96,7 +96,6 @@ envoy_cc_library(
     ],
     deps = [
         "//envoy/event:dispatcher_interface",
-        "//envoy/event:timer_interface",
         "//envoy/network:connection_handler_interface",
         "//envoy/network:exception_interface",
         "//envoy/network:filter_interface",

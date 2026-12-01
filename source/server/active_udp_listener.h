@@ -5,7 +5,6 @@
 #include <memory>
 #include <optional>
 
-#include "envoy/event/timer.h"
 #include "envoy/network/connection_handler.h"
 #include "envoy/network/filter.h"
 #include "envoy/network/listen_socket.h"
@@ -47,7 +46,13 @@ public:
   Network::Listener* listener() override { return udp_listener_.get(); }
 
 protected:
-  void startHotRestartDrain();
+  void checkHotRestartDrain() {
+    if (Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.hot_restart_terminate_drained_parent") &&
+        isDrained()) {
+      hot_restart_drain_tracker_.reset();
+    }
+  }
   virtual bool isDrained() { return false; }
 
   uint32_t destination(const Network::UdpRecvData& /*data*/) const override {
@@ -64,7 +69,6 @@ protected:
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
   std::optional<Network::HotRestartDrainTracker> hot_restart_drain_tracker_{std::in_place};
-  Event::TimerPtr hot_restart_drain_timer_;
 };
 
 /**
@@ -115,7 +119,7 @@ public:
       if (Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
         non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
-        startHotRestartDrain();
+        checkHotRestartDrain();
       }
       return;
     }

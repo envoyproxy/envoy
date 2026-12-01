@@ -30,7 +30,7 @@ The hot restart functionality has the following general architecture:
   ``envoy.reloadable_features.hot_restart_terminate_drained_parent`` (disabled by default)
   allows earlier termination of drained TCP, UDP proxy, and HTTP/3 parents. TCP listening sockets
   must be closed, and connections, UDP sessions, QUIC time-wait state, and pending writes must drain.
-  UDP drain state is checked every 100 milliseconds. Through the existing stats exchange, the child
+  UDP drain state is checked on workers through the existing stats exchange. The child
   takes over UDP sockets before the parent stops reading them and finishes forwarding; termination
   follows a later stats response. UDP requires the guard in both processes, and raw UDP also requires
   ``envoy.reloadable_features.udp_hot_restart_session_handoff``. Disabling parent stats merging

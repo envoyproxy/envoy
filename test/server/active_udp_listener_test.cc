@@ -199,9 +199,12 @@ TEST_P(ActiveUdpListenerTest, MultipleFiltersOnReceiveErrorStopIteration) {
 }
 
 TEST_P(ActiveUdpListenerTest, HotRestartShutdownForwardsUnknownSessions) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
   setup();
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
+  auto& filter = *test_filter;
   // Only the post-shutdown datagram of the registered session is served locally.
   EXPECT_CALL(*test_filter, onData(_));
   active_listener_->addReadFilter(std::move(test_filter));
@@ -216,19 +219,46 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownForwardsUnknownSessions) {
   options.non_dispatched_udp_packet_handler_ = packet_handler;
   active_listener_->shutdownListener(options);
   EXPECT_NE(active_listener_->listener(), nullptr);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
 
   // The registered session is still served locally.
   active_listener_->onData(makeRecvData(1000));
 
   // An unregistered session is forwarded to the child instance without creating local state,
   // so a repeated datagram is forwarded again.
-  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(3);
+  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(5);
   active_listener_->onData(makeRecvData(2000));
   active_listener_->onData(makeRecvData(2000));
 
   // After the handle is dropped, the session is forwarded too.
   handle.reset();
   active_listener_->onData(makeRecvData(1000));
+
+  EXPECT_CALL(filter, isDrained()).WillOnce(Return(false)).WillOnce(Return(true));
+  active_listener_->shutdownListener(options);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  active_listener_->shutdownListener(options);
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, isThreadSafe()).Times(2).WillRepeatedly(Return(false));
+  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  EXPECT_CALL(listener_config_, listenerTag()).Times(2).WillRepeatedly(Return(1));
+  active_listener_->post(makeRecvData(2000));
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  // Stopping the reader must preserve forwarding of packets already queued on this worker.
+  active_listener_->shutdownListener({});
+  EXPECT_EQ(active_listener_->listener(), nullptr);
+  EXPECT_CALL(conn_handler_, getUdpListenerCallbacks(_, _))
+      .Times(2)
+      .WillRepeatedly(Return(Network::UdpListenerCallbacksOptRef{*active_listener_}));
+  posted();
+  posted = nullptr;
+  active_listener_->post(makeRecvData(2000));
+  posted();
+  posted = nullptr;
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
@@ -253,53 +283,6 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
   EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   active_listener_->onData(makeRecvData(1000));
   active_listener_->onData(makeRecvData(2000));
-}
-
-TEST_P(ActiveUdpListenerTest, DrainWaitsForSessionsFiltersAndQueuedPackets) {
-  TestScopedRuntime runtime;
-  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
-  setup();
-  auto filter = std::make_unique<testing::StrictMock<Network::MockUdpListenerReadFilter>>(cb_);
-  auto& filter_ref = *filter;
-  active_listener_->addReadFilter(std::move(filter));
-  auto session = makeRecvData(1000);
-  auto handle = active_listener_->registerHotRestartSession(session.addresses_.local_,
-                                                            session.addresses_.peer_);
-  Event::PostCb posted;
-  EXPECT_CALL(dispatcher_, isThreadSafe()).Times(2).WillRepeatedly(Return(false));
-  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
-    posted = std::move(cb);
-  });
-  EXPECT_CALL(listener_config_, listenerTag()).Times(2).WillRepeatedly(Return(1));
-  active_listener_->post(makeRecvData(2000));
-  auto* timer = new Event::MockTimer(&dispatcher_);
-  EXPECT_CALL(*timer, enableTimer(std::chrono::milliseconds(100), _)).Times(3);
-  Network::MockNonDispatchedUdpPacketHandler packet_handler;
-  Network::ExtraShutdownListenerOptions options;
-  options.non_dispatched_udp_packet_handler_ = packet_handler;
-  active_listener_->shutdownListener(options);
-  timer->invokeCallback();
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
-  handle.reset();
-  EXPECT_CALL(filter_ref, isDrained()).WillOnce(Return(false)).WillOnce(Return(true));
-  timer->invokeCallback();
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
-  timer->invokeCallback();
-  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
-
-  // The regular stop path must preserve forwarding of packets already queued on this worker.
-  active_listener_->shutdownListener({});
-  EXPECT_EQ(active_listener_->listener(), nullptr);
-  EXPECT_CALL(conn_handler_, getUdpListenerCallbacks(_, _))
-      .Times(2)
-      .WillRepeatedly(Return(Network::UdpListenerCallbacksOptRef{*active_listener_}));
-  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(2);
-  posted();
-  posted = nullptr;
-  active_listener_->post(makeRecvData(2000));
-  posted();
-  posted = nullptr;
-  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_P(ActiveUdpListenerTest, RegularShutdownDestroysListener) {

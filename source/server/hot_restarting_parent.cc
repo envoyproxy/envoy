@@ -161,11 +161,9 @@ void HotRestartingParent::onSocketEvent() {
     }
 
     case HotRestartMessage::Request::kStats: {
-      if (wrapped_request->request().stats().stop_udp_listeners()) {
-        internal_->stopUdpListeners();
-      }
       HotRestartMessage wrapped_reply;
-      internal_->exportStatsToChild(wrapped_reply.mutable_reply()->mutable_stats());
+      internal_->exportStatsToChild(wrapped_reply.mutable_reply()->mutable_stats(),
+                                    wrapped_request->request().stats().stop_udp_listeners());
       main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
       break;
     }
@@ -259,7 +257,8 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
 // implementation can negate the benefit of symbolized stat names by periodically reaching the
 // magnitude of memory usage that they are meant to avoid, since this map holds full-string
 // names. The problem can be solved by splitting the export up over many chunks.
-void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply::Stats* stats) {
+void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply::Stats* stats,
+                                                       bool stop_udp_listeners) {
   server_->stats().forEachSinkedGauge(nullptr, [this, stats](Stats::Gauge& gauge) mutable {
     if (gauge.used()) {
       const std::string name = gauge.name();
@@ -314,20 +313,20 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
       return;
     }
   }
+  if (has_udp_listener && !udp_stop_requested_) {
+    Network::ExtraShutdownListenerOptions options;
+    if (stop_udp_listeners) {
+      udp_stop_requested_ = true;
+      options.udp_listener_stop_tracker_ = std::make_shared<Network::HotRestartDrainTracker>();
+    } else {
+      options.non_dispatched_udp_packet_handler_ = *this;
+    }
+    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
+  }
   if (!Network::HotRestartDrainTracker::hasPendingWork()) {
     stats->set_udp_listeners_drained(has_udp_listener && !udp_stop_requested_);
     stats->set_ready_to_terminate(!has_udp_listener || udp_stop_requested_);
   }
-}
-
-void HotRestartingParent::Internal::stopUdpListeners() {
-  if (udp_stop_requested_) {
-    return;
-  }
-  udp_stop_requested_ = true;
-  Network::ExtraShutdownListenerOptions options;
-  options.udp_listener_stop_tracker_ = std::make_shared<Network::HotRestartDrainTracker>();
-  server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
 }
 
 void HotRestartingParent::Internal::recordDynamics(HotRestartMessage::Reply::Stats* stats,
