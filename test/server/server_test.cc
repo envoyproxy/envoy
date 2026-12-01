@@ -309,7 +309,7 @@ protected:
         std::move(process_context_));
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
-    EXPECT_TRUE(server_->api().fileSystem().fileExists(std::string(Platform::null_device_path)));
+    EXPECT_TRUE(server_->api().fileSystem().fileExists(Platform::null_device_path));
   }
 
   void initializeWithHealthCheckParams(const std::string& bootstrap_path, const double timeout,
@@ -328,7 +328,7 @@ protected:
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
 
-    EXPECT_TRUE(server_->api().fileSystem().fileExists(std::string(Platform::null_device_path)));
+    EXPECT_TRUE(server_->api().fileSystem().fileExists(Platform::null_device_path));
   }
 
   Thread::ThreadPtr startTestServer(const std::string& bootstrap_path,
@@ -1366,6 +1366,31 @@ TEST_P(ServerInstanceImplTest, RuntimeNoAdminLayer) {
             server_->admin()->request("/runtime_modify?foo=bar", "POST", response_headers,
                                       response_body));
   EXPECT_EQ("No admin layer specified", response_body);
+}
+
+TEST_P(ServerInstanceImplTest, RuntimeModifyRestartFeatureRejected) {
+  options_.config_yaml_ = "layered_runtime: {layers: [{name: admin, admin_layer: {}}]}";
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Http::TestResponseHeaderMapImpl response_headers;
+  std::string response_body;
+  EXPECT_EQ(Http::Code::BadRequest,
+            server_->admin()->request("/runtime_modify?envoy.restart_features.test_feature=true",
+                                      "POST", response_headers, response_body));
+  EXPECT_FALSE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+}
+
+TEST_P(ServerInstanceImplTest, RuntimeModifyRestartFeatureWithoutFreeze) {
+  options_.config_yaml_ = "layered_runtime: {layers: ["
+                          "{name: static_layer, static_layer: "
+                          "{envoy.restart_features.freeze_restart_features: false}}, "
+                          "{name: admin, admin_layer: {}}]}";
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Http::TestResponseHeaderMapImpl response_headers;
+  std::string response_body;
+  EXPECT_EQ(Http::Code::OK,
+            server_->admin()->request("/runtime_modify?envoy.restart_features.test_feature=true",
+                                      "POST", response_headers, response_body));
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
 }
 
 // Verify that bootstrap fails if RTDS is configured through an EDS cluster

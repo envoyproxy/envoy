@@ -770,22 +770,21 @@ case $CI_TARGET in
               //test/server:cgroup_cpu_simple_integration_test
         ;;
 
-    debug)
-        echo "Testing ${TEST_TARGETS[*]}"
-        # Make sure that there are no regressions to building Envoy with autolink disabled.
-        EXTRA_OPTIONS=(
-            "--define" "library_autolink=disabled")
-        bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
-              "${EXTRA_OPTIONS[@]}" \
-              -c dbg \
-              "${TEST_TARGETS[@]}"
-        echo "bazel debug build with tests..."
-        bazel_envoy_binary_build debug
-        ;;
-
-    debug.server_only)
-        echo "bazel debug build..."
-        bazel_envoy_binary_build debug
+    debug|debug.test|debug.server)
+        if [[ "$CI_TARGET" != "debug.server" ]]; then
+            echo "Testing ${TEST_TARGETS[*]}"
+            # Make sure that there are no regressions to building Envoy with autolink disabled.
+            EXTRA_OPTIONS=(
+                "--define" "library_autolink=disabled")
+            bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
+                  "${EXTRA_OPTIONS[@]}" \
+                  -c dbg \
+                  "${TEST_TARGETS[@]}"
+        fi
+        if [[ "$CI_TARGET" != "debug.test" ]]; then
+            echo "bazel debug build..."
+            bazel_envoy_binary_build debug
+        fi
         ;;
 
     deps)
@@ -830,25 +829,35 @@ case $CI_TARGET in
         deps_update "${DEPENDENCY_ARGS[@]}"
         ;;
 
-    dev)
+    dev|dev.test|dev.server)
         # This doesn't go into CI but is available for developer convenience.
-        echo "bazel fastbuild build with tests..."
-        echo "Building..."
-        bazel_envoy_binary_build fastbuild
-        echo "Testing ${TEST_TARGETS[*]}"
-        bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
-              -c fastbuild "${TEST_TARGETS[@]}"
+        # TODO(wbpcode): run the tests before the binary build, as `debug` and `release` do, so
+        # test failures are reported before the slower binary link.
+        if [[ "$CI_TARGET" != "dev.test" ]]; then
+            echo "bazel fastbuild build..."
+            bazel_envoy_binary_build fastbuild
+        fi
+        if [[ "$CI_TARGET" != "dev.server" ]]; then
+            echo "Testing ${TEST_TARGETS[*]}"
+            bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
+                  -c fastbuild "${TEST_TARGETS[@]}"
+        fi
         ;;
 
-    dev.contrib)
+    dev.contrib|dev.contrib.test|dev.contrib.server)
         # This doesn't go into CI but is available for developer convenience.
-        echo "bazel fastbuild build with contrib extensions and tests..."
-        echo "Building..."
-        bazel_contrib_binary_build fastbuild
-        echo "Testing ${TEST_TARGETS[*]}"
-        bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
-              -c fastbuild \
-              "${TEST_TARGETS[@]}"
+        # TODO(wbpcode): run the tests before the binary build, as `debug` and `release` do, so
+        # test failures are reported before the slower binary link.
+        if [[ "$CI_TARGET" != "dev.contrib.test" ]]; then
+            echo "bazel fastbuild build with contrib extensions..."
+            bazel_contrib_binary_build fastbuild
+        fi
+        if [[ "$CI_TARGET" != "dev.contrib.server" ]]; then
+            echo "Testing ${TEST_TARGETS[*]}"
+            bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
+                  -c fastbuild \
+                  "${TEST_TARGETS[@]}"
+        fi
         ;;
 
     dockerhub-publish)
@@ -1310,12 +1319,25 @@ case $CI_TARGET in
 
     verify_examples)
         pushd "$ENVOY_DOCS_PATH"
-        DEV_CONTAINER_ID=$(docker inspect --format='{{.Id}}' envoyproxy/envoy:dev)
+        # The examples are run with the images that were built here, which are loaded before this
+        # is run. The ids are given to the examples, so that a pass is only cached for these images.
+        # An image that Docker does not have is pulled when an example is built, and that is not
+        # the one that was built here.
+        EXAMPLE_IMAGES=()
+        for tag in dev distroless-dev contrib-dev contrib-distroless-dev; do
+            if image_id="$(docker inspect --format='{{.Id}}' "envoyproxy/envoy:${tag}" 2> /dev/null)"; then
+                EXAMPLE_IMAGES+=("$image_id")
+            else
+                echo "WARNING: envoyproxy/envoy:${tag} is not loaded, the published image will be used" >&2
+                EXAMPLE_IMAGES+=("$tag")
+            fi
+        done
+        EXAMPLE_IMAGE_IDS="$(IFS=,; echo "${EXAMPLE_IMAGES[*]}")"
         bazel test \
               --config=ci \
               --config=examples \
-              --action_env="DEV_CONTAINER_ID=${DEV_CONTAINER_ID}" \
-              --host_action_env="DEV_CONTAINER_ID=${DEV_CONTAINER_ID}" \
+              --@envoy-examples//:envoy-version=dev \
+              --@envoy-examples//:envoy-image-id="${EXAMPLE_IMAGE_IDS}" \
               @envoy-examples//:verify_examples
         popd
         ;;
