@@ -224,6 +224,42 @@ TEST_P(IntegrationTest, PerWorkerStatsAndBalancing) {
   check_listener_stats(0, 1);
 }
 
+TEST_P(IntegrationTest, PerWorkerRequestStatsSeparateHcmPrefixes) {
+  autonomous_upstream_ = true;
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* first = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    auto* first_filter = first->mutable_filter_chains(0)->mutable_filters(0);
+    auto hcm = MessageUtil::anyConvert<
+        envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager>(
+        first_filter->typed_config());
+    hcm.set_stat_prefix("first");
+    hcm.set_emit_per_worker_stats(true);
+    first_filter->mutable_typed_config()->PackFrom(hcm);
+
+    auto* second = bootstrap.mutable_static_resources()->add_listeners();
+    second->CopyFrom(*first);
+    second->set_name("second");
+    hcm.set_stat_prefix("second");
+    second->mutable_filter_chains(0)->mutable_filters(0)->mutable_typed_config()->PackFrom(hcm);
+  });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto first_response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(first_response->waitForEndStream());
+  test_server_->waitForCounter("http.first.worker_0.downstream_rq_total", Eq(1));
+  EXPECT_EQ(nullptr, test_server_->counter("http.second.worker_0.downstream_rq_total"));
+
+  auto second_client = makeHttpConnection(lookupPort("second"));
+  auto second_response = second_client->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(second_response->waitForEndStream());
+  test_server_->waitForCounter("http.second.worker_0.downstream_rq_total", Eq(1));
+  EXPECT_EQ(1, test_server_->counter("http.first.worker_0.downstream_rq_total")->value());
+
+  codec_client_->close();
+  second_client->close();
+}
+
 // Verify that Envoy starts and serves traffic with worker CPU affinity enabled. On Linux this pins
 // each worker thread to a CPU, on other platforms it is a no-op.
 TEST_P(IntegrationTest, WorkerCpuAffinity) {

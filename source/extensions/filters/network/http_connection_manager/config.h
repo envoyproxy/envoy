@@ -243,6 +243,7 @@ public:
   bool shouldMergeSlashes() const override { return merge_slashes_; }
   bool shouldStripTrailingHostDot() const override { return strip_trailing_host_dot_; }
   bool recordRouteResolutionStats() const override { return record_route_resolution_stats_; }
+  bool emitPerWorkerStats() const override { return emit_per_worker_stats_; }
   Http::StripPortType stripPortType() const override { return strip_port_type_; }
   envoy::config::core::v3::HttpProtocolOptions::HeadersWithUnderscoresAction
   headersWithUnderscoresAction() const override {
@@ -391,6 +392,7 @@ private:
       PathWithEscapedSlashesAction path_with_escaped_slashes_action_;
   const bool strip_trailing_host_dot_;
   const bool record_route_resolution_stats_;
+  const bool emit_per_worker_stats_;
   const uint64_t max_requests_per_connection_;
   const std::unique_ptr<HttpConnectionManagerProto::ProxyStatusConfig> proxy_status_config_;
   const Http::HeaderValidatorFactoryPtr header_validator_factory_;

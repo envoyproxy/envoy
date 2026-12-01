@@ -5771,6 +5771,52 @@ TEST_F(HttpConnectionManagerImplTest, TransportFailureReasonPropagationLocalClos
             filter_callbacks_.connection_.stream_info_.downstreamTransportFailureReason());
 }
 
+TEST_F(HttpConnectionManagerImplTest, PerWorkerRequestStatsAtStreamCreation) {
+  NiceMock<Event::MockDispatcher> worker_dispatcher("worker_1");
+  ON_CALL(filter_callbacks_.connection_, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  emit_per_worker_stats_ = true;
+  setup(SetupOpts().setTracing(false));
+  ON_CALL(*codec_, protocol()).WillByDefault(Return(Protocol::Http2));
+
+  const auto counter = fake_stats_.findCounterByString("worker_1.downstream_rq_total");
+  ASSERT_TRUE(counter.has_value());
+  EXPECT_EQ(0, counter->value());
+  EXPECT_EQ("worker.downstream_rq_total", counter->tagExtractedName());
+  EXPECT_THAT(counter->tags(), Contains(Stats::Tag{"envoy.worker_id", "1"}));
+  EXPECT_FALSE(fake_stats_.findCounterByString("worker_0.downstream_rq_total").has_value());
+
+  Buffer::OwnedImpl fake_input;
+  conn_manager_->createCodec(fake_input);
+  // Both streams are counted before any headers are decoded or responses are completed.
+  conn_manager_->newStream(response_encoder_);
+  conn_manager_->newStream(response_encoder_);
+  EXPECT_EQ(2, counter->value());
+  EXPECT_EQ(stats_.named_.downstream_rq_total_.value(), counter->value());
+  EXPECT_EQ(0, stats_.named_.downstream_rq_completed_.value());
+
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+  worker_dispatcher.clearDeferredDeleteList();
+  EXPECT_EQ(2, counter->value());
+  conn_manager_.reset();
+}
+
+TEST_F(HttpConnectionManagerImplTest, PerWorkerRequestStatsDisabledByDefault) {
+  NiceMock<Event::MockDispatcher> worker_dispatcher("worker_0");
+  ON_CALL(filter_callbacks_.connection_, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  setup(SetupOpts().setTracing(false));
+  EXPECT_FALSE(fake_stats_.findCounterByString("worker_0.downstream_rq_total").has_value());
+  conn_manager_.reset();
+}
+
+TEST_F(HttpConnectionManagerImplTest, PerWorkerRequestStatsSkippedOnNonWorkerDispatcher) {
+  emit_per_worker_stats_ = true;
+  setup(SetupOpts().setTracing(false));
+  // The test dispatcher, like the admin dispatcher, has no worker ID.
+  EXPECT_FALSE(filter_callbacks_.connection_.dispatcher_.workerId().has_value());
+  EXPECT_FALSE(fake_stats_.findCounterByString("worker.downstream_rq_total").has_value());
+  conn_manager_.reset();
+}
+
 // Route resolution time and count are measured per stream and readable through StreamInfo.
 TEST_F(HttpConnectionManagerImplTest, RouteResolutionTimeAndCount) {
   setup();

@@ -677,6 +677,7 @@ private:
   // default stat set is unchanged.
   OptRef<Stats::Histogram> route_resolution_time_us_histogram_;
   OptRef<Stats::Histogram> route_resolutions_histogram_;
+  OptRef<Stats::Counter> per_worker_request_counter_;
   ServerConnectionPtr codec_;
   std::list<ActiveStreamPtr> streams_;
   Stats::TimespanPtr conn_length_;

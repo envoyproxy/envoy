@@ -2040,6 +2040,29 @@ TEST_F(HttpConnectionManagerConfigTest, RouteResolutionStatsEnabled) {
   EXPECT_TRUE(config.recordRouteResolutionStats());
 }
 
+TEST_F(HttpConnectionManagerConfigTest, PerWorkerStats) {
+  const std::string yaml_string = R"EOF(
+  stat_prefix: ingress_http
+  route_config:
+    name: local_route
+  http_filters:
+  - name: envoy.filters.http.router
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  )EOF";
+
+  auto proto_config = parseHttpConnectionManagerFromYaml(yaml_string);
+  for (const bool enabled : {false, true}) {
+    proto_config.set_emit_per_worker_stats(enabled);
+    HttpConnectionManagerConfig config(proto_config, context_, date_provider_,
+                                       route_config_provider_manager_,
+                                       &scoped_routes_config_provider_manager_, tracer_manager_,
+                                       *filter_config_provider_manager_, creation_status_);
+    ASSERT_OK(creation_status_);
+    EXPECT_EQ(enabled, config.emitPerWorkerStats());
+  }
+}
+
 // Validated that by default we allow requests with header names containing underscores.
 TEST_F(HttpConnectionManagerConfigTest, HeadersWithUnderscoresAllowedByDefault) {
   const std::string yaml_string = R"EOF(
