@@ -2320,6 +2320,7 @@ envoy_cc_test(
 
 envoy_cc_test(
     name = "load_stats_integration_test",
+    size = "large",
     srcs = ["load_stats_integration_test.cc"],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
@@ -2327,6 +2328,10 @@ envoy_cc_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
+    # Every test waits for load reports in real time, and runs with
+    # envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+    # Shard it enough to bring the run time in line with other integration tests.
+    shard_count = 2,
     deps = [
         ":http_integration_lib",
         "//envoy/network:address_interface",
