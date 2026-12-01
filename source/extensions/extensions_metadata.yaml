@@ -1911,7 +1911,7 @@ envoy.upstreams.http.dynamic_modules:
   categories:
   - envoy.upstreams
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
 envoy.upstreams.http.reverse_tunnel:
   categories:
   - envoy.upstream_options
