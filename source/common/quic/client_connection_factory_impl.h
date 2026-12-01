@@ -38,6 +38,7 @@ struct PersistentQuicInfoImpl : public Http::PersistentQuicInfo {
   // TODO(danzh): Add a config knob to configure connection migration.
   quic::QuicConnectionMigrationConfig migration_config_;
   QuicClientPacketWriterFactoryPtr writer_factory_;
+  bool prefer_gro_{true};
 };
 
 std::unique_ptr<PersistentQuicInfoImpl>

@@ -62,13 +62,13 @@ QuicClientPacketWriterFactory::CreationResult
 QuicPlatformPacketWriterFactory::createSocketAndQuicPacketWriter(
     Network::Address::InstanceConstSharedPtr server_addr, quic::QuicNetworkHandle network,
     Network::Address::InstanceConstSharedPtr& local_addr,
-    const Network::ConnectionSocket::OptionsSharedPtr& options) {
+    const Network::ConnectionSocket::OptionsSharedPtr& options, bool prefer_gro) {
   auto custom_bind_func = [](Network::ConnectionSocket& socket, quic::QuicNetworkHandle net) {
     SystemHelper::getInstance().bindSocketToNetwork(socket, net);
   };
 
-  Network::ConnectionSocketPtr connection_socket =
-      createConnectionSocket(server_addr, local_addr, options, network, custom_bind_func);
+  Network::ConnectionSocketPtr connection_socket = createConnectionSocket(
+      server_addr, local_addr, options, network, custom_bind_func, prefer_gro);
 
   Network::IoHandle& io_handle = connection_socket->ioHandle();
   return {std::make_unique<EnvoyQuicPacketWriter>(

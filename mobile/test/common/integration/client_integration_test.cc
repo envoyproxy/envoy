@@ -720,7 +720,7 @@ TEST_P(ClientIntegrationTest, Http3LargeResponseWithRecvMmsg) {
   const bool supports_mmsg = sys_calls.supportsMmsg();
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
 
-  builder_.addRuntimeGuard("quic_client_prefer_mmsg_over_gro", true);
+  builder_.setQuicClientPreferGro(false);
 
   initialize();
   std::string data(1024 * 64, 'a');

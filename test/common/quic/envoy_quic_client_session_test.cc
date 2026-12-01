@@ -51,17 +51,15 @@ public:
 
 class TestEnvoyQuicClientConnection : public EnvoyQuicClientConnection {
 public:
-  TestEnvoyQuicClientConnection(const quic::QuicConnectionId& server_connection_id,
-                                quic::QuicConnectionHelperInterface& helper,
-                                quic::QuicAlarmFactory& alarm_factory,
-                                quic::QuicPacketWriter* writer,
-                                const quic::ParsedQuicVersionVector& supported_versions,
-                                Event::Dispatcher& dispatcher,
-                                Network::ConnectionSocketPtr&& connection_socket,
-                                quic::ConnectionIdGeneratorInterface& generator)
+  TestEnvoyQuicClientConnection(
+      const quic::QuicConnectionId& server_connection_id,
+      quic::QuicConnectionHelperInterface& helper, quic::QuicAlarmFactory& alarm_factory,
+      quic::QuicPacketWriter* writer, const quic::ParsedQuicVersionVector& supported_versions,
+      Event::Dispatcher& dispatcher, Network::ConnectionSocketPtr&& connection_socket,
+      quic::ConnectionIdGeneratorInterface& generator, bool prefer_gro = true)
       : EnvoyQuicClientConnection(server_connection_id, helper, alarm_factory, writer, true,
                                   supported_versions, dispatcher, std::move(connection_socket),
-                                  generator) {
+                                  generator, prefer_gro) {
     SetEncrypter(quic::ENCRYPTION_FORWARD_SECURE,
                  std::make_unique<quic::test::TaggingEncrypter>(quic::ENCRYPTION_FORWARD_SECURE));
     InstallDecrypter(quic::ENCRYPTION_FORWARD_SECURE,
@@ -154,8 +152,10 @@ public:
     quic_connection_ = new TestEnvoyQuicClientConnection(
         quic::test::TestConnectionId(), connection_helper_, alarm_factory_,
         (quiche_handles_migration_ ? wrapper : static_cast<quic::QuicPacketWriter*>(writer_)),
-        quic_version_, *dispatcher_, createConnectionSocket(peer_addr_, self_addr_, nullptr),
-        connection_id_generator_);
+        quic_version_, *dispatcher_,
+        createConnectionSocket(peer_addr_, self_addr_, nullptr, quic::kInvalidNetworkHandle,
+                               nullptr, prefer_gro_),
+        connection_id_generator_, prefer_gro_);
     EnvoyQuicClientConnection::EnvoyQuicMigrationHelper* migration_helper = nullptr;
     if (!quiche_handles_migration_) {
       quic_connection_->setWriterFactory(writer_factory_);
@@ -258,6 +258,7 @@ protected:
   bool quiche_handles_migration_;
   quic::QuicConnectionMigrationConfig migration_config_{quicConnectionMigrationDisableAllConfig()};
   QuicClientPacketWriterFactoryImpl writer_factory_;
+  bool prefer_gro_{true};
 };
 
 INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionTests, EnvoyQuicClientSessionTest,
@@ -901,6 +902,8 @@ public:
 
   void SetUp() override {
     EXPECT_CALL(os_sys_calls_, supportsUdpGro()).WillRepeatedly(Return(false));
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "true"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
 
@@ -909,6 +912,7 @@ protected:
   const bool is_udp_gro_supported_on_platform_;
 
 private:
+  TestScopedRuntime scoped_runtime_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_;
 };
 
@@ -918,7 +922,7 @@ INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionDisallowMmsgTests,
                                           testing::Bool()));
 
 // Ensures that the Network::Utility::readFromSocket function uses `recvmsg` for client QUIC
-// connections when GRO is not supported.
+// connections when GRO is not supported and `disallow_quic_client_udp_mmsg` is enabled.
 TEST_P(EnvoyQuicClientSessionDisallowMmsgTest, UsesRecvMsgWhenNoGro) {
   // Have to connect the QUIC session, so that the socket is set up so we can do I/O on it.
   envoy_quic_session_->connect();
@@ -961,9 +965,6 @@ class EnvoyQuicClientSessionAllowMmsgTest : public EnvoyQuicClientSessionTest {
 public:
   void SetUp() override {
     EXPECT_CALL(os_sys_calls_, supportsUdpGro()).WillRepeatedly(Return(false));
-
-    scoped_runtime_.mergeValues(
-        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "false"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
 
@@ -971,7 +972,6 @@ protected:
   NiceMock<MockOsSysCallsImpl> os_sys_calls_;
 
 private:
-  TestScopedRuntime scoped_runtime_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_{&os_sys_calls_};
 };
 
@@ -992,7 +992,7 @@ TEST_P(EnvoyQuicClientSessionAllowMmsgTest, UsesRecvMmsgWhenNoGroAndMmsgAllowed)
   slice.mem_ = write_data.data();
   slice.len_ = write_data.length();
 
-  // Make sure recvmmsg is used when GRO isn't supported.
+  // Make sure recvmmsg is used by default when GRO isn't supported.
   EXPECT_CALL(os_sys_calls_, supportsUdpGro()).WillRepeatedly(Return(false));
   EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _)).Times(0);
   EXPECT_CALL(os_sys_calls_, recvmmsg(_, _, _, _, _))
@@ -1009,28 +1009,23 @@ TEST_P(EnvoyQuicClientSessionAllowMmsgTest, UsesRecvMmsgWhenNoGroAndMmsgAllowed)
                       dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
 }
 
-class EnvoyQuicClientSessionPreferMmsgOverGroTest : public EnvoyQuicClientSessionTest {
+class EnvoyQuicClientSessionDisableGroTest : public EnvoyQuicClientSessionTest {
 public:
   void SetUp() override {
-    scoped_runtime_.mergeValues(
-        {{"envoy.reloadable_features.quic_client_prefer_mmsg_over_gro", "true"}});
+    prefer_gro_ = false;
     EnvoyQuicClientSessionTest::SetUp();
   }
-
-private:
-  TestScopedRuntime scoped_runtime_;
 };
 
-INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionPreferMmsgOverGroTests,
-                         EnvoyQuicClientSessionPreferMmsgOverGroTest,
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionDisableGroTests,
+                         EnvoyQuicClientSessionDisableGroTest,
                          testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
                                           testing::Bool()));
 
-// Exercises the real kernel `recvmmsg()` path end-to-end when `quic_client_prefer_mmsg_over_gro`
-// is enabled (even while `disallow_quic_client_udp_mmsg` remains at its default value `true`),
-// verifying UDP_GRO is left unset, multiple queued packets are delivered, per-packet TOS/ECN
-// marks are preserved, and socket address caching works.
-TEST_P(EnvoyQuicClientSessionPreferMmsgOverGroTest, ReceivesMultiplePacketsViaRecvMmsg) {
+// Exercises the real kernel `recvmmsg()` path end-to-end when `prefer_gro` is false, verifying
+// UDP_GRO is left unset, multiple queued packets are delivered, per-packet TOS/ECN marks are
+// preserved, and socket address caching works.
+TEST_P(EnvoyQuicClientSessionDisableGroTest, ReceivesMultiplePacketsViaRecvMmsg) {
   if (!Api::OsSysCallsSingleton::get().supportsMmsg()) {
     GTEST_SKIP() << "Platform doesn't support recvmmsg.";
   }
@@ -1117,18 +1112,17 @@ TEST_P(EnvoyQuicClientSessionPreferMmsgOverGroTest, ReceivesMultiplePacketsViaRe
   EXPECT_EQ(cached_peer_address.get(), quic_connection_->getLastPeerAddress().get());
 }
 
-class EnvoyQuicClientSessionPreferMmsgFallbackToGroTest : public EnvoyQuicClientSessionTest {
+class EnvoyQuicClientSessionDisableGroNoMmsgTest : public EnvoyQuicClientSessionTest {
 public:
-  EnvoyQuicClientSessionPreferMmsgFallbackToGroTest()
+  EnvoyQuicClientSessionDisableGroNoMmsgTest()
       : is_udp_gro_supported_on_platform_(Api::OsSysCallsSingleton::get().supportsUdpGro()),
         singleton_injector_(&os_sys_calls_) {}
 
   void SetUp() override {
+    prefer_gro_ = false;
     EXPECT_CALL(os_sys_calls_, supportsUdpGro())
         .WillRepeatedly(Return(is_udp_gro_supported_on_platform_));
     EXPECT_CALL(os_sys_calls_, supportsMmsg()).WillRepeatedly(Return(false));
-    scoped_runtime_.mergeValues(
-        {{"envoy.reloadable_features.quic_client_prefer_mmsg_over_gro", "true"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
 
@@ -1137,30 +1131,27 @@ protected:
   const bool is_udp_gro_supported_on_platform_;
 
 private:
-  TestScopedRuntime scoped_runtime_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_;
 };
 
-INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionPreferMmsgFallbackToGroTests,
-                         EnvoyQuicClientSessionPreferMmsgFallbackToGroTest,
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionDisableGroNoMmsgTests,
+                         EnvoyQuicClientSessionDisableGroNoMmsgTest,
                          testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
                                           testing::Bool()));
 
-// Ensures that if `quic_client_prefer_mmsg_over_gro` is enabled on a platform that supports GRO
-// but not `recvmmsg()`, QUIC client falls back to GRO rather than single-packet `recvmsg()`.
-TEST_P(EnvoyQuicClientSessionPreferMmsgFallbackToGroTest, UsesUdpGroWhenMmsgUnsupported) {
-  if (!is_udp_gro_supported_on_platform_) {
-    GTEST_SKIP() << "Platform doesn't support GRO.";
-  }
-
+// Ensures that if `prefer_gro` is false on a platform that doesn't support `recvmmsg()`,
+// QUIC client leaves UDP_GRO unset and falls back to `recvmsg()`.
+TEST_P(EnvoyQuicClientSessionDisableGroNoMmsgTest, UsesRecvMsgWhenGroDisabledAndMmsgUnsupported) {
   envoy_quic_session_->connect();
 
-  int sock_opt = -1;
-  socklen_t sock_len = sizeof(int);
-  EXPECT_EQ(0, quic_connection_->connectionSocket()
-                   ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
-                   .return_value_);
-  EXPECT_EQ(1, sock_opt);
+  if (is_udp_gro_supported_on_platform_) {
+    int sock_opt = -1;
+    socklen_t sock_len = sizeof(int);
+    EXPECT_EQ(0, quic_connection_->connectionSocket()
+                     ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                     .return_value_);
+    EXPECT_EQ(0, sock_opt);
+  }
 
   std::string write_data = "abc";
   Buffer::RawSlice slice;
@@ -1176,7 +1167,7 @@ TEST_P(EnvoyQuicClientSessionPreferMmsgFallbackToGroTest, UsesUdpGroWhenMmsgUnsu
 
   peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_);
 
-  EXPECT_LOG_CONTAINS("trace", "starting gro recvmsg with max",
+  EXPECT_LOG_CONTAINS("trace", "starting recvmsg with max",
                       dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
 }
 

@@ -52,6 +52,9 @@ protected:
     if (set_num_timeouts_to_trigger_port_migration_) {
       protocol_options->mutable_num_timeouts_to_trigger_port_migration()->set_value(2);
     }
+    if (client_prefer_gro_.has_value()) {
+      protocol_options->mutable_client_prefer_gro()->set_value(*client_prefer_gro_);
+    }
     protocol_options->set_connection_options("5RTO,ACKD");
     protocol_options->set_client_connection_options("6RTO,AKD4");
     quic_info_ =
@@ -125,6 +128,7 @@ protected:
       quic::kQuicDefaultConnectionIdLength};
   bool enable_connection_migration_{false};
   bool migrate_idle_sessions_{false};
+  std::optional<bool> client_prefer_gro_;
 };
 
 TEST_P(QuicNetworkConnectionTest, BufferLimits) {
@@ -140,6 +144,7 @@ TEST_P(QuicNetworkConnectionTest, BufferLimits) {
   EXPECT_TRUE(client_connection->connecting());
   ASSERT(session != nullptr);
   EXPECT_EQ(highWatermark(session), 45);
+  EXPECT_TRUE(quic_info_->prefer_gro_);
   EXPECT_EQ(std::nullopt, session->unixSocketPeerCredentials());
   EXPECT_NE(std::nullopt, session->lastRoundTripTime());
   EXPECT_THAT(session->GetAlpnsToOffer(), testing::ElementsAre("h3"));
@@ -332,6 +337,32 @@ TEST_P(QuicNetworkConnectionTest, Srtt) {
   EnvoyQuicClientSession* session = static_cast<EnvoyQuicClientSession*>(client_connection.get());
 
   EXPECT_EQ(session->config()->GetInitialRoundTripTimeUsToSend(), 5);
+  session->Initialize();
+  client_connection->connect();
+  EXPECT_TRUE(client_connection->connecting());
+  client_connection->close(Network::ConnectionCloseType::NoFlush);
+}
+
+TEST_P(QuicNetworkConnectionTest, ClientPreferGroDisabled) {
+  client_prefer_gro_ = false;
+  initialize();
+  EXPECT_FALSE(quic_info_->prefer_gro_);
+
+  std::unique_ptr<Network::ClientConnection> client_connection = createQuicNetworkConnection(
+      *quic_info_, crypto_config_,
+      quic::QuicServerId{factory_->clientContextConfig()->serverNameIndication(), PEER_PORT},
+      dispatcher_, test_address_, local_address_, quic_stat_names_, {}, *store_.rootScope(),
+      nullptr, nullptr, connection_id_generator_, *factory_);
+  EnvoyQuicClientSession* session = static_cast<EnvoyQuicClientSession*>(client_connection.get());
+  auto* quic_connection = static_cast<EnvoyQuicClientConnection*>(session->connection());
+  if (Api::OsSysCallsSingleton::get().supportsUdpGro()) {
+    int sock_opt = -1;
+    socklen_t sock_len = sizeof(sock_opt);
+    EXPECT_EQ(0, quic_connection->connectionSocket()
+                     ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                     .return_value_);
+    EXPECT_EQ(0, sock_opt);
+  }
   session->Initialize();
   client_connection->connect();
   EXPECT_TRUE(client_connection->connecting());

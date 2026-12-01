@@ -58,7 +58,6 @@ RUNTIME_GUARD(envoy_reloadable_features_connectivity_grid_prevent_double_h2_sche
 RUNTIME_GUARD(envoy_reloadable_features_decouple_explicit_drain_pools_and_dns_refresh);
 RUNTIME_GUARD(envoy_reloadable_features_default_client_tls_max_version_is_1_3);
 RUNTIME_GUARD(envoy_reloadable_features_direct_local_reply_flush_saved_response_metadata);
-RUNTIME_GUARD(envoy_reloadable_features_disallow_quic_client_udp_mmsg);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_redirect_prefix_rewrite_with_path_match_policy);
 // When enabled, which is the default, a load of a dynamic module that is already loaded runs its
 // envoy_dynamic_module_on_program_init again if it failed before, for example on a module that
@@ -416,11 +415,10 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 
-// When enabled, QUIC client connections prefer `recvmmsg()` over `UDP_GRO` when `recvmmsg()` is
-// supported by the platform, leaving `UDP_GRO` unset on the client UDP socket. When disabled (the
-// default), QUIC client connections continue to use `UDP_GRO` when supported.
-// TODO(abeyad): Evaluate in production and either make this a config option or remove.
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_quic_client_prefer_mmsg_over_gro);
+// When enabled, QUIC client connections disallow `recvmmsg()` and fall back to single-packet
+// `recvmsg()` when UDP GRO is unavailable or disabled via `QuicProtocolOptions.client_prefer_gro`.
+// Disabled by default so QUIC clients fall back from UDP GRO to `recvmmsg()` when supported.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_disallow_quic_client_udp_mmsg);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT

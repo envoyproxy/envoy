@@ -81,7 +81,8 @@ void EnvoyQuicClientConnection::EnvoyQuicClinetPathContextFactory::CreatePathVal
   // new_local_address will be re-assigned if it is nullptr.
   QuicClientPacketWriterFactory::CreationResult result =
       writer_factory_.createSocketAndQuicPacketWriter(remote_address, network, new_local_address,
-                                                      connection_.connectionSocket()->options());
+                                                      connection_.connectionSocket()->options(),
+                                                      connection_.prefer_gro_);
   connection_.setUpConnectionSocket(*result.socket_, connection_.delegate_);
   result_delegate->OnCreationSucceeded(std::make_unique<EnvoyQuicClientPathValidationContext>(
       envoyIpAddressToQuicSocketAddress(new_local_address->ip()), peer_address, network,
@@ -134,7 +135,7 @@ EnvoyQuicClientConnection::EnvoyQuicClientConnection(
     quic::QuicAlarmFactory& alarm_factory, quic::QuicPacketWriter* writer, bool owns_writer,
     const quic::ParsedQuicVersionVector& supported_versions, Event::Dispatcher& dispatcher,
     Network::ConnectionSocketPtr&& connection_socket,
-    quic::ConnectionIdGeneratorInterface& generator)
+    quic::ConnectionIdGeneratorInterface& generator, bool prefer_gro)
     : quic::QuicConnection(server_connection_id, quic::QuicSocketAddress(),
                            envoyIpAddressToQuicSocketAddress(
                                connection_socket->connectionInfoProvider().remoteAddress()->ip()),
@@ -143,8 +144,7 @@ EnvoyQuicClientConnection::EnvoyQuicClientConnection(
       QuicNetworkConnection(std::move(connection_socket)), dispatcher_(dispatcher),
       disallow_mmsg_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.disallow_quic_client_udp_mmsg")),
-      prefer_mmsg_over_gro_(Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.quic_client_prefer_mmsg_over_gro")) {}
+      prefer_gro_(prefer_gro) {}
 
 void EnvoyQuicClientConnection::processPacket(
     Network::Address::InstanceConstSharedPtr local_address,
@@ -268,7 +268,8 @@ void EnvoyQuicClientConnection::probeWithNewPort(const quic::QuicSocketAddress& 
           (peer_addr == peer_address()
                ? connectionSocket()->connectionInfoProvider().remoteAddress()
                : quicAddressToEnvoyAddressInstance(peer_addr)),
-          quic::kInvalidNetworkHandle, new_local_address, connectionSocket()->options());
+          quic::kInvalidNetworkHandle, new_local_address, connectionSocket()->options(),
+          prefer_gro_);
   setUpConnectionSocket(*creation_result.socket_, delegate_);
   auto writer = std::move(creation_result.writer_);
   quic::QuicSocketAddress self_address = envoyIpAddressToQuicSocketAddress(
@@ -342,15 +343,13 @@ void EnvoyQuicClientConnection::onFileEvent(uint32_t events,
 
   // It's possible for a write event callback to close the connection, in such case ignore read
   // event processing.
-  // By default QUIC client uses GRO when supported, unless `quic_client_prefer_mmsg_over_gro` is
-  // enabled and `recvmmsg()` is supported.
+  // By default QUIC client uses GRO when preferred and supported, falling back to `recvmmsg()`
+  // when allowed and supported, or `recvmsg()` otherwise.
   if (connected() && (events & Event::FileReadyType::Read)) {
-    const bool use_mmsg_over_gro =
-        prefer_mmsg_over_gro_ && connection_socket.ioHandle().supportsMmsg();
     Api::IoErrorPtr err = Network::Utility::readPacketsFromSocket(
         connection_socket.ioHandle(), *connection_socket.connectionInfoProvider().localAddress(),
-        *this, dispatcher_.timeSource(), /*allow_gro=*/!use_mmsg_over_gro,
-        /*allow_mmsg=*/use_mmsg_over_gro || !disallow_mmsg_, packets_dropped_);
+        *this, dispatcher_.timeSource(), /*allow_gro=*/prefer_gro_,
+        /*allow_mmsg=*/!disallow_mmsg_, packets_dropped_);
     if (err == nullptr) {
       // If this READ event is on the probing socket and any packet read failed the path validation
       // (i.e. via STATELESS_RESET), the probing socket should have been closed and the default

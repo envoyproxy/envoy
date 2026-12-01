@@ -2585,20 +2585,30 @@ TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesConfiguredSniWithRuntimeGuard
 }
 
 // Verifies that QUIC client connections (both downstream client and Envoy's upstream HTTP/3
-// client) use `recvmmsg()` end-to-end (leaving `UDP_GRO` unset) when
-// `quic_client_prefer_mmsg_over_gro` is enabled.
-TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWhenPreferredOverGro) {
+// client) leave `UDP_GRO` unset and use `recvmmsg()` end-to-end when
+// `QuicProtocolOptions.client_prefer_gro` is set to false.
+TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWhenPreferGroDisabled) {
   setUpstreamProtocol(Http::CodecType::HTTP3);
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_client_prefer_mmsg_over_gro",
-                                    "true");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http3_protocol_options()
+        ->mutable_quic_protocol_options()
+        ->mutable_client_prefer_gro()
+        ->set_value(false);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
   initialize();
+  dynamic_cast<Quic::PersistentQuicInfoImpl&>(*quic_connection_persistent_info_).prefer_gro_ =
+      false;
 
   const bool supports_mmsg = Api::OsSysCallsSingleton::get().supportsMmsg();
   const bool supports_gro = Api::OsSysCallsSingleton::get().supportsUdpGro();
   constexpr size_t kResponseSize = 64 * 1024;
   auto run_request = [&]() {
     codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
-    if (supports_mmsg && supports_gro) {
+    if (supports_gro) {
       int sock_opt = -1;
       socklen_t sock_len = sizeof(int);
       EXPECT_EQ(0, quic_connection_->connectionSocket()

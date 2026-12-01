@@ -191,7 +191,8 @@ Network::ConnectionSocketPtr createConnectionSocket(
     const Network::ConnectionSocket::OptionsSharedPtr& options,
     quic::QuicNetworkHandle network = quic::kInvalidNetworkHandle,
     std::function<void(Network::ConnectionSocket&, quic::QuicNetworkHandle)> custom_bind_func =
-        nullptr);
+        nullptr,
+    bool prefer_gro = true);
 
 // Convert a cert in string form to X509 object.
 // Return nullptr if the bytes passed cannot be passed.

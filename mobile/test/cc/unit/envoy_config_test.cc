@@ -133,6 +133,27 @@ TEST(TestConfig, SetKeepAliveInitialIntervalMilliseconds) {
   EXPECT_THAT(config_str, HasSubstr("initial_interval { seconds: 3 }"));
 }
 
+TEST(TestConfig, SetQuicClientPreferGro) {
+  {
+    EngineBuilder engine_builder;
+    std::unique_ptr<Bootstrap> bootstrap = engine_builder.generateBootstrap();
+    EXPECT_THAT(bootstrap->ShortDebugString(), Not(HasSubstr("client_prefer_gro")));
+  }
+  {
+    EngineBuilder engine_builder;
+    engine_builder.setQuicClientPreferGro(false);
+    std::unique_ptr<Bootstrap> bootstrap = engine_builder.generateBootstrap();
+    // In proto3 text format, BoolValue with value=false serializes with empty braces.
+    EXPECT_THAT(bootstrap->ShortDebugString(), HasSubstr("client_prefer_gro { }"));
+  }
+  {
+    EngineBuilder engine_builder;
+    engine_builder.setQuicClientPreferGro(true);
+    std::unique_ptr<Bootstrap> bootstrap = engine_builder.generateBootstrap();
+    EXPECT_THAT(bootstrap->ShortDebugString(), HasSubstr("client_prefer_gro { value: true }"));
+  }
+}
+
 TEST(TestConfig, SameFlagMultiTimes) {
   EngineBuilder engine_builder;
   engine_builder.addRuntimeGuard("quic_no_tcp_delay", true)

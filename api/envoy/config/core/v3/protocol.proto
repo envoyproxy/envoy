@@ -57,7 +57,7 @@ message QuicKeepAliveSettings {
 }
 
 // QUIC protocol options which apply to both downstream and upstream connections.
-// [#next-free-field: 14]
+// [#next-free-field: 15]
 message QuicProtocolOptions {
   // Config for QUIC connection migration across network interfaces, i.e. cellular to WIFI, upon
   // network change events from the platform, i.e. the current network gets
@@ -184,6 +184,13 @@ message QuicProtocolOptions {
   // Communication with Network Elements) and process SCONE packets.
   // If not present, the QUICHE default behavior will be used.
   google.protobuf.BoolValue enable_scone = 13;
+
+  // If true (the default), QUIC client connections will prefer using UDP GRO (Generic Receive
+  // Offload) to read packets from the UDP socket when supported by the platform. If false, QUIC
+  // client connections will skip UDP GRO and fall back to ``recvmmsg()`` when supported, or
+  // ``recvmsg()`` otherwise.
+  // This has no effect on server sessions.
+  google.protobuf.BoolValue client_prefer_gro = 14;
 }
 
 message UpstreamHttpProtocolOptions {
