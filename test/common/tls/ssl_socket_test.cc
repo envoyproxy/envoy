@@ -8713,9 +8713,9 @@ protected:
     client_connection_ = dispatcher_->createClientConnection(
         socket_->connectionInfoProvider().localAddress(), source_address_,
         std::move(transport_socket), nullptr, nullptr);
+    read_filter_ = std::make_shared<Network::MockReadFilter>();
     client_connection_->addConnectionCallbacks(client_callbacks_);
     client_connection_->connect();
-    read_filter_ = std::make_shared<Network::MockReadFilter>();
   }
 
   void readBufferLimitTest(uint32_t read_buffer_limit, uint32_t expected_chunk_size,
@@ -8897,8 +8897,8 @@ protected:
           server_connection_ = dispatcher_->createServerConnection(
               std::move(socket), server_ssl_socket_factory_->createDownstreamTransportSocket(),
               stream_info_);
-          server_connection_->addConnectionCallbacks(server_callbacks_);
           server_connection_->addReadFilter(read_filter_);
+          server_connection_->addConnectionCallbacks(server_callbacks_);
         });
     EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
@@ -10592,6 +10592,131 @@ TEST_P(SslSocketTest, DrainErrorQueuePrefersOtherTlsErrorOverEconnreset) {
       << "; expected unset so the TLS protocol error remains the surfaced root cause.";
   EXPECT_THAT(std::string(SslSocketPeer::failureReason(*ssl_socket)),
               ContainsRegex("TLS_error:.*NO_SHARED_CIPHER"));
+}
+
+class SslCloseNotifyDrainTimeoutTest : public SslReadBufferLimitTest {
+protected:
+  std::shared_ptr<Network::MockReadFilter> client_read_filter_;
+
+  void initializeWithTimeout(std::chrono::milliseconds timeout) {
+    TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml_),
+                              downstream_tls_context_);
+    auto server_cfg =
+        *ServerContextConfigImpl::create(downstream_tls_context_, factory_context_, {}, false);
+    manager_ = std::make_unique<ContextManagerImpl>(factory_context_.serverFactoryContext());
+    server_ssl_socket_factory_ = *ServerSslSocketFactory::create(std::move(server_cfg), *manager_,
+                                                                 *server_stats_store_.rootScope());
+
+    socket_ = std::make_shared<Network::Test::TcpListenSocketImmediateListen>(
+        Network::Test::getCanonicalLoopbackAddress(version_));
+    NiceMock<Network::MockListenerConfig> listener_config;
+    Server::ThreadLocalOverloadStateOptRef overload_state;
+    listener_ = createListener(socket_, listener_callbacks_, runtime_, listener_config,
+                               overload_state, *dispatcher_);
+
+    TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml_), upstream_tls_context_);
+    upstream_tls_context_.mutable_common_tls_context()
+        ->mutable_close_notify_drain_timeout()
+        ->CopyFrom(Protobuf::util::TimeUtil::MillisecondsToDuration(timeout.count()));
+    auto client_cfg = *ClientContextConfigImpl::create(upstream_tls_context_, factory_context_);
+
+    client_ssl_socket_factory_ = *ClientSslSocketFactory::create(std::move(client_cfg), *manager_,
+                                                                 *client_stats_store_.rootScope());
+    auto transport_socket = client_ssl_socket_factory_->createTransportSocket(nullptr, nullptr);
+    client_transport_socket_ = transport_socket.get();
+    client_connection_ = dispatcher_->createClientConnection(
+        socket_->connectionInfoProvider().localAddress(), source_address_,
+        std::move(transport_socket), nullptr, nullptr);
+    read_filter_ = std::make_shared<NiceMock<Network::MockReadFilter>>();
+    client_read_filter_ = std::make_shared<NiceMock<Network::MockReadFilter>>();
+    EXPECT_CALL(*client_read_filter_, onNewConnection())
+        .Times(testing::AnyNumber())
+        .WillRepeatedly(testing::Return(Network::FilterStatus::Continue));
+    EXPECT_CALL(*client_read_filter_, onData(_, _))
+        .Times(testing::AnyNumber())
+        .WillRepeatedly(testing::Return(Network::FilterStatus::Continue));
+    client_connection_->addReadFilter(client_read_filter_);
+    client_connection_->addConnectionCallbacks(client_callbacks_);
+    client_connection_->connect();
+  }
+
+  // Connect, complete the handshake, then have the client half-close (send close_notify)
+  // while the server is read-disabled (so it never reads/answers it).
+  void connectAndHalfClose() {
+    // advanceTimeWait only drives the dispatcher registered as the io dispatcher.
+    time_system_.setIoDispatcher(dispatcher_.get());
+    EXPECT_CALL(listener_callbacks_, onAccept_(_))
+        .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+          server_connection_ = dispatcher_->createServerConnection(
+              std::move(socket), server_ssl_socket_factory_->createDownstreamTransportSocket(),
+              stream_info_);
+          server_connection_->addReadFilter(read_filter_);
+          server_connection_->addConnectionCallbacks(server_callbacks_);
+        }));
+    EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
+    EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::Connected))
+        .WillOnce(Invoke([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); }));
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    EXPECT_CALL(client_callbacks_, onEvent(_)).Times(testing::AnyNumber());
+    client_connection_->enableHalfClose(true);
+    // Server never reads again -> never answers the client close_notify.
+    server_connection_->readDisable(true);
+
+    Buffer::OwnedImpl buffer;
+    buffer.add("x");
+    client_connection_->write(buffer, /*end_stream=*/true);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, SslCloseNotifyDrainTimeoutTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// With the knob set, a peer that never answers close_notify must not wedge the connection:
+// the drain timer fires and the connection is force-closed.
+TEST_P(SslCloseNotifyDrainTimeoutTest, PeerSilentConnectionForceClosed) {
+  initializeWithTimeout(std::chrono::milliseconds(100));
+  connectAndHalfClose();
+
+  EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::LocalClose))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
+      .Times(testing::AnyNumber());
+  // The fixture uses SimulatedTimeSystem: the drain timer only fires when test time advances.
+  // advanceTimeWait both advances time and runs the dispatcher's due callbacks.
+  // Process the end_stream write (this is what arms the drain timer), THEN advance the
+  // simulated clock past the timeout so the armed timer becomes due and fires.
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  time_system_.advanceTimeWait(std::chrono::milliseconds(150));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  EXPECT_EQ(Network::Connection::State::Closed, client_connection_->state());
+
+  if (server_connection_->state() == Network::Connection::State::Open) {
+    server_connection_->readDisable(false);
+  }
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
+// Without the knob (timeout unset), the same silent peer leaves the connection open
+// (pre-change behavior, bounded only by much longer-lived timers).
+TEST_P(SslCloseNotifyDrainTimeoutTest, PeerSilentConnectionStaysOpenWithoutKnob) {
+  initializeWithTimeout(std::chrono::milliseconds(0));
+  connectAndHalfClose();
+
+  // Same fixture clock: well past any sub-second drain timeout would be,
+  // but no timer exists, so the connection must stay open.
+  time_system_.advanceTimeWait(std::chrono::milliseconds(500));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  EXPECT_EQ(Network::Connection::State::Open, client_connection_->state());
+
+  client_connection_->close(Network::ConnectionCloseType::NoFlush);
+  if (server_connection_->state() == Network::Connection::State::Open) {
+    server_connection_->readDisable(false);
+  }
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
 } // namespace Tls

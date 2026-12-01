@@ -85,6 +85,14 @@ public:
   virtual std::optional<uint32_t> maxSendFragment() const PURE;
 
   /**
+   * @return maximum time to wait for the peer close_notify after one has been sent, before
+   * force-closing the connection. Zero means wait indefinitely.
+   */
+  virtual std::chrono::milliseconds closeNotifyDrainTimeout() const {
+    return std::chrono::milliseconds(0);
+  }
+
+  /**
    * @return true if the ContextConfig is able to provide secrets to create SSL context,
    * and false if dynamic secrets are expected but are not downloaded from SDS server yet.
    */

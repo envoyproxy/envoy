@@ -184,7 +184,7 @@ message TlsKeyLog {
 }
 
 // TLS context shared by both client and server TLS contexts.
-// [#next-free-field: 18]
+// [#next-free-field: 19]
 message CommonTlsContext {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.CommonTlsContext";
 
@@ -375,4 +375,11 @@ message CommonTlsContext {
   // wire. This field has no effect on QUIC.
   google.protobuf.UInt32Value max_send_fragment = 17
       [(validate.rules).uint32 = {lte: 16384 gte: 512}];
+
+  // Maximum time to wait for the peer close_notify (or FIN) after a close_notify has been sent
+  // on this connection. If the peer does not respond within this duration, the connection is
+  // force-closed. Bounds how long a TLS half-close can linger when the peer never completes the
+  // shutdown handshake (e.g. TLS 1.3 one-way close_notify semantics). If unset, the connection
+  // waits indefinitely (previous behavior).
+  google.protobuf.Duration close_notify_drain_timeout = 18;
 }

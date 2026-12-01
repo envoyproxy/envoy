@@ -63,6 +63,9 @@ public:
   unsigned minProtocolVersion() const override { return min_protocol_version_; };
   unsigned maxProtocolVersion() const override { return max_protocol_version_; };
   std::optional<uint32_t> maxSendFragment() const override { return max_send_fragment_; }
+  std::chrono::milliseconds closeNotifyDrainTimeout() const override {
+    return close_notify_drain_timeout_;
+  }
   const Network::Address::IpList& tlsKeyLogLocal() const override { return *tls_keylog_local_; };
   const Network::Address::IpList& tlsKeyLogRemote() const override { return *tls_keylog_remote_; };
   const std::string& tlsKeyLogPath() const override { return tls_keylog_path_; };
@@ -131,6 +134,7 @@ private:
   const unsigned min_protocol_version_;
   const unsigned max_protocol_version_;
   const std::optional<uint32_t> max_send_fragment_;
+  const std::chrono::milliseconds close_notify_drain_timeout_;
 
   Ssl::HandshakerFactoryCb handshaker_factory_cb_;
   Ssl::HandshakerCapabilities capabilities_;
