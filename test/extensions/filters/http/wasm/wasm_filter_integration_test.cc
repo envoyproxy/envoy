@@ -263,6 +263,9 @@ TEST_P(WasmGenericSecretIntegrationTest, SdsSecretRotation) {
     auto* sds_cluster = bootstrap.mutable_static_resources()->add_clusters();
     sds_cluster->MergeFrom(bootstrap.static_resources().clusters()[0]);
     sds_cluster->set_name("sds_cluster");
+    // Drop the upstream filters copied from cluster 0: with an upstream Wasm filter, the SDS
+    // stream would go through the plugin that waits for the secret it delivers.
+    sds_cluster->clear_typed_extension_protocol_options();
     ConfigHelper::setHttp2(*sds_cluster);
   });
   setupWasmFilter("generic_secret", "", "", true, R"EOF(              generic_secrets:
