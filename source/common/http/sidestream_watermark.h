@@ -1,8 +1,13 @@
 #pragma once
 
+#include <algorithm>
+
 #include "envoy/http/async_client.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/runtime/runtime_features.h"
+
+#include "absl/container/inlined_vector.h"
 
 namespace Envoy {
 namespace Http {
@@ -38,7 +43,10 @@ public:
   void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks& callbacks) final {
     if (Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
-      downstream_watermark_callbacks_ = &callbacks;
+      ASSERT(std::find(downstream_watermark_callbacks_.begin(),
+                       downstream_watermark_callbacks_.end(),
+                       &callbacks) == downstream_watermark_callbacks_.end());
+      downstream_watermark_callbacks_.push_back(&callbacks);
       if (downstream_pushback_enabled_ && decode_callback_ != nullptr) {
         decode_callback_->addSidestreamWatermarkCallbacks(callbacks);
       }
@@ -46,11 +54,14 @@ public:
   }
 
   void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks& callbacks) final {
-    if (downstream_pushback_enabled_ && downstream_watermark_callbacks_ != nullptr &&
-        decode_callback_ != nullptr) {
-      decode_callback_->removeSidestreamWatermarkCallbacks(callbacks);
+    auto it = std::find(downstream_watermark_callbacks_.begin(),
+                        downstream_watermark_callbacks_.end(), &callbacks);
+    if (it != downstream_watermark_callbacks_.end()) {
+      downstream_watermark_callbacks_.erase(it);
+      if (downstream_pushback_enabled_ && decode_callback_ != nullptr) {
+        decode_callback_->removeSidestreamWatermarkCallbacks(callbacks);
+      }
     }
-    downstream_watermark_callbacks_ = nullptr;
   }
 
   /**
@@ -66,13 +77,14 @@ public:
       return;
     }
     downstream_pushback_enabled_ = enabled;
-    if (downstream_watermark_callbacks_ == nullptr) {
-      return;
-    }
-    if (downstream_pushback_enabled_) {
-      decode_callback_->addSidestreamWatermarkCallbacks(*downstream_watermark_callbacks_);
-    } else {
-      decode_callback_->removeSidestreamWatermarkCallbacks(*downstream_watermark_callbacks_);
+    // Snapshot to tolerate re-entrant removeDownstreamWatermarkCallbacks() during unwind.
+    auto callbacks_snapshot = downstream_watermark_callbacks_;
+    for (auto* callbacks : callbacks_snapshot) {
+      if (downstream_pushback_enabled_) {
+        decode_callback_->addSidestreamWatermarkCallbacks(*callbacks);
+      } else {
+        decode_callback_->removeSidestreamWatermarkCallbacks(*callbacks);
+      }
     }
   }
 
@@ -100,7 +112,7 @@ private:
   // or filter is being destroyed.
   Http::StreamDecoderFilterCallbacks* decode_callback_ = nullptr;
   Http::StreamEncoderFilterCallbacks* encode_callback_ = nullptr;
-  Http::DownstreamWatermarkCallbacks* downstream_watermark_callbacks_ = nullptr;
+  absl::InlinedVector<Http::DownstreamWatermarkCallbacks*, 1> downstream_watermark_callbacks_;
   bool downstream_pushback_enabled_ = false;
 };
 
