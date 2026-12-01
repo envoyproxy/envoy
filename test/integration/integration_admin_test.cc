@@ -937,6 +937,11 @@ public:
           return std::make_unique<CountingChunksRequest>(NumChunks, ChunkSize, produced_);
         },
         true, false));
+    // Dispatcher callbacks must be created on the main thread.
+    runOnMainThread([this]() {
+      next_iteration_cb_ = test_server_->server().dispatcher().createSchedulableCallback(
+          [this]() { iteration_done_->Notify(); });
+    });
   }
 
   // Starts /chunks on the admin port with writes to the client stalled.
@@ -948,10 +953,29 @@ public:
         {":method", "GET"}, {":path", "/chunks"}, {":scheme", "http"}, {":authority", "admin"}});
   }
 
-  // Blocks until the main thread has run a posted callback, i.e. finished an event loop iteration.
+  ~AdminFlowControlIntegrationTest() override {
+    // The callback must be destroyed on the main thread that runs it.
+    if (next_iteration_cb_ != nullptr) {
+      runOnMainThread([this]() { next_iteration_cb_.reset(); });
+    }
+  }
+
+  void runOnMainThread(std::function<void()> cb) {
+    absl::Notification done;
+    test_server_->server().dispatcher().post([&cb, &done]() {
+      cb();
+      done.Notify();
+    });
+    done.WaitForNotification();
+  }
+
+  // Blocks until the main thread has started a new event loop iteration. A posted callback alone
+  // is not enough, as several posts may run within the same iteration.
   void waitForMainThreadIteration() {
     absl::Notification done;
-    test_server_->server().dispatcher().post([&done]() { done.Notify(); });
+    iteration_done_ = &done;
+    // libevent locks the event base, so this is safe off the main thread.
+    next_iteration_cb_->scheduleCallbackNextIteration();
     done.WaitForNotification();
   }
 
@@ -964,6 +988,8 @@ public:
   }
 
   std::atomic<uint32_t> produced_{0};
+  Event::SchedulableCallbackPtr next_iteration_cb_;
+  absl::Notification* iteration_done_{};
 };
 
 INSTANTIATE_TEST_SUITE_P(Protocols, AdminFlowControlIntegrationTest,
