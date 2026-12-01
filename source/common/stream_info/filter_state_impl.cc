@@ -206,7 +206,7 @@ void FilterStateImpl::mergeInto(FilterState& target, FilterState::LifeSpan max_l
     parent_impl->mergeInto(target, max_life_span);
   }
   for (const auto& [name, obj] : data_storage_) {
-    target.setData(name, obj->data_, life_span_, obj->stream_sharing_);
+    target.setData(name, obj.data_, life_span_, obj.stream_sharing_);
   }
   for (size_t i = 0; i < FilterStateIndexCount; ++i) {
     if (const auto& obj = indexed_data_storage_[i]; obj != nullptr) {
