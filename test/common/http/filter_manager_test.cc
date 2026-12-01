@@ -5469,16 +5469,6 @@ public:
                               std::move(account), proxy_100_continue, buffer_limit, stream_info),
         local_reply_stream_info_(local_reply_stream_info) {}
 
-  void sendLocalReply(Code code, absl::string_view body,
-                      const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
-                      const std::optional<Grpc::Status::GrpcStatus> grpc_status,
-                      absl::string_view details) override {
-    if (destroyed()) {
-      return;
-    }
-    TestBaseFilterManager::sendLocalReply(code, body, modify_headers, grpc_status, details);
-  }
-
   std::function<void()> on_before_local_reply_;
   std::function<void(ResponseHeaderMap&)> finalize_headers_;
 
@@ -5992,15 +5982,37 @@ TEST_F(BaseFilterManagerTest, LocalReplyStreamInfoHookRecordsOwnerAndDetails) {
                             ->serializeAsString());
 }
 
-TEST_F(BaseFilterManagerTest, PostDestroySendLocalReplySkipsOwnerRecording) {
+TEST_F(BaseFilterManagerTest, PostDestroySendLocalReplyIsNoOp) {
   initializeCustomHooksFilterManager();
+  decodeHeaderOnlyRequest();
   destroyFiltersNow();
 
   EXPECT_CALL(stream_info_, setResponseCodeDetails(_)).Times(0);
   EXPECT_CALL(local_reply_stream_info_, setResponseCodeDetails(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, onLocalReply(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
 
   filter_2_->callbacks_->sendLocalReply(Code::BadGateway, "", nullptr, std::nullopt,
                                         "after_destroy");
+  EXPECT_FALSE(
+      stream_info_.filterState()->hasData<LocalReplyOwnerObject>(LocalReplyFilterStateKey));
+  EXPECT_FALSE(local_reply_stream_info_.filterState()->hasData<LocalReplyOwnerObject>(
+      LocalReplyFilterStateKey));
+}
+
+TEST_F(BaseFilterManagerTest, PostDownstreamResetSendLocalReplyIsNoOp) {
+  initializeCustomHooksFilterManager();
+  decodeHeaderOnlyRequest();
+  base_fm_->onDownstreamReset();
+
+  EXPECT_CALL(stream_info_, setResponseCodeDetails(_)).Times(0);
+  EXPECT_CALL(local_reply_stream_info_, setResponseCodeDetails(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, onLocalReply(_)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
+
+  filter_2_->callbacks_->sendLocalReply(Code::BadGateway, "", nullptr, std::nullopt,
+                                        "after_downstream_reset");
+  destroyFiltersNow();
   EXPECT_FALSE(
       stream_info_.filterState()->hasData<LocalReplyOwnerObject>(LocalReplyFilterStateKey));
   EXPECT_FALSE(local_reply_stream_info_.filterState()->hasData<LocalReplyOwnerObject>(
@@ -6098,13 +6110,19 @@ TEST_F(BaseFilterManagerTest, DirectLocalReplyDestroyingFiltersInEncodeHeadersSk
 TEST_F(BaseFilterManagerTest, Encode1xxHeadersSkipsCodecCallbackWhenDestroyed) {
   initializeBaseFilterManager();
   decodeHeaderOnlyRequest();
-  expectDestroyFilters();
+  destroyFiltersOnEndStream();
 
   EXPECT_CALL(*filter_1_, encode1xxHeaders(_))
       .WillOnce([this](ResponseHeaderMap&) -> Filter1xxHeadersStatus {
-        base_fm_->destroyFilters();
+        filter_1_->decoder_callbacks_->encodeHeaders(
+            std::make_unique<TestResponseHeaderMapImpl>(
+                TestResponseHeaderMapImpl{{":status", "200"}}),
+            true, "early_response");
         return Filter1xxHeadersStatus::Continue;
       });
+  EXPECT_CALL(*filter_1_, encodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(ContainsHeader(":status", "200"), true));
   EXPECT_CALL(filter_manager_callbacks_, encode1xxHeaders(_)).Times(0);
 
   filter_2_->callbacks_->encode1xxHeaders(
