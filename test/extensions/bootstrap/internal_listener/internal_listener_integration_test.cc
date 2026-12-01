@@ -708,7 +708,7 @@ TEST_P(InternalListenerConnectTerminationIntegrationTest,
 }
 
 TEST_P(InternalListenerConnectTerminationIntegrationTest,
-       TwoTurnUpstreamHalfCloseThenCloseThroughConnectTermination) {
+       UpstreamHalfCloseClosesTunnelThroughConnectTermination) {
   internal_uses_h2_tunnel_ = true;
   initialize();
 
@@ -727,15 +727,14 @@ TEST_P(InternalListenerConnectTerminationIntegrationTest,
   codec_client_->sendData(*request_encoder_, "hello", false);
   ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 5));
 
-  // Turn 1: upstream half-closes. Client sees data + end_stream while tunnel stays half-open.
+  // Without upstream half-close support (allow_multiplexed_upstream_half_close is false by
+  // default on this branch) the first upstream EOF completes the downstream response, so the
+  // tunnel does not stay half-open. All payload must still arrive with end_stream, and the outer
+  // 'HCM' then closes the still-open downstream H2 stream with 'NO_ERROR' and zero 'UC' flags.
   upstream_request_->encodeData("world", true);
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("world", response->body());
-  EXPECT_FALSE(response->reset());
 
-  // Turn 2: upstream closes the tunneled stream. Internal listener closes user-space socket B;
-  // outer 'HCM' closes the downstream H2 stream with 'NO_ERROR' and zero 'UC' flags.
-  upstream_request_->encodeResetStream();
   Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
   while (!response->reset() && bound.withinBound()) {
     dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
