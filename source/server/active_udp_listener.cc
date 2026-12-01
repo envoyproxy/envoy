@@ -1,6 +1,5 @@
 #include "source/server/active_udp_listener.h"
 
-#include <algorithm>
 #include <functional>
 
 #include "envoy/network/exception.h"
@@ -33,7 +32,7 @@ ActiveUdpListenerBase::ActiveUdpListenerBase(uint32_t worker_index, uint32_t con
                                              Network::ListenerConfig* config)
     : ActiveListenerImplBase(parent, config), worker_index_(worker_index),
       concurrency_(concurrency), parent_(parent), listen_socket_(listen_socket),
-      udp_dispatcher_(listener->dispatcher()), udp_listener_(std::move(listener)),
+      udp_listener_(std::move(listener)),
       udp_stats_({ALL_UDP_LISTENER_STATS(POOL_COUNTER_PREFIX(config->listenerScope(), "udp"))}),
       udp_listener_worker_router_(config_->udpListenerConfig()->listenerWorkerRouter(
           *listen_socket.connectionInfoProvider().localAddress())) {
@@ -166,13 +165,6 @@ void ActiveRawUdpListener::addReadFilter(Network::UdpListenerReadFilterPtr&& fil
 }
 
 Network::UdpListener& ActiveRawUdpListener::udpListener() { return *udp_listener_; }
-
-bool ActiveRawUdpListener::isDrained() {
-  return active_sessions_.empty() &&
-         std::all_of(read_filters_.begin(), read_filters_.end(),
-                     [](const auto& filter) { return filter->isDrained(); }) &&
-         udp_packet_writer_->flush().ok();
-}
 
 Network::UdpHotRestartSessionHandlePtr ActiveRawUdpListener::registerHotRestartSession(
     const Network::Address::InstanceConstSharedPtr& local_address,
