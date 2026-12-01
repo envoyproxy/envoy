@@ -525,7 +525,8 @@ void ActiveStreamFilterBase::sendLocalReply(
     Code code, absl::string_view body,
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
-  if (!parent_.state_.destroyed_ && parent_.prepared_local_reply_ == nullptr &&
+  if (!parent_.state_.destroyed_ && !parent_.state_.saw_downstream_reset_ &&
+      parent_.prepared_local_reply_ == nullptr &&
       !parent_.localReplyStreamInfo().filterState()->hasIndexedData(
           StreamInfo::FilterStateIndex::LocalReplyOwner)) {
     parent_.localReplyStreamInfo().filterState()->setIndexedData(
@@ -1327,9 +1328,9 @@ void FilterManager::sendLocalReply(
     state_.decoder_filter_chain_aborted_ = true;
   }
 
-  // If a local reply has already been prepared during the current decoder filter callback, ignore
-  // subsequent sendLocalReply() calls so the first local reply's details and callbacks are kept.
-  if (prepared_local_reply_ != nullptr) {
+  // We ignore this call if the stream was destroyed or reset. We also ignore duplicate calls when
+  // a local reply is already prepared.
+  if (state_.destroyed_ || state_.saw_downstream_reset_ || prepared_local_reply_ != nullptr) {
     return;
   }
 
@@ -1419,11 +1420,6 @@ void FilterManager::prepareLocalReplyViaFilterChain(
           [this](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
             filter_manager_callbacks_.setResponseHeaders(std::move(headers));
             encodeHeaders(nullptr, filter_manager_callbacks_.responseHeaders().ref(), end_stream);
-            if (!end_stream) {
-              state_.local_reply_aborted_ = state_.destroyed_ || state_.saw_downstream_reset_ ||
-                                            state_.encoder_filter_chain_aborted_ ||
-                                            state_.encoder_filter_chain_complete_;
-            }
           },
           [this](Buffer::Instance& data, bool end_stream) -> void {
             encodeData(nullptr, data, end_stream,
@@ -1439,8 +1435,12 @@ void FilterManager::executeLocalReplyIfPrepared() {
   }
 
   ENVOY_STREAM_LOG(debug, "Executing sending local reply.", *this);
-  state_.local_reply_aborted_ = false;
-  Utility::encodeLocalReply(state_.local_reply_aborted_, std::move(prepared_local_reply_));
+  Utility::encodeLocalReply(
+      [this]() -> bool {
+        return state_.destroyed_ || state_.saw_downstream_reset_ ||
+               state_.encoder_filter_chain_aborted_ || state_.encoder_filter_chain_complete_;
+      },
+      std::move(prepared_local_reply_));
 }
 
 FilterManager::CreateChainResult DownstreamFilterManager::createDownstreamFilterChain() {
@@ -1465,9 +1465,11 @@ void FilterManager::sendLocalReplyViaFilterChain(
   ENVOY_STREAM_LOG(debug, "Sending local reply with details {}", *this, details);
   ASSERT(!filter_manager_callbacks_.responseHeaders().has_value());
 
-  bool local_reply_aborted = false;
   Utility::sendLocalReply(
-      local_reply_aborted,
+      [this]() -> bool {
+        return state_.destroyed_ || state_.saw_downstream_reset_ ||
+               state_.encoder_filter_chain_aborted_ || state_.encoder_filter_chain_complete_;
+      },
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
             finalizeLocalReplyHeaders(headers);
@@ -1479,14 +1481,9 @@ void FilterManager::sendLocalReplyViaFilterChain(
                  absl::string_view& content_type) -> void {
             rewriteLocalReply(response_headers, code, body, content_type);
           },
-          [this, &local_reply_aborted](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
+          [this](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
             filter_manager_callbacks_.setResponseHeaders(std::move(headers));
             encodeHeaders(nullptr, filter_manager_callbacks_.responseHeaders().ref(), end_stream);
-            if (!end_stream) {
-              local_reply_aborted = state_.destroyed_ || state_.saw_downstream_reset_ ||
-                                    state_.encoder_filter_chain_aborted_ ||
-                                    state_.encoder_filter_chain_complete_;
-            }
           },
           [this](Buffer::Instance& data, bool end_stream) -> void {
             encodeData(nullptr, data, end_stream,
@@ -1516,9 +1513,8 @@ void FilterManager::sendDirectLocalReply(
     }
     maybeEndEncode(true);
   };
-  bool direct_local_reply_aborted = state_.destroyed_ || state_.saw_downstream_reset_;
   Http::Utility::sendLocalReply(
-      direct_local_reply_aborted,
+      [this]() -> bool { return state_.destroyed_ || state_.saw_downstream_reset_; },
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
             finalizeLocalReplyHeaders(headers);
@@ -1541,7 +1537,6 @@ void FilterManager::sendDirectLocalReply(
             filter_manager_callbacks_.encodeHeaders(*filter_manager_callbacks_.responseHeaders(),
                                                     end_stream && !end_stream_after_metadata);
             if (state_.saw_downstream_reset_ || state_.destroyed_) {
-              direct_local_reply_aborted = true;
               return;
             }
             if (end_stream_after_metadata) {

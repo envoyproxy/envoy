@@ -1134,15 +1134,12 @@ protected:
     bool request_buffer_backpressure_applied_{};
     bool response_buffer_backpressure_applied_{};
 
-    // The following 4 members are booleans rather than part of the space-saving bitfield as they
-    // are passed as arguments to functions expecting bool references. Extend State using the
-    // bitfield where possible.
+    // The following 3 members are booleans rather than part of the space-saving bitfield as they
+    // are passed as arguments to functions expecting bools. Extend State using the bitfield
+    // where possible.
     bool encoder_filters_streaming_{true};
     bool decoder_filters_streaming_{true};
     bool destroyed_{false};
-    // Set when encoding the headers of a prepared local reply aborts, resets, completes, or
-    // destroys the stream, so Utility::encodeLocalReply skips encoding the local reply body.
-    bool local_reply_aborted_{false};
 
     // Set true when a filter calls addDecodedData()/addEncodedData() during its own
     // decodeData()/encodeData() callback. Reset immediately before each data callback. Combined
@@ -1202,10 +1199,11 @@ protected:
   // `modify_headers` callback passed to sendLocalReply(), if any, is applied. The default
   // implementation does nothing.
   virtual void finalizeLocalReplyHeaders(ResponseHeaderMap& /*headers*/) {}
-  // Rewrites the local reply before it is encoded. The default implementation re-applies `:status`
-  // from `code`, as the downstream rewriter also does, so that a `modify_headers` callback copying
-  // a `:status` header cannot leave an invalid (for example, comma-joined) status behind. It does
-  // not run mappers or body formatters, and does not touch stream info.
+  // This hook rewrites a local reply before encoding. The default implementation sets `:status`
+  // from `code` so `modify_headers` cannot leave an invalid status behind. Only
+  // `DownstreamFilterManager` applies `local_reply_config` mappers and formatters. Upstream local
+  // replies skip them so downstream mappers do not run before retry evaluation or format against
+  // downstream `StreamInfo` on retried attempts.
   virtual void rewriteLocalReply(ResponseHeaderMap& response_headers, Code& code, std::string& body,
                                  absl::string_view& content_type);
 
