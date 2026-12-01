@@ -77,6 +77,10 @@ public:
   getShrinkHeapConfig() const override {
     return std::nullopt;
   }
+  const xds::type::matcher::v3::Matcher::MatcherList::Predicate*
+  httpRequestExemptionMatcher() const override {
+    return nullptr;
+  }
 
   ThreadLocal::SlotSharedPtr tls_;
   // The admin code runs in non-permissive mode, rejecting connections and

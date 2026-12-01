@@ -165,6 +165,10 @@ public:
   getShrinkHeapConfig() const override {
     return shrink_heap_config_;
   }
+  const xds::type::matcher::v3::Matcher::MatcherList::Predicate*
+  httpRequestExemptionMatcher() const override {
+    return http_request_exemption_matcher_ ? &*http_request_exemption_matcher_ : nullptr;
+  }
 
 protected:
   OverloadManagerImpl(Event::Dispatcher& dispatcher, Stats::Scope& stats_scope,
@@ -256,6 +260,8 @@ private:
   ActionToCallbackMap action_to_callbacks_;
 
   std::optional<envoy::config::overload::v3::ShrinkHeapConfig> shrink_heap_config_;
+  std::optional<xds::type::matcher::v3::Matcher::MatcherList::Predicate>
+      http_request_exemption_matcher_;
 };
 
 } // namespace Server

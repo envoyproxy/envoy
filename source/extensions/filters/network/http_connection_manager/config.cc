@@ -37,6 +37,8 @@
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/network/http_connection_manager/forward_client_cert_details.h"
 
+#include "xds/type/matcher/v3/matcher.pb.validate.h"
+
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/server_connection_factory.h"
 #endif
@@ -54,6 +56,54 @@ namespace HttpConnectionManager {
 namespace {
 
 using FilterFactoryMap = std::map<std::string, HttpConnectionManagerConfig::FilterConfig>;
+
+class OverloadExemptionValidationVisitor
+    : public Matcher::MatchTreeValidationVisitor<Http::HttpMatchingData> {
+public:
+  absl::Status validate(const xds::type::matcher::v3::Matcher::MatcherList::Predicate& predicate) {
+    using Predicate = xds::type::matcher::v3::Matcher::MatcherList::Predicate;
+    switch (predicate.match_type_case()) {
+    case Predicate::kSinglePredicate: {
+      const auto* input =
+          Config::Utility::getFactory<Matcher::DataInputFactory<Http::HttpMatchingData>>(
+              predicate.single_predicate().input());
+      if (input == nullptr) {
+        return absl::InvalidArgumentError("Unsupported HTTP overload exemption input");
+      }
+      return performDataInputValidation(*input, "");
+    }
+    case Predicate::kAndMatcher:
+      for (const auto& child : predicate.and_matcher().predicate()) {
+        RETURN_IF_NOT_OK(validate(child));
+      }
+      return absl::OkStatus();
+    case Predicate::kOrMatcher:
+      for (const auto& child : predicate.or_matcher().predicate()) {
+        RETURN_IF_NOT_OK(validate(child));
+      }
+      return absl::OkStatus();
+    case Predicate::kNotMatcher:
+      return validate(predicate.not_matcher());
+    case Predicate::MATCH_TYPE_NOT_SET:
+      return absl::InvalidArgumentError("HTTP overload exemption requires a predicate");
+    }
+    PANIC_DUE_TO_CORRUPT_ENUM;
+  }
+
+protected:
+  absl::Status
+  performDataInputValidation(const Matcher::DataInputFactory<Http::HttpMatchingData>& input,
+                             absl::string_view) override {
+    if (input.name() == "envoy.matching.inputs.direct_source_ip" ||
+        input.name() == "envoy.matching.inputs.request_headers") {
+      return absl::OkStatus();
+    }
+    return absl::InvalidArgumentError(fmt::format(
+        "Unsupported HTTP overload exemption input: {}. Only direct_source_ip and request_headers "
+        "are supported",
+        input.name()));
+  }
+};
 
 HttpConnectionManagerConfig::UpgradeMap::const_iterator
 findUpgradeBoolCaseInsensitive(const HttpConnectionManagerConfig::UpgradeMap& upgrade_map,
@@ -479,6 +529,18 @@ HttpConnectionManagerConfig::HttpConnectionManagerConfig(
     return;
   }
 
+  auto& server_context = context.serverFactoryContext();
+  if (const auto* predicate = server_context.overloadManager().httpRequestExemptionMatcher();
+      predicate != nullptr) {
+    OverloadExemptionValidationVisitor validation_visitor;
+    SET_AND_RETURN_IF_NOT_OK(validation_visitor.validate(*predicate), creation_status);
+    MessageUtil::validate(*predicate, server_context.messageValidationVisitor());
+    Matcher::MatchTreeFactory<Http::HttpMatchingData, Server::Configuration::ServerFactoryContext>
+        factory(server_context, server_context, validation_visitor);
+    auto matcher_factory = factory.createPredicate(*predicate);
+    overload_exemption_matcher_ = matcher_factory();
+  }
+
   auto local_reply_or_error = LocalReply::Factory::create(config.local_reply_config(), context);
   SET_AND_RETURN_IF_NOT_OK(local_reply_or_error.status(), creation_status);
   local_reply_ = std::move(*local_reply_or_error);
@@ -837,6 +899,16 @@ std::chrono::milliseconds HttpConnectionManagerConfig::drainTimeout() const {
     }
   }
   return timeout;
+}
+
+bool HttpConnectionManagerConfig::isOverloadExempt(
+    const Http::RequestHeaderMap& headers, const StreamInfo::StreamInfo& stream_info) const {
+  if (overload_exemption_matcher_ == nullptr) {
+    return false;
+  }
+  Http::HttpMatchingData data(stream_info);
+  data.onRequestHeaders(headers);
+  return overload_exemption_matcher_->match(data) == Matcher::MatchResult::Matched;
 }
 
 Http::ServerConnectionPtr HttpConnectionManagerConfig::createCodec(

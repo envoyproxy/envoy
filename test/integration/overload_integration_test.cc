@@ -26,12 +26,30 @@ namespace Envoy {
 
 using testing::HasSubstr;
 
+namespace {
+constexpr absl::string_view ProbeHeaderExemption = R"EOF(
+  single_predicate:
+    input:
+      name: envoy.matching.inputs.request_headers
+      typed_config:
+        "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+        header_name: x-health-probe
+    value_match:
+      exact: "true"
+)EOF";
+} // namespace
+
 class OverloadIntegrationTest : public BaseOverloadIntegrationTest,
                                 public HttpProtocolIntegrationTest {
 protected:
   void initializeOverloadManager(const envoy::config::overload::v3::OverloadAction& overload_action,
-                                 std::optional<bool> append_local_overload_header = std::nullopt) {
+                                 std::optional<bool> append_local_overload_header = std::nullopt,
+                                 absl::string_view exemption = "") {
     setupOverloadManagerConfig(overload_action);
+    if (!exemption.empty()) {
+      TestUtility::loadFromYaml(std::string(exemption),
+                                *overload_manager_config_.mutable_http_request_exemption_matcher());
+    }
     config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       *bootstrap.mutable_overload_manager() = this->overload_manager_config_;
     });
@@ -126,6 +144,35 @@ TEST_P(OverloadIntegrationTest, CloseStreamsWhenOverloaded) {
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ(0U, response->body().size());
+}
+
+TEST_P(OverloadIntegrationTest, HttpRequestExemption) {
+  initializeOverloadManager(
+      TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+      name: envoy.overload_actions.stop_accepting_requests
+      triggers:
+      - name: envoy.resource_monitors.testonly.fake_resource_monitor
+        threshold:
+          value: 0.9
+    )EOF"),
+      std::nullopt, ProbeHeaderExemption);
+  updateResource(1);
+  test_server_->waitForGauge("overload.envoy.overload_actions.stop_accepting_requests.active",
+                             Eq(1));
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl headers(default_request_headers_);
+  headers.addCopy("x-health-probe", "true");
+  auto response = sendRequestAndWaitForResponse(headers, 0, default_response_headers_, 0);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(0, test_server_->counter("http.config_test.downstream_rq_overload_close")->value());
+  // Ordinary requests on the same HCM still receive an overload rejection.
+  auto rejected = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(rejected->waitForEndStream());
+  EXPECT_EQ("503", rejected->headers().getStatusValue());
+  EXPECT_EQ(1, test_server_->counter("http.config_test.downstream_rq_overload_close")->value());
+  codec_client_->close();
 }
 
 TEST_P(OverloadIntegrationTest, AppendLocalOverloadHeader) {
@@ -1197,8 +1244,13 @@ TEST_P(MultipleReduceTimeoutsActionsIntegrationTest, TimerTypesScaleIndependentl
 class LoadShedPointIntegrationTest : public BaseOverloadIntegrationTest,
                                      public HttpProtocolIntegrationTest {
 protected:
-  void initializeOverloadManager(const envoy::config::overload::v3::LoadShedPoint& config) {
+  void initializeOverloadManager(const envoy::config::overload::v3::LoadShedPoint& config,
+                                 absl::string_view exemption = "") {
     setupOverloadManagerConfig(config);
+    if (!exemption.empty()) {
+      TestUtility::loadFromYaml(std::string(exemption),
+                                *overload_manager_config_.mutable_http_request_exemption_matcher());
+    }
     config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       *bootstrap.mutable_overload_manager() = this->overload_manager_config_;
     });
@@ -1232,6 +1284,44 @@ INSTANTIATE_TEST_SUITE_P(Protocols, LoadShedPointIntegrationTest,
                               Http::CodecClient::Type::HTTP3},
                              {FakeHttpConnection::Type::HTTP1})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+TEST_P(LoadShedPointIntegrationTest, HttpRequestExemption) {
+  initializeOverloadManager(
+      TestUtility::parseYaml<envoy::config::overload::v3::LoadShedPoint>(R"EOF(
+      name: envoy.load_shed_points.http_connection_manager_decode_headers
+      triggers:
+      - name: envoy.resource_monitors.testonly.fake_resource_monitor
+        threshold:
+          value: 0.9
+    )EOF"),
+      ProbeHeaderExemption);
+  updateResource(1);
+  test_server_->waitForGauge(
+      "overload.envoy.load_shed_points.http_connection_manager_decode_headers.scale_percent",
+      Eq(100));
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl headers(default_request_headers_);
+  headers.addCopy("x-health-probe", "true");
+  auto response = sendRequestAndWaitForResponse(headers, 0, default_response_headers_, 0);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(0, test_server_->counter("http.config_test.downstream_rq_overload_close")->value());
+  EXPECT_EQ(0, test_server_
+                   ->counter("overload.envoy.load_shed_points.http_connection_manager_decode_"
+                             "headers.shed_load_count")
+                   ->value());
+  // Ordinary requests on the same HCM still receive an overload rejection.
+  auto rejected = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(rejected->waitForEndStream());
+  EXPECT_EQ("503", rejected->headers().getStatusValue());
+  EXPECT_EQ(1, test_server_->counter("http.config_test.downstream_rq_overload_close")->value());
+  EXPECT_EQ(1, test_server_
+                   ->counter("overload.envoy.load_shed_points.http_connection_manager_decode_"
+                             "headers.shed_load_count")
+                   ->value());
+  codec_client_->close();
+}
 
 TEST_P(LoadShedPointIntegrationTest, ListenerAcceptShedsLoad) {
   // QUIC uses UDP, not TCP.

@@ -13,6 +13,7 @@
 #include "source/common/common/random_generator.h"
 #include "source/common/http/conn_manager_utility.h"
 #include "source/common/network/address_impl.h"
+#include "source/common/network/utility.h"
 #include "source/extensions/filters/network/http_connection_manager/config.h"
 #include "source/extensions/request_id/uuid/config.h"
 
@@ -862,6 +863,8 @@ TEST_F(HttpConnectionManagerConfigTest, DefaultInternalAddress) {
   // Envoy no longer considers RFC1918 IP addresses to be internal if runtime guard is enabled.
   Network::Address::Ipv4Instance default_ip_address{"10.48.179.130", 0, nullptr};
   EXPECT_FALSE(config.internalAddressConfig().isInternalAddress(default_ip_address));
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_FALSE(config.isOverloadExempt(Http::TestRequestHeaderMapImpl{}, stream_info));
 }
 
 TEST_F(HttpConnectionManagerConfigTest, CidrRangeBasedInternalAddress) {
@@ -902,6 +905,178 @@ TEST_F(HttpConnectionManagerConfigTest, CidrRangeBasedInternalAddress) {
   EXPECT_FALSE(config.internalAddressConfig().isInternalAddress(default_ip_address));
   EXPECT_FALSE(config.internalAddressConfig().isInternalAddress(external_ip_address));
   EXPECT_FALSE(config.internalAddressConfig().isInternalAddress(*unix_address));
+}
+
+class OverloadExemptionConfigTest : public HttpConnectionManagerConfigTest {
+protected:
+  void initialize(absl::string_view predicate_yaml) {
+    xds::type::matcher::v3::Matcher::MatcherList::Predicate predicate;
+    TestUtility::loadFromYaml(std::string(predicate_yaml), predicate);
+    initialize(predicate);
+  }
+  void initialize(const xds::type::matcher::v3::Matcher::MatcherList::Predicate& predicate) {
+    predicate_ = predicate;
+    EXPECT_CALL(context_.server_factory_context_.overload_manager_, httpRequestExemptionMatcher())
+        .WillRepeatedly(Return(&predicate_));
+    const std::string yaml = R"EOF(
+      stat_prefix: ingress_http
+      route_config:
+        name: local_route
+      http_filters:
+      - name: envoy.filters.http.router
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+    )EOF";
+    config_ = std::make_unique<HttpConnectionManagerConfig>(
+        parseHttpConnectionManagerFromYaml(yaml), context_, date_provider_,
+        route_config_provider_manager_, &scoped_routes_config_provider_manager_, tracer_manager_,
+        *filter_config_provider_manager_, creation_status_);
+  }
+  xds::type::matcher::v3::Matcher::MatcherList::Predicate predicate_;
+  std::unique_ptr<HttpConnectionManagerConfig> config_;
+};
+
+TEST_F(OverloadExemptionConfigTest, HeaderAndDirectSource) {
+  initialize(R"EOF(
+    and_matcher:
+      predicate:
+      - single_predicate:
+          input:
+            name: envoy.matching.inputs.direct_source_ip
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput
+          value_match:
+            exact: 127.0.0.1
+      - single_predicate:
+          input:
+            name: envoy.matching.inputs.request_headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+              header_name: x-health-probe
+          value_match:
+            exact: "true"
+  )EOF");
+  ASSERT_OK(creation_status_);
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  // A rewritten remote address must not turn an untrusted direct peer into a trusted one.
+  stream_info.downstream_connection_info_provider_->setRemoteAddress(
+      std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"));
+  for (const auto& direct_ip : {"127.0.0.1", "192.0.2.1"}) {
+    stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(
+        std::make_shared<Network::Address::Ipv4Instance>(direct_ip));
+    for (const auto& header_value : {"true", "false"}) {
+      Http::TestRequestHeaderMapImpl headers{{"x-health-probe", header_value}};
+      EXPECT_EQ(std::string(direct_ip) == "127.0.0.1" && std::string(header_value) == "true",
+                config_->isOverloadExempt(headers, stream_info));
+    }
+    EXPECT_FALSE(config_->isOverloadExempt(Http::TestRequestHeaderMapImpl{}, stream_info));
+  }
+}
+
+TEST_F(OverloadExemptionConfigTest, LoopbackEitherIpVersion) {
+  initialize(R"EOF(
+    or_matcher:
+      predicate:
+      - single_predicate:
+          input:
+            name: envoy.matching.inputs.direct_source_ip
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput
+          value_match:
+            exact: 127.0.0.1
+      - single_predicate:
+          input:
+            name: envoy.matching.inputs.direct_source_ip
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput
+          value_match:
+            exact: "::1"
+  )EOF");
+  ASSERT_OK(creation_status_);
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  for (const auto& direct_ip : {"127.0.0.1", "::1", "192.0.2.1", "2001:db8::1"}) {
+    stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(
+        Network::Utility::parseInternetAddressNoThrow(direct_ip));
+    EXPECT_EQ(std::string(direct_ip) == "127.0.0.1" || std::string(direct_ip) == "::1",
+              config_->isOverloadExempt(Http::TestRequestHeaderMapImpl{}, stream_info));
+  }
+  stream_info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(
+      *Network::Address::PipeInstance::create("/foo"));
+  EXPECT_FALSE(config_->isOverloadExempt(Http::TestRequestHeaderMapImpl{}, stream_info));
+}
+
+TEST_F(OverloadExemptionConfigTest, HeaderOnly) {
+  initialize(R"EOF(
+    single_predicate:
+      input:
+        name: envoy.matching.inputs.request_headers
+        typed_config:
+          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+          header_name: x-health-probe
+      value_match:
+        exact: "true"
+  )EOF");
+  ASSERT_OK(creation_status_);
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_TRUE(config_->isOverloadExempt(Http::TestRequestHeaderMapImpl{{"x-health-probe", "true"}},
+                                        stream_info));
+  EXPECT_FALSE(config_->isOverloadExempt(Http::TestRequestHeaderMapImpl{}, stream_info));
+}
+
+TEST_F(OverloadExemptionConfigTest, UnsupportedResponseHeaderInput) {
+  initialize(R"EOF(
+    single_predicate:
+      input:
+        name: envoy.matching.inputs.response_headers
+        typed_config:
+          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput
+          header_name: x-health-probe
+      value_match:
+        exact: "true"
+  )EOF");
+  EXPECT_THAT(creation_status_,
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        testing::HasSubstr("Unsupported HTTP overload exemption input")));
+}
+
+TEST_F(OverloadExemptionConfigTest, UnsupportedCommonProtocolInput) {
+  xds::type::matcher::v3::Matcher::MatcherList::Predicate predicate;
+  auto* single = predicate.mutable_single_predicate();
+  single->mutable_input()->set_name("envoy.matching.common_inputs.environment_variable");
+  single->mutable_input()->mutable_typed_config()->set_type_url(
+      "type.googleapis.com/envoy.extensions.matching.common_inputs.environment_variable.v3.Config");
+  single->mutable_value_match()->set_exact("probe");
+  initialize(predicate);
+  EXPECT_THAT(creation_status_,
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        testing::HasSubstr("Unsupported HTTP overload exemption input")));
+}
+
+TEST_F(OverloadExemptionConfigTest, EmptyPredicateRejected) {
+  initialize(xds::type::matcher::v3::Matcher::MatcherList::Predicate{});
+  EXPECT_THAT(creation_status_,
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        testing::HasSubstr("HTTP overload exemption requires a predicate")));
+}
+
+TEST_F(OverloadExemptionConfigTest, NotPredicate) {
+  initialize(R"EOF(
+    not_matcher:
+      single_predicate:
+        input:
+          name: envoy.matching.inputs.request_headers
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+            header_name: x-traffic-class
+        value_match:
+          exact: ordinary
+  )EOF");
+  ASSERT_OK(creation_status_);
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  EXPECT_TRUE(config_->isOverloadExempt(
+      Http::TestRequestHeaderMapImpl{{"x-traffic-class", "probe"}}, stream_info));
+  EXPECT_FALSE(config_->isOverloadExempt(
+      Http::TestRequestHeaderMapImpl{{"x-traffic-class", "ordinary"}}, stream_info));
 }
 
 TEST_F(HttpConnectionManagerConfigTest, MaxRequestHeadersKbDefault) {
