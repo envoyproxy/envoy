@@ -1,4 +1,5 @@
 #include <chrono>
+#include <tuple>
 
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/common/http/custom_header_extension.h"
@@ -1034,7 +1035,6 @@ TEST_P(HttpConnectionManagerMetadataOverloadTest, ConnectionMarker) {
   ON_CALL(overload_manager_, getLoadShedPoint(Server::LoadShedPointName::get().HcmDecodeHeaders))
       .WillByDefault(Return(load_shed_point ? &shed_point : nullptr));
   setup();
-  setupFilterChain(1, 0);
 
   // 0: absent namespace; 1: wrong namespace; 2: wrong key; 3-6: true, false, null, empty.
   if (marker != 0) {
@@ -1054,9 +1054,14 @@ TEST_P(HttpConnectionManagerMetadataOverloadTest, ConnectionMarker) {
   }
   const bool exempt = marker >= 3;
   if (load_shed_point) {
-    EXPECT_CALL(shed_point, shouldShedLoad()).Times(exempt ? 0 : 1).WillRepeatedly(Return(true));
+    if (exempt) {
+      EXPECT_CALL(shed_point, shouldShedLoad()).Times(0);
+    } else {
+      EXPECT_CALL(shed_point, shouldShedLoad()).WillOnce(Return(true));
+    }
   }
   if (exempt) {
+    setupFilterChain(1, 0);
     EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true));
     EXPECT_CALL(*decoder_filters_[0], decodeComplete());
     startRequest(true);
@@ -1066,6 +1071,7 @@ TEST_P(HttpConnectionManagerMetadataOverloadTest, ConnectionMarker) {
     decoder_filters_[0]->callbacks_->encodeHeaders(
         ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true, "details");
   } else {
+    EXPECT_CALL(filter_factory_, createFilterChain(_)).Times(0);
     EXPECT_CALL(response_encoder_, encodeHeaders(_, false))
         .WillOnce([](const ResponseHeaderMap& headers, bool) {
           EXPECT_EQ("503", headers.getStatusValue());

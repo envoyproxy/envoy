@@ -59,8 +59,6 @@ public:
   }
   std::string name() const override { return "test.overload_metadata"; }
 };
-REGISTER_FACTORY(OverloadMetadataFilterFactory,
-                 Server::Configuration::NamedNetworkFilterConfigFactory);
 } // namespace
 
 class OverloadIntegrationTest : public BaseOverloadIntegrationTest,
@@ -170,6 +168,9 @@ TEST_P(OverloadIntegrationTest, ConnectionMetadataExemption) {
   if (downstreamProtocol() == Http::CodecClient::Type::HTTP3) {
     GTEST_SKIP();
   }
+  OverloadMetadataFilterFactory factory;
+  Registry::InjectFactory<Server::Configuration::NamedNetworkFilterConfigFactory> registration(
+      factory);
   config_helper_.addNetworkFilter(R"EOF(
 name: test.overload_metadata
 typed_config:
