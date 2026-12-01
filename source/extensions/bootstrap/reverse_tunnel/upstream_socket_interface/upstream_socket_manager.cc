@@ -644,6 +644,9 @@ void UpstreamSocketManager::cleanStaleNodeEntry(const std::string& node_id) {
 
 void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   const int fd = io_handle.fdDoNotUse();
+  // An emulated edge event drops Read each time it fires, and nothing else re-registers this
+  // event, so re-register it after each read that leaves the socket open. The lookup skips a
+  // socket a miss just closed. This is a no-op on native edge.
   auto rearm_read_event = [&]() {
     if (auto event_it = fd_to_event_map_.find(fd); event_it != fd_to_event_map_.end()) {
       event_it->second->registerEventIfEmulatedEdge(Event::FileReadyType::Read);

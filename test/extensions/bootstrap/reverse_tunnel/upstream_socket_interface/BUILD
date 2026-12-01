@@ -101,6 +101,9 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//envoy/api:io_error_interface",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/event:file_event_interface",
         "//envoy/router:string_accessor_interface",
         "//envoy/stream_info:uint64_accessor_interface",
         "//source/common/network:utility_lib",
