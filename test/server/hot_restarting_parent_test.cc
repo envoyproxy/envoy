@@ -600,31 +600,14 @@ public:
   BasicResourceLimitImpl connections_;
 };
 
-TEST_F(HotRestartingParentReadinessTest, WaitsForDrainRequest) {
+TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
   EXPECT_FALSE(readyToTerminate());
   hot_restarting_parent_.drainListeners();
   EXPECT_TRUE(readyToTerminate());
-}
-
-TEST_F(HotRestartingParentReadinessTest, WaitsForActiveConnections) {
-  hot_restarting_parent_.drainListeners();
   ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
   EXPECT_FALSE(readyToTerminate());
   ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(0));
   EXPECT_TRUE(readyToTerminate());
-}
-
-TEST_F(HotRestartingParentReadinessTest, WaitsForAcceptorsToClose) {
-  hot_restarting_parent_.drainListeners();
-  auto& io_handle = *static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_;
-  ON_CALL(io_handle, isOpen()).WillByDefault(Return(true));
-  EXPECT_FALSE(readyToTerminate());
-  ON_CALL(io_handle, isOpen()).WillByDefault(Return(false));
-  EXPECT_TRUE(readyToTerminate());
-}
-
-TEST_F(HotRestartingParentReadinessTest, WaitsForPendingConnections) {
-  hot_restarting_parent_.drainListeners();
   connections_.inc();
   EXPECT_FALSE(readyToTerminate());
   connections_.dec();
@@ -634,10 +617,10 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForPendingConnections) {
 TEST_F(HotRestartingParentReadinessTest, WaitsForAllUpstreamFlushes) {
   hot_restarting_parent_.drainListeners();
   {
-    Network::UpstreamFlushTracker first;
+    Network::HotRestartDrainTracker first;
     EXPECT_FALSE(readyToTerminate());
     {
-      Network::UpstreamFlushTracker second;
+      Network::HotRestartDrainTracker second;
       EXPECT_FALSE(readyToTerminate());
     }
     EXPECT_FALSE(readyToTerminate());
@@ -698,6 +681,11 @@ TEST_F(HotRestartingParentReadinessTest, WaitsForEveryWorkerAcceptorToClose) {
   EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
               getListenSocket(1))
       .WillRepeatedly(Return(second_socket));
+  auto& first_io_handle =
+      *static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_;
+  ON_CALL(first_io_handle, isOpen()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(first_io_handle, isOpen()).WillByDefault(Return(false));
   ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(true));
   EXPECT_FALSE(readyToTerminate());
   ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(false));
