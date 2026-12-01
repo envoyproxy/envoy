@@ -83,7 +83,6 @@ void AdaptiveWorkerCapacityMonitor::updateResourceUsage(
       }
     });
   }
-  // Invoke callback last so reentrant monitor destruction inside onSuccess is safe.
   callbacks.onSuccess(Server::ResourceUsage{0.0});
 }
 
