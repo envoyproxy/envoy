@@ -32,6 +32,7 @@ pub mod listener;
 pub mod load_balancer;
 pub mod matcher;
 pub mod matcher_data_input;
+pub mod memory;
 pub mod network;
 pub mod resource_monitor;
 pub mod route_specifier;
@@ -262,6 +263,35 @@ pub fn get_runtime_number(key: &str, default_value: f64) -> f64 {
   unsafe {
     abi::envoy_dynamic_module_callback_get_runtime_number(str_to_module_buffer(key), default_value)
   }
+}
+
+/// Read a runtime value as a string: the text of the value in the topmost layer that sets the key.
+/// A number or a boolean has a text too, for example `"80"` or `"true"`, so this reads a value of
+/// any type. See [`get_runtime_bool`] for the description of the runtime and the threading
+/// behavior, which are identical here.
+///
+/// Unlike the functions above, this takes no default value: it returns `None` when the key does not
+/// exist or the runtime is not reachable from the calling thread. A value that is not valid UTF-8
+/// is converted lossily.
+///
+/// Note that, as with [`get_runtime_int`], `key` must not name one of Envoy's own
+/// `envoy.reloadable_features.*` or `envoy.restart_features.*` guards; read those with
+/// [`get_runtime_bool`] instead.
+pub fn get_runtime_string(key: &str) -> Option<String> {
+  let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: std::ptr::null(),
+    length: 0,
+  };
+  let found = unsafe {
+    abi::envoy_dynamic_module_callback_get_runtime_string(str_to_module_buffer(key), &mut result)
+  };
+  if !found {
+    return None;
+  }
+  // The buffer is owned by Envoy and valid until the end of the current event hook, so copy it.
+  Some(
+    unsafe { ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length) }.into_owned(),
+  )
 }
 
 /// Register a function pointer under a name in the process-wide function registry.
@@ -573,7 +603,8 @@ macro_rules! set_factory_once {
 /// The function signature for the program init function.
 ///
 /// This is called when the dynamic module is loaded, and it must return true on success, and false
-/// on failure. When it returns false, the dynamic module will not be loaded.
+/// on failure. When it returns false, the dynamic module will not be loaded, and its next load
+/// calls it again.
 ///
 /// This is useful to perform any process-wide initialization that the dynamic module needs.
 pub type ProgramInitFunction = fn() -> bool;
@@ -762,20 +793,12 @@ macro_rules! wrap_into_c_void_ptr {
 
 /// This macro is used to drop the Box<dyn T> and the underlying object when the C code calls the
 /// destroy function. This is a counterpart to [`wrap_into_c_void_ptr!`].
-//
-// Implementation note: this cannot be a function as we need to cast as *mut *mut dyn T which is
-// not feasible via usual function type params.
 #[macro_export]
 macro_rules! drop_wrapped_c_void_ptr {
   ($ptr:expr, $trait_:ident $(< $($args:ident),* >)?) => {{
-    let config = $ptr as *mut *mut dyn $trait_$(< $($args),* >)?;
-
-    // Drop the Box<*mut $t>, and then the Box<$t>, which also
-    // drops the underlying object.
-    unsafe {
-      let _outer = Box::from_raw(config);
-      let _inner = Box::from_raw(*config);
-    }
+    // `wrap_into_c_void_ptr!` made a `Box<Box<dyn T>>`, so dropping the outer box drops both.
+    let outer = $ptr as *mut Box<dyn $trait_$(< $($args),* >)?>;
+    unsafe { drop(Box::from_raw(outer)) }
   }};
 }
 
