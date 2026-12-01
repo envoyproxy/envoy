@@ -86,9 +86,7 @@ public:
   operator absl::string_view() const { return string_; }
 
 private:
-  void lower() {
-    std::transform(string_.begin(), string_.end(), string_.begin(), absl::ascii_tolower);
-  }
+  void lower() { absl::AsciiStrToLower(&string_); }
   bool valid() const { return validHeaderString(string_); }
 
   std::string string_;
