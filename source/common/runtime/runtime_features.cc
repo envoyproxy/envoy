@@ -335,7 +335,7 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_connection_close_through_filter_ma
 // method, and this is tested extensively.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_xdstp_based_config_singleton_subscriptions);
 // TODO(yanjunxiang-google): flip both flow control runtime flags to true after canarying
-// the feature internally. They have to be enabled at same time to test flow control.
+// the feature internally. Both flags must be enabled together for flow control to take effect.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_async_client_downstream_flow_control2);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control_3);
 // TODO(abeyad): Flip to true after prod testing.

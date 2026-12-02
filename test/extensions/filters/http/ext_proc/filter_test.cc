@@ -7789,7 +7789,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackOnlyForFullDuplexStreamedBodyI
   filter_->onDestroy();
 }
 
-TEST_F(HttpFilterTest, DownstreamWatermarkPushbackDisabledWhenOnlyOneDirectionFullDuplex) {
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackAsymmetricResponseFullDuplex) {
   scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
   initialize(R"EOF(
@@ -7804,8 +7804,15 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackDisabledWhenOnlyOneDirectionFu
     response_trailer_mode: "SEND"
   )EOF");
 
+  // While request-phase external processing is still in flight in non-FULL_DUPLEX mode,
+  // downstream pushback stays disabled even after end_stream arrives on decodeHeaders.
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
   EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once request-phase external processing finishes (noMoreExternalProcess() == true),
+  // downstream pushback is enabled for the FULL_DUPLEX_STREAMED response phase.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
   filter_->onDestroy();
 }
 

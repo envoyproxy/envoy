@@ -723,12 +723,14 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
               : less_specific.processing_request_modifier_factory_cb_) {}
 
 void Filter::updateDownstreamWatermarkPushback() {
-  // Only enable downstream watermark push back on the side-stream for
-  // FULL_DUPLEX_STREAMED mode, also when the complete downstream request
-  // has arrived. So pausing the side-stream won't cause deadlocks.
-  // For STREAMED mode, the flow control is done by the chunk_queue size check.
+  // Enable downstream watermark push back on the side-stream when response body mode is
+  // FULL_DUPLEX_STREAMED and the complete downstream request has arrived. For non-FULL_DUPLEX
+  // request body modes, also wait until request-phase external processing has finished so the
+  // request-phase message timeout timer cannot expire while the side-stream is paused.
+  // For STREAMED response mode, the flow control is done by the chunk_queue size check.
   const bool should_enable = decoding_state_.completeBodyAvailable() &&
-                             (decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED) &&
+                             (decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED ||
+                              decoding_state_.noMoreExternalProcess()) &&
                              (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED);
   watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(should_enable);
 }
@@ -985,6 +987,7 @@ FilterHeadersStatus Filter::decodeHeaders(RequestHeaderMap& headers, bool end_st
   if (!processing_complete_ && decoding_state_.shouldRemoveContentLength()) {
     headers.removeContentLength();
   }
+  updateDownstreamWatermarkPushback();
   return status;
 }
 
@@ -1303,6 +1306,7 @@ FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_stream) {
   ENVOY_STREAM_LOG(trace, "decodeData({}): end_stream = {}", *decoder_callbacks_, data.length(),
                    end_stream);
   const auto status = onData(decoding_state_, data, end_stream);
+  updateDownstreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeData returning {}", *decoder_callbacks_, static_cast<int>(status));
   return status;
 }
@@ -1398,6 +1402,7 @@ FilterTrailersStatus Filter::onTrailers(ProcessorState& state, Http::HeaderMap& 
 FilterTrailersStatus Filter::decodeTrailers(RequestTrailerMap& trailers) {
   ENVOY_STREAM_LOG(trace, "decodeTrailers", *decoder_callbacks_);
   const auto status = onTrailers(decoding_state_, trailers);
+  updateDownstreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeTrailers returning {}", *decoder_callbacks_,
                    static_cast<int>(status));
   return status;
@@ -1914,6 +1919,8 @@ void Filter::closeGrpcStreamIfLastRespReceived(const ProcessingResponse& respons
     ENVOY_STREAM_LOG(debug, "Closing gRPC stream after receiving last response",
                      *decoder_callbacks_);
     closeStreamMaybeGraceful();
+  } else {
+    updateDownstreamWatermarkPushback();
   }
 }
 
