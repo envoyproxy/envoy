@@ -746,6 +746,7 @@ private:
   bool drop_kept_body_ : 1 = false;
   bool saw_local_reply_ : 1 = false;
   bool retry_complete_ : 1 = false;
+  bool destroyed_ : 1 = false;
 };
 
 class ProdFilter : public Filter {
