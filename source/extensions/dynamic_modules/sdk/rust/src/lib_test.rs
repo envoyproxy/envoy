@@ -7986,7 +7986,13 @@ thread_local! {
   static LB_TIMER_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
   static LB_TIMER_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
   static LB_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static LB_SCHEDULE_MODE: std::cell::Cell<
+    Option<abi::envoy_dynamic_module_type_lb_config_init_mode>,
+  > = const { std::cell::Cell::new(None) };
   static LB_SCHEDULE_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+  static LB_SIGNAL_INIT_COMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static LB_SIGNAL_INIT_COMPLETE_RESULT: std::cell::Cell<bool> =
+    const { std::cell::Cell::new(true) };
   static LB_LAST_CONFIG_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -8059,10 +8065,22 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_disable_timer(
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
-  _lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+  mode: abi::envoy_dynamic_module_type_lb_config_init_mode,
 ) -> bool {
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
   LB_SCHEDULED.with(|recorded| recorded.set(true));
+  LB_SCHEDULE_MODE.with(|recorded| recorded.set(Some(mode)));
   LB_SCHEDULE_RESULT.with(|recorded| recorded.get())
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_signal_init_complete(
+  lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+) -> bool {
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
+  LB_SIGNAL_INIT_COMPLETE.with(|recorded| recorded.set(true));
+  LB_SIGNAL_INIT_COMPLETE_RESULT.with(|recorded| recorded.get())
 }
 
 #[no_mangle]
@@ -17180,21 +17198,57 @@ fn test_lb_config_timer_and_schedule_forward_to_the_abi() {
   LB_TIMER_MS.with(|recorded| recorded.set(None));
   LB_TIMER_DISABLED.with(|recorded| recorded.set(false));
   LB_SCHEDULED.with(|recorded| recorded.set(false));
-  let config = EnvoyLbConfigImpl::new(std::ptr::null_mut());
+  LB_SIGNAL_INIT_COMPLETE.with(|recorded| recorded.set(false));
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
+
+  let dummy_config_ptr = 0x5678 as abi::envoy_dynamic_module_type_lb_config_envoy_ptr;
+  let config = EnvoyLbConfigImpl::new(dummy_config_ptr);
 
   config.enable_timer(40);
   LB_TIMER_MS.with(|recorded| assert_eq!(Some(40), recorded.get()));
   LB_TIMER_DISABLED.with(|recorded| assert!(!recorded.get()));
   LB_SCHEDULED.with(|recorded| assert!(!recorded.get()));
+  LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(!recorded.get()));
 
   config.disable_timer();
   LB_TIMER_DISABLED.with(|recorded| assert!(recorded.get()));
   LB_SCHEDULED.with(|recorded| assert!(!recorded.get()));
+  LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(!recorded.get()));
+  assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
 
   LB_SCHEDULE_RESULT.with(|recorded| recorded.set(false));
-  assert!(!config.schedule_on_server_initialized());
+  assert!(!config.schedule_on_server_initialized(InitMode::Inline));
 
   LB_SCHEDULE_RESULT.with(|recorded| recorded.set(true));
-  assert!(config.schedule_on_server_initialized());
+  assert!(config.schedule_on_server_initialized(InitMode::Inline));
   LB_SCHEDULED.with(|recorded| assert!(recorded.get()));
+  LB_SCHEDULE_MODE.with(|recorded| {
+    assert_eq!(
+      Some(abi::envoy_dynamic_module_type_lb_config_init_mode::Inline),
+      recorded.get()
+    )
+  });
+  assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
+
+  // Test non-default enum variant AsyncPending.
+  LB_SCHEDULED.with(|recorded| recorded.set(false));
+  LB_SCHEDULE_MODE.with(|recorded| recorded.set(None));
+  assert!(config.schedule_on_server_initialized(InitMode::AsyncPending));
+  LB_SCHEDULED.with(|recorded| assert!(recorded.get()));
+  LB_SCHEDULE_MODE.with(|recorded| {
+    assert_eq!(
+      Some(abi::envoy_dynamic_module_type_lb_config_init_mode::AsyncPending),
+      recorded.get()
+    )
+  });
+  LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(!recorded.get()));
+
+  LB_SIGNAL_INIT_COMPLETE_RESULT.with(|recorded| recorded.set(false));
+  assert!(!config.signal_init_complete());
+
+  LB_SIGNAL_INIT_COMPLETE_RESULT.with(|recorded| recorded.set(true));
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
+  assert!(config.signal_init_complete());
+  LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(recorded.get()));
+  assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
 }

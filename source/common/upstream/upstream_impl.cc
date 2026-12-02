@@ -1568,8 +1568,7 @@ ClusterInfoImpl::ClusterInfoImpl(
   if (config.has_load_balancing_policy() ||
       config.lb_policy() == envoy::config::cluster::v3::Cluster::LOAD_BALANCING_POLICY_CONFIG) {
     // If load_balancing_policy is set we will use it directly, ignoring lb_policy.
-
-    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, server_context), creation_status);
+    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, upstream_context_), creation_status);
   } else {
     // If load_balancing_policy is not set, we will try to convert legacy lb_policy
     // to load_balancing_policy and use it.
@@ -1717,7 +1716,7 @@ ClusterInfoImpl::ClusterInfoImpl(
 // Configures the load balancer based on config.load_balancing_policy
 absl::Status
 ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                     Server::Configuration::ServerFactoryContext& context) {
+                                     Server::Configuration::UpstreamFactoryContext& context) {
   // Check if load_balancing_policy is set first.
   if (!config.has_load_balancing_policy()) {
     return absl::InvalidArgumentError("cluster: field load_balancing_policy need to be set");
@@ -1748,11 +1747,11 @@ ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& 
       // Load and validate the configuration.
       auto proto_message = factory->createEmptyConfigProto();
       RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-          policy.typed_extension_config().typed_config(), context.messageValidationVisitor(),
-          *proto_message));
+          policy.typed_extension_config().typed_config(),
+          context.serverFactoryContext().messageValidationVisitor(), *proto_message));
 
       load_balancer_factory_ = factory;
-      auto lb_config_or_error = factory->loadConfig(context, *proto_message);
+      auto lb_config_or_error = factory->createLoadBalancerConfig(context, *proto_message);
       RETURN_IF_NOT_OK_REF(lb_config_or_error.status());
       load_balancer_config_ = std::move(lb_config_or_error.value());
       break;
