@@ -4,12 +4,12 @@ build-image:
   repo: docker.io/envoyproxy/envoy-build
   repo-gcr: gcr.io/envoy-ci/envoy-build
   # default ci caching (ci)
-  sha: 8fdf16ea0d40cb0e4726b13f97df8b73e80e331b206b62b224ceb2498149a1d5
-  sha-ci: 8fdf16ea0d40cb0e4726b13f97df8b73e80e331b206b62b224ceb2498149a1d5
-  sha-devtools: 5914ff8694b377cbd137317acb4a0f91c9496e08a17e867743f942e15f4deb83
-  sha-docker: 75bc814bc49ea2c4fe8807bd487fdb513b4b1ce9b6cce19bb1781ae9d28f80cf
-  sha-worker: 58abaea3f29aae5340f32dc99fc66c97a6c2fec0902345d03cf6d47684606a1d
-  tag: v0.2.5
+  sha: f829ffef96a0581f2e28087dfb410e329633a04bfce8694f3b02eef846b00eac
+  sha-ci: f829ffef96a0581f2e28087dfb410e329633a04bfce8694f3b02eef846b00eac
+  sha-devtools: 4481bdf19efae2c0bfe78e697ff2ee94647466a719a971bd31d16cc78144e110
+  sha-docker: 44182686c29799856c32421a2310e8583b8ffb106fd32143538f4109a8f08e27
+  sha-worker: 7f5d034a792dd8a4af66c547f685a92d2c22cac3c8c0d55ec5b122a2afc96844
+  tag: v0.2.6
 
 config:
   envoy:
@@ -80,11 +80,6 @@ checks:
     on-run:
     - mobile-ios
     - mobile-ios-tests
-  mobile-release-validation:
-    name: Mobile/Release validation
-    required: true
-    on-run:
-    - mobile-release-validation
   prechecks:
     name: Envoy/Prechecks
     on-run:
@@ -595,15 +590,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - .github/workflows/mobile-checks.yml
-    - bazel/external/quiche.BUILD
-    - mobile/.bazelrc
-    - mobile/**/*
-    - tools/code_format/check_format.py
-  mobile-release-validation:
-    paths:
-    - .bazelrc
-    - .bazelversion
-    - .github/config.yml
     - bazel/external/quiche.BUILD
     - mobile/.bazelrc
     - mobile/**/*

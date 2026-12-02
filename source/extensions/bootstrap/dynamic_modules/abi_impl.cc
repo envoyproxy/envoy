@@ -52,7 +52,7 @@ envoy_dynamic_module_type_bootstrap_extension_config_scheduler_module_ptr
 envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr) {
   auto* config = static_cast<DynamicModuleBootstrapExtensionConfig*>(extension_config_envoy_ptr);
-  return new DynamicModuleBootstrapExtensionConfigScheduler(config->weak_from_this());
+  return new DynamicModuleBootstrapExtensionConfigScheduler(config->scheduler_target_);
 }
 
 void envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete(
@@ -830,6 +830,18 @@ bool envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle
   }
   auto* config = static_cast<DynamicModuleBootstrapExtensionConfig*>(extension_config_envoy_ptr);
   return config->enableListenerLifecycle();
+}
+
+// -------------------- Secret Lifecycle Callbacks --------------------
+
+bool envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG(absl::StrCat(__func__, " must be called on the main thread"));
+    return false;
+  }
+  auto* config = static_cast<DynamicModuleBootstrapExtensionConfig*>(extension_config_envoy_ptr);
+  return config->enableSecretLifecycle();
 }
 
 // -------------------- xDS Notification Callbacks --------------------

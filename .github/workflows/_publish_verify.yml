@@ -69,12 +69,14 @@ jobs:
                 # Install expected host packages
                 export DEBIAN_FRONTEND=noninteractive
                 sudo apt-get -qq update -y
-                sudo apt-get -qq install -y --no-install-recommends expect gettext yq whois
+                sudo apt-get -qq install -y --no-install-recommends gettext yq
               shell: bash
             - run: |
                 IMAGES=(
                     envoy:dev
-                    envoy-contrib:contrib-dev)
+                    envoy-distroless:distroless-dev
+                    envoy-contrib:contrib-dev
+                    envoy-contrib-distroless:contrib-distroless-dev)
                 RUNNER_TEMP="%{{ runner.temp }}"
                 . ./.github/workflows/docker_utils.sh
                 skopeo_copy "${IMAGES[*]}"
@@ -113,7 +115,7 @@ jobs:
             fi
           shell: bash
         - id: version-support
-          uses: envoyproxy/toolshed/actions/jq@b3d9bef5de9b18fa54b67945b3da50934767841f  # actions-v0.4.34
+          uses: envoyproxy/toolshed/actions/jq@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
           with:
             input: |
               version_major: ${{ fromJSON(inputs.request).request.version.major }}
