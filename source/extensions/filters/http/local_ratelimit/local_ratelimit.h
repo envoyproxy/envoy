@@ -10,6 +10,7 @@
 #include "envoy/extensions/filters/http/local_ratelimit/v3/local_rate_limit.pb.h"
 #include "envoy/http/filter.h"
 #include "envoy/local_info/local_info.h"
+#include "envoy/ratelimit/ratelimit.h"
 #include "envoy/runtime/runtime.h"
 #include "envoy/stats/scope.h"
 #include "envoy/stats/stats_macros.h"
@@ -38,7 +39,8 @@ namespace LocalRateLimitFilter {
   COUNTER(enforced)                                                                                \
   COUNTER(rate_limited)                                                                            \
   COUNTER(ok)                                                                                      \
-  COUNTER(shadow_mode)
+  COUNTER(shadow_mode)                                                                             \
+  COUNTER(over_limit_overridden)
 
 /**
  * Struct definition for all local rate limit stats. @see stats_macros.h
@@ -97,8 +99,22 @@ public:
   Runtime::Loader& runtime() { return runtime_; }
   Filters::Common::LocalRateLimit::LocalRateLimiter::Result
   requestAllowed(absl::Span<const RateLimit::Descriptor> request_descriptors) const;
+  Filters::Common::LocalRateLimit::LocalRateLimiter::Result
+  evaluateDescriptors(absl::Span<const RateLimit::Descriptor> request_descriptors,
+                      std::vector<RateLimit::DescriptorStatus>* statuses = nullptr) const;
   void consumeDescriptors(absl::Span<const RateLimit::Descriptor> descriptors) const {
     rate_limiter_->consumeDescriptors(descriptors);
+  }
+  envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit::RequestMode
+  requestMode() const {
+    return request_mode_;
+  }
+  bool isPeekMode() const {
+    return request_mode_ ==
+           envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit::PEEK;
+  }
+  const Envoy::RateLimit::ResponseConsumer* responseConsumer() const {
+    return response_consumer_.get();
   }
   bool enabled() const;
   bool enforced() const;
@@ -189,8 +205,11 @@ private:
   const envoy::extensions::common::ratelimit::v3::VhRateLimitsOptions vh_rate_limits_;
   const envoy::extensions::common::ratelimit::v3::RateLimitsOverrideOption
       rate_limits_override_option_{};
+  const envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit::RequestMode
+      request_mode_{};
   const std::optional<Grpc::Status::GrpcStatus> rate_limited_grpc_status_;
   std::unique_ptr<Extensions::Filters::Common::RateLimit::RateLimitConfig> rate_limit_config_;
+  Envoy::RateLimit::ResponseConsumerPtr response_consumer_;
 };
 
 using FilterConfigSharedPtr = std::shared_ptr<FilterConfig>;
@@ -225,7 +244,17 @@ private:
   void consumeStreamDoneByConfigs();
   // Applies the embedded rate limits of the used configs based on the override option.
   Filters::Common::LocalRateLimit::LocalRateLimiter::Result
-  requestAllowedByConfigs(const Http::RequestHeaderMap& headers);
+  evaluateByConfigs(const Http::RequestHeaderMap& headers);
+  // Evaluates only PEEK-mode applied configs without short-circuiting, aggregating their
+  // descriptors and per-descriptor statuses for a response_consumer.
+  Filters::Common::LocalRateLimit::LocalRateLimiter::Result
+  evaluatePeekConfigs(const Http::RequestHeaderMap& headers,
+                      std::vector<RateLimit::Descriptor>& all_descriptors,
+                      std::vector<RateLimit::DescriptorStatus>& all_statuses);
+  // Evaluates only CONSUME-mode applied configs with normal short-circuiting. Returns nullopt if
+  // no applied config uses CONSUME mode.
+  std::optional<Filters::Common::LocalRateLimit::LocalRateLimiter::Result>
+  evaluateConsumeConfigs(const Http::RequestHeaderMap& headers);
   void populateDescriptors(std::vector<RateLimit::Descriptor>& descriptors,
                            Http::RequestHeaderMap& headers);
   void populateDescriptors(const Router::RateLimitPolicy& rate_limit_policy,
@@ -234,7 +263,8 @@ private:
   VhRateLimitOptions getVirtualHostRateLimitOption(OptRef<const Router::Route> route);
   Filters::Common::LocalRateLimit::LocalRateLimiterImpl& getPerConnectionRateLimiter();
   Filters::Common::LocalRateLimit::LocalRateLimiter::Result
-  requestAllowed(absl::Span<const RateLimit::Descriptor> request_descriptors);
+  evaluateDescriptors(absl::Span<const RateLimit::Descriptor> request_descriptors,
+                      std::vector<RateLimit::DescriptorStatus>* statuses = nullptr);
   bool enableXRateLimitHeaders() const {
     if (x_ratelimit_option_ ==
         RateLimit::XRateLimitOption::RateLimit_XRateLimitOption_UNSPECIFIED) {

@@ -3,6 +3,7 @@ syntax = "proto3";
 package envoy.extensions.filters.http.local_ratelimit.v3;
 
 import "envoy/config/core/v3/base.proto";
+import "envoy/config/core/v3/extension.proto";
 import "envoy/config/route/v3/route_components.proto";
 import "envoy/extensions/common/ratelimit/v3/ratelimit.proto";
 import "envoy/type/v3/http_status.proto";
@@ -24,8 +25,23 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Local Rate limit :ref:`configuration overview <config_http_filters_local_rate_limit>`.
 // [#extension: envoy.filters.http.local_ratelimit]
 
-// [#next-free-field: 21]
+// [#next-free-field: 23]
 message LocalRateLimit {
+  // This enum controls how the filter evaluates matched token buckets on the request path.
+  enum RequestMode {
+    // The filter checks and consumes tokens from matched buckets on the request path.
+    CONSUME = 0;
+
+    // The filter checks matched descriptor buckets without consuming, refunding, or mutating
+    // wildcard caches. It ignores ``token_bucket`` and ``always_consume_default_token_bucket``.
+    // Pair this mode with :ref:`apply_on_stream_done
+    // <envoy_v3_api_field_config.route.v3.RateLimit.apply_on_stream_done>` entries in
+    // :ref:`rate_limits
+    // <envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.rate_limits>`
+    // to deduct usage at stream completion.
+    PEEK = 1;
+  }
+
   // The human readable prefix to use when emitting stats.
   string stat_prefix = 1 [(validate.rules).string = {min_len: 1}];
 
@@ -257,8 +273,40 @@ message LocalRateLimit {
   //   config that inherits the option from a less specific level is ignored, so the token buckets
   //   of every config are always shared across connections.
   //
-  // All other settings, such as ``filter_enabled``, ``filter_enforced``, ``status`` and the stats,
-  // always come from the most specific config.
+  // All other settings, such as ``filter_enabled``, ``filter_enforced``, ``status``,
+  // ``response_consumer`` and the stats, always come from the most specific config.
   common.ratelimit.v3.RateLimitsOverrideOption rate_limits_override_option = 20
       [(validate.rules).enum = {defined_only: true}];
+
+  // This field specifies how the filter evaluates matched token buckets on the request path. This
+  // field defaults to ``CONSUME``, which checks and consumes tokens on the request path.
+  //
+  // When set to ``PEEK``, the filter checks matched descriptor buckets without mutating them.
+  // It ignores ``token_bucket`` and ``always_consume_default_token_bucket``, and allows requests
+  // when no descriptor matches a bucket. Per-route configurations can omit ``token_bucket`` in
+  // ``PEEK`` mode.
+  //
+  // A peeked bucket does not drain unless an ``apply_on_stream_done`` rule deducts from it.
+  // Concurrent in-flight requests can overshoot a bucket before stream completion, and completion
+  // overdraft caps recorded debt at ``max_tokens``. Under ``ALL_LEVELS``, each applied
+  // configuration uses its own ``request_mode`` for its own buckets.
+  RequestMode request_mode = 21 [(validate.rules).enum = {defined_only: true}];
+
+  // This optional extension inspects descriptor statuses on the request path before enforcement.
+  // It requires ``request_mode`` to be ``PEEK`` because ``CONSUME`` deducts tokens before the
+  // consumer runs. In ``CONSUME`` mode, fan-out checks would drain unused candidates and forced
+  // rejections would not refund tokens. The filter invokes the consumer only when
+  // ``filter_enforced`` is enabled and the filter generates at least one ``PEEK`` descriptor.
+  // It never invokes the consumer on the ``apply_on_stream_done`` path.
+  //
+  // The consumer can keep the default decision, allow an over-limit request (incrementing ``ok``
+  // and ``over_limit_overridden``), or force rejection. Requesting a route-cache clear applies
+  // only when the request continues, and the filter does not re-evaluate the new route.
+  //
+  // Under ``ALL_LEVELS``, the filter uses ``response_consumer`` from the most specific
+  // configuration. It evaluates ``PEEK`` levels from most specific to least specific, passes
+  // their descriptors and statuses in that order, and runs ``CONSUME`` levels only if the request
+  // still proceeds.
+  // [#comment: add extension-category envoy.rate_limit_response_consumers when there are built-in extensions]
+  config.core.v3.TypedExtensionConfig response_consumer = 22;
 }
