@@ -9,6 +9,7 @@
 #include "envoy/common/scope_tracker.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/xds_config_tracker.h"
+#include "envoy/extensions/transport_sockets/tls/v3/tls.pb.h"
 #include "envoy/network/exception.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/fatal_action_config.h"
@@ -25,9 +26,11 @@
 #include "source/common/stats/symbol_table.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/common/thread_local/thread_local_impl.h"
+#include "source/common/tls/server_context_config_impl.h"
 #include "source/common/version/version.h"
 #include "source/server/instance_impl.h"
 #include "source/server/process_context_impl.h"
+#include "source/server/transport_socket_config_impl.h"
 
 #include "test/common/config/dummy_config.pb.h"
 #include "test/common/stats/stat_test_utility.h"
@@ -306,7 +309,7 @@ protected:
         std::move(process_context_));
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
-    EXPECT_TRUE(server_->api().fileSystem().fileExists(std::string(Platform::null_device_path)));
+    EXPECT_TRUE(server_->api().fileSystem().fileExists(Platform::null_device_path));
   }
 
   void initializeWithHealthCheckParams(const std::string& bootstrap_path, const double timeout,
@@ -325,7 +328,7 @@ protected:
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
 
-    EXPECT_TRUE(server_->api().fileSystem().fileExists(std::string(Platform::null_device_path)));
+    EXPECT_TRUE(server_->api().fileSystem().fileExists(Platform::null_device_path));
   }
 
   Thread::ThreadPtr startTestServer(const std::string& bootstrap_path,
@@ -983,6 +986,40 @@ TEST_P(ServerStatsTest, FlushStats) {
   EXPECT_EQ(recent_lookups.value(), strobed_recent_lookups);
 }
 
+// A flush resets the expiration of the first OCSP response once no TLS context has one.
+TEST_P(ServerStatsTest, FlushResetsOcspResponseExpirationWithoutOcspResponse) {
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Stats::Gauge& ocsp_response_expiration = stats_store_.gaugeFromString(
+      "server.seconds_until_first_ocsp_response_expiring", Stats::Gauge::ImportMode::NeverImport);
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"
+  )EOF"),
+                            tls_context);
+  Server::Configuration::TransportSocketFactoryContextImpl factory_context(
+      server_->serverFactoryContext(), *stats_store_.rootScope(),
+      server_->serverFactoryContext().messageValidationVisitor());
+  auto config = Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
+      tls_context, factory_context, /*server_names=*/{}, /*for_quic=*/false);
+  ASSERT_TRUE(config.ok()) << config.status();
+  auto context = server_->sslContextManager().createSslServerContext(*stats_store_.rootScope(),
+                                                                     **config, nullptr);
+  ASSERT_TRUE(context.ok()) << context.status();
+  flushStats();
+  EXPECT_LT(0, ocsp_response_expiration.value());
+
+  server_->sslContextManager().removeContext(*context);
+  flushStats();
+  EXPECT_EQ(0, ocsp_response_expiration.value());
+}
+
 TEST_P(ServerInstanceImplTest, FlushStatsOnAdmin) {
   CustomStatsSinkFactory factory;
   Registry::InjectFactory<Server::Configuration::StatsSinkFactory> registered(factory);
@@ -1331,6 +1368,31 @@ TEST_P(ServerInstanceImplTest, RuntimeNoAdminLayer) {
   EXPECT_EQ("No admin layer specified", response_body);
 }
 
+TEST_P(ServerInstanceImplTest, RuntimeModifyRestartFeatureRejected) {
+  options_.config_yaml_ = "layered_runtime: {layers: [{name: admin, admin_layer: {}}]}";
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Http::TestResponseHeaderMapImpl response_headers;
+  std::string response_body;
+  EXPECT_EQ(Http::Code::BadRequest,
+            server_->admin()->request("/runtime_modify?envoy.restart_features.test_feature=true",
+                                      "POST", response_headers, response_body));
+  EXPECT_FALSE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+}
+
+TEST_P(ServerInstanceImplTest, RuntimeModifyRestartFeatureWithoutFreeze) {
+  options_.config_yaml_ = "layered_runtime: {layers: ["
+                          "{name: static_layer, static_layer: "
+                          "{envoy.restart_features.freeze_restart_features: false}}, "
+                          "{name: admin, admin_layer: {}}]}";
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Http::TestResponseHeaderMapImpl response_headers;
+  std::string response_body;
+  EXPECT_EQ(Http::Code::OK,
+            server_->admin()->request("/runtime_modify?envoy.restart_features.test_feature=true",
+                                      "POST", response_headers, response_body));
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+}
+
 // Verify that bootstrap fails if RTDS is configured through an EDS cluster
 TEST_P(ServerInstanceImplTest, BootstrapRtdsThroughEdsFails) {
   options_.service_cluster_name_ = "some_service";
@@ -1661,7 +1723,7 @@ TEST_P(ServerInstanceImplTest, WithBootstrapExtensions) {
           ctx.clusterManager().clusters();
         });
         EXPECT_CALL(*mock_extension, onWorkerThreadInitialized());
-        return mock_extension;
+        return BootstrapExtensionPtr{std::move(mock_extension)};
       });
 
   Registry::InjectFactory<Configuration::BootstrapExtensionFactory> registered_factory(
@@ -1678,8 +1740,8 @@ TEST_P(ServerInstanceImplTest, WithBootstrapExtensionsThrowingError) {
   EXPECT_CALL(mock_factory, name()).WillRepeatedly(Return("envoy_test.bootstrap.foo"));
   EXPECT_CALL(mock_factory, createBootstrapExtension(_, _))
       .WillOnce([](const Protobuf::Message&,
-                   Configuration::ServerFactoryContext&) -> BootstrapExtensionPtr {
-        throw EnvoyException("Unable to initiate mock_bootstrap_extension.");
+                   Configuration::ServerFactoryContext&) -> BootstrapExtensionCreationResult {
+        return absl::InvalidArgumentError("Unable to initiate mock_bootstrap_extension.");
       });
 
   Registry::InjectFactory<Configuration::BootstrapExtensionFactory> registered_factory(

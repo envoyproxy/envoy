@@ -17,7 +17,9 @@ envoy_cc_library(
         "//envoy/runtime:runtime_interface",
         "//source/common/http:header_utility_lib",
         "//source/common/http:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
         "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/filters/http/jwt_authn/v3:pkg_cc_proto",
     ],
 )
@@ -58,6 +60,7 @@ envoy_cc_library(
         "//source/common/config:datasource_lib",
         "//source/common/jwt:jwt_lib",
         "//source/common/router:retry_policy_lib",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@envoy_api//envoy/extensions/filters/http/jwt_authn/v3:pkg_cc_proto",
     ],
 )

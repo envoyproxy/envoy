@@ -10,14 +10,17 @@
 #include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
 #include "envoy/common/time.h"
+#include "envoy/config/typed_config.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/http/codec.h"
 #include "envoy/http/header_map.h"
+#include "envoy/protobuf/message_validator.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/upstream/resource_manager.h"
 #include "envoy/upstream/retry.h"
 #include "envoy/upstream/upstream.h"
 
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 
 namespace Envoy {
@@ -217,6 +220,39 @@ public:
    * @return true if this retry state was automatically configured for HTTP/3.
    */
   virtual bool isAutomaticallyConfiguredForHttp3() const PURE;
+
+  /**
+   * Invoked at the start of each retry attempt prior to upstream cluster refresh and host
+   * selection (for example, to advance per-request candidate state or update request headers,
+   * DynamicMetadata, or FilterState on StreamInfo).
+   * @param request_headers the request headers for the upcoming retry attempt.
+   * @param downstream_stream_info the downstream stream info for the request.
+   */
+  virtual void onRetryAttempt(Http::RequestHeaderMap& /*request_headers*/,
+                              StreamInfo::StreamInfo& /*downstream_stream_info*/) {}
+
+  /**
+   * Invoked on response headers prior to forwarding downstream (including immediate and deferred
+   * local replies).
+   * @param response_headers the response headers.
+   * @param stream_info the stream info for the request.
+   */
+  virtual void onResponseHeaders(Http::ResponseHeaderMap& /*response_headers*/,
+                                 StreamInfo::StreamInfo& /*stream_info*/) {}
+
+  /**
+   * Called once when retries finish, are abandoned, or clean up, always prior to
+   * onResponseHeaders() (and response header finalization) so any StreamInfo updates made here are
+   * visible to response header formatters and onResponseHeaders(). The RetryState remains alive
+   * until stream destruction so onResponseHeaders() can still run on immediate or deferred local
+   * replies.
+   *
+   * Implementations MUST cancel and clean up all pending retry timers and callbacks in this
+   * method so that no retry callback can fire after onRetryComplete() returns, as firing a retry
+   * callback after completion would violate router state invariants.
+   * @param stream_info the stream info for the request.
+   */
+  virtual void onRetryComplete(StreamInfo::StreamInfo& stream_info) PURE;
 };
 
 using RetryStatePtr = std::unique_ptr<RetryState>;
@@ -357,6 +393,29 @@ public:
 };
 
 using RetryPolicyConstSharedPtr = std::shared_ptr<const RetryPolicy>;
+
+/**
+ * Factory for creating a RetryPolicy from a proto configuration.
+ */
+class RetryPolicyFactory : public Envoy::Config::TypedFactory {
+public:
+  ~RetryPolicyFactory() override = default;
+
+  /**
+   * Creates a RetryPolicy from the provided proto configuration.
+   * @param config the typed configuration for the retry policy.
+   * @param validation_visitor message validation visitor instance.
+   * @param context the common factory context.
+   * @return the RetryPolicy, or an error status if the configuration is invalid.
+   */
+  virtual absl::StatusOr<RetryPolicyConstSharedPtr>
+  createRetryPolicy(const Protobuf::Message& config,
+                    ProtobufMessage::ValidationVisitor& validation_visitor,
+                    Server::Configuration::CommonFactoryContext& context) PURE;
+
+  // Config::UntypedFactory
+  std::string category() const override { return "envoy.router.retry_policy"; }
+};
 
 } // namespace Router
 } // namespace Envoy
