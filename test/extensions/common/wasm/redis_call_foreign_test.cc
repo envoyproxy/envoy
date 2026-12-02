@@ -416,9 +416,9 @@ TEST_F(RedisCallForeignTest, ProtocolErrorOnMalformedReplyCompletesSynchronously
   ::Envoy::Buffer::OwnedImpl malformed("?garbage\r\n");
   // decode() never drains the buffer on a thrown ProtocolError, so the malformed bytes are still
   // sitting unread on the connection; releasing it back to the pool instead of closing it would
-  // let a later call acquire it and desync on them. Assert the connection is actually closed, not
-  // just that the call fails -- a nulled conn_data_ without this close would still report
-  // Failure below.
+  // let a later call acquire it and desynchronize on them. Assert the connection is actually
+  // closed, not just that the call fails -- a nulled conn_data_ without this close would still
+  // report Failure below.
   EXPECT_CALL(connection_, close(Network::ConnectionCloseType::NoFlush));
   upstream_callbacks->onUpstreamData(malformed, false);
 
@@ -496,7 +496,7 @@ TEST_F(RedisCallForeignTest, UnsafeCommandIsRejected) {
   // Matching is case-insensitive.
   EXPECT_EQ(callRedis(kCluster, {"subscribe", "channel"}, &result_buffer), WasmResult::BadArgument);
   EXPECT_EQ(callRedis(kCluster, {"MULTI"}, &result_buffer), WasmResult::BadArgument);
-  // CLIENT TRACKING/REPLY mutate per-connection state/reply behavior; denylisted wholesale
+  // CLIENT TRACKING/REPLY mutate per-connection state/reply behavior; on the denylist wholesale
   // rather than per-subcommand.
   EXPECT_EQ(callRedis(kCluster, {"CLIENT", "TRACKING", "ON"}, &result_buffer),
             WasmResult::BadArgument);

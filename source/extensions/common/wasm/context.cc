@@ -105,9 +105,9 @@ bool isUnsafeRedisCommand(absl::string_view command) {
 }
 
 // Caps the RESP2-re-encoded reply size enqueued per redis_call result. A reply over this cap is
-// reported as Failure rather than truncated, since truncated RESP2 would desync the module's
-// parser. Bounds wire bytes only -- DecoderImpl's own element-count limits separately bound
-// transient host-side allocation while decoding.
+// reported as Failure rather than truncated, since truncated RESP2 would desynchronize the
+// module's parser. Bounds wire bytes only -- DecoderImpl's own element-count limits separately
+// bound transient host-side allocation while decoding.
 constexpr uint32_t kMaxRedisResponseBytes = 10 * 1024 * 1024; // 10 MiB.
 
 using HashPolicy = envoy::config::route::v3::RouteAction::HashPolicy;
