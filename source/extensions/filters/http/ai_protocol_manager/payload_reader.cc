@@ -130,9 +130,9 @@ Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(ui
   }
   if (!pending_permit_.hasPermits() && buffer_ == nullptr) {
     auto data = std::make_unique<Buffer::OwnedImpl>();
-    auto bytes = std::make_unique<uint8_t[]>(length);
-    in_memory_.copyOut(offset, length, bytes.get());
-    data->add(bytes.get(), length);
+    Buffer::ReservationSingleSlice reservation = data->reserveSingleSlice(length);
+    in_memory_.copyOut(offset, length, reservation.slice().mem_);
+    reservation.commit(length);
     co_return data;
   }
 
