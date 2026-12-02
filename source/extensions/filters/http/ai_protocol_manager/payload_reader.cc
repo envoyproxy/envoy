@@ -45,14 +45,20 @@ public:
 protected:
   void onStart() override {
     auto on_read = [this, alive = std::weak_ptr<bool>(alive_),
-                    weak_reader = reader_.weak_from_this(), permit = std::move(permit_)](
-                       ExternalBufferStatus status, Buffer::InstancePtr data) mutable {
+                    weak_reader = reader_.weak_from_this(), max_length = max_length_,
+                    permit = std::move(permit_)](ExternalBufferStatus status,
+                                                 Buffer::InstancePtr data) mutable {
       absl::StatusOr<Buffer::InstancePtr> result;
       if (status != ExternalBufferStatus::Ok) {
         if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
           reader->failed_ = true;
         }
         result = absl::DataLossError("external buffer read failed");
+      } else if (data == nullptr || data->length() == 0 || data->length() > max_length) {
+        if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
+          reader->failed_ = true;
+        }
+        result = absl::DataLossError("external buffer returned invalid chunk");
       } else {
         result = std::move(data);
       }

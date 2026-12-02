@@ -379,6 +379,49 @@ TEST_F(PayloadReaderTest, OverflowReadRangeReturnsInvalidArgument) {
   EXPECT_THAT(chunk_or.status(), HasStatusCode(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(PayloadReaderTest, InvalidExternalChunksFailAndPoisonReader) {
+  enum class Mode { Null, Empty, Oversized };
+  class InvalidChunkExternalBuffer : public ExternalBuffer {
+  public:
+    explicit InvalidChunkExternalBuffer(Mode mode) : mode_(mode) {}
+    void write(Buffer::InstancePtr, bool, WriteCallback done) override {
+      done(ExternalBufferStatus::Ok);
+    }
+    void read(uint64_t, uint64_t, ReadCallback done) override {
+      switch (mode_) {
+      case Mode::Null:
+        done(ExternalBufferStatus::Ok, nullptr);
+        return;
+      case Mode::Empty:
+        done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>());
+        return;
+      case Mode::Oversized:
+        done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>("01234567"));
+        return;
+      }
+    }
+    uint64_t length() const override { return 4; }
+
+  private:
+    Mode mode_;
+  };
+
+  for (Mode mode : {Mode::Null, Mode::Empty, Mode::Oversized}) {
+    PayloadReaderSharedPtr reader =
+        PayloadReader::fromExternalBuffer(std::make_shared<InvalidChunkExternalBuffer>(mode), 4);
+    absl::StatusOr<Buffer::InstancePtr> chunk_or = absl::UnknownError("pending");
+    auto handle = Coroutine::launch(
+        reader->readChunk(0, 4), executor_,
+        [&chunk_or](absl::StatusOr<Buffer::InstancePtr> res) { chunk_or = std::move(res); },
+        Coroutine::StartMode::Inline);
+    drain();
+
+    EXPECT_THAT(chunk_or.status(), HasStatusCode(absl::StatusCode::kDataLoss));
+    EXPECT_TRUE(reader->hasFailed());
+    EXPECT_FALSE(reader->allBytesReadable());
+  }
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters

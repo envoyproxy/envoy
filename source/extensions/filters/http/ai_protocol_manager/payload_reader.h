@@ -51,10 +51,11 @@ public:
 
   // Reads `[offset, offset + max_length)` as a coroutine. The caller must keep this PayloadReader
   // alive until the returned Task completes or is cancelled. Zero-length and inline reads complete
-  // synchronously without suspending; ExternalBuffer reads serialize single-flight access (and
-  // suspend while a pending flush is in flight) via a 1-permit semaphore so cancelling one attempt
-  // mid-read via CoroutineContext cannot overlap a second ExternalBuffer::read() until the
-  // underlying callback returns.
+  // synchronously without suspending; non-zero reads validate that the backing store returned a
+  // non-empty chunk within `max_length` (marking the reader failed with DataLossError otherwise).
+  // ExternalBuffer reads serialize single-flight access (and suspend while a pending flush is in
+  // flight) via a 1-permit semaphore so cancelling one attempt mid-read via CoroutineContext
+  // cannot overlap a second ExternalBuffer::read() until the underlying callback returns.
   Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> readChunk(uint64_t offset,
                                                                  uint64_t max_length);
 

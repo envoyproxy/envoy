@@ -31,9 +31,6 @@ Coroutine::Task<absl::Status> streamPayload(PayloadReader& source, uint64_t offs
   while (current < end) {
     const uint64_t chunk_len = std::min(ChainWriter::WriteChunkSize, end - current);
     ASSIGN_OR_CO_RETURN(Buffer::InstancePtr chunk, co_await source.readChunk(current, chunk_len));
-    if (chunk == nullptr || chunk->length() == 0 || chunk->length() > chunk_len) {
-      co_return absl::DataLossError("external buffer returned invalid chunk");
-    }
     current += chunk->length();
     CO_RETURN_IF_ERROR(co_await writer.inject(*chunk));
   }

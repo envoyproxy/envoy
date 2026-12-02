@@ -105,42 +105,10 @@ TEST_F(ChainWriterTest, OutOfBoundsStreamReturnsInvalidArgument) {
   EXPECT_EQ(injected(), "");
 }
 
-TEST_F(ChainWriterTest, EmptyExternalChunkReturnsDataLoss) {
-  class EmptyChunkExternalBuffer : public ExternalBuffer {
-  public:
-    void write(Buffer::InstancePtr, bool, WriteCallback done) override {
-      done(ExternalBufferStatus::Ok);
-    }
-    void read(uint64_t, uint64_t, ReadCallback done) override {
-      done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>());
-    }
-    uint64_t length() const override { return 4; }
-  };
-
-  PayloadReaderSharedPtr reader =
-      PayloadReader::fromExternalBuffer(std::make_shared<EmptyChunkExternalBuffer>(), 4);
+TEST_F(ChainWriterTest, PendingExternalHandoffFailureReturnsDataLoss) {
+  PayloadReaderSharedPtr reader = PayloadReader::createPendingExternal(4);
   Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 4));
-  drain();
-
-  EXPECT_THAT(result_, HasStatusCode(absl::StatusCode::kDataLoss));
-  EXPECT_EQ(injected(), "");
-}
-
-TEST_F(ChainWriterTest, OversizedExternalChunkReturnsDataLoss) {
-  class OversizedChunkExternalBuffer : public ExternalBuffer {
-  public:
-    void write(Buffer::InstancePtr, bool, WriteCallback done) override {
-      done(ExternalBufferStatus::Ok);
-    }
-    void read(uint64_t, uint64_t, ReadCallback done) override {
-      done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>("01234567"));
-    }
-    uint64_t length() const override { return 4; }
-  };
-
-  PayloadReaderSharedPtr reader =
-      PayloadReader::fromExternalBuffer(std::make_shared<OversizedChunkExternalBuffer>(), 4);
-  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 4));
+  reader->failExternalHandoff();
   drain();
 
   EXPECT_THAT(result_, HasStatusCode(absl::StatusCode::kDataLoss));
