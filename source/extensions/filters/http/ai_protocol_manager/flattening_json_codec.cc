@@ -131,6 +131,10 @@ void FlatteningJsonDecoder::emitCurrentPathField(nlohmann::json value, bool is_p
 }
 
 absl::Status FlatteningJsonDecoder::emitLeafValue(absl::string_view key, nlohmann::json value) {
+  // Defense in depth: once an error is recorded, emit nothing more.
+  if (!status_.ok()) {
+    return status_;
+  }
   if (container_stack_.empty()) {
     if (root_seen_) {
       return absl::InvalidArgumentError("ai json: more than one root value");
@@ -189,7 +193,8 @@ absl::Status FlatteningJsonDecoder::closeStringCapture(absl::string_view, int, s
 }
 
 absl::Status FlatteningJsonDecoder::onKey(absl::string_view, int, size_t) {
-  return absl::OkStatus();
+  // A recorded error stops the cursor here.
+  return status_;
 }
 
 absl::Status FlatteningJsonDecoder::onNumber(absl::string_view key, absl::string_view raw, int,
@@ -217,9 +222,6 @@ absl::Status FlatteningJsonDecoder::onBoolean(absl::string_view key, bool value,
 }
 
 absl::Status FlatteningJsonDecoder::onNull(absl::string_view key, int, size_t, size_t) {
-  if (!status_.ok()) {
-    return status_;
-  }
   setError(emitLeafValue(key, nlohmann::json(nullptr)));
   return status_;
 }

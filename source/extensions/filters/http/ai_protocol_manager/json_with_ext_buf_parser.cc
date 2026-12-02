@@ -25,8 +25,7 @@ absl::Status JsonWithExtBufParser::feed(absl::string_view chunk, bool end_stream
   }
 
   absl::Status status = cursor_.feed(chunk, end_stream);
-  // A callback may have recorded an error of its own; that one is the more
-  // specific.
+  // A callback error is already recorded; a cursor error is recorded below.
   if (!status_.ok()) {
     finished_ = true;
     return status_;

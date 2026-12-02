@@ -441,11 +441,12 @@ TEST(WuffsJsonCursorTest, KeyHandlerAbortPropagated) {
   EXPECT_THAT(parse(R"({"a":1})", h), Not(IsOk()));
 }
 
-// Fails one chosen callback, then counts any callback the cursor still makes.
+// Fails the (skip + 1)th call of one chosen callback, then counts any callback
+// the cursor still makes.
 class AbortOnCallbackHandler : public WuffsJsonCursor::Handler {
 public:
   enum class FailAt { CloseString, Null, ContainerOpen, ContainerClose };
-  explicit AbortOnCallbackHandler(FailAt fail_at) : fail_at_(fail_at) {}
+  AbortOnCallbackHandler(FailAt fail_at, int skip) : fail_at_(fail_at), skip_(skip) {}
 
   int calls_after_abort{0};
 
@@ -488,7 +489,7 @@ private:
   }
   absl::Status step(FailAt at) {
     note();
-    if (aborted_ || at != fail_at_) {
+    if (aborted_ || at != fail_at_ || skip_-- > 0) {
       return absl::OkStatus();
     }
     aborted_ = true;
@@ -496,34 +497,51 @@ private:
   }
 
   const FailAt fail_at_;
+  int skip_;
   bool aborted_{false};
 };
 
-// `json` must hold more tokens after the failing one, so a cursor that kept
-// going would be counted.
-void expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt fail_at, absl::string_view json) {
-  AbortOnCallbackHandler h(fail_at);
-  const absl::Status status = parse(json, h);
-  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
-  EXPECT_EQ(status.message(), "handler abort");
-  EXPECT_EQ(h.calls_after_abort, 0);
+struct CallbackAbortCase {
+  std::string name;
+  AbortOnCallbackHandler::FailAt fail_at;
+  int skip;
+  // Holds more tokens after the failing one, so a cursor that kept going is counted.
+  std::string json;
+};
+
+class CallbackAbortTest : public testing::TestWithParam<CallbackAbortCase> {};
+
+// A callback error stops the cursor, whether the body arrives whole or byte by byte.
+TEST_P(CallbackAbortTest, StopsParsing) {
+  const CallbackAbortCase& c = GetParam();
+  for (const size_t chunk_size : {c.json.size(), size_t{1}}) {
+    SCOPED_TRACE(absl::StrCat("chunk_size=", chunk_size));
+    AbortOnCallbackHandler h(c.fail_at, c.skip);
+    WuffsJsonCursor cursor(h);
+    absl::Status status = absl::OkStatus();
+    for (size_t pos = 0; pos < c.json.size() && status.ok(); pos += chunk_size) {
+      status = cursor.feed(absl::string_view(c.json).substr(pos, chunk_size),
+                           /*closed=*/pos + chunk_size >= c.json.size());
+    }
+    EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+    EXPECT_EQ(status.message(), "handler abort");
+    EXPECT_EQ(h.calls_after_abort, 0);
+  }
 }
 
-TEST(WuffsJsonCursorTest, CloseStringCaptureAbortStopsParsing) {
-  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::CloseString, R"({"s":"x","n":1})");
-}
-
-TEST(WuffsJsonCursorTest, NullHandlerAbortStopsParsing) {
-  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::Null, R"({"z":null,"n":1})");
-}
-
-TEST(WuffsJsonCursorTest, ContainerOpenAbortStopsParsing) {
-  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::ContainerOpen, R"({"n":1})");
-}
-
-TEST(WuffsJsonCursorTest, ContainerCloseAbortStopsParsing) {
-  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::ContainerClose, R"({"a":{},"n":1})");
-}
+INSTANTIATE_TEST_SUITE_P(
+    WuffsJsonCursorTest, CallbackAbortTest,
+    testing::Values(
+        CallbackAbortCase{"CloseStringCapture", AbortOnCallbackHandler::FailAt::CloseString, 0,
+                          R"({"s":"x","n":1})"},
+        CallbackAbortCase{"Null", AbortOnCallbackHandler::FailAt::Null, 0, R"({"z":null,"n":1})"},
+        CallbackAbortCase{"RootContainerOpen", AbortOnCallbackHandler::FailAt::ContainerOpen, 0,
+                          R"({"n":1})"},
+        CallbackAbortCase{"NestedContainerOpen", AbortOnCallbackHandler::FailAt::ContainerOpen, 1,
+                          R"({"a":{"n":1},"m":2})"},
+        CallbackAbortCase{"ContainerClose", AbortOnCallbackHandler::FailAt::ContainerClose, 0,
+                          R"({"a":{},"n":1})"}),
+    [](const testing::TestParamInfo<CallbackAbortCase>& info) { return info.param.name; });
 
 // onStringChunk early-abort tests
 //

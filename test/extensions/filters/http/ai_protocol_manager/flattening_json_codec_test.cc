@@ -335,6 +335,12 @@ TEST_F(FlatteningJsonCodecTest, DecoderCallbacksReturnTheRecordedError) {
               HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_THAT(decoder.onNull("n", /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
               HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(decoder.onKey("k", /*depth=*/1, /*token_start=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(decoder.onNumber("k", "7", /*depth=*/1, /*token_start=*/0, /*token_end=*/1),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(decoder.onBoolean("k", true, /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
+              HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_THAT(decoder.onContainerOpen("c", /*is_dict=*/true, /*depth=*/1, /*token_start=*/0),
               HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_THAT(decoder.onContainerClose(/*depth=*/1, /*token_end=*/1),
