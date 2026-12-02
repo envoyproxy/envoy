@@ -1024,8 +1024,8 @@ TunnelingConfigHelperImpl::TunnelingConfigHelperImpl(
     Server::Configuration::FactoryContext& context)
     : header_parser_(buildTunnelingHeaderParser(config_message.tunneling_config(), context)),
       propagate_response_headers_(config_message.tunneling_config().propagate_response_headers()),
-      propagate_response_headers_to_upstream_connection_(
-          config_message.tunneling_config().propagate_response_headers_to_upstream_connection()),
+      propagate_response_headers_to_internal_connection_(
+          config_message.tunneling_config().propagate_response_headers_to_internal_connection()),
       propagate_response_trailers_(config_message.tunneling_config().propagate_response_trailers()),
       post_path_(config_message.tunneling_config().post_path()),
       route_stat_name_storage_("tcpproxy_tunneling", context.scope().symbolTable()),
@@ -1085,9 +1085,9 @@ void TunnelingConfigHelperImpl::propagateResponseHeaders(
     Http::ResponseHeaderMapPtr&& headers, const StreamInfo::FilterStateSharedPtr& filter_state,
     bool tunnel_established) const {
   auto* tunnel_state =
-      propagate_response_headers_to_upstream_connection_ && tunnel_established
+      propagate_response_headers_to_internal_connection_ && tunnel_established
           ? filter_state->getDataMutable<StreamInfo::InternalConnectionTunnelState>(
-                StreamInfo::InternalConnectionTunnelState::key())
+                StreamInfo::InternalConnectionTunnelState::serverKey())
           : nullptr;
   if (!propagate_response_headers_ && tunnel_state == nullptr) {
     return;

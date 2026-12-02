@@ -208,17 +208,18 @@ message TcpProxy {
     // [#extension-category: envoy.formatter]
     repeated config.core.v3.TypedExtensionConfig formatters = 10;
 
-    // For an internal listener, save the headers of an established tunnel to the tunnel state
-    // shared by both sides of the internal connection. Requests using that connection can read
-    // them via ``UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:<header-name>)``.
+    // For a TCP proxy on an internal listener, save the headers of an established tunnel for
+    // requests using the internal connection. They can read them via
+    // ``UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:<header-name>)``.
     // Header names are case-insensitive; missing or repeated headers have no field value.
     // No headers are inserted into application requests or responses.
     //
     // Defaults to false. This retains the response headers for the lifetime of the internal
     // connection and any requests still referencing it, without copying headers per request.
     // This is independent of ``propagate_response_headers``. Failed or immediately closed
-    // tunnel responses are not published. Has no effect on non-internal connections.
-    bool propagate_response_headers_to_upstream_connection = 11;
+    // tunnel responses are not saved. Has no effect on non-internal connections.
+    // See :ref:`tunnel response headers <config_internal_listener_tunnel_response_headers>`.
+    bool propagate_response_headers_to_internal_connection = 11;
   }
 
   message OnDemand {

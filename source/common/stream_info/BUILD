@@ -11,7 +11,10 @@ envoy_package()
 envoy_cc_library(
     name = "internal_connection_tunnel_state_lib",
     hdrs = ["internal_connection_tunnel_state.h"],
-    deps = ["//envoy/stream_info:filter_state_interface"],
+    deps = [
+        "//envoy/http:header_map_interface",
+        "//envoy/stream_info:filter_state_interface",
+    ],
 )
 
 envoy_cc_library(

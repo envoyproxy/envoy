@@ -245,7 +245,7 @@ public:
    * newly constructed PassthroughStateImpl will be used.
    */
   static std::pair<IoHandleImplPtr, IoHandleImplPtr>
-  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStatePtr state = nullptr);
+  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStateSharedPtr state = nullptr);
 };
 } // namespace UserSpace
 } // namespace IoSocket

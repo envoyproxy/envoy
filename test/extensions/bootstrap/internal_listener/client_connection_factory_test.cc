@@ -4,8 +4,9 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/fine_grain_logger.h"
+#include "source/common/http/header_map_impl.h"
 #include "source/common/network/address_impl.h"
-#include "source/common/router/string_accessor_impl.h"
+#include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/stream_info/filter_state_impl.h"
 #include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/extensions/bootstrap/internal_listener/client_connection_factory.h"
@@ -14,6 +15,7 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/network_utility.h"
+#include "test/test_common/utility.h"
 
 #include "absl/container/fixed_array.h"
 #include "gmock/gmock.h"
@@ -194,6 +196,22 @@ TEST_F(ClientConnectionFactoryTest, ConnectSucceeds) {
   client_conn->close(Network::ConnectionCloseType::NoFlush);
   server_socket->close();
 }
+class TestTunnelHeaders : public Http::TunnelResponseHeadersOrTrailersImpl {
+public:
+  explicit TestTunnelHeaders(absl::string_view destination)
+      : headers_{{":status", "200"}, {"x-destination-ip", std::string(destination)}} {}
+  const Http::HeaderMap& value() const override { return headers_; }
+
+private:
+  const Http::TestResponseHeaderMapImpl headers_;
+};
+
+absl::optional<absl::string_view> destination(const StreamInfo::FilterState::Object& object) {
+  const auto value = object.getField("X-Destination-IP");
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  return string_value != nullptr ? absl::make_optional(*string_value) : absl::nullopt;
+}
+
 TEST_F(ClientConnectionFactoryTest, SharesTunnelStateWithTheActualConnection) {
   setupTlsSlot();
   registry_->setInternalListenerManager(internal_listener_manager_);
@@ -203,19 +221,21 @@ TEST_F(ClientConnectionFactoryTest, SharesTunnelStateWithTheActualConnection) {
       .WillRepeatedly(testing::Return(Network::InternalListenerOptRef{internal_listener}));
 
   const auto key = StreamInfo::InternalConnectionTunnelState::key();
-  auto unrelated_tunnel_state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+  const auto server_key = StreamInfo::InternalConnectionTunnelState::serverKey();
+  // Objects a request could share with the upstream connection under the same keys.
+  auto request_object = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
+  request_object->setResponseHeaders(std::make_shared<TestTunnelHeaders>("203.0.113.1"));
+  const auto shared = StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection;
+
   std::vector<Network::ConnectionSocketPtr> server_sockets;
   std::vector<StreamInfo::FilterStateSharedPtr> server_states;
   EXPECT_CALL(internal_listener, onAccept(_)).Times(2).WillRepeatedly([&](auto&& socket) {
     auto& handle = dynamic_cast<IoSocket::UserSpace::IoHandle&>(socket->ioHandle());
     auto state = std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
     envoy::config::core::v3::Metadata metadata;
-    // Simulate forwarded tunnel state from a different hop. The newly created connection must
+    // Simulate tunnel state forwarded from a different hop. The newly created connection must
     // replace it, and must not forward its own tunnel state transitively.
-    StreamInfo::FilterState::Objects forwarded{
-        {unrelated_tunnel_state,
-         StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection,
-         std::string(key)}};
+    StreamInfo::FilterState::Objects forwarded{{request_object, shared, std::string(server_key)}};
     handle.passthroughState()->initialize(nullptr, forwarded);
     handle.passthroughState()->mergeInto(metadata, *state);
     server_states.push_back(std::move(state));
@@ -223,44 +243,55 @@ TEST_F(ClientConnectionFactoryTest, SharesTunnelStateWithTheActualConnection) {
   });
   std::vector<Network::ClientConnectionPtr> clients;
   for (int i = 0; i < 2; ++i) {
+    // ClientConnectionImpl copies these into the client filter state before the factory installs
+    // the tunnel state, which must replace the copy.
+    auto objects = std::make_unique<StreamInfo::FilterState::Objects>();
+    objects->push_back({request_object, shared, std::string(key)});
+    auto transport_options = std::make_shared<Network::TransportSocketOptionsImpl>(
+        "", std::vector<std::string>{}, std::vector<std::string>{}, std::vector<std::string>{},
+        std::nullopt, std::move(objects));
     clients.push_back(dispatcher_->createClientConnection(
         std::make_shared<Network::Address::EnvoyInternalInstance>(listener_addr), nullptr,
-        Network::Test::createRawBufferSocket(), nullptr, nullptr));
-    auto* server_tunnel_state =
-        server_states[i]->getDataMutable<StreamInfo::InternalConnectionTunnelState>(key);
-    ASSERT_NE(nullptr, server_tunnel_state);
-    // Both sides hold the same object, and each connection has its own.
-    EXPECT_EQ(server_tunnel_state,
-              clients[i]->streamInfo().filterState()->getDataReadOnlyGeneric(key));
-    EXPECT_NE(server_tunnel_state, unrelated_tunnel_state.get());
+        Network::Test::createRawBufferSocket(), nullptr, transport_options));
+    const auto client_state = clients[i]->streamInfo().filterState();
+    auto* tunnel_state =
+        server_states[i]->getDataMutable<StreamInfo::InternalConnectionTunnelState>(server_key);
+    ASSERT_NE(nullptr, tunnel_state);
+    // Both sides hold the same object, which is neither request-supplied object.
+    EXPECT_EQ(tunnel_state, client_state->getDataReadOnlyGeneric(key));
+    EXPECT_NE(tunnel_state, request_object.get());
+    EXPECT_FALSE(server_states[i]->hasDataWithName(key));
+    EXPECT_FALSE(client_state->hasDataWithName(server_key));
     EXPECT_TRUE(server_states[i]->objectsSharedWithUpstreamConnection()->empty());
-    // Readers see an empty field until the server side sets the response.
-    EXPECT_TRUE(server_tunnel_state->hasFieldSupport());
-    EXPECT_TRUE(absl::holds_alternative<absl::monostate>(server_tunnel_state->getField("any")));
-    server_tunnel_state->setResponseHeaders(
-        std::make_shared<Router::StringAccessorImpl>(std::to_string(i)));
+    EXPECT_TRUE(client_state->objectsSharedWithUpstreamConnection()->empty());
+    // Readers see no field and no serialization until the server side sets the response.
+    EXPECT_TRUE(tunnel_state->hasFieldSupport());
+    EXPECT_EQ(absl::nullopt, destination(*tunnel_state));
+    EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
+    tunnel_state->setResponseHeaders(
+        std::make_shared<TestTunnelHeaders>(absl::StrCat("192.0.2.", i)));
   }
-  EXPECT_NE(server_states[0]->getDataReadOnlyGeneric(key),
-            server_states[1]->getDataReadOnlyGeneric(key));
-  EXPECT_EQ(nullptr, unrelated_tunnel_state->responseHeaders());
+  EXPECT_NE(server_states[0]->getDataReadOnlyGeneric(server_key),
+            server_states[1]->getDataReadOnlyGeneric(server_key));
+  EXPECT_EQ("203.0.113.1", destination(*request_object));
   for (int i = 0; i < 2; ++i) {
     // Access logs may retain connection state after the connection itself is destroyed.
     auto retained_state = clients[i]->streamInfo().filterState();
     clients[i]->close(Network::ConnectionCloseType::NoFlush);
     clients[i].reset();
-    const auto* client_tunnel_state =
-        retained_state->getDataReadOnly<StreamInfo::InternalConnectionTunnelState>(key);
+    const auto* client_tunnel_state = retained_state->getDataReadOnlyGeneric(key);
     ASSERT_NE(nullptr, client_tunnel_state);
-    EXPECT_EQ(std::to_string(i), client_tunnel_state->serializeAsString());
+    EXPECT_EQ(absl::StrCat("192.0.2.", i), destination(*client_tunnel_state));
+    EXPECT_NE(nullptr, client_tunnel_state->serializeAsProto());
     // The shared object does not keep the client connection state alive.
     std::weak_ptr<StreamInfo::FilterState> weak_state = retained_state;
     retained_state.reset();
     EXPECT_TRUE(weak_state.expired());
     // The server can finish after the client; the value lives as long as either side holds it.
     auto* server_tunnel_state =
-        server_states[i]->getDataMutable<StreamInfo::InternalConnectionTunnelState>(key);
-    server_tunnel_state->setResponseHeaders(std::make_shared<Router::StringAccessorImpl>("late"));
-    EXPECT_EQ("late", server_tunnel_state->serializeAsString());
+        server_states[i]->getDataMutable<StreamInfo::InternalConnectionTunnelState>(server_key);
+    server_tunnel_state->setResponseHeaders(std::make_shared<TestTunnelHeaders>("198.51.100.1"));
+    EXPECT_EQ("198.51.100.1", destination(*server_tunnel_state));
     server_sockets[i]->close();
   }
 }

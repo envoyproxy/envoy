@@ -52,11 +52,12 @@ public:
   }
 
   std::shared_ptr<StreamInfo::InternalConnectionTunnelState> enableResponsePublication() {
-    tcp_proxy_.mutable_tunneling_config()->set_propagate_response_headers_to_upstream_connection(
+    tcp_proxy_.mutable_tunneling_config()->set_propagate_response_headers_to_internal_connection(
         true);
     auto state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
-    downstream_stream_info_.filterState()->setData(StreamInfo::InternalConnectionTunnelState::key(),
-                                                   state, StreamInfo::FilterState::Connection);
+    downstream_stream_info_.filterState()->setData(
+        StreamInfo::InternalConnectionTunnelState::serverKey(), state,
+        StreamInfo::FilterState::Connection);
     return state;
   }
 
@@ -116,8 +117,8 @@ TEST_P(HttpUpstreamTest, InvalidUpgradeWithEarlyFin) {
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), true);
-  EXPECT_EQ(nullptr, tunnel_state->responseHeaders());
   EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
 TEST_P(HttpUpstreamTest, InvalidUpgradeWithNon200) {
@@ -126,8 +127,8 @@ TEST_P(HttpUpstreamTest, InvalidUpgradeWithNon200) {
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "301"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
-  EXPECT_EQ(nullptr, tunnel_state->responseHeaders());
   EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
 // The outer request uses the client side of an internal connection. Only a successful,
@@ -138,7 +139,6 @@ TEST_P(HttpUpstreamTest, PublishesEstablishedTunnelHeaders) {
   Http::ResponseHeaderMapPtr headers{
       new Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.1"}}};
   upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
-  ASSERT_NE(nullptr, tunnel_state->responseHeaders());
   // Readers reach the headers through the shared tunnel state, not a separate object.
   EXPECT_TRUE(tunnel_state->hasFieldSupport());
   EXPECT_EQ("192.0.2.1", absl::get<absl::string_view>(tunnel_state->getField("X-Destination-IP")));
@@ -149,24 +149,33 @@ TEST_P(HttpUpstreamTest, PublishesEstablishedTunnelHeaders) {
 
 TEST_P(HttpUpstreamTest, DoesNotPublishTunnelHeadersByDefault) {
   auto tunnel_state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
-  downstream_stream_info_.filterState()->setData(StreamInfo::InternalConnectionTunnelState::key(),
-                                                 tunnel_state,
-                                                 StreamInfo::FilterState::LifeSpan::Connection);
+  downstream_stream_info_.filterState()->setData(
+      StreamInfo::InternalConnectionTunnelState::serverKey(), tunnel_state,
+      StreamInfo::FilterState::LifeSpan::Connection);
   setupUpstream();
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
   upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
-  EXPECT_EQ(nullptr, tunnel_state->responseHeaders());
   EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
-TEST(TunnelResponseHeadersTest, MissingAndRepeatedFieldsAreAbsent) {
+TEST(InternalConnectionTunnelStateTest, MissingAndRepeatedFieldsAreAbsent) {
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{
       {":status", "200"}, {"x-ip", "192.0.2.1"}, {"x-ip", "192.0.2.2"}, {"x-empty", ""}}};
-  TunnelResponseHeaders response(std::move(headers));
-  EXPECT_TRUE(response.hasFieldSupport());
-  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(response.getField("missing")));
+  StreamInfo::InternalConnectionTunnelState state;
+  state.setResponseHeaders(std::make_shared<TunnelResponseHeaders>(std::move(headers)));
+  EXPECT_TRUE(state.hasFieldSupport());
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(state.getField("missing")));
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(state.getField("x-ip")));
+  EXPECT_EQ("", absl::get<absl::string_view>(state.getField("x-empty")));
+}
+
+// The downstream propagate_response_headers object keeps its existing behavior: no field access.
+TEST(TunnelResponseHeadersTest, HasNoFieldSupport) {
+  TunnelResponseHeaders response(Http::ResponseHeaderMapPtr{
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-ip", "192.0.2.1"}}});
+  EXPECT_FALSE(response.hasFieldSupport());
   EXPECT_TRUE(absl::holds_alternative<absl::monostate>(response.getField("x-ip")));
-  EXPECT_EQ("", absl::get<absl::string_view>(response.getField("x-empty")));
 }
 
 TEST(TunnelingConfigHelperImplTest, SharesTheHeaderObjectAndPreservesFailureDiagnostics) {
@@ -176,7 +185,7 @@ TEST(TunnelingConfigHelperImplTest, SharesTheHeaderObjectAndPreservesFailureDiag
   auto* tunneling = config.mutable_tunneling_config();
   tunneling->set_hostname("example.com:443");
   tunneling->set_propagate_response_headers(true);
-  tunneling->set_propagate_response_headers_to_upstream_connection(true);
+  tunneling->set_propagate_response_headers_to_internal_connection(true);
   TunnelingConfigHelperImpl helper(store.mockScope(), config, context);
   auto server = std::make_shared<StreamInfo::FilterStateImpl>(StreamInfo::FilterState::Connection);
 
@@ -185,21 +194,30 @@ TEST(TunnelingConfigHelperImplTest, SharesTheHeaderObjectAndPreservesFailureDiag
   helper.propagateResponseHeaders(std::move(ordinary), server, true);
   EXPECT_TRUE(server->hasDataWithName(TunnelResponseHeaders::key()));
   auto tunnel_state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
-  server->setData(StreamInfo::InternalConnectionTunnelState::key(), tunnel_state,
+  server->setData(StreamInfo::InternalConnectionTunnelState::serverKey(), tunnel_state,
                   StreamInfo::FilterState::Connection);
   Http::ResponseHeaderMapPtr failed{new Http::TestResponseHeaderMapImpl{{":status", "503"}}};
   helper.propagateResponseHeaders(std::move(failed), server, false);
-  EXPECT_EQ(nullptr, tunnel_state->responseHeaders());
+  EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
   EXPECT_EQ(std::nullopt, tunnel_state->serializeAsString());
   EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
-  EXPECT_EQ("503", absl::get<absl::string_view>(
-                       server->getDataReadOnly<TunnelResponseHeaders>(TunnelResponseHeaders::key())
-                           ->getField(":status")));
+  EXPECT_EQ("503", server->getDataReadOnly<TunnelResponseHeaders>(TunnelResponseHeaders::key())
+                       ->value()
+                       .get(Http::Headers::get().Status)[0]
+                       ->value()
+                       .getStringView());
   Http::ResponseHeaderMapPtr accepted{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
   helper.propagateResponseHeaders(std::move(accepted), server, true);
-  EXPECT_EQ(tunnel_state->responseHeaders().get(),
-            server->getDataReadOnlyGeneric(TunnelResponseHeaders::key()));
-  EXPECT_EQ("200", absl::get<absl::string_view>(tunnel_state->getField(":status")));
+  // Both readers see the same header map, without a copy.
+  const absl::string_view status = absl::get<absl::string_view>(tunnel_state->getField(":status"));
+  EXPECT_EQ("200", status);
+  EXPECT_EQ(status.data(),
+            server->getDataReadOnly<TunnelResponseHeaders>(TunnelResponseHeaders::key())
+                ->value()
+                .get(Http::Headers::get().Status)[0]
+                ->value()
+                .getStringView()
+                .data());
 }
 
 TEST_P(HttpUpstreamTest, ReadDisable) {
@@ -828,11 +846,12 @@ public:
   }
 
   std::shared_ptr<StreamInfo::InternalConnectionTunnelState> enableResponsePublication() {
-    tcp_proxy_.mutable_tunneling_config()->set_propagate_response_headers_to_upstream_connection(
+    tcp_proxy_.mutable_tunneling_config()->set_propagate_response_headers_to_internal_connection(
         true);
     auto state = std::make_shared<StreamInfo::InternalConnectionTunnelState>();
-    downstream_stream_info_.filterState()->setData(StreamInfo::InternalConnectionTunnelState::key(),
-                                                   state, StreamInfo::FilterState::Connection);
+    downstream_stream_info_.filterState()->setData(
+        StreamInfo::InternalConnectionTunnelState::serverKey(), state,
+        StreamInfo::FilterState::Connection);
     return state;
   }
 
@@ -949,8 +968,8 @@ TEST_F(CombinedUpstreamTest, InvalidUpgradeWithEarlyFin) {
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "200"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), true);
-  EXPECT_EQ(nullptr, tunnel_state->responseHeaders());
   EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
 TEST_F(CombinedUpstreamTest, InvalidUpgradeWithNon200) {
@@ -959,8 +978,8 @@ TEST_F(CombinedUpstreamTest, InvalidUpgradeWithNon200) {
   EXPECT_CALL(this->callbacks_, onEvent(_));
   Http::ResponseHeaderMapPtr headers{new Http::TestResponseHeaderMapImpl{{":status", "301"}}};
   this->upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
-  EXPECT_EQ(nullptr, tunnel_state->responseHeaders());
   EXPECT_TRUE(absl::holds_alternative<absl::monostate>(tunnel_state->getField(":status")));
+  EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
 }
 
 TEST_F(CombinedUpstreamTest, PublishesEstablishedTunnelHeaders) {
@@ -969,7 +988,6 @@ TEST_F(CombinedUpstreamTest, PublishesEstablishedTunnelHeaders) {
   Http::ResponseHeaderMapPtr headers{
       new Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.1"}}};
   upstream_->responseDecoder().decodeHeaders(std::move(headers), false);
-  ASSERT_NE(nullptr, tunnel_state->responseHeaders());
   // Readers reach the headers through the shared tunnel state, not a separate object.
   EXPECT_TRUE(tunnel_state->hasFieldSupport());
   EXPECT_EQ("192.0.2.1", absl::get<absl::string_view>(tunnel_state->getField("X-Destination-IP")));

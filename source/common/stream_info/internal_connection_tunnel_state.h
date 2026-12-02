@@ -1,5 +1,6 @@
 #pragma once
 
+#include "envoy/http/header_map.h"
 #include "envoy/stream_info/filter_state.h"
 
 namespace Envoy {
@@ -7,24 +8,24 @@ namespace StreamInfo {
 
 /**
  * Tunnel state shared by the two sides of one internal connection. The internal client connection
- * factory creates one object per connection and installs it in both the client and the server
- * connection filter state, with connection lifetime and no upstream sharing. It must never be
- * inherited from the initiating request: separate pooled connections need separate objects.
+ * factory creates one object per connection and installs it in both connection filter states, with
+ * connection lifetime and no upstream sharing. It must never be inherited from the initiating
+ * request: separate pooled connections need separate objects.
  *
- * The server side sets the response that established the tunnel. Requests using the client side
- * read it through their upstream filter state. Field access and serialization are forwarded to
- * the response and are empty until it is set. Both sides of an internal connection run on the
- * same dispatcher thread, so no locking is needed.
+ * Requests using the client side read it under key(). The server side holds it under serverKey(),
+ * which only the TCP proxy reads, so access logs on the internal listener don't find an empty
+ * object before the upstream one. The TCP proxy sets the response that established the tunnel.
+ * Both sides of an internal connection run on the same dispatcher thread, so no locking is needed.
  */
 class InternalConnectionTunnelState : public FilterState::Object {
 public:
   static constexpr absl::string_view key() { return "envoy.internal_listener.tunnel_state"; }
-
-  void setResponseHeaders(std::shared_ptr<const FilterState::Object> response_headers) {
-    response_headers_ = std::move(response_headers);
+  static constexpr absl::string_view serverKey() {
+    return "envoy.internal_listener.server_tunnel_state";
   }
-  const std::shared_ptr<const FilterState::Object>& responseHeaders() const {
-    return response_headers_;
+
+  void setResponseHeaders(std::shared_ptr<const Http::TunnelResponseHeadersOrTrailers> headers) {
+    response_headers_ = std::move(headers);
   }
 
   // FilterState::Object
@@ -35,15 +36,20 @@ public:
     return response_headers_ != nullptr ? response_headers_->serializeAsString() : std::nullopt;
   }
   bool hasFieldSupport() const override { return true; }
+  // Returns the value of a header that appears exactly once. Names are case-insensitive.
   FieldType getField(absl::string_view name) const override {
     if (response_headers_ == nullptr) {
       return absl::monostate{};
     }
-    return response_headers_->getField(name);
+    const auto values = response_headers_->value().get(Http::LowerCaseString(name));
+    if (values.size() != 1) {
+      return absl::monostate{};
+    }
+    return values[0]->value().getStringView();
   }
 
 private:
-  std::shared_ptr<const FilterState::Object> response_headers_;
+  std::shared_ptr<const Http::TunnelResponseHeadersOrTrailers> response_headers_;
 };
 
 } // namespace StreamInfo

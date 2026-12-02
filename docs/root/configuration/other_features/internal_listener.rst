@@ -68,6 +68,43 @@ pool. For example, if multiple endpoints use distinct upstream host metadata, th
 a distinct value from the host metadata. For tunneling internal listeners, the value should be the actual destination
 address propagated to the internal listener.
 
+.. _config_internal_listener_tunnel_response_headers:
+
+Tunnel response headers
+-----------------------
+
+When an internal listener's TCP proxy tunnels over HTTP CONNECT, the CONNECT response is consumed by
+that TCP proxy. It is separate from the application HTTP responses seen by the HTTP connection
+manager that sends requests through the internal listener. To make the tunnel response headers
+available to those requests, enable
+:ref:`propagate_response_headers_to_internal_connection
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers_to_internal_connection>`
+in the internal TCP proxy's tunneling config. The option defaults to false and is independent of
+:ref:`propagate_response_headers
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers>`.
+
+For example, if the tunnel proxy reports its destination in ``x-destination-ip``, an access log of
+the outer HTTP connection manager can use::
+
+  %UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:x-destination-ip)%
+
+Each internal connection has one tunnel state object. Requests using the connection find it in their
+upstream connection's filter state under the key ``envoy.internal_listener.tunnel_state``. The
+internal TCP proxy sets the headers on it once, when a response establishes an open tunnel, so every
+request on that connection reads the same headers. This also works when an access log retains the
+connection state after the connection closes. A different upstream connection has independent state,
+including when a request is retried. The listener side holds the same object under a key only the
+TCP proxy reads, so access logs on the internal listener do not find an empty copy of it.
+
+Before the tunnel is established, or if the header is missing or repeated, the field is absent.
+Rejected responses and responses that immediately end the tunnel are not saved. No application
+HTTP headers are added or changed, and the ``propagate_response_headers`` filter state object is
+unchanged.
+
+Each internal connection created through the internal listener installs this object whether or not a
+TCP proxy enables the option. It is part of an allocation the connection already makes, and adds one
+filter state entry on each side of the connection.
+
 Examples
 --------
 
@@ -86,37 +123,6 @@ can be accomplished by setting up the upstream endpoint of HTTP connection manag
 Meanwhile, another internal listener binding to the above listener address includes a TCP proxy with :ref:`tunneling config <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.tunneling_config>`.
 
 A sample config can be found :repo:`here <configs/encapsulate_http_in_http2_connect.yaml>`
-
-Logging tunnel response information
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The CONNECT response is consumed by the internal listener's TCP proxy. It is separate from the
-application HTTP responses seen by the outer HTTP connection manager. To make tunnel response
-information available to the outer request's access logger, enable
-``propagate_response_headers_to_upstream_connection`` in the internal TCP proxy's ``tunneling_config``.
-The option defaults to false and is independent of ``propagate_response_headers``.
-
-For example, if the tunnel proxy reports its destination in ``x-destination-ip``, the outer access
-log can use::
-
-  %UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:x-destination-ip)%
-
-Each internal connection has one tunnel state object, shared by its client and server sides under
-the filter state key ``envoy.internal_listener.tunnel_state``. The internal TCP proxy sets the
-headers on it once, when a response establishes an open tunnel. Each request using that internal
-connection reads the same headers through its upstream connection's filter state. This also works
-when an access log retains the connection state after the connection closes.
-No application HTTP headers are added or changed. A different upstream connection has independent
-state, including when a request is retried.
-
-Before the tunnel is established, or if the header is missing or repeated, the field is absent.
-Rejected responses and responses that immediately end the tunnel are not published. Existing
-downstream ``propagate_response_headers`` behavior, including failure diagnostics, is unchanged.
-
-Dynamic access logger modules can read the same string field with
-``envoy_dynamic_module_callback_access_logger_get_upstream_filter_state_string_field``. The Rust SDK
-exposes ``LogContext::get_upstream_filter_state_string_field(key, field)``. Returned buffers are
-borrowed for the current log callback and must be copied if retained asynchronously.
 
 Decapsulate the CONNECT requests
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
