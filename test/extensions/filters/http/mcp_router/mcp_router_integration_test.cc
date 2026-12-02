@@ -434,7 +434,8 @@ TEST_P(McpRouterIntegrationTest, InitializeFanoutToBothBackends) {
     "result": {
       "protocolVersion": "2025-06-18",
       "serverInfo": {"name": "time-server", "version": "1.0"},
-      "capabilities": {"tools": {}}
+      "capabilities": {"tools": {}},
+      "instructions": "Read the current time."
     }
   })";
   time_backend_request_->encodeHeaders(
@@ -452,7 +453,8 @@ TEST_P(McpRouterIntegrationTest, InitializeFanoutToBothBackends) {
     "result": {
       "protocolVersion": "2025-06-18",
       "serverInfo": {"name": "tools-server", "version": "1.0"},
-      "capabilities": {"tools": {}}
+      "capabilities": {"tools": {}},
+      "instructions": "Run calculations."
     }
   })";
   tools_backend_request_->encodeHeaders(
@@ -485,6 +487,10 @@ TEST_P(McpRouterIntegrationTest, InitializeFanoutToBothBackends) {
 
   EXPECT_THAT(response->body(), testing::HasSubstr("protocolVersion"));
   EXPECT_THAT(response->body(), testing::HasSubstr("envoy-mcp-gateway"));
+  EXPECT_THAT(
+      response->body(),
+      testing::HasSubstr(
+          R"("instructions":"MCP gateway aggregating multiple backend servers.\n\ntime:\nRead the current time.\n\ntools:\nRun calculations.")"));
 
   // Verify stats: initialize is a fanout operation
   test_server_->waitForCounter("http.config_test.mcp_router.rq_total", Eq(1));

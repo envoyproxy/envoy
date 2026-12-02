@@ -29,6 +29,9 @@ using testing::NiceMock;
 using ::testing::Not;
 using testing::ReturnRef;
 
+constexpr absl::string_view kGatewayInstructions =
+    "MCP gateway aggregating multiple backend servers.";
+
 // Verifies parseMethodString correctly maps MCP method strings to enum values.
 TEST(ParseMethodStringTest, AllMethods) {
   EXPECT_EQ(parseMethodString("initialize"), McpMethod::Initialize);
@@ -617,6 +620,51 @@ protected:
     cb->onData(response_data, true);
   }
 
+  void expectInitializeInstructions(absl::string_view expected) {
+    EXPECT_CALL(decoder_callbacks_, encodeData(_, true))
+        .WillOnce([expected](Buffer::Instance& data, bool) {
+          Protobuf::Struct response;
+          TestUtility::loadFromJson(data.toString(), response);
+          const auto result = response.fields().find("result");
+          ASSERT_NE(result, response.fields().end());
+          const auto& fields = result->second.struct_value().fields();
+          const auto instructions = fields.find("instructions");
+          ASSERT_NE(instructions, fields.end());
+          EXPECT_EQ(expected, instructions->second.string_value());
+        });
+  }
+
+  void
+  testEagerInitializeInstructions(const std::vector<std::pair<std::string, std::string>>& backends,
+                                  absl::string_view expected) {
+    envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
+    for (const auto& backend : backends) {
+      auto* server = proto_config.add_servers();
+      server->set_name(backend.first);
+      server->mutable_mcp_cluster()->set_cluster("test_cluster");
+    }
+
+    setMcpMethodMetadata("initialize");
+    std::vector<Http::AsyncClient::StreamCallbacks*> http_callbacks;
+    std::vector<std::unique_ptr<NiceMock<Http::MockAsyncClientStream>>> http_streams;
+    setupMockAsyncClient(http_callbacks, http_streams);
+
+    auto filter = std::make_shared<McpRouterFilter>(createConfig(proto_config));
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    Http::TestRequestHeaderMapImpl headers{
+        {":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+    Buffer::OwnedImpl body(R"({"jsonrpc":"2.0","method":"initialize","id":1})");
+
+    expectInitializeInstructions(expected);
+    filter->decodeHeaders(headers, false);
+    filter->decodeData(body, true);
+
+    ASSERT_EQ(backends.size(), http_callbacks.size());
+    for (size_t i = 0; i < backends.size(); ++i) {
+      simulateBackendResponse(http_callbacks[i], backends[i].second);
+    }
+  }
+
   NiceMock<Server::Configuration::MockFactoryContext> factory_context_;
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
   NiceMock<StreamInfo::MockStreamInfo> stream_info_;
@@ -1017,7 +1065,7 @@ TEST_F(McpRouterFilterTest, LazyInitializeRespondsImmediately) {
         EXPECT_FALSE(session_header.empty());
         response_sent = true;
       });
-  EXPECT_CALL(decoder_callbacks_, encodeData(_, true));
+  expectInitializeInstructions(kGatewayInstructions);
 
   filter.decodeHeaders(headers, false);
 
@@ -1027,6 +1075,36 @@ TEST_F(McpRouterFilterTest, LazyInitializeRespondsImmediately) {
   filter.decodeData(buffer, true);
 
   EXPECT_TRUE(response_sent);
+}
+
+TEST_F(McpRouterFilterTest, SingleBackendInitializeInstructions) {
+  testEagerInitializeInstructions(
+      {{"test",
+        R"({"jsonrpc":"2.0","id":1,"result":{"instructions":"\tUse \"tool\".\nNext.\n"}})"}},
+      "\tUse \"tool\".\nNext.\n");
+}
+
+TEST_F(McpRouterFilterTest, SingleBackendInitializeWithoutInstructions) {
+  testEagerInitializeInstructions({{"test", R"({"jsonrpc":"2.0","id":1,"result":{}})"}},
+                                  kGatewayInstructions);
+}
+
+TEST_F(McpRouterFilterTest, MultipleBackendInitializeInstructions) {
+  testEagerInitializeInstructions(
+      {{"time", R"({"jsonrpc":"2.0","id":1,"result":{"instructions":"Read the time."}})"},
+       {"tools", R"({"jsonrpc":"2.0","id":1,"result":{"instructions":""}})"},
+       {"test", R"({"jsonrpc":"2.0","id":1,"result":{}})"},
+       {"calc", R"({"jsonrpc":"2.0","id":1,"result":{"instructions":"Run a calculation."}})"}},
+      "MCP gateway aggregating multiple backend servers.\n\n"
+      "calc:\nRun a calculation.\n\n"
+      "time:\nRead the time.");
+}
+
+TEST_F(McpRouterFilterTest, MultipleBackendInitializeWithoutInstructions) {
+  testEagerInitializeInstructions(
+      {{"tools", R"({"jsonrpc":"2.0","id":1,"result":{"instructions":""}})"},
+       {"test", R"({"jsonrpc":"2.0","id":1,"result":{}})"}},
+      kGatewayInstructions);
 }
 
 // Verifies lazy init tools/call triggers backend initialization then forwards the request.
