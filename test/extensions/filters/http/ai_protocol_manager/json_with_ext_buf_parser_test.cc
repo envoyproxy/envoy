@@ -249,8 +249,7 @@ TEST_F(JsonWithExtBufParserTest, FeedAfterCompletionIsRejected) {
               HasStatusCode(absl::StatusCode::kFailedPrecondition));
 }
 
-// Reject a second document immediately on the feed() that carries it, even
-// before end_stream.
+// A second document is rejected on the feed() that carries it, not at end_stream.
 TEST_F(JsonWithExtBufParserTest, TrailingDocumentInNonFinalChunkIsRejected) {
   {
     JsonWithExtBufParser parser(config_);
