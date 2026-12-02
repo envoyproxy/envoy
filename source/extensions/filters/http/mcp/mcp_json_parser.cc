@@ -58,13 +58,7 @@ public:
   }
 
   const std::optional<ByteRange>& metaRange() const { return meta_range_; }
-
-  // Returns a `ByteRange` when `params._meta.traceparent` was found. Never
-  // returns a `ByteRange` with `start == 0` or `end < start`.
   const std::optional<ByteRange>& traceparentRange() const { return traceparent_range_; }
-
-  // Returns a `ByteRange` when `params._meta.tracestate` was found. Never
-  // returns a `ByteRange` with `start == 0` or `end < start`.
   const std::optional<ByteRange>& tracestateRange() const { return tracestate_range_; }
 
   // Json::Wuffs::WuffsJsonCursor::Handler
@@ -124,6 +118,46 @@ private:
   size_t current_meta_start_{0}, current_start_{0};
   std::optional<ByteRange> meta_range_, traceparent_range_, tracestate_range_;
 };
+
+struct BufferEdit {
+  ByteRange target;    // The range of bytes to rewrite.
+  std::string content; // The new bytes that will replace the bytes at `target`.
+};
+
+// Stable-sorts the given `edits` by start position, then applies each edit to
+// `body`. Rewrites without explicitly linearizing the buffer. Moves each
+// `BufferEdit` in `edits`.
+absl::Status rewriteBuffer(Buffer::Instance& body, absl::Span<BufferEdit> edits) {
+  // We want to apply replacements to `body` left to right.
+  absl::c_stable_sort(edits, [](const BufferEdit& a, const BufferEdit& b) {
+    return a.target.start < b.target.start;
+  });
+  for (const BufferEdit& edit : edits) {
+    // If the edit is not within bounds, there's a bug in `TraceContextLocator` or
+    // `rewriteTraceContext()`.
+    ASSERT(edit.target.end <= body.length());
+  }
+
+  Buffer::OwnedImpl rewritten;
+  size_t cursor = 0;
+  for (BufferEdit& edit : edits) {
+    // Determine how many unvisited bytes precede the edit target.
+    const size_t num_bytes_before_target = edit.target.start - cursor;
+    ASSERT(num_bytes_before_target <= body.length());
+    cursor = edit.target.end;
+    // Move the untargeted bytes to the new buffer.
+    rewritten.move(body, num_bytes_before_target);
+    // Move the replacement bytes to the new buffer.
+    rewritten.add(std::move(edit.content));
+    // Skip the target bytes in `body`.
+    body.drain(edit.target.size());
+  }
+  // Move any leftover bytes to the new buffer.
+  rewritten.move(body);
+  ASSERT(body.length() == 0);
+  body.move(rewritten);
+  return absl::OkStatus();
+}
 
 } // namespace
 
@@ -1039,47 +1073,6 @@ void McpJsonParser::reset() {
   stream_parser_.reset();
   extractor_.reset();
   parsing_started_ = false;
-}
-
-struct BufferEdit {
-  ByteRange target;    // The range of bytes to rewrite.
-  std::string content; // The new bytes that will replace the bytes at `target`.
-};
-
-// Stable-sorts the given `edits` by start position, then applies each edit to
-// `body`. Rewrites without explicitly linearizing the buffer. Moves each
-// `BufferEdit` in `edits`.
-absl::Status rewriteBuffer(Buffer::Instance& body, absl::Span<BufferEdit> edits) {
-  // We want to apply replacements to `body` left to right.
-  absl::c_stable_sort(edits, [](const BufferEdit& a, const BufferEdit& b) {
-    return a.target.start < b.target.start;
-  });
-  for (const BufferEdit& edit : edits) {
-    // If the edit is not within bounds, there's a bug in `TraceContextLocator` or
-    // `rewriteTraceContext()`.
-    ASSERT(edit.target.end <= body.length());
-  }
-
-  Buffer::OwnedImpl rewritten;
-  size_t cursor = 0;
-  for (BufferEdit& edit : edits) {
-    // Determine how many unvisited bytes precede the edit target.
-    const size_t num_bytes_before_target = edit.target.start - cursor;
-    ASSERT(num_bytes_before_target <= body.length());
-    cursor = edit.target.end;
-    // Move the untargeted bytes to the new buffer.
-    rewritten.move(body, num_bytes_before_target);
-    // Move the replacement bytes to the new buffer.
-    rewritten.add(std::move(edit.content));
-    // Skip the target bytes in `body`.
-    body.drain(edit.target.size());
-  }
-  // Move leftover bytes to the new buffer.
-  rewritten.move(body);
-  ASSERT(body.length() == 0);
-  // Swap the replacement buffer back into `body`.
-  body.move(rewritten);
-  return absl::OkStatus();
 }
 
 absl::Status McpJsonParser::rewriteTraceContext(Buffer::Instance& body,
