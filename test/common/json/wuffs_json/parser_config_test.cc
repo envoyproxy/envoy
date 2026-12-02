@@ -16,7 +16,9 @@ class MockHandler : public WuffsJsonCursor::Handler {
 public:
   bool openStringCapture(absl::string_view, int, size_t) override { return false; }
   bool onStringChunk(absl::string_view, int, absl::string_view) override { return true; }
-  void closeStringCapture(absl::string_view, int, size_t) override {}
+  absl::Status closeStringCapture(absl::string_view, int, size_t) override {
+    return absl::OkStatus();
+  }
   absl::Status onKey(absl::string_view, int, size_t) override { return absl::OkStatus(); }
   absl::Status onNumber(absl::string_view, absl::string_view, int, size_t, size_t) override {
     return absl::OkStatus();
@@ -24,9 +26,11 @@ public:
   absl::Status onBoolean(absl::string_view, bool, int, size_t, size_t) override {
     return absl::OkStatus();
   }
-  void onNull(absl::string_view, int, size_t, size_t) override {}
-  void onContainerOpen(absl::string_view, bool, int, size_t) override {}
-  void onContainerClose(int, size_t) override {}
+  absl::Status onNull(absl::string_view, int, size_t, size_t) override { return absl::OkStatus(); }
+  absl::Status onContainerOpen(absl::string_view, bool, int, size_t) override {
+    return absl::OkStatus();
+  }
+  absl::Status onContainerClose(int, size_t) override { return absl::OkStatus(); }
 };
 
 // ============================================================================
@@ -54,13 +58,14 @@ public:
     pending_.append(chunk.data(), chunk.size());
     return true;
   }
-  void closeStringCapture(absl::string_view key, int, size_t) override {
+  absl::Status closeStringCapture(absl::string_view key, int, size_t) override {
     if (over_budget_) {
       over_budget_ = false;
-      return;
+      return absl::OkStatus();
     }
     record(key, pending_);
     pending_.clear();
+    return absl::OkStatus();
   }
   absl::Status onNumber(absl::string_view key, absl::string_view raw, int, size_t,
                         size_t) override {
@@ -71,7 +76,10 @@ public:
     record(key, value ? "true" : "false");
     return absl::OkStatus();
   }
-  void onNull(absl::string_view key, int, size_t, size_t) override { record(key, "null"); }
+  absl::Status onNull(absl::string_view key, int, size_t, size_t) override {
+    record(key, "null");
+    return absl::OkStatus();
+  }
 
   using Fields = std::vector<std::pair<std::string, std::string>>;
   const Fields& fields() const { return fields_; }
@@ -301,11 +309,12 @@ public:
     captured_.append(chunk.data(), chunk.size());
     return true;
   }
-  void closeStringCapture(absl::string_view, int, size_t) override {
+  absl::Status closeStringCapture(absl::string_view, int, size_t) override {
     if (capturing_) {
       captured_ += ';';
       capturing_ = false;
     }
+    return absl::OkStatus();
   }
   absl::Status onNumber(absl::string_view, absl::string_view raw, int, size_t, size_t) override {
     if (cursor_->matchesPatternPath(pattern_)) {
@@ -321,10 +330,11 @@ public:
     }
     return absl::OkStatus();
   }
-  void onNull(absl::string_view, int, size_t, size_t) override {
+  absl::Status onNull(absl::string_view, int, size_t, size_t) override {
     if (cursor_->matchesPatternPath(pattern_)) {
       captured_ += "null;";
     }
+    return absl::OkStatus();
   }
 
   const std::string& captured() const { return captured_; }
@@ -570,12 +580,13 @@ public:
     return absl::OkStatus();
   }
 
-  void onContainerClose(int depth, size_t) override {
+  absl::Status onContainerClose(int depth, size_t) override {
     // Fires after the decrement, so this chain is already behind the cursor.
     if (depth == 2) {
       const std::vector<WuffsJsonCursor::PatternSegment> a_b = {{"a"}, {"b"}};
       matched_after_pop_ = cursor_->matchesPatternPath(a_b);
     }
+    return absl::OkStatus();
   }
 
   const WuffsJsonCursor* cursor_{nullptr};
@@ -610,17 +621,19 @@ public:
 
   void setCursor(const WuffsJsonCursor* cursor) { cursor_ = cursor; }
 
-  void onContainerOpen(absl::string_view, bool, int depth, size_t token_start) override {
+  absl::Status onContainerOpen(absl::string_view, bool, int depth, size_t token_start) override {
     if (open_depth_ == -1 && cursor_->matchesContainerPatternPath(pattern_)) {
       open_depth_ = depth;
       range_start_ = token_start;
     }
+    return absl::OkStatus();
   }
-  void onContainerClose(int depth, size_t token_end) override {
+  absl::Status onContainerClose(int depth, size_t token_end) override {
     if (depth == open_depth_) {
       ranges_.emplace_back(range_start_, token_end);
       open_depth_ = -1;
     }
+    return absl::OkStatus();
   }
 
   const std::vector<std::pair<size_t, size_t>>& ranges() const { return ranges_; }

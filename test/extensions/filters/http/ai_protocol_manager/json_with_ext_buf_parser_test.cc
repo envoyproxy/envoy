@@ -275,16 +275,16 @@ TEST_F(JsonWithExtBufParserTest, DocumentIsPublishedOnlyOnCompletion) {
 
 // The cursor callbacks below are driven directly. They are the parser's public
 // Handler surface, but only the cursor is meant to call them -- and a correct
-// cursor never emits these sequences. The parser guards against them anyway,
-// because a callback that cannot return a status has nowhere else to put a
-// failure: it records the first one and drops everything after it, and feed()
-// is what surfaces it.
+// cursor never emits these sequences. The parser guards against them anyway:
+// it returns the error to stop the cursor, records it, and drops everything
+// after it.
 
 // The stack is only ever popped by a close the cursor reports, so a close with
 // nothing open means the callback sequence is broken, not the body.
 TEST_F(JsonWithExtBufParserTest, ContainerCloseWithNothingOpenIsRejected) {
   JsonWithExtBufParser parser(config_);
-  parser.onContainerClose(/*depth=*/1, /*token_end=*/0);
+  EXPECT_THAT(parser.onContainerClose(/*depth=*/1, /*token_end=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
 
   EXPECT_THAT(parser.feed(R"({"a":1})", /*end_stream=*/true),
               HasStatusCode(absl::StatusCode::kInternal));
@@ -296,14 +296,19 @@ TEST_F(JsonWithExtBufParserTest, ContainerCloseWithNothingOpenIsRejected) {
 // accumulated for a value that will never be attached.
 TEST_F(JsonWithExtBufParserTest, CallbacksNoOpOnceAnErrorIsRecorded) {
   JsonWithExtBufParser parser(config_);
-  parser.onContainerClose(/*depth=*/1, /*token_end=*/0);
+  EXPECT_THAT(parser.onContainerClose(/*depth=*/1, /*token_end=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
 
   EXPECT_FALSE(parser.openStringCapture("s", /*depth=*/1, /*token_start=*/0));
   EXPECT_FALSE(parser.onStringChunk("s", /*depth=*/1, "abc"));
-  parser.closeStringCapture("s", /*depth=*/1, /*token_end=*/5);
-  parser.onNull("n", /*depth=*/1, /*token_start=*/0, /*token_end=*/4);
-  parser.onContainerOpen("c", /*is_dict=*/true, /*depth=*/1, /*token_start=*/0);
-  parser.onContainerClose(/*depth=*/1, /*token_end=*/1);
+  EXPECT_THAT(parser.closeStringCapture("s", /*depth=*/1, /*token_end=*/5),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onNull("n", /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onContainerOpen("c", /*is_dict=*/true, /*depth=*/1, /*token_start=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(parser.onContainerClose(/*depth=*/1, /*token_end=*/1),
+              HasStatusCode(absl::StatusCode::kInternal));
 
   EXPECT_THAT(parser.feed("{}", /*end_stream=*/true), HasStatusCode(absl::StatusCode::kInternal));
   EXPECT_TRUE(parser.takeDocument().json().is_null());
@@ -313,11 +318,10 @@ TEST_F(JsonWithExtBufParserTest, CallbacksNoOpOnceAnErrorIsRecorded) {
 // root if the callback sequence is broken; the first root is not overwritten.
 TEST_F(JsonWithExtBufParserTest, SecondRootValueIsRejected) {
   JsonWithExtBufParser parser(config_);
-  parser.onNull("", /*depth=*/1, /*token_start=*/0, /*token_end=*/4);
+  ASSERT_OK(parser.onNull("", /*depth=*/1, /*token_start=*/0, /*token_end=*/4));
 
-  // The error is recorded part way through the feed, where the callback has no
-  // status to return; the cursor finishes the body happily, and feed() reports
-  // the recorded error rather than the cursor's success.
+  // onContainerOpen finds the root already set and returns the error, which
+  // stops the cursor.
   EXPECT_THAT(parser.feed(R"({"a":1})", /*end_stream=*/true),
               HasStatusCode(absl::StatusCode::kInvalidArgument));
   EXPECT_TRUE(parser.takeDocument().json().is_null());
@@ -332,7 +336,8 @@ TEST_F(JsonWithExtBufParserTest, OffloadedStringWithImpossibleRangeIsRejected) {
   ASSERT_OK(parser.feed(absl::StrCat(R"({"s":")", std::string(kThreshold + 1, 'a')),
                         /*end_stream=*/false));
 
-  parser.closeStringCapture("s", /*depth=*/2, /*token_end=*/0);
+  EXPECT_THAT(parser.closeStringCapture("s", /*depth=*/2, /*token_end=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
 
   EXPECT_THAT(parser.feed(R"("})", /*end_stream=*/true),
               HasStatusCode(absl::StatusCode::kInternal));
@@ -342,7 +347,7 @@ TEST_F(JsonWithExtBufParserTest, OffloadedStringWithImpossibleRangeIsRejected) {
 // complete with one still open, the DOM is unfinished and is not published.
 TEST_F(JsonWithExtBufParserTest, ContainerLeftOpenAtEndStreamIsRejected) {
   JsonWithExtBufParser parser(config_);
-  parser.onContainerOpen("", /*is_dict=*/false, /*depth=*/1, /*token_start=*/0);
+  ASSERT_OK(parser.onContainerOpen("", /*is_dict=*/false, /*depth=*/1, /*token_start=*/0));
 
   EXPECT_THAT(parser.feed("1", /*end_stream=*/true),
               HasStatusCode(absl::StatusCode::kInvalidArgument));

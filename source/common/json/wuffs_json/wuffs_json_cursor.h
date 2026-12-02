@@ -137,7 +137,8 @@ public:
 
     // Called when a string value chain completes. Always fires, even if
     // openStringCapture returned false. `token_end` is the offset past '"'.
-    virtual void closeStringCapture(absl::string_view key, int depth, size_t token_end) = 0;
+    // Return non-OK to abort parsing.
+    virtual absl::Status closeStringCapture(absl::string_view key, int depth, size_t token_end) = 0;
 
     // Called when a dict key completes. `token_start` is the offset of the
     // opening '"'; paired with the next value callback's token_end it spans
@@ -152,20 +153,23 @@ public:
     virtual absl::Status onBoolean(absl::string_view key, bool value, int depth, size_t token_start,
                                    size_t token_end) = 0;
 
-    // Called for null literals.
-    virtual void onNull(absl::string_view key, int depth, size_t token_start, size_t token_end) = 0;
+    // Called for null literals. Return non-OK to abort parsing.
+    virtual absl::Status onNull(absl::string_view key, int depth, size_t token_start,
+                                size_t token_end) = 0;
 
     // Called after depth has been incremented for a { or [ open. `key` is the
     // parent dict key or "" for array/root. token_start is the offset of { or [.
     //
     // Use matchesContainerPatternPath() here to test this container's own path.
-    virtual void onContainerOpen(absl::string_view key, bool is_dict, int depth,
-                                 size_t token_start) = 0;
+    // Return non-OK to abort parsing.
+    virtual absl::Status onContainerOpen(absl::string_view key, bool is_dict, int depth,
+                                         size_t token_start) = 0;
 
     // Called with the container's depth before decrement and the offset past } or ].
     // Fires after the decrement, so neither match helper still describes this
     // container — record the match in onContainerOpen and consume it here.
-    virtual void onContainerClose(int depth, size_t token_end) = 0;
+    // Return non-OK to abort parsing.
+    virtual absl::Status onContainerClose(int depth, size_t token_end) = 0;
   };
 
   explicit WuffsJsonCursor(Handler& handler);

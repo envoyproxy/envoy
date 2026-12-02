@@ -48,10 +48,12 @@ public:
     return true;
   }
 
-  void closeStringCapture(absl::string_view /*key*/, int /*depth*/, size_t /*token_end*/) override {
+  absl::Status closeStringCapture(absl::string_view /*key*/, int /*depth*/,
+                                  size_t /*token_end*/) override {
     if (capturing_) {
       fields.push_back({pending_key_, pending_str_, {}, /*is_string=*/true});
     }
+    return absl::OkStatus();
   }
 
   absl::Status onKey(absl::string_view key, int depth, size_t /*token_start*/) override {
@@ -77,16 +79,21 @@ public:
     return absl::OkStatus();
   }
 
-  void onNull(absl::string_view /*key*/, int depth, size_t /*token_start*/,
-              size_t /*token_end*/) override {
+  absl::Status onNull(absl::string_view /*key*/, int depth, size_t /*token_start*/,
+                      size_t /*token_end*/) override {
     if (depth == 1) {
       fields.push_back({pending_key_, {}, "null", {}, /*is_scalar=*/true});
     }
+    return absl::OkStatus();
   }
 
-  void onContainerOpen(absl::string_view /*key*/, bool /*is_dict*/, int /*depth*/,
-                       size_t /*token_start*/) override {}
-  void onContainerClose(int /*depth*/, size_t /*token_end*/) override {}
+  absl::Status onContainerOpen(absl::string_view /*key*/, bool /*is_dict*/, int /*depth*/,
+                               size_t /*token_start*/) override {
+    return absl::OkStatus();
+  }
+  absl::Status onContainerClose(int /*depth*/, size_t /*token_end*/) override {
+    return absl::OkStatus();
+  }
 };
 
 // Helper: parse a complete JSON string in one shot.
@@ -118,10 +125,11 @@ public:
 
   bool openStringCapture(absl::string_view, int, size_t) override { return false; }
   bool onStringChunk(absl::string_view, int, absl::string_view) override { return true; }
-  void closeStringCapture(absl::string_view, int, size_t token_end) override {
+  absl::Status closeStringCapture(absl::string_view, int, size_t token_end) override {
     if (first_value_end == kNotSet) {
       first_value_end = token_end;
     }
+    return absl::OkStatus();
   }
   absl::Status onKey(absl::string_view, int, size_t token_start) override {
     if (first_key_start == kNotSet) {
@@ -142,17 +150,22 @@ public:
     }
     return absl::OkStatus();
   }
-  void onNull(absl::string_view, int, size_t, size_t token_end) override {
+  absl::Status onNull(absl::string_view, int, size_t, size_t token_end) override {
     if (first_value_end == kNotSet) {
       first_value_end = token_end;
     }
+    return absl::OkStatus();
   }
-  void onContainerOpen(absl::string_view, bool, int, size_t token_start) override {
+  absl::Status onContainerOpen(absl::string_view, bool, int, size_t token_start) override {
     if (container_open_start == kNotSet) {
       container_open_start = token_start;
     }
+    return absl::OkStatus();
   }
-  void onContainerClose(int, size_t token_end) override { container_close_end = token_end; }
+  absl::Status onContainerClose(int, size_t token_end) override {
+    container_close_end = token_end;
+    return absl::OkStatus();
+  }
 };
 
 // Tests
@@ -428,6 +441,90 @@ TEST(WuffsJsonCursorTest, KeyHandlerAbortPropagated) {
   EXPECT_THAT(parse(R"({"a":1})", h), Not(IsOk()));
 }
 
+// Fails one chosen callback, then counts any callback the cursor still makes.
+class AbortOnCallbackHandler : public WuffsJsonCursor::Handler {
+public:
+  enum class FailAt { CloseString, Null, ContainerOpen, ContainerClose };
+  explicit AbortOnCallbackHandler(FailAt fail_at) : fail_at_(fail_at) {}
+
+  int calls_after_abort{0};
+
+  bool openStringCapture(absl::string_view, int, size_t) override {
+    note();
+    return true;
+  }
+  bool onStringChunk(absl::string_view, int, absl::string_view) override {
+    note();
+    return true;
+  }
+  absl::Status closeStringCapture(absl::string_view, int, size_t) override {
+    return step(FailAt::CloseString);
+  }
+  absl::Status onKey(absl::string_view, int, size_t) override {
+    note();
+    return absl::OkStatus();
+  }
+  absl::Status onNumber(absl::string_view, absl::string_view, int, size_t, size_t) override {
+    note();
+    return absl::OkStatus();
+  }
+  absl::Status onBoolean(absl::string_view, bool, int, size_t, size_t) override {
+    note();
+    return absl::OkStatus();
+  }
+  absl::Status onNull(absl::string_view, int, size_t, size_t) override {
+    return step(FailAt::Null);
+  }
+  absl::Status onContainerOpen(absl::string_view, bool, int, size_t) override {
+    return step(FailAt::ContainerOpen);
+  }
+  absl::Status onContainerClose(int, size_t) override { return step(FailAt::ContainerClose); }
+
+private:
+  void note() {
+    if (aborted_) {
+      ++calls_after_abort;
+    }
+  }
+  absl::Status step(FailAt at) {
+    note();
+    if (aborted_ || at != fail_at_) {
+      return absl::OkStatus();
+    }
+    aborted_ = true;
+    return absl::InternalError("handler abort");
+  }
+
+  const FailAt fail_at_;
+  bool aborted_{false};
+};
+
+// `json` must hold more tokens after the failing one, so a cursor that kept
+// going would be counted.
+void expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt fail_at, absl::string_view json) {
+  AbortOnCallbackHandler h(fail_at);
+  const absl::Status status = parse(json, h);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInternal);
+  EXPECT_EQ(status.message(), "handler abort");
+  EXPECT_EQ(h.calls_after_abort, 0);
+}
+
+TEST(WuffsJsonCursorTest, CloseStringCaptureAbortStopsParsing) {
+  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::CloseString, R"({"s":"x","n":1})");
+}
+
+TEST(WuffsJsonCursorTest, NullHandlerAbortStopsParsing) {
+  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::Null, R"({"z":null,"n":1})");
+}
+
+TEST(WuffsJsonCursorTest, ContainerOpenAbortStopsParsing) {
+  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::ContainerOpen, R"({"n":1})");
+}
+
+TEST(WuffsJsonCursorTest, ContainerCloseAbortStopsParsing) {
+  expectCallbackAbortsParsing(AbortOnCallbackHandler::FailAt::ContainerClose, R"({"a":{},"n":1})");
+}
+
 // onStringChunk early-abort tests
 //
 // A handler returning false from onStringChunk must stop further chunk delivery
@@ -439,7 +536,10 @@ public:
 
   bool openStringCapture(absl::string_view, int, size_t) override { return true; }
   bool onStringChunk(absl::string_view, int, absl::string_view) override { return false; }
-  void closeStringCapture(absl::string_view, int, size_t) override { close_fired = true; }
+  absl::Status closeStringCapture(absl::string_view, int, size_t) override {
+    close_fired = true;
+    return absl::OkStatus();
+  }
   absl::Status onKey(absl::string_view, int, size_t) override { return absl::OkStatus(); }
   absl::Status onNumber(absl::string_view, absl::string_view, int, size_t, size_t) override {
     return absl::OkStatus();
@@ -447,9 +547,11 @@ public:
   absl::Status onBoolean(absl::string_view, bool, int, size_t, size_t) override {
     return absl::OkStatus();
   }
-  void onNull(absl::string_view, int, size_t, size_t) override {}
-  void onContainerOpen(absl::string_view, bool, int, size_t) override {}
-  void onContainerClose(int, size_t) override {}
+  absl::Status onNull(absl::string_view, int, size_t, size_t) override { return absl::OkStatus(); }
+  absl::Status onContainerOpen(absl::string_view, bool, int, size_t) override {
+    return absl::OkStatus();
+  }
+  absl::Status onContainerClose(int, size_t) override { return absl::OkStatus(); }
 };
 
 // Returning false on a STRING COPY token stops further chunk delivery
@@ -559,7 +661,10 @@ TEST(WuffsJsonCursorTest, CloseStringCaptureFiresWhenOpenReturnedFalse) {
       return false;
     }
     bool onStringChunk(absl::string_view, int, absl::string_view) override { return true; }
-    void closeStringCapture(absl::string_view, int, size_t te) override { close_end = te; }
+    absl::Status closeStringCapture(absl::string_view, int, size_t te) override {
+      close_end = te;
+      return absl::OkStatus();
+    }
     absl::Status onKey(absl::string_view, int, size_t) override { return absl::OkStatus(); }
     absl::Status onNumber(absl::string_view, absl::string_view, int, size_t, size_t) override {
       return absl::OkStatus();
@@ -567,9 +672,13 @@ TEST(WuffsJsonCursorTest, CloseStringCaptureFiresWhenOpenReturnedFalse) {
     absl::Status onBoolean(absl::string_view, bool, int, size_t, size_t) override {
       return absl::OkStatus();
     }
-    void onNull(absl::string_view, int, size_t, size_t) override {}
-    void onContainerOpen(absl::string_view, bool, int, size_t) override {}
-    void onContainerClose(int, size_t) override {}
+    absl::Status onNull(absl::string_view, int, size_t, size_t) override {
+      return absl::OkStatus();
+    }
+    absl::Status onContainerOpen(absl::string_view, bool, int, size_t) override {
+      return absl::OkStatus();
+    }
+    absl::Status onContainerClose(int, size_t) override { return absl::OkStatus(); }
   } h;
 
   constexpr absl::string_view json = R"({"a":"hello"})";
@@ -635,7 +744,10 @@ public:
 
   bool openStringCapture(absl::string_view, int, size_t) override { return false; }
   bool onStringChunk(absl::string_view, int, absl::string_view) override { return true; }
-  void closeStringCapture(absl::string_view key, int depth, size_t) override { record(key, depth); }
+  absl::Status closeStringCapture(absl::string_view key, int depth, size_t) override {
+    record(key, depth);
+    return absl::OkStatus();
+  }
   absl::Status onKey(absl::string_view, int, size_t) override { return absl::OkStatus(); }
   absl::Status onNumber(absl::string_view key, absl::string_view, int d, size_t, size_t) override {
     record(key, d);
@@ -645,21 +757,26 @@ public:
     record(key, d);
     return absl::OkStatus();
   }
-  void onNull(absl::string_view key, int d, size_t, size_t) override { record(key, d); }
+  absl::Status onNull(absl::string_view key, int d, size_t, size_t) override {
+    record(key, d);
+    return absl::OkStatus();
+  }
 
-  void onContainerOpen(absl::string_view key, bool is_dict, int depth, size_t) override {
+  absl::Status onContainerOpen(absl::string_view key, bool is_dict, int depth, size_t) override {
     if (depth <= kMaxDepth) {
       is_array_[depth] = !is_dict;
       array_index_[depth] = 0;
       push_key_[depth] = std::string(key);
     }
+    return absl::OkStatus();
   }
 
-  void onContainerClose(int depth, size_t) override {
+  absl::Status onContainerClose(int depth, size_t) override {
     // Advance the parent array's element counter when a child container closes.
     if (depth > 1 && depth - 1 <= kMaxDepth && is_array_[depth - 1]) {
       ++array_index_[depth - 1];
     }
+    return absl::OkStatus();
   }
 
 protected:

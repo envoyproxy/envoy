@@ -91,15 +91,17 @@ public:
   // Json::Wuffs::WuffsJsonCursor::Handler
   bool openStringCapture(absl::string_view key, int depth, size_t token_start) override;
   bool onStringChunk(absl::string_view key, int depth, absl::string_view chunk) override;
-  void closeStringCapture(absl::string_view key, int depth, size_t token_end) override;
+  absl::Status closeStringCapture(absl::string_view key, int depth, size_t token_end) override;
   absl::Status onKey(absl::string_view key, int depth, size_t token_start) override;
   absl::Status onNumber(absl::string_view key, absl::string_view raw, int depth, size_t token_start,
                         size_t token_end) override;
   absl::Status onBoolean(absl::string_view key, bool value, int depth, size_t token_start,
                          size_t token_end) override;
-  void onNull(absl::string_view key, int depth, size_t token_start, size_t token_end) override;
-  void onContainerOpen(absl::string_view key, bool is_dict, int depth, size_t token_start) override;
-  void onContainerClose(int depth, size_t token_end) override;
+  absl::Status onNull(absl::string_view key, int depth, size_t token_start,
+                      size_t token_end) override;
+  absl::Status onContainerOpen(absl::string_view key, bool is_dict, int depth,
+                               size_t token_start) override;
+  absl::Status onContainerClose(int depth, size_t token_end) override;
 
 private:
   struct ContainerState {

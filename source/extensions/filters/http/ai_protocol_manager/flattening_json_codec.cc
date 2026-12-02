@@ -173,9 +173,11 @@ bool FlatteningJsonDecoder::onStringChunk(absl::string_view, int, absl::string_v
   return true;
 }
 
-void FlatteningJsonDecoder::closeStringCapture(absl::string_view, int, size_t) {
+absl::Status FlatteningJsonDecoder::closeStringCapture(absl::string_view, int, size_t) {
+  // Also how an error recorded by openStringCapture, which returns bool,
+  // reaches the cursor.
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   if (!current_fields_.empty() && current_fields_.back().is_partial()) {
     current_fields_.back().set_is_partial(false);
@@ -183,6 +185,7 @@ void FlatteningJsonDecoder::closeStringCapture(absl::string_view, int, size_t) {
     emitCurrentPathField(nlohmann::json(""), /*is_partial=*/false);
   }
   in_string_ = false;
+  return absl::OkStatus();
 }
 
 absl::Status FlatteningJsonDecoder::onKey(absl::string_view, int, size_t) {
@@ -212,42 +215,46 @@ absl::Status FlatteningJsonDecoder::onBoolean(absl::string_view key, bool value,
   return emitLeafValue(key, nlohmann::json(value));
 }
 
-void FlatteningJsonDecoder::onNull(absl::string_view key, int, size_t, size_t) {
+absl::Status FlatteningJsonDecoder::onNull(absl::string_view key, int, size_t, size_t) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   setError(emitLeafValue(key, nlohmann::json(nullptr)));
+  return status_;
 }
 
-void FlatteningJsonDecoder::onContainerOpen(absl::string_view key, bool is_dict, int, size_t) {
+absl::Status FlatteningJsonDecoder::onContainerOpen(absl::string_view key, bool is_dict, int,
+                                                    size_t) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   if (container_stack_.empty()) {
     if (root_seen_) {
       setError(absl::InvalidArgumentError("ai json: more than one root value"));
-      return;
+      return status_;
     }
     root_seen_ = true;
   } else {
     advanceChildSegment(key);
   }
   container_stack_.push_back(ContainerState{{}, is_dict, /*has_children=*/false});
+  return absl::OkStatus();
 }
 
-void FlatteningJsonDecoder::onContainerClose(int, size_t) {
+absl::Status FlatteningJsonDecoder::onContainerClose(int, size_t) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   if (container_stack_.empty()) {
     setError(absl::InternalError("ai json: container closed with no container open"));
-    return;
+    return status_;
   }
   const ContainerState closed = std::move(container_stack_.back());
   container_stack_.pop_back();
   if (!closed.has_children) {
     emitCurrentPathField(closed.is_dict ? nlohmann::json::object() : nlohmann::json::array());
   }
+  return absl::OkStatus();
 }
 
 FlatteningJsonSerializer::FlatteningJsonSerializer(BufferManager& out) : out_(out) {}

@@ -83,15 +83,17 @@ public:
   // Json::Wuffs::WuffsJsonCursor::Handler
   bool openStringCapture(absl::string_view key, int depth, size_t token_start) override;
   bool onStringChunk(absl::string_view key, int depth, absl::string_view chunk) override;
-  void closeStringCapture(absl::string_view key, int depth, size_t token_end) override;
+  absl::Status closeStringCapture(absl::string_view key, int depth, size_t token_end) override;
   absl::Status onKey(absl::string_view key, int depth, size_t token_start) override;
   absl::Status onNumber(absl::string_view key, absl::string_view raw, int depth, size_t token_start,
                         size_t token_end) override;
   absl::Status onBoolean(absl::string_view key, bool value, int depth, size_t token_start,
                          size_t token_end) override;
-  void onNull(absl::string_view key, int depth, size_t token_start, size_t token_end) override;
-  void onContainerOpen(absl::string_view key, bool is_dict, int depth, size_t token_start) override;
-  void onContainerClose(int depth, size_t token_end) override;
+  absl::Status onNull(absl::string_view key, int depth, size_t token_start,
+                      size_t token_end) override;
+  absl::Status onContainerOpen(absl::string_view key, bool is_dict, int depth,
+                               size_t token_start) override;
+  absl::Status onContainerClose(int depth, size_t token_end) override;
 
 private:
   // Attaches `value` to the container being built (or makes it the root),
@@ -104,8 +106,8 @@ private:
   // attach() for a new empty container, which becomes the current one.
   absl::Status pushContainer(bool is_dict);
 
-  // Records the first error from a callback that cannot return a status. Later
-  // callbacks no-op once set, and feed() surfaces it.
+  // Records the first callback error. Later callbacks return it without
+  // touching the DOM, and feed() reports it.
   void setError(absl::Status status);
 
   const Config config_;

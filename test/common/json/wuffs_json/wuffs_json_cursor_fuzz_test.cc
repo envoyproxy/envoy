@@ -110,7 +110,7 @@ public:
     return !behavior_.stop_string_chunks;
   }
 
-  void closeStringCapture(absl::string_view key, int depth, size_t token_end) override {
+  absl::Status closeStringCapture(absl::string_view key, int depth, size_t token_end) override {
     absl::StrAppend(&trace_, "close_str|", absl::CEscape(key), "|", depth, "|", token_end, "|",
                     matchesValue(), "|");
     // A truncated value depends on where the chunk fell, so leave it out.
@@ -119,6 +119,7 @@ public:
     }
     absl::StrAppend(&trace_, "\n");
     capturing_ = false;
+    return absl::OkStatus();
   }
 
   absl::Status onKey(absl::string_view key, int depth, size_t token_start) override {
@@ -140,19 +141,23 @@ public:
     return abortIfDue();
   }
 
-  void onNull(absl::string_view key, int depth, size_t token_start, size_t token_end) override {
+  absl::Status onNull(absl::string_view key, int depth, size_t token_start,
+                      size_t token_end) override {
     absl::StrAppend(&trace_, "null|", absl::CEscape(key), "|", depth, "|", token_start, "|",
                     token_end, "|", matchesValue(), "\n");
+    return absl::OkStatus();
   }
 
-  void onContainerOpen(absl::string_view key, bool is_dict, int depth,
-                       size_t token_start) override {
+  absl::Status onContainerOpen(absl::string_view key, bool is_dict, int depth,
+                               size_t token_start) override {
     absl::StrAppend(&trace_, "open|", absl::CEscape(key), "|", is_dict, "|", depth, "|",
                     token_start, "|", cursor_->matchesContainerPatternPath(pattern_), "\n");
+    return absl::OkStatus();
   }
 
-  void onContainerClose(int depth, size_t token_end) override {
+  absl::Status onContainerClose(int depth, size_t token_end) override {
     absl::StrAppend(&trace_, "close|", depth, "|", token_end, "\n");
+    return absl::OkStatus();
   }
 
 private:

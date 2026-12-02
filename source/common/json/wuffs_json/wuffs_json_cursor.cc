@@ -256,11 +256,15 @@ absl::Status WuffsJsonCursor::handleStructureToken(uint64_t token_detail, size_t
     const absl::string_view parent_key = (depth_ > 1 && is_dict_[depth_ - 1])
                                              ? absl::string_view(key_stack_[depth_ - 1])
                                              : absl::string_view();
-    handler_.onContainerOpen(parent_key, to_dict, depth_, token_start);
+    if (auto s = handler_.onContainerOpen(parent_key, to_dict, depth_, token_start); !s.ok()) {
+      return s;
+    }
   } else {
     const int pop_depth = depth_;
     --depth_;
-    handler_.onContainerClose(pop_depth, body_src_pos_);
+    if (auto s = handler_.onContainerClose(pop_depth, body_src_pos_); !s.ok()) {
+      return s;
+    }
     if (depth_ >= 1 && depth_ < kMaxTrackedDepth && is_dict_[depth_]) {
       expecting_key_[depth_] = true;
     }
@@ -326,7 +330,9 @@ absl::Status WuffsJsonCursor::handleStringToken(absl::string_view raw, uint64_t 
       const absl::string_view value_key = (depth_ < kMaxTrackedDepth && is_dict_[depth_])
                                               ? absl::string_view(key_stack_[depth_])
                                               : absl::string_view();
-      handler_.closeStringCapture(value_key, depth_, body_src_pos_);
+      if (auto s = handler_.closeStringCapture(value_key, depth_, body_src_pos_); !s.ok()) {
+        return s;
+      }
       if (depth_ >= 1 && depth_ < kMaxTrackedDepth && is_dict_[depth_]) {
         expecting_key_[depth_] = true;
       }
@@ -392,7 +398,9 @@ absl::Status WuffsJsonCursor::handleNumberOrLiteralToken(int64_t token_category,
       return s;
     }
   } else {
-    handler_.onNull(value_key, depth_, token_start, body_src_pos_);
+    if (auto s = handler_.onNull(value_key, depth_, token_start, body_src_pos_); !s.ok()) {
+      return s;
+    }
   }
   if (depth_ >= 1 && depth_ < kMaxTrackedDepth && is_dict_[depth_]) {
     expecting_key_[depth_] = true;

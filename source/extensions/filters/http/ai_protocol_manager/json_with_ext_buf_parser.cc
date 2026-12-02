@@ -25,8 +25,8 @@ absl::Status JsonWithExtBufParser::feed(absl::string_view chunk, bool end_stream
   }
 
   absl::Status status = cursor_.feed(chunk, end_stream);
-  // A callback that cannot return a status may have failed first; that error is
-  // the more specific one.
+  // A callback may have recorded an error of its own; that one is the more
+  // specific.
   if (!status_.ok()) {
     finished_ = true;
     return status_;
@@ -133,25 +133,26 @@ bool JsonWithExtBufParser::onStringChunk(absl::string_view, int, absl::string_vi
   return true;
 }
 
-void JsonWithExtBufParser::closeStringCapture(absl::string_view, int, size_t token_end) {
+absl::Status JsonWithExtBufParser::closeStringCapture(absl::string_view, int, size_t token_end) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   if (!string_offloaded_) {
     setError(addValue(nlohmann::json(std::move(pending_string_))));
     pending_string_.clear();
-    return;
+    return status_;
   }
 
   // [token_start, token_end) spans both quotes; the content lies between them.
   if (token_end < string_token_start_ + 2) {
     setError(absl::InternalError("ai json: string token range is shorter than its quotes"));
-    return;
+    return status_;
   }
   has_external_refs_ = true;
   const std::uint64_t ref_len = token_end - string_token_start_ - 2;
   external_ref_bytes_ += ref_len;
   setError(addValue(JsonWithExtBuf::makeExternalRef({string_token_start_ + 1, ref_len})));
+  return status_;
 }
 
 absl::Status JsonWithExtBufParser::onKey(absl::string_view key, int, size_t) {
@@ -185,29 +186,32 @@ absl::Status JsonWithExtBufParser::onBoolean(absl::string_view, bool value, int,
   return addValue(nlohmann::json(value));
 }
 
-void JsonWithExtBufParser::onNull(absl::string_view, int, size_t, size_t) {
+absl::Status JsonWithExtBufParser::onNull(absl::string_view, int, size_t, size_t) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   setError(addValue(nlohmann::json(nullptr)));
+  return status_;
 }
 
-void JsonWithExtBufParser::onContainerOpen(absl::string_view, bool is_dict, int, size_t) {
+absl::Status JsonWithExtBufParser::onContainerOpen(absl::string_view, bool is_dict, int, size_t) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   setError(pushContainer(is_dict));
+  return status_;
 }
 
-void JsonWithExtBufParser::onContainerClose(int, size_t) {
+absl::Status JsonWithExtBufParser::onContainerClose(int, size_t) {
   if (!status_.ok()) {
-    return;
+    return status_;
   }
   if (stack_.empty()) {
     setError(absl::InternalError("ai json: container closed with no container open"));
-    return;
+    return status_;
   }
   stack_.pop_back();
+  return absl::OkStatus();
 }
 
 } // namespace AiProtocolManager
