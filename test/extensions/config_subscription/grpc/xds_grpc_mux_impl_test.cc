@@ -45,6 +45,7 @@ using testing::NiceMock;
 using ::testing::Not;
 using testing::Return;
 using testing::ReturnRef;
+using testing::SizeIs;
 
 namespace Envoy {
 namespace Config {
@@ -566,6 +567,48 @@ TEST_P(GrpcMuxImplTest, WildcardWatch) {
     expectSendMessage(type_url, {}, "1");
     grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
   }
+}
+
+TEST_P(GrpcMuxImplTest, SubscriptionSelectorsSendExplicitWildcardAndRouteGlobs) {
+  local_info_.node_.add_client_features(std::string(SubscriptionSelectorsClientFeature));
+  setup();
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+
+  NiceMock<MockSubscriptionCallbacks> wildcard_callbacks;
+  auto wildcard_sub = makeWatch(type_url, {}, wildcard_callbacks, resource_decoder_);
+  NiceMock<MockSubscriptionCallbacks> glob_callbacks;
+  auto glob_sub = makeWatch(type_url, {"ns/*"}, glob_callbacks, resource_decoder_);
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  // The wildcard is sent explicitly, not as no names.
+  expectSendMessage(type_url, {"*", "ns/*"}, "", true);
+  grpc_mux_->start();
+
+  {
+    auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+    response->set_type_url(type_url);
+    response->set_version_info("1");
+    for (const std::string name : {"ns/a", "ns/sub/b", "other/c"}) {
+      envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+      load_assignment.set_cluster_name(name);
+      std::ignore = response->add_resources()->PackFrom(load_assignment);
+    }
+    EXPECT_CALL(wildcard_callbacks, onConfigUpdate(SizeIs(3), "1"));
+    // Only the single-level match reaches the glob watch.
+    EXPECT_CALL(glob_callbacks, onConfigUpdate(_, "1"))
+        .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+          EXPECT_EQ(1, resources.size());
+          EXPECT_EQ("ns/a", resources[0].get().name());
+          return absl::OkStatus();
+        });
+    expectSendMessage(type_url, {"*", "ns/*"}, "1");
+    grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
+  }
+
+  expectSendMessage(type_url, {"ns/*"}, "1");
+  wildcard_sub.reset();
+  // No interest is sent as "-", never as no names.
+  expectSendMessage(type_url, {"-"}, "1");
+  glob_sub.reset();
 }
 
 // Validate behavior when watches specify resources (potentially overlapping).

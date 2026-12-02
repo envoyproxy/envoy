@@ -5,6 +5,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/config/protobuf_link_hacks.h"
+#include "source/common/config/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
 
@@ -609,6 +610,179 @@ TEST_P(OnDemandVhdsRecreateStreamRegressionTest,
   config_helper_.addRuntimeOverride("envoy.reloadable_features.on_demand_vhds_no_recreate_stream",
                                     "false");
   runVhdsOnDemandNoMatchingRoute();
+  cleanupUpstreamAndDownstream();
+}
+
+// End-to-end test for Envoy's subscription selectors over Delta ADS with two
+// RouteConfigurations sharing a single VirtualHost subscription.
+class SubscriptionSelectorsAdsVhdsIntegrationTest : public HttpIntegrationTest,
+                                                    public Grpc::GrpcClientIntegrationParamTest {
+public:
+  SubscriptionSelectorsAdsVhdsIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion(), config()) {
+    use_lds_ = false;
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_enable_xds_subscription_selectors()->set_value(true);
+      auto* dynamic_resources = bootstrap.mutable_dynamic_resources();
+      auto* ads_config = dynamic_resources->mutable_ads_config();
+      ads_config->set_api_type(envoy::config::core::v3::ApiConfigSource::DELTA_GRPC);
+      ads_config->add_grpc_services()->mutable_envoy_grpc()->set_cluster_name("xds_cluster");
+
+      // Replace the single listener from config() with two listeners pointing at route_a and
+      // route_b over ADS, with on-demand enabled on http_a.
+      auto* static_resources = bootstrap.mutable_static_resources();
+      auto base_listener = static_resources->listeners(0);
+      static_resources->clear_listeners();
+
+      auto configure_listener = [&](const std::string& listener_name,
+                                    const std::string& stat_prefix, const std::string& route_name,
+                                    bool add_on_demand) {
+        auto* listener = static_resources->add_listeners();
+        listener->CopyFrom(base_listener);
+        listener->set_name(listener_name);
+        auto* filter = listener->mutable_filter_chains(0)->mutable_filters(0);
+        envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager hcm;
+        ASSERT_TRUE(filter->typed_config().UnpackTo(&hcm));
+        hcm.set_stat_prefix(stat_prefix);
+        auto* rds = hcm.mutable_rds();
+        rds->set_route_config_name(route_name);
+        rds->mutable_config_source()->clear_api_config_source();
+        rds->mutable_config_source()->mutable_ads();
+        if (add_on_demand) {
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter on_demand;
+          TestUtility::loadFromYaml(R"EOF(
+name: envoy.filters.http.on_demand
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+)EOF",
+                                    on_demand);
+          auto* filters = hcm.mutable_http_filters();
+          auto router_filter = (*filters)[0];
+          filters->Clear();
+          filters->Add()->CopyFrom(on_demand);
+          filters->Add()->CopyFrom(router_filter);
+        }
+        std::ignore = filter->mutable_typed_config()->PackFrom(hcm);
+      };
+
+      configure_listener("http_a", "config_a", "route_a", true);
+      configure_listener("http_b", "config_b", "route_b", false);
+    });
+  }
+
+  void TearDown() override { cleanUpXdsConnection(); }
+
+  static envoy::config::route::v3::RouteConfiguration
+  buildAdsVhdsRouteConfig(const std::string& name) {
+    return TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(fmt::format(R"EOF(
+name: {}
+vhds:
+  config_source:
+    ads: {{}}
+)EOF",
+                                                                                            name));
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, SubscriptionSelectorsAdsVhdsIntegrationTest,
+                         GRPC_CLIENT_INTEGRATION_PARAMS);
+
+TEST_P(SubscriptionSelectorsAdsVhdsIntegrationTest, PerRouteConfigEmptySubscriptionAndReadiness) {
+  setUpstreamCount(2);
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+  defer_listener_finalization_ = true;
+  HttpIntegrationTest::initialize();
+
+  AssertionResult result = fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, xds_connection_);
+  RELEASE_ASSERT(result, result.message());
+  result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+  RELEASE_ASSERT(result, result.message());
+  xds_stream_->startGrpcStream();
+
+  // Collect initial RDS subscriptions for route_a and route_b (may arrive in 1 or 2 messages).
+  // The first message on the stream must advertise the subscription selectors client feature.
+  absl::flat_hash_set<std::string> rds_subscribed;
+  bool checked_first_node = false;
+  while (rds_subscribed.size() < 2) {
+    envoy::service::discovery::v3::DeltaDiscoveryRequest rds_req;
+    ASSERT_TRUE(xds_stream_->waitForGrpcMessage(*dispatcher_, rds_req));
+    EXPECT_EQ(Config::TestTypeUrl::get().RouteConfiguration, rds_req.type_url());
+    if (!checked_first_node) {
+      checked_first_node = true;
+      EXPECT_THAT(rds_req.node().client_features(),
+                  testing::Contains(std::string(Config::SubscriptionSelectorsClientFeature)));
+    }
+    for (const auto& name : rds_req.resource_names_subscribe()) {
+      rds_subscribed.insert(name);
+    }
+  }
+  EXPECT_THAT(rds_subscribed, testing::UnorderedElementsAre("route_a", "route_b"));
+
+  // Push route_a and route_b, both configured with VHDS over ADS.
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
+      Config::TestTypeUrl::get().RouteConfiguration,
+      {buildAdsVhdsRouteConfig("route_a"), buildAdsVhdsRouteConfig("route_b")}, {}, "1",
+      xds_stream_.get());
+
+  // Collect the RDS ACK and the VHDS subscribe request(s) for "route_a/-" and "route_b/-".
+  absl::flat_hash_set<std::string> vhds_subscribed;
+  bool got_rds_ack = false;
+  while (!got_rds_ack || vhds_subscribed.size() < 2) {
+    envoy::service::discovery::v3::DeltaDiscoveryRequest req;
+    ASSERT_TRUE(xds_stream_->waitForGrpcMessage(*dispatcher_, req));
+    if (req.type_url() == Config::TestTypeUrl::get().RouteConfiguration) {
+      got_rds_ack = true;
+    } else {
+      ASSERT_EQ(Config::TestTypeUrl::get().VirtualHost, req.type_url());
+      EXPECT_FALSE(req.resource_names_subscribe().empty())
+          << "VHDS should subscribe to '<route_config_name>/-' instead of legacy empty wildcard";
+      for (const auto& name : req.resource_names_subscribe()) {
+        vhds_subscribed.insert(name);
+      }
+    }
+  }
+  EXPECT_THAT(vhds_subscribed, testing::UnorderedElementsAre("route_a/-", "route_b/-"));
+
+  // Echo ONLY "route_a/-" in removed_resources: route_a finishes VHDS initialization while route_b
+  // does not receive an update yet.
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {}, {"route_a/-"}, "v1", xds_stream_.get());
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           xds_stream_.get()));
+  test_server_->waitForCounter("http.config_a.rds.vhds.route_a.update_success", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("http.config_b.rds.vhds.route_b.update_success")->value());
+
+  // Now echo "route_b/-" in removed_resources: route_b finishes VHDS initialization and both
+  // listeners become ready.
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {}, {"route_b/-"}, "v2", xds_stream_.get());
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           xds_stream_.get()));
+  test_server_->waitForCounter("http.config_b.rds.vhds.route_b.update_success", testing::Eq(1));
+  test_server_->waitUntilListenersReady();
+  registerTestServerPorts({"http_a", "http_b"});
+
+  // On-demand fetch for route_a/vhost.first still works end-to-end.
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http_a")));
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "vhost.first"}};
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                           {"route_a/vhost.first"}, {}, xds_stream_.get()));
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost,
+      {TestUtility::parseYaml<envoy::config::route::v3::VirtualHost>(
+          fmt::format(VhostTemplate, "route_a/vhost_1", "vhost.first"))},
+      {}, "v3", xds_stream_.get(), {"route_a/vhost.first"});
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           xds_stream_.get()));
+
+  waitForNextUpstreamRequest(1);
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
   cleanupUpstreamAndDownstream();
 }
 

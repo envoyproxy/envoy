@@ -20,13 +20,11 @@ class SotwSubscriptionState
                                    envoy::service::discovery::v3::DiscoveryRequest> {
 public:
   // Note that, outside of tests, we expect callbacks to always be a WatchMap.
-  SotwSubscriptionState(std::string type_url, UntypedConfigUpdateCallbacks& callbacks,
-                        Event::Dispatcher& dispatcher,
-                        OpaqueResourceDecoderSharedPtr resource_decoder,
-                        XdsConfigTrackerOptRef xds_config_tracker,
-                        XdsResourcesDelegateOptRef xds_resources_delegate,
-                        const std::string& target_xds_authority,
-                        bool explicit_wildcard_interest = false);
+  SotwSubscriptionState(
+      std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
+      OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
+      XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
+      bool explicit_wildcard_interest = false, bool enable_subscription_selectors = false);
   ~SotwSubscriptionState() override;
 
   // Update which resources we're interested in subscribing to.
@@ -75,11 +73,14 @@ private:
   // is implied by not naming it.
   absl::flat_hash_set<std::string> names_tracked_;
   const bool explicit_wildcard_interest_{false};
+  const bool enable_subscription_selectors_{false};
 };
 
 class SotwSubscriptionStateFactory : public SubscriptionStateFactory<SotwSubscriptionState> {
 public:
-  SotwSubscriptionStateFactory(Event::Dispatcher& dispatcher) : dispatcher_(dispatcher) {}
+  SotwSubscriptionStateFactory(Event::Dispatcher& dispatcher,
+                               bool enable_subscription_selectors = false)
+      : dispatcher_(dispatcher), enable_subscription_selectors_(enable_subscription_selectors) {}
   ~SotwSubscriptionStateFactory() override = default;
   std::unique_ptr<SotwSubscriptionState>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
@@ -89,11 +90,13 @@ public:
                         const std::string& target_xds_authority) override {
     return std::make_unique<SotwSubscriptionState>(
         type_url, callbacks, dispatcher_, resource_decoder, xds_config_tracker,
-        xds_resources_delegate, target_xds_authority, explicit_wildcard_interest);
+        xds_resources_delegate, target_xds_authority, explicit_wildcard_interest,
+        enable_subscription_selectors_);
   }
 
 private:
   Event::Dispatcher& dispatcher_;
+  const bool enable_subscription_selectors_{false};
 };
 
 } // namespace XdsMux

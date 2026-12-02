@@ -15,6 +15,14 @@ Currently Defined Client Features
 - **envoy.config.require-any-fields-contain-struct**: This feature indicates that xDS client
   requires that the configuration entries of type  *google.protobuf.Any* contain messages of type
   *xds.type.v3.TypedStruct* (or, for historical reasons, *udpa.type.v1.TypedStruct*) only.
+- **envoy.config.xds_subscription_selectors**: This Envoy-specific xDS extension feature indicates
+  that the client supports Envoy's :ref:`subscription selectors
+  <xds_protocol_envoy_subscription_selectors>` (``-``, ``<prefix>/-``, ``*``, and ``<prefix>/*``)
+  for non-``xdstp://`` resource names. Advertised automatically when
+  :ref:`enable_xds_subscription_selectors
+  <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_xds_subscription_selectors>`
+  is enabled in the Envoy bootstrap configuration. Listing it in ``node.client_features`` directly
+  also enables the extension.
 - **envoy.lb.does_not_support_overprovisioning**: This feature indicates that the client does not
   support overprovisioning for priority failover and locality weighting as configured by the
   :ref:`overprovisioning_factor <envoy_v3_api_field_config.endpoint.v3.clusterloadassignment.policy.overprovisioning_factor>`
