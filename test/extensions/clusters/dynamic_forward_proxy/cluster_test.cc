@@ -48,8 +48,8 @@ public:
     scoped_runtime_.mergeValues({{"envoy.reloadable_features.dfp_cluster_coalesce_host_updates",
                                   coalesce ? "true" : "false"}});
     if (coalesce) {
-      host_update_flush_ =
-          new NiceMock<Event::MockSchedulableCallback>(&server_context_.dispatcher_);
+      host_update_flush_ = new NiceMock<Event::MockSchedulableCallback>(
+          &server_context_.dispatcher_, &host_update_flush_destroyed_);
     }
     envoy::config::cluster::v3::Cluster cluster_config =
         Upstream::parseClusterFromV3Yaml(yaml_config);
@@ -170,6 +170,7 @@ public:
 
   TestScopedRuntime scoped_runtime_;
   NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
+  NiceMock<testing::MockFunction<void()>> host_update_flush_destroyed_;
   Event::MockSchedulableCallback* host_update_flush_{};
   Stats::TestUtil::TestStore& stats_store_ = server_context_.store_;
   Api::ApiPtr api_{Api::createApiForTest(stats_store_)};
@@ -538,18 +539,41 @@ TEST_F(ClusterTest, CoalescedRemoveThenAdd) {
             cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->asString());
 }
 
-// Destroying the cluster with a pending publish is clean.
+// Destroying the cluster with a pending publish destroys the flush without publishing.
 TEST_F(ClusterTest, CoalescedDestroyWithPendingUpdate) {
   initialize(default_yaml_config_, false, true);
   makeTestHost("host1:0", "1.2.3.4");
 
   EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
   EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
-  member_update_cb_.reset();
   lb_.reset();
   thread_aware_lb_.reset();
   lb_factory_.reset();
+  EXPECT_CALL(host_update_flush_destroyed_, Call());
   cluster_.reset();
+  testing::Mock::VerifyAndClearExpectations(&host_update_flush_destroyed_);
+}
+
+// A publish carries only the hosts added since the previous publish.
+TEST_F(ClusterTest, CoalescedPublishCarriesOnlyNewHosts) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+  makeTestHost("host2:0", "1.2.3.5");
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, SizeIs(0)))
+      .WillOnce([](const Upstream::HostVector& hosts_added, const Upstream::HostVector&) {
+        ASSERT_EQ(1UL, hosts_added.size());
+        EXPECT_EQ("1.2.3.5:0", hosts_added[0]->address()->asString());
+      });
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host2:0", host_map_["host2:0"]).ok());
+  host_update_flush_->invokeCallback();
+  testing::Mock::VerifyAndClearExpectations(this);
+  EXPECT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
 }
 
 // Outlier detection

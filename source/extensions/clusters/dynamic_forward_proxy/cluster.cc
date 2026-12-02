@@ -357,7 +357,9 @@ absl::Status Cluster::onDnsHostAddOrUpdate(
 
 bool Cluster::coalesceHostUpdates() {
   // Outlier detection and health checking attach per-host state from the member update callback,
-  // which has to run before the DNS cache wakes the requests waiting on the host.
+  // which has to run before the DNS cache wakes the requests waiting on the host. Publishing
+  // immediately also keeps them from seeing a host removed that was never published to them, and
+  // the health checker does not check the session it looks up for a removed host.
   if (Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.dfp_cluster_coalesce_host_updates") &&
       outlierDetector() == nullptr && healthChecker() == nullptr) {
