@@ -8,9 +8,9 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/coroutine/dispatcher_executor.h"
 #include "source/common/coroutine/launch.h"
-#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ingestion_buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 
 #include "test/extensions/filters/http/ai_protocol_manager/fake_bridge.h"
@@ -129,24 +129,24 @@ public:
   }
 };
 
-class BufferManagerTest : public testing::Test {
+class IngestionBufferManagerTest : public testing::Test {
 public:
-  BufferManagerTest() {
+  IngestionBufferManagerTest() {
     ON_CALL(dispatcher_, post(testing::_)).WillByDefault([this](Event::PostCb cb) {
       posted_.push_back(std::move(cb));
     });
     resetManager(factory_);
   }
 
-  ~BufferManagerTest() override {
+  ~IngestionBufferManagerTest() override {
     manager_.reset();
     drain();
   }
 
-  BufferManagerPtr makeManager(ExternalBufferFactory& factory) {
+  IngestionBufferManagerPtr makeManager(ExternalBufferFactory& factory) {
     bridges_.push_back(std::make_unique<FakeBridge>(dispatcher_, bridge_buffer_limit_));
     bridge_ = bridges_.back().get();
-    return std::make_unique<BufferManager>(manager_config_, factory, *bridge_);
+    return std::make_unique<IngestionBufferManager>(manager_config_, factory, *bridge_);
   }
 
   void resetManager(ExternalBufferFactory& factory) {
@@ -159,7 +159,7 @@ public:
   // Exports `manager_` (retaining the reader on the fixture so the backing ExternalBuffer stays
   // alive for post-flush assertions) and reads the entire payload back.
   std::string exportAndReadAll() {
-    exported_reader_ = BufferManager::exportPayloadReader(std::move(manager_));
+    exported_reader_ = IngestionBufferManager::exportPayloadReader(std::move(manager_));
     return readAll(*exported_reader_);
   }
 
@@ -188,7 +188,7 @@ public:
   NiceMock<Event::MockDispatcher> dispatcher_;
   std::deque<Event::PostCb> posted_;
   // Offload from the first byte unless a test opts into the in-memory tier before resetManager().
-  BufferManager::Config manager_config_{};
+  IngestionBufferManager::Config manager_config_{};
   // The bridge samples this at construction, so a test must set it before resetManager().
   uint32_t bridge_buffer_limit_{1024 * 1024};
   InMemoryExternalBufferFactory factory_;
@@ -199,19 +199,19 @@ public:
   FakeBridge* bridge_{nullptr};
   std::shared_ptr<Coroutine::DispatcherExecutor> executor_{
       std::make_shared<Coroutine::DispatcherExecutor>(dispatcher_)};
-  BufferManagerPtr manager_;
+  IngestionBufferManagerPtr manager_;
   PayloadReaderSharedPtr exported_reader_;
 };
 
 // Offloaded chunks export a pending PayloadReader that becomes readable once the flush completes.
-TEST_F(BufferManagerTest, OffloadsAndExportsReadablePayload) {
+TEST_F(IngestionBufferManagerTest, OffloadsAndExportsReadablePayload) {
   Buffer::OwnedImpl chunk1("{\"messages\":");
   manager_->onData(chunk1);
   Buffer::OwnedImpl chunk2("[\"hi\"]}");
   manager_->onData(chunk2);
   manager_->endStream();
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   ASSERT_EQ(manager_, nullptr);
   EXPECT_FALSE(reader->allBytesReadable());
   EXPECT_EQ(reader->length(), 19);
@@ -221,7 +221,7 @@ TEST_F(BufferManagerTest, OffloadsAndExportsReadablePayload) {
 }
 
 // With no body offloaded the manager reports empty(), so callers know there is nothing to flush.
-TEST_F(BufferManagerTest, EmptyWhenNoDataOffloaded) {
+TEST_F(IngestionBufferManagerTest, EmptyWhenNoDataOffloaded) {
   EXPECT_TRUE(manager_->empty());
   Buffer::OwnedImpl body("x");
   manager_->onData(body);
@@ -230,13 +230,13 @@ TEST_F(BufferManagerTest, EmptyWhenNoDataOffloaded) {
 
 // Even with max_in_memory_bytes == 0, an empty body creates no ExternalBuffer and exports an
 // immediately readable zero-length PayloadReader.
-TEST_F(BufferManagerTest, EmptyBodyExportsInMemoryReaderWithoutCreatingStore) {
+TEST_F(IngestionBufferManagerTest, EmptyBodyExportsInMemoryReaderWithoutCreatingStore) {
   resetManager(posting_factory_);
   Buffer::OwnedImpl empty;
   manager_->onData(empty);
   manager_->endStream();
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   EXPECT_EQ(posting_factory_.create_calls_, 0);
   EXPECT_TRUE(reader->allBytesReadable());
   EXPECT_EQ(reader->length(), 0);
@@ -244,7 +244,7 @@ TEST_F(BufferManagerTest, EmptyBodyExportsInMemoryReaderWithoutCreatingStore) {
 }
 
 // length() reports the total accepted so far, including not-yet-durable bytes.
-TEST_F(BufferManagerTest, LengthCountsNotYetDurableBytes) {
+TEST_F(IngestionBufferManagerTest, LengthCountsNotYetDurableBytes) {
   Buffer::OwnedImpl chunk1("abc");
   manager_->onData(chunk1);
   Buffer::OwnedImpl chunk2("defg");
@@ -257,7 +257,7 @@ TEST_F(BufferManagerTest, LengthCountsNotYetDurableBytes) {
 
 // Not-yet-durable bytes crossing the buffer limit pause the data source via the bridge; once the
 // write completes and they drain, the source resumes.
-TEST_F(BufferManagerTest, IngestBackpressureDrivesSourceFlowControl) {
+TEST_F(IngestionBufferManagerTest, IngestBackpressureDrivesSourceFlowControl) {
   bridge_buffer_limit_ = 100;
   resetManager(factory_);
 
@@ -271,7 +271,7 @@ TEST_F(BufferManagerTest, IngestBackpressureDrivesSourceFlowControl) {
 }
 
 // Sub-threshold frames are batched and coalesce into a single write flushed at endStream().
-TEST_F(BufferManagerTest, BatchesSmallFramesUntilEndStream) {
+TEST_F(IngestionBufferManagerTest, BatchesSmallFramesUntilEndStream) {
   resetManager(posting_factory_);
 
   Buffer::OwnedImpl f1("aaa");
@@ -295,7 +295,7 @@ TEST_F(BufferManagerTest, BatchesSmallFramesUntilEndStream) {
 
 // A frame at the flush threshold is written immediately; frames arriving while that write is in
 // flight coalesce into one follow-up write without overlapping writes.
-TEST_F(BufferManagerTest, SerializesAndCoalescesQueuedWrites) {
+TEST_F(IngestionBufferManagerTest, SerializesAndCoalescesQueuedWrites) {
   resetManager(posting_factory_);
 
   const uint64_t threshold = 64 * 1024;
@@ -320,7 +320,7 @@ TEST_F(BufferManagerTest, SerializesAndCoalescesQueuedWrites) {
 
 // When the last data write already drained the backlog before endStream(), the manager still
 // issues one zero-length terminal write carrying end_stream.
-TEST_F(BufferManagerTest, EndStreamAfterDrainedBacklogIssuesTerminalWrite) {
+TEST_F(IngestionBufferManagerTest, EndStreamAfterDrainedBacklogIssuesTerminalWrite) {
   resetManager(posting_factory_);
 
   const std::string chunk(64 * 1024, 'x');
@@ -341,7 +341,7 @@ TEST_F(BufferManagerTest, EndStreamAfterDrainedBacklogIssuesTerminalWrite) {
 }
 
 // endStream() while a data write is in flight is carried by one zero-length follow-up write.
-TEST_F(BufferManagerTest, EndStreamDuringInFlightWriteIssuesOneTerminalWrite) {
+TEST_F(IngestionBufferManagerTest, EndStreamDuringInFlightWriteIssuesOneTerminalWrite) {
   resetManager(posting_factory_);
 
   const std::string chunk(64 * 1024, 'x');
@@ -359,7 +359,7 @@ TEST_F(BufferManagerTest, EndStreamDuringInFlightWriteIssuesOneTerminalWrite) {
 }
 
 // A last frame passed with end_stream is written once, carrying end_stream.
-TEST_F(BufferManagerTest, FinalFrameWithEndStreamIsWrittenOnce) {
+TEST_F(IngestionBufferManagerTest, FinalFrameWithEndStreamIsWrittenOnce) {
   resetManager(posting_factory_);
 
   const std::string chunk(64 * 1024, 'x');
@@ -377,7 +377,7 @@ TEST_F(BufferManagerTest, FinalFrameWithEndStreamIsWrittenOnce) {
 }
 
 // A last frame passed with end_stream during an in-flight write folds into the follow-up write.
-TEST_F(BufferManagerTest, FinalFrameWithEndStreamDuringInFlightWriteFoldsIntoFollowUp) {
+TEST_F(IngestionBufferManagerTest, FinalFrameWithEndStreamDuringInFlightWriteFoldsIntoFollowUp) {
   resetManager(posting_factory_);
 
   const std::string chunk(64 * 1024, 'x');
@@ -397,7 +397,7 @@ TEST_F(BufferManagerTest, FinalFrameWithEndStreamDuringInFlightWriteFoldsIntoFol
 }
 
 // An empty end_stream frame after the backlog has drained issues a zero-length terminal write.
-TEST_F(BufferManagerTest, EmptyFinalFrameAfterDrainedBacklogIssuesTerminalWrite) {
+TEST_F(IngestionBufferManagerTest, EmptyFinalFrameAfterDrainedBacklogIssuesTerminalWrite) {
   resetManager(posting_factory_);
 
   const std::string chunk(64 * 1024, 'x');
@@ -416,7 +416,7 @@ TEST_F(BufferManagerTest, EmptyFinalFrameAfterDrainedBacklogIssuesTerminalWrite)
 }
 
 // A small body passed with end_stream stays in memory and creates no ExternalBuffer.
-TEST_F(BufferManagerTest, FinalFrameWithEndStreamWithinInMemoryTierCreatesNoStore) {
+TEST_F(IngestionBufferManagerTest, FinalFrameWithEndStreamWithinInMemoryTierCreatesNoStore) {
   manager_config_.max_in_memory_bytes = 1024;
   resetManager(posting_factory_);
 
@@ -427,13 +427,13 @@ TEST_F(BufferManagerTest, FinalFrameWithEndStreamWithinInMemoryTierCreatesNoStor
   ASSERT_NE(manager_->inMemoryBytes(), nullptr);
   EXPECT_EQ(manager_->inMemoryBytes()->toString(), "{}");
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   EXPECT_TRUE(reader->allBytesReadable());
   EXPECT_EQ(readAll(*reader), "{}");
 }
 
 // Data after end of stream is reported via ENVOY_BUG and dropped.
-TEST_F(BufferManagerTest, DataAfterEndStreamIsReportedAndDropped) {
+TEST_F(IngestionBufferManagerTest, DataAfterEndStreamIsReportedAndDropped) {
   resetManager(posting_factory_);
 
   const std::string chunk(64 * 1024, 'x');
@@ -449,13 +449,13 @@ TEST_F(BufferManagerTest, DataAfterEndStreamIsReportedAndDropped) {
 }
 
 // A write failure surfaces an unrecoverable error through the bridge and fails the exported reader.
-TEST_F(BufferManagerTest, WriteErrorFailsStream) {
+TEST_F(IngestionBufferManagerTest, WriteErrorFailsStream) {
   resetManager(write_failing_factory_);
 
   Buffer::OwnedImpl body("payload");
   manager_->onData(body);
   manager_->endStream();
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
 
   EXPECT_EQ(bridge_->error_calls_, 0);
   drain();
@@ -467,13 +467,13 @@ TEST_F(BufferManagerTest, WriteErrorFailsStream) {
 
 // Once the exported reader expires before a posted write failure arrives, the self-owned manager
 // tears down silently without touching the bridge error hook.
-TEST_F(BufferManagerTest, ErrorAfterReaderDropIsInert) {
+TEST_F(IngestionBufferManagerTest, ErrorAfterReaderDropIsInert) {
   resetManager(write_failing_factory_);
 
   Buffer::OwnedImpl body("payload");
   manager_->onData(body);
   manager_->endStream();
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   reader.reset();
 
   drain();
@@ -482,7 +482,7 @@ TEST_F(BufferManagerTest, ErrorAfterReaderDropIsInert) {
 
 // Destroying the manager before exportPayloadReader() cancels any posted write failure so the
 // bridge error hook is not invoked.
-TEST_F(BufferManagerTest, WriteErrorAfterDestroyBeforeExportIsInert) {
+TEST_F(IngestionBufferManagerTest, WriteErrorAfterDestroyBeforeExportIsInert) {
   resetManager(write_failing_factory_);
 
   Buffer::OwnedImpl body("payload");
@@ -495,7 +495,7 @@ TEST_F(BufferManagerTest, WriteErrorAfterDestroyBeforeExportIsInert) {
 }
 
 // A payload staying within the in-memory limit never creates a store or pauses the source.
-TEST_F(BufferManagerTest, PayloadUnderTheInMemoryLimitSkipsStorage) {
+TEST_F(IngestionBufferManagerTest, PayloadUnderTheInMemoryLimitSkipsStorage) {
   manager_config_.max_in_memory_bytes = 1024;
   resetManager(posting_factory_);
 
@@ -509,7 +509,7 @@ TEST_F(BufferManagerTest, PayloadUnderTheInMemoryLimitSkipsStorage) {
   EXPECT_FALSE(manager_->empty());
   ASSERT_NE(manager_->inMemoryBytes(), nullptr);
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   EXPECT_TRUE(reader->allBytesReadable());
   EXPECT_EQ(readAll(*reader), "{\"messages\":[\"hello\"]}");
   EXPECT_EQ(posting_factory_.create_calls_, 0);
@@ -517,7 +517,7 @@ TEST_F(BufferManagerTest, PayloadUnderTheInMemoryLimitSkipsStorage) {
 }
 
 // Crossing the in-memory limit creates the store and offloads everything held up to that point.
-TEST_F(BufferManagerTest, CrossingTheInMemoryLimitOffloadsEverything) {
+TEST_F(IngestionBufferManagerTest, CrossingTheInMemoryLimitOffloadsEverything) {
   manager_config_.max_in_memory_bytes = 8;
   resetManager(posting_factory_);
 
@@ -537,14 +537,14 @@ TEST_F(BufferManagerTest, CrossingTheInMemoryLimitOffloadsEverything) {
   ASSERT_EQ(posting_factory_.last_->write_calls_, 1);
   EXPECT_EQ(posting_factory_.last_->write_sizes_[0], 9);
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   EXPECT_TRUE(reader->allBytesReadable());
   EXPECT_EQ(readAll(*reader), "123456789");
 }
 
-// Destroying a spilled BufferManager while writes are in-flight or pending releases its unacked
-// byte count back to the bridge so ingest back-pressure does not deadlock the stream.
-TEST_F(BufferManagerTest, DestroyReleasesUnackedBytesAndUnpausesSource) {
+// Destroying a spilled IngestionBufferManager while writes are in-flight or pending releases its
+// unacked byte count back to the bridge so ingest back-pressure does not deadlock the stream.
+TEST_F(IngestionBufferManagerTest, DestroyReleasesUnackedBytesAndUnpausesSource) {
   bridge_buffer_limit_ = 1024;
   resetManager(posting_factory_);
 
@@ -559,12 +559,12 @@ TEST_F(BufferManagerTest, DestroyReleasesUnackedBytesAndUnpausesSource) {
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
-// Destroying FilterChainBridge while a BufferManager is still alive detaches all registered
-// managers so subsequent destruction does not touch the destroyed bridge.
-TEST_F(BufferManagerTest, BridgeDestructionDetachesRegisteredManagers) {
+// Destroying FilterChainBridge while an IngestionBufferManager is still alive detaches all
+// registered managers so subsequent destruction does not touch the destroyed bridge.
+TEST_F(IngestionBufferManagerTest, BridgeDestructionDetachesRegisteredManagers) {
   auto local_bridge = std::make_unique<FakeBridge>(dispatcher_, 1024);
-  auto local_manager =
-      std::make_unique<BufferManager>(BufferManager::Config{}, factory_, *local_bridge);
+  auto local_manager = std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{},
+                                                                factory_, *local_bridge);
 
   Buffer::OwnedImpl body("payload");
   local_manager->onData(body);
@@ -575,10 +575,10 @@ TEST_F(BufferManagerTest, BridgeDestructionDetachesRegisteredManagers) {
 }
 
 // Write failure completion that triggers onUnrecoverableError() and drops the last external
-// BufferManagerPtr while onWriteComplete() is on the call stack must not cause UAF.
-TEST_F(BufferManagerTest, SynchronousDeallocationDuringWriteFailureDoesNotUAF) {
+// IngestionBufferManagerPtr while onWriteComplete() is on the call stack must not cause UAF.
+TEST_F(IngestionBufferManagerTest, SynchronousDeallocationDuringWriteFailureDoesNotUAF) {
   manager_config_.max_in_memory_bytes = 0;
-  BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+  IngestionBufferManagerPtr local_manager = makeManager(write_failing_factory_);
 
   bridge_->on_error_ = [&]() {
     bridge_->detachFromFilterChain();
@@ -596,7 +596,8 @@ TEST_F(BufferManagerTest, SynchronousDeallocationDuringWriteFailureDoesNotUAF) {
 // If onDestroy() releases unacked bytes, which lowers ingest back-pressure and calls
 // resumeSource(), and resumeSource() synchronously triggers bridge_.detachFromFilterChain(),
 // unregistering before releaseUnacked() prevents an infinite loop.
-TEST_F(BufferManagerTest, SynchronousDetachDuringResumeSourceInOnDestroyDoesNotInfiniteLoop) {
+TEST_F(IngestionBufferManagerTest,
+       SynchronousDetachDuringResumeSourceInOnDestroyDoesNotInfiniteLoop) {
   bridge_buffer_limit_ = 1024;
   resetManager(posting_factory_);
 
@@ -610,10 +611,11 @@ TEST_F(BufferManagerTest, SynchronousDetachDuringResumeSourceInOnDestroyDoesNotI
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
-// When a BufferManager holds a sub-WriteFlushThreshold pending backlog (> low_watermark_) while
-// ingestPaused() is false, and a second charger (such as ScopedUnacked) pushes unacked_ over
-// high_watermark_, the bridge notifies registered BufferManagers to flush so unacked_ drains.
-TEST_F(BufferManagerTest, SubThresholdPendingFlushedWhenExternalChargerPausesIngest) {
+// When an IngestionBufferManager holds a sub-WriteFlushThreshold pending backlog (> low_watermark_)
+// while ingestPaused() is false, and a second charger (such as ScopedUnacked) pushes unacked_ over
+// high_watermark_, the bridge notifies registered IngestionBufferManagers to flush so unacked_
+// drains.
+TEST_F(IngestionBufferManagerTest, SubThresholdPendingFlushedWhenExternalChargerPausesIngest) {
   bridge_buffer_limit_ = 40 * 1024;
   resetManager(posting_factory_);
 
@@ -633,10 +635,11 @@ TEST_F(BufferManagerTest, SubThresholdPendingFlushedWhenExternalChargerPausesIng
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
-// When exportPayloadReader() leaves a still-flushing BufferManager self-owned, dropping the
-// PayloadReader causes the next write completion to skip any remaining backlog, release unacked
+// When exportPayloadReader() leaves a still-flushing IngestionBufferManager self-owned, dropping
+// the PayloadReader causes the next write completion to skip any remaining backlog, release unacked
 // bytes, and destroy the manager without surfacing errors.
-TEST_F(BufferManagerTest, DroppingPendingPayloadReaderCleansUpSelfOwnedManagerOnWriteCompletion) {
+TEST_F(IngestionBufferManagerTest,
+       DroppingPendingPayloadReaderCleansUpSelfOwnedManagerOnWriteCompletion) {
   bridge_buffer_limit_ = 32 * 1024;
   resetManager(posting_factory_);
 
@@ -647,7 +650,7 @@ TEST_F(BufferManagerTest, DroppingPendingPayloadReaderCleansUpSelfOwnedManagerOn
   ASSERT_TRUE(bridge_->ingestPaused());
   ASSERT_EQ(posting_factory_.last_->write_calls_, 1);
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(manager_));
+  PayloadReaderSharedPtr reader = IngestionBufferManager::exportPayloadReader(std::move(manager_));
   ASSERT_EQ(manager_, nullptr);
   EXPECT_FALSE(reader->allBytesReadable());
 
@@ -661,17 +664,18 @@ TEST_F(BufferManagerTest, DroppingPendingPayloadReaderCleansUpSelfOwnedManagerOn
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
-// When exportPayloadReader() leaves a still-flushing BufferManager self-owned, detaching the
-// FilterChainBridge must immediately fail the PayloadReader and destroy the self-owned manager
+// When exportPayloadReader() leaves a still-flushing IngestionBufferManager self-owned, detaching
+// the FilterChainBridge must immediately fail the PayloadReader and destroy the self-owned manager
 // even if the caller retains the PayloadReaderSharedPtr past bridge destruction.
-TEST_F(BufferManagerTest, DetachingBridgeDestroysSelfOwnedManagerEvenWhileReaderSurvives) {
+TEST_F(IngestionBufferManagerTest, DetachingBridgeDestroysSelfOwnedManagerEvenWhileReaderSurvives) {
   auto local_bridge = std::make_unique<FakeBridge>(dispatcher_, 1024 * 1024);
-  auto local_manager =
-      std::make_unique<BufferManager>(BufferManager::Config{}, posting_factory_, *local_bridge);
+  auto local_manager = std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{},
+                                                                posting_factory_, *local_bridge);
 
   Buffer::OwnedImpl body(std::string(64 * 1024, 'x'));
   local_manager->onData(body, /*end_stream=*/true);
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  PayloadReaderSharedPtr reader =
+      IngestionBufferManager::exportPayloadReader(std::move(local_manager));
   ASSERT_EQ(local_manager, nullptr);
   EXPECT_FALSE(reader->allBytesReadable());
 
@@ -685,15 +689,16 @@ TEST_F(BufferManagerTest, DetachingBridgeDestroysSelfOwnedManagerEvenWhileReader
   EXPECT_TRUE(reader->hasFailed());
 }
 
-// When a self-owned flushing BufferManager's write fails and triggers synchronous bridge
+// When a self-owned flushing IngestionBufferManager's write fails and triggers synchronous bridge
 // detachment and reader drop inside onUnrecoverableError(), onWriteComplete() must not UAF.
-TEST_F(BufferManagerTest, SelfOwnedWriteFailureWithSynchronousDetachDoesNotUAF) {
+TEST_F(IngestionBufferManagerTest, SelfOwnedWriteFailureWithSynchronousDetachDoesNotUAF) {
   manager_config_.max_in_memory_bytes = 0;
-  BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+  IngestionBufferManagerPtr local_manager = makeManager(write_failing_factory_);
 
   Buffer::OwnedImpl body(std::string(128 * 1024, 'x'));
   local_manager->onData(body, /*end_stream=*/true);
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  PayloadReaderSharedPtr reader =
+      IngestionBufferManager::exportPayloadReader(std::move(local_manager));
   ASSERT_EQ(local_manager, nullptr);
 
   bridge_->on_error_ = [&]() {
@@ -707,8 +712,8 @@ TEST_F(BufferManagerTest, SelfOwnedWriteFailureWithSynchronousDetachDoesNotUAF) 
 }
 
 // A synchronous ExternalBuffer::write() failure triggered reentrantly from bridge_.addUnacked() ->
-// onIngestPaused() that destroys the BufferManager must not UAF when addUnacked() unwinds.
-TEST_F(BufferManagerTest, SynchronousWriteFailureDuringAddUnackedDoesNotUAF) {
+// onIngestPaused() that destroys the IngestionBufferManager must not UAF when addUnacked() unwinds.
+TEST_F(IngestionBufferManagerTest, SynchronousWriteFailureDuringAddUnackedDoesNotUAF) {
   class SyncFailingWriteBuffer : public ExternalBuffer {
   public:
     void write(Buffer::InstancePtr, bool, WriteCallback cb) override {
@@ -730,7 +735,7 @@ TEST_F(BufferManagerTest, SynchronousWriteFailureDuringAddUnackedDoesNotUAF) {
   bridge_buffer_limit_ = 1024;
   manager_config_.max_in_memory_bytes = 0;
   SyncFailingWriteFactory sync_failing_factory;
-  BufferManagerPtr local_manager = makeManager(sync_failing_factory);
+  IngestionBufferManagerPtr local_manager = makeManager(sync_failing_factory);
 
   bridge_->on_error_ = [&]() {
     bridge_->detachFromFilterChain();
@@ -745,8 +750,8 @@ TEST_F(BufferManagerTest, SynchronousWriteFailureDuringAddUnackedDoesNotUAF) {
 }
 
 // Calling onData() or endStream() after onDestroy() must drain the input and never resurrect an
-// ExternalBuffer on a destroyed BufferManager.
-TEST_F(BufferManagerTest, OnDataAndEndStreamAfterDestroyAreNoOps) {
+// ExternalBuffer on a destroyed IngestionBufferManager.
+TEST_F(IngestionBufferManagerTest, OnDataAndEndStreamAfterDestroyAreNoOps) {
   class CountingFactory : public ExternalBufferFactory {
   public:
     using ExternalBufferFactory::createBuffer;
@@ -775,17 +780,18 @@ TEST_F(BufferManagerTest, OnDataAndEndStreamAfterDestroyAreNoOps) {
 // Calling endStream() or onData(..., /*end_stream=*/true) followed by exportPayloadReader() after
 // a write failure or onDestroy() must return a failed PayloadReader without hitting
 // ASSERT(end_stream_seen_).
-TEST_F(BufferManagerTest, ExportAfterWriteFailureAndAfterDestroyReturnsFailedReader) {
+TEST_F(IngestionBufferManagerTest, ExportAfterWriteFailureAndAfterDestroyReturnsFailedReader) {
   manager_config_.max_in_memory_bytes = 0;
 
   // 1) After an async write failure + endStream().
   {
-    BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+    IngestionBufferManagerPtr local_manager = makeManager(write_failing_factory_);
     Buffer::OwnedImpl body(std::string(64 * 1024, 'x'));
     local_manager->onData(body);
     drain();
     local_manager->endStream();
-    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+    PayloadReaderSharedPtr reader =
+        IngestionBufferManager::exportPayloadReader(std::move(local_manager));
     ASSERT_NE(reader, nullptr);
     EXPECT_TRUE(reader->hasFailed());
     EXPECT_EQ(reader->length(), 64 * 1024);
@@ -793,32 +799,35 @@ TEST_F(BufferManagerTest, ExportAfterWriteFailureAndAfterDestroyReturnsFailedRea
 
   // 2) After an async write failure + onData(..., /*end_stream=*/true).
   {
-    BufferManagerPtr local_manager = makeManager(write_failing_factory_);
+    IngestionBufferManagerPtr local_manager = makeManager(write_failing_factory_);
     Buffer::OwnedImpl chunk1(std::string(64 * 1024, 'x'));
     local_manager->onData(chunk1);
     drain();
     Buffer::OwnedImpl chunk2("tail");
     local_manager->onData(chunk2, /*end_stream=*/true);
     EXPECT_EQ(chunk2.length(), 0);
-    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+    PayloadReaderSharedPtr reader =
+        IngestionBufferManager::exportPayloadReader(std::move(local_manager));
     ASSERT_NE(reader, nullptr);
     EXPECT_TRUE(reader->hasFailed());
   }
 
   // 3) After bridge detach + endStream().
   {
-    BufferManagerPtr local_manager = makeManager(factory_);
+    IngestionBufferManagerPtr local_manager = makeManager(factory_);
     bridge_->detachFromFilterChain();
     local_manager->endStream();
-    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+    PayloadReaderSharedPtr reader =
+        IngestionBufferManager::exportPayloadReader(std::move(local_manager));
     ASSERT_NE(reader, nullptr);
     EXPECT_TRUE(reader->hasFailed());
   }
 }
 
-// A synchronous ExternalBuffer::write(Ok) on a follow-up write of a self-owned BufferManager must
-// complete the PayloadReader handoff and tear down self_owner_ cleanly without UAF.
-TEST_F(BufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
+// A synchronous ExternalBuffer::write(Ok) on a follow-up write of a self-owned
+// IngestionBufferManager must complete the PayloadReader handoff and tear down self_owner_ cleanly
+// without UAF.
+TEST_F(IngestionBufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
   class HybridSyncOkBuffer : public ExternalBuffer {
   public:
     void write(Buffer::InstancePtr data, bool, WriteCallback cb) override {
@@ -861,7 +870,7 @@ TEST_F(BufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
 
   HybridSyncOkFactory hybrid_factory;
   manager_config_.max_in_memory_bytes = 0;
-  BufferManagerPtr local_manager = makeManager(hybrid_factory);
+  IngestionBufferManagerPtr local_manager = makeManager(hybrid_factory);
 
   const std::string part1(64 * 1024, 'a');
   const std::string part2 = "tail-bytes";
@@ -872,7 +881,8 @@ TEST_F(BufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
   Buffer::OwnedImpl b2(part2);
   local_manager->onData(b2, /*end_stream=*/true);
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  PayloadReaderSharedPtr reader =
+      IngestionBufferManager::exportPayloadReader(std::move(local_manager));
   ASSERT_EQ(local_manager, nullptr);
   EXPECT_FALSE(reader->allBytesReadable());
 
@@ -887,7 +897,8 @@ TEST_F(BufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
 
 // If an already-durable ExternalBuffer reports a different length than the bytes accepted,
 // exportPayloadReader() returns a failed reader (matching completeExternalHandoff()).
-TEST_F(BufferManagerTest, ExportDurableExternalBufferWithLengthMismatchReturnsFailedReader) {
+TEST_F(IngestionBufferManagerTest,
+       ExportDurableExternalBufferWithLengthMismatchReturnsFailedReader) {
   class ShortLengthBuffer : public ExternalBuffer {
   public:
     void write(Buffer::InstancePtr, bool, WriteCallback cb) override {
@@ -908,11 +919,12 @@ TEST_F(BufferManagerTest, ExportDurableExternalBufferWithLengthMismatchReturnsFa
 
   ShortLengthFactory short_factory;
   manager_config_.max_in_memory_bytes = 0;
-  BufferManagerPtr local_manager = makeManager(short_factory);
+  IngestionBufferManagerPtr local_manager = makeManager(short_factory);
   Buffer::OwnedImpl body("hello world");
   local_manager->onData(body, /*end_stream=*/true);
 
-  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  PayloadReaderSharedPtr reader =
+      IngestionBufferManager::exportPayloadReader(std::move(local_manager));
   ASSERT_NE(reader, nullptr);
   EXPECT_TRUE(reader->hasFailed());
   EXPECT_EQ(reader->length(), 11);

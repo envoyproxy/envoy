@@ -283,10 +283,10 @@ public:
         {":method", "POST"}, {":path", "/chat/completions"}, {"content-type", "application/json"}};
   }
 
-  // The manager the filter owns requires onDestroy() before destruction (see
-  // buffer_manager.h); Envoy guarantees that in production, so drive it here to
-  // detach decode_manager_ before ~filter_ frees it. Idempotent, so tests that
-  // already called onDestroy() are fine.
+  // The filter's bridges and IngestionBufferManager instances require onDestroy() before
+  // destruction (see ingestion_buffer_manager.h); Envoy guarantees that in production, so drive it
+  // here to detach the decode manager before ~filter_ frees it. Idempotent, so tests that already
+  // called onDestroy() are fine.
   void TearDown() override { filter_->onDestroy(); }
 
   // Run all posted callbacks, including ones enqueued while draining.
@@ -2840,8 +2840,8 @@ TEST_F(AiProtocolManagerFilterTest, ExternalBufferWriteErrorSendsSingle500) {
   ASSERT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
 
   // Non-JSON payload takes the passthrough streamPayload() path, which awaits the failing external
-  // write; both BufferManager and on_complete observe the failure, but notifyUnrecoverableError()
-  // must emit a single 500 local reply and inject nothing.
+  // write; both IngestionBufferManager and on_complete observe the failure, but
+  // notifyUnrecoverableError() must emit a single 500 local reply and inject nothing.
   Buffer::OwnedImpl body("not-json");
   EXPECT_EQ(filter_->decodeData(body, true), Http::FilterDataStatus::StopIterationNoBuffer);
   drain();
@@ -2898,9 +2898,9 @@ TEST_F(AiProtocolManagerFilterTest, InvalidJsonLocalReplySuppressesLateExternalB
   EXPECT_EQ(counterValue("request_external_buffer_error"), 0);
 }
 
-// When a self-owned decode BufferManager fails asynchronously while a parsed JSON request (with no
-// ExternalRefs) is still in the AI filter pipeline, finalizeDecode()'s on_complete must suppress
-// terminal end_stream injection after the 500 local reply.
+// When a self-owned decode IngestionBufferManager fails asynchronously while a parsed JSON request
+// (with no ExternalRefs) is still in the AI filter pipeline, finalizeDecode()'s on_complete must
+// suppress terminal end_stream injection after the 500 local reply.
 TEST_F(AiProtocolManagerFilterTest, ParsedJsonAsyncExternalBufferWriteErrorSuppressesEndStream) {
   class YieldingPassThroughAiFilter : public AiFilter {
   public:
