@@ -384,7 +384,12 @@ void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
     pending_hosts_removed_.push_back(host);
   }
   if (!host_update_flush_->enabled()) {
-    host_update_flush_->scheduleCallbackNextIteration();
+    // Publish at the end of this event loop pass, after the events it already holds, so the DNS
+    // results handled in the pass share one publish. Publishing before the loop polls for new
+    // events keeps an event that becomes ready later, such as a cluster update, from destroying
+    // the cluster with the publish pending, which would leave the pools that requests opened to
+    // these hosts through the host map undrained.
+    host_update_flush_->scheduleCallbackCurrentIteration();
   }
 }
 
