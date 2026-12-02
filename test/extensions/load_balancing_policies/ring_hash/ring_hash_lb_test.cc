@@ -1495,6 +1495,20 @@ TEST_P(RingHashLoadBalancerTest, HostWeightsExceedingUint32MaxWithPendingDynamic
                    "weights should have been previously validated in validateEndpoints()");
 }
 
+TEST_P(RingHashLoadBalancerTest, RegularHostWeightsExceedingUint32MaxWithPendingDynamicRemoval) {
+  init();
+
+  HostSharedPtr retained_host = makeTestHost(info_, "tcp://127.0.0.1:80", 100U);
+  retained_host->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
+  HostSharedPtr regular_host_1 = makeTestHost(info_, "tcp://127.0.0.1:81", 3000000000U);
+  HostSharedPtr regular_host_2 = makeTestHost(info_, "tcp://127.0.0.1:82", 3000000000U);
+  hostSet().hosts_ = {retained_host, regular_host_1, regular_host_2};
+  hostSet().healthy_hosts_ = hostSet().hosts_;
+
+  EXPECT_ENVOY_BUG(hostSet().runCallbacks({}, {}),
+                   "weights should have been previously validated in validateEndpoints()");
+}
+
 } // namespace
 } // namespace Upstream
 } // namespace Envoy
