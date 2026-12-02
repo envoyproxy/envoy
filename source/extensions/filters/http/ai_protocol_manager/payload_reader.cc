@@ -38,14 +38,14 @@ namespace AiProtocolManager {
 class PayloadReader::ReadExternalBuffer
     : public Coroutine::LeafAwaitable<absl::StatusOr<Buffer::InstancePtr>> {
 public:
-  ReadExternalBuffer(PayloadReader& reader, uint64_t offset, uint64_t max_length,
+  ReadExternalBuffer(PayloadReader& reader, uint64_t offset, uint64_t length,
                      Coroutine::SemaphoreReservation permit)
-      : reader_(reader), offset_(offset), max_length_(max_length), permit_(std::move(permit)) {}
+      : reader_(reader), offset_(offset), length_(length), permit_(std::move(permit)) {}
 
 protected:
   void onStart() override {
     auto on_read = [this, alive = std::weak_ptr<bool>(alive_),
-                    weak_reader = reader_.weak_from_this(), max_length = max_length_,
+                    weak_reader = reader_.weak_from_this(), expected_length = length_,
                     permit = std::move(permit_)](ExternalBufferStatus status,
                                                  Buffer::InstancePtr data) mutable {
       absl::StatusOr<Buffer::InstancePtr> result;
@@ -54,7 +54,8 @@ protected:
           reader->failed_ = true;
         }
         result = absl::DataLossError("external buffer read failed");
-      } else if (data == nullptr || data->length() == 0 || data->length() > max_length) {
+      } else if (data == nullptr || data->length() != expected_length) {
+        // ExternalBuffer's ReadCallback contract guarantees exact-length reads (no short reads).
         if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
           reader->failed_ = true;
         }
@@ -67,7 +68,7 @@ protected:
         complete(std::move(result));
       }
     };
-    reader_.buffer_->read(offset_, max_length_, std::move(on_read));
+    reader_.buffer_->read(offset_, length_, std::move(on_read));
   }
 
   void onCancel() override { alive_.reset(); }
@@ -75,7 +76,7 @@ protected:
 private:
   PayloadReader& reader_;
   uint64_t offset_;
-  uint64_t max_length_;
+  uint64_t length_;
   Coroutine::SemaphoreReservation permit_;
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
@@ -117,21 +118,21 @@ PayloadReaderSharedPtr PayloadReader::createFailed(uint64_t length) {
 }
 
 Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(uint64_t offset,
-                                                                              uint64_t max_length) {
+                                                                              uint64_t length) {
   if (failed_) {
     co_return absl::DataLossError("external buffer failed");
   }
-  if (offset > total_length_ || max_length > total_length_ - offset) {
+  if (offset > total_length_ || length > total_length_ - offset) {
     co_return absl::InvalidArgumentError("payload read range out of bounds");
   }
-  if (max_length == 0) {
+  if (length == 0) {
     co_return std::make_unique<Buffer::OwnedImpl>();
   }
   if (!pending_permit_.hasPermits() && buffer_ == nullptr) {
     auto data = std::make_unique<Buffer::OwnedImpl>();
-    auto bytes = std::make_unique<uint8_t[]>(max_length);
-    in_memory_.copyOut(offset, max_length, bytes.get());
-    data->add(bytes.get(), max_length);
+    auto bytes = std::make_unique<uint8_t[]>(length);
+    in_memory_.copyOut(offset, length, bytes.get());
+    data->add(bytes.get(), length);
     co_return data;
   }
 
@@ -140,7 +141,7 @@ Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(ui
     co_return absl::DataLossError("external buffer failed");
   }
 
-  co_return co_await ReadExternalBuffer(*this, offset, max_length, std::move(permit));
+  co_return co_await ReadExternalBuffer(*this, offset, length, std::move(permit));
 }
 
 void PayloadReader::completeExternalHandoff(std::shared_ptr<ExternalBuffer> buffer) {

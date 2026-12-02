@@ -380,7 +380,7 @@ TEST_F(PayloadReaderTest, OverflowReadRangeReturnsInvalidArgument) {
 }
 
 TEST_F(PayloadReaderTest, InvalidExternalChunksFailAndPoisonReader) {
-  enum class Mode { Null, Empty, Oversized };
+  enum class Mode { Null, Empty, Short, Oversized };
   class InvalidChunkExternalBuffer : public ExternalBuffer {
   public:
     explicit InvalidChunkExternalBuffer(Mode mode) : mode_(mode) {}
@@ -395,6 +395,9 @@ TEST_F(PayloadReaderTest, InvalidExternalChunksFailAndPoisonReader) {
       case Mode::Empty:
         done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>());
         return;
+      case Mode::Short:
+        done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>("01"));
+        return;
       case Mode::Oversized:
         done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>("01234567"));
         return;
@@ -406,7 +409,7 @@ TEST_F(PayloadReaderTest, InvalidExternalChunksFailAndPoisonReader) {
     Mode mode_;
   };
 
-  for (Mode mode : {Mode::Null, Mode::Empty, Mode::Oversized}) {
+  for (Mode mode : {Mode::Null, Mode::Empty, Mode::Short, Mode::Oversized}) {
     PayloadReaderSharedPtr reader =
         PayloadReader::fromExternalBuffer(std::make_shared<InvalidChunkExternalBuffer>(mode), 4);
     absl::StatusOr<Buffer::InstancePtr> chunk_or = absl::UnknownError("pending");
