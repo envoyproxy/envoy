@@ -44,7 +44,8 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 //
 //   * Envoy only skips the connect while the runtime guard
 //     ``envoy.reloadable_features.client_connection_skip_connect_after_local_error`` is on. With it
-//     off, Envoy still connects to the host from a source address the kernel picks before closing.
+//     off, a TCP connection still connects to the host before closing, from a source address the
+//     kernel picks and from Envoy's own network namespace rather than the bind config's.
 //   * The pool counts ``upstream_cx_connect_fail`` and fails every request waiting for a
 //     connection to the host, as it does for any connect failure.
 //   * :ref:`Outlier detection <arch_overview_outlier_detection>` counts each of those requests
