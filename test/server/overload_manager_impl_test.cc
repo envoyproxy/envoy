@@ -1,5 +1,6 @@
 #include <chrono>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 #include "envoy/config/overload/v3/overload.pb.h"
@@ -2089,6 +2090,94 @@ TEST_F(OverloadManagerLoadShedPointImplTest, SynchronousFeedbackResourceMonitorT
   EXPECT_EQ(0, scale_percent.value());
 }
 
+TEST_F(OverloadManagerLoadShedPointImplTest, RuntimeThresholdForSynchronousFeedback) {
+  auto manager = createOverloadManager(R"EOF(
+    resource_monitors:
+      - name: envoy.resource_monitors.fake_synchronous_feedback_resource1
+        typed_config:
+          "@type": type.googleapis.com/google.protobuf.DoubleValue
+    loadshed_points:
+      - name: test_point
+        triggers:
+          - name: envoy.resource_monitors.fake_synchronous_feedback_resource1
+            threshold:
+              value: 0.9
+              runtime_key: overload.test.threshold
+  )EOF");
+  EXPECT_CALL(runtime_.snapshot_, getDouble("overload.test.threshold", _)).WillOnce(Return(0.75));
+  manager->start();
+  auto* point = manager->getLoadShedPoint("test_point");
+  ASSERT_NE(point, nullptr);
+
+  EXPECT_CALL(*sf_factory1_.monitor_, getResourceUsage()).WillOnce(Return(ResourceUsage{0.75}));
+  EXPECT_TRUE(point->shouldShedLoad());
+
+  EXPECT_CALL(runtime_.snapshot_, getDouble("overload.test.threshold", _));
+  runtime_.update_callbacks_.runCallbacks();
+  EXPECT_CALL(*sf_factory1_.monitor_, getResourceUsage()).WillOnce(Return(ResourceUsage{0.75}));
+  EXPECT_CALL(*sf_factory1_.monitor_, onLoadAccepted("test_point"));
+  EXPECT_FALSE(point->shouldShedLoad());
+
+  manager->stop();
+  EXPECT_CALL(runtime_, snapshot()).Times(0);
+  runtime_.update_callbacks_.runCallbacks();
+  EXPECT_CALL(*sf_factory1_.monitor_, getResourceUsage()).WillOnce(Return(ResourceUsage{0.75}));
+  EXPECT_CALL(*sf_factory1_.monitor_, onLoadAccepted("test_point"));
+  EXPECT_FALSE(point->shouldShedLoad());
+}
+
+TEST_F(OverloadManagerLoadShedPointImplTest, SharedRuntimeThresholdForSampledTriggers) {
+  setDispatcherExpectation();
+  auto manager = createOverloadManager(R"EOF(
+    resource_monitors:
+      - name: envoy.resource_monitors.fake_resource1
+        typed_config:
+          "@type": type.googleapis.com/google.protobuf.Struct
+    actions:
+      - name: envoy.overload_actions.stop_accepting_requests
+        triggers:
+          - name: envoy.resource_monitors.fake_resource1
+            threshold:
+              value: 0.9
+              runtime_key: overload.test.threshold
+    loadshed_points:
+      - name: test_point
+        triggers:
+          - name: envoy.resource_monitors.fake_resource1
+            threshold:
+              value: 0.5
+              runtime_key: overload.test.threshold
+  )EOF");
+  EXPECT_CALL(runtime_.snapshot_, getDouble("overload.test.threshold", _)).WillOnce(Return(1.0));
+  manager->start();
+  const auto& action_state = manager->getThreadLocalOverloadState().getState(
+      "envoy.overload_actions.stop_accepting_requests");
+  auto* point = manager->getLoadShedPoint("test_point");
+  ASSERT_NE(point, nullptr);
+  factory1_.monitor_->setPressure(0.75);
+  timer_cb_();
+  EXPECT_FALSE(action_state.isSaturated());
+  EXPECT_FALSE(point->shouldShedLoad());
+
+  EXPECT_CALL(runtime_.snapshot_, getDouble("overload.test.threshold", _)).WillOnce(Return(0.0));
+  runtime_.update_callbacks_.runCallbacks();
+  EXPECT_FALSE(action_state.isSaturated());
+  EXPECT_FALSE(point->shouldShedLoad());
+  timer_cb_();
+  EXPECT_TRUE(action_state.isSaturated());
+  EXPECT_TRUE(point->shouldShedLoad());
+
+  for (const double invalid : {-0.25, 1.25, std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_CALL(runtime_.snapshot_, getDouble("overload.test.threshold", _))
+        .WillOnce(Return(invalid));
+    runtime_.update_callbacks_.runCallbacks();
+    timer_cb_();
+    EXPECT_FALSE(action_state.isSaturated());
+    EXPECT_TRUE(point->shouldShedLoad());
+  }
+}
+
 TEST_F(OverloadManagerLoadShedPointImplTest,
        SynchronousFeedbackResourceMonitorScaledTriggerAndBernoulli) {
   StrictMock<Random::MockRandomGenerator> mock_random;
@@ -2265,10 +2354,11 @@ TEST_F(OverloadManagerLoadShedPointImplTest, SynchronousFeedbackResourceMonitorS
 }
 
 TEST(TriggerTest, EvaluateIsStateless) {
+  RuntimeThresholds runtime_thresholds;
   envoy::config::overload::v3::Trigger threshold_config;
   threshold_config.set_name("test_threshold");
   threshold_config.mutable_threshold()->set_value(0.8);
-  auto threshold_trigger = createTriggerFromConfig(threshold_config);
+  auto threshold_trigger = createTriggerFromConfig(threshold_config, runtime_thresholds);
   ASSERT_TRUE(threshold_trigger.ok());
   EXPECT_EQ(OverloadActionState::inactive().value(), (*threshold_trigger)->actionState().value());
   EXPECT_EQ(OverloadActionState::saturated().value(), (*threshold_trigger)->evaluate(0.85).value());
@@ -2279,13 +2369,21 @@ TEST(TriggerTest, EvaluateIsStateless) {
   scaled_config.set_name("test_scaled");
   scaled_config.mutable_scaled()->set_scaling_threshold(0.5);
   scaled_config.mutable_scaled()->set_saturation_threshold(0.9);
-  auto scaled_trigger = createTriggerFromConfig(scaled_config);
+  auto scaled_trigger = createTriggerFromConfig(scaled_config, runtime_thresholds);
   ASSERT_TRUE(scaled_trigger.ok());
   EXPECT_EQ(OverloadActionState::inactive().value(), (*scaled_trigger)->actionState().value());
   EXPECT_EQ(UnitFloat(0.5f), (*scaled_trigger)->evaluate(0.7).value());
   EXPECT_EQ(OverloadActionState::saturated().value(), (*scaled_trigger)->evaluate(0.95).value());
   // Calling evaluate() does not mutate actionState().
   EXPECT_EQ(OverloadActionState::inactive().value(), (*scaled_trigger)->actionState().value());
+}
+
+TEST(TriggerTest, RejectsRuntimeFeatureKey) {
+  RuntimeThresholds runtime_thresholds;
+  envoy::config::overload::v3::Trigger config;
+  config.mutable_threshold()->set_runtime_key("envoy.reloadable_features.test_feature_false");
+  EXPECT_EQ(absl::StatusCode::kInvalidArgument,
+            createTriggerFromConfig(config, runtime_thresholds).status().code());
 }
 
 } // namespace
