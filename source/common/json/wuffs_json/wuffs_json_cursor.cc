@@ -193,10 +193,8 @@ absl::Status WuffsJsonCursor::feed(absl::string_view chunk, bool closed) {
 
     if (status.repr == nullptr || wuffs_base__status__is_note(&status)) {
       wuffs_done_ = true;
-      // Wuffs reports completion only at the end of a closed source or at the
-      // first non-whitespace byte after the root value, so any unread byte
-      // here is extra data. Reject it even when !closed: the raw body is
-      // forwarded upstream, so skipping it would let unparsed JSON through.
+      // Wuffs only finishes early at a non whitespace byte after the root, so
+      // unread bytes are trailing data. Fail now, not on the next feed().
       if (source_buf.meta.ri < effective_chunk.size()) {
         return absl::InvalidArgumentError("wuffs json: trailing bytes after root value");
       }

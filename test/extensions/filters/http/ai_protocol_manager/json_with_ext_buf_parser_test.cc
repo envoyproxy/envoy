@@ -249,12 +249,12 @@ TEST_F(JsonWithExtBufParserTest, FeedAfterCompletionIsRejected) {
               HasStatusCode(absl::StatusCode::kFailedPrecondition));
 }
 
-// The filter forwards the raw body, so a second document in a non-final chunk
-// must fail the parse, not be skipped. Rejected on the feed() that carries it.
+// Reject a second document immediately on the feed() that carries it, even
+// before end_stream.
 TEST_F(JsonWithExtBufParserTest, TrailingDocumentInNonFinalChunkIsRejected) {
   {
     JsonWithExtBufParser parser(config_);
-    EXPECT_THAT(parser.feed(R"({"valid":1} {"smuggled":"data"})", /*end_stream=*/false),
+    EXPECT_THAT(parser.feed(R"({"valid":1} {"extra":"data"})", /*end_stream=*/false),
                 HasStatusCode(absl::StatusCode::kInvalidArgument));
     EXPECT_THAT(parser.feed("", /*end_stream=*/true),
                 HasStatusCode(absl::StatusCode::kInvalidArgument));
@@ -263,7 +263,7 @@ TEST_F(JsonWithExtBufParserTest, TrailingDocumentInNonFinalChunkIsRejected) {
   {
     JsonWithExtBufParser parser(config_);
     ASSERT_OK(parser.feed(R"({"valid":1})", /*end_stream=*/false));
-    EXPECT_THAT(parser.feed(R"({"smuggled":"data"})", /*end_stream=*/false),
+    EXPECT_THAT(parser.feed(R"({"extra":"data"})", /*end_stream=*/false),
                 HasStatusCode(absl::StatusCode::kInvalidArgument));
     EXPECT_THAT(parser.feed("", /*end_stream=*/true),
                 HasStatusCode(absl::StatusCode::kInvalidArgument));
