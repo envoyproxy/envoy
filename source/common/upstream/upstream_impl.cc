@@ -29,6 +29,7 @@
 #include "envoy/network/dns.h"
 #include "envoy/network/transport_socket.h"
 #include "envoy/registry/registry.h"
+#include "envoy/router/router.h"
 #include "envoy/secret/secret_manager.h"
 #include "envoy/server/filter_config.h"
 #include "envoy/server/transport_socket_config.h"
@@ -181,6 +182,23 @@ parseExtensionProtocolOptions(
     RETURN_IF_NOT_OK_REF(object_or_error.status());
     if (object_or_error.value() != nullptr) {
       options[name] = std::move(object_or_error.value());
+    }
+  }
+
+  // The workers create the connection pools of the cluster, so the factory of the upstream config
+  // creates what they share here, on the main thread.
+  if (config.has_upstream_config()) {
+    const auto* factory =
+        Config::Utility::getFactory<Router::GenericConnPoolFactory>(config.upstream_config());
+    if (factory != nullptr) {
+      auto object_or_error = factory->createClusterOptions(config.upstream_config().typed_config(),
+                                                           factory_context.serverFactoryContext());
+      RETURN_IF_NOT_OK_REF(object_or_error.status());
+      if (object_or_error.value() != nullptr &&
+          !options.try_emplace(factory->name(), std::move(object_or_error.value())).second) {
+        return absl::InvalidArgumentError(
+            fmt::format("protocol options for '{}' are already configured", factory->name()));
+      }
     }
   }
 
@@ -426,7 +444,9 @@ parseBindConfig(::Envoy::OptRef<const envoy::config::core::v3::BindConfig> bind_
 absl::StatusOr<Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
 createUpstreamLocalAddressSelector(
     const envoy::config::cluster::v3::Cluster& cluster_config,
-    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config) {
+    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config,
+    Server::Configuration::ServerFactoryContext& server_context,
+    ProtobufMessage::ValidationVisitor& validation_visitor, Stats::Scope& stats_scope) {
 
   // Use the cluster bind config if specified. This completely overrides the
   // bootstrap bind config when present.
@@ -509,8 +529,20 @@ createUpstreamLocalAddressSelector(
           buildClusterSocketOptions(cluster_config, bootstrap_bind_config.value_or(
                                                         envoy::config::core::v3::BindConfig{})));
   RETURN_IF_NOT_OK_REF(config_or_error.status());
-  auto selector_or_error = local_address_selector_factory->createLocalAddressSelector(
-      config_or_error.value(), cluster_name);
+
+  ProtobufTypes::MessagePtr selector_config =
+      local_address_selector_factory->createEmptyConfigProto();
+  RELEASE_ASSERT(selector_config != nullptr, "");
+  // Factories that declare google.protobuf.Empty take no config, and the typed_config was only
+  // used to look them up, so there is nothing to unpack.
+  if (local_address_selector_config != nullptr &&
+      selector_config->GetTypeName() != "google.protobuf.Empty") {
+    RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        local_address_selector_config->typed_config(), validation_visitor, *selector_config));
+  }
+  auto selector_or_error = local_address_selector_factory->createLocalAddressSelectorWithConfig(
+      *selector_config, server_context, stats_scope, config_or_error.value(), cluster_config.name(),
+      !cluster_config.has_upstream_bind_config());
   RETURN_IF_NOT_OK_REF(selector_or_error.status());
   return selector_or_error.value();
 }
@@ -627,9 +659,8 @@ HostDescriptionImplBase::HostDescriptionImplBase(
                                               Config::MetadataFilters::get().ENVOY_LB,
                                               Config::MetadataEnvoyLbKeys::get().CANARY)
                   .bool_value()),
-      endpoint_metadata_(endpoint_metadata),
-      endpoint_metadata_hash_(endpoint_metadata ? MessageUtil::hash(*endpoint_metadata) : 0),
-      locality_metadata_(locality_metadata), locality_(std::move(locality)),
+      endpoint_metadata_(endpoint_metadata), locality_metadata_(locality_metadata),
+      locality_(std::move(locality)),
       locality_zone_stat_name_(locality_->zone(), cluster->statsScope().symbolTable()),
       priority_(priority),
       // TODO(wbpcode): This should be resolved.
@@ -1400,9 +1431,11 @@ ClusterInfoImpl::ClusterInfoImpl(
           factory_context.serverFactoryContext().clusterManager().clusterCircuitBreakersStatNames(),
           factory_context.serverFactoryContext().mainThreadDispatcher()),
       maintenance_mode_runtime_key_(absl::StrCat("upstream.maintenance_mode.", name_)),
-      upstream_local_address_selector_(
-          THROW_OR_RETURN_VALUE(createUpstreamLocalAddressSelector(config, bind_config),
-                                Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr)),
+      upstream_local_address_selector_(THROW_OR_RETURN_VALUE(
+          createUpstreamLocalAddressSelector(config, bind_config, server_context,
+                                             factory_context.messageValidationVisitor(),
+                                             *stats_scope_),
+          Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr)),
       upstream_config_(config.has_upstream_config()
                            ? std::make_unique<envoy::config::core::v3::TypedExtensionConfig>(
                                  config.upstream_config())
@@ -2676,8 +2709,11 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
 
       hosts_changed |= updateEdsHealthFlag(*host, *existing_host);
 
-      // Did metadata change? Compare cached hashes for O(1) comparison.
-      const bool metadata_changed = host->metadataHash() != existing_host->metadataHash();
+      // Did metadata change? Hosts built through the metadata pool share one object when their
+      // metadata serializes to the same bytes. Other hosts, such as those of DNS clusters, hold
+      // their own copies, and distinct objects can still hold equal metadata, so hashes decide.
+      const bool metadata_changed = host->metadata() != existing_host->metadata() &&
+                                    host->metadataHash() != existing_host->metadataHash();
 
       if (metadata_changed) {
         // First, update the entire metadata for the endpoint.

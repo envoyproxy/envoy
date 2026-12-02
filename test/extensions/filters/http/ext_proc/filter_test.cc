@@ -130,6 +130,7 @@ protected:
     DEFAULT = 1,
     OnGrpcError = 2,
     OnGrpcClose = 3,
+    GrpcAbortiveClose = 4,
   };
   void initialize(std::string&& yaml, bool is_upstream_filter = false) {
     scoped_runtime_.mergeValues(
@@ -267,8 +268,10 @@ protected:
 
   ExternalProcessorStreamPtr doStart(ExternalProcessorCallbacks& callbacks,
                                      const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
-                                     const Envoy::Http::AsyncClient::StreamOptions&,
+                                     const Envoy::Http::AsyncClient::StreamOptions& options,
                                      Envoy::Http::StreamFilterSidestreamWatermarkCallbacks&) {
+    buffer_body_for_retry_ = options.buffer_body_for_retry;
+    started_config_with_hash_key_ = &config_with_hash_key;
     if (do_start_option_ == OnGrpcError) {
       callbacks.onGrpcError(Grpc::Status::Internal, "foo");
       return nullptr;
@@ -293,7 +296,12 @@ protected:
     EXPECT_CALL(*stream, streamInfo()).WillRepeatedly(ReturnRef(async_client_stream_info_));
 
     // close is idempotent and only called once per filter
-    EXPECT_CALL(*stream, close()).WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    if (do_start_option_ == GrpcAbortiveClose) {
+      EXPECT_CALL(*stream, close()).WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    } else {
+      EXPECT_CALL(*stream, halfCloseAndDeleteOnRemoteClose())
+          .WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    }
 
     return stream;
   }
@@ -737,6 +745,8 @@ protected:
   TestScopedRuntime scoped_runtime_;
 
   std::optional<envoy::config::core::v3::GrpcService> final_expected_grpc_service_;
+  bool buffer_body_for_retry_ = false;
+  const Grpc::GrpcServiceConfigWithHashKey* started_config_with_hash_key_ = nullptr;
   Grpc::GrpcServiceConfigWithHashKey config_with_hash_key_;
   std::unique_ptr<MockClient> client_;
   MockClient* client_ptr_ = nullptr;
@@ -1811,6 +1821,7 @@ TEST_F(HttpFilterTest, PostAndRespondImmediately) {
 }
 
 TEST_F(HttpFilterTest, PostAndRespondImmediatelyWithDisabledConfig) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -2566,6 +2577,7 @@ TEST_F(HttpFilterTest, StreamingBodyNotMutateLastChunk) {
 
 // gRPC call fails when streaming sends small chunk request data.
 TEST_F(HttpFilterTest, StreamingSendRequestDataGrpcFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestSendAll();
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
@@ -2617,6 +2629,7 @@ TEST_F(HttpFilterTest, StreamingSendRequestDataGrpcFail) {
 
 // gRPC call fails when streaming sends small chunk response data.
 TEST_F(HttpFilterTest, StreamingSendResponseDataGrpcFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestSendAll();
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
@@ -2669,6 +2682,7 @@ TEST_F(HttpFilterTest, StreamingSendResponseDataGrpcFail) {
 
 // Grpc fails when sending request trailer message.
 TEST_F(HttpFilterTest, GrpcFailOnRequestTrailer) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3361,6 +3375,7 @@ TEST_F(HttpFilterTest, RespondImmediatelyGrpcError) {
 // Using the default configuration, test the filter with a processor that
 // returns an error from from the gRPC stream.
 TEST_F(HttpFilterTest, PostAndFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3407,6 +3422,7 @@ TEST_F(HttpFilterTest, PostAndFail) {
 // Using the default configuration, test the filter with a processor that
 // returns an error from from the gRPC stream during response header processing.
 TEST_F(HttpFilterTest, PostAndFailOnResponse) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3458,6 +3474,7 @@ TEST_F(HttpFilterTest, PostAndFailOnResponse) {
 // returns an error from the gRPC stream that is ignored because the
 // failure_mode_allow parameter is set.
 TEST_F(HttpFilterTest, PostAndIgnoreFailure) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3496,6 +3513,7 @@ TEST_F(HttpFilterTest, PostAndIgnoreFailure) {
 // Using the default configuration, test the filter with a processor that
 // replies to the request_headers message by closing the gRPC stream.
 TEST_F(HttpFilterTest, PostAndClose) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -4343,6 +4361,7 @@ TEST_F(HttpFilterTest, ReplaceCompleteResponseBuffered) {
 // request_body message, which should result in the stream being closed
 // and ignored.
 TEST_F(HttpFilterTest, OutOfOrderFailOpen) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   failure_mode_allow: true
   grpc_service:
@@ -4389,6 +4408,7 @@ TEST_F(HttpFilterTest, OutOfOrderFailOpen) {
 // a processor that replies to the request_headers message incorrectly by sending
 // a request_body message, which should result in local reply being sent.
 TEST_F(HttpFilterTest, OutOfOrderFailClose) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   failure_mode_allow: false
   grpc_service:
@@ -4470,6 +4490,7 @@ protected:
 };
 
 TEST_F(HttpFilterTest, OutOfOrderPerRouteOverrideFailOpen) {
+  do_start_option_ = GrpcAbortiveClose;
   // Filter is configured with fail-close.
   initialize(R"EOF(
   failure_mode_allow: false
@@ -4710,6 +4731,7 @@ TEST_F(OverrideTest, MaxStreamedBodyChunkSizeMerge) {
 // Verify that attempts to change headers that are not allowed to be changed
 // are ignored and a counter is incremented.
 TEST_F(HttpFilterTest, IgnoreInvalidHeaderMutations) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -4748,6 +4770,7 @@ TEST_F(HttpFilterTest, IgnoreInvalidHeaderMutations) {
 // Verify that attempts to change headers that are not allowed to be changed
 // can be configured to cause a request failure.
 TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -4785,6 +4808,7 @@ TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
 // Set the HCM max request headers size limit to be 2kb. Test the
 // header mutation end result size check works for the trailer response.
 TEST_F(HttpFilterTest, ResponseTrailerMutationExceedSizeLimit) {
+  do_start_option_ = GrpcAbortiveClose;
   TestResponseTrailerMapImpl resp_trailers_({}, 2, 100);
   initialize(R"EOF(
   grpc_service:
@@ -5923,6 +5947,114 @@ TEST_F(HttpFilterTest, GrpcServiceMetadataOverride) {
   filter_->onDestroy();
 }
 
+// Without a per-route override, the filter uses the gRPC service of the filter config.
+TEST_F(HttpFilterTest, GrpcServiceFromFilterConfig) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  final_expected_grpc_service_.emplace(config_->grpcService().value());
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey().config(), &filter_->grpcServiceConfig());
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey().config(), &filter_->grpcServiceConfig());
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey(), started_config_with_hash_key_);
+
+  filter_->onDestroy();
+}
+
+// A per-route config that overrides only the processing mode keeps the filter config's service.
+TEST_F(HttpFilterTest, ProcessingModeOverrideKeepsGrpcService) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  route_proto.mutable_overrides()->mutable_processing_mode()->set_response_header_mode(
+      ProcessingMode::SKIP);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey(), started_config_with_hash_key_);
+
+  filter_->onDestroy();
+}
+
+// The per-route initial metadata extends the per-route gRPC service, whose retry policy and
+// cluster the stream uses.
+TEST_F(HttpFilterTest, GrpcServiceAndMetadataOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+    initial_metadata:
+      - key: "a"
+        value: "a"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  auto* route_grpc_service = route_proto.mutable_overrides()->mutable_grpc_service();
+  route_grpc_service->mutable_envoy_grpc()->set_cluster_name("cluster_1");
+  route_grpc_service->mutable_retry_policy()->mutable_num_retries()->set_value(1);
+  *route_proto.mutable_overrides()->mutable_grpc_initial_metadata()->Add() =
+      makeHeaderValue("b", "b");
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  envoy::config::core::v3::GrpcService expected_grpc_service = *route_grpc_service;
+  *expected_grpc_service.add_initial_metadata() = makeHeaderValue("b", "b");
+  final_expected_grpc_service_.emplace(expected_grpc_service);
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+
+  EXPECT_THAT(filter_->grpcServiceConfig(), ProtoEq(expected_grpc_service));
+  EXPECT_TRUE(buffer_body_for_retry_);
+  filter_->logStreamInfo();
+  EXPECT_EQ("cluster_1", stream_info_.filterState()
+                             ->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name)
+                             ->destination());
+
+  filter_->onDestroy();
+}
+
+// A per-route Google gRPC service logs no Envoy gRPC stream info for the stream.
+TEST_F(HttpFilterTest, GoogleGrpcServiceOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  auto* google_grpc =
+      route_proto.mutable_overrides()->mutable_grpc_service()->mutable_google_grpc();
+  google_grpc->set_target_uri("ext_proc_server_uri");
+  google_grpc->set_stat_prefix("ext_proc");
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  filter_->logStreamInfo();
+
+  auto logging_info =
+      stream_info_.filterState()->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name);
+  EXPECT_EQ(logging_info->upstreamHost(), nullptr);
+  EXPECT_EQ(logging_info->destination(), "ext_proc_server_uri");
+
+  filter_->onDestroy();
+}
+
 // Test header mutation errors during response processing
 TEST_F(HttpFilterTest, ResponseHeaderMutationErrors) {
   initialize(R"EOF(
@@ -6514,6 +6646,7 @@ TEST_F(HttpFilterTest, DontSaveImmediateResponse) {
 }
 
 TEST_F(HttpFilterTest, DontSaveImmediateResponseOnError) {
+  do_start_option_ = GrpcAbortiveClose;
   SaveProcessingResponseFactory factory;
   Envoy::Registry::InjectFactory<OnProcessingResponseFactory> registration(factory);
   initialize(R"EOF(
@@ -7118,6 +7251,7 @@ TEST_F(HttpFilterTest, KeepContentLengthFullDuplex) {
 }
 
 TEST_F(HttpFilterTest, HttpEventTrafficStatsTest) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestFullDuplex();
 
   // Request Body
@@ -7361,6 +7495,7 @@ TEST_F(HttpFilterTest, CloseGrpcStreamLastRespImmediate) {
 }
 
 TEST_F(HttpFilterTest, HandleStreamingImmediateResponseDefault) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
