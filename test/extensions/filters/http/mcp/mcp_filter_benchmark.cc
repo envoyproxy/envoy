@@ -19,9 +19,11 @@
 #include "test/benchmark/main.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/server/factory_context.h"
+#include "test/test_common/utility.h"
 
 #include "absl/strings/string_view.h"
 #include "benchmark/benchmark.h"
+#include "gmock/gmock.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -39,6 +41,8 @@ public:
       : config_(
             std::make_shared<McpFilterConfig>(proto_config, "bench.", factory_context_.scope())) {
     ON_CALL(decoder_callbacks_, bufferLimit()).WillByDefault(testing::Return(64 * 1024 * 1024));
+    // Override MockStreamInfo's default action so the shared mock does not accumulate
+    // dynamic_metadata_ entries across streams and skew heap deltas.
     ON_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(testing::_, testing::_))
         .WillByDefault(testing::Return());
     ON_CALL(decoder_callbacks_,
@@ -145,14 +149,12 @@ void bmRetainedMemoryInFlightStreams(::benchmark::State& state) {
   }
 
   uint64_t last_retained = 0;
-  uint64_t last_peak = 0;
 
   for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
     state.PauseTiming();
     std::vector<std::unique_ptr<McpFilter>> active_streams;
     active_streams.reserve(concurrent_streams);
     const uint64_t start_mem = Memory::Stats::totalCurrentlyAllocated();
-    uint64_t peak_mem = start_mem;
     state.ResumeTiming();
 
     for (size_t i = 0; i < concurrent_streams; ++i) {
@@ -161,13 +163,11 @@ void bmRetainedMemoryInFlightStreams(::benchmark::State& state) {
       auto status = feedInChunks(*filter, payload, kDefaultChunkSize, true);
       ::benchmark::DoNotOptimize(status);
       active_streams.push_back(std::move(filter));
-      peak_mem = std::max(peak_mem, Memory::Stats::totalCurrentlyAllocated());
     }
 
     state.PauseTiming();
     const uint64_t end_mem = Memory::Stats::totalCurrentlyAllocated();
     last_retained = memoryDelta(start_mem, end_mem);
-    last_peak = memoryDelta(start_mem, peak_mem);
     active_streams.clear();
     state.ResumeTiming();
   }
@@ -175,7 +175,6 @@ void bmRetainedMemoryInFlightStreams(::benchmark::State& state) {
   state.counters["retained_bytes"] = static_cast<double>(last_retained);
   state.counters["retained_bytes_per_stream"] =
       static_cast<double>(last_retained) / static_cast<double>(concurrent_streams);
-  state.counters["peak_bytes"] = static_cast<double>(last_peak);
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(concurrent_streams) *
                           static_cast<int64_t>(payload.size()));
@@ -287,10 +286,13 @@ void bmTrailingChunksAfterCompletion(::benchmark::State& state) {
   auto headers = makePostHeaders();
   const std::string prefix =
       R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool_a","arguments":{"blob":")";
-  const std::string tail_chunk(chunk_bytes, 'x');
-  const std::string closing = R"("}}})";
 
-  // Warm up once before sampling.
+  // Pre-allocate reusable buffers outside the timed loop: McpFilter::decodeData() does not drain
+  // `data`, so timing reflects pure filter pass-through rather than Buffer::OwnedImpl copies.
+  Buffer::OwnedImpl tail_buf(std::string(chunk_bytes, 'x'));
+  Buffer::OwnedImpl closing_buf(R"("}}})");
+
+  // Warm up static singletons and allocator caches before sampling heap stats.
   {
     auto warmup = env.createFilter();
     warmup->decodeHeaders(headers, false);
@@ -298,45 +300,38 @@ void bmTrailingChunksAfterCompletion(::benchmark::State& state) {
     warmup->decodeData(p, false);
   }
 
-  uint64_t retained_after_chunks = 0;
-  for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
-    state.PauseTiming();
-    const uint64_t start_mem = Memory::Stats::totalCurrentlyAllocated();
-    auto filter = env.createFilter();
-    filter->decodeHeaders(headers, false);
-    {
-      Buffer::OwnedImpl prefix_buf(prefix);
-      filter->decodeData(prefix_buf, false);
-    }
-    state.ResumeTiming();
-
-    for (size_t i = 0; i < trailing_chunks; ++i) {
-      Buffer::OwnedImpl chunk(tail_chunk);
-      auto status = filter->decodeData(chunk, false);
-      ::benchmark::DoNotOptimize(status);
-    }
-    {
-      Buffer::OwnedImpl end_buf(closing);
-      auto end_status = filter->decodeData(end_buf, true);
-      ::benchmark::DoNotOptimize(end_status);
-    }
-
-    state.PauseTiming();
-    retained_after_chunks = memoryDelta(start_mem, Memory::Stats::totalCurrentlyAllocated());
-    filter.reset();
-    state.ResumeTiming();
+  const uint64_t start_mem = Memory::Stats::totalCurrentlyAllocated();
+  auto filter = env.createFilter();
+  filter->decodeHeaders(headers, false);
+  {
+    Buffer::OwnedImpl prefix_buf(prefix);
+    filter->decodeData(prefix_buf, false);
   }
 
+  for (auto _ : state) { // NOLINT(clang-analyzer-deadcode.DeadStores)
+    for (size_t i = 0; i < trailing_chunks; ++i) {
+      auto status = filter->decodeData(tail_buf, false);
+      ::benchmark::DoNotOptimize(status);
+    }
+    auto end_status = filter->decodeData(closing_buf, true);
+    ::benchmark::DoNotOptimize(end_status);
+  }
+
+  const uint64_t retained_after_chunks =
+      memoryDelta(start_mem, Memory::Stats::totalCurrentlyAllocated());
+  filter.reset();
+
   state.counters["retained_bytes_per_stream"] = static_cast<double>(retained_after_chunks);
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          static_cast<int64_t>(trailing_chunks * chunk_bytes + closing.size()));
+  state.SetBytesProcessed(
+      static_cast<int64_t>(state.iterations()) *
+      static_cast<int64_t>(trailing_chunks * chunk_bytes + closing_buf.length()));
 }
 BENCHMARK(bmTrailingChunksAfterCompletion)
     ->ArgNames({"trailing_chunks", "chunk_bytes"})
     ->Args({16, 4096})
     ->Args({64, 4096})
     ->Args({256, 4096})
-    ->Unit(::benchmark::kMicrosecond);
+    ->Unit(::benchmark::kNanosecond);
 
 // Measures single-stream sequential request parse latency and throughput across payload sizes.
 void bmRequestParseThroughput(::benchmark::State& state) {

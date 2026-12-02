@@ -101,6 +101,7 @@ envoy_extension_cc_benchmark_binary(
         "//source/extensions/filters/http/mcp:mcp_filter_lib",
         "//test/mocks/http:http_mocks",
         "//test/mocks/server:factory_context_mocks",
+        "//test/test_common:utility_lib",
         "@abseil-cpp//absl/strings",
         "@benchmark",
         "@envoy_api//envoy/extensions/filters/http/mcp/v3:pkg_cc_proto",
