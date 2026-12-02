@@ -9453,6 +9453,56 @@ unsafe extern "C" {
         result: *mut envoy_dynamic_module_type_envoy_buffer,
     ) -> bool;
 }
+#[repr(u32)]
+/** envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_filter_state_source {
+    Downstream = 0,
+    Upstream = 1,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get a string field of a filter state object without serializing the object. The returned buffer
+ is borrowed from the object and may only be used during the current log callback.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the borrowed string, or an empty buffer when this returns false.
+ @return true if the field holds a string. False if the source has no filter state, which for
+ the upstream source includes a stream without a selected upstream connection, if no object is
+ stored under the key, if the object does not support field access, if the object has no value
+ for the field, or if the field holds a number.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get an integer field of a filter state object without serializing the object.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the integer. It is left unchanged when this returns false.
+ @return true if the field holds an integer. False in the same cases as
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ field returns false and an integer field returns true.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
+    ) -> bool;
+}
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** @deprecated Use envoy_dynamic_module_callback_access_logger_get_attribute_string with

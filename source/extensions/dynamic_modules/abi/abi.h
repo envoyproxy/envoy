@@ -8954,6 +8954,55 @@ bool envoy_dynamic_module_callback_access_logger_get_filter_state(
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result);
 
 /**
+ * envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ * envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.
+ */
+typedef enum envoy_dynamic_module_type_filter_state_source {
+  // The filter state of the logged stream.
+  envoy_dynamic_module_type_filter_state_source_Downstream,
+  // The filter state of the connection used by the logged stream's selected upstream attempt.
+  envoy_dynamic_module_type_filter_state_source_Upstream,
+} envoy_dynamic_module_type_filter_state_source;
+
+/**
+ * Get a string field of a filter state object without serializing the object. The returned buffer
+ * is borrowed from the object and may only be used during the current log callback.
+ *
+ * @param logger_envoy_ptr is the pointer to the log context.
+ * @param source selects the filter state to read.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result receives the borrowed string, or an empty buffer when this returns false.
+ * @return true if the field holds a string. False if the source has no filter state, which for
+ * the upstream source includes a stream without a selected upstream connection, if no object is
+ * stored under the key, if the object does not support field access, if the object has no value
+ * for the field, or if the field holds a number.
+ */
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result);
+
+/**
+ * Get an integer field of a filter state object without serializing the object.
+ *
+ * @param logger_envoy_ptr is the pointer to the log context.
+ * @param source selects the filter state to read.
+ * @param key is the filter state object key.
+ * @param field is the field name understood by that object.
+ * @param result receives the integer. It is left unchanged when this returns false.
+ * @return true if the field holds an integer. False in the same cases as
+ * envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ * field returns false and an integer field returns true.
+ */
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result);
+
+/**
  * @deprecated Use envoy_dynamic_module_callback_access_logger_get_attribute_string with
  * envoy_dynamic_module_type_attribute_id_RequestId instead.
  *
