@@ -244,6 +244,7 @@ public:
   public:
     // Scan linearly up to this many keys. Keys are capped at kMaxKeyBytes, so
     // the buffer stays small.
+    // TODO(GinaMa18): 32 is a guess. Set it from a microbenchmark.
     static constexpr size_t kLinearScanLimit = 32;
 
     // Returns true if `key` was not already present.
