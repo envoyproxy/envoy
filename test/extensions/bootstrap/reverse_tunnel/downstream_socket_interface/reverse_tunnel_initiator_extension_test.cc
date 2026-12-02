@@ -1241,8 +1241,12 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelDestructionIsSafeAfterLocalReg
   registry->activeTunnels(before_drop);
   EXPECT_THAT(before_drop, UnorderedElementsAre(Pair("node-c:cluster-c:", 1)));
 
-  // Destroy the thread-local registry while the tunnel is still alive.
+  // Destroy the thread-local registry while the tunnel is still alive. The fixture keeps its own
+  // reference, so drop it too and check that nothing else keeps the registry alive.
+  std::weak_ptr<DownstreamSocketThreadLocal> registry_observer = thread_local_registry_;
   thread_local_.data_[slot_index].reset();
+  thread_local_registry_.reset();
+  ASSERT_TRUE(registry_observer.expired());
   EXPECT_EQ(extension_->getLocalRegistry(), nullptr);
 
   // Closing and destroying the tunnel must safely observe the expired weak_ptr.
