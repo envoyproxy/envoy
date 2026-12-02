@@ -119,7 +119,11 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
     const auto& typed_metadata = context_.stream_info.dynamicMetadata().typed_filter_metadata();
     if (const auto quota_it = typed_metadata.find(config_->quotaMetadataNamespace());
         quota_it != typed_metadata.end()) {
-      const absl::Status unpack_status = MessageUtil::unpackTo(quota_it->second, quota_status);
+      const absl::Status unpack_status =
+          TypeUtil::typeUrlToDescriptorFullName(quota_it->second.type_url()) ==
+                  quota_status.GetTypeName()
+              ? MessageUtil::unpackTo(quota_it->second, quota_status)
+              : absl::InvalidArgumentError("Quota metadata is not a RouteQuotaStatus");
       if (unpack_status.ok()) {
         for (const std::string& target : quota_status.over_quota_targets()) {
           over_quota_targets.insert(target);
