@@ -1,3 +1,4 @@
+load("@rules_go//go:def.bzl", "go_test")
 load(
     "@rules_rust//rust:defs.bzl",
     "rust_clippy",
@@ -26,7 +27,9 @@ envoy_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:program_child",
         "//test/extensions/dynamic_modules/test_data/c:program_global",
         "//test/extensions/dynamic_modules/test_data/c:program_init_assert",
+        "//test/extensions/dynamic_modules/test_data/c:program_init_count",
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail",
+        "//test/extensions/dynamic_modules/test_data/c:program_init_fail_once",
         "//test/extensions/dynamic_modules/test_data/rust:abi_version_mismatch",
         "//test/extensions/dynamic_modules/test_data/rust:no_op",
         "//test/extensions/dynamic_modules/test_data/rust:no_program_init",
@@ -34,7 +37,13 @@ envoy_cc_dyn_module_test(
     ],
     # This is to test dlopen with the current working directory (rundir in Bazel).
     env = {"LD_LIBRARY_PATH": "."},
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         ":util",
         "//source/common/buffer:buffer_lib",
@@ -43,24 +52,57 @@ envoy_cc_dyn_module_test(
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/dynamic_modules:abi_impl",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules/abi",
         "//test/extensions/dynamic_modules/test_data/c:matcher_no_op_static",
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail_static",
+        "//test/extensions/dynamic_modules/test_data/rust:listener_no_op_static",
+        "//test/extensions/dynamic_modules/test_data/rust:no_op_static",
         "//test/mocks/init:init_mocks",
         "//test/mocks/server:server_factory_context_mocks",
+        "//test/test_common:environment_lib",
         "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/dynamic_modules/v3:pkg_cc_proto",
     ],
 )
 
 envoy_cc_test(
+    name = "abi_context_accessors_test",
+    srcs = ["abi_context_accessors_test.cc"],
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
+    deps = [
+        "//envoy/registry",
+        "//source/common/router:string_accessor_lib",
+        "//source/common/stream_info:filter_state_lib",
+        "//source/extensions/dynamic_modules:abi_context_accessors_lib",
+        "//test/mocks/stream_info:stream_info_mocks",
+        "//test/test_common:logging_lib",
+    ],
+)
+
+envoy_cc_test(
     name = "abi_impl_test",
-    size = "large",
     srcs = ["abi_impl_test.cc"],
+    # ~780 cases, most of them death tests that each re-exec the binary: ~13 minutes serially
+    # under asan on a single-core worker.
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "gcc": {"build": "linux_x64_large"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
+    shard_count = 8,
     deps = [
         "//source/common/common:minimal_logger_lib",
         "//source/extensions/dynamic_modules:abi_impl",
+        "//test/mocks/server:overload_manager_mocks",
         "//test/mocks/server:server_factory_context_mocks",
         "//test/test_common:utility_lib",
     ],
@@ -87,6 +129,23 @@ envoy_cc_test_library(
 )
 
 # We have targets for the tests of SDK itself here so that //test/... will be able to run them.
+go_test(
+    name = "go_sdk_scheduler_test",
+    srcs = ["//source/extensions/dynamic_modules:sdk/go/internal/scheduler/scheduler_test.go"],
+    embed = ["//source/extensions/dynamic_modules:go_sdk_internal_scheduler"],
+    tags = ["nocoverage"],
+)
+
+go_test(
+    name = "go_sdk_shared_test",
+    srcs = [
+        "//source/extensions/dynamic_modules:sdk/go/shared/headers_test.go",
+        "//source/extensions/dynamic_modules:sdk/go/shared/types_test.go",
+    ],
+    embed = ["//source/extensions/dynamic_modules:go_sdk_shared"],
+    tags = ["nocoverage"],
+)
+
 rust_test(
     name = "rust_sdk_test",
     crate = "//source/extensions/dynamic_modules/sdk/rust:envoy_proxy_dynamic_modules_rust_sdk_mock",
@@ -116,5 +175,8 @@ rust_doc_test(
 rust_clippy(
     name = "rust_sdk_clippy",
     tags = ["nocoverage"],
-    deps = ["//source/extensions/dynamic_modules/sdk/rust:envoy_proxy_dynamic_modules_rust_sdk"],
+    deps = [
+        "//source/extensions/dynamic_modules/sdk/rust:envoy_proxy_dynamic_modules_rust_sdk",
+        "//source/extensions/dynamic_modules/sdk/rust:rust_runtime",
+    ],
 )

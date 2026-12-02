@@ -9,6 +9,10 @@ namespace {
 
 const absl::string_view TAG_VALUE_REGEX = R"([^\.]+)";
 
+// Counters created by Grpc::GoogleAsyncClientImpl in the client scope.
+constexpr absl::string_view GOOGLE_GRPC_STAT_REGEX =
+    R"((?:google_grpc_client_creation|streams_(?:total|closed_[0-9]+)))";
+
 // To allow for more readable regular expressions to be declared below, and to
 // reduce duplication, define a few common pattern substitutions for regex
 // segments.
@@ -23,6 +27,10 @@ std::string expandRegex(const std::string& regex) {
               {"<TLS_VERSION>", R"(TLSv\d\.\d)"},
               // A generic name can contain any character except dots.
               {"<TAG_VALUE>", TAG_VALUE_REGEX},
+              {"<GOOGLE_GRPC_STAT>", GOOGLE_GRPC_STAT_REGEX},
+              // Both the resource and client names may contain ".grpc.". If a second delimiter
+              // could also introduce a client, the first alternative leaves the capture empty.
+              {"<RESOURCE_GRPC_CLIENT>", R"(.+?\.grpc\.(?:(?:.*\.)?grpc\..+\.|((.+)\.)))"},
               // Route names may contain dots and slashes in addition to
               // alphanumerics, underscores, and dashes.
               {"<ROUTE_CONFIG_NAME>", R"([\w-\./]+)"},
@@ -224,17 +232,26 @@ TagNameValues::TagNameValues() {
   // connection_limit.(<stat_prefix>.)*
   addTokenized(CONNECTION_LIMIT_PREFIX, "connection_limit.$.**");
 
-  // http.[<stat_prefix>.]rbac.[<optional stat_prefix>]policy.(<policy
+  // mirror.(<stat_prefix>.)rq_<stat>
+  // Note: <stat_prefix> can contain dots, so everything up to the final rq_ stat is extracted.
+  addRe2(MIRROR_PREFIX, R"(^mirror\.((.+)\.)rq_\w+$)", "mirror.");
+
+  // [http.|cluster.]<stat_prefix>.rbac.[<optional rules stat_prefix>.]policy.(<policy
   // name>.).(allowed|shadow_allowed|denied|shadow_denied)
   addRe2(
       RBAC_POLICY_NAME,
-      R"(^http\.<TAG_VALUE>\.rbac\.(?:<TAG_VALUE>\.)?policy\.((<TAG_VALUE>)\.)(allowed|shadow_allowed|denied|shadow_denied)$)");
+      R"(^(?:(?:http|cluster)\.)?<TAG_VALUE>\.rbac\.(?:<TAG_VALUE>\.)?policy\.((<TAG_VALUE>)\.)(allowed|shadow_allowed|denied|shadow_denied)$)");
 
   // (<stat_prefix>.).rbac.**
   addTokenized(RBAC_PREFIX, "$.rbac.**");
 
   // http.<stat_prefix>.rbac.(<rules_stat_prefix>.)* but excluding policy
   addRe2(RBAC_HTTP_PREFIX, R"(^http\.<TAG_VALUE>\.rbac\.((<TAG_VALUE>)\.).*?)", "", "policy");
+
+  // <stat_prefix>.rbac.(<rules_stat_prefix>.)* but excluding policy, for the RBAC network filter.
+  // The leading segment never matches "http." stats: the HTTP filter's prefix has a second
+  // segment ahead of "rbac".
+  addRe2(RBAC_RULES_PREFIX, R"(^<TAG_VALUE>\.rbac\.((<TAG_VALUE>)\.).*?)", "", "policy");
 
   // proxy_proto.(<stat_prefix>.)**
   addRe2(PROXY_PROTOCOL_PREFIX, R"(^proxy_proto\.((<TAG_VALUE>)\.).+$)", "", "versions");
@@ -248,6 +265,13 @@ TagNameValues::TagNameValues() {
 
   // grpc.(<stat_prefix>).**
   addTokenized(GOOGLE_GRPC_CLIENT_PREFIX, "grpc.$.**");
+  // Capture the full client prefix before the counter in a subscription scope.
+  addRe2(GOOGLE_GRPC_CLIENT_PREFIX, R"(^listener_manager\.lds\.grpc\.((.+)\.)<GOOGLE_GRPC_STAT>$)",
+         ".grpc.");
+  addRe2(GOOGLE_GRPC_CLIENT_PREFIX, R"(^sds\.<RESOURCE_GRPC_CLIENT><GOOGLE_GRPC_STAT>$)", ".grpc.");
+  addRe2(GOOGLE_GRPC_CLIENT_PREFIX,
+         R"(^extension_config_discovery\.<TAG_VALUE>\.<RESOURCE_GRPC_CLIENT><GOOGLE_GRPC_STAT>$)",
+         ".grpc.");
 
   // listener.[<address>.]ssl.certificate.(<cert_name>).<metric_name> or
   // cluster.[<cluster_name>.]ssl.certificate.(<cert_name>).<metric_name>

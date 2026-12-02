@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <memory>
 
 #include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
@@ -5,16 +6,26 @@
 #include "envoy/server/factory_context.h"
 #include "envoy/thread_local/thread_local.h"
 
+#include "source/common/api/os_sys_calls_impl.h"
+#include "source/common/buffer/buffer_impl.h"
+#include "source/common/http/header_map_impl.h"
+#include "source/common/network/connection_socket_impl.h"
+#include "source/common/network/io_socket_handle_impl.h"
+#include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/common/thread_local/thread_local_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+#include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_tunnel_initiator_extension.h"
 
 #include "test/common/formatter/command_extension.h"
 #include "test/mocks/access_log/mocks.h"
 #include "test/mocks/event/mocks.h"
+#include "test/mocks/http/mocks.h"
+#include "test/mocks/network/mocks.h"
+#include "test/mocks/server/admin_stream.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/instance.h"
 #include "test/mocks/stream_info/mocks.h"
@@ -23,6 +34,7 @@
 #include "test/test_common/environment.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/struct_matchers.h"
 #include "test/test_common/utility.h"
 
@@ -32,18 +44,73 @@
 using testing::_;
 using testing::Contains;
 using testing::HasSubstr;
-using testing::Invoke;
 using testing::IsSupersetOf;
 using testing::Key;
 using testing::NiceMock;
+using testing::Pair;
 using testing::Return;
 using testing::ReturnRef;
+using testing::SaveArg;
 using testing::UnorderedElementsAre;
 
 namespace Envoy {
 namespace Extensions {
 namespace Bootstrap {
 namespace ReverseConnection {
+
+// Reads the formatted handshake headers the extension publishes.
+class ReverseTunnelInitiatorExtensionPeer {
+public:
+  static HandshakeHeadersConstSharedPtr formattedHeaders(ReverseTunnelInitiatorExtension& ext) {
+    return ext.handshake_headers_->headers;
+  }
+};
+
+// Captures the handshake request an initiator handshake factory sends on a mock connection.
+class HandshakeRequestCapture : public InitiatorHandshakeCallbacks {
+public:
+  HandshakeRequestCapture() {
+    ON_CALL(connection_, dispatcher()).WillByDefault(ReturnRef(dispatcher_));
+    connection_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+        *Network::Utility::resolveUrl("tcp://10.0.0.5:9443"));
+    ON_CALL(connection_, write(_, _)).WillByDefault([this](Buffer::Instance& data, bool) -> void {
+      absl::StrAppend(&written_, data.toString());
+      data.drain(data.length());
+    });
+    ON_CALL(*host_, cluster()).WillByDefault(ReturnRef(*cluster_info_));
+  }
+
+  // Starts one handshake from the factory and returns the request bytes it wrote.
+  std::string send(const InitiatorHandshakeConfigurator& configurator) {
+    written_.clear();
+    auto handshake = configurator.createHandshake(*this);
+    EXPECT_TRUE(handshake->start(std::nullopt).ok());
+    handshake->cancel();
+    return written_;
+  }
+
+  // InitiatorHandshakeCallbacks
+  Network::ClientConnection& connection() override { return connection_; }
+  Upstream::HostDescriptionConstSharedPtr host() override { return host_; }
+  const std::string& clusterName() override { return cluster_name_; }
+  const std::string& srcTenantId() override { return tenant_id_; }
+  const std::string& srcClusterId() override { return cluster_id_; }
+  const std::string& srcNodeId() override { return node_id_; }
+  void onHandshakeDone(HandshakeOutcome, std::optional<std::chrono::milliseconds>) override {}
+
+private:
+  NiceMock<Event::MockDispatcher> dispatcher_{"worker_0"};
+  NiceMock<Network::MockClientConnection> connection_;
+  std::shared_ptr<NiceMock<Upstream::MockClusterInfo>> cluster_info_{
+      std::make_shared<NiceMock<Upstream::MockClusterInfo>>()};
+  std::shared_ptr<NiceMock<Upstream::MockHostDescription>> host_{
+      std::make_shared<NiceMock<Upstream::MockHostDescription>>()};
+  std::string cluster_name_{"remote-cluster"};
+  std::string tenant_id_{"test-tenant"};
+  std::string cluster_id_{"test-cluster"};
+  std::string node_id_{"test-node"};
+  std::string written_;
+};
 
 class ReverseTunnelInitiatorExtensionTest : public testing::Test {
 protected:
@@ -108,6 +175,29 @@ protected:
     extension_->access_logs_.push_back(std::move(log));
   }
 
+  static os_fd_t createTestSocket() {
+    const os_fd_t fd =
+        Api::OsSysCallsSingleton::get().socket(AF_INET, SOCK_STREAM, 0).return_value_;
+    EXPECT_TRUE(SOCKET_VALID(fd));
+    return fd;
+  }
+
+  std::unique_ptr<ReverseConnectionIOHandle>
+  createTestIOHandle(const ReverseConnectionSocketConfig& config) {
+    return std::make_unique<ReverseConnectionIOHandle>(createTestSocket(), config, cluster_manager_,
+                                                       extension_.get(), *stats_scope_);
+  }
+
+  // Mirrors ReverseConnectionIOHandle::accept(): the tunnel handle registers itself with the
+  // worker registry on construction and unregisters on destruction.
+  static std::unique_ptr<DownstreamReverseConnectionIOHandle>
+  createTunnelHandle(ReverseConnectionIOHandle& parent, const std::string& key) {
+    auto socket = std::make_unique<Network::ConnectionSocketImpl>(
+        std::make_unique<Network::IoSocketHandleImpl>(createTestSocket()), nullptr, nullptr);
+    return std::make_unique<DownstreamReverseConnectionIOHandle>(std::move(socket), &parent, key,
+                                                                 /*connection_id=*/1);
+  }
+
   void TearDown() override {
     tls_slot_.reset();
     thread_local_registry_.reset();
@@ -153,8 +243,12 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, InitializeWithCustomStatPrefix) {
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeRequestPathDefaults) {
-  EXPECT_EQ(extension_->handshakeRequestPath(),
-            ReverseConnectionUtility::DEFAULT_REVERSE_TUNNEL_REQUEST_PATH);
+  HandshakeRequestCapture capture;
+  const std::string request = capture.send(*extension_->handshakeConfigurator());
+  EXPECT_THAT(request, HasSubstr(absl::StrCat(
+                           "GET ", ReverseConnectionUtility::DEFAULT_REVERSE_TUNNEL_REQUEST_PATH,
+                           " HTTP/1.1\r\n")));
+  EXPECT_THAT(request, testing::Not(HasSubstr("upgrade:")));
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeRequestPathOverride) {
@@ -162,7 +256,20 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeRequestPathOverride) {
   custom_config.mutable_http_handshake()->set_request_path("/custom/handshake");
   auto custom_extension =
       std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
-  EXPECT_EQ(custom_extension->handshakeRequestPath(), "/custom/handshake");
+  HandshakeRequestCapture capture;
+  EXPECT_THAT(capture.send(*custom_extension->handshakeConfigurator()),
+              HasSubstr("GET /custom/handshake HTTP/1.1\r\n"));
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeUsesHttpUpgrade) {
+  auto custom_config = config_;
+  custom_config.mutable_http_handshake()->set_use_http_upgrade(true);
+  auto custom_extension =
+      std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
+  HandshakeRequestCapture capture;
+  const std::string request = capture.send(*custom_extension->handshakeConfigurator());
+  EXPECT_THAT(request, HasSubstr("connection: upgrade\r\n"));
+  EXPECT_THAT(request, HasSubstr("upgrade: reverse-tunnel\r\n"));
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, MaxReconnectBackoffDefaults) {
@@ -199,8 +306,10 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, MaintainIntervalOverride) {
   EXPECT_EQ(custom_extension->maintainIntervalMs(), 5000);
 }
 
-TEST_F(ReverseTunnelInitiatorExtensionTest, AdditionalHeadersDefaults) {
-  EXPECT_TRUE(extension_->handshakeAdditionalHeaders().empty());
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelSetupTimeHistogramName) {
+  auto custom_extension = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
+  EXPECT_EQ(custom_extension->tunnel_setup_time_.name(),
+            "test_scope.reverse_connections.tunnel_setup_time");
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, AdditionalHeadersOverride) {
@@ -215,16 +324,10 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, AdditionalHeadersOverride) {
   // hdr2 defaults to APPEND_IF_EXISTS_OR_ADD (proto default = 0).
   auto custom_extension =
       std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
-  const auto& headers = custom_extension->handshakeAdditionalHeaders();
-  ASSERT_EQ(headers.size(), 2);
-  EXPECT_EQ(headers[0].header().key(), "x-custom-auth");
-  EXPECT_EQ(headers[0].header().value(), "token123");
-  EXPECT_EQ(headers[0].append_action(),
-            envoy::config::core::v3::HeaderValueOption::OVERWRITE_IF_EXISTS_OR_ADD);
-  EXPECT_EQ(headers[1].header().key(), "x-request-id");
-  EXPECT_EQ(headers[1].header().value(), "abc-def");
-  EXPECT_EQ(headers[1].append_action(),
-            envoy::config::core::v3::HeaderValueOption::APPEND_IF_EXISTS_OR_ADD);
+  HandshakeRequestCapture capture;
+  const std::string request = capture.send(*custom_extension->handshakeConfigurator());
+  EXPECT_THAT(request, HasSubstr("x-custom-auth: token123\r\n"));
+  EXPECT_THAT(request, HasSubstr("x-request-id: abc-def\r\n"));
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeHeaderFormatters) {
@@ -241,17 +344,13 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeHeaderFormatters) {
 
   auto custom_extension =
       std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
-  // The handshake formatters are built in onServerInitialized(), so they are absent until it runs.
-  EXPECT_EQ(custom_extension->handshakeHeaders(), nullptr);
+  // The handshake formatters are built in onServerInitialized(); until then the literal is sent.
+  HandshakeRequestCapture capture;
+  EXPECT_THAT(capture.send(*custom_extension->handshakeConfigurator()),
+              HasSubstr("authorization: Bearer %COMMAND_EXTENSION()%\r\n"));
   custom_extension->onServerInitialized(server_);
-  const auto& handshake_headers = custom_extension->handshakeHeaders();
-  ASSERT_NE(handshake_headers, nullptr);
-  ASSERT_EQ(handshake_headers->size(), 1);
-  EXPECT_EQ((*handshake_headers)[0].key.get(), "authorization");
-
-  NiceMock<StreamInfo::MockStreamInfo> stream_info;
-  EXPECT_EQ((*handshake_headers)[0].value_formatter->format({}, stream_info),
-            "Bearer TestFormatter");
+  EXPECT_THAT(capture.send(*custom_extension->handshakeConfigurator()),
+              HasSubstr("authorization: Bearer TestFormatter\r\n"));
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeUnknownFormatterThrows) {
@@ -275,9 +374,10 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, HandshakeHeadersLiteralWithoutFormat
 
   auto custom_extension =
       std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config);
-  EXPECT_EQ(custom_extension->handshakeHeaders(), nullptr);
-  ASSERT_EQ(custom_extension->handshakeAdditionalHeaders().size(), 1);
-  EXPECT_EQ(custom_extension->handshakeAdditionalHeaders()[0].header().value(), "100% literal");
+  custom_extension->onServerInitialized(server_);
+  HandshakeRequestCapture capture;
+  EXPECT_THAT(capture.send(*custom_extension->handshakeConfigurator()),
+              HasSubstr("x-literal: 100% literal\r\n"));
 }
 
 TEST_F(ReverseTunnelInitiatorExtensionTest, OnServerInitialized) {
@@ -793,24 +893,24 @@ TEST_F(ConfigValidationTest, ValidConfiguration) {
   // Test that valid configuration gets accepted.
   ReverseTunnelInitiator initiator(context_);
 
-  // Should not throw when creating bootstrap extension.
-  EXPECT_NO_THROW(initiator.createBootstrapExtension(config_, context_));
+  // Should succeed when creating bootstrap extension.
+  ASSERT_OK(initiator.createBootstrapExtension(config_, context_));
 }
 
 TEST_F(ConfigValidationTest, EmptyConfiguration) {
   // Test that empty configuration still works.
   ReverseTunnelInitiator initiator(context_);
 
-  // Should not throw with empty config.
-  EXPECT_NO_THROW(initiator.createBootstrapExtension(config_, context_));
+  // Should succeed with empty config.
+  ASSERT_OK(initiator.createBootstrapExtension(config_, context_));
 }
 
 TEST_F(ConfigValidationTest, EmptyStatPrefix) {
   // Test that empty stat_prefix still works with default.
   ReverseTunnelInitiator initiator(context_);
 
-  // Should not throw and should use default prefix.
-  EXPECT_NO_THROW(initiator.createBootstrapExtension(config_, context_));
+  // Should succeed and should use default prefix.
+  ASSERT_OK(initiator.createBootstrapExtension(config_, context_));
 }
 
 // Access log tests.
@@ -836,7 +936,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogCallsLoggers) {
 
   // Expect log() to be called once.
   EXPECT_CALL(*mock_log, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         // Verify metadata was populated correctly.
         const auto& metadata =
             stream_info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
@@ -850,7 +950,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogCallsLoggers) {
                 IsStructString("connection_key", "conn-123"),
                 IsStructString("worker_id", "worker_1"), IsStructString("connection_id", "555"),
                 IsStructString("error", "")));
-      }));
+      });
 
   extension_->emitAccessLog(time_system, "handshake_success", "node1", "cluster1", "tenant1",
                             "my_upstream", "10.0.0.1:443", "conn-123", "worker_1", "555", "");
@@ -865,13 +965,13 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogWithError) {
 
   // Expect log() to be called with error metadata.
   EXPECT_CALL(*mock_log, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         const auto& metadata =
             stream_info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
         EXPECT_THAT(metadata.fields(),
                     IsSupersetOf(StructMatchers(IsStructString("event", "handshake_failure"),
                                                 IsStructString("error", "connection refused"))));
-      }));
+      });
 
   extension_->emitAccessLog(time_system, "handshake_failure", "node1", "cluster1", "tenant1",
                             "my_upstream", "10.0.0.1:443", "conn-456", "worker_1", "456",
@@ -902,7 +1002,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogConnectionClosedFullMet
   Event::SimulatedTimeSystem time_system;
 
   EXPECT_CALL(*mock_log, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         const auto& metadata =
             stream_info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
         EXPECT_THAT(metadata.fields(),
@@ -916,7 +1016,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogConnectionClosedFullMet
                                          IsStructString("worker_id", "worker_3"),
                                          IsStructString("connection_id", "1001"),
                                          IsStructString("error", "")));
-      }));
+      });
 
   extension_->emitAccessLog(time_system, "connection_closed", "node-abc", "cluster-xyz",
                             "tenant-123", "us-west-cluster", "192.168.1.100:8443", "conn-close-001",
@@ -930,7 +1030,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogWithEmptyOptionalFields
   Event::SimulatedTimeSystem time_system;
 
   EXPECT_CALL(*mock_log, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         const auto& metadata =
             stream_info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
         EXPECT_THAT(
@@ -943,7 +1043,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogWithEmptyOptionalFields
                                  IsStructString("upstream_cluster", "my_upstream"),
                                  IsStructString("host_address", "10.0.0.1:443"),
                                  IsStructString("connection_key", "conn-empty")));
-      }));
+      });
 
   extension_->emitAccessLog(time_system, "handshake_success", "node1", "cluster1", "",
                             "my_upstream", "10.0.0.1:443", "conn-empty", "", "", "");
@@ -956,10 +1056,10 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogVerifiesMetadataNamespa
   Event::SimulatedTimeSystem time_system;
 
   EXPECT_CALL(*mock_log, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         const auto& filter_metadata = stream_info.dynamicMetadata().filter_metadata();
         EXPECT_THAT(filter_metadata, UnorderedElementsAre(Key("envoy.reverse_tunnel.initiator")));
-      }));
+      });
 
   extension_->emitAccessLog(time_system, "handshake_success", "n", "c", "t", "u", "h", "k", "w",
                             "1", "");
@@ -972,14 +1072,277 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, EmitAccessLogErrorFieldAlwaysPresent
   Event::SimulatedTimeSystem time_system;
 
   EXPECT_CALL(*mock_log, log(_, _))
-      .WillOnce(Invoke([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+      .WillOnce([](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
         const auto& metadata =
             stream_info.dynamicMetadata().filter_metadata().at("envoy.reverse_tunnel.initiator");
         EXPECT_THAT(metadata.fields(), Contains(IsStructString("error", "")));
-      }));
+      });
 
   extension_->emitAccessLog(time_system, "handshake_success", "node1", "cluster1", "tenant1",
                             "upstream", "10.0.0.1:443", "conn-1", "worker_0", "1", "");
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, IndexParsesWorkerDispatcherName) {
+  Stats::IsolatedStoreImpl store;
+  auto scope = store.createScope("idx.");
+  NiceMock<Event::MockDispatcher> worker0{"worker_0"};
+  NiceMock<Event::MockDispatcher> worker1{"worker_1"};
+  NiceMock<Event::MockDispatcher> worker42{"worker_42"};
+  NiceMock<Event::MockDispatcher> main{"main_thread"};
+  NiceMock<Event::MockDispatcher> non_numeric{"worker_abc"};
+  NiceMock<Event::MockDispatcher> empty_suffix{"worker_"};
+  NiceMock<Event::MockDispatcher> not_prefixed{"notworker_0"};
+
+  auto expect_index = [](std::optional<size_t> got, size_t want) {
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(*got, want);
+  };
+
+  expect_index(DownstreamSocketThreadLocal(worker0, *scope).index(), 0);
+  expect_index(DownstreamSocketThreadLocal(worker1, *scope).index(), 1);
+  expect_index(DownstreamSocketThreadLocal(worker42, *scope).index(), 42);
+
+  EXPECT_EQ(DownstreamSocketThreadLocal(main, *scope).index(), std::nullopt);
+  EXPECT_EQ(DownstreamSocketThreadLocal(non_numeric, *scope).index(), std::nullopt);
+  EXPECT_EQ(DownstreamSocketThreadLocal(empty_suffix, *scope).index(), std::nullopt);
+  EXPECT_EQ(DownstreamSocketThreadLocal(not_prefixed, *scope).index(), std::nullopt);
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsCountsTunnelHandles) {
+  setupThreadLocalSlot();
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config_a;
+  config_a.src_cluster_id = "cluster-a";
+  config_a.src_node_id = "node-a";
+  auto parent_a = createTestIOHandle(config_a);
+
+  ReverseConnectionSocketConfig config_b;
+  config_b.src_cluster_id = "cluster-b";
+  config_b.src_node_id = "node-b";
+  config_b.src_tenant_id = "tenant-b";
+  auto parent_b = createTestIOHandle(config_b);
+
+  // A listener handle with no accepted tunnels is not reported.
+  absl::flat_hash_map<std::string, size_t> empty;
+  registry->activeTunnels(empty);
+  EXPECT_TRUE(empty.empty());
+
+  auto tunnel_a1 = createTunnelHandle(*parent_a, "a1");
+  auto tunnel_a2 = createTunnelHandle(*parent_a, "a2");
+  auto tunnel_b1 = createTunnelHandle(*parent_b, "b1");
+
+  absl::flat_hash_map<std::string, size_t> map;
+  registry->activeTunnels(map);
+  EXPECT_THAT(map, UnorderedElementsAre(Pair("node-a:cluster-a:", 2),
+                                        Pair("node-b:cluster-b:tenant-b", 1)));
+
+  tunnel_a1.reset();
+  tunnel_b1.reset();
+  absl::flat_hash_map<std::string, size_t> after_close;
+  registry->activeTunnels(after_close);
+  EXPECT_THAT(after_close, UnorderedElementsAre(Pair("node-a:cluster-a:", 1)));
+}
+
+// Stopping the listener resets its file events, but accepted tunnels stay open and must still be
+// reported until they close.
+TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSurviveListenerResetFileEvents) {
+  setupThreadLocalSlot();
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-a";
+  config.src_node_id = "node-a";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "a1");
+
+  parent->resetFileEvents();
+
+  absl::flat_hash_map<std::string, size_t> map;
+  registry->activeTunnels(map);
+  EXPECT_THAT(map, UnorderedElementsAre(Pair("node-a:cluster-a:", 1)));
+
+  tunnel.reset();
+  absl::flat_hash_map<std::string, size_t> after_close;
+  registry->activeTunnels(after_close);
+  EXPECT_TRUE(after_close.empty());
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsNonWorkerAndUninitializedSlots) {
+  setupThreadLocalSlot();
+  const size_t slot_index = thread_local_.data_.size() - 1;
+
+  absl::InlinedVector<absl::flat_hash_map<std::string, size_t>, 3> active_tunnels(1);
+  bool callback_ran = false;
+  auto callback = [&callback_ran] { callback_ran = true; };
+
+  NiceMock<Event::MockDispatcher> main_dispatcher{"main_thread"};
+  thread_local_.data_[slot_index] =
+      std::make_shared<DownstreamSocketThreadLocal>(main_dispatcher, *stats_scope_);
+  extension_->activeTunnels(callback, active_tunnels);
+  EXPECT_TRUE(callback_ran);
+  EXPECT_TRUE(active_tunnels[0].empty());
+
+  callback_ran = false;
+  thread_local_.data_[slot_index].reset();
+  extension_->activeTunnels(callback, active_tunnels);
+  EXPECT_TRUE(callback_ran);
+  EXPECT_TRUE(active_tunnels[0].empty());
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, ResultsReadyMergesAndStreamsPerWorkerMaps) {
+  NiceMock<Server::MockAdminStream> admin_stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  ON_CALL(admin_stream, getDecoderFilterCallbacks()).WillByDefault(ReturnRef(decoder_callbacks));
+
+  auto attached = std::make_shared<AttachedTunnelsRequest>(&admin_stream, 2);
+  attached->active_tunnels[0]["node:cluster:"] = 2;
+  attached->active_tunnels[0]["node:cluster:tenant"] = 1;
+  attached->active_tunnels[1]["node:cluster:"] = 3;
+  attached->active_tunnels[1]["other:cluster2:"] = 5;
+
+  std::string streamed;
+  EXPECT_CALL(decoder_callbacks, encodeData(_, true))
+      .WillOnce(Invoke([&streamed](Buffer::Instance& data, bool) { streamed = data.toString(); }));
+
+  attached->resultsReady();
+
+  EXPECT_THAT(streamed, HasSubstr("node:cluster:: 5"));
+  EXPECT_THAT(streamed, HasSubstr("node:cluster:tenant: 1"));
+  EXPECT_THAT(streamed, HasSubstr("other:cluster2:: 5"));
+  EXPECT_EQ(std::count(streamed.begin(), streamed.end(), '\n'), 3);
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, ResultsReadyStreamsEmptyBodyWhenNoTunnels) {
+  NiceMock<Server::MockAdminStream> admin_stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  ON_CALL(admin_stream, getDecoderFilterCallbacks()).WillByDefault(ReturnRef(decoder_callbacks));
+
+  auto attached = std::make_shared<AttachedTunnelsRequest>(&admin_stream, 1);
+
+  Buffer::OwnedImpl captured;
+  EXPECT_CALL(decoder_callbacks, encodeData(_, true))
+      .WillOnce(Invoke([&captured](Buffer::Instance& data, bool) { captured.move(data); }));
+
+  attached->resultsReady();
+  EXPECT_EQ(captured.length(), 0);
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, ResultsReadyNoOpsWhenStreamDestroyed) {
+  NiceMock<Server::MockAdminStream> admin_stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  ON_CALL(admin_stream, getDecoderFilterCallbacks()).WillByDefault(ReturnRef(decoder_callbacks));
+
+  auto attached = std::make_shared<AttachedTunnelsRequest>(&admin_stream, 1);
+  attached->active_tunnels[0]["node:cluster:"] = 7;
+  attached->admin_stream = nullptr;
+
+  EXPECT_CALL(decoder_callbacks, encodeData(_, _)).Times(0);
+  attached->resultsReady();
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelsHandlerGathersAndStreamsResult) {
+  setupThreadLocalSlot();
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-a";
+  config.src_node_id = "node-a";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "a1");
+
+  NiceMock<Server::MockAdminStream> admin_stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  ON_CALL(admin_stream, getDecoderFilterCallbacks()).WillByDefault(ReturnRef(decoder_callbacks));
+
+  EXPECT_CALL(admin_stream, setEndStreamOnComplete(false));
+  std::function<void()> destroy_cb;
+  EXPECT_CALL(admin_stream, addOnDestroyCallback(_)).WillOnce(SaveArg<0>(&destroy_cb));
+
+  std::string streamed;
+  EXPECT_CALL(decoder_callbacks, encodeData(_, true))
+      .WillOnce(Invoke([&streamed](Buffer::Instance& data, bool) { streamed = data.toString(); }));
+
+  EXPECT_CALL(thread_local_, runOnAllThreads(_, _))
+      .WillOnce(Invoke(&thread_local_, &ThreadLocal::MockInstance::runOnAllThreads2));
+
+  Http::TestResponseHeaderMapImpl headers;
+  Buffer::OwnedImpl response;
+  EXPECT_EQ(extension_->tunnelsHandler(headers, response, admin_stream), Http::Code::OK);
+  EXPECT_TRUE(response.toString().empty());
+  EXPECT_EQ(headers.getContentTypeValue(), "text/plain");
+
+  EXPECT_EQ(streamed, "node-a:cluster-a:: 1\n");
+
+  ASSERT_NE(destroy_cb, nullptr);
+  destroy_cb();
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelsHandlerSkipsWriteOnClientDisconnect) {
+  setupThreadLocalSlot();
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-a";
+  config.src_node_id = "node-a";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "a1");
+
+  NiceMock<Server::MockAdminStream> admin_stream;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  ON_CALL(admin_stream, getDecoderFilterCallbacks()).WillByDefault(ReturnRef(decoder_callbacks));
+
+  EXPECT_CALL(admin_stream, setEndStreamOnComplete(false));
+  std::function<void()> destroy_cb;
+  EXPECT_CALL(admin_stream, addOnDestroyCallback(_)).WillOnce(SaveArg<0>(&destroy_cb));
+
+  EXPECT_CALL(decoder_callbacks, encodeData(_, _)).Times(0);
+  EXPECT_CALL(thread_local_, runOnAllThreads(_, _))
+      .WillOnce(
+          Invoke([&destroy_cb](std::function<void()> worker_cb, std::function<void()> complete_cb) {
+            worker_cb();
+            destroy_cb();
+            complete_cb();
+          }));
+
+  Http::TestResponseHeaderMapImpl headers;
+  Buffer::OwnedImpl response;
+  EXPECT_EQ(extension_->tunnelsHandler(headers, response, admin_stream), Http::Code::OK);
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelsHandlerRejectsZeroConcurrency) {
+  context_.options_.concurrency_ = 0;
+
+  NiceMock<Server::MockAdminStream> admin_stream;
+  EXPECT_CALL(admin_stream, setEndStreamOnComplete(_)).Times(0);
+  EXPECT_CALL(admin_stream, addOnDestroyCallback(_)).Times(0);
+
+  Http::TestResponseHeaderMapImpl headers;
+  Buffer::OwnedImpl response;
+  EXPECT_EQ(extension_->tunnelsHandler(headers, response, admin_stream),
+            Http::Code::ServiceUnavailable);
+  EXPECT_THAT(response.toString(), HasSubstr("concurrency is zero"));
+}
+
+TEST_F(ReverseTunnelInitiatorExtensionTest, OnServerInitializedRegistersTunnelsHandler) {
+  ON_CALL(server_, admin()).WillByDefault(Return(OptRef<Server::Admin>{server_.admin_}));
+
+  Server::Admin::HandlerCb captured;
+  EXPECT_CALL(server_.admin_, addHandler("/reverse_tunnel/tunnels", _, _, true, false, _))
+      .WillOnce([&captured](const std::string&, const std::string&, Server::Admin::HandlerCb cb,
+                            bool, bool, const Server::Admin::ParamDescriptorVec&) {
+        captured = std::move(cb);
+        return true;
+      });
+
+  extension_->onServerInitialized(server_);
+  ASSERT_NE(captured, nullptr);
+
+  NiceMock<Server::MockAdminStream> admin_stream;
+  Http::TestResponseHeaderMapImpl headers;
+  Buffer::OwnedImpl response;
+  context_.options_.concurrency_ = 0;
+  EXPECT_EQ(captured(headers, response, admin_stream), Http::Code::ServiceUnavailable);
 }
 
 // Verifies that a provider-backed handshake formatter (%FILE_CONTENT%) resolves to the file
@@ -1038,12 +1401,15 @@ TEST(ReverseTunnelInitiatorExtensionFileContentTest, FileContentResolvesOnWorker
   // Build the handshake formatters now that the worker is registered. This creates the
   // file_content provider's ThreadLocal slot and propagates its content to the worker thread.
   extension->onServerInitialized(server);
-  ASSERT_NE(extension->handshakeHeaders(), nullptr);
-  ASSERT_EQ(extension->handshakeHeaders()->size(), 1);
   main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
 
-  // Evaluate the handshake header value on the real worker OS thread, exactly like
-  // RCConnectionWrapper::connect() does on the worker dispatcher.
+  const HandshakeHeadersConstSharedPtr formatted =
+      ReverseTunnelInitiatorExtensionPeer::formattedHeaders(*extension);
+  ASSERT_NE(formatted, nullptr);
+  ASSERT_EQ(formatted->size(), 1);
+
+  // Evaluate the handshake header value on the real worker OS thread, exactly like the HTTP/1
+  // handshake does on the worker dispatcher.
   std::string worker_value;
   Thread::ThreadPtr worker_thread = api->threadFactory().createThread([&]() {
     // Drain the dispatcher so the queued thread registration and slot set() posts are applied to
@@ -1051,7 +1417,7 @@ TEST(ReverseTunnelInitiatorExtensionFileContentTest, FileContentResolvesOnWorker
     worker_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
     StreamInfo::StreamInfoImpl stream_info(api->timeSource(), nullptr,
                                            StreamInfo::FilterState::LifeSpan::Connection);
-    worker_value = extension->handshakeHeaders()->at(0).value_formatter->format({}, stream_info);
+    worker_value = formatted->at(0).value_formatter->format({}, stream_info);
   });
   worker_thread->join();
 

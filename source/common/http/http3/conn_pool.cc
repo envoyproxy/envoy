@@ -95,15 +95,27 @@ ActiveClient::ActiveClient(Envoy::Http::HttpConnPoolImplBase& parent,
 void ActiveClient::onMaxStreamsChanged(uint32_t num_streams) {
   updateCapacity(num_streams);
   if (state() == ActiveClient::State::Busy && currentUnusedCapacity() != 0) {
-    ENVOY_BUG(hasHandshakeCompleted(), "Received MAX_STREAM frame before handshake completed.");
-    parent_.transitionActiveClientState(*this, ActiveClient::State::Ready);
-    // If there's waiting streams, make sure the pool will now serve them.
-    parent_.onUpstreamReady();
+    if (!hasHandshakeCompleted()) {
+      // Handshake transport parameters increased stream capacity in FinishHandshake() before
+      // OnTlsHandshakeComplete() raises Connected. Move out of Busy so Connected transitions
+      // the client to Ready and dispatches pending streams via onUpstreamReady(), and suppress
+      // early-data dispatch on the follow-up onMaxStreamsChanged() in OnTlsHandshakeComplete().
+      early_data_capacity_initialized_ = true;
+      parent_.transitionActiveClientState(*this, ActiveClient::State::ReadyForEarlyData);
+    } else {
+      parent_.transitionActiveClientState(*this, ActiveClient::State::Ready);
+      // If there's waiting streams, make sure the pool will now serve them.
+      parent_.onUpstreamReady();
+    }
   } else if (state() == ActiveClient::State::ReadyForEarlyData) {
+    const bool should_dispatch_early_data = !early_data_capacity_initialized_;
+    early_data_capacity_initialized_ = true;
     if (currentUnusedCapacity() == 0) {
-      // With HTTP/3 this can only happen during a rejected 0-RTT handshake.
+      // With HTTP/3 this happens on a rejected 0-RTT handshake, or on a stream limit of zero
+      // resumed from cached transport parameters.
       parent_.transitionActiveClientState(*this, ActiveClient::State::Busy);
-    } else if (Runtime::runtimeFeatureEnabled(
+    } else if (should_dispatch_early_data &&
+               Runtime::runtimeFeatureEnabled(
                    "envoy.reloadable_features.fix_http3_early_data_timing")) {
       parent_.onUpstreamReadyForEarlyData(*this);
     }
@@ -124,17 +136,19 @@ Http3ConnPoolImpl::Http3ConnPoolImpl(
     const Network::TransportSocketOptionsConstSharedPtr& transport_socket_options,
     Random::RandomGenerator& random_generator, Upstream::ClusterConnectivityState& state,
     CreateClientFn client_fn, CreateCodecFn codec_fn, std::vector<Http::Protocol> protocol,
-    OptRef<PoolConnectResultCallback> connect_callback, Http::PersistentQuicInfo& quic_info,
+    OptRef<PoolConnectResultCallback> connect_callback, Http::PersistentQuicInfoPtr quic_info,
     OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry,
     Server::OverloadManager& overload_manager, bool attempt_happy_eyeballs)
     : FixedHttpConnPoolImpl(host, priority, dispatcher, options, transport_socket_options,
                             random_generator, state, client_fn, codec_fn, protocol,
                             overload_manager, {}, nullptr),
-      quic_info_(dynamic_cast<Quic::PersistentQuicInfoImpl&>(quic_info)),
+      quic_info_(std::dynamic_pointer_cast<Quic::PersistentQuicInfoImpl>(std::move(quic_info))),
       server_id_(effectiveSni(transport_socket_options, *host),
                  static_cast<uint16_t>(host_->address()->ip()->port())),
       connect_callback_(connect_callback), attempt_happy_eyeballs_(attempt_happy_eyeballs),
-      network_observer_registry_(network_observer_registry) {}
+      network_observer_registry_(network_observer_registry) {
+  ASSERT(quic_info_ != nullptr);
+}
 
 void Http3ConnPoolImpl::onConnected(Envoy::ConnectionPool::ActiveClient&) {
   if (connect_callback_ != std::nullopt) {
@@ -170,7 +184,7 @@ Http3ConnPoolImpl::createClientConnection(Quic::QuicStatNames& quic_stat_names,
       address, socketOptions(), makeOptRefFromPtr(transport_options.get()));
 
   return Quic::createQuicNetworkConnection(
-      quic_info_, std::move(crypto_config), server_id_, dispatcher(), address,
+      *quic_info_, std::move(crypto_config), server_id_, dispatcher(), address,
       upstream_local_address.address_, quic_stat_names, rtt_cache, scope,
       upstream_local_address.socket_options_, transport_options, connection_id_generator_,
       host_->transportSocketFactory(), network_observer_registry_.ptr());
@@ -184,7 +198,7 @@ allocateConnPool(Event::Dispatcher& dispatcher, Random::RandomGenerator& random_
                  Upstream::ClusterConnectivityState& state, Quic::QuicStatNames& quic_stat_names,
                  OptRef<Http::HttpServerPropertiesCache> rtt_cache, Stats::Scope& scope,
                  OptRef<PoolConnectResultCallback> connect_callback,
-                 Http::PersistentQuicInfo& quic_info,
+                 Http::PersistentQuicInfoPtr quic_info,
                  OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry,
                  Server::OverloadManager& overload_manager, bool attempt_happy_eyeballs) {
   return std::make_unique<Http3ConnPoolImpl>(
@@ -226,7 +240,7 @@ allocateConnPool(Event::Dispatcher& dispatcher, Random::RandomGenerator& random_
             auto_connect);
         return codec;
       },
-      std::vector<Protocol>{Protocol::Http3}, connect_callback, quic_info,
+      std::vector<Protocol>{Protocol::Http3}, connect_callback, std::move(quic_info),
       network_observer_registry, overload_manager, attempt_happy_eyeballs);
 }
 

@@ -48,9 +48,6 @@ public:
 };
 
 bool isProxying(StreamInfo::StreamInfo* stream_info) {
-  // Should not hit this call unless the flag is enabled.
-  ASSERT(Runtime::runtimeFeatureEnabled(
-      "envoy.reloadable_features.skip_dns_lookup_for_proxied_requests"));
   return stream_info && stream_info->filterState() &&
          stream_info->filterState()->hasData<Network::Http11ProxyInfoFilterState>(
              Network::Http11ProxyInfoFilterState::key());
@@ -75,6 +72,8 @@ Cluster::Cluster(
       main_thread_dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
       orig_cluster_config_(cluster),
       allow_coalesced_connections_(config.allow_coalesced_connections()),
+      skip_draining_on_resolution_(
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, skip_draining_on_resolution, true)),
       time_source_(context.serverFactoryContext().timeSource()),
       cm_(context.serverFactoryContext().clusterManager()),
       max_sub_clusters_(
@@ -287,8 +286,7 @@ absl::Status Cluster::addOrUpdateHost(
     const auto host_map_it = host_map_.find(host);
     if (host_map_it != host_map_.end()) {
       ASSERT(host_info == host_map_it->second.shared_host_info_);
-      if (!Runtime::runtimeFeatureEnabled(
-              "envoy.reloadable_features.dfp_cluster_replace_host_on_address_change")) {
+      if (skip_draining_on_resolution_) {
         // If we only have an address change, we can do that swap inline without any other updates.
         // The appropriate R/W locking is in place to allow this. The details of this locking are:
         //  - Hosts are not thread local, they are global.
@@ -348,9 +346,58 @@ absl::Status Cluster::onDnsHostAddOrUpdate(
   Upstream::HostVector hosts_removed;
   RETURN_IF_NOT_OK(addOrUpdateHost(host, host_info, hosts_added, hosts_removed));
   if (!hosts_added.empty() || !hosts_removed.empty()) {
-    updatePriorityState(hosts_added, hosts_removed);
+    if (coalesceHostUpdates()) {
+      queueHostUpdate(hosts_added, hosts_removed);
+    } else {
+      updatePriorityState(hosts_added, hosts_removed);
+    }
   }
   return absl::OkStatus();
+}
+
+bool Cluster::coalesceHostUpdates() {
+  // Outlier detection and health checking attach per-host state from the member update callback,
+  // which has to run before the DNS cache wakes the requests waiting on the host. Publishing
+  // immediately also keeps them from seeing a host removed that was never published to them, and
+  // the health checker does not check the session it looks up for a removed host.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.dfp_cluster_coalesce_host_updates") &&
+      outlierDetector() == nullptr && healthChecker() == nullptr) {
+    if (host_update_flush_ == nullptr) {
+      host_update_flush_ =
+          main_thread_dispatcher_.createSchedulableCallback([this]() { flushHostUpdates(); });
+    }
+    return true;
+  }
+  // Keep queueing until the scheduled flush runs, so every publish carries its exact delta.
+  return host_update_flush_ != nullptr && host_update_flush_->enabled();
+}
+
+void Cluster::queueHostUpdate(const Upstream::HostVector& hosts_added,
+                              const Upstream::HostVector& hosts_removed) {
+  ASSERT(main_thread_dispatcher_.isThreadSafe());
+  pending_hosts_added_.insert(hosts_added.begin(), hosts_added.end());
+  for (const auto& host : hosts_removed) {
+    // A host added and removed before the next publish is not added, but is still published as
+    // removed: workers may have opened connection pools to it through the host map.
+    pending_hosts_added_.erase(host);
+    pending_hosts_removed_.push_back(host);
+  }
+  if (!host_update_flush_->enabled()) {
+    host_update_flush_->scheduleCallbackNextIteration();
+  }
+}
+
+void Cluster::flushHostUpdates() {
+  Upstream::HostVector added(pending_hosts_added_.begin(), pending_hosts_added_.end());
+  Upstream::HostVector removed = std::move(pending_hosts_removed_);
+  pending_hosts_added_.clear();
+  pending_hosts_removed_.clear();
+  if (!added.empty() || !removed.empty()) {
+    // updatePriorityState rebuilds the full host set from host_map_, so one call publishes every
+    // change queued since the last pass, as one update per worker.
+    updatePriorityState(added, removed);
+  }
 }
 
 void Cluster::updatePriorityState(const Upstream::HostVector& hosts_added,
@@ -379,7 +426,11 @@ void Cluster::onDnsHostRemove(const std::string& host) {
     host_map_.erase(host);
     ENVOY_LOG(debug, "removing dfproxy cluster host '{}'", host);
   }
-  updatePriorityState({}, hosts_removed);
+  if (coalesceHostUpdates()) {
+    queueHostUpdate({}, hosts_removed);
+  } else {
+    updatePriorityState({}, hosts_removed);
+  }
 }
 
 Upstream::HostSelectionResponse
@@ -463,10 +514,8 @@ Cluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
   Upstream::HostConstSharedPtr host = findHostByName(hostname);
   bool force_refresh =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.reresolve_if_no_connections") &&
-      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts") &&
       host && !host->used();
-  if ((host && !force_refresh) ||
-      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.dfp_cluster_resolves_hosts")) {
+  if (host && !force_refresh) {
     return {host};
   }
 
@@ -487,7 +536,7 @@ Cluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
                                                                        force_refresh, *cancelable);
   switch (result.status_) {
   case Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::InCache:
-    return {nullptr, result.host_info_.has_value() ? result.host_info_.value()->details() : ""};
+    return cluster->selectHostFromResolvedEntry(hostname, result.host_info_.value_or(nullptr));
   case Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading:
     // Here the DFP kicks off an async lookup. The DFPHostSelectionHandle will
     // call onLoadDnsCacheComplete and onAsyncHostSelection unless the
@@ -509,6 +558,17 @@ Upstream::HostConstSharedPtr Cluster::LoadBalancer::findHostByName(const std::st
     return cluster->findHostByName(host);
   }
   return nullptr;
+}
+
+Upstream::HostSelectionResponse Cluster::selectHostFromResolvedEntry(
+    const std::string& host,
+    const Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info) const {
+  if (!host_info) {
+    return {nullptr, "no_host"};
+  }
+  // Proxied hosts are published with a null address; failed resolutions are never published.
+  // Use the cluster host map as the sole source of truth rather than checking the address.
+  return {findHostByName(host), host_info->details()};
 }
 
 Upstream::HostConstSharedPtr Cluster::findHostByName(const std::string& host) const {
