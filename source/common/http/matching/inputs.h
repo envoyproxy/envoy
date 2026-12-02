@@ -276,15 +276,12 @@ public:
 
     std::string result;
     result.reserve(clean_path.size() + (needs_trailing_slash ? 1 : 0));
-    if (needs_lowercase) {
-      for (const char c : clean_path) {
-        result.push_back(absl::ascii_tolower(static_cast<unsigned char>(c)));
-      }
-    } else {
-      result.append(clean_path.data(), clean_path.size());
-    }
+    result.append(clean_path.data(), clean_path.size());
     if (needs_trailing_slash) {
       result.push_back('/');
+    }
+    if (needs_lowercase) {
+      absl::AsciiStrToLower(&result);
     }
     return Matcher::DataInputGetResult::CreateString(std::move(result));
   }
