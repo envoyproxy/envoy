@@ -64,6 +64,15 @@ Envoy::Network::IoHandlePtr ReverseTunnelInitiator::createReverseConnectionSocke
     Envoy::Network::Socket::Type socket_type, Envoy::Network::Address::Type addr_type,
     Envoy::Network::Address::IpVersion version, const ReverseConnectionSocketConfig& config) const {
 
+  // The bootstrap extension sets the server context read below. Without it this is a misconfigured
+  // rc:// listener, so fail socket creation rather than dereferencing a null context and crashing.
+  if (!isInitialized()) {
+    ENVOY_LOG(error, "reverse_tunnel: cannot create reverse connection socket, the "
+                     "envoy.bootstrap.reverse_tunnel.downstream_socket_interface bootstrap "
+                     "extension is not configured");
+    return nullptr;
+  }
+
   // Return early if no remote clusters are configured.
   if (config.remote_clusters.empty()) {
     ENVOY_LOG(debug, "reverse_tunnel: No remote clusters configured, returning nullptr");
@@ -126,11 +135,9 @@ ReverseTunnelInitiator::socket(Envoy::Network::Socket::Type socket_type,
     RemoteClusterConnectionConfig cluster_config(config.remote_cluster, config.connection_count);
     socket_config.remote_clusters.push_back(cluster_config);
     if (extension_ != nullptr) {
-      socket_config.request_path = extension_->handshakeRequestPath();
-      socket_config.additional_headers = extension_->handshakeAdditionalHeaders();
-      socket_config.use_http_upgrade = extension_->handshakeUsesHttpUpgrade();
-      socket_config.handshake_headers = extension_->handshakeHeaders();
+      socket_config.handshake_configurator = extension_->handshakeConfigurator();
       socket_config.maintain_interval_ms = extension_->maintainIntervalMs();
+      socket_config.handshake_timeout_ms = extension_->handshakeTimeoutMs();
     }
 
     // Pass config directly to helper method.
@@ -149,7 +156,7 @@ bool ReverseTunnelInitiator::ipFamilySupported(int domain) {
   return domain == AF_INET || domain == AF_INET6;
 }
 
-Server::BootstrapExtensionPtr ReverseTunnelInitiator::createBootstrapExtension(
+Server::BootstrapExtensionCreationResult ReverseTunnelInitiator::createBootstrapExtension(
     const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context) {
   ENVOY_LOG(debug, "ReverseTunnelInitiator::createBootstrapExtension()");
   const auto& message = MessageUtil::downcastAndValidate<

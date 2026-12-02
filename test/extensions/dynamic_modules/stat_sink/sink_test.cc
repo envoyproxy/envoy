@@ -1,4 +1,6 @@
+#include <atomic>
 #include <thread>
+#include <vector>
 
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
@@ -12,6 +14,7 @@
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
 
 namespace Envoy {
@@ -22,7 +25,6 @@ namespace {
 
 using ::Envoy::StatusHelpers::HasStatusMessage;
 using testing::_;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::ReturnRef;
 
@@ -35,6 +37,9 @@ struct CallRecorder {
   int histogram_complete_calls = 0;
   std::vector<std::string> histogram_names;
   std::vector<uint64_t> histogram_values;
+  // Used by the `re-entrancy` test so the outer histogram callback can record a nested histogram.
+  DynamicModuleStatsSink* sink = nullptr;
+  Stats::Histogram* reentrant_histogram = nullptr;
 };
 
 // Globally-addressable recorder so our test-time lambda-style hook
@@ -212,6 +217,77 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompletePassesNameAndValue) {
   g_recorder = nullptr;
 }
 
+// The reused name buffer grows when a longer name is serialized and reports the exact length for a
+// shorter name afterwards, so no stale bytes leak from a previous sample.
+TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompleteReusesAndGrowsNameBuffer) {
+  CallRecorder recorder;
+  g_recorder = &recorder;
+
+  config_->on_histogram_complete_ = [](envoy_dynamic_module_type_stat_sink_config_module_ptr,
+                                       envoy_dynamic_module_type_envoy_buffer name,
+                                       uint64_t value) {
+    g_recorder->histogram_complete_calls++;
+    g_recorder->histogram_names.emplace_back(name.ptr, name.length);
+    g_recorder->histogram_values.push_back(value);
+  };
+
+  DynamicModuleStatsSink sink(config_);
+  NiceMock<Stats::MockHistogram> short_histogram;
+  short_histogram.name_ = "hh";
+  NiceMock<Stats::MockHistogram> long_histogram;
+  long_histogram.name_ = "a_much_longer_histogram_name_than_before";
+
+  sink.onHistogramComplete(short_histogram, 1);
+  sink.onHistogramComplete(long_histogram, 2);
+  sink.onHistogramComplete(short_histogram, 3);
+
+  ASSERT_EQ(3, recorder.histogram_names.size());
+  EXPECT_EQ("hh", recorder.histogram_names[0]);
+  EXPECT_EQ("a_much_longer_histogram_name_than_before", recorder.histogram_names[1]);
+  EXPECT_EQ("hh", recorder.histogram_names[2]);
+  g_recorder = nullptr;
+}
+
+// A module that records a histogram from inside on_histogram_complete re-enters onHistogramComplete
+// on the same thread. The nested call must not clobber the name the outer callback still reads.
+TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompleteReentrantCallKeepsOuterName) {
+  CallRecorder recorder;
+  g_recorder = &recorder;
+
+  DynamicModuleStatsSink sink(config_);
+  NiceMock<Stats::MockHistogram> outer_histogram;
+  outer_histogram.name_ = "outer_histogram_name";
+  NiceMock<Stats::MockHistogram> inner_histogram;
+  inner_histogram.name_ = "inner";
+  recorder.sink = &sink;
+  recorder.reentrant_histogram = &inner_histogram;
+
+  config_->on_histogram_complete_ = [](envoy_dynamic_module_type_stat_sink_config_module_ptr,
+                                       envoy_dynamic_module_type_envoy_buffer name,
+                                       uint64_t value) {
+    // The outer call records a nested histogram before reading its own name back, so a shared
+    // buffer would clobber the outer name here.
+    if (g_recorder->reentrant_histogram != nullptr) {
+      Stats::Histogram* nested = g_recorder->reentrant_histogram;
+      g_recorder->reentrant_histogram = nullptr;
+      g_recorder->sink->onHistogramComplete(*nested, 999);
+    }
+    g_recorder->histogram_complete_calls++;
+    g_recorder->histogram_names.emplace_back(name.ptr, name.length);
+    g_recorder->histogram_values.push_back(value);
+  };
+
+  sink.onHistogramComplete(outer_histogram, 123);
+
+  ASSERT_EQ(2, recorder.histogram_complete_calls);
+  // The nested call is recorded first, and the outer name survives it intact.
+  EXPECT_EQ("inner", recorder.histogram_names[0]);
+  EXPECT_EQ("outer_histogram_name", recorder.histogram_names[1]);
+  EXPECT_EQ(999u, recorder.histogram_values[0]);
+  EXPECT_EQ(123u, recorder.histogram_values[1]);
+  g_recorder = nullptr;
+}
+
 // =============================================================================
 // Gauge and scheduler config tests
 // =============================================================================
@@ -221,8 +297,11 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompletePassesNameAndValue) {
 class DynamicModuleStatsSinkGaugeTest : public testing::Test {
 public:
   DynamicModuleStatsSinkConfigSharedPtr makeConfig() {
-    return std::make_shared<DynamicModuleStatsSinkConfig>("test_sink", "test_config",
-                                                          /*dynamic_module=*/nullptr, context_);
+    auto config = std::make_shared<DynamicModuleStatsSinkConfig>(
+        "test_sink", "test_config", /*dynamic_module=*/nullptr, context_);
+    // newDynamicModuleStatsSinkConfig does this for a config the module creates.
+    config->scheduler_target_->initialize(context_.dispatcher_, config);
+    return config;
   }
 
   NiceMock<Server::Configuration::MockServerFactoryContext> context_;
@@ -347,7 +426,7 @@ TEST_F(DynamicModuleStatsSinkGaugeTest, OnScheduledInvokesHook) {
   EXPECT_EQ(55u, gauge->value());
 }
 
-// commit() locks the config, posts to the main thread dispatcher, and runs the scheduled hook.
+// commit() posts to the main thread dispatcher, and the posted callback runs the scheduled hook.
 TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerCommitPostsAndRunsHook) {
   auto config = makeConfig();
   size_t id = 0;
@@ -359,9 +438,9 @@ TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerCommitPostsAndRunsHook) {
       };
 
   // Run the posted callback inline to model the main thread dispatching the event.
-  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce(Invoke([](Event::PostCb cb) { cb(); }));
+  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
 
-  DynamicModuleStatsSinkConfigScheduler scheduler(config->weak_from_this());
+  DynamicModuleStatsSinkConfigScheduler scheduler(config->scheduler_target_);
   scheduler.commit(42);
 
   auto gauge = TestUtility::findGauge(context_.store_, "g");
@@ -369,48 +448,71 @@ TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerCommitPostsAndRunsHook) {
   EXPECT_EQ(42u, gauge->value());
 }
 
-// commit() on a scheduler whose config has already been destroyed is a safe no-op and never posts.
-TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerCommitOnExpiredConfigIsNoop) {
-  std::weak_ptr<DynamicModuleStatsSinkConfig> weak;
-  {
-    auto config = makeConfig();
-    weak = config->weak_from_this();
-  }
-  ASSERT_TRUE(weak.expired());
+TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerCommitAfterConfigDestroyedDoesNotPost) {
+  auto config = makeConfig();
+  DynamicModuleStatsSinkConfigScheduler scheduler(config->scheduler_target_);
+  config.reset();
 
   EXPECT_CALL(context_.dispatcher_, post(_)).Times(0);
-  DynamicModuleStatsSinkConfigScheduler scheduler(weak);
-  scheduler.commit(1); // Must not crash or post.
+  scheduler.commit(1);
 }
 
-// The callback posted by commit() re-locks the config, so an event that runs after the config has
-// been destroyed is dropped instead of touching freed memory.
-TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerPostedEventAfterConfigDestroyedIsDropped) {
-  // Set by the hook so the test can confirm it never ran. A lambda with no captures is required
-  // to match the C function pointer type, so the flag is reached through a static.
+TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerPostedEventDoesNotKeepConfigAlive) {
+  // The hook is a C function pointer, so it reaches the flag through a static.
   static bool hook_ran = false;
   hook_ran = false;
 
-  // Capture the posted callback instead of running it inline, simulating an event that arrives
-  // after the config has been destroyed.
   Event::PostCb posted_cb;
-  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce(Invoke([&posted_cb](Event::PostCb cb) {
+  EXPECT_CALL(context_.dispatcher_, post(_)).WillOnce([&posted_cb](Event::PostCb cb) {
     posted_cb = std::move(cb);
-  }));
+  });
 
   auto config = makeConfig();
   config->on_config_scheduled_ = [](envoy_dynamic_module_type_stat_sink_config_envoy_ptr,
                                     envoy_dynamic_module_type_stat_sink_config_module_ptr,
                                     uint64_t) { hook_ran = true; };
 
-  DynamicModuleStatsSinkConfigScheduler scheduler(config->weak_from_this());
+  DynamicModuleStatsSinkConfigScheduler scheduler(config->scheduler_target_);
   scheduler.commit(99);
   ASSERT_TRUE(posted_cb);
 
+  std::weak_ptr<DynamicModuleStatsSinkConfig> weak_config = config;
   config.reset();
-  posted_cb(); // The re-lock fails, so the hook must be skipped.
-
+  // Neither the scheduler nor the pending event holds the config.
+  EXPECT_TRUE(weak_config.expired());
+  posted_cb();
   EXPECT_FALSE(hook_ran);
+}
+
+TEST_F(DynamicModuleStatsSinkGaugeTest, SchedulerCommitRacesConfigDestruction) {
+  absl::Mutex mutex;
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(context_.dispatcher_, post(_)).WillRepeatedly([&](Event::PostCb cb) {
+    absl::MutexLock lock(mutex);
+    posted.push_back(std::move(cb));
+  });
+
+  auto config = makeConfig();
+  std::weak_ptr<DynamicModuleStatsSinkConfig> weak_config = config;
+  DynamicModuleStatsSinkConfigScheduler scheduler(config->scheduler_target_);
+  std::atomic<bool> started{false};
+  std::thread module_thread([&]() {
+    for (uint64_t i = 0; i < 1000; ++i) {
+      scheduler.commit(i);
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+  }
+  config.reset();
+  EXPECT_TRUE(weak_config.expired());
+  module_thread.join();
+
+  // Every event posted before the config was destroyed is dropped when it runs.
+  absl::MutexLock lock(mutex);
+  for (Event::PostCb& cb : posted) {
+    cb();
+  }
 }
 
 // When a module is missing its config_new symbol, newDynamicModuleStatsSinkConfig

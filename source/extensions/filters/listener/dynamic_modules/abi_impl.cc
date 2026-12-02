@@ -863,10 +863,12 @@ bool envoy_dynamic_module_callback_listener_filter_get_filter_state_typed(
     return false;
   }
 
-  // Store the serialized string on the filter so it outlives the current event hook.
-  filter->last_serialized_filter_state_ = std::move(serialized.value());
-  value_out->ptr = const_cast<char*>(filter->last_serialized_filter_state_->data());
-  value_out->length = filter->last_serialized_filter_state_->size();
+  // Append to the scratch so consecutive getter calls in the same hook stay valid until the hook
+  // returns.
+  filter->filter_state_scratch_.push_back(std::move(serialized.value()));
+  const std::string& stored = filter->filter_state_scratch_.back();
+  value_out->ptr = const_cast<char*>(stored.data());
+  value_out->length = stored.size();
   return true;
 }
 
@@ -1031,6 +1033,40 @@ void envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_string_b
   }
 
   callbacks->setDynamicMetadata(ns, metadata);
+}
+
+bool envoy_dynamic_module_callback_listener_filter_set_dynamic_metadata_struct(
+    envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer filter_namespace,
+    envoy_dynamic_module_type_module_buffer serialized_struct) {
+  auto* filter = static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr);
+  auto* callbacks = filter->callbacks();
+
+  if (callbacks == nullptr || !isValidModuleBuffer(filter_namespace) ||
+      !isValidModuleBuffer(serialized_struct)) {
+    return false;
+  }
+
+  return ContextAccessor::setDynamicMetadataStruct(
+      callbacks->streamInfo(), absl::string_view(filter_namespace.ptr, filter_namespace.length),
+      absl::string_view(serialized_struct.ptr, serialized_struct.length));
+}
+
+bool envoy_dynamic_module_callback_listener_filter_set_dynamic_typed_metadata(
+    envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer filter_namespace,
+    envoy_dynamic_module_type_module_buffer serialized_any) {
+  auto* filter = static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr);
+  auto* callbacks = filter->callbacks();
+
+  if (callbacks == nullptr || !isValidModuleBuffer(filter_namespace) ||
+      !isValidModuleBuffer(serialized_any)) {
+    return false;
+  }
+
+  return ContextAccessor::setDynamicTypedMetadata(
+      callbacks->streamInfo(), absl::string_view(filter_namespace.ptr, filter_namespace.length),
+      absl::string_view(serialized_any.ptr, serialized_any.length));
 }
 
 size_t envoy_dynamic_module_callback_listener_filter_max_read_bytes(
@@ -1267,7 +1303,7 @@ envoy_dynamic_module_type_listener_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_scheduler_new(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr) {
   auto* filter = static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr);
-  return new DynamicModuleListenerFilterScheduler(filter->weak_from_this());
+  return new DynamicModuleListenerFilterScheduler(filter->ensureSchedulerTarget());
 }
 
 void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
@@ -1286,7 +1322,7 @@ envoy_dynamic_module_type_listener_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_config_scheduler_new(
     envoy_dynamic_module_type_listener_filter_config_envoy_ptr filter_config_envoy_ptr) {
   auto* filter_config = static_cast<DynamicModuleListenerFilterConfig*>(filter_config_envoy_ptr);
-  return new DynamicModuleListenerFilterConfigScheduler(filter_config->weak_from_this());
+  return new DynamicModuleListenerFilterConfigScheduler(filter_config->scheduler_target_);
 }
 
 void envoy_dynamic_module_callback_listener_filter_config_scheduler_delete(
@@ -1299,6 +1335,22 @@ void envoy_dynamic_module_callback_listener_filter_config_scheduler_commit(
     uint64_t event_id) {
   auto* scheduler = static_cast<DynamicModuleListenerFilterConfigScheduler*>(scheduler_module_ptr);
   scheduler->commit(event_id);
+}
+
+// -----------------------------------------------------------------------------
+// Load Shed Point ABI Callbacks
+// -----------------------------------------------------------------------------
+
+envoy_dynamic_module_type_load_shed_point_envoy_ptr
+envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
+    envoy_dynamic_module_type_listener_filter_config_envoy_ptr filter_config_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer name) {
+  auto* filter_config = static_cast<DynamicModuleListenerFilterConfig*>(filter_config_envoy_ptr);
+  if (!filter_config->load_shed_point_provider_.has_value()) {
+    return nullptr;
+  }
+  return filter_config->load_shed_point_provider_->getLoadShedPoint(
+      absl::string_view(name.ptr, name.length));
 }
 
 // -----------------------------------------------------------------------------

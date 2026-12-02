@@ -2,17 +2,99 @@ use crate::abi::envoy_dynamic_module_type_metrics_result;
 use crate::buffer::{EnvoyBuffer, EnvoyMutBuffer};
 use crate::utility::HeaderPairSlice;
 use crate::{
-  abi, bytes_to_module_buffer, ffi_export, str_to_module_buffer, strs_to_module_buffers,
-  ClusterHostCount, EnvoyCounterId, EnvoyCounterVecId, EnvoyGaugeId, EnvoyGaugeVecId,
-  EnvoyGenericSecretId, EnvoyHistogramId, EnvoyHistogramVecId, NewHttpFilterConfigFunction,
-  NewHttpFilterPerRouteConfigFunction, NEW_HTTP_FILTER_CONFIG_FUNCTION,
+  abi,
+  bytes_to_module_buffer,
+  ffi_export,
+  new_load_shed_point,
+  str_to_module_buffer,
+  strs_to_module_buffers,
+  ClusterHostCount,
+  EnvoyCounterId,
+  EnvoyCounterVecId,
+  EnvoyGaugeId,
+  EnvoyGaugeVecId,
+  EnvoyGenericSecretId,
+  EnvoyHistogramId,
+  EnvoyHistogramVecId,
+  EnvoyLoadShedPoint,
+  NewHttpFilterConfigFunction,
+  NewHttpFilterPerRouteConfigFunction,
+  TimingInfo,
+  NEW_HTTP_FILTER_CONFIG_FUNCTION,
   NEW_HTTP_FILTER_PER_ROUTE_CONFIG_FUNCTION,
 };
+#[cfg(any(test, feature = "mock"))]
 use mockall::*;
 use std::any::Any;
 use std::ffi::c_void;
+use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
+
+/// A literal struct key or zero-based list index in a metadata path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataPathComponent<'a> {
+  /// Select a struct field, including an empty key.
+  Key(&'a str),
+  /// Select a list element.
+  Index(usize),
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for MetadataPathComponent<'a> {
+  fn from(key: &'a T) -> Self {
+    Self::Key(key.as_ref())
+  }
+}
+
+impl From<usize> for MetadataPathComponent<'_> {
+  fn from(index: usize) -> Self {
+    Self::Index(index)
+  }
+}
+
+/// Builds an array of metadata path components from borrowed strings and `usize` indices.
+///
+/// ```
+/// use envoy_proxy_dynamic_modules_rust_sdk::{metadata_path, MetadataPathComponent};
+///
+/// let path = metadata_path!["claims", "roles", 0];
+/// assert_eq!(path[2], MetadataPathComponent::Index(0));
+/// ```
+#[macro_export]
+macro_rules! metadata_path {
+  ($($component:expr),* $(,)?) => {
+    [$(<$crate::MetadataPathComponent<'_> as ::core::convert::From<_>>::from($component)),*]
+  };
+}
+
+/// Converts a path to ABI components, storing up to eight components inline.
+///
+/// Take `as_ptr` on the bound result and keep it in place for the ABI call. Moving an inline
+/// `SmallVec` after taking its pointer invalidates the pointer.
+fn metadata_path_to_abi(
+  path: &[MetadataPathComponent<'_>],
+) -> smallvec::SmallVec<[abi::envoy_dynamic_module_type_module_metadata_path_component; 8]> {
+  use abi::envoy_dynamic_module_type_metadata_path_component_kind::{Index, Key};
+  use abi::envoy_dynamic_module_type_module_metadata_path_component as AbiPathComponent;
+  path
+    .iter()
+    .map(|component| match component {
+      MetadataPathComponent::Key(key) => AbiPathComponent {
+        kind: Key,
+        key: str_to_module_buffer(key),
+        index: 0,
+      },
+      MetadataPathComponent::Index(index) => AbiPathComponent {
+        kind: Index,
+        key: abi::envoy_dynamic_module_type_module_buffer {
+          ptr: std::ptr::null(),
+          length: 0,
+        },
+        index: *index,
+      },
+    })
+    .collect()
+}
 
 /// The trait that represents the configuration for an Envoy Http filter configuration.
 /// This has one to one mapping with the [`EnvoyHttpFilterConfig`] object.
@@ -31,12 +113,15 @@ pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
   /// This is called when the new event is scheduled via the
   /// [`EnvoyHttpFilterConfigScheduler::commit`] for this [`HttpFilterConfig`].
   ///
+  /// * `envoy_config` can be used to interact with the underlying Envoy filter config object, for
+  ///   example to emit the metrics defined on it.
   /// * `event_id` is the ID of the event that was scheduled with
   ///   [`EnvoyHttpFilterConfigScheduler::commit`] to distinguish multiple scheduled events.
-  fn on_scheduled(&self, _event_id: u64) {}
+  fn on_scheduled(&self, _envoy_config: &mut EnvoyHttpFilterConfigImpl, _event_id: u64) {}
 
   /// This is called when an HTTP callout initiated via
-  /// [`EnvoyHttpFilterConfig::send_http_callout`] completes.
+  /// [`EnvoyHttpFilterConfig::send_http_callout`] completes. Envoy reports a failure of a callout
+  /// in flight from a later callback on the same thread.
   ///
   /// * `envoy_config` can be used to interact with the underlying Envoy filter config object.
   /// * `callout_id` is the opaque handle returned from
@@ -113,7 +198,9 @@ pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
   }
 
   /// This is called when an HTTP stream started via [`EnvoyHttpFilterConfig::start_http_stream`]
-  /// is reset (failed or cancelled).
+  /// is reset (failed or cancelled). Envoy reports a reset that the module did not request from a
+  /// later callback on the same thread. A reset requested with
+  /// [`EnvoyHttpFilterConfig::reset_http_stream`] is reported before that call returns.
   ///
   /// * `envoy_config` can be used to interact with the underlying Envoy filter config object.
   /// * `stream_handle` is the opaque handle to the HTTP stream (no longer valid after this call).
@@ -238,7 +325,8 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
-  /// This is called when the HTTP callout is done.
+  /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
+  /// from a later callback on the same thread.
   ///
   /// * `envoy_filter` can be used to interact with the underlying Envoy filter object.
   /// * `callout_id` is the ID of the callout that was done.
@@ -304,7 +392,9 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// * `stream_handle` is the opaque handle to the HTTP stream (no longer valid after this call).
   fn on_http_stream_complete(&self, _envoy_filter: &mut EHF, _stream_handle: u64) {}
 
-  /// This is called when an HTTP stream callout is reset (failed or cancelled).
+  /// This is called when an HTTP stream callout is reset (failed or cancelled). Envoy reports a
+  /// reset that the module did not request from a later callback on the same thread. A reset
+  /// requested with [`EnvoyHttpFilter::reset_http_stream`] is reported before that call returns.
   ///
   /// * `envoy_filter` can be used to interact with the underlying Envoy filter object.
   /// * `stream_handle` is the opaque handle to the HTTP stream (no longer valid after this call).
@@ -362,6 +452,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
 
 /// An opaque object that represents the underlying Envoy Http filter config. This has one to one
 /// mapping with the Envoy Http filter config object as well as [`HttpFilterConfig`] object.
+///
+/// Envoy does not check the header and trailer names and values given to callouts and streams.
+/// Check any that come from request data or other untrusted input with
+/// [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
 pub trait EnvoyHttpFilterConfig {
   /// Define a new counter scoped to this filter config with the given name.
   fn define_counter(
@@ -408,9 +502,10 @@ pub trait EnvoyHttpFilterConfig {
   /// `name` is the name of the secret: for a static secret the name in the bootstrap
   /// configuration, and for a dynamic secret the resource name requested from the SDS server.
   ///
-  /// `sds_config_source` is the JSON serialized `envoy.config.core.v3.ConfigSource` describing where
-  /// to fetch the secret from, so that the value is updated whenever the SDS server pushes a new
-  /// version. Pass `None` to look the name up among the statically configured secrets instead.
+  /// `sds_config_source` is the JSON serialized `envoy.config.core.v3.ConfigSource` describing
+  /// where to fetch the secret from, so that the value is updated whenever the SDS server pushes
+  /// a new version. Pass `None` to look the name up among the statically configured secrets
+  /// instead.
   ///
   /// This can only be called while the filter config is being created, i.e. from
   /// [`HttpFilterConfig`]'s constructor. Returns `None` if the secret cannot be subscribed to, for
@@ -430,6 +525,15 @@ pub trait EnvoyHttpFilterConfig {
   /// Returns `None` if the id does not correspond to a subscribed secret. The value is empty when
   /// the secret has been subscribed to but not yet delivered by the SDS server.
   fn get_generic_secret(&self, id: EnvoyGenericSecretId) -> Option<EnvoyBuffer<'_>>;
+
+  /// Get a load shed point of the overload manager by name, to shed load at the module's own point
+  /// of the request processing.
+  ///
+  /// Returns `None` if the overload manager has no load shed point with the name, the filter is an
+  /// upstream filter, or the listener of its filter chain bypasses the overload manager. Filters
+  /// that the route configuration creates, such as those of a per-route filter chain, and filters
+  /// of a filter chain that FCDS delivers do not see the bypass and get the load shed point.
+  fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
 
   /// Increment the counter with the given id from the config context.
   ///
@@ -512,6 +616,9 @@ pub trait EnvoyHttpFilterConfig {
   /// Create a new implementation of the [`EnvoyHttpFilterConfigScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the filter config is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyHttpFilterConfigScheduler>;
 
   /// Perform an HTTP callout from the config context. The result will be delivered to
@@ -537,6 +644,10 @@ pub trait EnvoyHttpFilterConfig {
 
   /// Send data on an HTTP stream started via [`EnvoyHttpFilterConfig::start_http_stream`].
   ///
+  /// Returns false if the stream does not exist, and true otherwise. When Envoy reset the stream
+  /// and did not call the reset hook yet, the data is dropped, and the reset hook follows unless
+  /// the configuration is destroyed first.
+  ///
   /// # Safety
   ///
   /// * `stream_handle` must be a valid handle returned from
@@ -549,6 +660,10 @@ pub trait EnvoyHttpFilterConfig {
   ) -> bool;
 
   /// Send trailers on an HTTP stream started via [`EnvoyHttpFilterConfig::start_http_stream`].
+  ///
+  /// Returns false if the stream does not exist, and true otherwise. When Envoy reset the stream
+  /// and did not call the reset hook yet, the trailers are dropped, and the reset hook follows
+  /// unless the configuration is destroyed first.
   ///
   /// # Safety
   ///
@@ -722,6 +837,15 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
     // Safety: Envoy owns the buffer and keeps it alive until the module returns from the current
     // event hook, which outlives the borrow of `self`.
     Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const u8, result.length) })
+  }
+
+  fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
+    new_load_shed_point(unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
+        self.raw_ptr,
+        str_to_module_buffer(name),
+      )
+    })
   }
 
   fn increment_counter(
@@ -1032,7 +1156,11 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
 ///
 /// The Envoy filter object is inherently not thread-safe, and it is always recommended to
 /// access it from the same thread as the one that [`HttpFilter`] event hooks are called.
-#[automock]
+///
+/// Envoy does not check the header and trailer names and values given to the setters, local
+/// replies, callouts and streams. Check any that come from request data or other untrusted input
+/// with [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
+#[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)] // Explicit lifetime specifiers are needed for mockall.
 pub trait EnvoyHttpFilter {
   /// Get the value of the request header with the given key.
@@ -1261,7 +1389,7 @@ pub trait EnvoyHttpFilter {
   /// Set multiple string-typed dynamic metadata entries under `namespace` in a single call.
   ///
   /// Equivalent to calling [`Self::set_dynamic_metadata_string`] once per entry but resolves the
-  /// namespace and merges into the metadata struct only once. Existing entries with the same key
+  /// namespace once and writes each entry into it in order. Existing entries with the same key
   /// are overwritten. Within `entries`, a later entry overwrites an earlier one with the same key.
   /// An empty `entries` is a no-op and does not create the namespace.
   fn set_dynamic_metadata_string_batch<'a>(
@@ -1279,6 +1407,16 @@ pub trait EnvoyHttpFilter {
   /// The Any is merged into the namespace's `typed_filter_metadata` entry. A buffer that does not
   /// parse as a `google.protobuf.Any` is a no-op.
   fn set_dynamic_typed_metadata(&mut self, namespace: &str, serialized_any: &[u8]);
+
+  /// Get the type URL and serialized message payload of typed metadata from the selected source.
+  /// The returned buffers are valid until the end of the current event hook unless a setter
+  /// modifies the metadata. Empty fields are valid results.
+  /// Returns `None` when the namespace or metadata source is unavailable.
+  fn get_typed_metadata<'a>(
+    &'a self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+  ) -> Option<(EnvoyBuffer<'a>, EnvoyBuffer<'a>)>;
 
   /// Get the bool-typed metadata value with the given key.
   /// Use the `source` parameter to specify which metadata to use.
@@ -1377,6 +1515,55 @@ pub trait EnvoyHttpFilter {
     index: usize,
   ) -> Option<bool>;
 
+  /// Get the nested string metadata value.
+  ///
+  /// Path components select literal struct keys or zero-based list indices.
+  /// The first component must be a key; dots and numeric strings in keys are not interpreted.
+  /// For JWT claims, use namespace `envoy.filters.http.jwt_authn` and a path such as
+  /// `&metadata_path!["claims", "sub"]` (see [`metadata_path!`](crate::metadata_path)),
+  /// where `claims` is the configured `payload_in_metadata` key.
+  /// Returns `None` for an empty path, unavailable metadata, missing keys, out-of-range indices,
+  /// incompatible intermediate types, or a result of the wrong type.
+  /// The source selects dynamic, route, cluster, host, or
+  /// host locality metadata.
+  /// The returned buffer is valid until the end of the current event hook unless metadata changes.
+  fn get_metadata_nested_string<'a, 'b>(
+    &'a self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<EnvoyBuffer<'a>>;
+
+  /// Get the nested number metadata value.
+  /// Path and source semantics are the same as [`Self::get_metadata_nested_string`].
+  /// Returns `None` for an empty or unresolved path or a result of the wrong type.
+  fn get_metadata_nested_number<'b>(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<f64>;
+
+  /// Get the nested bool metadata value.
+  /// Path and source semantics are the same as [`Self::get_metadata_nested_string`].
+  /// Returns `None` for an empty or unresolved path or a result of the wrong type.
+  fn get_metadata_nested_bool<'b>(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<bool>;
+
+  /// Get the number of elements in a nested metadata list.
+  /// Path and source semantics are the same as [`Self::get_metadata_nested_string`].
+  /// Returns `None` for an empty or unresolved path or a result of the wrong type.
+  fn get_metadata_nested_list_size<'b>(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<usize>;
+
   /// Get the bytes-typed filter state value with the given key.
   /// If the filter state is not found or is the wrong type, this returns `None`.
   fn get_filter_state_bytes<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>>;
@@ -1386,6 +1573,18 @@ pub trait EnvoyHttpFilter {
   ///
   /// Returns true if the operation is successful.
   fn set_filter_state_bytes(&mut self, key: &[u8], value: &[u8]) -> bool;
+
+  /// Set the bytes-typed filter state value with the given key, lifespan, and upstream sharing
+  /// options. If the filter state is not found, this will create a new filter state.
+  ///
+  /// Returns true if the operation is successful.
+  fn set_filter_state_value(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    life_span: abi::envoy_dynamic_module_type_filter_state_life_span,
+    stream_sharing: abi::envoy_dynamic_module_type_filter_state_stream_sharing,
+  ) -> bool;
 
   /// Set a typed filter state value with the given key. The value is deserialized by a
   /// registered `StreamInfo::FilterState::ObjectFactory` on the Envoy side. This is useful for
@@ -1402,6 +1601,10 @@ pub trait EnvoyHttpFilter {
   /// Returns None if the key does not exist, the object does not support serialization, or the
   /// filter state is not accessible.
   fn get_filter_state_typed<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>>;
+
+  /// Check whether a filter state entry with the given key exists, regardless of its type. Unlike
+  /// the getter methods, this does not read or serialize the stored object.
+  fn has_filter_state(&self, key: &[u8]) -> bool;
 
   /// Store an opaque, module-owned object in the filter state under `key`. Envoy never interprets
   /// the object; it calls `destructor` exactly once when the entry is destroyed. Objects stored at
@@ -1691,6 +1894,12 @@ pub trait EnvoyHttpFilter {
     attribute_id: abi::envoy_dynamic_module_type_attribute_id,
   ) -> Option<bool>;
 
+  /// Get a snapshot of the current stream timing information.
+  ///
+  /// Unavailable fields are `None` at the current event hook. See [`TimingInfo`] for units and
+  /// offset semantics.
+  fn get_timing_info(&self) -> TimingInfo;
+
   /// Send an HTTP callout to the given cluster with the given headers and body.
   /// Multiple callouts can be made from the same filter. Different callouts can be
   /// distinguished by the returned callout id.
@@ -1757,7 +1966,9 @@ pub trait EnvoyHttpFilter {
   /// * `data` is the data to send.
   /// * `end_stream` indicates whether this is the final frame of the request.
   ///
-  /// Returns true if the data was sent successfully, false otherwise.
+  /// Returns false if the stream does not exist, and true otherwise. When Envoy reset the stream
+  /// and did not call the reset hook yet, the data is dropped, and the reset hook follows unless
+  /// the filter is destroyed first.
   unsafe fn send_http_stream_data(
     &mut self,
     _stream_handle: u64,
@@ -1772,7 +1983,9 @@ pub trait EnvoyHttpFilter {
   /// * `stream_handle` must be a valid handle returned from [`EnvoyHttpFilter::start_http_stream`].
   /// * `trailers` is a list of key-value pairs for the trailers.
   ///
-  /// Returns true if the trailers were sent successfully, false otherwise.
+  /// Returns false if the stream does not exist, and true otherwise. When Envoy reset the stream
+  /// and did not call the reset hook yet, the trailers are dropped, and the reset hook follows
+  /// unless the filter is destroyed first.
   unsafe fn send_http_stream_trailers<'a>(
     &mut self,
     _stream_handle: u64,
@@ -1808,6 +2021,9 @@ pub trait EnvoyHttpFilter {
   fn continue_encoding(&mut self);
 
   /// Create a new implementation of the [`EnvoyHttpFilterScheduler`] trait.
+  ///
+  /// This must only be called on the worker thread that processes the request, i.e. from within
+  /// the HTTP filter callbacks. Only the returned scheduler can be used from any thread.
   ///
   /// ## Example Usage
   ///
@@ -2096,8 +2312,36 @@ pub trait EnvoyHttpFilter {
   /// Returns `true` if the override was set successfully, `false` if the host address is invalid.
   fn set_upstream_override_host(&mut self, host: &str, strict: bool) -> bool;
 
-  /// Get the upstream connection ID, or 0 if not available.
-  fn get_upstream_connection_id(&self) -> u64;
+  /// Get the upstream connection ID, or `None` if not available.
+  fn get_upstream_connection_id(&self) -> Option<NonZero<u64>>;
+
+  /// Get the remote address of the connected upstream socket, including the port.
+  ///
+  /// This can differ from
+  /// [`abi::envoy_dynamic_module_type_attribute_id::UpstreamAddress`], which exposes the selected
+  /// upstream host address.
+  ///
+  /// Returns `None` if the address is unavailable. The buffer is valid until the current event
+  /// hook returns.
+  fn get_upstream_remote_address<'a>(&'a self) -> Option<EnvoyBuffer<'a>>;
+
+  /// Get the downstream socket peer address, including the port, before XFF processing.
+  ///
+  /// Returns `None` if the address is unavailable. The buffer is valid until the current event
+  /// hook returns.
+  fn get_downstream_direct_remote_address<'a>(&'a self) -> Option<EnvoyBuffer<'a>>;
+
+  /// Get the upstream host addresses in attempt order.
+  ///
+  /// Returns an empty vector if upstream information is unavailable or no hosts were attempted.
+  /// The buffers are valid until the current event hook returns.
+  fn get_upstream_hosts_attempted<'a>(&'a self) -> Vec<EnvoyBuffer<'a>>;
+
+  /// Get the upstream connection IDs in attempt order.
+  ///
+  /// Returns an empty vector if upstream information is unavailable or no connections were
+  /// attempted.
+  fn get_upstream_connection_ids_attempted(&self) -> Vec<u64>;
 
   // ------------------- Stream Control methods -------------------------
 
@@ -2172,6 +2416,9 @@ pub trait EnvoyHttpFilter {
   /// headers that affect cluster selection but not the route itself. This is more efficient than
   /// clearing the entire route cache.
   fn clear_route_cluster_cache(&mut self);
+
+  /// Marks the downstream connection to be drained once the current HTTP stream completes.
+  fn drain_connection_upon_completion(&mut self);
 }
 
 /// Trait representing a tracing span.
@@ -2955,6 +3202,40 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
+  fn get_typed_metadata(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+  ) -> Option<(EnvoyBuffer<'_>, EnvoyBuffer<'_>)> {
+    let mut type_url = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    let mut value = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    let found = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_typed_metadata(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        &mut type_url as *mut _,
+        &mut value as *mut _,
+      )
+    };
+    if found {
+      Some(unsafe {
+        (
+          EnvoyBuffer::new_from_raw(type_url.ptr as *const _, type_url.length),
+          EnvoyBuffer::new_from_raw(value.ptr as *const _, value.length),
+        )
+      })
+    } else {
+      None
+    }
+  }
+
   fn get_metadata_bool(
     &self,
     source: abi::envoy_dynamic_module_type_metadata_source,
@@ -3185,6 +3466,109 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
+  fn get_metadata_nested_string(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<EnvoyBuffer<'_>> {
+    let path = metadata_path_to_abi(path);
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_string(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const _, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_metadata_nested_number(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<f64> {
+    let path = metadata_path_to_abi(path);
+    let mut result: f64 = 0.0;
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_number(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
+  fn get_metadata_nested_bool(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<bool> {
+    let path = metadata_path_to_abi(path);
+    let mut result: bool = false;
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
+  fn get_metadata_nested_list_size(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<usize> {
+    let path = metadata_path_to_abi(path);
+    let mut result: usize = 0;
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
   fn get_filter_state_bytes(&self, key: &[u8]) -> Option<EnvoyBuffer<'_>> {
     let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
       ptr: std::ptr::null(),
@@ -3210,6 +3594,24 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
         self.raw_ptr,
         bytes_to_module_buffer(key),
         bytes_to_module_buffer(value),
+      )
+    }
+  }
+
+  fn set_filter_state_value(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    life_span: abi::envoy_dynamic_module_type_filter_state_life_span,
+    stream_sharing: abi::envoy_dynamic_module_type_filter_state_stream_sharing,
+  ) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_set_filter_state_value(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+        bytes_to_module_buffer(value),
+        life_span,
+        stream_sharing,
       )
     }
   }
@@ -3240,6 +3642,15 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
       Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const _, result.length) })
     } else {
       None
+    }
+  }
+
+  fn has_filter_state(&self, key: &[u8]) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_has_filter_state(
+        self.raw_ptr,
+        bytes_to_module_buffer(key),
+      )
     }
   }
 
@@ -3634,6 +4045,14 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     } else {
       None
     }
+  }
+
+  fn get_timing_info(&self) -> TimingInfo {
+    let mut info = crate::timing::unavailable_timing_info();
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_get_timing_info(self.raw_ptr, &mut info);
+    }
+    info.into()
   }
 
   fn send_http_callout<'a>(
@@ -4208,8 +4627,94 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
-  fn get_upstream_connection_id(&self) -> u64 {
-    unsafe { abi::envoy_dynamic_module_callback_http_get_upstream_connection_id(self.raw_ptr) }
+  fn get_upstream_connection_id(&self) -> Option<NonZero<u64>> {
+    NonZero::new(unsafe {
+      abi::envoy_dynamic_module_callback_http_get_upstream_connection_id(self.raw_ptr)
+    })
+  }
+
+  fn get_upstream_remote_address(&self) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_upstream_remote_address(
+        self.raw_ptr,
+        &mut result as *mut _,
+      )
+    };
+    if success && !result.ptr.is_null() {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const _, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_downstream_direct_remote_address(&self) -> Option<EnvoyBuffer<'_>> {
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_downstream_direct_remote_address(
+        self.raw_ptr,
+        &mut result as *mut _,
+      )
+    };
+    if success && !result.ptr.is_null() {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const _, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_upstream_hosts_attempted(&self) -> Vec<EnvoyBuffer<'_>> {
+    let size = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_upstream_hosts_attempted_size(self.raw_ptr)
+    };
+    if size == 0 {
+      return Vec::new();
+    }
+    let mut hosts: Vec<EnvoyBuffer> = Vec::with_capacity(size);
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_upstream_hosts_attempted(
+        self.raw_ptr,
+        hosts.as_mut_ptr() as *mut abi::envoy_dynamic_module_type_envoy_buffer,
+      )
+    };
+    if !success {
+      return Vec::new();
+    }
+    unsafe {
+      hosts.set_len(size);
+    }
+    hosts
+  }
+
+  fn get_upstream_connection_ids_attempted(&self) -> Vec<u64> {
+    let size = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_upstream_connection_ids_attempted_size(
+        self.raw_ptr,
+      )
+    };
+    if size == 0 {
+      return Vec::new();
+    }
+    let mut connection_ids = Vec::with_capacity(size);
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_upstream_connection_ids_attempted(
+        self.raw_ptr,
+        connection_ids.as_mut_ptr(),
+      )
+    };
+    if !success {
+      return Vec::new();
+    }
+    unsafe {
+      connection_ids.set_len(size);
+    }
+    connection_ids
   }
 
   fn reset_stream(
@@ -4257,6 +4762,12 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
   fn clear_route_cluster_cache(&mut self) {
     unsafe { abi::envoy_dynamic_module_callback_http_clear_route_cluster_cache(self.raw_ptr) }
   }
+
+  fn drain_connection_upon_completion(&mut self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_drain_connection_upon_completion(self.raw_ptr)
+    }
+  }
 }
 
 impl EnvoyHttpFilterImpl {
@@ -4269,28 +4780,14 @@ impl EnvoyHttpFilterImpl {
     &self,
     header_type: abi::envoy_dynamic_module_type_http_header_type,
   ) -> Vec<(EnvoyBuffer<'_>, EnvoyBuffer<'_>)> {
-    let count = unsafe {
-      abi::envoy_dynamic_module_callback_http_get_headers_size(self.raw_ptr, header_type)
-    };
-    if count == 0 {
-      return Vec::default();
-    }
-
-    let mut headers: Vec<(EnvoyBuffer, EnvoyBuffer)> = Vec::with_capacity(count);
-    let success = unsafe {
-      abi::envoy_dynamic_module_callback_http_get_headers(
-        self.raw_ptr,
-        header_type,
-        headers.as_mut_ptr() as *mut abi::envoy_dynamic_module_type_envoy_http_header,
-      )
-    };
-    if !success {
-      return Vec::default();
-    }
-    unsafe {
-      headers.set_len(count);
-    }
-    headers
+    crate::utility::collect_headers(
+      || unsafe {
+        abi::envoy_dynamic_module_callback_http_get_headers_size(self.raw_ptr, header_type)
+      },
+      |headers| unsafe {
+        abi::envoy_dynamic_module_callback_http_get_headers(self.raw_ptr, header_type, headers)
+      },
+    )
   }
 
   /// This implements the common logic for getting the header/trailer values.
@@ -4390,7 +4887,7 @@ impl EnvoyHttpFilterImpl {
 /// the [`Box<dyn EnvoyHttpFilterScheduler>`] can be sent across threads.
 ///
 /// It is also safe to be called concurrently, so it is marked as `Sync` as well.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyHttpFilterScheduler: Send + Sync {
   /// Commit the scheduled event to the worker thread where [`HttpFilter`] is running.
   ///
@@ -4442,7 +4939,7 @@ impl EnvoyHttpFilterScheduler for Box<dyn EnvoyHttpFilterScheduler> {
 
 /// This represents a thread-safe object that can be used to schedule a generic event to the
 /// Envoy HTTP filter config on the main thread.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyHttpFilterConfigScheduler: Send + Sync {
   /// Commit the scheduled event to the main thread.
   fn commit(&self, event_id: u64);
@@ -4546,13 +5043,18 @@ ffi_export! {
   /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
   /// by the Envoy dynamic module ABI.
   unsafe fn envoy_dynamic_module_on_http_filter_config_scheduled(
-    _envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+    envoy_config_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
     config_ptr: abi::envoy_dynamic_module_type_http_filter_config_module_ptr,
     event_id: u64,
   ) {
     let config = config_ptr as *mut *mut dyn HttpFilterConfig<EnvoyHttpFilterImpl>;
     let config = &**config;
-    config.on_scheduled(event_id);
+    config.on_scheduled(
+      &mut EnvoyHttpFilterConfigImpl {
+        raw_ptr: envoy_config_ptr,
+      },
+      event_id,
+    );
   }
 }
 
@@ -4704,7 +5206,7 @@ ffi_export! {
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_stream_complete")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_stream_complete(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4720,7 +5222,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_stream_complete(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_request_headers")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_headers(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4739,26 +5241,28 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_headers(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_request_body")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_body(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
   end_of_stream: bool,
 ) -> abi::envoy_dynamic_module_type_on_http_filter_request_body_status {
+  use abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationNoBuffer;
+
   with_in_module_filter(
     "envoy_dynamic_module_on_http_filter_request_body",
     filter_ptr,
     |filter| filter.on_request_body(&mut EnvoyHttpFilterImpl::new(envoy_ptr), end_of_stream),
   )
   // Fail-closed: stop iteration without buffering further data.
-  .unwrap_or(abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationNoBuffer)
+  .unwrap_or(StopIterationNoBuffer)
 }
 
 /// # Safety
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_request_trailers")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_trailers(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4775,7 +5279,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_request_trailers(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_response_headers")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_headers(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4793,7 +5297,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_headers(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_response_body")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_body(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4813,7 +5317,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_body(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_response_trailers")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_trailers(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4830,7 +5334,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_response_trailers(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_http_callout_done")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_callout_done(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4880,7 +5384,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_callout_done(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_scheduled")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_scheduled(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4899,7 +5403,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_scheduled(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!(
+  "envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark"
+)]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4918,7 +5424,9 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_above_wr
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!(
+  "envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark"
+)]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4937,7 +5445,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_below_wr
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_local_reply")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_local_reply(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -4966,7 +5474,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_local_reply(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_http_stream_headers")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_headers(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -5003,7 +5511,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_headers
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_http_stream_data")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_data(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -5037,7 +5545,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_data(
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_http_stream_trailers")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_trailers(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -5072,7 +5580,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_trailer
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_http_stream_complete")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_complete(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
@@ -5091,7 +5599,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_complet
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_http_filter_http_stream_reset")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_http_stream_reset(
   envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
   filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,

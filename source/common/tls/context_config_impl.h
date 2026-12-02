@@ -57,8 +57,12 @@ public:
   certificateValidationContext() const override {
     return validation_context_config_.get();
   }
+  bool validationContextConfigured() const override {
+    return certificate_validation_context_provider_.provider_ != nullptr;
+  }
   unsigned minProtocolVersion() const override { return min_protocol_version_; };
   unsigned maxProtocolVersion() const override { return max_protocol_version_; };
+  std::optional<uint32_t> maxSendFragment() const override { return max_send_fragment_; }
   const Network::Address::IpList& tlsKeyLogLocal() const override { return *tls_keylog_local_; };
   const Network::Address::IpList& tlsKeyLogRemote() const override { return *tls_keylog_remote_; };
   const std::string& tlsKeyLogPath() const override { return tls_keylog_path_; };
@@ -126,6 +130,7 @@ private:
   Envoy::Common::CallbackHandlePtr cvc_validation_callback_handle_;
   const unsigned min_protocol_version_;
   const unsigned max_protocol_version_;
+  const std::optional<uint32_t> max_send_fragment_;
 
   Ssl::HandshakerFactoryCb handshaker_factory_cb_;
   Ssl::HandshakerCapabilities capabilities_;
@@ -174,6 +179,7 @@ private:
 
   static const unsigned DEFAULT_MIN_VERSION;
   static const unsigned DEFAULT_MAX_VERSION;
+  static const unsigned DEFAULT_MAX_VERSION_LEGACY;
 
   const std::string server_name_indication_;
   const bool auto_host_sni_ : 1;

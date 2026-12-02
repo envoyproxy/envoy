@@ -75,6 +75,11 @@ void EdsClusterImpl::startPreInit() { subscription_->start({edsServiceName()}); 
 void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& host_update_cb) {
   absl::flat_hash_set<std::string> all_new_hosts;
   PriorityStateManager priority_state_manager(parent_, parent_.local_info_, &host_update_cb);
+  // Snapshot of the current hosts, used to reuse hosts for unchanged endpoints.
+  const HostLookupMapConstSharedPtr existing_hosts =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.eds_reuse_unchanged_hosts")
+          ? parent_.prioritySet().crossPriorityHostMap()
+          : nullptr;
   for (const auto& locality_lb_endpoint : cluster_load_assignment_.endpoints()) {
     priority_state_manager.initializePriorityFor(locality_lb_endpoint);
 
@@ -89,12 +94,12 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
       ASSERT(it != parent_.leds_localities_.end() && it->second->isUpdated());
       for (const auto& [_, lb_endpoint] : it->second->getEndpointsMap()) {
         updateLocalityEndpoints(lb_endpoint, locality_lb_endpoint, priority_state_manager,
-                                all_new_hosts);
+                                all_new_hosts, existing_hosts.get());
       }
     } else {
       for (const auto& lb_endpoint : locality_lb_endpoint.lb_endpoints()) {
         updateLocalityEndpoints(lb_endpoint, locality_lb_endpoint, priority_state_manager,
-                                all_new_hosts);
+                                all_new_hosts, existing_hosts.get());
       }
     }
   }
@@ -104,7 +109,7 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
 
   // Get the map of all the latest existing hosts, which is used to filter out the existing
   // hosts in the process of updating cluster memberships.
-  HostMapConstSharedPtr all_hosts = parent_.prioritySet().crossPriorityHostMap();
+  HostLookupMapConstSharedPtr all_hosts = parent_.prioritySet().crossPriorityHostMap();
   ASSERT(all_hosts != nullptr);
 
   const uint32_t overprovisioning_factor = PROTOBUF_GET_WRAPPED_OR_DEFAULT(
@@ -160,7 +165,8 @@ void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& h
 void EdsClusterImpl::BatchUpdateHelper::updateLocalityEndpoints(
     const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
     const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
-    PriorityStateManager& priority_state_manager, absl::flat_hash_set<std::string>& all_new_hosts) {
+    PriorityStateManager& priority_state_manager, absl::flat_hash_set<std::string>& all_new_hosts,
+    const HostLookupMap* existing_hosts) {
   const auto address =
       THROW_OR_RETURN_VALUE(parent_.resolveProtoAddress(lb_endpoint.endpoint().address()),
                             const Network::Address::InstanceConstSharedPtr);
@@ -189,9 +195,51 @@ void EdsClusterImpl::BatchUpdateHelper::updateLocalityEndpoints(
     return;
   }
 
+  if (existing_hosts != nullptr) {
+    HostSharedPtr existing_host = existing_hosts->findHost(address_as_string);
+    if (existing_host != nullptr &&
+        EdsClusterImpl::endpointMatchesHost(lb_endpoint, locality_lb_endpoint, *address,
+                                            *existing_host, parent_.constMetadataSharedPool())) {
+      priority_state_manager.registerHostForPriority(existing_host, locality_lb_endpoint);
+      all_new_hosts.emplace(address_as_string);
+      return;
+    }
+  }
+
   priority_state_manager.registerHostForPriority(lb_endpoint.endpoint().hostname(), address,
                                                  address_list, locality_lb_endpoint, lb_endpoint);
   all_new_hosts.emplace(address_as_string);
+}
+
+bool EdsClusterImpl::endpointMatchesHost(
+    const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+    const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
+    const Network::Address::Instance& address, const Host& host,
+    Config::ConstMetadataSharedPoolSharedPtr metadata_pool) {
+  const auto& endpoint = lb_endpoint.endpoint();
+  // The host map is keyed by the address string, which omits the network namespace.
+  // Endpoints with a health check config or additional addresses always get a new host, so the
+  // health check address, health check hostname and address list are those of a default host.
+  if (*host.address() != address || endpoint.has_health_check_config() ||
+      !endpoint.additional_addresses().empty() || host.addressListOrNull() != nullptr ||
+      host.healthCheckAddress() != host.address() || !host.hostnameForHealthChecks().empty() ||
+      host.disableActiveHealthCheck()) {
+    return false;
+  }
+  // Locality metadata is not compared: updateDynamicHostList() keeps the existing host when only
+  // locality metadata changes, so reusing it gives the same result.
+  const absl::string_view observability_name =
+      endpoint.observability_name().empty() ? address.asStringView()
+                                            : absl::string_view(endpoint.observability_name());
+  return host.hostname() == endpoint.hostname() && host.observabilityName() == observability_name &&
+         host.weight() == std::max(1U, lb_endpoint.load_balancing_weight().value()) &&
+         host.priority() == locality_lb_endpoint.priority() &&
+         host.edsHealthStatus() == lb_endpoint.health_status() &&
+         LocalityEqualTo()(host.locality(), locality_lb_endpoint.locality()) &&
+         // Hosts built from the pool share one metadata object per distinct content.
+         host.metadata() == (lb_endpoint.has_metadata()
+                                 ? metadata_pool->getObject(lb_endpoint.metadata())
+                                 : nullptr);
 }
 
 absl::Status
@@ -209,7 +257,7 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& re
     return absl::InvalidArgumentError(msg);
   }
 
-  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment =
+  const auto& cluster_load_assignment =
       Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
           resources[0].get().resource());
   if (cluster_load_assignment.cluster_name() != edsServiceName()) {
@@ -252,12 +300,7 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& re
     }
   }
 
-  // Pause LEDS messages until the EDS config is finished processing.
-  const auto type_url = Config::getTypeUrl<envoy::config::endpoint::v3::LbEndpoint>();
-  Config::ScopedResume resume_leds =
-      transport_factory_context_->serverFactoryContext().xdsManager().pause(type_url);
-
-  update(std::move(cluster_load_assignment));
+  update(cluster_load_assignment);
   // If previously used a cached version, remove the subscription from the cache's
   // callbacks.
   if (using_cached_resource_) {
@@ -268,7 +311,7 @@ EdsClusterImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& re
 }
 
 void EdsClusterImpl::update(
-    envoy::config::endpoint::v3::ClusterLoadAssignment&& cluster_load_assignment) {
+    const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment) {
   // Drop overload configuration parsing.
   THROW_IF_NOT_OK(parseDropOverloadConfig(cluster_load_assignment));
 
@@ -292,8 +335,9 @@ void EdsClusterImpl::update(
 
   const envoy::config::endpoint::v3::ClusterLoadAssignment* used_load_assignment;
   if (!cla_leds_configs.empty() || eds_resources_cache_.has_value()) {
-    cluster_load_assignment_ = std::make_unique<envoy::config::endpoint::v3::ClusterLoadAssignment>(
-        std::move(cluster_load_assignment));
+    cluster_load_assignment_ =
+        ArenaWrappedProto<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+            cluster_load_assignment);
     used_load_assignment = cluster_load_assignment_.get();
   } else {
     cluster_load_assignment_ = nullptr;
@@ -411,7 +455,7 @@ bool EdsClusterImpl::updateHostsPerLocality(
     const uint32_t priority, bool weighted_priority_health, const uint32_t overprovisioning_factor,
     const HostVector& new_hosts, LocalityWeightsMap& locality_weights_map,
     LocalityWeightsMap& new_locality_weights_map, PriorityStateManager& priority_state_manager,
-    const HostMap& all_hosts, const absl::flat_hash_set<std::string>& all_new_hosts) {
+    const HostLookupMap& all_hosts, const absl::flat_hash_set<std::string>& all_new_hosts) {
   const auto& host_set = priority_set_.getOrCreateHostSet(priority, overprovisioning_factor);
   HostVectorSharedPtr current_hosts_copy(new HostVector(host_set.hosts()));
 
@@ -429,8 +473,10 @@ bool EdsClusterImpl::updateHostsPerLocality(
   // performance implications, since this has the knock on effect that we rebuild the load balancers
   // and locality scheduler. See the comment in BaseDynamicClusterImpl::updateDynamicHostList
   // about this. In the future we may need to do better here.
-  const bool hosts_updated = updateDynamicHostList(new_hosts, *current_hosts_copy, hosts_added,
-                                                   hosts_removed, all_hosts, all_new_hosts);
+  const bool hosts_updated = updateDynamicHostList(
+      new_hosts, *current_hosts_copy, hosts_added, hosts_removed,
+      [&all_hosts](const std::string& address) { return all_hosts.findHost(address); },
+      all_new_hosts);
   if (hosts_updated || host_set.weightedPriorityHealth() != weighted_priority_health ||
       host_set.overprovisioningFactor() != overprovisioning_factor ||
       locality_weights_map != new_locality_weights_map) {
@@ -465,12 +511,9 @@ void EdsClusterImpl::onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReas
           debug,
           "Did not receive EDS response on time, using cached ClusterLoadAssignment for cluster {}",
           edsServiceName());
-      envoy::config::endpoint::v3::ClusterLoadAssignment cached_load_assignment =
-          Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
-              *cached_resource);
       info_->configUpdateStats().assignment_use_cached_.inc();
       using_cached_resource_ = true;
-      update(std::move(cached_load_assignment));
+      update(*cached_resource);
       return;
     }
   }

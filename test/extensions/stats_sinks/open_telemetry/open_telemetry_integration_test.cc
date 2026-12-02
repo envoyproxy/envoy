@@ -57,6 +57,8 @@ public:
                                                               : makeHttpDriver();
   }
 
+  ~OpenTelemetryIntegrationTest() override { cleanup(); }
+
   Network::Address::IpVersion ipVersion() const override { return std::get<0>(GetParam()); }
   Grpc::ClientType clientType() const override { return std::get<1>(GetParam()); }
 
@@ -103,9 +105,8 @@ public:
   }
 
   ABSL_MUST_USE_RESULT
-  AssertionResult waitForMetricsStream() {
-    return fake_metrics_service_connection_->waitForNewStream(*dispatcher_,
-                                                              otlp_collector_request_);
+  AssertionResult waitForMetricsStream(FakeStreamPtr& otlp_collector_request) {
+    return fake_metrics_service_connection_->waitForNewStream(*dispatcher_, otlp_collector_request);
   }
 
   ABSL_MUST_USE_RESULT
@@ -117,10 +118,11 @@ public:
     VERIFY_ASSERTION(waitForMetricsServiceConnection());
 
     while (!known_counter_exists || !known_gauge_exists || !known_histogram_exists) {
-      VERIFY_ASSERTION(waitForMetricsStream());
+      FakeStreamPtr& otlp_collector_request = otlp_collector_requests_.emplace_back();
+      VERIFY_ASSERTION(waitForMetricsStream(otlp_collector_request));
       opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest export_request;
       VERIFY_ASSERTION(
-          driver_.waitForRequest(otlp_collector_request_, *dispatcher_, export_request));
+          driver_.waitForRequest(otlp_collector_request, *dispatcher_, export_request));
 
       EXPECT_EQ(1, export_request.resource_metrics().size());
       EXPECT_EQ(1, export_request.resource_metrics()[0].scope_metrics().size());
@@ -130,7 +132,7 @@ public:
 
       checker(metrics, known_counter_exists, known_gauge_exists, known_histogram_exists);
 
-      driver_.sendResponse(otlp_collector_request_);
+      driver_.sendResponse(otlp_collector_request);
     }
 
     // Drain any metrics-export streams that piled up on the connection while we were
@@ -144,7 +146,12 @@ public:
                                                               std::chrono::milliseconds(10))) {
         break;
       }
-      driver_.sendResponse(pending);
+      // Retain ownership before the fallible wait: if waitForEndStream() times out and
+      // VERIFY_ASSERTION returns, the stream is already held, so a later reset cannot invoke its
+      // callback on a destroyed object.
+      FakeStreamPtr& stream = otlp_collector_requests_.emplace_back(std::move(pending));
+      VERIFY_ASSERTION(stream->waitForEndStream(*dispatcher_));
+      driver_.sendResponse(stream);
     }
 
     EXPECT_TRUE(known_counter_exists);
@@ -202,6 +209,10 @@ public:
       RELEASE_ASSERT(result, result.message());
       result = fake_metrics_service_connection_->waitForDisconnect();
       RELEASE_ASSERT(result, result.message());
+      // Ensure no posted stream callbacks remain in flight before the streams are destroyed.
+      result = fake_metrics_service_connection_->waitForNoPost();
+      RELEASE_ASSERT(result, result.message());
+      fake_metrics_service_connection_.reset();
     }
   }
 
@@ -263,7 +274,7 @@ private:
   }
 
   FakeHttpConnectionPtr fake_metrics_service_connection_;
-  FakeStreamPtr otlp_collector_request_;
+  std::vector<FakeStreamPtr> otlp_collector_requests_;
   std::string stat_prefix_;
 };
 

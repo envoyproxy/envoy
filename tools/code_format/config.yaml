@@ -36,9 +36,9 @@ paths:
   - bazel/external/c-ares/
   - bazel/external/cargo/remote/
   - bazel/external/http_parser/
-  - bazel/rbe/toolchains/configs/
+  - bazel/tests/codeql/
+  - bazel/tests/external/
   - bazel-
-  - compat/openssl/
   - build
   - contrib/contrib_build_config.bzl
   - examples/wasm-cc
@@ -175,6 +175,7 @@ paths:
     - source/extensions/filters/udp
     - source/extensions/filters/listener
     - source/extensions/formatter
+    - source/extensions/geoip_providers/maxmind/config.cc
     - source/extensions/geoip_providers/maxmind/geoip_provider.cc
     - source/extensions/grpc_credentials
     - source/extensions/health_check/event_sinks/file/file_sink_impl.h
@@ -225,6 +226,7 @@ paths:
   namespace_check:
     exclude:
     - tools/api_boost/testdata/
+    - compat/openssl/
 
   # Files that should not raise an error for using memcpy
   memcpy:
@@ -313,7 +315,7 @@ paths:
     - test/extensions/filters/http/common/fuzz/uber_filter.h
     - test/extensions/http/cache/file_system_http_cache/cache_file_header_proto_util_test.cc
     - test/extensions/http/cache_v2/file_system_http_cache/cache_file_header_proto_util_test.cc
-    - test/tools/router_check/router_check.cc
+    - tools/router_check/router_check.cc
     - source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/rc_connection_wrapper.cc
     - test/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/rc_connection_wrapper_test.cc
     - test/extensions/router/cluster_specifiers/dynamic_modules/cluster_specifier_test.cc
@@ -366,6 +368,11 @@ paths:
     - test/extensions/stats_sinks/wasm/wasm_stat_sink_test.cc
     - test/test_common/wasm_base.h
 
+  # Files that can use std::optional<std::reference_wrapper<T>> instead of OptRef<T>
+  optional_reference_wrapper:
+    include:
+    - test/common/common/optref_test.cc
+
 dir_order:
 - envoy
 - common
@@ -390,6 +397,7 @@ re:
   mangled_protobuf_name: envoy::[a-z0-9_:]+::[A-Z][a-z]\w*_\w*_[A-Z]{2}
   maintainers: .*github.com.(.*)\)\)
   old_mock_method: MOCK_METHOD\d
+  optional_reference_wrapper: \bstd::optional<\s*(std::)?reference_wrapper\b
   owner: "@\\S+"
   runtime_guard_flag: RUNTIME_GUARD\((.*)\);
   test_name_starting_lc: TEST(_.\(.*,\s|\()[a-z].*\)\s\{
@@ -437,6 +445,7 @@ visibility_excludes:
 - source/extensions/dynamic_modules/
 - source/extensions/early_data/BUILD
 - source/extensions/filters/http/buffer/BUILD
+- source/extensions/filters/http/on_demand/BUILD
 - source/extensions/filters/network/common/BUILD
 - source/extensions/filters/network/generic_proxy/interface/BUILD
 - source/extensions/formatter/file_content/BUILD

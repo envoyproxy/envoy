@@ -7,21 +7,21 @@
 #include "envoy/server/overload/overload_manager.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/assert.h"
+#include "source/common/common/macros.h"
 #include "source/common/formatter/substitution_format_string.h"
 #include "source/common/formatter/substitution_formatter.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/header_map_impl.h"
-#include "source/common/http/headers.h"
-#include "source/common/http/http1/codec_impl.h"
-#include "source/common/http/utility.h"
 #include "source/common/network/connection_socket_impl.h"
+#include "source/common/protobuf/utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+#include "source/extensions/bootstrap/reverse_tunnel/http1/http1_handshake_responder.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor_extension.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/upstream_socket_manager.h"
 #include "source/server/generic_factory_context.h"
 
-#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 
 namespace Envoy {
@@ -31,14 +31,13 @@ namespace ReverseTunnel {
 
 namespace {
 
-class RequestDecoderHandleImpl : public Http::RequestDecoderHandle {
-public:
-  explicit RequestDecoderHandleImpl(Http::RequestDecoder& decoder) : decoder_(decoder) {}
-  OptRef<Http::RequestDecoder> get() override { return decoder_; }
-
-private:
-  Http::RequestDecoder& decoder_;
-};
+// Rejection body for an identifier carrying the tenant delimiter, built once.
+const std::string& tenantDelimiterRejectionBody() {
+  CONSTRUCT_ON_FIRST_USE(std::string,
+                         fmt::format("Reverse tunnel identifiers must not contain '{}' when tenant "
+                                     "isolation is enabled",
+                                     ReverseTunnelFilterConfig::tenantDelimiter()));
+}
 
 } // namespace
 
@@ -137,7 +136,10 @@ ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
                          ? std::chrono::milliseconds(
                                DurationUtil::durationToMilliseconds(proto_config.ping_interval()))
                          : std::chrono::milliseconds(2000)),
-      auto_close_connections_(proto_config.auto_close_connections()),
+      handshake_timeout_(proto_config.has_handshake_timeout()
+                             ? std::chrono::milliseconds(DurationUtil::durationToMilliseconds(
+                                   proto_config.handshake_timeout()))
+                             : std::chrono::milliseconds(10000)),
       request_path_(
           proto_config.request_path().empty()
               ? std::string(::Envoy::Extensions::Bootstrap::ReverseConnection::
@@ -164,7 +166,11 @@ ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
       use_http_upgrade_(proto_config.use_http_upgrade()),
       skip_rebalancing_(proto_config.skip_rebalancing()),
       enable_connection_limit_(proto_config.enable_connection_limit()),
-      jwt_validator_(std::move(jwt_validator)) {}
+      jwt_validator_(std::move(jwt_validator)),
+      handshake_configurator_(
+          std::make_shared<Bootstrap::ReverseConnection::Http1HandshakeResponderConfigurator>(
+              Bootstrap::ReverseConnection::HandshakeRequestSpec{
+                  request_method_string_, request_path_, use_http_upgrade_})) {}
 
 ReverseTunnelFilterConfig::~ReverseTunnelFilterConfig() = default;
 
@@ -257,9 +263,9 @@ void ReverseTunnelFilterConfig::emitValidationMetadata(
   auto& fields = *metadata.mutable_fields();
 
   // Emit actual identifiers.
-  fields["node_id"].set_string_value(std::string(node_id));
-  fields["cluster_id"].set_string_value(std::string(cluster_id));
-  fields["tenant_id"].set_string_value(std::string(tenant_id));
+  fields["node_id"].set_string_value(node_id);
+  fields["cluster_id"].set_string_value(cluster_id);
+  fields["tenant_id"].set_string_value(tenant_id);
 
   // Emit validation result.
   fields["validation_result"].set_string_value(toStringView(validation_result));
@@ -284,167 +290,123 @@ ReverseTunnelFilter::ReverseTunnelFilter(ReverseTunnelFilterConfigSharedPtr conf
 Network::FilterStatus ReverseTunnelFilter::onNewConnection() {
   ENVOY_CONN_LOG(debug, "reverse_tunnel: new connection established",
                  read_callbacks_->connection());
+  armHandshakeTimer();
   return Network::FilterStatus::Continue;
 }
 
-Network::FilterStatus ReverseTunnelFilter::onData(Buffer::Instance& data, bool) {
-  if (!codec_) {
-    Http::Http1Settings http1_settings;
-    Http::Http1::CodecStats::AtomicPtr http1_stats_ptr;
-    auto& http1_stats = Http::Http1::CodecStats::atomicGet(http1_stats_ptr, stats_scope_);
-    codec_ = std::make_unique<Http::Http1::ServerConnectionImpl>(
-        read_callbacks_->connection(), http1_stats, *this, http1_settings,
-        Http::DEFAULT_MAX_REQUEST_HEADERS_KB, Http::DEFAULT_MAX_HEADERS_COUNT,
-        envoy::config::core::v3::HttpProtocolOptions::ALLOW, overload_manager_);
+void ReverseTunnelFilter::armHandshakeTimer() {
+  if (handshake_timer_ != nullptr) {
+    return;
   }
+  handshake_timer_ =
+      read_callbacks_->connection().dispatcher().createTimer([this]() { onHandshakeTimeout(); });
+  handshake_timer_->enableTimer(config_->handshakeTimeout());
+}
 
-  const Http::Status status = codec_->dispatch(data);
-  if (!status.ok()) {
-    ENVOY_CONN_LOG(debug, "reverse_tunnel: codec dispatch error: {}", read_callbacks_->connection(),
-                   status.message());
-    // Close connection on codec error.
-    read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-    return Network::FilterStatus::StopIteration;
+void ReverseTunnelFilter::onHandshakeTimeout() {
+  ENVOY_CONN_LOG(debug, "reverse_tunnel: handshake timed out", read_callbacks_->connection());
+  stats_.timeout_.inc();
+  // Release a socket duplicated in phase one but not yet registered so its fd is not leaked.
+  pending_socket_.reset();
+  read_callbacks_->connection().close(Network::ConnectionCloseType::NoFlush);
+}
+
+void ReverseTunnelFilter::disarmHandshakeTimer() {
+  if (handshake_timer_ != nullptr) {
+    handshake_timer_->disableTimer();
   }
-  return Network::FilterStatus::StopIteration;
+}
+
+Network::FilterStatus ReverseTunnelFilter::onData(Buffer::Instance& data, bool) {
+  if (handshake_ == nullptr) {
+    handshake_ = config_->handshakeConfigurator().createHandshake(*this);
+  }
+  return handshake_->onData(data);
 }
 
 void ReverseTunnelFilter::initializeReadFilterCallbacks(Network::ReadFilterCallbacks& callbacks) {
   read_callbacks_ = &callbacks;
 }
 
-Http::RequestDecoder& ReverseTunnelFilter::newStream(Http::ResponseEncoder& response_encoder,
-                                                     bool) {
-  active_decoder_ = std::make_unique<RequestDecoderImpl>(*this, response_encoder);
-  return *active_decoder_;
-}
+Network::Connection& ReverseTunnelFilter::connection() { return read_callbacks_->connection(); }
 
-// Private methods.
+Stats::Scope& ReverseTunnelFilter::statsScope() { return stats_scope_; }
 
-// RequestDecoderImpl
-void ReverseTunnelFilter::RequestDecoderImpl::decodeHeaders(
-    Http::RequestHeaderMapSharedPtr&& headers, bool end_stream) {
-  headers_ = std::move(headers);
-  // For an Upgrade request, the HTTP/1 server codec calls decodeHeaders with
-  // end_stream=false because it now considers the connection a tunnel awaiting
-  // more bytes. The handshake has no body, so process the headers immediately
-  // rather than waiting for an end-of-stream that never comes.
-  if (end_stream || Http::Utility::isUpgrade(*headers_)) {
-    processIfComplete(true);
-  }
-}
+Server::OverloadManager& ReverseTunnelFilter::overloadManager() { return overload_manager_; }
 
-void ReverseTunnelFilter::RequestDecoderImpl::decodeData(Buffer::Instance& data, bool end_stream) {
-  body_.add(data);
-  if (end_stream) {
-    processIfComplete(true);
-  }
-}
-
-void ReverseTunnelFilter::RequestDecoderImpl::decodeTrailers(Http::RequestTrailerMapPtr&&) {
-  processIfComplete(true);
-}
-
-void ReverseTunnelFilter::RequestDecoderImpl::decodeMetadata(Http::MetadataMapPtr&&) {}
-
-void ReverseTunnelFilter::RequestDecoderImpl::sendLocalReply(
-    Http::Code code, absl::string_view body,
-    const std::function<void(Http::ResponseHeaderMap& headers)>& modify_headers,
-    const std::optional<Grpc::Status::GrpcStatus>, absl::string_view) {
-  auto headers = Http::ResponseHeaderMapImpl::create();
-  headers->setStatus(static_cast<uint64_t>(code));
-  headers->setReferenceContentType(Http::Headers::get().ContentTypeValues.Text);
-  if (modify_headers) {
-    modify_headers(*headers);
-  }
-  const bool end_stream = body.empty();
-  encoder_.encodeHeaders(*headers, end_stream);
-  if (!end_stream) {
-    Buffer::OwnedImpl buf(body);
-    encoder_.encodeData(buf, true);
-  }
-}
-
-StreamInfo::StreamInfo& ReverseTunnelFilter::RequestDecoderImpl::streamInfo() {
-  return stream_info_;
-}
-
-AccessLog::InstanceSharedPtrVector ReverseTunnelFilter::RequestDecoderImpl::accessLogHandlers() {
-  return {};
-}
-
-Http::RequestDecoderHandlePtr ReverseTunnelFilter::RequestDecoderImpl::getRequestDecoderHandle() {
-  return std::make_unique<RequestDecoderHandleImpl>(*this);
-}
-
-void ReverseTunnelFilter::RequestDecoderImpl::processIfComplete(bool end_stream) {
-  if (!end_stream || complete_) {
+void ReverseTunnelFilter::onFramingRejection(
+    Bootstrap::ReverseConnection::HandshakeFramingRejection rejection) {
+  switch (rejection) {
+  case Bootstrap::ReverseConnection::HandshakeFramingRejection::ParseError:
+    stats_.parse_error_.inc();
+    return;
+  case Bootstrap::ReverseConnection::HandshakeFramingRejection::BodyRejected:
+    stats_.body_rejected_.inc();
     return;
   }
-  complete_ = true;
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
 
-  // Validate method/path.
-  const absl::string_view method = headers_->getMethodValue();
-  const absl::string_view path = headers_->getPathValue();
-  ENVOY_LOG(trace,
-            "ReverseTunnelFilter::RequestDecoderImpl::processIfComplete: method: {}, path: {}",
-            method, path);
-  if (!absl::EqualsIgnoreCase(method, parent_.config_->requestMethod()) ||
-      path != parent_.config_->requestPath()) {
-    sendLocalReply(Http::Code::NotFound, "Not a reverse tunnel request", nullptr, std::nullopt,
-                   "reverse_tunnel_not_found");
-    // Close the connection after sending the response.
-    parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-    return;
+void ReverseTunnelFilter::onTerminalRejection() { disarmHandshakeTimer(); }
+
+Bootstrap::ReverseConnection::TunnelDecision
+ReverseTunnelFilter::onTunnelRequest(const Bootstrap::ReverseConnection::TunnelRequest& request) {
+  Network::Connection& conn = read_callbacks_->connection();
+  const Bootstrap::ReverseConnection::TunnelDecision registration_failed{
+      false, Http::Code::ServiceUnavailable, "Reverse tunnel registration unavailable",
+      "reverse_tunnel_registration_failed"};
+
+  if (tunnel_requested_) {
+    IS_ENVOY_BUG("reverse_tunnel: second tunnel request on one connection");
+    stats_.registration_failed_.inc();
+    // Release a socket an earlier acceptance prepared, so its flush refuses to register it.
+    pending_socket_.reset();
+    return registration_failed;
+  }
+  tunnel_requested_ = true;
+
+  const Bootstrap::ReverseConnection::TunnelDecision policy_decision = evaluatePolicy(request);
+  if (!policy_decision.accepted) {
+    return policy_decision;
   }
 
-  // When upgrade negotiation is enabled, require the request to advertise the
-  // `reverse-tunnel` upgrade. The HTTP/1 server codec already validates the
-  // `Connection: Upgrade` paired token, so we only re-check the `Upgrade` value here.
-  if (parent_.config_->useHttpUpgrade()) {
-    const auto upgrade = headers_->getUpgradeValue();
-    if (!absl::EqualsIgnoreCase(upgrade, Bootstrap::ReverseConnection::ReverseConnectionUtility::
-                                             REVERSE_TUNNEL_UPGRADE_PROTOCOL)) {
-      parent_.stats_.parse_error_.inc();
-      ENVOY_CONN_LOG(debug,
-                     "reverse_tunnel: upgrade negotiation enabled but Upgrade header missing or "
-                     "unexpected (got '{}')",
-                     parent_.read_callbacks_->connection(), upgrade);
-      sendLocalReply(
-          Http::Code::UpgradeRequired, "Upgrade: reverse-tunnel required",
-          [](Http::ResponseHeaderMap& h) {
-            h.setReferenceKey(Http::Headers::get().Upgrade,
-                              Bootstrap::ReverseConnection::ReverseConnectionUtility::
-                                  REVERSE_TUNNEL_UPGRADE_PROTOCOL);
-          },
-          std::nullopt, "reverse_tunnel_upgrade_required");
-      parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-      return;
-    }
+  // Parse the optional initiator metadata. All three are optional so older initiators that do not
+  // advertise them are handled gracefully (empty values).
+  int64_t initiation_time_ms = 0;
+  if (request.initiation_time_ms.has_value() &&
+      !absl::SimpleAtoi(*request.initiation_time_ms, &initiation_time_ms)) {
+    ENVOY_CONN_LOG(warn, "reverse_tunnel: failed to parse initiation-time header value '{}'", conn,
+                   *request.initiation_time_ms);
+    initiation_time_ms = 0;
+  }
+  pending_node_id_ = std::string(request.node_id);
+  pending_cluster_id_ = std::string(request.cluster_id);
+  pending_tenant_id_ = std::string(request.tenant_id);
+  pending_initiator_worker_id_ = std::string(request.initiator_worker_id);
+  pending_initiator_connection_id_ = std::string(request.initiator_connection_id);
+  pending_initiation_time_ms_ = initiation_time_ms;
+
+  // Phase one. Duplicate the socket and resolve the registration target before responding, so a
+  // tunnel that cannot be registered is answered with 503 rather than a 200 over a dropped socket.
+  if (!prepareAcceptedConnectionInternal()) {
+    stats_.registration_failed_.inc();
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: cannot register tunnel, rejecting handshake", conn);
+    return registration_failed;
   }
 
-  // Extract node/cluster/tenant identifiers from HTTP headers.
-  const auto node_vals =
-      headers_->get(Extensions::Bootstrap::ReverseConnection::reverseTunnelNodeIdHeader());
-  const auto cluster_vals =
-      headers_->get(Extensions::Bootstrap::ReverseConnection::reverseTunnelClusterIdHeader());
-  const auto tenant_vals =
-      headers_->get(Extensions::Bootstrap::ReverseConnection::reverseTunnelTenantIdHeader());
+  // Stop reading further bytes on the handshake connection so no later pipelined request is
+  // dispatched while the socket is handed off.
+  conn.readDisable(true);
+  return {true, Http::Code::OK, "", ""};
+}
 
-  if (node_vals.empty() || cluster_vals.empty() || tenant_vals.empty()) {
-    parent_.stats_.parse_error_.inc();
-    ENVOY_CONN_LOG(debug, "reverse_tunnel: missing required headers (node/cluster/tenant)",
-                   parent_.read_callbacks_->connection());
-    sendLocalReply(Http::Code::BadRequest, "Missing required reverse tunnel headers", nullptr,
-                   std::nullopt, "reverse_tunnel_missing_headers");
-    // Close the connection after sending the response.
-    parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-    return;
-  }
-
-  const absl::string_view node_id = node_vals[0]->value().getStringView();
-  const absl::string_view cluster_id = cluster_vals[0]->value().getStringView();
-  const absl::string_view tenant_id = tenant_vals[0]->value().getStringView();
+Bootstrap::ReverseConnection::TunnelDecision
+ReverseTunnelFilter::evaluatePolicy(const Bootstrap::ReverseConnection::TunnelRequest& request) {
+  Network::Connection& conn = read_callbacks_->connection();
+  const Http::RequestHeaderMap& headers = request.headers;
+  const absl::string_view node_id = request.node_id;
+  const absl::string_view cluster_id = request.cluster_id;
+  const absl::string_view tenant_id = request.tenant_id;
 
   // Reject a present-but-empty tenant id the same way as a missing header. An empty tenant
   // silently disables tenant scoping when the socket is registered, since
@@ -452,13 +414,10 @@ void ReverseTunnelFilter::RequestDecoderImpl::processIfComplete(bool end_stream)
   // empty node and cluster ids are already rejected at registration by
   // UpstreamSocketManager::addConnectionSocket.
   if (tenant_id.empty()) {
-    parent_.stats_.parse_error_.inc();
-    ENVOY_CONN_LOG(debug, "reverse_tunnel: empty tenant-id header value",
-                   parent_.read_callbacks_->connection());
-    sendLocalReply(Http::Code::BadRequest, "Empty tenant-id header value", nullptr, std::nullopt,
-                   "reverse_tunnel_empty_tenant_id");
-    parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-    return;
+    stats_.parse_error_.inc();
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: empty tenant-id header value", conn);
+    return {false, Http::Code::BadRequest, "Empty tenant-id header value",
+            "reverse_tunnel_empty_tenant_id"};
   }
 
   // Get tenant isolation setting from socket manager (configured at bootstrap level).
@@ -475,240 +434,191 @@ void ReverseTunnelFilter::RequestDecoderImpl::processIfComplete(bool end_stream)
     };
     if (contains_delimiter(node_id) || contains_delimiter(cluster_id) ||
         contains_delimiter(tenant_id)) {
-      parent_.stats_.parse_error_.inc();
+      stats_.parse_error_.inc();
       ENVOY_CONN_LOG(debug,
                      "reverse_tunnel: identifier contains reserved delimiter '{}' while tenant "
                      "isolation is enabled",
-                     parent_.read_callbacks_->connection(), delimiter);
-      sendLocalReply(
-          Http::Code::BadRequest,
-          fmt::format("Reverse tunnel identifiers must not contain '{}' when tenant isolation is "
-                      "enabled",
-                      delimiter),
-          nullptr, std::nullopt, "reverse_tunnel_invalid_identifier");
-      parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-      return;
+                     conn, delimiter);
+      return {false, Http::Code::BadRequest, tenantDelimiterRejectionBody(),
+              "reverse_tunnel_invalid_identifier"};
     }
   }
 
   // Check for upstream cluster name header and validate if required.
-  if (!parent_.config_->requiredClusterName().empty()) {
-    const auto upstream_cluster_vals = headers_->get(
-        Extensions::Bootstrap::ReverseConnection::reverseTunnelUpstreamClusterNameHeader());
+  if (!config_->requiredClusterName().empty()) {
+    const auto upstream_cluster_vals =
+        headers.get(Bootstrap::ReverseConnection::reverseTunnelUpstreamClusterNameHeader());
 
     if (upstream_cluster_vals.empty()) {
-      parent_.stats_.parse_error_.inc();
+      stats_.parse_error_.inc();
       ENVOY_CONN_LOG(
           debug, "reverse_tunnel: missing upstream cluster name header when enforcement is enabled",
-          parent_.read_callbacks_->connection());
-      sendLocalReply(Http::Code::BadRequest, "Missing upstream cluster name header", nullptr,
-                     std::nullopt, "reverse_tunnel_missing_cluster_name_header");
-      parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-      return;
+          conn);
+      return {false, Http::Code::BadRequest, "Missing upstream cluster name header",
+              "reverse_tunnel_missing_cluster_name_header"};
     }
 
     const absl::string_view upstream_cluster_name =
         upstream_cluster_vals[0]->value().getStringView();
-    if (upstream_cluster_name != parent_.config_->requiredClusterName()) {
-      parent_.stats_.validation_failed_.inc();
+    if (upstream_cluster_name != config_->requiredClusterName()) {
+      stats_.validation_failed_.inc();
       ENVOY_CONN_LOG(debug,
                      "reverse_tunnel: upstream cluster name mismatch. Expected: '{}', Actual: '{}'",
-                     parent_.read_callbacks_->connection(), parent_.config_->requiredClusterName(),
-                     upstream_cluster_name);
-      sendLocalReply(Http::Code::BadRequest, "Cluster name mismatch", nullptr, std::nullopt,
-                     "reverse_tunnel_cluster_mismatch");
-      parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-      return;
+                     conn, config_->requiredClusterName(), upstream_cluster_name);
+      return {false, Http::Code::BadRequest, "Cluster name mismatch",
+              "reverse_tunnel_cluster_mismatch"};
     }
   }
-
-  auto& connection = parent_.read_callbacks_->connection();
 
   // Authenticate the handshake's bearer token (if configured) before validation and before the
   // socket is registered, so a forged or expired token can never yield a usable reverse tunnel.
   // On success this publishes the verified claims as dynamic metadata for %DYNAMIC_METADATA%
   // binding in the validation block below.
-  if (parent_.config_->jwtEnabled() &&
-      !parent_.config_->verifyHandshakeJwt(*headers_, connection.streamInfo())) {
-    if (parent_.config_->jwtRequired()) {
-      parent_.stats_.jwt_denied_.inc();
-      ENVOY_CONN_LOG(debug, "reverse_tunnel: jwt authentication failed", connection);
-      sendLocalReply(Http::Code::Unauthorized, "JWT authentication failed", nullptr, std::nullopt,
-                     "reverse_tunnel_jwt_denied");
-      connection.close(Network::ConnectionCloseType::FlushWrite);
-      return;
+  if (config_->jwtEnabled() && !config_->verifyHandshakeJwt(headers, conn.streamInfo())) {
+    if (config_->jwtRequired()) {
+      stats_.jwt_denied_.inc();
+      ENVOY_CONN_LOG(debug, "reverse_tunnel: jwt authentication failed", conn);
+      return {false, Http::Code::Unauthorized, "JWT authentication failed",
+              "reverse_tunnel_jwt_denied"};
     }
     // In audit mode (allow_missing_or_failed) count what enforcement would have rejected but let
     // the handshake proceed. No claims were published, so any %DYNAMIC_METADATA% binding will not
     // match.
-    parent_.stats_.jwt_would_deny_.inc();
-    ENVOY_CONN_LOG(debug, "reverse_tunnel: jwt authentication failed (audit mode, allowing)",
-                   connection);
+    stats_.jwt_would_deny_.inc();
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: jwt authentication failed (audit mode, allowing)", conn);
   }
 
   // Validate node_id, cluster_id, and tenant_id if validation is configured.
-  const ReverseTunnelValidationResult validation_result = parent_.config_->validateIdentifiers(
-      node_id, cluster_id, tenant_id, *headers_, connection.streamInfo());
+  const ReverseTunnelValidationResult validation_result =
+      config_->validateIdentifiers(node_id, cluster_id, tenant_id, headers, conn.streamInfo());
 
   // Emit validation metadata if configured.
-  parent_.config_->emitValidationMetadata(node_id, cluster_id, tenant_id, validation_result,
-                                          connection.streamInfo());
+  config_->emitValidationMetadata(node_id, cluster_id, tenant_id, validation_result,
+                                  conn.streamInfo());
 
   if (validation_result != ReverseTunnelValidationResult::ValidationPassed) {
     if (validation_result == ReverseTunnelValidationResult::Rejected) {
-      parent_.stats_.rejected_.inc();
+      stats_.rejected_.inc();
     } else {
-      parent_.stats_.validation_failed_.inc();
+      stats_.validation_failed_.inc();
     }
     ENVOY_CONN_LOG(debug,
                    "reverse_tunnel: handshake denied for node '{}', cluster '{}', tenant '{}', "
                    "result: {}",
-                   parent_.read_callbacks_->connection(), node_id, cluster_id, tenant_id,
-                   toStringView(validation_result));
-    sendLocalReply(
-        validation_result == ReverseTunnelValidationResult::Rejected ? Http::Code::TooManyRequests
-                                                                     : Http::Code::Forbidden,
-        toStringView(validation_result), nullptr, std::nullopt, toStringView(validation_result));
-    parent_.read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
-    return;
+                   conn, node_id, cluster_id, tenant_id, toStringView(validation_result));
+    return {false,
+            validation_result == ReverseTunnelValidationResult::Rejected
+                ? Http::Code::TooManyRequests
+                : Http::Code::Forbidden,
+            toStringView(validation_result), toStringView(validation_result)};
   }
 
-  // Respond. In upgrade mode we send `101 Switching Protocols` with the upgrade headers
-  // echoed; the HTTP/1 server codec (created with allow_upgrade) flushes them and stops
-  // parsing further bytes as HTTP, leaving the spliced connection for the tunnel.
-  auto resp_headers = Http::ResponseHeaderMapImpl::create();
-  if (parent_.config_->useHttpUpgrade()) {
-    resp_headers->setStatus(101);
-    resp_headers->setReferenceKey(Http::Headers::get().Connection,
-                                  Http::Headers::get().ConnectionValues.Upgrade);
-    resp_headers->setReferenceKey(
-        Http::Headers::get().Upgrade,
-        Bootstrap::ReverseConnection::ReverseConnectionUtility::REVERSE_TUNNEL_UPGRADE_PROTOCOL);
-  } else {
-    resp_headers->setStatus(200);
-  }
-  encoder_.encodeHeaders(*resp_headers, true);
-
-  // Extract DP-side tunnel initiation timestamp if present. Defaults to 0 (absent).
-  int64_t initiation_time_ms = 0;
-  const auto initiation_time_vals =
-      headers_->get(Bootstrap::ReverseConnection::reverseTunnelInitiationTimeHeader());
-  if (!initiation_time_vals.empty()) {
-    if (!absl::SimpleAtoi(initiation_time_vals[0]->value().getStringView(), &initiation_time_ms)) {
-      ENVOY_CONN_LOG(warn, "reverse_tunnel: failed to parse initiation-time header value '{}'",
-                     parent_.read_callbacks_->connection(),
-                     initiation_time_vals[0]->value().getStringView());
-      initiation_time_ms = 0;
-    }
-  }
-
-  // Extract the initiator's worker and connection identifiers if present. Both are optional so
-  // older initiators that do not advertise them are handled gracefully (empty values).
-  const auto initiator_worker_vals =
-      headers_->get(Bootstrap::ReverseConnection::reverseTunnelWorkerIdHeader());
-  const absl::string_view initiator_worker_id =
-      initiator_worker_vals.empty() ? absl::string_view{}
-                                    : initiator_worker_vals[0]->value().getStringView();
-  const auto initiator_connection_vals =
-      headers_->get(Bootstrap::ReverseConnection::reverseTunnelConnectionIdHeader());
-  const absl::string_view initiator_connection_id =
-      initiator_connection_vals.empty() ? absl::string_view{}
-                                        : initiator_connection_vals[0]->value().getStringView();
-
-  parent_.processAcceptedConnection(node_id, cluster_id, tenant_id, initiation_time_ms,
-                                    initiator_worker_id, initiator_connection_id);
-  parent_.stats_.accepted_.inc();
-
-  // Close the listener-side connection so tunnel bytes go to the duped fd, not back into
-  // this filter's codec. Required in upgrade mode; opt-in otherwise.
-  if (parent_.config_->useHttpUpgrade() || parent_.config_->autoCloseConnections()) {
-    auto& connection = parent_.read_callbacks_->connection();
-    Bootstrap::ReverseConnection::ReverseConnectionUtility::applySslQuietClose(connection);
-    connection.close(Network::ConnectionCloseType::FlushWrite);
-  }
+  return {true, Http::Code::OK, "", ""};
 }
 
-void ReverseTunnelFilter::processAcceptedConnection(absl::string_view node_id,
-                                                    absl::string_view cluster_id,
-                                                    absl::string_view tenant_id,
-                                                    int64_t initiation_time_ms,
-                                                    absl::string_view initiator_worker_id,
-                                                    absl::string_view initiator_connection_id) {
-  ENVOY_CONN_LOG(debug,
-                 "reverse_tunnel: connection accepted for node '{}' in cluster '{}' (tenant: '{}')",
-                 read_callbacks_->connection(), node_id, cluster_id, tenant_id);
-
+bool ReverseTunnelFilter::prepareAcceptedConnectionInternal() {
   Network::Connection& connection = read_callbacks_->connection();
 
-  // Lookup the reverse tunnel acceptor socket interface to retrieve the TLS registry.
-  // Note: This is a global lookup that should be thread-safe but may return nullptr
-  // if the socket interface isn't registered or we're in a test environment.
-  auto* socket_manager =
-      Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension::getThreadLocalSocketManager();
-  if (socket_manager == nullptr) {
-    ENVOY_CONN_LOG(debug, "reverse_tunnel: socket manager not available, skipping socket reuse",
-                   connection);
-    return;
+  // The worker-local socket manager owns the idle pool. Without it the tunnel cannot be registered.
+  if (Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension::getThreadLocalSocketManager() ==
+      nullptr) {
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: socket manager not available", connection);
+    return false;
   }
 
-  // Wrap the downstream socket with our custom IO handle to manage its lifecycle.
   const Network::ConnectionSocketPtr& socket = connection.getSocket();
   if (!socket || !socket->isOpen()) {
-    ENVOY_CONN_LOG(debug, "reverse_tunnel: original socket not available or not open",
-                   read_callbacks_->connection());
-    return;
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: original socket not available or not open", connection);
+    return false;
   }
 
-  // Duplicate the original socket's IO handle for reuse.
+  // Duplicate the fd now so the tunnel survives the handshake connection being closed in phase two.
   Network::IoHandlePtr wrapped_handle = socket->ioHandle().duplicate();
   if (!wrapped_handle || !wrapped_handle->isOpen()) {
     ENVOY_CONN_LOG(error, "reverse_tunnel: failed to duplicate socket handle", connection);
-    return;
+    return false;
   }
 
-  // Build a new ConnectionSocket from the duplicated handle, preserving addressing info.
   auto wrapped_socket = std::make_unique<Network::ConnectionSocketImpl>(
       std::move(wrapped_handle), socket->connectionInfoProvider().localAddress(),
       socket->connectionInfoProvider().remoteAddress());
-
-  // Reset file events on the new socket.
   wrapped_socket->ioHandle().resetFileEvents();
+
+  // Hold the duplicated socket until the acceptance response is flushed.
+  pending_socket_ = std::move(wrapped_socket);
+  return true;
+}
+
+void ReverseTunnelFilter::onAcceptanceResponseEncoded(uint64_t response_wire_bytes) {
+  // The bytes-sent callback reports the byte count of each write event, not a running total, so
+  // accumulate until the whole acceptance response has reached the wire before detaching the
+  // tunnel. A response split across writes under backpressure would otherwise never satisfy the
+  // threshold.
+  read_callbacks_->connection().addBytesSentCallback(
+      [this, response_wire_bytes, sent = uint64_t{0}](uint64_t bytes_sent) mutable -> bool {
+        sent += bytes_sent;
+        if (sent < response_wire_bytes) {
+          return true;
+        }
+        completeAcceptedConnection();
+        return false;
+      });
+}
+
+void ReverseTunnelFilter::completeAcceptedConnection() {
+  Network::Connection& connection = read_callbacks_->connection();
+
+  // The handshake is complete, so stop the deadline timer.
+  disarmHandshakeTimer();
+
+  auto* socket_manager =
+      Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension::getThreadLocalSocketManager();
+  if (socket_manager == nullptr || pending_socket_ == nullptr) {
+    // The worker-local socket manager went away between the two phases. Drop the duplicated fd.
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: socket manager unavailable at registration", connection);
+    stats_.registration_failed_.inc();
+    pending_socket_.reset();
+    Bootstrap::ReverseConnection::ReverseConnectionUtility::applySslQuietClose(connection);
+    connection.close(Network::ConnectionCloseType::NoFlush);
+    return;
+  }
+
+  Bootstrap::ReverseConnection::ReverseConnectionUtility::applySslQuietClose(connection);
 
   // Convert ping interval to seconds as required by the manager API.
   const std::chrono::seconds ping_seconds =
       std::chrono::duration_cast<std::chrono::seconds>(config_->pingInterval());
 
-  // Register the wrapped socket for reuse under the original identifiers. The socket manager
-  // derives any tenant-scoped internal keys itself so lifecycle logging can retain the original
-  // node, cluster, and tenant fields.
-  // Note: The socket manager is expected to be thread-safe.
-  // Get tenant isolation setting from socket manager (configured at bootstrap level).
+  // The socket manager derives any tenant-scoped internal keys itself, so lifecycle logging keeps
+  // the original node, cluster, and tenant fields.
   const bool tenant_isolation_enabled = socket_manager->tenantIsolationEnabled();
   const std::string socket_node_id =
       tenant_isolation_enabled
-          ? Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::
-                buildTenantScopedIdentifier(tenant_id, node_id)
-          : std::string(node_id);
+          ? Bootstrap::ReverseConnection::ReverseConnectionUtility::buildTenantScopedIdentifier(
+                pending_tenant_id_, pending_node_id_)
+          : pending_node_id_;
   const std::string socket_cluster_id =
       tenant_isolation_enabled
-          ? Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::
-                buildTenantScopedIdentifier(tenant_id, cluster_id)
-          : std::string(cluster_id);
+          ? Bootstrap::ReverseConnection::ReverseConnectionUtility::buildTenantScopedIdentifier(
+                pending_tenant_id_, pending_cluster_id_)
+          : pending_cluster_id_;
 
-  ENVOY_CONN_LOG(trace, "reverse_tunnel: registering wrapped socket for reuse", connection);
-  const int socket_fd = wrapped_socket->ioHandle().fdDoNotUse();
-  socket_manager->addConnectionSocket(std::string(node_id), std::string(cluster_id),
-                                      std::move(wrapped_socket), ping_seconds,
-                                      /* rebalanced= */ config_->skipRebalancing(), tenant_id,
-                                      initiator_worker_id, initiator_connection_id);
-  ENVOY_CONN_LOG(debug, "reverse_tunnel: successfully registered wrapped socket for reuse",
-                 connection);
+  const int socket_fd = pending_socket_->ioHandle().fdDoNotUse();
+  socket_manager->addConnectionSocket(
+      pending_node_id_, pending_cluster_id_, std::move(pending_socket_), ping_seconds,
+      /* rebalanced= */ config_->skipRebalancing(), pending_tenant_id_,
+      pending_initiator_worker_id_, pending_initiator_connection_id_);
+  stats_.accepted_.inc();
+  ENVOY_CONN_LOG(debug, "reverse_tunnel: registered tunnel socket for node '{}' cluster '{}'",
+                 connection, pending_node_id_, pending_cluster_id_);
 
-  // Report the connection to the extension -> reporter.
   if (auto extension = socket_manager->getUpstreamExtension()) {
-    extension->reportConnection(socket_node_id, socket_cluster_id, tenant_id, initiation_time_ms,
-                                socket_fd);
+    extension->reportConnection(socket_node_id, socket_cluster_id, pending_tenant_id_,
+                                pending_initiation_time_ms_, socket_fd);
   }
+
+  // Detach the handshake connection so the duplicated fd is the tunnel's only reader.
+  connection.close(Network::ConnectionCloseType::NoFlush);
 }
 
 } // namespace ReverseTunnel

@@ -1,15 +1,23 @@
 use crate::{
-  abi, bytes_to_module_buffer, drop_wrapped_c_void_ptr, ffi_export, str_to_module_buffer,
-  wrap_into_c_void_ptr, NEW_UPSTREAM_HTTP_TCP_BRIDGE_CONFIG_FUNCTION,
+  abi,
+  bytes_to_module_buffer,
+  drop_wrapped_c_void_ptr,
+  ffi_export,
+  str_to_module_buffer,
+  wrap_into_c_void_ptr,
+  EnvoyBuffer,
+  NEW_UPSTREAM_HTTP_TCP_BRIDGE_CONFIG_FUNCTION,
 };
+#[cfg(any(test, feature = "mock"))]
 use mockall::*;
+use std::cell::RefCell;
 
 thread_local! {
   // Scratch for the ABI slice descriptors read by `read_buffer_slices`. Reused across body reads on
   // the same worker thread to avoid a per-call allocation. It is only borrowed within a single call
   // and is never held across a re-entrant call.
-  static SLICE_DESCRIPTOR_SCRATCH: std::cell::RefCell<Vec<abi::envoy_dynamic_module_type_envoy_buffer>> =
-    const { std::cell::RefCell::new(Vec::new()) };
+  static SLICE_DESCRIPTOR_SCRATCH: RefCell<Vec<abi::envoy_dynamic_module_type_envoy_buffer>> =
+    const { RefCell::new(Vec::new()) };
 }
 
 /// The module-side bridge configuration.
@@ -35,6 +43,16 @@ pub trait UpstreamHttpTcpBridgeConfig: Send + Sync {
 /// One instance is created per HTTP request. The module controls the data flow by calling
 /// explicit callbacks on `envoy_bridge` (send_upstream_data, send_response, etc.) rather
 /// than returning status codes.
+///
+/// After the instance is dropped, Envoy closes its upstream connection if it is still open, so no
+/// other request reuses it, unless the module called
+/// [`EnvoyUpstreamHttpTcpBridge::enable_upstream_connection_reuse`] and Envoy can hand the
+/// connection on, as that method describes. When data sent with `send_upstream_data` is still
+/// queued as the request ends, Envoy first waits for the socket to take it, for as long as each
+/// write makes progress within one second, and otherwise tries to reset the connection, so the
+/// upstream does not mistake a cut request for a whole one. A reset of the request tries to reset
+/// the connection at once, and a close Envoy makes for another reason, such as when it shuts down
+/// or the host fails its health check, ends the wait with a plain close.
 pub trait UpstreamHttpTcpBridge: Send {
   /// Called when HTTP request headers are being encoded for the upstream.
   ///
@@ -68,7 +86,11 @@ pub trait UpstreamHttpTcpBridge: Send {
 }
 
 /// Envoy-side bridge operations available to the module.
-#[automock]
+///
+/// Envoy does not check the header and trailer names and values given to the response methods.
+/// Check any that come from upstream data or other untrusted input with
+/// [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
+#[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)]
 pub trait EnvoyUpstreamHttpTcpBridge: Send {
   /// Get a request header value by key at the given index.
@@ -79,8 +101,10 @@ pub trait EnvoyUpstreamHttpTcpBridge: Send {
   /// Get the number of request headers.
   fn get_request_headers_size(&self) -> usize;
 
-  /// Get all request headers as key-value pairs.
-  fn get_request_headers(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
+  /// Get all request headers as key-value [`EnvoyBuffer`] pairs.
+  ///
+  /// Returns an empty vector if there are no headers or the header map is not available.
+  fn get_request_headers<'a>(&'a self) -> Vec<(EnvoyBuffer<'a>, EnvoyBuffer<'a>)>;
 
   /// Get the current request buffer contents as a contiguous byte vector.
   fn get_request_buffer(&self) -> Vec<u8>;
@@ -88,7 +112,8 @@ pub trait EnvoyUpstreamHttpTcpBridge: Send {
   /// Get the raw TCP response data from the upstream as a contiguous byte vector.
   fn get_response_buffer(&self) -> Vec<u8>;
 
-  /// Send transformed data to the TCP upstream connection.
+  /// Send transformed data to the TCP upstream connection. Envoy drops data sent after
+  /// `end_stream` was true.
   fn send_upstream_data(&self, data: &[u8], end_stream: bool);
 
   /// Send a complete local response to the downstream client, ending the stream.
@@ -107,6 +132,23 @@ pub trait EnvoyUpstreamHttpTcpBridge: Send {
 
   /// Send response trailers to the downstream client, ending the stream.
   fn send_response_trailers<'a>(&self, trailers: &'a [(&'a str, &'a [u8])]);
+
+  /// Let the upstream connection serve another request to the same host after this request ends.
+  ///
+  /// Envoy otherwise closes the connection when the bridge is dropped, since only the module knows
+  /// where its protocol's exchange ends. Call this only once the upstream has sent its whole reply
+  /// to this request and will send nothing more for it, since any later bytes reach whichever
+  /// request uses the connection next. Reuse is best effort, so Envoy may still close the
+  /// connection when it cannot hand it on intact. Examples are a request that has not reached the
+  /// module in full, a connection the module or the upstream half-closed, paused reads, a write
+  /// buffer that has not drained since it went over its high watermark, data sent with
+  /// `send_upstream_data` that the socket has not taken yet, and a reset of the request, which
+  /// includes a response that ends before the request does. The next request to use the
+  /// connection can come from any downstream client or another user of the same TCP connection
+  /// pool, and it inherits whatever state this exchange left at the upstream. Its bridge cannot
+  /// tell that the connection was used before. Calling this again has no further effect, and the
+  /// module cannot revoke it.
+  fn enable_upstream_connection_reuse(&self);
 }
 
 struct EnvoyUpstreamHttpTcpBridgeImpl {
@@ -217,40 +259,15 @@ impl EnvoyUpstreamHttpTcpBridge for EnvoyUpstreamHttpTcpBridgeImpl {
     }
   }
 
-  fn get_request_headers(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let size = self.get_request_headers_size();
-    if size == 0 {
-      return Vec::new();
-    }
-    let mut headers: Vec<abi::envoy_dynamic_module_type_envoy_http_header> = vec![
-      abi::envoy_dynamic_module_type_envoy_http_header {
-        key_ptr: std::ptr::null_mut(),
-        key_length: 0,
-        value_ptr: std::ptr::null_mut(),
-        value_length: 0,
-      };
-      size
-    ];
-    let ok = unsafe {
-      abi::envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_headers(
-        self.raw,
-        headers.as_mut_ptr(),
-      )
-    };
-    if !ok {
-      return Vec::new();
-    }
-    headers
-      .iter()
-      .map(|h| unsafe {
-        (
-          crate::ffi_helpers::slice_from_raw_or_empty(h.key_ptr as *const u8, h.key_length)
-            .to_vec(),
-          crate::ffi_helpers::slice_from_raw_or_empty(h.value_ptr as *const u8, h.value_length)
-            .to_vec(),
+  fn get_request_headers(&self) -> Vec<(EnvoyBuffer<'_>, EnvoyBuffer<'_>)> {
+    crate::utility::collect_headers(
+      || self.get_request_headers_size(),
+      |headers| unsafe {
+        abi::envoy_dynamic_module_callback_upstream_http_tcp_bridge_get_request_headers(
+          self.raw, headers,
         )
-      })
-      .collect()
+      },
+    )
   }
 
   fn get_request_buffer(&self) -> Vec<u8> {
@@ -334,6 +351,14 @@ impl EnvoyUpstreamHttpTcpBridge for EnvoyUpstreamHttpTcpBridgeImpl {
         self.raw,
         trailers_ptr,
         trailer_vec.len(),
+      );
+    }
+  }
+
+  fn enable_upstream_connection_reuse(&self) {
+    unsafe {
+      abi::envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse(
+        self.raw,
       );
     }
   }
@@ -464,7 +489,7 @@ ffi_export! {
 #[macro_export]
 macro_rules! declare_upstream_http_tcp_bridge_init_functions {
   ($f:ident, $new_bridge_config_fn:expr) => {
-    #[no_mangle]
+    #[export_name = $crate::__export_name!("envoy_dynamic_module_on_program_init")]
     pub extern "C" fn envoy_dynamic_module_on_program_init() -> *const ::std::os::raw::c_char {
       match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
@@ -510,7 +535,7 @@ mod tests {
     result_buffer: *mut abi::envoy_dynamic_module_type_envoy_buffer,
     result_buffer_length: *mut usize,
   ) {
-    for i in 0..OVERFLOW_SLICE_COUNT {
+    for i in 0 .. OVERFLOW_SLICE_COUNT {
       *result_buffer.add(i) = abi::envoy_dynamic_module_type_envoy_buffer {
         ptr: &SLICE_BYTE as *const u8 as _,
         length: 1,

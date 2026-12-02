@@ -1,6 +1,8 @@
 #include "source/common/router/scoped_rds.h"
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/common/exception.h"
@@ -12,11 +14,13 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
+#include "source/common/common/thread.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/api_version.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/config/xds_resource.h"
+#include "source/common/event/deferred_task.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/init/watcher_impl.h"
 #include "source/common/protobuf/utility.h"
@@ -24,7 +28,9 @@
 #include "source/common/router/scoped_config_impl.h"
 #include "source/common/stats/prefix_utility.h"
 
+#include "absl/status/status.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 
 // Types are deeply nested under Envoy::Config::ConfigProvider; use 'using-directives' across all
 // ConfigProvider related types for consistency.
@@ -32,7 +38,6 @@ using Envoy::Config::ConfigProvider;
 using Envoy::Config::ConfigProviderInstanceType;
 using Envoy::Config::ConfigProviderManager;
 using Envoy::Config::ConfigProviderPtr;
-using Envoy::Config::ScopedResume;
 
 namespace Envoy {
 namespace Router {
@@ -46,33 +51,28 @@ ConfigProviderPtr create(
          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager::
              RouteSpecifierCase::kScopedRoutes);
   switch (config.scoped_routes().config_specifier_case()) {
-  case envoy::extensions::filters::network::http_connection_manager::v3::ScopedRoutes::
-      ConfigSpecifierCase::kScopedRouteConfigurationsList: {
-    const envoy::extensions::filters::network::http_connection_manager::v3::
-        ScopedRouteConfigurationsList& scoped_route_list =
-            config.scoped_routes().scoped_route_configurations_list();
+  case ScopedRoutes::ConfigSpecifierCase::kScopedRouteConfigurationsList:
     return scoped_routes_config_provider_manager.createStaticConfigProvider(
         RepeatedPtrUtil::convertToConstMessagePtrContainer<
             envoy::config::route::v3::ScopedRouteConfiguration,
-            ProtobufTypes::ConstMessagePtrVector>(scoped_route_list.scoped_route_configurations()),
+            ProtobufTypes::ConstMessagePtrVector>(config.scoped_routes()
+                                                      .scoped_route_configurations_list()
+                                                      .scoped_route_configurations()),
         factory_context,
         ScopedRoutesConfigProviderManagerOptArg(config.scoped_routes().name(),
                                                 config.scoped_routes().rds_config_source(),
                                                 init_manager));
-  }
-  case envoy::extensions::filters::network::http_connection_manager::v3::ScopedRoutes::
-      ConfigSpecifierCase::kScopedRds:
+  case ScopedRoutes::ConfigSpecifierCase::kScopedRds:
     return scoped_routes_config_provider_manager.createXdsConfigProvider(
         config.scoped_routes().scoped_rds(), factory_context, init_manager, stat_prefix,
         ScopedRoutesConfigProviderManagerOptArg(config.scoped_routes().name(),
                                                 config.scoped_routes().rds_config_source(),
                                                 init_manager));
-  case envoy::extensions::filters::network::http_connection_manager::v3::ScopedRoutes::
-      ConfigSpecifierCase::CONFIG_SPECIFIER_NOT_SET:
-    PANIC("not implemented");
+  case ScopedRoutes::ConfigSpecifierCase::CONFIG_SPECIFIER_NOT_SET: // LCOV_EXCL_LINE
+    PANIC("not implemented");                                       // LCOV_EXCL_LINE
   }
-  PANIC_DUE_TO_CORRUPT_ENUM;
-}
+  PANIC_DUE_TO_CORRUPT_ENUM; // LCOV_EXCL_LINE
+} // LCOV_EXCL_LINE
 
 ScopeKeyBuilderPtr createScopeKeyBuilder(
     const envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -255,7 +255,42 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::initRdsConfigPro
     parent_.onRdsConfigUpdate(scope_name_, route_provider_->configCast());
     return absl::OkStatus();
   });
+  if (on_demand_) {
+    rds_removal_callback_handle_ = route_provider_->subscription().addRemovalCallback([this]() {
+      onRouteConfigRemoved();
+      return absl::OkStatus();
+    });
+  }
   parent_.stats_.active_scopes_.inc();
+}
+
+void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRemoved() {
+  if (!on_demand_ || route_provider_ == nullptr) {
+    return;
+  }
+  ENVOY_LOG(debug, "Scope {}: on-demand route configuration removed, unloading", scope_name_);
+  // Requests paused on the scope are not stranded: they resume, re-resolve the
+  // scope and start a new on-demand fetch.
+  std::vector<std::function<void()>> pending;
+  pending.swap(on_demand_update_callbacks_);
+  // Drop the callback handles before the provider: they are owned by the
+  // provider's subscription.
+  rds_update_callback_handle_.reset();
+  rds_removal_callback_handle_.reset();
+  // The provider is the subscription's only owner and this runs from the
+  // subscription's own update, so the provider is released once the update
+  // has returned. The subscription goes away with the last provider
+  // referencing it, i.e. Envoy unsubscribes from the route configuration
+  // unless another scope still uses it.
+  Event::DeferredTaskUtil::deferredRun(
+      parent_.factory_context_.mainThreadDispatcher(),
+      [provider = std::move(route_provider_)]() mutable { provider.reset(); });
+  route_provider_.reset();
+  parent_.stats_.active_scopes_.dec();
+  parent_.onRdsConfigUpdate(scope_name_, nullptr);
+  for (auto& callback : pending) {
+    callback();
+  }
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::maybeInitRdsConfigProvider() {
@@ -276,8 +311,9 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::maybeInitRdsConf
   // Create route provider.
   envoy::extensions::filters::network::http_connection_manager::v3::Rds rds;
   rds.mutable_config_source()->MergeFrom(parent_.rds_config_source_);
-  rds.set_route_config_name(
-      parent_.scoped_route_map_[scope_name_]->configProto().route_configuration_name());
+  auto scope_info_iter = parent_.scoped_route_map_.find(scope_name_);
+  ASSERT(scope_info_iter != parent_.scoped_route_map_.end());
+  rds.set_route_config_name(scope_info_iter->second->configProto().route_configuration_name());
   initRdsConfigProvider(rds, srds_init_mgr);
   ENVOY_LOG(debug, fmt::format("Scope on demand update: {}", scope_name_));
   // If RouteConfiguration hasn't been initialized, routeConfig() return a shared_ptr to
@@ -296,39 +332,71 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
   envoy::extensions::filters::network::http_connection_manager::v3::Rds rds;
   rds.mutable_config_source()->MergeFrom(rds_config_source_);
   std::vector<ScopedRouteInfoConstSharedPtr> updated_scopes;
+  updated_scopes.reserve(resources.size());
   std::list<RdsRouteConfigProviderHelperPtr> to_be_removed_rds_providers;
+  std::vector<std::string> exception_msgs;
+  const bool map_initially_empty = scoped_route_map_.empty();
+  const bool rds_providers_initially_empty = route_provider_by_scope_.empty();
+  size_t net_new_scopes = map_initially_empty ? resources.size() : 0;
+  size_t net_new_rds_scopes = 0;
+  for (const auto& resource : resources) {
+    const auto& scoped_route =
+        Envoy::Protobuf::DynamicCastMessage<envoy::config::route::v3::ScopedRouteConfiguration>(
+            resource.get().resource());
+    if (!map_initially_empty && !scoped_route_map_.contains(scoped_route.name())) {
+      ++net_new_scopes;
+    }
+    if (!scoped_route.has_route_configuration() &&
+        (rds_providers_initially_empty ||
+         !route_provider_by_scope_.contains(scoped_route.name()))) {
+      ++net_new_rds_scopes;
+    }
+  }
+  // Reserves sufficient space in the maps to avoid memory allocation and rehashing during
+  // resource processing.
+  if (net_new_scopes > 0) {
+    scoped_route_map_.reserve(scoped_route_map_.size() + net_new_scopes);
+    scope_name_by_hash_.reserve(scope_name_by_hash_.size() + net_new_scopes);
+  }
+  if (net_new_rds_scopes > 0) {
+    route_provider_by_scope_.reserve(route_provider_by_scope_.size() + net_new_rds_scopes);
+  }
   for (const auto& resource : resources) {
     // Explicit copy so that we can std::move later.
     envoy::config::route::v3::ScopedRouteConfiguration scoped_route_config =
         Envoy::Protobuf::DynamicCastMessage<envoy::config::route::v3::ScopedRouteConfiguration>(
             resource.get().resource());
-    const std::string scope_name = scoped_route_config.name();
-    if (const auto& scope_info_iter = scoped_route_map_.find(scope_name);
-        scope_info_iter != scoped_route_map_.end()) {
-      if (scope_info_iter->second->configHash() == MessageUtil::hash(scoped_route_config)) {
-        continue;
-      }
-      // Remove the old key from scope_names_by_hash_ in case the scope key has changed. (If it
-      // hasn't, we'll just add it back anyway.)
-      if (scope_name_by_hash_.find(scope_info_iter->second->scopeKey().hash()) !=
-          scope_name_by_hash_.end()) {
-        scope_name_by_hash_.erase(scope_info_iter->second->scopeKey().hash());
-      }
+    const absl::string_view scope_name = scoped_route_config.name();
+    const auto scope_info_iter = scoped_route_map_.find(scope_name);
+    if (scope_info_iter != scoped_route_map_.end() &&
+        scope_info_iter->second->configHash() == MessageUtil::hash(scoped_route_config)) {
+      continue;
     }
     std::unique_ptr<RdsRouteConfigProviderHelper> rds_config_provider_helper;
     std::shared_ptr<ScopedRouteInfo> scoped_route_info = nullptr;
     if (scoped_route_config.has_route_configuration()) {
-      RouteConfigProviderPtr route_config_provider =
-          route_config_provider_manager_.createStaticRouteConfigProvider(
-              scoped_route_config.route_configuration(), factory_context_, init_manager,
-              factory_context_.messageValidationContext().staticValidationVisitor());
-      scoped_route_info = std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config),
-                                                            route_config_provider->configCast());
+      TRY_ASSERT_MAIN_THREAD {
+        RouteConfigProviderPtr route_config_provider =
+            route_config_provider_manager_.createStaticRouteConfigProvider(
+                scoped_route_config.route_configuration(), factory_context_, init_manager,
+                factory_context_.messageValidationContext().staticValidationVisitor());
+        scoped_route_info = std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config),
+                                                              route_config_provider->configCast());
+      }
+      END_TRY
+      CATCH(const EnvoyException& e, {
+        if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.srds_partial_acceptance")) {
+          throw;
+        }
+        exception_msgs.push_back(e.what());
+        continue;
+      });
       // If this is an update from a scoped route configuration specifying route_configuration_name
       // to one specifying route_configuration, then the RDS subscription is no longer needed. We
       // can remove the RDS config provider, but hold on to them until exiting the loop in case the
       // subscription is reused by another scope still to be added.
-      auto rds_config_provider_helper_iter = route_provider_by_scope_.find(scope_name);
+      auto rds_config_provider_helper_iter =
+          route_provider_by_scope_.find(scoped_route_info->scopeName());
       if (rds_config_provider_helper_iter != route_provider_by_scope_.end()) {
         to_be_removed_rds_providers.emplace_back(
             std::move(rds_config_provider_helper_iter->second));
@@ -336,26 +404,36 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
       }
     } else {
       if (scoped_route_config.route_configuration_name().empty()) {
-        return absl::InvalidArgumentError("route_configuration_name is empty.");
+        if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.srds_partial_acceptance")) {
+          return absl::InvalidArgumentError("route_configuration_name is empty.");
+        }
+        exception_msgs.push_back("route_configuration_name is empty.");
+        continue;
       }
       rds.set_route_config_name(scoped_route_config.route_configuration_name());
       std::unique_ptr<RdsRouteConfigProviderHelper> rds_config_provider_helper;
       if (scoped_route_config.on_demand() == false) {
         // For default scopes, create a rds helper with rds provider initialized.
-        rds_config_provider_helper =
-            std::make_unique<RdsRouteConfigProviderHelper>(*this, scope_name, rds, init_manager);
+        rds_config_provider_helper = std::make_unique<RdsRouteConfigProviderHelper>(
+            *this, std::string(scope_name), rds, init_manager);
         scoped_route_info = std::make_shared<ScopedRouteInfo>(
             std::move(scoped_route_config), rds_config_provider_helper->routeConfig());
       } else {
         // For on demand scopes, create a rds helper with rds provider uninitialized.
         rds_config_provider_helper =
-            std::make_unique<RdsRouteConfigProviderHelper>(*this, scope_name);
+            std::make_unique<RdsRouteConfigProviderHelper>(*this, std::string(scope_name));
         // scope_route_info->routeConfig() will be nullptr, because RouteConfiguration is not
         // loaded.
         scoped_route_info =
             std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config), nullptr);
       }
-      route_provider_by_scope_[scope_name] = std::move(rds_config_provider_helper);
+      route_provider_by_scope_[scoped_route_info->scopeName()] =
+          std::move(rds_config_provider_helper);
+    }
+    if (scope_info_iter != scoped_route_map_.end()) {
+      // Remove the old key from scope_names_by_hash_ in case the scope key has changed. (If it
+      // hasn't, we'll just add it back anyway.)
+      scope_name_by_hash_.erase(scope_info_iter->second->scopeKey().hash());
     }
     scope_name_by_hash_[scoped_route_info->scopeKey().hash()] = scoped_route_info->scopeName();
     scoped_route_map_[scoped_route_info->scopeName()] = scoped_route_info;
@@ -376,6 +454,17 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
       thread_local_scoped_config->addOrUpdateRoutingScopes(updated_scopes);
       return config;
     });
+  }
+  if (!exception_msgs.empty()) {
+    // Update config info (for /config_dump) and the all_scopes_ gauge to reflect the scopes
+    // that were partially accepted, while leaving config_reload_ and config_reload_time_ms_
+    // unchanged on NACK (matching CDS behavior).
+    if (!updated_scopes.empty()) {
+      setLastConfigInfo(std::optional<LastConfigInfo>({std::nullopt, version_info}));
+      setLastUpdated();
+    }
+    stats_.all_scopes_.set(scoped_route_map_.size());
+    return absl::InvalidArgumentError(absl::StrJoin(exception_msgs, ", "));
   }
   return any_applied;
 }
@@ -420,24 +509,17 @@ absl::Status ScopedRdsConfigSubscription::onConfigUpdate(
     const std::vector<Envoy::Config::DecodedResourceRef>& added_resources,
     const Protobuf::RepeatedPtrField<std::string>& removed_resources,
     const std::string& version_info) {
-  // Destruction of resume_rds will lift the floodgate for new RDS subscriptions.
   // Note in the case of partial acceptance, accepted RDS subscriptions should be started
   // despite of any error.
-  ScopedResume resume_rds;
   // If new route config sources come after the local init manager's initialize() been
   // called, the init manager can't accept new targets. Instead we use a local override which will
   // start new subscriptions but not wait on them to be ready.
   std::unique_ptr<Init::ManagerImpl> srds_init_mgr;
-  // NOTE: This should be defined after srds_init_mgr and resume_rds, as it depends on the
-  // srds_init_mgr, and we want a single RDS discovery request to be sent to management
+  // NOTE: This should be defined after srds_init_mgr, as it depends on the srds_init_mgr, and we
+  // want a single RDS discovery request to be sent to management
   // server.
   std::unique_ptr<Cleanup> srds_initialization_continuation;
   ASSERT(localInitManager().state() > Init::Manager::State::Uninitialized);
-  const auto type_url = Envoy::Config::getTypeUrl<envoy::config::route::v3::RouteConfiguration>();
-  // Pause RDS to not send a burst of RDS requests until we start all the new subscriptions.
-  // In the case that localInitManager is uninitialized, RDS is already paused
-  // either by Server init or LDS init.
-  resume_rds = factory_context_.xdsManager().pause(type_url);
   // if local init manager is initialized, the parent init manager may have gone away.
   if (localInitManager().state() == Init::Manager::State::Initialized) {
     srds_init_mgr =
@@ -479,8 +561,8 @@ absl::Status ScopedRdsConfigSubscription::onConfigUpdate(
   const bool any_applied = status_or_applied.value();
   const auto status = ConfigSubscriptionCommonBase::onConfigUpdate();
   if (!status.ok()) {
-    return status;
-  }
+    return status; // LCOV_EXCL_LINE
+  } // LCOV_EXCL_LINE
   if (any_applied || !to_be_removed_rds_providers.empty()) {
     setLastConfigInfo(std::optional<LastConfigInfo>({std::nullopt, version_info}));
   }
@@ -507,7 +589,9 @@ void ScopedRdsConfigSubscription::onRdsConfigUpdate(const std::string& scope_nam
     return config;
   });
   // The data plane may wait for the route configuration to come back.
-  route_provider_by_scope_[scope_name]->runOnDemandUpdateCallback();
+  auto provider_iter = route_provider_by_scope_.find(scope_name);
+  ASSERT(provider_iter != route_provider_by_scope_.end());
+  provider_iter->second->runOnDemandUpdateCallback();
 }
 
 // TODO(stevenzzzz): see issue #7508, consider generalizing this function as it overlaps with
@@ -603,7 +687,7 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
                                                            &thread_local_dispatcher]() {
       thread_local_dispatcher.post([route_config_updated_cb] { route_config_updated_cb(true); });
     };
-    std::string scope_name = iter->second;
+    const std::string& scope_name = iter->second;
     // Guard against scopes with inline route_configuration (e.g. default_routes)
     // which have an entry in scope_name_by_hash_ but not in route_provider_by_scope_.
     // Using find() instead of operator[] to avoid inserting a null unique_ptr.
@@ -630,21 +714,28 @@ ScopedRoutesConfigProviderManager::dumpConfigs(const Matchers::StringMatcher& na
   auto config_dump = std::make_unique<envoy::admin::v3::ScopedRoutesConfigDump>();
   for (const auto& element : configSubscriptions()) {
     auto subscription = element.second.lock();
-    ASSERT(subscription);
-
-    if (subscription->configInfo()) {
+    if (subscription && subscription->configInfo()) {
       auto* dynamic_config = config_dump->mutable_dynamic_scoped_route_configs()->Add();
       dynamic_config->set_version_info(subscription->configInfo().value().last_config_version_);
       const ScopedRdsConfigSubscription* typed_subscription =
           static_cast<ScopedRdsConfigSubscription*>(subscription.get());
       dynamic_config->set_name(typed_subscription->name());
       const ScopedRouteMap& scoped_route_map = typed_subscription->scopedRouteMap();
+      std::vector<const ScopedRouteInfo*> sorted_scopes;
+      sorted_scopes.reserve(scoped_route_map.size());
       for (const auto& it : scoped_route_map) {
         if (!name_matcher.match(it.second->configProto().name())) {
           continue;
         }
-        std::ignore = dynamic_config->mutable_scoped_route_configs()->Add()->PackFrom(
-            it.second->configProto());
+        sorted_scopes.push_back(it.second.get());
+      }
+      std::sort(sorted_scopes.begin(), sorted_scopes.end(),
+                [](const ScopedRouteInfo* a, const ScopedRouteInfo* b) {
+                  return a->scopeName() < b->scopeName();
+                });
+      for (const auto* scope : sorted_scopes) {
+        std::ignore =
+            dynamic_config->mutable_scoped_route_configs()->Add()->PackFrom(scope->configProto());
       }
       TimestampUtil::systemClockToTimestamp(subscription->lastUpdated(),
                                             *dynamic_config->mutable_last_updated());

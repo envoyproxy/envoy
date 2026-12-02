@@ -10,6 +10,21 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
+    name = "endpoint_config_dump_lib",
+    srcs = ["endpoint_config_dump.cc"],
+    hdrs = ["endpoint_config_dump.h"],
+    deps = [
+        "//envoy/common:matchers_interface",
+        "//envoy/upstream:cluster_manager_interface",
+        "//source/common/network:utility_lib",
+        "//source/common/protobuf",
+        "@envoy_api//envoy/admin/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/endpoint/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
     name = "cds_api_helper_lib",
     srcs = ["cds_api_helper.cc"],
     hdrs = ["cds_api_helper.h"],
@@ -54,6 +69,7 @@ envoy_cc_library(
         "//envoy/config:subscription_interface",
         "//envoy/protobuf:message_validator_interface",
         "//envoy/stats:stats_interface",
+        "//envoy/stats:stats_macros",
         "//envoy/upstream:cluster_manager_interface",
         "//source/common/common:minimal_logger_lib",
         "//source/common/config:resource_type_helper_lib",
@@ -79,10 +95,10 @@ envoy_cc_library(
     name = "cluster_manager_lib",
     srcs = ["cluster_manager_impl.cc"],
     hdrs = ["cluster_manager_impl.h"],
-    rbe_pool = "linux_x64_small",
     deps = [
         ":cds_api_lib",
         ":cluster_discovery_manager_lib",
+        ":cluster_dns_resolver_cache_lib",
         ":host_utility_lib",
         ":load_balancer_context_base_lib",
         ":load_stats_reporter_lib",
@@ -97,10 +113,13 @@ envoy_cc_library(
         "//envoy/ssl:context_manager_interface",
         "//envoy/thread_local:thread_local_interface",
         "//envoy/upstream:cluster_manager_interface",
+        "//source/common/access_log:access_log_lib",
         "//source/common/common:cleanup_lib",
         "//source/common/common:enum_to_int",
+        "//source/common/common:hash_lib",
         "//source/common/common:utility_lib",
         "//source/common/config:custom_config_validators_lib",
+        "//source/common/config:dependent_type_urls_lib",
         "//source/common/config:null_grpc_mux_lib",
         "//source/common/config:subscription_factory_lib",
         "//source/common/config:utility_lib",
@@ -119,10 +138,13 @@ envoy_cc_library(
         "//source/common/router:router_lib",
         "//source/common/router:shadow_writer_lib",
         "//source/common/shared_pool:shared_pool_lib",
+        "//source/common/stats:prefix_utility_lib",
+        "//source/common/stats:utility_lib",
         "//source/common/tcp:async_tcp_client_lib",
         "//source/common/tcp:conn_pool_lib",
         "//source/common/upstream:priority_conn_pool_map_impl_lib",
         "//source/common/upstream:upstream_lib",
+        "//source/server:generic_factory_context_lib",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
@@ -224,6 +246,18 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "multi_health_checker_lib",
+    srcs = ["multi_health_checker.cc"],
+    hdrs = ["multi_health_checker.h"],
+    deps = [
+        ":health_checker_lib",
+        "//envoy/upstream:health_checker_interface",
+        "//source/common/common:callback_impl_lib",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
     name = "health_checker_lib",
     srcs = ["health_checker_impl.cc"],
     hdrs = ["health_checker_impl.h"],
@@ -240,6 +274,19 @@ envoy_cc_library(
         "//source/common/router:router_lib",
         "//source/common/http:codec_client_lib",
         "//source/common/upstream:host_utility_lib",
+    ],
+)
+
+envoy_cc_library(
+    name = "host_lookup_map_lib",
+    hdrs = ["host_lookup_map.h"],
+    deps = [
+        "//envoy/upstream:upstream_interface",
+        "//source/common/common:macros",
+        "//source/common/common:persistent_hash_map_lib",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/hash",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
 
@@ -278,12 +325,18 @@ envoy_cc_library(
     srcs = ["load_stats_reporter_impl.cc"],
     hdrs = ["load_stats_reporter_impl.h"],
     deps = [
+        "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:stats_macros",
         "//envoy/upstream:cluster_manager_interface",
+        "//envoy/upstream:host_description_interface",
         "//envoy/upstream:load_stats_reporter_interface",
+        "//envoy/upstream:upstream_interface",
         "//source/common/common:minimal_logger_lib",
         "//source/common/grpc:async_client_lib",
+        "//source/common/runtime:runtime_features_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@envoy_api//envoy/config/endpoint/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/load_stats/v3:pkg_cc_proto",
     ],
 )
@@ -390,7 +443,6 @@ envoy_cc_library(
 envoy_cc_library(
     name = "upstream_lib",
     srcs = ["upstream_impl.cc"],
-    rbe_pool = "linux_x64_small",
     deps = [
         ":cluster_factory_lib",
         ":default_local_address_selector_factory",
@@ -412,6 +464,7 @@ envoy_cc_library(
         "//envoy/network:dns_interface",
         "//envoy/network:listen_socket_interface",
         "//envoy/registry",
+        "//envoy/router:router_interface",
         "//envoy/ssl:context_interface",
         "//envoy/upstream:health_checker_interface",
         "//source/common/common:dns_utils_lib",
@@ -468,6 +521,7 @@ envoy_cc_library(
         "upstream_impl.h",
     ],
     deps = [
+        ":host_lookup_map_lib",
         ":load_balancer_context_base_lib",
         ":locality_pool_lib",
         ":resource_manager_lib",
@@ -510,6 +564,7 @@ envoy_cc_library(
         "//source/extensions/upstreams/http:config",
         "//source/extensions/upstreams/tcp:config",
         "//source/server:transport_socket_config_lib",
+        "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
@@ -519,11 +574,29 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "cluster_dns_resolver_cache_lib",
+    srcs = ["cluster_dns_resolver_cache.cc"],
+    hdrs = ["cluster_dns_resolver_cache.h"],
+    deps = [
+        "//envoy/api:api_interface",
+        "//envoy/common:exception_lib",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/network:dns_resolver_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:minimal_logger_lib",
+        "//source/common/protobuf:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
     name = "cluster_factory_lib",
     srcs = ["cluster_factory_impl.cc"],
     deps = [
         ":cluster_factory_includes",
         ":health_checker_lib",
+        ":multi_health_checker_lib",
         ":upstream_includes",
         "//envoy/event:dispatcher_interface",
         "//envoy/event:timer_interface",
@@ -549,6 +622,7 @@ envoy_cc_library(
     name = "cluster_factory_includes",
     hdrs = ["cluster_factory_impl.h"],
     deps = [
+        ":cluster_dns_resolver_cache_lib",
         ":load_balancer_context_base_lib",
         ":outlier_detection_lib",
         ":resource_manager_lib",
@@ -600,6 +674,19 @@ envoy_cc_library(
     ],
     deps = [
         "//envoy/upstream:upstream_interface",
+    ],
+)
+
+envoy_cc_library(
+    name = "udp_source_address_policy_lib",
+    srcs = ["udp_source_address_policy.cc"],
+    hdrs = ["udp_source_address_policy.h"],
+    deps = [
+        "//envoy/network:address_interface",
+        "//envoy/network:socket_interface",
+        "//envoy/upstream:upstream_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/network:socket_option_factory_lib",
     ],
 )
 

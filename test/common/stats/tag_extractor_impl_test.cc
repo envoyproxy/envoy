@@ -174,6 +174,14 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   regex_tester.testRegex("cluster.ratelimit.upstream_rq_timeout", "cluster.upstream_rq_timeout",
                          {cluster_tag});
 
+  // Health check name
+  Tag health_check_tag;
+  health_check_tag.name_ = tag_names.HEALTH_CHECK_NAME;
+  health_check_tag.value_ = "hc";
+
+  regex_tester.testRegex("cluster.ratelimit.health_check.name.hc.attempt",
+                         "cluster.health_check.attempt", {cluster_tag, health_check_tag});
+
   // Listener SSL
   Tag listener_address;
   listener_address.name_ = tag_names.LISTENER_ADDRESS;
@@ -433,19 +441,19 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   worker_id.value_ = "123";
 
   regex_tester.testRegex("listener_manager.worker_123.dispatcher.loop_duration_us",
-                         "listener_manager.worker_dispatcher.loop_duration_us", {worker_id});
+                         "listener_manager.worker.dispatcher.loop_duration_us", {worker_id});
 
   // Listener worker id
   listener_address.value_ = "127.0.0.1_3012";
   regex_tester.testRegex("listener.127.0.0.1_3012.worker_123.downstream_cx_active",
-                         "listener.worker_downstream_cx_active", {listener_address, worker_id});
+                         "listener.worker.downstream_cx_active", {listener_address, worker_id});
 
   listener_address.value_ = "myprefix";
   regex_tester.testRegex("listener.myprefix.worker_123.downstream_cx_active",
-                         "listener.worker_downstream_cx_active", {listener_address, worker_id});
+                         "listener.worker.downstream_cx_active", {listener_address, worker_id});
 
   // Server worker id
-  regex_tester.testRegex("server.worker_123.watchdog_miss", "server.worker_watchdog_miss",
+  regex_tester.testRegex("server.worker_123.watchdog_miss", "server.worker.watchdog_miss",
                          {worker_id});
 
   // Thrift Proxy Prefix
@@ -473,6 +481,20 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   connection_limit_prefix.value_ = "my_connection_limit_prefix";
   regex_tester.testRegex("connection_limit.my_connection_limit_prefix.limited_connections",
                          "connection_limit.limited_connections", {connection_limit_prefix});
+
+  // Request Mirror Policy Prefix
+  Tag mirror_prefix;
+  mirror_prefix.name_ = tag_names.MIRROR_PREFIX;
+  mirror_prefix.value_ = "my_mirror_prefix";
+  regex_tester.testRegex("mirror.my_mirror_prefix.rq_started", "mirror.rq_started",
+                         {mirror_prefix});
+
+  // Request Mirror Policy Prefix containing dots
+  Tag dotted_mirror_prefix;
+  dotted_mirror_prefix.name_ = tag_names.MIRROR_PREFIX;
+  dotted_mirror_prefix.value_ = "my.mirror.prefix";
+  regex_tester.testRegex("mirror.my.mirror.prefix.rq_no_cluster", "mirror.rq_no_cluster",
+                         {dotted_mirror_prefix});
 
   // RBAC Filter Prefix
   Tag rbac_prefix;
@@ -506,6 +528,28 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   regex_tester.testRegex("http.hcm_prefix.rbac.prefix.policy.my_rbac_policy.shadow_denied",
                          "http.rbac.policy.shadow_denied",
                          {rbac_http_hcm_prefix, rbac_http_prefix, rbac_policy_name});
+
+  // RBAC Network Filter Rules Prefix and Per-Policy Prefix
+  Tag rbac_rules_prefix;
+  rbac_rules_prefix.name_ = tag_names.RBAC_RULES_PREFIX;
+  rbac_rules_prefix.value_ = "shadow_prefix";
+  regex_tester.testRegex("my_rbac_prefix.rbac.shadow_prefix.shadow_allowed", "rbac.shadow_allowed",
+                         {rbac_prefix, rbac_rules_prefix});
+  regex_tester.testRegex("my_rbac_prefix.rbac.policy.my_rbac_policy.denied", "rbac.policy.denied",
+                         {rbac_prefix, rbac_policy_name});
+  regex_tester.testRegex("my_rbac_prefix.rbac.shadow_prefix.policy.my_rbac_policy.shadow_denied",
+                         "rbac.policy.shadow_denied",
+                         {rbac_prefix, rbac_rules_prefix, rbac_policy_name});
+
+  // RBAC Upstream HTTP Filter Per-Policy Prefix
+  Tag rbac_cluster_name;
+  rbac_cluster_name.name_ = tag_names.CLUSTER_NAME;
+  rbac_cluster_name.value_ = "fake_cluster";
+  regex_tester.testRegex("cluster.fake_cluster.rbac.policy.my_rbac_policy.denied",
+                         "cluster.rbac.policy.denied", {rbac_cluster_name, rbac_policy_name});
+  regex_tester.testRegex("cluster.fake_cluster.rbac.prefix.policy.my_rbac_policy.shadow_denied",
+                         "cluster.rbac.prefix.policy.shadow_denied",
+                         {rbac_cluster_name, rbac_policy_name});
 
   // Proxy Protocol stat prefix
   Tag proxy_protocol_prefix;
@@ -550,6 +594,23 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   sds_resource.name_ = tag_names.XDS_RESOURCE_NAME;
   sds_resource.value_ = "xds_trusted_ca";
   regex_tester.testRegex("sds.xds_trusted_ca.update_attempt", "sds.update_attempt", {sds_resource});
+
+  // Upstream per-zone stats
+  Tag from_zone;
+  from_zone.name_ = tag_names.UPSTREAM_FROM_ZONE;
+  from_zone.value_ = "zone_a";
+  Tag to_zone;
+  to_zone.name_ = tag_names.UPSTREAM_TO_ZONE;
+  to_zone.value_ = "zone_b";
+  regex_tester.testRegex("cluster.test_cluster.zone.zone_a.zone_b.upstream_rq_200",
+                         "cluster.zone.upstream_rq",
+                         {test_cluster, from_zone, to_zone, response_code});
+  regex_tester.testRegex("cluster.test_cluster.alt_prefix.zone.zone_a.zone_b.upstream_rq_time",
+                         "cluster.alt_prefix.zone.upstream_rq_time",
+                         {test_cluster, from_zone, to_zone});
+  regex_tester.testRegex("cluster.test_cluster.zone.zone_a.zone_b.thrift.upstream_resp_success",
+                         "cluster.zone.thrift.upstream_resp_success",
+                         {test_cluster, from_zone, to_zone});
 }
 
 TEST(TagExtractorTest, ExtAuthzTagExtractors) {
@@ -573,6 +634,42 @@ TEST(TagExtractorTest, ExtAuthzTagExtractors) {
                          {listener_http_prefix, ext_authz_prefix});
   regex_tester.testRegex("cluster.grpc_cluster.ext_authz.authpfx.ok", "cluster.ext_authz.ok",
                          {grpc_cluster, ext_authz_prefix});
+}
+
+TEST(TagExtractorTest, GoogleGrpcClientPrefixTagExtractors) {
+  DefaultTagRegexTester tester;
+  const auto& names = Config::TagNames::get();
+  const Tag client{names.GOOGLE_GRPC_CLIENT_PREFIX, "control.example"};
+  const Tag secret{names.XDS_RESOURCE_NAME, "cert"};
+
+  tester.testRegex("grpc.accesslog.streams_closed_14", "grpc.streams_closed_14",
+                   {{names.GOOGLE_GRPC_CLIENT_PREFIX, "accesslog"}});
+  tester.testRegex("listener_manager.lds.grpc.control.example.streams_total",
+                   "listener_manager.lds.grpc.streams_total", {client});
+  tester.testRegex("sds.cert.grpc.control.example.streams_closed_12", "sds.grpc.streams_closed_12",
+                   {secret, client});
+  tester.testRegex(
+      "extension_config_discovery.http_filter.payments.v1.grpc.control.example.streams_total",
+      "extension_config_discovery.http_filter.payments.v1.grpc.streams_total", {client});
+
+  tester.testRegex("listener_manager.lds.grpc.control.example.google_grpc_client_creation",
+                   "listener_manager.lds.grpc.google_grpc_client_creation", {client});
+
+  // A resource can contain ".grpc." even when the metric is unrelated to the gRPC client.
+  tester.testRegex("sds.cert.grpc.prod.key_rotation_failed", "sds.grpc.prod.key_rotation_failed",
+                   {secret});
+  tester.testRegex("extension_config_discovery.http_filter.payments.grpc.prod.config_reload",
+                   "extension_config_discovery.http_filter.payments.grpc.prod.config_reload", {});
+  tester.testRegex("listener_manager.lds.grpc.control.example.streams_closed_invalid",
+                   "listener_manager.lds.grpc.control.example.streams_closed_invalid", {});
+
+  // The flat name cannot distinguish resource "cert" / client "prod.grpc.control" from
+  // resource "cert.grpc.prod" / client "control".
+  tester.testRegex("sds.cert.grpc.prod.grpc.control.streams_total",
+                   "sds.grpc.prod.grpc.control.streams_total", {secret});
+  tester.testRegex(
+      "extension_config_discovery.http_filter.payments.grpc.grpc.control.streams_closed_0",
+      "extension_config_discovery.http_filter.payments.grpc.grpc.control.streams_closed_0", {});
 }
 
 TEST(TagExtractorTest, ExtractRegexPrefix) {

@@ -8,7 +8,8 @@
 #include <vector>
 
 #include "envoy/access_log/access_log.h"
-#include "envoy/config/core/v3/base.pb.h"
+#include "envoy/buffer/buffer.h"
+#include "envoy/common/platform.h"
 #include "envoy/network/io_handle.h"
 #include "envoy/network/socket.h"
 #include "envoy/stats/scope.h"
@@ -19,7 +20,9 @@
 #include "source/common/network/filter_impl.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_interface.h"
+#include "source/common/stats/timespan_impl.h"
 #include "source/common/upstream/load_balancer_context_base.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/handshake_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/downstream_reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/rc_connection_wrapper.h"
@@ -38,7 +41,6 @@ namespace ReverseConnection {
 // Forward declarations.
 class ReverseTunnelInitiatorExtension;
 class ReverseConnectionIOHandle;
-struct HandshakeHeader;
 
 namespace {
 // HTTP protocol constants.
@@ -86,14 +88,13 @@ struct ReverseConnectionSocketConfig {
   std::string src_cluster_id; // Cluster identifier of local envoy instance.
   std::string src_node_id;    // Node identifier of local envoy instance.
   std::string src_tenant_id;  // Tenant identifier of local envoy instance.
-  std::string request_path{
-      std::string(ReverseConnectionUtility::DEFAULT_REVERSE_TUNNEL_REQUEST_PATH)};
-  std::vector<envoy::config::core::v3::HeaderValueOption>
-      additional_headers;       // Additional headers for the handshake request.
-  bool use_http_upgrade{false}; // Negotiate handshake as HTTP/1.1 Upgrade -> 101.
-  std::shared_ptr<const std::vector<HandshakeHeader>> handshake_headers;
+  // Creates the per-connection initiator handshake. Always set by the extension; a dial without
+  // one fails.
+  std::shared_ptr<const InitiatorHandshakeConfigurator> handshake_configurator;
   // How often to re-check each host and dial missing tunnels.
   uint64_t maintain_interval_ms{ReverseConnectionUtility::kDefaultMaintainIntervalMs};
+  // Deadline for receiving the handshake response after a dial opens the connection.
+  uint64_t handshake_timeout_ms{15000};
   // TODO(basundhara-c): Add support for multiple remote clusters using the same
   // ReverseConnectionIOHandle. Currently, each ReverseConnectionIOHandle handles
   // reverse connections for a single upstream cluster since a different ReverseConnectionAddress
@@ -148,8 +149,8 @@ public:
 
   /**
    * Override of accept method for reverse connections.
-   * Returns established reverse connections when they become available. This is woken up using the
-   * trigger pipe when a tcp connection to an upstream cluster is established.
+   * Returns established reverse connections when they become available. maybePushConn() activates a
+   * read event when a tcp connection to an upstream cluster is established.
    * @param addr pointer to store the client address information.
    * @param addrlen pointer to the length of the address structure.
    * @return IoHandlePtr for the accepted reverse connection, or nullptr if none available.
@@ -188,10 +189,22 @@ public:
   Api::IoCallUint64Result close() override;
 
   /**
+   * Return a fresh, unstarted reverse connection handle rather than a raw fd dup. The listener
+   * manager duplicates the listen socket per worker under ``reuse_port`` and on every LDS update,
+   * and a raw dup of this handle's fd never dials and can auto-bind an unadvertised port. The copy
+   * shares the configuration and backs its own dial loop once the worker initializes it.
+   * @return a new ReverseConnectionIOHandle over a fresh unbound TCP socket.
+   */
+  Network::IoHandlePtr duplicate() override;
+
+  /**
    * Stop reverse-connection maintenance on listener teardown. On the owning worker this also
    * shuts down in-flight handshake wrappers and deferred-deletes them.
    */
   void resetFileEvents() override;
+
+  // When enabled, stop the dial loop even when the listener has no accepted connections to notify.
+  void onListenerDrain() override;
 
   /**
    * Triggers the reverse connection workflow.
@@ -202,6 +215,24 @@ public:
    */
   void initializeFileEvent(Event::Dispatcher& dispatcher, Event::FileReadyCb cb,
                            Event::FileTriggerType trigger, uint32_t events) override;
+
+  // Check and signal to the listener that a new connection is available.
+  void maybePushConn() {
+    if (listener_want_read_ && !established_connections_.empty()) {
+      activateFileEvents(Event::FileReadyType::Read);
+    }
+  }
+
+  /**
+   * Enable the file events.
+   */
+  void enableFileEvents(uint32_t events) override {
+    listener_want_read_ = events & Event::FileReadyType::Read;
+    // Cancel the existing events for overload management.
+    // If the listener wants to read we will push in the maybePushConn().
+    Network::IoSocketHandleImpl::enableFileEvents(0);
+    maybePushConn();
+  }
 
   // Network::ConnectionCallbacks.
   /**
@@ -229,24 +260,19 @@ public:
     return Api::SysCallIntResult{0, 0};
   }
 
-  /**
-   * Get the file descriptor for the pipe monitor used to wake up accept().
-   * @return the file descriptor for the pipe monitor
-   */
-  int getPipeMonitorFd() const;
-
   // Callbacks from RCConnectionWrapper.
   /**
    * Called when a reverse connection handshake completes. This method wakes up accept() if the
    * reverse connection handshake was successful. If not, it performs necessary cleanup and triggers
    * backoff for the host.
-   * @param error error message if the handshake failed, empty string if successful.
+   * @param outcome the terminal handshake outcome; success flag drives accept, message drives the
+   * access log on failure.
    * @param wrapper pointer to the connection wrapper that wraps over the established connection.
    * @param closed whether the connection was closed during handshake.
    * @param retry_after optional server-provided cool-off hint (from a ``Retry-After`` header on a
    * 429 handshake response) to use as the per-host backoff; ignored when unset.
    */
-  void onConnectionDone(const std::string& error, RCConnectionWrapper* wrapper, bool closed,
+  void onConnectionDone(const HandshakeOutcome& outcome, RCConnectionWrapper* wrapper, bool closed,
                         std::optional<std::chrono::milliseconds> retry_after = std::nullopt);
 
   // Backoff logic for connection failures.
@@ -257,7 +283,8 @@ public:
    * @return true if connection attempt should be made, false if in backoff.
    */
   bool shouldAttemptConnectionToHost(const std::string& host_address,
-                                     const std::string& cluster_name);
+                                     const std::string& cluster_name,
+                                     const RemoteClusterConnectionConfig& cluster_config);
 
   /**
    * Track a connection failure for a specific host and cluster and trigger backoff logic.
@@ -304,8 +331,9 @@ public:
                              const std::string& connection_key);
 
   /**
-   * Handle downstream connection closure and update internal maps so that the next
-   * maintenance cycle re-initiates the connection.
+   * Handle downstream connection closure: drop the key from tracking (if still present) and always
+   * emit a connection_closed access log. When the key was already removed at drain time, host and
+   * cluster in the log may be empty; correlate via connection_key / connection_id.
    * @param connection_key the unique key identifying the closed connection.
    * @param connection_id the initiator's per-connection identifier for the closed connection.
    */
@@ -314,13 +342,28 @@ public:
   /**
    * Drop a tunnel from tracking because it has begun draining (the downstream HCM sent a
    * shutdownNotice/GOAWAY due to max_connection_duration or graceful shutdown, or the peer sent a
-   * GOAWAY) and kick maintenance to dial a replacement immediately. The underlying TCP socket is
-   * left alone so in-flight HTTP/2 streams can finish; onDownstreamConnectionClosed() no-ops when
-   * the socket eventually closes.
+   * GOAWAY) and kick maintenance to dial a replacement immediately. Emits a connection_draining
+   * access log. The underlying TCP socket is left alone so in-flight HTTP/2 streams can finish;
+   * onDownstreamConnectionClosed() later still emits connection_closed (host/cluster may be empty
+   * because the key was already dropped) so the close can be correlated via connection_key /
+   * connection_id.
    *
    * @param connection_key the local-address string of the outbound tunnel socket.
+   * @param connection_id the initiator's per-connection identifier for access-log correlation.
    */
-  void markTunnelDrainingAndDialReplacement(const std::string& connection_key);
+  void markTunnelDrainingAndDialReplacement(const std::string& connection_key,
+                                            uint64_t connection_id);
+
+  /**
+   * Stop creating tunnels when the listener begins draining. Must run on the worker dispatcher.
+   * Cancels pending handshakes and queued accepts while preserving accepted tunnel sockets.
+   * This is permanent for this listener, including an admin drain with skip_exit. Repeated calls
+   * are harmless; restarting tunnel initiation requires replacing the listener.
+   */
+  void stopInitiatingConnections();
+
+  // A draining listener becomes ineligible as soon as the runtime guard is enabled.
+  bool canInitiateConnections() const;
 
   /**
    * Remove a connection key from per-host tracking (the key set and its state gauge). Shared by the
@@ -334,7 +377,7 @@ public:
   /**
    * Child DownstreamReverseConnectionIOHandles register/unregister here at construction/destruction
    * so that, if this parent is destroyed while a tunnel connection is still draining, it can null
-   * each child's back-pointer (see cleanup()) and the child's parent() safely returns nullptr.
+   * each child's back-pointer (see cleanup()) and child drain/close notifications become no-ops.
    */
   void registerChildIoHandle(DownstreamReverseConnectionIOHandle& child) {
     child_io_handles_.insert(&child);
@@ -356,27 +399,27 @@ public:
   ReverseTunnelInitiatorExtension* getDownstreamExtension() const;
 
   /**
-   * @return reference to the configured HTTP handshake request path.
+   * @return the handshake response deadline applied to each dial attempt.
    */
-  const std::string& requestPath() const { return config_.request_path; }
-
-  /**
-   * @return reference to the additional headers for the handshake request.
-   */
-  const std::vector<envoy::config::core::v3::HeaderValueOption>& additionalHeaders() const {
-    return config_.additional_headers;
+  std::chrono::milliseconds handshakeTimeout() const {
+    return std::chrono::milliseconds(config_.handshake_timeout_ms);
   }
 
   /**
-   * @return whether the handshake is negotiated as an HTTP/1.1 Upgrade exchange.
+   * @return the factory creating per-connection initiator handshakes. Null only when the socket
+   * was built without the extension, in which case a dial fails.
    */
-  bool useHttpUpgrade() const { return config_.use_http_upgrade; }
+  const InitiatorHandshakeConfigurator* handshakeConfigurator() const {
+    return config_.handshake_configurator.get();
+  }
 
   /**
-   * @return handshake headers (key + append action + value formatter), or nullptr if none.
+   * @return "src_node:src_cluster:src_tenant", the key used by the /reverse_tunnel/tunnels admin
+   * endpoint.
    */
-  const std::shared_ptr<const std::vector<HandshakeHeader>>& handshakeHeaders() const {
-    return config_.handshake_headers;
+  std::string connectionInfo() const {
+    return fmt::format("{}:{}:{}", config_.src_node_id, config_.src_cluster_id,
+                       config_.src_tenant_id);
   }
 
 private:
@@ -452,18 +495,6 @@ private:
    */
   void cleanup();
 
-  // Pipe trigger mechanism helpers
-  /**
-   * Create trigger pipe used to wake up accept() when a connection is established.
-   */
-  void createTriggerPipe();
-
-  /**
-   * Check if trigger pipe is ready for use.
-   * @return true if initialized and ready
-   */
-  bool isTriggerPipeReady() const;
-
   // Host/cluster mapping management
   /**
    * Update cluster -> host mappings from the cluster manager. Called before connection initiation
@@ -472,7 +503,8 @@ private:
    * @param hosts the list of hosts in the cluster
    */
   void maybeUpdateHostsMappingsAndConnections(const std::string& cluster_id,
-                                              const std::vector<std::string>& hosts);
+                                              const std::vector<std::string>& hosts,
+                                              const RemoteClusterConnectionConfig& cluster_config);
 
   /**
    * Remove stale host entries and close associated connections.
@@ -493,20 +525,23 @@ private:
   struct HostConnectionInfo {
     std::string host_address;                                // Host address
     std::string cluster_name;                                // Cluster to which host belongs
-    absl::flat_hash_set<std::string> connection_keys;        // Connection keys for stats tracking
+    absl::flat_hash_set<std::string> connection_keys{};      // Connection keys for stats tracking
     uint32_t target_connection_count;                        // Target connection count for the host
     uint32_t failure_count{0};                               // Number of consecutive failures
     std::chrono::steady_clock::time_point last_failure_time; // NO_CHECK_FORMAT(real_time)
     std::chrono::steady_clock::time_point backoff_until;     // NO_CHECK_FORMAT(real_time)
     absl::flat_hash_map<std::string, ReverseConnectionState>
-        connection_states;        // State tracking per connection
+        connection_states{};      // State tracking per connection
     uint32_t connecting_count{0}; // Number of pending connections.
     // Wall-clock epoch millis of the first dial in the current establishment episode. Set on the
-    // first dial made while the host has no live connection, carried unchanged across handshake
-    // retries, and cleared on handshake success. This makes retries during initial establishment
-    // report the original intent time, while a redial after a previously-established connection
-    // drops starts a fresh episode.
-    std::optional<int64_t> episode_initiation_time_ms;
+    // first dial while the host is below target capacity, carried across handshake retries, and
+    // cleared when the host reaches target connection count (or when a new episode starts after
+    // capacity drops). Setup-time span is armed with this stamp.
+    std::optional<int64_t> episode_initiation_time_ms{};
+    std::unique_ptr<Stats::HistogramCompletableTimespanImpl> setup_time_span{};
+
+    HostConnectionInfo(absl::string_view host_address, absl::string_view cluster_name,
+                       uint32_t target_connection_count, Event::Dispatcher& dispatcher);
   };
 
   // Map from host address to connection info.
@@ -520,6 +555,7 @@ private:
   const ReverseConnectionSocketConfig config_; // Configuration for reverse connections
   Upstream::ClusterManager& cluster_manager_;
   ReverseTunnelInitiatorExtension* extension_;
+  Stats::Scope& scope_; // Stats scope, forwarded to handles created by duplicate().
 
   // Connection wrapper management
   std::vector<std::unique_ptr<RCConnectionWrapper>>
@@ -527,18 +563,24 @@ private:
   // Mapping from wrapper to host. This designates the number of successful connections to a host.
   absl::flat_hash_map<RCConnectionWrapper*, std::string> conn_wrapper_to_host_map_;
 
-  // Simple pipe-based trigger mechanism to wake up accept() when a connection is established.
-  // Inlined directly for simplicity and reduced test coverage requirements.
-  int trigger_pipe_read_fd_{-1};
-  int trigger_pipe_write_fd_{-1};
+  // An established tunnel awaiting accept(), with any bytes the responder coalesced with the
+  // handshake response so accept() can replay them before reading the socket.
+  struct EstablishedConnection {
+    Envoy::Network::ClientConnectionPtr connection;
+    Buffer::InstancePtr residual_bytes;
+  };
 
-  // Connection management : We store the established connections in a queue.
-  // and pop the last established connection when data is read on trigger_pipe_read_fd_
-  // to determine the connection that got established last.
-  std::queue<Envoy::Network::ClientConnectionPtr> established_connections_;
+  // Established tunnels wait here until the listener accepts them. accept() pops the front
+  // entry, and maybePushConn() injects a read event so the listener keeps draining the queue
+  // without the fd ever being registered for kernel readability.
+  std::queue<EstablishedConnection> established_connections_;
+  bool listener_want_read_{false}; // Whether the listener wants to read data.
 
   // Single retry timer for all clusters
   Event::TimerPtr rev_conn_retry_timer_;
+
+  bool listener_draining_{false};
+  bool connections_stopped_{false};
 
   // Set while waiting for parentStopAcceptingRequested(); cleared after scheduling the one-shot
   // drain-propagation grace timer so fresh starts dial immediately.
@@ -547,9 +589,6 @@ private:
   bool is_reverse_conn_started_{
       false}; // Whether reverse connections have been started on worker thread
   Event::Dispatcher* worker_dispatcher_{nullptr}; // Dispatcher for the worker thread
-
-  // Store original socket FD for cleanup.
-  os_fd_t original_socket_fd_{-1};
 };
 
 } // namespace ReverseConnection
