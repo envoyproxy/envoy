@@ -525,8 +525,7 @@ void ActiveStreamFilterBase::sendLocalReply(
     Code code, absl::string_view body,
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
-  if (!parent_.state_.destroyed_ && !parent_.state_.saw_downstream_reset_ &&
-      parent_.prepared_local_reply_ == nullptr &&
+  if (!parent_.streamDestroyedOrReset() && parent_.prepared_local_reply_ == nullptr &&
       !parent_.localReplyStreamInfo().filterState()->hasIndexedData(
           StreamInfo::FilterStateIndex::LocalReplyOwner)) {
     parent_.localReplyStreamInfo().filterState()->setIndexedData(
@@ -551,8 +550,8 @@ bool ActiveStreamEncoderFilter::canContinue() {
   // As with ActiveStreamDecoderFilter::canContinue() make sure we do not
   // continue if a local reply has been sent or ActiveStreamDecoderFilter::recreateStream() is
   // called, etc.
-  return !parent_.state_.destroyed_ && !parent_.state_.saw_downstream_reset_ &&
-         !parent_.state_.encoder_filter_chain_complete_ && !parent_.stopEncoderFilterChain();
+  return !parent_.streamDestroyedOrReset() && !parent_.state_.encoder_filter_chain_complete_ &&
+         !parent_.stopEncoderFilterChain();
 }
 
 Buffer::InstancePtr ActiveStreamDecoderFilter::createBuffer() {
@@ -1320,7 +1319,8 @@ void FilterManager::sendLocalReply(
   // are running.
   if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
     state_.decoder_filter_chain_aborted_ = true;
-  } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
+  }
+  if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
     state_.encoder_filter_chain_aborted_ = true;
   }
   // When independent half-close is enabled local reply always stops decoder filter chain.
@@ -1330,7 +1330,7 @@ void FilterManager::sendLocalReply(
 
   // We ignore this call if the stream was destroyed or reset. We also ignore duplicate calls when
   // a local reply is already prepared.
-  if (state_.destroyed_ || state_.saw_downstream_reset_ || prepared_local_reply_ != nullptr) {
+  if (streamDestroyedOrReset() || prepared_local_reply_ != nullptr) {
     return;
   }
 
@@ -1342,8 +1342,7 @@ void FilterManager::sendLocalReply(
   if (data.reset_imminent_) {
     ENVOY_STREAM_LOG(debug, "Resetting stream due to {}. onLocalReply requested reset.", *this,
                      details);
-    prepared_local_reply_.reset();
-    filter_manager_callbacks_.resetStream(Http::StreamResetReason::LocalReset, "");
+    resetStream(Http::StreamResetReason::LocalReset, "");
     return;
   }
 
@@ -1393,7 +1392,7 @@ void FilterManager::sendLocalReply(
                      *this, details);
     // TODO(snowp): This means we increment the tx_reset stat which we weren't doing previously.
     // Intended?
-    filter_manager_callbacks_.resetStream();
+    resetStream(Http::StreamResetReason::LocalReset, "");
   }
 }
 
@@ -1429,7 +1428,7 @@ void FilterManager::prepareLocalReplyViaFilterChain(
 }
 
 void FilterManager::executeLocalReplyIfPrepared() {
-  if (!prepared_local_reply_ || state_.destroyed_ || state_.saw_downstream_reset_) {
+  if (!prepared_local_reply_ || streamDestroyedOrReset()) {
     prepared_local_reply_.reset();
     return;
   }
@@ -1437,8 +1436,8 @@ void FilterManager::executeLocalReplyIfPrepared() {
   ENVOY_STREAM_LOG(debug, "Executing sending local reply.", *this);
   Utility::encodeLocalReply(
       [this]() -> bool {
-        return state_.destroyed_ || state_.saw_downstream_reset_ ||
-               state_.encoder_filter_chain_aborted_ || state_.encoder_filter_chain_complete_;
+        return streamDestroyedOrReset() || state_.encoder_filter_chain_aborted_ ||
+               state_.encoder_filter_chain_complete_;
       },
       std::move(prepared_local_reply_));
 }
@@ -1467,8 +1466,8 @@ void FilterManager::sendLocalReplyViaFilterChain(
 
   Utility::sendLocalReply(
       [this]() -> bool {
-        return state_.destroyed_ || state_.saw_downstream_reset_ ||
-               state_.encoder_filter_chain_aborted_ || state_.encoder_filter_chain_complete_;
+        return streamDestroyedOrReset() || state_.encoder_filter_chain_aborted_ ||
+               state_.encoder_filter_chain_complete_;
       },
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
@@ -1503,18 +1502,18 @@ void FilterManager::sendDirectLocalReply(
       "envoy.reloadable_features.direct_local_reply_flush_saved_response_metadata");
   const auto encode_saved_metadata_and_end_stream = [this]() -> void {
     encodeSavedResponseMetadataToCodec();
-    if (state_.saw_downstream_reset_ || state_.destroyed_) {
+    if (streamDestroyedOrReset()) {
       return;
     }
     Buffer::OwnedImpl empty_data;
     filter_manager_callbacks_.encodeData(empty_data, true);
-    if (state_.saw_downstream_reset_ || state_.destroyed_) {
+    if (streamDestroyedOrReset()) {
       return;
     }
     maybeEndEncode(true);
   };
   Http::Utility::sendLocalReply(
-      [this]() -> bool { return state_.destroyed_ || state_.saw_downstream_reset_; },
+      [this]() -> bool { return streamDestroyedOrReset(); },
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
             finalizeLocalReplyHeaders(headers);
@@ -1536,7 +1535,7 @@ void FilterManager::sendDirectLocalReply(
             state_.non_100_response_headers_encoded_ = true;
             filter_manager_callbacks_.encodeHeaders(*filter_manager_callbacks_.responseHeaders(),
                                                     end_stream && !end_stream_after_metadata);
-            if (state_.saw_downstream_reset_ || state_.destroyed_) {
+            if (streamDestroyedOrReset()) {
               return;
             }
             if (end_stream_after_metadata) {
@@ -1549,7 +1548,7 @@ void FilterManager::sendDirectLocalReply(
             const bool end_stream_after_metadata =
                 flush_saved_response_metadata && end_stream && hasSavedResponseMetadata();
             filter_manager_callbacks_.encodeData(data, end_stream && !end_stream_after_metadata);
-            if (state_.saw_downstream_reset_ || state_.destroyed_) {
+            if (streamDestroyedOrReset()) {
               return;
             }
             if (end_stream_after_metadata) {
@@ -1598,7 +1597,7 @@ void FilterManager::encode1xxHeaders(ActiveStreamEncoderFilter* filter,
     }
   }
 
-  if (!state_.saw_downstream_reset_ && !state_.destroyed_) {
+  if (!streamDestroyedOrReset()) {
     filter_manager_callbacks_.encode1xxHeaders(headers);
   }
 }
@@ -1706,7 +1705,7 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
   const bool modified_end_stream = (end_stream && continue_data_entry == encoder_filters_.end());
   state_.non_100_response_headers_encoded_ = true;
   filter_manager_callbacks_.encodeHeaders(headers, modified_end_stream);
-  if (state_.saw_downstream_reset_ || state_.destroyed_) {
+  if (streamDestroyedOrReset()) {
     return;
   }
   maybeEndEncode(modified_end_stream);
@@ -1792,7 +1791,7 @@ void FilterManager::encodeSavedResponseMetadataToCodec() {
     for (auto& metadata_map : *entry->saved_response_metadata_) {
       if (metadata_map != nullptr && !metadata_map->empty()) {
         filter_manager_callbacks_.encodeMetadata(std::move(metadata_map));
-        if (state_.saw_downstream_reset_ || state_.destroyed_) {
+        if (streamDestroyedOrReset()) {
           return;
         }
       }
@@ -1914,7 +1913,7 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
 
   const bool modified_end_stream = end_stream && trailers_added_entry == encoder_filters_.end();
   filter_manager_callbacks_.encodeData(data, modified_end_stream);
-  if (state_.saw_downstream_reset_ || state_.destroyed_) {
+  if (streamDestroyedOrReset()) {
     return;
   }
   maybeEndEncode(modified_end_stream);
@@ -1973,7 +1972,7 @@ void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTr
   // The trailers have left the chain.
   response_trailers_state_ = {};
   filter_manager_callbacks_.encodeTrailers(trailers);
-  if (state_.saw_downstream_reset_ || state_.destroyed_) {
+  if (streamDestroyedOrReset()) {
     return;
   }
   maybeEndEncode(true);
@@ -1988,7 +1987,7 @@ void FilterManager::forwardResponseTrailers() {
   // it, and may already have destroyed the filters.
   if (holder == nullptr || (state_.filter_call_state_ & FilterCallState::EncodeTrailers) ||
       !filter_manager_callbacks_.responseTrailers().has_value() || stopEncoderFilterChain() ||
-      state_.encoder_filter_chain_complete_ || state_.destroyed_ || state_.saw_downstream_reset_) {
+      state_.encoder_filter_chain_complete_ || streamDestroyedOrReset()) {
     return;
   }
   if (!response_trailers_state_.processed_) {
@@ -2535,13 +2534,9 @@ void FilterManager::responseDataDrained() {
 
 void FilterManager::resetStream(StreamResetReason reason,
                                 absl::string_view transport_failure_reason) {
-  // Stop filter chain iteration if stream is reset while filter decoding or encoding callbacks
-  // are running.
-  if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
-    state_.decoder_filter_chain_aborted_ = true;
-  } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
-    state_.encoder_filter_chain_aborted_ = true;
-  }
+  state_.decoder_filter_chain_aborted_ = true;
+  state_.encoder_filter_chain_aborted_ = true;
+  state_.saw_local_reset_ = true;
   prepared_local_reply_.reset();
 
   filter_manager_callbacks_.resetStream(reason, transport_failure_reason);

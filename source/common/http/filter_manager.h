@@ -1075,10 +1075,11 @@ public:
   virtual bool shouldLoadShed() { return false; };
 
   void sendGoAwayAndClose(bool graceful = false) {
-    // Stop filter chain iteration by checking encoder or decoder chain.
+    // Stop filter chain iteration for any active decoder or encoder callbacks.
     if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
       state_.decoder_filter_chain_aborted_ = true;
-    } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
+    }
+    if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
       state_.encoder_filter_chain_aborted_ = true;
     }
     filter_manager_callbacks_.sendGoAwayAndClose(graceful);
@@ -1123,10 +1124,11 @@ protected:
     bool non_100_response_headers_encoded_{};
     // True under the stack of onLocalReply, false otherwise.
     bool under_on_local_reply_{};
-    // True when the filter chain iteration was aborted with local reply.
+    // True when a local reply or stream reset aborts filter iteration.
     bool decoder_filter_chain_aborted_{};
     bool encoder_filter_chain_aborted_{};
     bool saw_downstream_reset_{};
+    bool saw_local_reset_{};
     // True when the stream was recreated.
     bool recreated_stream_{};
     // Whether the buffer high watermark of the direction applied backpressure (as opposed to
@@ -1354,6 +1356,10 @@ private:
       request_metadata_map_vector_ = std::make_unique<MetadataMapVector>();
     }
     return request_metadata_map_vector_.get();
+  }
+
+  bool streamDestroyedOrReset() const {
+    return state_.destroyed_ || state_.saw_downstream_reset_ || state_.saw_local_reset_;
   }
 
   // Returns true if the decoder filter chain should not process any more frames.
