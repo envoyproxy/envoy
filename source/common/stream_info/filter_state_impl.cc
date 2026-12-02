@@ -97,11 +97,8 @@ void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Objec
     return;
   }
 
-  StoredObject& stored = data_storage_[data_name];
-  // Keep the previous object alive until all fields are updated in case its destructor re-enters.
-  std::shared_ptr<Object> old_data = std::move(stored.data_);
-  stored.data_ = std::move(data);
-  stored.stream_sharing_ = stream_sharing;
+  // Replace all fields before destroying the previous object in case its destructor re-enters.
+  std::exchange(data_storage_[data_name], StoredObject{std::move(data), stream_sharing});
 }
 
 bool FilterStateImpl::hasDataWithName(absl::string_view data_name) const {
@@ -255,13 +252,10 @@ void FilterStateImpl::storeIndexedData(FilterStateIndex index, std::shared_ptr<O
         std::make_unique<StoredObject>(StoredObject{std::move(data), stream_sharing, is_canonical});
     return;
   }
-  StoredObject& filter_object = *indexed_data_storage_[idx];
-  // Keep the previous object alive until all fields are updated so a re-entrant destructor
-  // cannot observe a stale is_canonical_ flag paired with the new data_ pointer.
-  std::shared_ptr<Object> old_data = std::move(filter_object.data_);
-  filter_object.data_ = std::move(data);
-  filter_object.stream_sharing_ = stream_sharing;
-  filter_object.is_canonical_ = is_canonical;
+  // Replace all fields before destroying the previous object so a re-entrant destructor cannot
+  // observe a stale is_canonical_ flag paired with the new data_ pointer.
+  std::exchange(*indexed_data_storage_[idx],
+                StoredObject{std::move(data), stream_sharing, is_canonical});
 }
 
 const FilterState::Object*
