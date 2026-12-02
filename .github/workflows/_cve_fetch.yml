@@ -17,6 +17,9 @@ on:
         type: boolean
 
 
+env:
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+
 jobs:
   cve-data:
     name: Fetch CVE data
@@ -35,7 +38,7 @@ jobs:
         else
             echo "weekly_run=false" >> $GITHUB_OUTPUT
         fi
-    - uses: envoyproxy/toolshed/actions/gcp/setup@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+    - uses: *ts-gcp-setup
       name: Setup GCP
       with:
         key: ${{ secrets.gcs-cve-key }}
