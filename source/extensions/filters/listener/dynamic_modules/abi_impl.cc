@@ -1303,7 +1303,7 @@ envoy_dynamic_module_type_listener_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_listener_filter_scheduler_new(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr) {
   auto* filter = static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr);
-  return new DynamicModuleListenerFilterScheduler(filter->schedulerTarget());
+  return new DynamicModuleListenerFilterScheduler(filter->ensureSchedulerTarget());
 }
 
 void envoy_dynamic_module_callback_listener_filter_scheduler_delete(
