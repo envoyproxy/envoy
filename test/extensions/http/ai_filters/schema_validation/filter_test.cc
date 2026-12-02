@@ -240,7 +240,6 @@ TEST_F(SchemaValidationFilterTest, EmbeddingsIsNotDetectedAsResponses) {
 // Vertex AI carries `anthropic_version` in the body instead of in a request header, with the
 // model in the path.
 TEST_F(SchemaValidationFilterTest, DetectsVertexAnthropicPayloadFromAnthropicVersionBodyKey) {
-  fail_open_ = true;
   run(R"({"anthropic_version":"vertex-2023-10-16","stream":true,"max_tokens":1024,)"
       R"("messages":[{"role":"user","content":"hi"}]})",
       LLMProtocol::Unspecified,
@@ -249,6 +248,8 @@ TEST_F(SchemaValidationFilterTest, DetectsVertexAnthropicPayloadFromAnthropicVer
   expectForwarded();
   EXPECT_EQ(seen_protocol_, LLMProtocol::AnthropicMessages);
   EXPECT_EQ(counterValue("llm_protocol_detected"), 1);
+  EXPECT_EQ(counterValue("valid"), 1);
+  EXPECT_EQ(counterValue("invalid"), 0);
 }
 
 TEST_F(SchemaValidationFilterTest, VertexCountTokensWithAnthropicVersionIsNotDetectedAsMessages) {
