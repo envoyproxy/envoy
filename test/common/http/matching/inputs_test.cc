@@ -420,12 +420,24 @@ TEST(MatchingData, HttpRequestPathDataInput) {
     EXPECT_EQ(input.get(data).stringData().value(), "");
   }
 
-  // Combined ignore_case + ensure_trailing_slash, including long (> SSO) paths.
+  // Combined ignore_case + ensure_trailing_slash, including long (> SSO) paths and existing '/'.
   {
     HttpRequestPathDataInput input(/*ignore_case=*/true, /*ensure_trailing_slash=*/true);
     TestRequestHeaderMapImpl request_headers({{":path", "/ApI/V1?Query=Upper"}});
     data.onRequestHeaders(request_headers);
     EXPECT_EQ(input.get(data).stringData().value(), "/api/v1/");
+
+    TestRequestHeaderMapImpl upper_with_slash_headers({{":path", "/ApI/V1/?Query=Upper"}});
+    data.onRequestHeaders(upper_with_slash_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "/api/v1/");
+
+    TestRequestHeaderMapImpl empty_headers({{":path", ""}});
+    data.onRequestHeaders(empty_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "");
+
+    TestRequestHeaderMapImpl fragment_only_headers({{":path", "#FRAG"}});
+    data.onRequestHeaders(fragment_only_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), "");
 
     const std::string long_lower = "/" + std::string(64, 'a');
     TestRequestHeaderMapImpl long_lower_headers({{":path", long_lower + "?q=1"}});
@@ -436,6 +448,10 @@ TEST(MatchingData, HttpRequestPathDataInput) {
     TestRequestHeaderMapImpl long_upper_headers({{":path", long_upper + "?q=1"}});
     data.onRequestHeaders(long_upper_headers);
     EXPECT_EQ(input.get(data).stringData().value(), long_lower + "/");
+
+    TestRequestHeaderMapImpl long_upper_with_slash_headers({{":path", long_upper + "/?q=1"}});
+    data.onRequestHeaders(long_upper_with_slash_headers);
+    EXPECT_EQ(input.get(data).stringData().value(), long_lower + "/");
   }
 
   // Factory creation and registration.
@@ -445,6 +461,7 @@ TEST(MatchingData, HttpRequestPathDataInput) {
             "envoy.matching.inputs.request_path");
     ASSERT_NE(factory, nullptr);
     EXPECT_EQ(factory->name(), "envoy.matching.inputs.request_path");
+    EXPECT_NE(factory->createEmptyConfigProto(), nullptr);
     envoy::type::matcher::v3::HttpRequestPathMatchInput config;
     config.set_ignore_case(true);
     config.set_ensure_trailing_slash(true);

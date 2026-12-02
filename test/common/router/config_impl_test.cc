@@ -2157,6 +2157,19 @@ virtual_hosts:
         genHeaders("app.example.com", "/items/42?filter=active", "GET");
     EXPECT_EQ("regex_cluster", config.route(headers, 0)->routeEntry()->clusterName());
   }
+
+  // 7. Matrix parameters (';param') are preserved by HttpRequestPathMatchInput even when
+  // ignore_path_parameters_in_path_matching is enabled on RouteConfiguration.
+  {
+    auto route_config = parseRouteConfigurationFromYaml(yaml);
+    route_config.set_ignore_path_parameters_in_path_matching(true);
+    TestConfigImpl param_config(route_config, factory_context_, true, creation_status_);
+    ASSERT_TRUE(creation_status_.ok()) << creation_status_.message();
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("app.example.com", "/exact;v=1?version=2", "POST");
+    EXPECT_EQ("wildcard_host_fallback_cluster",
+              param_config.route(headers, 0)->routeEntry()->clusterName());
+  }
 }
 
 // Validates that pathless requests (such as CONNECT) do not abort VirtualHost matcher trees when
