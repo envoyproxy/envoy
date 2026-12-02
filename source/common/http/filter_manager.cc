@@ -1347,7 +1347,7 @@ void FilterManager::sendLocalReply(
     return;
   }
 
-  if (!state_.non_100_response_headers_encoded_ &&
+  if (!state_.non_100_response_headers_encoded_ && !state_.encoder_filter_chain_aborted_ &&
       !filter_manager_callbacks_.responseHeaders().has_value() &&
       (!filter_manager_callbacks_.informationalHeaders().has_value() ||
        !(state_.filter_call_state_ & FilterCallState::IsEncodingMask))) {
