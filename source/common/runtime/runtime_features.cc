@@ -48,6 +48,10 @@ RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);
 // update.
 RUNTIME_GUARD(envoy_reloadable_features_cds_sotw_track_resources);
 RUNTIME_GUARD(envoy_reloadable_features_cel_message_serialize_text_format);
+// A TCP client connection whose pre-bind socket options or bind failed no longer connects to the
+// remote host before it closes, and a failed pre-bind socket option sets the failure reason.
+// Disable to connect anyway, from a source address the kernel picks.
+RUNTIME_GUARD(envoy_reloadable_features_client_connection_skip_connect_after_local_error);
 RUNTIME_GUARD(envoy_reloadable_features_coalesce_formatter_accept_empty_values);
 RUNTIME_GUARD(envoy_reloadable_features_coalesce_lb_rebuilds_on_batch_update);
 RUNTIME_GUARD(envoy_reloadable_features_composite_cluster_skip_clusters_without_hosts);

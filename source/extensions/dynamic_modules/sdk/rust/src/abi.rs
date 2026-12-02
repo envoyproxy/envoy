@@ -22319,3 +22319,129 @@ unsafe extern "C" {
         scheduler_module_ptr: envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr,
     );
 }
+/** envoy_dynamic_module_type_local_address_selector_config_envoy_ptr is a raw pointer to the
+ DynamicModuleLocalAddressSelectorConfig class in Envoy. It is passed to the module when creating
+ a new in-module selector configuration and stays valid until
+ envoy_dynamic_module_on_local_address_selector_config_destroy returns for that configuration.
+
+ This has 1:1 correspondence with
+ envoy_dynamic_module_type_local_address_selector_config_module_ptr in the module.
+
+ OWNERSHIP: Envoy owns the pointer.*/
+pub type envoy_dynamic_module_type_local_address_selector_config_envoy_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_local_address_selector_config_module_ptr is a pointer to an in-module
+ local address selector configuration created by
+ envoy_dynamic_module_on_local_address_selector_config_new. Envoy creates one configuration per
+ cluster, and every connection of that cluster shares it.
+
+ OWNERSHIP: The module is responsible for managing the lifetime of the pointer. The pointer can be
+ released when envoy_dynamic_module_on_local_address_selector_config_destroy is called for the
+ same pointer.*/
+pub type envoy_dynamic_module_type_local_address_selector_config_module_ptr = *const ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_local_address_selector_envoy_ptr is a raw pointer to the Envoy context
+ of a single address selection. It is the target of
+ envoy_dynamic_module_callback_local_address_selector_set_address.
+
+ OWNERSHIP: Envoy owns the pointer.
+
+ THREADING: This pointer is only valid for the duration of a single
+ envoy_dynamic_module_on_local_address_selector_select call. The module must not store it, share
+ it across threads, or use it after the hook returns.*/
+pub type envoy_dynamic_module_type_local_address_selector_envoy_ptr = *mut ::std::os::raw::c_void;
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_local_address_selector_config_new is called when Envoy creates the local
+ address selector of a cluster. This is called on the main thread.
+
+ @param config_envoy_ptr is the pointer to the DynamicModuleLocalAddressSelectorConfig object.
+ @param name is the selector_name from the configuration.
+ @param config is the selector_config from the configuration.
+ @param cluster_name is the name of the cluster that the selector is created for. A selector set
+        in the bootstrap bind config is created for every cluster without its own bind config,
+        including the xDS clusters, each with its own name.
+ @return a pointer to the in-module selector configuration. Returning nullptr rejects the
+         configuration, and with it the cluster.*/
+    pub fn envoy_dynamic_module_on_local_address_selector_config_new(
+        config_envoy_ptr: envoy_dynamic_module_type_local_address_selector_config_envoy_ptr,
+        name: envoy_dynamic_module_type_envoy_buffer,
+        config: envoy_dynamic_module_type_envoy_buffer,
+        cluster_name: envoy_dynamic_module_type_envoy_buffer,
+    ) -> envoy_dynamic_module_type_local_address_selector_config_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_local_address_selector_config_destroy is called when the selector
+ configuration is destroyed. Envoy releases it with the last reference to the cluster, which can
+ happen on any thread.
+
+ @param config_module_ptr is the pointer to the in-module selector configuration.*/
+    pub fn envoy_dynamic_module_on_local_address_selector_config_destroy(
+        config_module_ptr: envoy_dynamic_module_type_local_address_selector_config_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_local_address_selector_select is called before Envoy creates each
+ upstream connection of the cluster, to pick its source address. Envoy calls it once per attempt,
+ including each happy eyeballs attempt. It is called on worker threads and on the main thread, for
+ example for health checks, so it can run concurrently for the same configuration. It runs on the
+ thread's event loop, so the module must not block.
+
+ Envoy only calls this hook for IP endpoints. A non-IP endpoint uses the default selection. The
+ DynamicModuleLocalAddressSelector API docs list the connections that do not follow the result,
+ such as those redirected to an HTTP/1.1 proxy.
+
+ To use its own address, the module calls
+ envoy_dynamic_module_callback_local_address_selector_set_address and returns true. Returning true
+ without setting an address keeps the address that the default local address selector picks from
+ the bind config.
+
+ Returning false fails the connection. Envoy closes it without connecting, and the connection pool
+ handles it as a local origin connect failure of the host. Envoy only skips the connect while the
+ runtime guard envoy.reloadable_features.client_connection_skip_connect_after_local_error is on.
+ With it off, Envoy still connects to the host from a source address the kernel picks before
+ closing. The pool counts upstream_cx_connect_fail and fails every request waiting for a
+ connection to the host. Outlier detection counts each of those requests against the host, as a
+ 503 response, or as a local origin failure if the cluster's outlier detection sets
+ split_external_local_origin_errors. Either way, failing one connection with several requests
+ waiting can eject a healthy host. The TCP proxy is the exception: it does not report local
+ connect failures to outlier detection. Active health checks of the host fail too.
+
+ @param config_module_ptr is the pointer to the in-module selector configuration.
+ @param selector_envoy_ptr is the pointer to the Envoy selection context. It is only valid during
+        this call.
+ @param endpoint_address is the IP address of the upstream endpoint, without brackets for IPv6. A
+        scoped IPv6 address ends with ``%`` and its numeric scope ID, as in ``fe80::1%2``. The
+        buffer is owned by Envoy and is only valid during this call.
+ @param endpoint_port is the port of the upstream endpoint.
+ @return true to create the connection, false to fail it.*/
+    pub fn envoy_dynamic_module_on_local_address_selector_select(
+        config_module_ptr: envoy_dynamic_module_type_local_address_selector_config_module_ptr,
+        selector_envoy_ptr: envoy_dynamic_module_type_local_address_selector_envoy_ptr,
+        endpoint_address: envoy_dynamic_module_type_envoy_buffer,
+        endpoint_port: u32,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_local_address_selector_set_address records the source address of
+ the connection being selected. It takes effect when the select hook returns true. A later call
+ replaces an earlier one.
+
+ The address must have the same IP family as the endpoint. Otherwise binding the socket fails and
+ Envoy fails the connection. When the port is 0, the kernel picks the port at connect time, as for
+ a ``source_address`` with port 0. Envoy keeps the socket options of the bind config, so options
+ such as freebind and keepalive still apply, and for TCP and HTTP/3 its network namespace.
+
+ @param selector_envoy_ptr is the pointer to the Envoy selection context.
+ @param address is the source IP address, without brackets for IPv6. A scoped IPv6 address ends
+        with ``%`` and its scope ID, as in ``fe80::1%2``. The buffer is owned by the module.
+ @param port is the source port.
+ @return true if the address was recorded, false if the address is not a valid IP address or the
+         port is above 65535.*/
+    pub fn envoy_dynamic_module_callback_local_address_selector_set_address(
+        selector_envoy_ptr: envoy_dynamic_module_type_local_address_selector_envoy_ptr,
+        address: envoy_dynamic_module_type_module_buffer,
+        port: u32,
+    ) -> bool;
+}
