@@ -29,12 +29,11 @@ namespace CommonRedis = ::Envoy::Extensions::NetworkFilters::Common::Redis;
 
 using testing::_;
 
-// Unlike RedisCallForeignTest, which drives ContextBase::onQueueReady() directly on a host-side
-// Context (see that fixture's deliverViaOnQueueReady() comment), this fixture loads a real Null VM
-// module (RedisCallNullPlugin, test_data/test_redis_call_cpp.cc) via the production
-// createWasm()/getOrCreateThreadLocalPlugin() path, and asserts on log output the module only
-// produces after decoding a RedisCallResult delivered through the real
-// SharedQueue::enqueue -> getThreadLocalWasm -> onQueueReady -> proxy_on_queue_ready chain.
+// Unlike RedisCallForeignTest, which invokes the host-side Context's callback plumbing directly,
+// this fixture loads a real Null VM module (RedisCallNullPlugin, test_data/test_redis_call_cpp.cc)
+// via the production createWasm()/getOrCreateThreadLocalPlugin() path, and asserts on log output
+// the module only produces after decoding a RedisCallResult delivered through the real
+// envoy_on_redis_call_result export.
 class RedisCallNullVmTest : public testing::Test, public Event::TestUsingSimulatedTime {
 public:
   static constexpr absl::string_view kCluster = "redis_cluster";
@@ -60,7 +59,6 @@ public:
 
     CreateContextFn create_root = [this](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) {
       root_context_ = new TestContext(wasm, plugin);
-      ++root_contexts_created_;
       return root_context_;
     };
     createWasm(
@@ -117,57 +115,6 @@ public:
     return captured;
   }
 
-  // Destroys root_context_ the way production reconfiguration does -- not by dropping a
-  // unique_ptr in a test, but via PluginHandleBase::~PluginHandleBase() -> WasmBase::
-  // startShutdown(), which is what actually runs ~Context() on the old root -- then re-derives a
-  // plugin handle for the same plugin key. Since the old entry was erased from root_contexts_ by
-  // startShutdown(), WasmBase::start() creates a genuinely new root context via create_root rather
-  // than returning the destroyed one, the same as getOrCreateThreadLocalPlugin() does in
-  // production when a worker thread picks up a new configuration. Updates root_context_,
-  // plugin_handle_, wasm_, and proxy_wasm::current_context_ to the new instance.
-  //
-  // Asserts via root_contexts_created_ (not pointer inequality against the old root_context_)
-  // that create_root really ran again: the old TestContext is freed before the new one is
-  // allocated, so the allocator is free to (and in practice does) hand back the exact same
-  // address for the new object -- a pointer-equality check would spuriously pass even if
-  // WasmBase::start() had wrongly reused the destroyed root instead of creating a new one.
-  // expect_forced_failure_log must be true whenever a redis_call is still genuinely outstanding
-  // (no onPoolReady/onPoolFailure) at the time this is called: ~Context()'s forced-Failure
-  // cleanup on the old root delivers synchronously via the new root's onConfigure()-driven drain,
-  // which logs a warn -- an unexpected call under StrictMock if not declared here first.
-  void recreateRootViaReconfiguration(bool expect_forced_failure_log = false) {
-    plugin_handle_.reset();
-    int contexts_before = root_contexts_created_;
-
-    CreateContextFn create_root =
-        [this, expect_forced_failure_log](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) {
-          root_context_ = new TestContext(wasm, plugin);
-          ++root_contexts_created_;
-          if (expect_forced_failure_log) {
-            EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-          }
-          return root_context_;
-        };
-    // getOrCreateThreadLocalPlugin()'s create_root argument is only consulted by the thread-local
-    // Wasm *clone factory*, which only runs the first time a thread-local Wasm is created for this
-    // vm_key() -- every call afterward (including this one, since wasm_ keeps the same thread-local
-    // Wasm alive throughout the test) reuses the Wasm instance's already-pinned
-    // create_root_context_for_testing_ callback from the very first clone instead of the lambda
-    // passed in here. Explicitly re-pin it on the live Wasm so WasmBase::start()'s
-    // createRootContext() call below actually invokes *this* lambda (and so registers the
-    // EXPECT_CALL above, when expect_forced_failure_log is set) rather than silently reusing the
-    // original constructor's expectation-less one.
-    wasm_->wasm()->setCreateContextForTesting(nullptr, create_root);
-    plugin_handle_ = getOrCreateThreadLocalPlugin(wasm_, plugin_, *dispatcher_, create_root);
-    wasm_ = plugin_handle_->wasmHandle();
-    proxy_wasm::current_context_ = root_context_;
-    ASSERT_EQ(root_contexts_created_, contexts_before + 1)
-        << "reconfiguration did not create a new root context via create_root -- the old "
-           "(destroyed) one may have been reused";
-  }
-
-  int root_contexts_created_ = 0;
-
 protected:
   Stats::IsolatedStoreImpl stats_store_;
   Api::ApiPtr api_;
@@ -197,10 +144,9 @@ TEST_F(RedisCallNullVmTest, SuccessRoundTripThroughRealModule) {
 
   auto reply = simpleStringReply("PONG");
   upstream_callbacks->onUpstreamData(reply, false);
-  // Two hops to flush: RedisCallHandler::onRespValue's deferred completion (which calls
-  // enqueueSharedQueue), then SharedQueue::enqueue's own call_on_thread post (which is what
-  // actually dispatches into the module's real proxy_on_queue_ready export).
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  // RedisCallHandler::onRespValue posts its completion rather than delivering it synchronously
+  // (decode() is still on the stack); flushing that post is what actually dispatches into the
+  // module's real envoy_on_redis_call_result export.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
@@ -210,155 +156,25 @@ TEST_F(RedisCallNullVmTest, FailureRoundTripThroughRealModule) {
 
   EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
 
+  // onPoolFailure calls onRedisCallFailure, and so the module's envoy_on_redis_call_result export,
+  // synchronously -- no dispatcher flush needed.
   thread_local_cluster_.tcp_conn_pool_.poolFailure(
       Tcp::ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
-  // onPoolFailure calls onRedisCallFailure (and so enqueueSharedQueue) synchronously, so only the
-  // enqueueSharedQueue call_on_thread post needs flushing.
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-}
-
-// A call still outstanding at the TCP layer when reconfiguration destroys its root gets
-// ~Context()'s forced-Failure cleanup, which enqueues onto the shared queue against the dying
-// root's own context id -- left unhandled, that notification would be silently dropped the same
-// way as the already-completed case below. Unlike
-// DestroyedRootReleasesReservedBudgetForReplacementRoot above (which only checks the budget
-// reservation), this verifies the forced Failure is actually observable, via the replacement
-// root's onConfigure()-driven drain.
-TEST_F(RedisCallNullVmTest,
-       OutstandingCallDestroyedByReconfigurationDeliversFailureToReplacementRoot) {
-  std::string stale_result;
-  // Leave this call genuinely outstanding -- no poolReady/poolFailure -- so the only thing that
-  // ever resolves it is ~Context()'s forced-Failure cleanup during the reconfiguration below.
-  ASSERT_EQ(callRedis(kCluster, {"GET", "stale"}, &stale_result), WasmResult::Ok);
-
-  int contexts_before = root_contexts_created_;
-  plugin_handle_.reset(); // Runs ~Context() on the old root synchronously: forces Failure now.
-  CreateContextFn create_root = [this](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) {
-    root_context_ = new TestContext(wasm, plugin);
-    ++root_contexts_created_;
-    // Set here, before returning control to WasmBase::start()/configure() -- onConfigure()'s
-    // retarget-and-drain (and so the delivery this test exists to verify) runs later in that same
-    // call, so an expectation set only after getOrCreateThreadLocalPlugin() returns below would be
-    // too late to observe it.
-    EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-    return root_context_;
-  };
-  // See StrandedCompletionDeliveredByReplacementRootWithoutNewCall's comment on why this explicit
-  // re-pin is required for the new lambda's EXPECT_CALL to actually be the one WasmBase::start()
-  // invokes.
-  wasm_->wasm()->setCreateContextForTesting(nullptr, create_root);
-  plugin_handle_ = getOrCreateThreadLocalPlugin(wasm_, plugin_, *dispatcher_, create_root);
-  wasm_ = plugin_handle_->wasmHandle();
-  proxy_wasm::current_context_ = root_context_;
-  ASSERT_EQ(root_contexts_created_, contexts_before + 1);
-
-  // The forced-Failure's own enqueueSharedQueue() notification (targeted at the now-destroyed old
-  // root's context id) is still pending; flushing it now must be a safe no-op -- the new root's
-  // onConfigure() above already delivered this result -- not a double delivery or a crash.
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
 // Covers ~Context()'s other branch, not exercised by the tests above: an outstanding call that had
-// already connected (onPoolReady fired, so conn_data_ is set and cancel_handle_ is null) when
-// reconfiguration tears its root down must close the connection, not invoke a null cancel_handle_.
-TEST_F(RedisCallNullVmTest, OutstandingConnectedCallDestroyedByReconfigurationClosesConnection) {
+// already connected (onPoolReady fired, so conn_data_ is set and cancel_handle_ is null) when the
+// root Context is destroyed must close the connection, not invoke a null cancel_handle_, and must
+// still deliver the forced Failure to the module synchronously before the Context finishes being
+// destroyed.
+TEST_F(RedisCallNullVmTest, OutstandingConnectedCallDestroyedByContextTeardownClosesConnection) {
   std::string stale_result;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "stale"}, &stale_result);
   ASSERT_NE(upstream_callbacks, nullptr);
 
-  int contexts_before = root_contexts_created_;
   EXPECT_CALL(connection_, close(Network::ConnectionCloseType::NoFlush));
-  plugin_handle_.reset(); // Runs ~Context() on the old root synchronously: forces Failure now.
-  CreateContextFn create_root = [this](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) {
-    root_context_ = new TestContext(wasm, plugin);
-    ++root_contexts_created_;
-    // Set here, before returning control to WasmBase::start()/configure() -- onConfigure()'s
-    // retarget-and-drain (and so the delivery this test exists to verify) runs later in that same
-    // call, so an expectation set only after getOrCreateThreadLocalPlugin() returns below would be
-    // too late to observe it.
-    EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-    return root_context_;
-  };
-  // See StrandedCompletionDeliveredByReplacementRootWithoutNewCall's comment on why this explicit
-  // re-pin is required for the new lambda's EXPECT_CALL to actually be the one WasmBase::start()
-  // invokes.
-  wasm_->wasm()->setCreateContextForTesting(nullptr, create_root);
-  plugin_handle_ = getOrCreateThreadLocalPlugin(wasm_, plugin_, *dispatcher_, create_root);
-  wasm_ = plugin_handle_->wasmHandle();
-  proxy_wasm::current_context_ = root_context_;
-  ASSERT_EQ(root_contexts_created_, contexts_before + 1);
-
-  // The forced-Failure's own enqueueSharedQueue() notification (targeted at the now-destroyed old
-  // root's context id) is still pending; flushing it now must be a safe no-op, not a double
-  // delivery or a crash.
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-}
-
-// redisCall() must re-register the shared queue on every call, not just when queue_token == 0
-// (i.e. the plugin instance's first-ever call), or a replacement root after reconfiguration would
-// never become the dispatch target and every subsequent completion would be silently dropped.
-TEST_F(RedisCallNullVmTest, ReconfiguredRootReceivesRealDispatchAfterRetargeting) {
-  // Complete one call under the old root first so the re-registration path is actually exercised
-  // by the post-reconfiguration call below, not just the always-registers first call.
-  std::string old_result;
   EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-  ASSERT_EQ(callRedis(kCluster, {"GET", "before-reconfig"}, &old_result), WasmResult::Ok);
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(
-      Tcp::ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-
-  recreateRootViaReconfiguration();
-
-  std::string new_result;
-  EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-  ASSERT_EQ(callRedis(kCluster, {"GET", "after-reconfig"}, &new_result), WasmResult::Ok);
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(
-      Tcp::ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-}
-
-// A result that finished enqueuing under a root already slated for replacement, but whose
-// cross-thread SharedQueue::enqueue() notification has not yet run, must still be delivered via
-// onConfigure()'s retarget-and-flush on the new root -- per-call re-registration alone only
-// retargets *future* enqueues, not a notification already captured against the old root's id.
-TEST_F(RedisCallNullVmTest, StrandedCompletionDeliveredByReplacementRootWithoutNewCall) {
-  std::string stale_result;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "stale"}, &stale_result), WasmResult::Ok);
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(
-      Tcp::ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
-  // Don't flush the dispatcher: the result is enqueued targeting the old root's context id, but
-  // the call_on_thread notification to dispatch onQueueReady hasn't run yet.
-
-  plugin_handle_.reset(); // Destroys the old root -- its context id is now dangling.
-  int contexts_before = root_contexts_created_;
-  CreateContextFn create_root = [this](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) {
-    root_context_ = new TestContext(wasm, plugin);
-    ++root_contexts_created_;
-    // Set the expectation here, before returning control to WasmBase::start()/configure() --
-    // onConfigure() (and so the drain this test exists to verify) runs later in that same call,
-    // so an expectation set only after getOrCreateThreadLocalPlugin() returns below would be too
-    // late to observe it.
-    EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
-    return root_context_;
-  };
-  // getOrCreateThreadLocalPlugin()'s create_root argument is only consulted by the thread-local
-  // Wasm *clone factory*, which only runs the first time a thread-local Wasm is created for this
-  // vm_key() -- every call afterward (including this one, since wasm_ keeps the same thread-local
-  // Wasm alive throughout the test) reuses the Wasm instance's already-pinned
-  // create_root_context_for_testing_ callback from the very first clone instead of the lambda
-  // passed in here. Explicitly re-pin it on the live Wasm so WasmBase::start()'s
-  // createRootContext() call below actually invokes *this* lambda (and so registers the EXPECT_CALL
-  // above) rather than silently reusing the original constructor's expectation-less one.
-  wasm_->wasm()->setCreateContextForTesting(nullptr, create_root);
-  plugin_handle_ = getOrCreateThreadLocalPlugin(wasm_, plugin_, *dispatcher_, create_root);
-  wasm_ = plugin_handle_->wasmHandle();
-  proxy_wasm::current_context_ = root_context_;
-  ASSERT_EQ(root_contexts_created_, contexts_before + 1);
-
-  // The stale notification posted before reconfiguration is still pending; flushing it now must
-  // be a safe no-op (getContext() on the destroyed old root's id fails) rather than a double
-  // delivery or a crash -- the new root's onConfigure() above already delivered this result.
-  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  plugin_handle_.reset(); // Runs ~Context() on root_context_ synchronously: forces Failure now.
 }
 
 // Unlike RedisCallNullVmTest above, which calls redis_call via a direct
@@ -434,8 +250,7 @@ TEST_F(RedisCallAbiBoundaryTest, SuccessStartsCallThroughRealAbi) {
     // so the real ABI call this test exists to verify) runs later in that same call, so an
     // expectation set only after getOrCreateThreadLocalPlugin() returns below would be too late
     // to observe it.
-    EXPECT_CALL(*root_context_,
-                log_(spdlog::level::warn, testing::HasSubstr("start_ok queue_token=")));
+    EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("start_ok call_id=")));
     return root_context_;
   };
   createWasm(

@@ -4,30 +4,31 @@
 
 #ifndef NULL_PLUGIN
 #include "proxy_wasm_intrinsics.h"
+
+#include "source/extensions/common/wasm/ext/envoy_proxy_wasm_api.h"
 #else
-#include "include/proxy-wasm/null_plugin.h"
+#include "source/extensions/common/wasm/ext/envoy_null_plugin.h"
 #endif
 
 #include "source/extensions/common/wasm/ext/redis_call.pb.h"
 
 START_WASM_PLUGIN(RedisCallNullPlugin)
 
-// A minimal module exercising the real redis_call shared-queue delivery path -- in particular
-// SharedQueue::enqueue()'s cross-thread scheduling via getThreadLocalWasm() and dispatch into a
-// real module's proxy_on_queue_ready -- which the lighter-weight RedisCallForeignTest fixture
-// never exercises, since it calls ContextBase::onQueueReady() directly on the host-side Context
-// instead of going through a loaded module (see that fixture's deliverViaOnQueueReady() comment).
-class RedisCallNullPluginRootContext : public RootContext {
+// A minimal module exercising the real redis_call delivery path through a loaded module's
+// exported envoy_on_redis_call_result -- which the lighter-weight RedisCallForeignTest fixture
+// never exercises, since it invokes the host-side Context's callback plumbing directly instead
+// of going through a loaded module.
+class RedisCallNullPluginRootContext : public EnvoyRootContext {
 public:
   explicit RedisCallNullPluginRootContext(uint32_t id, std::string_view root_id)
-      : RootContext(id, root_id) {}
+      : EnvoyRootContext(id, root_id) {}
 
   bool onConfigure(size_t configuration_size) override;
-  void onQueueReady(uint32_t token) override;
+  void onRedisCallResult(uint32_t call_id, uint32_t data_size) override;
 };
 
 static RegisterContextFactory
-    register_RedisCallNullPluginRootContext(CONTEXT_FACTORY(Context),
+    register_RedisCallNullPluginRootContext(CONTEXT_FACTORY(EnvoyContext),
                                              ROOT_FACTORY(RedisCallNullPluginRootContext));
 
 // Exercises the real proxy_call_foreign_function ABI boundary from guest code -- guest-side
@@ -64,9 +65,8 @@ bool RedisCallNullPluginRootContext::onConfigure(size_t configuration_size) {
   if (!start_result.ParseFromString(std::string(response, response_size))) {
     logWarn("RedisCallNullPluginRootContext::onConfigure start_parse_failure");
   } else {
-    logWarn("RedisCallNullPluginRootContext::onConfigure start_ok queue_token=" +
-            std::to_string(start_result.queue_token()) +
-            " call_id=" + std::to_string(start_result.call_id()));
+    logWarn("RedisCallNullPluginRootContext::onConfigure start_ok call_id=" +
+            std::to_string(start_result.call_id()));
   }
   if (response != nullptr) {
     ::free(response);
@@ -74,20 +74,16 @@ bool RedisCallNullPluginRootContext::onConfigure(size_t configuration_size) {
   return true;
 }
 
-void RedisCallNullPluginRootContext::onQueueReady(uint32_t token) {
-  // Per the redis_call contract, a module must dequeue in a loop until empty rather than assume
-  // exactly one result per onQueueReady invocation.
-  WasmDataPtr data;
-  while (dequeueSharedQueue(token, &data) == WasmResult::Ok) {
-    envoy::source::extensions::common::wasm::RedisCallResult result;
-    if (!result.ParseFromString(data->toString())) {
-      logWarn("RedisCallNullPluginRootContext::onQueueReady parse_failure");
-      continue;
-    }
-    logWarn("RedisCallNullPluginRootContext::onQueueReady status=" +
-            std::to_string(static_cast<int>(result.status())) +
-            " response=" + result.response());
+void RedisCallNullPluginRootContext::onRedisCallResult(uint32_t call_id, uint32_t data_size) {
+  auto data = getBufferBytes(WasmBufferType::CallData, 0, data_size);
+  envoy::source::extensions::common::wasm::RedisCallResult result;
+  if (!result.ParseFromString(data->toString())) {
+    logWarn("RedisCallNullPluginRootContext::onRedisCallResult parse_failure");
+    return;
   }
+  logWarn("RedisCallNullPluginRootContext::onRedisCallResult call_id=" +
+          std::to_string(call_id) + " status=" + std::to_string(static_cast<int>(result.status())) +
+          " response=" + result.response());
 }
 
 END_WASM_PLUGIN

@@ -26,6 +26,14 @@ namespace Wasm {
 
 namespace CommonRedis = ::Envoy::Extensions::NetworkFilters::Common::Redis;
 
+using testing::_;
+
+// Unlike RedisCallNullVmTest (redis_call_null_vm_test.cc), which loads a real Null VM module and
+// asserts on log output the module produces after decoding a delivered RedisCallResult, this
+// fixture invokes the host-side Context's callback plumbing directly, via
+// Wasm::setOnRedisCallResultForTesting() standing in for a loaded module's exported
+// envoy_on_redis_call_result -- letting it exercise RESP2 wire-contract/timing/reentrancy details
+// without a wasm binary.
 class RedisCallForeignTest : public testing::Test, public Event::TestUsingSimulatedTime {
 public:
   static constexpr absl::string_view kCluster = "redis_cluster";
@@ -34,17 +42,32 @@ public:
       : api_(Api::createApiForTest(stats_store_, simTime())),
         dispatcher_(api_->allocateDispatcher("wasm_test")), scope_(stats_store_.createScope("")) {
     envoy::extensions::wasm::v3::PluginConfig plugin_config;
-    // ContextBase::onQueueReady() (exercised via deliverViaOnQueueReady() below) no-ops unless
-    // wasm_->isFailed() is false, which requires a real (if otherwise unused) WasmVm -- otherwise
-    // WasmBase's constructor immediately sets failed_ = FailState::UnableToCreateVm. The null
-    // runtime provides exactly that: a VM shell with no bytecode/module, since this fixture never
-    // loads one.
+    // The null runtime provides a real (if otherwise unused) WasmVm shell with no bytecode/module
+    // -- otherwise WasmBase's constructor immediately sets failed_ =
+    // FailState::UnableToCreateVm, which finishRedisCall() checks via envoyWasm()->isFailed()
+    // before ever invoking on_redis_call_result_.
     plugin_config.mutable_vm_config()->set_runtime("envoy.wasm.runtime.null");
     plugin_ = std::make_shared<Plugin>(plugin_config, local_info_);
     wasm_ = std::make_shared<Wasm>(plugin_->wasmConfig(), "", scope_, *api_, cluster_manager_,
                                    *dispatcher_);
     context_ = std::make_unique<Context>(wasm_.get(), plugin_);
     proxy_wasm::current_context_ = context_.get();
+
+    // Test-only stand-in for a loaded module's exported envoy_on_redis_call_result, capturing
+    // exactly what finishRedisCall() delivers -- the same contract test_redis_call_cpp.cc's real
+    // onRedisCallResult() consumes via getBufferBytes(WasmBufferType::CallData, ...).
+    wasm_->setOnRedisCallResultForTesting(
+        [this](proxy_wasm::ContextBase* ctx, proxy_wasm::Word context_id,
+               proxy_wasm::Word call_id, proxy_wasm::Word data_size) {
+          ++delivery_count_;
+          delivered_context_id_ = context_id.u32();
+          delivered_call_id_ = call_id.u32();
+          auto* buffer =
+              static_cast<Buffer*>(static_cast<Context*>(ctx)->getBuffer(WasmBufferType::CallData));
+          ASSERT_NE(buffer, nullptr);
+          EXPECT_EQ(buffer->size(), data_size.u32());
+          delivered_data_ = buffer->toStringForTesting();
+        });
 
     ON_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view(kCluster)))
         .WillByDefault(testing::Return(&thread_local_cluster_));
@@ -106,38 +129,13 @@ public:
     return captured;
   }
 
-  // Exercises the real ContextBase::onQueueReady -> Wasm::on_queue_ready_ dispatch (wired via
-  // setOnQueueReadyForTesting) that a real Wasm module's proxy_on_queue_ready export would
-  // receive, dequeuing from *within* that callback -- mirroring how a module actually consumes a
-  // shared queue, rather than calling dequeueSharedQueue directly without ever exercising
-  // onQueueReady (the gap this seam exists to close).
-  //
-  // In production, SharedQueue::enqueue() (vendored src/shared_queue.cc) reaches this same
-  // ContextBase::onQueueReady call after a cross-thread redelivery hop through proxy-wasm's own
-  // thread-local VM registry (getThreadLocalWasm), which is only populated by bringing up a real
-  // Wasm VM (see test/test_common/wasm_base.h) -- too heavy for this foreign-function-only
-  // fixture, which calls redis_call() without any VM/module at all. So this drives
-  // ContextBase::onQueueReady directly on `root`, which is what that hop would have called
-  // getContext(context_id)->onQueueReady(token) into; the hop itself is vendored-library plumbing
-  // already covered by proxy-wasm-cpp-host's own shared_queue_test.cc.
-  envoy::source::extensions::common::wasm::RedisCallResult
-  deliverViaOnQueueReady(Wasm& wasm, Context& root, uint32_t token) {
-    uint32_t observed_context_id = 0;
-    uint32_t observed_token = 0;
-    std::string queue_data;
-    WasmResult dequeue_result = WasmResult::NotFound;
-    wasm.setOnQueueReadyForTesting(
-        [&](proxy_wasm::ContextBase* ctx, proxy_wasm::Word id, proxy_wasm::Word tok) {
-          observed_context_id = id.u32();
-          observed_token = tok.u32();
-          dequeue_result = static_cast<Context*>(ctx)->dequeueSharedQueue(tok.u32(), &queue_data);
-        });
-    root.onQueueReady(token);
-    EXPECT_EQ(observed_context_id, root.id());
-    EXPECT_EQ(observed_token, token);
-    EXPECT_EQ(dequeue_result, WasmResult::Ok);
+  // Parses the most recently delivered RedisCallResult (see setOnRedisCallResultForTesting above)
+  // -- requires at least one delivery to have actually happened, so a bug that silently drops a
+  // delivery fails loudly here rather than parsing a stale or empty result.
+  envoy::source::extensions::common::wasm::RedisCallResult lastDeliveredResult() {
+    EXPECT_GE(delivery_count_, 1);
     envoy::source::extensions::common::wasm::RedisCallResult result;
-    EXPECT_TRUE(result.ParseFromString(queue_data));
+    EXPECT_TRUE(result.ParseFromString(delivered_data_));
     return result;
   }
 
@@ -153,9 +151,12 @@ protected:
   std::shared_ptr<Plugin> plugin_;
   std::shared_ptr<Wasm> wasm_;
   std::unique_ptr<Context> context_;
-};
 
-using testing::_;
+  int delivery_count_ = 0;
+  uint32_t delivered_context_id_ = 0;
+  uint32_t delivered_call_id_ = 0;
+  std::string delivered_data_;
+};
 
 TEST_F(RedisCallForeignTest, SuccessRoundTrip) {
   std::string result_buffer;
@@ -166,16 +167,18 @@ TEST_F(RedisCallForeignTest, SuccessRoundTrip) {
   ASSERT_TRUE(start_result.ParseFromString(result_buffer));
 
   // Nothing has been delivered yet: the reply hasn't arrived.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
+  EXPECT_EQ(delivery_count_, 0);
 
   auto reply = simpleStringReply("PONG");
   upstream_callbacks->onUpstreamData(reply, false);
   // onRespValue defers completion via dispatcher().post(); flush it.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(delivered_context_id_, context_->id());
+  EXPECT_EQ(delivered_call_id_, start_result.call_id());
+  auto redis_result = lastDeliveredResult();
+  EXPECT_EQ(redis_result.call_id(), start_result.call_id());
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_THAT(redis_result.response(), testing::HasSubstr("PONG"));
 }
@@ -226,7 +229,7 @@ TEST_F(RedisCallForeignTest, WriteSerializesBinaryArgWithEmbeddedNulAndCrlfAsExa
   EXPECT_EQ(written, expected);
 }
 
-// The queued result is a RESP2 re-encoding of what the decoder parsed (see
+// The delivered result is a RESP2 re-encoding of what the decoder parsed (see
 // Context::onRedisCallSuccess), not the original wire bytes -- assert the exact re-encoded bytes
 // per reply shape, not just a substring match.
 TEST_F(RedisCallForeignTest, ResultBytesForIntegerReplyAreExactResp2) {
@@ -241,9 +244,8 @@ TEST_F(RedisCallForeignTest, ResultBytesForIntegerReplyAreExactResp2) {
   upstream_callbacks->onUpstreamData(reply, false);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_EQ(redis_result.response(), ":42\r\n");
 }
@@ -259,9 +261,8 @@ TEST_F(RedisCallForeignTest, ResultBytesForNullReplyAreExactResp2) {
   upstream_callbacks->onUpstreamData(reply, false);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   // RESP2 has no native null type -- a null bulk string ("$-1\r\n"), not RESP3's "_\r\n".
   EXPECT_EQ(redis_result.response(), "$-1\r\n");
@@ -282,9 +283,8 @@ TEST_F(RedisCallForeignTest, ResultBytesForBinaryBulkStringReplyAreExactResp2) {
   upstream_callbacks->onUpstreamData(reply, false);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_EQ(redis_result.response(), "$6\r\n" + binary_payload + "\r\n");
 }
@@ -301,9 +301,8 @@ TEST_F(RedisCallForeignTest, ResultBytesForErrorReplyAreExactResp2) {
   upstream_callbacks->onUpstreamData(reply, false);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   // A Redis-level error reply is still a successfully-completed call from redis_call()'s own
   // perspective (see Context::onRedisCallSuccess) -- RedisCallResult::Ok, not Failure; the error
   // itself is surfaced in the response bytes for the module to interpret.
@@ -342,9 +341,8 @@ TEST_F(RedisCallForeignTest, ResultBytesForNestedArrayReplyAreExactResp2) {
   upstream_callbacks->onUpstreamData(reply, false);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_EQ(redis_result.response(),
             "*3\r\n$6\r\nfield1\r\n$6\r\nvalue1\r\n*2\r\n$7\r\nnested1\r\n$7\r\nnested2\r\n");
@@ -354,14 +352,12 @@ TEST_F(RedisCallForeignTest, PoolFailureCompletesSynchronously) {
   std::string result_buffer;
   ASSERT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer), WasmResult::Ok);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
   thread_local_cluster_.tcp_conn_pool_.poolFailure(
       Tcp::ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
 
   // onPoolFailure completes synchronously -- no dispatcher post needed.
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
   EXPECT_TRUE(redis_result.response().empty());
@@ -372,22 +368,19 @@ TEST_F(RedisCallForeignTest, ConnectionDropAfterPoolReadyIsDeferredFailure) {
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
   upstream_callbacks->onEvent(Network::ConnectionEvent::RemoteClose);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
 TEST_F(RedisCallForeignTest, RootDestroyedAfterDeferredCompletionPostedIsSafe) {
   // RedisCallHandler::onRespValue/deferredFailure post the actual completion to the dispatcher
-  // rather than completing inline (see their comments), capturing the root Context* plus its
-  // alive_ flag. Destroying the root between that post and the dispatcher running it must not
-  // leave the posted lambda holding a dangling pointer.
+  // rather than completing inline (see their comments), capturing the Context* plus its alive_
+  // flag. Destroying the Context between that post and the dispatcher running it must not leave
+  // the posted lambda holding a dangling pointer.
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
@@ -399,17 +392,16 @@ TEST_F(RedisCallForeignTest, RootDestroyedAfterDeferredCompletionPostedIsSafe) {
   context_.reset();
 
   // Running the already-posted completion must be a no-op: ~Context() flips *alive_ to false
-  // precisely so the posted lambda checks that instead of dereferencing the now-destroyed root.
+  // precisely so the posted lambda checks that instead of dereferencing the now-destroyed
+  // Context -- so nothing is ever delivered for it.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(delivery_count_, 0);
 }
 
 TEST_F(RedisCallForeignTest, ProtocolErrorOnMalformedReplyCompletesSynchronously) {
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
 
   // '?' is not a valid RESP2 type marker.
   ::Envoy::Buffer::OwnedImpl malformed("?garbage\r\n");
@@ -422,8 +414,8 @@ TEST_F(RedisCallForeignTest, ProtocolErrorOnMalformedReplyCompletesSynchronously
   upstream_callbacks->onUpstreamData(malformed, false);
 
   // The ProtocolError catch branch completes synchronously -- no dispatcher post needed.
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
@@ -443,9 +435,6 @@ TEST_F(RedisCallForeignTest, MalformedBytesAfterValidReplyDeliverFirstResultNotF
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
   auto valid_reply = simpleStringReply("PONG");
   ::Envoy::Buffer::OwnedImpl mixed;
   mixed.add(valid_reply.toString());
@@ -456,7 +445,8 @@ TEST_F(RedisCallForeignTest, MalformedBytesAfterValidReplyDeliverFirstResultNotF
   // onRespValue defers the real completion via dispatcher().post(); flush it.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_THAT(redis_result.response(), testing::HasSubstr("PONG"));
 }
@@ -516,7 +506,7 @@ TEST_F(RedisCallForeignTest, UnsafeCommandIsRejected) {
   EXPECT_EQ(callRedis(kCluster, {"QUIT"}, &result_buffer), WasmResult::BadArgument);
 }
 
-TEST_F(RedisCallForeignTest, MultipleCallsShareOneQueueButHaveDistinctCallIds) {
+TEST_F(RedisCallForeignTest, MultipleCallsOnSameContextHaveDistinctCallIdsAndDeliverInOrder) {
   std::string result_buffer1;
   ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
   std::string result_buffer2;
@@ -526,30 +516,26 @@ TEST_F(RedisCallForeignTest, MultipleCallsShareOneQueueButHaveDistinctCallIds) {
   ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
   envoy::source::extensions::common::wasm::RedisCallStartResult start_result2;
   ASSERT_TRUE(start_result2.ParseFromString(result_buffer2));
-
-  EXPECT_EQ(start_result1.queue_token(), start_result2.queue_token());
   EXPECT_NE(start_result1.call_id(), start_result2.call_id());
 
-  // Complete both via pool failure (simplest path, doesn't need a connection). MockInstance's
-  // handles_/callbacks_ are FIFO (see test/mocks/tcp/mocks.cc), so these two calls complete key1
-  // then key2, in the same order they were registered.
+  // MockInstance's handles_/callbacks_ are FIFO (see test/mocks/tcp/mocks.cc), so these two calls
+  // complete key1 then key2, in the same order they were registered -- and each delivers
+  // directly, synchronously, as soon as it completes.
   thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(delivered_call_id_, start_result1.call_id());
+
   thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  // Each completion posts its own enqueueSharedQueue + onQueueReady notification; drive both in
-  // completion order to confirm delivery order follows completion order.
-  auto first_dequeued = deliverViaOnQueueReady(*wasm_, *context_, start_result1.queue_token());
-  EXPECT_EQ(first_dequeued.call_id(), start_result1.call_id());
-
-  auto second_dequeued = deliverViaOnQueueReady(*wasm_, *context_, start_result1.queue_token());
-  EXPECT_EQ(second_dequeued.call_id(), start_result2.call_id());
+  EXPECT_EQ(delivery_count_, 2);
+  EXPECT_EQ(delivered_call_id_, start_result2.call_id());
 }
 
 TEST_F(RedisCallForeignTest, NextCallIdSkipsZeroAndAvoidsCollisionsAcrossWrap) {
-  // next_call_id is a wrapping uint32_t counter (see redisCall()'s allocation loop); starting it
-  // right at UINT32_MAX exercises both the reserved-zero skip and the collision-avoidance checks
-  // against a still-outstanding call_id (tracked in redis_call_request_) and a still-queued,
-  // undrained one (tracked in Wasm::RedisCallState::queued_results).
+  // next_redis_call_id_ is a wrapping uint32_t counter (see redisCall()'s allocation loop);
+  // starting it right at UINT32_MAX exercises both the reserved-zero skip and the
+  // collision-avoidance check against a still-outstanding call_id (tracked in
+  // redis_call_request_ -- the only source of collisions left now that delivery is direct and
+  // immediate, rather than also having to dodge a separate queued-but-undrained state).
   context_->setNextRedisCallIdForTesting(std::numeric_limits<uint32_t>::max());
 
   std::string result_buffer1;
@@ -563,152 +549,17 @@ TEST_F(RedisCallForeignTest, NextCallIdSkipsZeroAndAvoidsCollisionsAcrossWrap) {
   ASSERT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
   envoy::source::extensions::common::wasm::RedisCallStartResult start_result2;
   ASSERT_TRUE(start_result2.ParseFromString(result_buffer2));
+  // key1's call_id (UINT32_MAX) is still outstanding, so key2 lands on 1 (0 is always skipped).
   EXPECT_EQ(start_result2.call_id(), 1u);
 
-  // Completes key1 (FIFO-first outstanding request, see MockInstance::poolFailure) and leaves
-  // its result queued, undrained -- moving call_id UINT32_MAX from redis_call_request_ into
-  // queued_results rather than freeing it entirely.
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  // Forcing the counter back to UINT32_MAX must skip it (still in queued_results), skip 0, and
-  // skip 1 (key2's call_id, still outstanding) before landing on the first genuinely free id.
+  // Forcing the counter back to UINT32_MAX must skip it (key1, still outstanding) and skip 1
+  // (key2, still outstanding) before landing on the first genuinely free id.
   context_->setNextRedisCallIdForTesting(std::numeric_limits<uint32_t>::max());
   std::string result_buffer3;
   ASSERT_EQ(callRedis(kCluster, {"GET", "key3"}, &result_buffer3), WasmResult::Ok);
   envoy::source::extensions::common::wasm::RedisCallStartResult start_result3;
   ASSERT_TRUE(start_result3.ParseFromString(result_buffer3));
   EXPECT_EQ(start_result3.call_id(), 2u);
-}
-
-TEST_F(RedisCallForeignTest, CallFromStreamContextUsesRootQueueAndCarriesOriginContextId) {
-  auto plugin_handle = std::make_shared<PluginHandle>(std::make_shared<WasmHandle>(wasm_), plugin_);
-  auto stream_context = std::make_unique<Context>(wasm_.get(), context_->id(), plugin_handle);
-
-  std::string root_result_buffer;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "root_key"}, &root_result_buffer), WasmResult::Ok);
-
-  proxy_wasm::current_context_ = stream_context.get();
-  std::string stream_result_buffer;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "stream_key"}, &stream_result_buffer), WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult root_start;
-  ASSERT_TRUE(root_start.ParseFromString(root_result_buffer));
-  envoy::source::extensions::common::wasm::RedisCallStartResult stream_start;
-  ASSERT_TRUE(stream_start.ParseFromString(stream_result_buffer));
-
-  EXPECT_EQ(root_start.queue_token(), stream_start.queue_token());
-  EXPECT_NE(root_start.call_id(), stream_start.call_id());
-
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  // onQueueReady is always delivered on the *root* context (context_), regardless of which
-  // Context originated the call -- see redisCall()'s comment on why all state lives on root.
-  auto first_dequeued = deliverViaOnQueueReady(*wasm_, *context_, root_start.queue_token());
-  EXPECT_EQ(first_dequeued.call_id(), root_start.call_id());
-  EXPECT_EQ(first_dequeued.origin_context_id(), context_->id());
-
-  auto second_dequeued = deliverViaOnQueueReady(*wasm_, *context_, root_start.queue_token());
-  EXPECT_EQ(second_dequeued.call_id(), stream_start.call_id());
-  EXPECT_EQ(second_dequeued.origin_context_id(), stream_context->id());
-}
-
-TEST_F(RedisCallForeignTest, TwoWasmInstancesSharingDefaultVmIdDoNotShareQueueOrCallIds) {
-  // Constructs a second, fully independent Wasm instance with the same (default, empty) vm_id
-  // as the fixture's wasm_ -- NOT via the real Wasm::Wasm(WasmHandleSharedPtr, Dispatcher&)
-  // per-worker clone constructor, so this does not exercise an actual worker-thread clone. It
-  // still exercises the scenario that matters: same (vm_id, queue_name) is exactly what the
-  // process-wide proxy-wasm shared-queue registry keys on, so any two Wasm instances with the
-  // same empty vm_id -- cloned or independently constructed -- would collide there if
-  // redis_call's queue name weren't also scoped by something unique per Wasm instance.
-  testing::NiceMock<Upstream::MockClusterManager> cluster_manager_b;
-  testing::NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster_b;
-  ON_CALL(cluster_manager_b, getThreadLocalCluster(absl::string_view(kCluster)))
-      .WillByDefault(testing::Return(&thread_local_cluster_b));
-
-  envoy::extensions::wasm::v3::PluginConfig plugin_config_b;
-  plugin_config_b.mutable_vm_config()->set_runtime("envoy.wasm.runtime.null");
-  auto plugin_b = std::make_shared<Plugin>(plugin_config_b, local_info_);
-  auto wasm_b = std::make_shared<Wasm>(plugin_b->wasmConfig(), "", scope_, *api_, cluster_manager_b,
-                                       *dispatcher_);
-  auto context_b = std::make_unique<Context>(wasm_b.get(), plugin_b);
-
-  std::string result_buffer_a;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "a"}, &result_buffer_a), WasmResult::Ok);
-
-  proxy_wasm::current_context_ = context_b.get();
-  envoy::source::extensions::common::wasm::RedisCallArguments args_b;
-  args_b.set_cluster(std::string(kCluster));
-  args_b.add_command_args("GET");
-  args_b.add_command_args("b");
-  args_b.set_timeout_millis(1000);
-  std::string serialized_b;
-  std::ignore = args_b.SerializeToString(&serialized_b);
-  std::string result_buffer_b;
-  ASSERT_EQ(proxy_wasm::getForeignFunction("redis_call")(*wasm_b, serialized_b,
-                                                         [&result_buffer_b](size_t size) -> void* {
-                                                           result_buffer_b.resize(size);
-                                                           return result_buffer_b.data();
-                                                         }),
-            WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_a;
-  ASSERT_TRUE(start_a.ParseFromString(result_buffer_a));
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_b;
-  ASSERT_TRUE(start_b.ParseFromString(result_buffer_b));
-
-  // Both root contexts' Wasm::RedisCallState::next_call_id counters start fresh (distinct Wasm
-  // instances get distinct RedisCallState maps), so their first call gets the same call_id --
-  // cross-worker disambiguation must come from the queue token itself.
-  EXPECT_EQ(start_a.call_id(), start_b.call_id());
-  EXPECT_NE(start_a.queue_token(), start_b.queue_token());
-
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-  thread_local_cluster_b.tcp_conn_pool_.poolFailure(
-      Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  // Each worker's own Wasm/root routes onQueueReady to its own result, via its own queue token --
-  // the exact cross-worker mixup redis_call's wasmInstanceId()-scoped queue name prevents (see
-  // Context::redisCall()'s comment on why vm_id/root id alone aren't enough to disambiguate).
-  auto result_a = deliverViaOnQueueReady(*wasm_, *context_, start_a.queue_token());
-  EXPECT_EQ(result_a.origin_context_id(), context_->id());
-  // Worker B's completion did not land on worker A's queue.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_a.queue_token(), &queue_data), WasmResult::Empty);
-
-  auto result_b = deliverViaOnQueueReady(*wasm_b, *context_b, start_b.queue_token());
-  EXPECT_EQ(result_b.origin_context_id(), context_b->id());
-}
-
-TEST_F(RedisCallForeignTest, ReconfiguredRootReusesQueueInsteadOfLeakingANewOne) {
-  // Reconfiguring a plugin (e.g. a changed `configuration` payload) replaces its RootContext
-  // object -- and so its numeric id() -- while keeping the same Wasm VM instance (same vm_id) and
-  // the same operator-configured root_id. Simulate that here with a second root Context sharing
-  // wasm_ and the same (default, empty) root_id as context_, standing in for "the same logical
-  // plugin, reconfigured".
-  //
-  // redisCall()'s queue_name is scoped by root_id(), not by the numeric, per-RootContext-instance
-  // root->id() -- so both roots must resolve to the *same* process-wide shared-queue token. Using
-  // root->id() instead would register a second, never-cleaned-up entry in that registry on every
-  // such reconfiguration (see Context::redisCall()'s comment).
-  auto plugin_2 = std::make_shared<Plugin>(plugin_->wasmConfig().config(), local_info_);
-  auto second_root = std::make_unique<Context>(wasm_.get(), plugin_2);
-
-  std::string result_buffer1;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result1;
-  ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
-
-  proxy_wasm::current_context_ = second_root.get();
-  std::string result_buffer2;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result2;
-  ASSERT_TRUE(start_result2.ParseFromString(result_buffer2));
-
-  EXPECT_EQ(start_result1.queue_token(), start_result2.queue_token());
 }
 
 TEST_F(RedisCallForeignTest, ContextDestroyedWhilePendingCancelsHandle) {
@@ -719,6 +570,14 @@ TEST_F(RedisCallForeignTest, ContextDestroyedWhilePendingCancelsHandle) {
 
   proxy_wasm::current_context_ = nullptr;
   context_.reset();
+
+  // ~Context()'s cancelOutstandingRedisCalls() still delivers a forced Failure for the call it
+  // just cancelled -- see redis_call_null_vm_test.cc's
+  // OutstandingConnectedCallDestroyedByContextTeardownClosesConnection for the same contract
+  // exercised through a real loaded module.
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
+            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
 TEST_F(RedisCallForeignTest, ContextDestroyedAfterPoolReadyClosesConnection) {
@@ -729,6 +588,10 @@ TEST_F(RedisCallForeignTest, ContextDestroyedAfterPoolReadyClosesConnection) {
 
   proxy_wasm::current_context_ = nullptr;
   context_.reset();
+
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
+            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
 TEST_F(RedisCallForeignTest, TimeoutFiresBeforeConnectCancelsHandle) {
@@ -738,18 +601,13 @@ TEST_F(RedisCallForeignTest, TimeoutFiresBeforeConnectCancelsHandle) {
 
   EXPECT_CALL(thread_local_cluster_.tcp_conn_pool_.handles_.front(), cancel(_));
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
+  EXPECT_EQ(delivery_count_, 0);
 
   simTime().advanceTimeAndRun(std::chrono::milliseconds(1000), *dispatcher_,
                               Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
@@ -762,10 +620,8 @@ TEST_F(RedisCallForeignTest, TimeoutFiresAfterConnectClosesConnection) {
   simTime().advanceTimeAndRun(std::chrono::milliseconds(1000), *dispatcher_,
                               Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
 }
 
@@ -779,7 +635,7 @@ TEST_F(RedisCallForeignTest, TimeoutCloseReentrantlyInvokesOnEventButIsSafe) {
   // synchronously re-enters onEvent()/deferredFailure() on the very handler onRedisCallTimeout()
   // is itself in the middle of completing -- is never actually exercised elsewhere. Configure
   // close() here to behave like the real implementation, and confirm the result is still exactly
-  // one Failure -- not a crash, and not a double-enqueued result: deferredFailure()'s reentrant
+  // one Failure -- not a crash, and not a double-delivery: deferredFailure()'s reentrant
   // completion is only *posted*, so onRedisCallTimeout()'s own (synchronous, direct) call to
   // onRedisCallFailure() below it wins the race and erases the handler first; the reentrant
   // completion later finds nothing and no-ops.
@@ -796,16 +652,10 @@ TEST_F(RedisCallForeignTest, TimeoutCloseReentrantlyInvokesOnEventButIsSafe) {
   simTime().advanceTimeAndRun(std::chrono::milliseconds(1000), *dispatcher_,
                               Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  // Exactly one result was ever delivered.
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
-
-  // Exactly one result landed on the queue.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
 }
 
 TEST_F(RedisCallForeignTest, PoolReadyWriteReentrantCloseIsSafe) {
@@ -830,16 +680,10 @@ TEST_F(RedisCallForeignTest, PoolReadyWriteReentrantCloseIsSafe) {
   thread_local_cluster_.tcp_conn_pool_.poolReady(connection_);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  // Exactly one result was ever delivered -- not a double-delivery from two posted completions.
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
-
-  // Exactly one result landed on the queue -- not a double-enqueue from two posted completions.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
 }
 
 TEST_F(RedisCallForeignTest, TimeoutDoesNotFireAfterEarlyCompletion) {
@@ -851,18 +695,13 @@ TEST_F(RedisCallForeignTest, TimeoutDoesNotFireAfterEarlyCompletion) {
   // of this, so the timer must not fire later and double-deliver a result.
   thread_local_cluster_.tcp_conn_pool_.poolFailure(
       Tcp::ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-  deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
 
   simTime().advanceTimeAndRun(std::chrono::milliseconds(1000), *dispatcher_,
                               Event::Dispatcher::RunType::NonBlock);
 
-  // Nothing new was enqueued by a (nonexistent) timeout firing: the queue is empty again.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
+  // Nothing new was delivered by a (nonexistent) timeout firing.
+  EXPECT_EQ(delivery_count_, 1);
 }
 
 TEST_F(RedisCallForeignTest, TimerCannotFireBetweenDeferredSuccessPostAndItRunning) {
@@ -895,14 +734,11 @@ TEST_F(RedisCallForeignTest, TimerCannotFireBetweenDeferredSuccessPostAndItRunni
   // Flush the posted completion.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  // Only one result was ever delivered -- the real success, not a bogus timeout failure.
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_THAT(redis_result.response(), testing::HasSubstr("PONG"));
-
-  // Only one result was ever enqueued -- not a real success preceded by a bogus timeout failure.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
 }
 
 TEST_F(RedisCallForeignTest, InvalidTimeoutIsRejected) {
@@ -919,84 +755,12 @@ TEST_F(RedisCallForeignTest, InvalidTimeoutIsRejected) {
             WasmResult::BadArgument);
 }
 
-TEST_F(RedisCallForeignTest, OutstandingCallsAreNotChargedAgainstTheByteBudget) {
-  // An outstanding (not yet completed) call holds no reserved buffer, so admission doesn't charge
-  // it anything -- unlike a count-based limit, a tiny byte budget doesn't cap how many calls can
-  // be outstanding at once; that's left to the target cluster's own circuit breakers.
-  context_->setMaxQueuedRedisCallBytesForTesting(1);
-
-  std::string result_buffer1;
-  std::string result_buffer2;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
-}
-
-TEST_F(RedisCallForeignTest, DequeueDoesNotCreditAccountingForModuleInjectedData) {
-  // dequeueSharedQueue()'s admission accounting must only release queued_bytes for a genuine,
-  // host-produced result (see Wasm::RedisCallState::queued_results' comment) -- not for any
-  // successful dequeue on the token. proxy-wasm shared queues are guest-writable: a module holds
-  // the same raw queue_token redis_call hands back and can call
-  // proxy_enqueue_shared_queue/proxy_dequeue_shared_queue on it directly, not just via redis_call's
-  // intended round trip. Regression coverage for the bug where any successful dequeue, regardless
-  // of what was dequeued, released budget -- letting a module inject-and-drain its own data to
-  // admit more calls than the documented byte budget allows while a real result is still
-  // undrained.
-  context_->setMaxQueuedRedisCallBytesForTesting(1);
-
-  std::string result_buffer1;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result1;
-  ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
-
-  // Forge both pieces of module-injected data onto the queue *before* completing call1, so they
-  // sit ahead of its real result in FIFO order and get drained first below -- otherwise the real
-  // result, enqueued by the completion below, would simply come out ahead of them instead.
-  ASSERT_EQ(context_->enqueueSharedQueue(start_result1.queue_token(), "not a redis call result"),
-            WasmResult::Ok);
-  // A well-formed RedisCallResult, but with a call_id this plugin instance never actually issued
-  // -- not tracked in queued_results -- must be rejected the same way as unparseable garbage.
-  envoy::source::extensions::common::wasm::RedisCallResult forged_result;
-  forged_result.set_status(envoy::source::extensions::common::wasm::RedisCallResult::Ok);
-  forged_result.set_call_id(999999);
-  std::string forged_serialized;
-  ASSERT_TRUE(forged_result.SerializeToString(&forged_serialized));
-  ASSERT_EQ(context_->enqueueSharedQueue(start_result1.queue_token(), forged_serialized),
-            WasmResult::Ok);
-
-  // Completes synchronously (see PoolFailureCompletesSynchronously) and leaves one undrained
-  // result -- a few bytes, but enough to exceed the 1-byte budget above -- on the shared queue,
-  // behind the two forged entries above.
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  std::string result_buffer2;
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::InternalFailure);
-
-  // Draining the unparseable garbage first must not free call1's real budget.
-  std::string dequeued;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result1.queue_token(), &dequeued), WasmResult::Ok);
-  EXPECT_EQ(dequeued, "not a redis call result");
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key3"}, &result_buffer2), WasmResult::InternalFailure);
-
-  // Nor must draining the well-formed-but-untracked forged result.
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result1.queue_token(), &dequeued), WasmResult::Ok);
-  EXPECT_EQ(dequeued, forged_serialized);
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key4"}, &result_buffer2), WasmResult::InternalFailure);
-
-  // Draining the real call1 result is what actually frees its budget.
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result1.queue_token(), &dequeued), WasmResult::Ok);
-  std::string result_buffer5;
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key5"}, &result_buffer5), WasmResult::Ok);
-}
-
 TEST_F(RedisCallForeignTest, OversizedReplyIsReportedAsFailure) {
-  // kMaxRedisResponseBytes (context.cc, 10 MiB) caps the RESP2-re-encoded reply size enqueued per
-  // result -- a reply over that cap must not be queued as Ok with a giant payload.
+  // kMaxRedisResponseBytes (context.cc, 10 MiB) caps the RESP2-re-encoded reply size delivered
+  // per result -- a reply over that cap must not be delivered as Ok with a giant payload.
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
 
   CommonRedis::RespValue value;
   value.type(CommonRedis::RespType::BulkString);
@@ -1006,7 +770,8 @@ TEST_F(RedisCallForeignTest, OversizedReplyIsReportedAsFailure) {
   upstream_callbacks->onUpstreamData(reply, false);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
   EXPECT_TRUE(redis_result.response().empty());
@@ -1024,9 +789,6 @@ TEST_F(RedisCallForeignTest, FragmentedOversizedReplyFailsBeforeExceedingCap) {
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "bigkey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
 
   // Announce a reply far larger than the 10 MiB cap, then feed its body in 1 MiB chunks -- never
   // large enough on their own to trip a check that only looked at a single read's length.
@@ -1048,40 +810,38 @@ TEST_F(RedisCallForeignTest, FragmentedOversizedReplyFailsBeforeExceedingCap) {
   ::Envoy::Buffer::OwnedImpl final_chunk;
   final_chunk.add(chunk_data);
   upstream_callbacks->onUpstreamData(final_chunk, false);
-  // The oversized-cumulative-read check calls onRedisCallFailure (and so enqueueSharedQueue)
-  // synchronously, so only the enqueueSharedQueue call_on_thread post needs flushing.
+  // The oversized-cumulative-read check calls onRedisCallFailure synchronously, but still goes
+  // through finishRedisCall()/DeferAfterCallActions, so no extra flushing is needed beyond this.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
   EXPECT_TRUE(redis_result.response().empty());
 }
 
-TEST_F(RedisCallForeignTest, StreamContextDestructionDoesNotCancelPendingCall) {
-  // Destroying the Context that issued redisCall() does not cancel it: per-call state always
-  // lives on rootContext() (see redisCall()), and proxy-wasm has no API to cancel a specific
-  // queue entry -- timeout_millis is the only bound on how long it can outlive its originator.
+TEST_F(RedisCallForeignTest, StreamContextDestructionCancelsAndDeliversFailureToIt) {
+  // Unlike the old shared-queue design (all redis_call state lived on rootContext()), delivery is
+  // now per-Context like httpCall/grpcCall: destroying the Context that issued the call cancels
+  // it via ~Context()'s cancelOutstandingRedisCalls(), which still synchronously delivers a
+  // forced Failure to *that* Context's id -- not root's -- before it finishes being destroyed.
   auto plugin_handle = std::make_shared<PluginHandle>(std::make_shared<WasmHandle>(wasm_), plugin_);
   auto stream_context = std::make_unique<Context>(wasm_.get(), context_->id(), plugin_handle);
-  uint32_t origin_context_id = stream_context->id();
+  uint32_t stream_context_id = stream_context->id();
 
   proxy_wasm::current_context_ = stream_context.get();
   std::string result_buffer;
   ASSERT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer), WasmResult::Ok);
   proxy_wasm::current_context_ = context_.get();
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
+  EXPECT_CALL(thread_local_cluster_.tcp_conn_pool_.handles_.front(), cancel(_));
   stream_context.reset();
 
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
-  EXPECT_EQ(redis_result.status(),
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(delivered_context_id_, stream_context_id);
+  EXPECT_EQ(lastDeliveredResult().status(),
             envoy::source::extensions::common::wasm::RedisCallResult::Failure);
-  EXPECT_EQ(redis_result.origin_context_id(), origin_context_id);
 }
 
 TEST_F(RedisCallForeignTest, SecondReplyInSameReadClosesConnectionButDeliversFirstResult) {
@@ -1095,9 +855,6 @@ TEST_F(RedisCallForeignTest, SecondReplyInSameReadClosesConnectionButDeliversFir
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
   auto first_reply = simpleStringReply("PONG");
   auto second_reply = simpleStringReply("UNSOLICITED");
   ::Envoy::Buffer::OwnedImpl two_replies;
@@ -1109,15 +866,12 @@ TEST_F(RedisCallForeignTest, SecondReplyInSameReadClosesConnectionButDeliversFir
   // onRespValue defers completion via dispatcher().post(); flush it.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  // The second, unsolicited value was never delivered -- not silently delivered later as if it
+  // were some other call's result.
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_THAT(redis_result.response(), testing::HasSubstr("PONG"));
-
-  // The second, unsolicited value was never enqueued -- not silently delivered later as if it
-  // were some other call's result.
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result.queue_token(), &queue_data),
-            WasmResult::Empty);
 }
 
 TEST_F(RedisCallForeignTest, ClosesConnectionWhenSecondReplyIsOnlyPartial) {
@@ -1131,9 +885,6 @@ TEST_F(RedisCallForeignTest, ClosesConnectionWhenSecondReplyIsOnlyPartial) {
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
 
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-  ASSERT_TRUE(start_result.ParseFromString(result_buffer));
-
   // A complete reply ("+PONG\r\n") immediately followed, in the same read, by the start of a
   // second, unsolicited reply that never finishes ("$5\r\nHel" -- a 5-byte bulk string with only
   // 3 body bytes delivered).
@@ -1145,172 +896,10 @@ TEST_F(RedisCallForeignTest, ClosesConnectionWhenSecondReplyIsOnlyPartial) {
   // onRespValue defers completion via dispatcher().post(); flush it.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
-  auto redis_result = deliverViaOnQueueReady(*wasm_, *context_, start_result.queue_token());
+  EXPECT_EQ(delivery_count_, 1);
+  auto redis_result = lastDeliveredResult();
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_THAT(redis_result.response(), testing::HasSubstr("PONG"));
-}
-
-TEST_F(RedisCallForeignTest, QueuedByteBudgetRejectsNewCallsUntilReservationIsReleased) {
-  // kMaxQueuedRedisCallBytes is production-sized (100 MiB); lower it so the test doesn't need a
-  // multi-megabyte payload to exercise the bound. Nothing is charged at admission (see
-  // redisCall()'s comment), so both calls below are admitted freely while outstanding; only once
-  // the first one's real, tiny serialized result actually lands on the shared queue does it
-  // exceed this tiny budget and start rejecting new calls.
-  context_->setMaxQueuedRedisCallBytesForTesting(1);
-
-  std::string result_buffer1;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-
-  std::string result_buffer2;
-  // Still admitted: call1 is outstanding, not completed, so it hasn't charged anything yet.
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
-
-  // Completing call1 charges its real (small, but over the 1-byte budget) serialized size.
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  std::string result_buffer3;
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key3"}, &result_buffer3), WasmResult::InternalFailure);
-
-  // Draining call1's result releases its charge, freeing budget for a new call.
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result1;
-  ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
-  std::string queue_data;
-  EXPECT_EQ(context_->dequeueSharedQueue(start_result1.queue_token(), &queue_data), WasmResult::Ok);
-
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key4"}, &result_buffer3), WasmResult::Ok);
-}
-
-TEST_F(RedisCallForeignTest, ReconfiguredRootPreservesByteBudgetAndCallIdSequence) {
-  // Wasm::RedisCallState (byte accounting, next_call_id) is keyed by root_id() and lives on the
-  // Wasm VM specifically so it survives RootContext replacement on reconfiguration (see its
-  // comment). Unlike ReconfiguredRootReusesQueueInsteadOfLeakingANewOne above, which only asserts
-  // the queue *token* is reused, this asserts the accounting itself carries over: a result queued
-  // by the old root still counts against the budget under the new root, and call_ids keep
-  // incrementing rather than restarting at 1 and colliding with an old, still-undrained result's
-  // call_id.
-  auto plugin_2 = std::make_shared<Plugin>(plugin_->wasmConfig().config(), local_info_);
-  auto second_root = std::make_unique<Context>(wasm_.get(), plugin_2);
-  // Both roots' own copies of this testing override must be lowered: whichever root happens to
-  // issue a given call is the one redisCall() reads it from.
-  context_->setMaxQueuedRedisCallBytesForTesting(1);
-  second_root->setMaxQueuedRedisCallBytesForTesting(1);
-
-  std::string result_buffer1;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result1;
-  ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
-
-  // Completes synchronously (see PoolFailureCompletesSynchronously) and leaves one undrained
-  // result on the shared queue.
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  // The replacement root inherits the exhausted budget from the old root's still-undrained
-  // result -- not a fresh depth of 0 -- even though its own redis_call_request_ map is empty.
-  proxy_wasm::current_context_ = second_root.get();
-  std::string result_buffer2;
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::InternalFailure);
-
-  // Draining the old result frees the slot for the new root.
-  std::string queue_data;
-  EXPECT_EQ(second_root->dequeueSharedQueue(start_result1.queue_token(), &queue_data),
-            WasmResult::Ok);
-  EXPECT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
-
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result2;
-  ASSERT_TRUE(start_result2.ParseFromString(result_buffer2));
-
-  // call_id kept incrementing across the replacement rather than restarting at 1 -- which would
-  // otherwise collide with the already-call_id-1 result the old root issued.
-  EXPECT_NE(start_result1.call_id(), start_result2.call_id());
-  EXPECT_EQ(start_result1.queue_token(), start_result2.queue_token());
-}
-
-// Two distinct plugin instances sharing a VM and the same (default, empty) root_id must not
-// resolve to the same RedisCallState/shared queue just because plugin_key() omits the name --
-// that would let one plugin's call_id/queue accounting clobber the other's.
-TEST_F(RedisCallForeignTest, DistinctPluginNamesSharingVmAndRootIdDoNotCollide) {
-  envoy::extensions::wasm::v3::PluginConfig plugin_config_2;
-  plugin_config_2.set_name("other_plugin");
-  plugin_config_2.mutable_vm_config()->set_runtime("envoy.wasm.runtime.null");
-  auto plugin_2 = std::make_shared<Plugin>(plugin_config_2, local_info_);
-  auto second_root = std::make_unique<Context>(wasm_.get(), plugin_2);
-
-  std::string result_buffer1;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result1;
-  ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
-
-  proxy_wasm::current_context_ = second_root.get();
-  std::string result_buffer2;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result2;
-  ASSERT_TRUE(start_result2.ParseFromString(result_buffer2));
-
-  // Distinct plugin instances get distinct shared-queue registrations -- not the collision this
-  // test guards against.
-  EXPECT_NE(start_result1.queue_token(), start_result2.queue_token());
-  // Each plugin's RedisCallState::next_call_id is its own independent counter starting at 1, not
-  // one shared sequence -- both calls being each instance's first, both get call_id 1.
-  EXPECT_EQ(start_result1.call_id(), start_result2.call_id());
-
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  auto result_1 = deliverViaOnQueueReady(*wasm_, *context_, start_result1.queue_token());
-  EXPECT_EQ(result_1.call_id(), start_result1.call_id());
-
-  proxy_wasm::current_context_ = second_root.get();
-  auto result_2 = deliverViaOnQueueReady(*wasm_, *second_root, start_result2.queue_token());
-  EXPECT_EQ(result_2.call_id(), start_result2.call_id());
-  proxy_wasm::current_context_ = context_.get();
-}
-
-// During reconfiguration, an old configuration generation's RootContext can stay alive
-// (in-flight streams still reference it) concurrently with the new generation's, since
-// getOrCreateThreadLocalPlugin's local_plugins cache is a weak_ptr cache. Two PluginConfigs with
-// the same name/root_id but different `configuration` model exactly that: without `configuration`
-// folded into plugin()->key(), both generations would resolve to the same RedisCallState/queue,
-// so a call from either could retarget delivery for both.
-TEST_F(RedisCallForeignTest, DistinctConfigurationGenerationsSharingNameAndRootIdDoNotCollide) {
-  auto plugin_config_2 = plugin_->wasmConfig().config();
-  plugin_config_2.mutable_configuration()->set_value("generation-2-config");
-  auto plugin_2 = std::make_shared<Plugin>(plugin_config_2, local_info_);
-  auto second_root = std::make_unique<Context>(wasm_.get(), plugin_2);
-
-  // Old generation (context_) issues a call first.
-  std::string result_buffer1;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key1"}, &result_buffer1), WasmResult::Ok);
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result1;
-  ASSERT_TRUE(start_result1.ParseFromString(result_buffer1));
-
-  // New generation (second_root) issues its own call while the old generation's root is still
-  // alive -- the concurrently-live-generations scenario the existing reconfiguration tests don't
-  // cover.
-  proxy_wasm::current_context_ = second_root.get();
-  std::string result_buffer2;
-  ASSERT_EQ(callRedis(kCluster, {"GET", "key2"}, &result_buffer2), WasmResult::Ok);
-  proxy_wasm::current_context_ = context_.get();
-  envoy::source::extensions::common::wasm::RedisCallStartResult start_result2;
-  ASSERT_TRUE(start_result2.ParseFromString(result_buffer2));
-
-  // Each generation gets its own shared-queue dispatch target -- the new generation's redisCall()
-  // must never retarget (or share admission accounting with) the old generation's.
-  EXPECT_NE(start_result1.queue_token(), start_result2.queue_token());
-  EXPECT_EQ(start_result1.call_id(), start_result2.call_id());
-
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-  thread_local_cluster_.tcp_conn_pool_.poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
-
-  // The old generation's result is only ever delivered to the old generation, never the new one.
-  auto result_1 = deliverViaOnQueueReady(*wasm_, *context_, start_result1.queue_token());
-  EXPECT_EQ(result_1.call_id(), start_result1.call_id());
-
-  proxy_wasm::current_context_ = second_root.get();
-  auto result_2 = deliverViaOnQueueReady(*wasm_, *second_root, start_result2.queue_token());
-  EXPECT_EQ(result_2.call_id(), start_result2.call_id());
-  proxy_wasm::current_context_ = context_.get();
 }
 
 } // namespace Wasm

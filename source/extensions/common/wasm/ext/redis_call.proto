@@ -11,15 +11,11 @@ message RedisCallArguments {
 };
 
 message RedisCallStartResult {
-  // Stable per plugin instance, so a module only needs to register on_queue_ready interest once.
-  uint32 queue_token = 1;
-  // Identifies this call's eventual RedisCallResult among others interleaved on the same queue.
+  // Identifies this call's eventual RedisCallResult among others delivered to the same Context.
   uint32 call_id = 2;
 };
 
-// Delivered by enqueueing onto the queue identified by RedisCallStartResult.queue_token.
-// proxy-wasm only invokes onQueueReady on the queue owner's RootContext, so a module must use
-// origin_context_id, not the running Context, to route the result to the right caller.
+// Delivered directly to the Context that issued the redis_call via onRedisCallResult().
 message RedisCallResult {
   enum Status {
     Unknown = 0; // Proto3's zero value, deliberately not a success state.
@@ -29,5 +25,4 @@ message RedisCallResult {
   Status status = 1;
   bytes response = 2;
   uint32 call_id = 3;
-  uint32 origin_context_id = 4; // id() of the Context that issued the redis_call.
 };

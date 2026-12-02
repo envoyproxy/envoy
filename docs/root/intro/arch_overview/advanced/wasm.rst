@@ -105,11 +105,13 @@ Cluster MOVED/ASK redirection, or pipelining -- one request and one reply per ca
 The call is split into two parts, the same split as every other asynchronous foreign function:
 
 1. The foreign function call itself is synchronous and only starts the Redis request; it returns
-   immediately with either an error, or a token identifying where the eventual result will be
-   delivered.
-2. The result is delivered later, asynchronously, via the Proxy-Wasm shared-queue mechanism
-   (``proxy_dequeue_shared_queue`` / ``proxy_on_queue_ready``), **always on the plugin's root
-   context** -- never on whichever context (e.g. a per-request context) actually issued the call.
+   immediately with either an error, or a ``call_id`` identifying the eventual result.
+2. The result is delivered later, asynchronously, via the same Envoy-specific host-to-guest
+   callback pattern as DNS resolution (``envoy_on_redis_call_result``, mirroring
+   ``envoy_on_resolve_dns``) -- **on the context that issued the call**, never on some other
+   context. Unlike ``onResolveDns`` (root context only), ``onRedisCallResult`` is available on
+   both root and stream-level contexts, so a module issuing ``redis_call`` from a stream-level
+   context receives its result there directly, with no need to route it back itself.
 
 Both the argument and result payloads are Protobuf messages
 (``envoy.source.extensions.common.wasm.RedisCallArguments`` / ``RedisCallStartResult`` /
@@ -155,46 +157,37 @@ pooled connection for however long they block, up to ``timeout_millis`` below.
   denylisted command. No size cap beyond the calling module's own linear memory.
 
 ``timeout_millis``
-  Mandatory, bounded to 5 minutes. Destroying the originating context does not cancel the call --
-  ``timeout_millis`` is the only bound on how long it may outlive that context.
+  Mandatory, bounded to 5 minutes. Destroying the originating context cancels the call and
+  delivers a forced ``Failure`` result to that context before it finishes being destroyed --
+  unlike ``httpCall``/``grpcCall``, whose cancellation on context destruction is silent.
+  ``timeout_millis`` otherwise bounds how long the call may run.
 
 There is no dedicated concurrency limit on outstanding calls: backpressure comes from the target
-cluster's own circuit breakers, the same as ``httpCall``/``grpcCall``. The byte budget described
-under ``WasmResult::InternalFailure`` below bounds a different thing: the real size of results that
-have completed but not yet been drained off the shared queue. An outstanding call isn't charged
-anything against that budget, since it holds no reserved buffer.
-
-.. _arch_overview_wasm_redis_call_backpressure:
+cluster's own circuit breakers, the same as ``httpCall``/``grpcCall``.
 
 The foreign function call returns:
 
 * ``WasmResult::Ok`` with a serialized ``RedisCallStartResult`` on success.
 * ``WasmResult::BadArgument`` if ``command_args`` is empty or rejected, ``timeout_millis`` is zero
   or exceeds 5 minutes, or the cluster doesn't exist/has no connection pool.
-* ``WasmResult::InternalFailure`` if too many results are already completed but undrained on the
-  shared queue, against an aggregate byte budget (100 MiB) of their real serialized size. Scoped
-  per plugin instance and tracked across reconfiguration.
 
 **Start result** (``RedisCallStartResult``), returned synchronously:
 
-``queue_token``
-  The shared-queue token to dequeue the result from. Stable for every ``redis_call`` made under
-  the same root context, so a plugin registers ``onQueueReady`` interest once regardless of how
-  many calls it makes. Not a per-call token -- results from concurrent calls can interleave, so a
-  module must dequeue in a loop until empty on every ``onQueueReady``.
-
 ``call_id``
-  Identifies this call's eventual ``RedisCallResult`` among any others interleaved on the queue.
+  Identifies this call's eventual ``RedisCallResult``, delivered via ``onRedisCallResult`` on the
+  context that issued the call. Unique among calls currently outstanding on that context, but not
+  globally -- a module tracking state across multiple contexts must key on both.
 
-**Result** (``RedisCallResult``), delivered later by enqueuing onto ``queue_token``:
+**Result** (``RedisCallResult``), delivered via ``onRedisCallResult(call_id, data_size)``:
 
 ``status``
   ``Ok`` or ``Failure``. Failure covers connection/pool errors, a malformed reply, a reply that
   arrives after the one expected (which also closes the connection instead of returning it to the
-  pool), a timeout, and a reply exceeding the 10 MiB re-encoded-size cap -- enforced cumulatively
-  against wire bytes received, not only once a reply finishes decoding. That cap bounds wire bytes,
-  not the RESP decoder's own transient allocation while decoding an aggregate's header, which the
-  decoder bounds separately via its own element-count/nesting limits.
+  pool), a timeout, the issuing context being destroyed before a reply arrives, and a reply
+  exceeding the 10 MiB re-encoded-size cap -- enforced cumulatively against wire bytes received,
+  not only once a reply finishes decoding. That cap bounds wire bytes, not the RESP decoder's own
+  transient allocation while decoding an aggregate's header, which the decoder bounds separately
+  via its own element-count/nesting limits.
 
 ``response``
   On ``Ok``, the reply re-encoded as RESP2 regardless of whether the peer spoke RESP2 or RESP3.
@@ -204,50 +197,35 @@ The foreign function call returns:
 ``call_id``
   Matches the ``call_id`` from this call's ``RedisCallStartResult``.
 
-``origin_context_id``
-  The ``id()`` of the context that issued the ``redis_call``, used to route the result back since
-  results are always delivered on the root context. That context may no longer exist by the time
-  the result arrives, so a module must track request-scoped state by this id, not by the context
-  itself.
-
-A plugin using ``redis_call`` must implement ``proxy_on_queue_ready`` on its root context, the only
-context the shared-queue contract ever invokes it on. A minimal, correct implementation (C++ SDK):
+A plugin using ``redis_call`` implements ``onRedisCallResult`` -- declared on
+``EnvoyContextBase``, and so available on both ``EnvoyRootContext`` and ``EnvoyContext`` (see
+``source/extensions/common/wasm/ext/envoy_proxy_wasm_api.h``) -- on whichever context issues the
+call. A minimal, correct implementation (C++ SDK):
 
 .. code-block:: c++
 
-  void MyRootContext::onQueueReady(uint32_t token) {
-    // A single onQueueReady invocation is not guaranteed to correspond to exactly one result;
-    // drain the queue in a loop until it's empty.
-    WasmDataPtr data;
-    while (dequeueSharedQueue(token, &data) == WasmResult::Ok) {
-      RedisCallResult result;
-      if (!result.ParseFromString(data->toString())) {
-        continue;
-      }
-      // onQueueReady always runs on the root context, never on the stream-level Context that
-      // issued the call, so route back to it via origin_context_id. getContext() returns nullptr
-      // if that context no longer exists (e.g. the downstream stream already ended) -- in that
-      // case there's nothing to resume, so just drop the result.
-      if (Context* origin = getContext(result.origin_context_id())) {
-        // setEffectiveContext() makes subsequent host-API calls (continueStream(),
-        // sendLocalResponse(), etc.) act on origin instead of the running root context.
-        origin->setEffectiveContext();
-        static_cast<MyFilterContext*>(origin)->onRedisCallResult(result);
-      }
+  void MyFilterContext::onRedisCallResult(uint32_t call_id, uint32_t data_size) {
+    auto data = getBufferBytes(WasmBufferType::CallData, 0, data_size);
+    RedisCallResult result;
+    if (!result.ParseFromString(data->toString())) {
+      return;
     }
+    // call_id matches the id returned by the redis_call this result belongs to; a module issuing
+    // more than one concurrent call on this context must track its own per-call_id state to know
+    // which one this is.
+    onMyRedisCallResult(call_id, result);
   }
 
-``MyFilterContext::onRedisCallResult`` is plugin-specific: it's whatever the stream-level context
-needs to do with the result (resume a paused request, write a header, etc.). The one thing every
-implementation must do itself is track its own per-``call_id`` state across the call -- there's no
-host-side mechanism for this, since ``RedisCallResult`` only carries ``call_id`` and
-``origin_context_id``, not whatever the module was doing when it issued the call.
+``onMyRedisCallResult`` is plugin-specific: it's whatever the context needs to do with the result
+(resume a paused request, write a header, etc.). Because delivery is always to the issuing context
+itself, a module never needs to route a result back to a different context the way DNS
+resolution's root-only ``onResolveDns`` requires.
 
-A call still outstanding when reconfiguration replaces its root context is delivered to the
-*replacement* root, not lost: the old root resolves it as ``Failure`` during shutdown, and the new
-root re-targets the shared queue and drains that (and any other waiting) result on startup. A
-module never needs to guard against reconfiguration itself, but should expect any call outstanding
-at that moment to resolve as ``Failure``.
+A call still outstanding when its context is destroyed -- including when reconfiguration replaces
+a root context, or a stream ends before its ``redis_call`` completes -- is cancelled and resolved
+as a forced ``Failure`` to that context before destruction finishes. A module never needs to guard
+against this itself, but should expect any call outstanding at that moment to resolve as
+``Failure`` rather than being silently dropped.
 
 Wasm runtime
 ------------

@@ -238,15 +238,13 @@ RegisterForeignFunction registerRedisCallForeignFunction(
       }
       auto context = static_cast<Context*>(proxy_wasm::contextOrEffectiveContext());
       std::vector<std::string> command_args(args.command_args().begin(), args.command_args().end());
-      uint32_t queue_token;
       uint32_t call_id;
       auto result = context->redisCall(args.cluster(), std::move(command_args),
-                                       args.timeout_millis(), &queue_token, &call_id);
+                                       args.timeout_millis(), &call_id);
       if (result != WasmResult::Ok) {
         return result;
       }
       envoy::source::extensions::common::wasm::RedisCallStartResult start_result;
-      start_result.set_queue_token(queue_token);
       start_result.set_call_id(call_id);
       auto size = start_result.ByteSizeLong();
       auto output = alloc_result(size);

@@ -103,6 +103,15 @@ public:
     return this;
   }
 
+  // Test-only: the buffer's current string content, without driving the copyTo()/VM-pointer ABI
+  // path a loaded module's getBufferBytes() would otherwise require.
+  std::string toStringForTesting() const {
+    if (const_buffer_instance_ != nullptr) {
+      return const_buffer_instance_->toString();
+    }
+    return owned_data_ ? std::string(owned_data_.get(), owned_data_size_) : std::string(data_);
+  }
+
 private:
   const ::Envoy::Buffer::Instance* const_buffer_instance_{};
   ::Envoy::Buffer::Instance* buffer_instance_{};
@@ -154,13 +163,6 @@ public:
   //
   virtual bool validateConfiguration(std::string_view configuration,
                                      const std::shared_ptr<PluginBase>& plugin); // deprecated
-
-  // Retargets/flushes this plugin instance's redis_call shared queue on (re)configuration.
-  bool onConfigure(std::shared_ptr<PluginBase> plugin) override;
-
-  // Resolves outstanding redis_call()s as Failure at shutdown, which may be well before
-  // ~Context() runs.
-  bool onDone() override;
 
   // AccessLog::Instance
   void log(const Formatter::Context& log_context, const StreamInfo::StreamInfo& info) override;
@@ -261,24 +263,16 @@ public:
                       int timeout_milliseconds, uint32_t* token_ptr) override;
 
   // Sends one Redis command to `cluster` (must speak RESP2) and asynchronously delivers one
-  // reply via the shared queue identified by *queue_token_ptr. onQueueReady fires on the
-  // *root* context, not necessarily the caller, so route by RedisCallResult::origin_context_id.
-  // *call_id_ptr* identifies this call among others delivered on that queue. timeout_millis is
-  // mandatory and bounded by kMaxRedisCallTimeoutMillis in context.cc.
+  // reply directly to this Context via envoy_on_redis_call_result, the same way httpCall/grpcCall
+  // deliver to their caller. *call_id_ptr* identifies this call among others outstanding on this
+  // Context. timeout_millis is mandatory and bounded by kMaxRedisCallTimeoutMillis in context.cc.
   WasmResult redisCall(std::string_view cluster, std::vector<std::string> command_args,
-                       uint32_t timeout_millis, uint32_t* queue_token_ptr, uint32_t* call_id_ptr);
+                       uint32_t timeout_millis, uint32_t* call_id_ptr);
 
-  void setMaxQueuedRedisCallBytesForTesting(uint64_t max) {
-    max_queued_redis_call_bytes_for_testing_ = max;
+  void setNextRedisCallIdForTesting(uint32_t next_call_id) {
+    next_redis_call_id_ = next_call_id;
   }
-  // Defined in context.cc since it needs Wasm::redisCallState(), and Wasm is only
-  // forward-declared in this header.
-  void setNextRedisCallIdForTesting(uint32_t next_call_id);
   void onRedisCallTimeoutForTesting(uint32_t call_id) { onRedisCallTimeout(call_id); }
-
-  // Releases a drained redis_call result's queue slot/bytes; other shared-queue tokens fall
-  // through to the base behavior.
-  WasmResult dequeueSharedQueue(uint32_t token, std::string* data) override;
 
   // Stats/Metrics
   WasmResult defineMetric(uint32_t type, std::string_view name, uint32_t* metric_id_ptr) override;
@@ -328,10 +322,6 @@ protected:
 
   void addAfterVmCallAction(std::function<void()> f);
   void onCloseTCP();
-
-  // Shared by redisCall() and onConfigure() so both derive the same queue name.
-  static std::string redisCallQueueName(uint64_t wasm_instance_id, std::string_view root_id,
-                                        std::string_view plugin_key);
 
   struct AsyncClientHandler : public Http::AsyncClient::Callbacks {
     // Http::AsyncClient::Callbacks
@@ -434,9 +424,8 @@ protected:
 
     void deferredFailure();
 
-    Context* context_; // Always rootContext(); the queue is owned by root regardless of caller.
+    Context* context_; // The Context that issued the call; owns this handler in its map.
     uint32_t call_id_;
-    uint32_t origin_context_id_; // Context::id() that issued the call; see RedisCallResult.
     ::Envoy::Buffer::OwnedImpl encoded_request_;
     Tcp::ConnectionPool::Cancellable* cancel_handle_ = nullptr;
     // Null until onPoolReady; closed and nulled once the call completes, or sooner if the
@@ -457,14 +446,13 @@ protected:
                           ::Envoy::Extensions::NetworkFilters::Common::Redis::RespValuePtr&& value);
   void onRedisCallFailure(uint32_t call_id);
   void onRedisCallTimeout(uint32_t call_id);
-  // Builds and enqueues a RedisCallResult for call_id, then erases its handler. `response` is
-  // only meaningful when status is Ok.
+  // Builds a RedisCallResult for call_id and delivers it directly to the guest via
+  // envoy_on_redis_call_result, then erases its handler. `response` is only meaningful when
+  // status is Ok.
   void finishRedisCall(uint32_t call_id,
                        envoy::source::extensions::common::wasm::RedisCallResult::Status status,
                        std::string response = "");
-  // Cancels and resolves every outstanding redis_call as Failure. Shared by ~Context() and
-  // onDone() so a call outstanding at shutdown is resolved exactly once regardless of which
-  // runs first.
+  // Cancels and resolves every outstanding redis_call as Failure. Called from ~Context().
   void cancelOutstandingRedisCalls();
 
   void onGrpcCreateInitialMetadata(uint32_t token, Http::RequestHeaderMap& metadata);
@@ -547,20 +535,16 @@ protected:
   std::map<uint32_t, AsyncClientHandler> http_request_;
   std::map<uint32_t, GrpcCallClientHandler> grpc_call_request_;
   std::map<uint32_t, GrpcStreamClientHandler> grpc_stream_;
-  // Only populated on rootContext(); keyed by call_id since every call under a root shares one
-  // queue. Not persisted across RootContext replacement (unlike Wasm::RedisCallState): ~Context()
-  // cancels/cleans up everything still outstanding here.
+  // Keyed by call_id; ~Context() cancels/cleans up everything still outstanding here. In-flight
+  // calls are bounded only by the target cluster's own circuit breakers, the same as
+  // httpCall/grpcCall.
   std::map<uint32_t, RedisCallHandler> redis_call_request_;
-
-  // Per-plugin-instance bound on completed-but-undrained redis_call result bytes sitting on the
-  // shared queue (the actual counter, Wasm::RedisCallState::queued_bytes, lives on the Wasm VM so
-  // it survives RootContext replacement). In-flight (not yet completed) calls are bounded only by
-  // the target cluster's own circuit breakers, the same as httpCall/grpcCall.
-  static constexpr uint64_t kMaxQueuedRedisCallBytes = 100 * 1024 * 1024; // 100 MiB.
-  uint64_t max_queued_redis_call_bytes_for_testing_ = kMaxQueuedRedisCallBytes;
+  // Skipped rather than wrapped back to 1 on overflow, so a call_id is never reissued while an
+  // earlier call with the same id might still be outstanding.
+  uint32_t next_redis_call_id_ = 1;
 
   // Set false by ~Context(); a completion posted from RedisCallHandler captures this by value to
-  // detect a destroyed root before delivering.
+  // detect a destroyed Context before delivering.
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 
   // Opaque state.

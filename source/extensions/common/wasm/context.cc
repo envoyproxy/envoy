@@ -967,26 +967,19 @@ WasmResult Context::httpCall(std::string_view cluster, const Pairs& request_head
   return WasmResult::Ok;
 }
 
-std::string Context::redisCallQueueName(uint64_t wasm_instance_id, std::string_view root_id,
-                                        std::string_view plugin_key) {
-  // Length-prefixed, not delimited: root_id/plugin_key can contain any character, so a
-  // delimiter-based encoding could let two distinct pairs collide on the same queue_name.
-  return absl::StrCat("redis_call_", wasm_instance_id, "_", root_id.size(), ":", root_id,
-                      plugin_key.size(), ":", plugin_key);
-}
-
-void Context::setNextRedisCallIdForTesting(uint32_t next_call_id) {
-  envoyWasm()->redisCallState(root_id(), plugin()->key()).next_call_id = next_call_id;
-}
-
 WasmResult Context::redisCall(std::string_view cluster, std::vector<std::string> command_args,
-                              uint32_t timeout_millis, uint32_t* queue_token_ptr,
-                              uint32_t* call_id_ptr) {
+                              uint32_t timeout_millis, uint32_t* call_id_ptr) {
   if (command_args.empty() || isUnsafeRedisCommand(command_args[0])) {
     return WasmResult::BadArgument;
   }
   if (timeout_millis == 0 || timeout_millis > kMaxRedisCallTimeoutMillis) {
     return WasmResult::BadArgument;
+  }
+  // Being destroyed: refuse rather than register a handler in a map that's about to be
+  // destroyed itself. Guest code can only reach this point during ~Context() by re-entering
+  // through the guest callback finishRedisCall() invokes for an already-outstanding call.
+  if (!*alive_) {
+    return WasmResult::InternalFailure;
   }
   auto cluster_string = std::string(cluster);
   auto* thread_local_cluster = clusterManager().getThreadLocalCluster(cluster_string);
@@ -1000,45 +993,18 @@ WasmResult Context::redisCall(std::string_view cluster, std::vector<std::string>
     return WasmResult::BadArgument;
   }
 
-  // The queue registration and redis_call_request_ map live on root, not `this`: a per-stream
-  // Context's registration would be unbounded under real traffic (proxy-wasm has no per-queue
-  // unregister API).
-  Context* root = rootContext();
-  // Keyed by (root_id(), plugin()->key()), not just root_id(): two PluginConfigs can share a
-  // root_id, and plugin()->key() additionally distinguishes concurrently-alive configuration
-  // generations. Lives on the Wasm VM (see Wasm::RedisCallState) so it survives RootContext
-  // replacement.
-  auto& redis_state = root->envoyWasm()->redisCallState(root->root_id(), root->plugin()->key());
-
-  // No admission-time reservation: an outstanding call holds no reserved buffer, so it isn't
-  // charged any bytes here -- only a completed-but-undrained result is (see finishRedisCall()).
-  // In-flight concurrency is therefore bounded only by the target cluster's own circuit breakers,
-  // same as httpCall/grpcCall, not by this budget.
-  if (redis_state.queued_bytes >= root->max_queued_redis_call_bytes_for_testing_) {
-    return WasmResult::InternalFailure;
-  }
-
-  // Re-registered on every call, not just the first: this is what retargets delivery at the
-  // *current* root once reconfiguration replaces it with a fresh RootContext of the same
-  // generation. registerSharedQueue() repoints the queue's dispatch target while preserving any
-  // queued data, and has no failure path today.
-  auto queue_name =
-      redisCallQueueName(envoyWasm()->wasmInstanceId(), root->root_id(), root->plugin()->key());
-  root->registerSharedQueue(queue_name, &redis_state.queue_token);
-  // Skip a call_id still in use rather than reissuing it: next_call_id wraps at 2^32 and a
-  // long-lived plugin instance can make far more calls than that over its lifetime.
+  // Skip a call_id still in use rather than reissuing it: next_redis_call_id_ wraps at 2^32 and
+  // a long-lived Context can make far more calls than that over its lifetime.
   uint32_t call_id;
   do {
-    call_id = redis_state.next_call_id++;
-  } while (call_id == 0 || root->redis_call_request_.count(call_id) != 0 ||
-           redis_state.queued_results.count(call_id) != 0);
+    call_id = next_redis_call_id_++;
+  } while (call_id == 0 || redis_call_request_.count(call_id) != 0);
 
-  auto& handler = root->redis_call_request_[call_id];
-  handler.context_ = root;
+  auto& handler = redis_call_request_[call_id];
+  handler.context_ = this;
   handler.call_id_ = call_id;
-  handler.origin_context_id_ = id();
-  handler.timer_ = envoyWasm()->dispatcher().createTimer(
-      [root, call_id]() { root->onRedisCallTimeout(call_id); });
+  handler.timer_ =
+      envoyWasm()->dispatcher().createTimer([this, call_id]() { onRedisCallTimeout(call_id); });
   handler.timer_->enableTimer(std::chrono::milliseconds(timeout_millis));
 
   std::vector<std::string> args(std::make_move_iterator(command_args.begin() + 1),
@@ -1056,7 +1022,6 @@ WasmResult Context::redisCall(std::string_view cluster, std::vector<std::string>
     handler.cancel_handle_ = cancel_handle;
   }
 
-  *queue_token_ptr = redis_state.queue_token;
   *call_id_ptr = call_id;
   return WasmResult::Ok;
 }
@@ -1133,7 +1098,7 @@ void Context::RedisCallHandler::onRespValue(
   completing_ = true;
   Context* context = context_;
   uint32_t call_id = call_id_;
-  auto alive = context->alive_; // context_ is always rootContext(), see redisCall().
+  auto alive = context->alive_; // context_ is the Context that issued the call, see redisCall().
   context->envoyWasm()->dispatcher().post(
       [context, alive, call_id, value = std::move(value)]() mutable {
         if (*alive) {
@@ -1150,7 +1115,7 @@ void Context::RedisCallHandler::deferredFailure() {
   conn_data_ = nullptr;
   Context* context = context_;
   uint32_t call_id = call_id_;
-  auto alive = context->alive_; // context_ is always rootContext(), see redisCall().
+  auto alive = context->alive_; // context_ is the Context that issued the call, see redisCall().
   context->envoyWasm()->dispatcher().post([context, alive, call_id]() {
     if (*alive) {
       context->onRedisCallFailure(call_id);
@@ -1415,26 +1380,6 @@ bool Context::validateConfiguration(std::string_view configuration,
   return result;
 }
 
-bool Context::onConfigure(std::shared_ptr<PluginBase> plugin_base) {
-  bool result = ContextBase::onConfigure(std::move(plugin_base));
-  if (!isRootContext()) {
-    return result;
-  }
-  // A call still outstanding when reconfiguration destroys its root, completing only afterward,
-  // enqueues against the destroyed root's context_id and is silently dropped if no new
-  // redisCall() retargeted the queue first. Retarget here as the new root starts up, and
-  // immediately flush once to redeliver anything a prior root's late completion left stranded
-  // (a no-op if nothing is queued, or if this plugin instance never called redisCall()).
-  auto& redis_state = envoyWasm()->redisCallState(root_id(), plugin()->key());
-  if (redis_state.queue_token == 0) {
-    return result;
-  }
-  auto queue_name = redisCallQueueName(envoyWasm()->wasmInstanceId(), root_id(), plugin()->key());
-  registerSharedQueue(queue_name, &redis_state.queue_token);
-  onQueueReady(redis_state.queue_token);
-  return result;
-}
-
 std::string_view Context::getConfiguration() {
   if (temp_plugin_) {
     return temp_plugin_->plugin_configuration_;
@@ -1592,21 +1537,13 @@ Context::~Context() {
   cancelOutstandingRedisCalls();
 }
 
-bool Context::onDone() {
-  bool done = ContextBase::onDone();
-  // A root whose onDone() returns false is parked in pending_done_ and may survive indefinitely,
-  // so resolve outstanding redis_call()s now rather than waiting for ~Context().
-  cancelOutstandingRedisCalls();
-  return done;
-}
-
 void Context::cancelOutstandingRedisCalls() {
   if (redis_call_request_.empty()) {
     return;
   }
-  // A call still outstanding when reconfiguration tears down its root has no replacement root to
-  // hand off to, and won't time out on its own since handler.timer_ is destroyed below with the
-  // handler -- deliver a definite Failure now instead of leaving it to never complete.
+  // A call still outstanding when its Context is destroyed won't time out on its own, since
+  // handler.timer_ is destroyed below with the handler -- deliver a definite Failure now instead
+  // of leaving it to never complete.
   //
   // Collect the ids first: finishRedisCall() erases its handler from redis_call_request_, which
   // would invalidate an iterator over the map being erased from.
@@ -2160,8 +2097,13 @@ void Context::onHttpCallFailure(uint32_t token, Http::AsyncClient::FailureReason
 void Context::finishRedisCall(
     uint32_t call_id, envoy::source::extensions::common::wasm::RedisCallResult::Status status,
     std::string response) {
-  auto handler = redis_call_request_.find(call_id);
-  if (handler == redis_call_request_.end()) {
+  if (redis_call_request_.erase(call_id) == 0) {
+    return;
+  }
+  // Deferred "after VM call" actions are going to be executed upon returning from the guest
+  // callback below, which might include deleting this Context object via proxy_done().
+  proxy_wasm::DeferAfterCallActions actions(this);
+  if (envoyWasm()->isFailed() || !envoyWasm()->on_redis_call_result_) {
     return;
   }
   envoy::source::extensions::common::wasm::RedisCallResult result;
@@ -2170,20 +2112,10 @@ void Context::finishRedisCall(
     result.set_response(std::move(response));
   }
   result.set_call_id(call_id);
-  result.set_origin_context_id(handler->second.origin_context_id_);
   std::string serialized;
   std::ignore = result.SerializeToString(&serialized);
-  // This is the only place queued_bytes is ever charged for this call -- see redisCall()'s
-  // admission check for why an outstanding call isn't charged anything up front. A call that
-  // fails to enqueue holds nothing afterward, so there's nothing to charge or release.
-  auto& redis_state = envoyWasm()->redisCallState(root_id(), plugin()->key());
-  if (enqueueSharedQueue(redis_state.queue_token, serialized) == WasmResult::Ok) {
-    redis_state.queued_bytes += serialized.size();
-    // Lets dequeueSharedQueue() tell this host-produced entry apart from anything a module
-    // injects directly on the same (guest-writable) token, and release exactly these bytes.
-    redis_state.queued_results.emplace(call_id, serialized.size());
-  }
-  redis_call_request_.erase(handler);
+  buffer_.set(serialized);
+  envoyWasm()->on_redis_call_result_(this, id_, call_id, static_cast<uint32_t>(serialized.size()));
 }
 
 void Context::onRedisCallSuccess(
@@ -2200,34 +2132,6 @@ void Context::onRedisCallSuccess(
 
 void Context::onRedisCallFailure(uint32_t call_id) {
   finishRedisCall(call_id, envoy::source::extensions::common::wasm::RedisCallResult::Failure);
-}
-
-WasmResult Context::dequeueSharedQueue(uint32_t token, std::string* data) {
-  auto result = ContextBase::dequeueSharedQueue(token, data);
-  if (result == WasmResult::Ok) {
-    // Always check against root's counters: the queue is keyed purely by token, not by caller.
-    Context* root = rootContext();
-    auto& redis_state = root->envoyWasm()->redisCallState(root->root_id(), root->plugin()->key());
-    if (redis_state.queue_token != 0 && token == redis_state.queue_token) {
-      // The token is also directly writable by the module, so only decrement for an entry this
-      // code actually put there -- require call_id still be a key in queued_results -- to avoid
-      // a module defeating the admission bounds by injecting/draining its own data on the token.
-      envoy::source::extensions::common::wasm::RedisCallResult parsed;
-      if (parsed.ParseFromString(*data)) {
-        auto queued = redis_state.queued_results.find(parsed.call_id());
-        if (queued != redis_state.queued_results.end()) {
-          size_t reserved_bytes = queued->second;
-          if (reserved_bytes <= redis_state.queued_bytes) {
-            redis_state.queued_bytes -= reserved_bytes;
-          } else {
-            redis_state.queued_bytes = 0;
-          }
-          redis_state.queued_results.erase(queued);
-        }
-      }
-    }
-  }
-  return result;
 }
 
 void Context::onRedisCallTimeout(uint32_t call_id) {
