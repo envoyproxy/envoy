@@ -20,6 +20,7 @@ namespace AiFilters {
 namespace Transcoder {
 
 using HttpFilters::AiProtocolManager::AiFilterContext;
+using HttpFilters::AiProtocolManager::AiRequest;
 using HttpFilters::AiProtocolManager::AiRequestPropagator;
 using HttpFilters::AiProtocolManager::AiRequestPtr;
 using HttpFilters::AiProtocolManager::AiRequestReceiver;
@@ -155,7 +156,7 @@ Coroutine::Task<absl::Status> TranscoderFilter::decode(AiRequestReceiver receive
   }
 
   bool unresolved = false;
-  const absl::Status status = transcodeRequest(request->json(), *instructions, unresolved);
+  const absl::Status status = transcodeRequest(*request, *instructions, unresolved);
   if (!status.ok()) {
     // A partially transcoded payload must never reach the next filter or the upstream: the rules
     // mutate the document in place, so a mid-rule failure leaves a document that is neither the
@@ -320,7 +321,7 @@ std::string TranscoderFilter::modelFromPath() const {
                                                 request_binding_);
 }
 
-absl::Status TranscoderFilter::transcodeRequest(nlohmann::json& json,
+absl::Status TranscoderFilter::transcodeRequest(AiRequest& request,
                                                 const Instructions& instructions,
                                                 bool& unresolved) {
   absl::StatusOr<TranscodeLeg> leg = resolveLeg(config_->requestHandling(), PayloadKind::Request);
@@ -341,6 +342,11 @@ absl::Status TranscoderFilter::transcodeRequest(nlohmann::json& json,
     return std::string(values[0]->value().getStringView());
   };
   ctx.request_binding = request_binding_;
+  // The read the filters ahead shared is for the request's protocol, so it is this leg's only
+  // when that is this filter's dialect.
+  if (leg->direction == TranscodeDirection::ToIr && request.protocol() == source_protocol_) {
+    ctx.client_read = &request.bindingRead();
+  }
   ctx.arrived = LlmBindingReadObject::fromFilterState(*filter_state_);
   if (instructions.response_binding != nullptr) {
     ctx.response_binding = instructions.response_binding.get();
@@ -349,7 +355,7 @@ absl::Status TranscoderFilter::transcodeRequest(nlohmann::json& json,
     ctx.response_binding = ctx.arrived->binding.get();
   }
   ctx.resolved_model = instructions.resolved_model;
-  const absl::Status status = config_->engine().transcode(*leg, ctx, json);
+  const absl::Status status = config_->engine().transcode(*leg, ctx, request.json());
   if (!status.ok()) {
     unresolved = ctx.unresolved;
     if (unresolved) {

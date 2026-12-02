@@ -15,6 +15,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
@@ -356,7 +357,15 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
         nullptr, std::nullopt, "ai_protocol_manager_invalid_request_binding");
     return Http::FilterHeadersStatus::StopIteration;
   }
-  request_binding_ = *named_binding != nullptr ? *std::move(named_binding) : route_request_binding_;
+  if (*named_binding != nullptr) {
+    request_binding_ = *std::move(named_binding);
+  } else if (route_request_binding_ != nullptr) {
+    request_binding_ = route_request_binding_;
+    // Mirror LlmProtocolRequest so an upstream instance without route config sees the binding.
+    filter_state.setData(FilterStateKeys::BindingRequest,
+                         std::make_shared<LlmBindingObject>(route_request_binding_),
+                         StreamInfo::FilterState::LifeSpan::FilterChain);
+  }
 
   JsonWithExtBufParser::Config parser_config;
   parser_config.inline_string_threshold_bytes = inlineStringThresholdBytes();
@@ -573,7 +582,8 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
           decoder_callbacks_->sendLocalReply(code, details, nullptr, std::nullopt,
                                              "ai_protocol_manager_filter_rejected");
         },
-        config_->alwaysSerializeRequest(), request_protocol_);
+        config_->alwaysSerializeRequest(), request_protocol_,
+        clientPathReader(request_headers_->getPathValue(), request_binding_));
   } else {
     decode_manager_->replay(0, decode_manager_->length(), std::move(on_complete));
   }

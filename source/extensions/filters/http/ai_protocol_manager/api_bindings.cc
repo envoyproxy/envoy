@@ -1,6 +1,7 @@
 #include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "source/common/common/macros.h"
@@ -98,6 +99,14 @@ std::optional<LlmBindingRead> peekClientPath(LLMProtocol protocol,
                                              absl::string_view path, const nlohmann::json& body) {
   const ApiBindings& api = apiBindings(protocol);
   return peekClientPath(binding, api.api, api.client, path, body);
+}
+
+std::function<std::optional<LlmBindingRead>(LLMProtocol protocol, const nlohmann::json& body)>
+clientPathReader(absl::string_view path, LlmBindingConstSharedPtr binding) {
+  return [path = std::string(path), binding = std::move(binding)](LLMProtocol protocol,
+                                                                  const nlohmann::json& body) {
+    return peekClientPath(protocol, binding, path, body);
+  };
 }
 
 } // namespace AiProtocolManager

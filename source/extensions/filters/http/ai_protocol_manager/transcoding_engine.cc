@@ -2729,9 +2729,16 @@ absl::Status transcodeRequest(const DialectTranscodePack& pack, TranscodeDirecti
   const HeaderLookup header = headerLookup(ctx);
   if (direction == TranscodeDirection::ToIr) {
     // The rules then see what the path names as if the body had named it. The filters ahead read
-    // the same bindings through `peekClientPath`, without the edits.
-    ctx.read = readClientPath(ctx.request_binding, pack.binding, pack.client_bindings,
-                              ctx.request_path, json, header);
+    // the same bindings without the edits, and a leg handed their read applies it here.
+    if (ctx.client_read != nullptr) {
+      ctx.read = *ctx.client_read;
+      if (ctx.read.has_value()) {
+        applyClientRead(*ctx.read, ctx.request_binding, pack.binding, json, header);
+      }
+    } else {
+      ctx.read = readClientPath(ctx.request_binding, pack.binding, pack.client_bindings,
+                                ctx.request_path, json, header);
+    }
     if (!is_ir) {
       absl::Status status = pack.request.to_ir.execute(json, &ctx);
       if (!status.ok()) {

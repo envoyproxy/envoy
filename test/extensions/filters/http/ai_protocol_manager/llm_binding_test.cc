@@ -466,6 +466,27 @@ TEST(LlmBindingReadTest, PathModelStaysWhenBindingAlsoWritesModel) {
   EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "gpt-4o"})"));
 }
 
+// `model` and `stream` are the request's own, so a binding that writes them does not have the
+// body's taken out as its fields: they stand, as under a binding that leaves them alone.
+TEST(LlmBindingReadTest, TheBodysModelAndStreamStayWhenTheBindingWritesThem) {
+  const LlmBindingConstSharedPtr binding = parseOk(
+      R"({"uri_pattern": "/gw/{model}/{chat|chat-stream}", "body_mutations": [{"append": {"record": {"key": "model", "value": "default"}, "action": "ADD_IF_ABSENT"}}, {"append": {"record": {"key": "stream", "value": false}, "action": "ADD_IF_ABSENT"}}]})");
+  const nlohmann::json sent = nlohmann::json::parse(R"({"model": "from-body", "stream": true})");
+  nlohmann::json body = sent;
+  const std::optional<LlmBindingRead> arrived = read(binding, "/gw/from-path/chat", body);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_EQ(arrived->model, "from-path");
+  EXPECT_FALSE(arrived->model_from_path);
+  EXPECT_FALSE(arrived->stream.has_value());
+  EXPECT_TRUE(arrived->written_fields.empty());
+  EXPECT_EQ(body, sent);
+
+  // Back out in the same binding, the path is rendered from what the body kept.
+  EXPECT_THAT(write(*binding, &*arrived, body),
+              IsOkAndHolds(std::make_optional<std::string>("/gw/from-body/chat-stream")));
+  EXPECT_EQ(body, sent);
+}
+
 // `{model}` is the body's; every other variable is the client's path's, even when the body has a
 // field of that name.
 TEST(LlmBindingWriteTest, RendersTheModelFromTheBodyAndTheRestFromThePath) {
@@ -722,6 +743,41 @@ TEST(LlmBindingHeaderTest, TheSameBindingRestoresTheClientsHeader) {
   headers.clear();
   ASSERT_THAT(write(*anthropic, &*bare, body, nullptr, &headers), IsOk());
   EXPECT_THAT(describe(headers), ::testing::ElementsAre("anthropic-version: 2023-06-01"));
+}
+
+// A peek applied later leaves the body and the read as a read would, taking the headers as they
+// are by then: a filter between the two may have edited them.
+TEST(LlmBindingHeaderTest, ApplyingAPeekReadsTheHeadersThen) {
+  const LlmBindingConstSharedPtr api = parseOk(GeminiApi);
+  const LlmBindingConstSharedPtr header_only = parseOk(
+      R"({"header_mutations": [{"append": {"header": {"key": "x-goog-user-project", "value": "{project}"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}}]})");
+  constexpr absl::string_view path = "/v1beta/models/m:generateContent";
+  const Headers later{{"x-goog-user-project", "later"}};
+
+  nlohmann::json body = nlohmann::json::parse(R"({"model": "from-body"})");
+  std::optional<LlmBindingRead> peeked = peekClientPath(header_only, api, {}, path, body);
+  ASSERT_TRUE(peeked.has_value());
+  EXPECT_TRUE(peeked->written_headers.empty());
+  applyClientRead(*peeked, header_only, api, body, lookup(later));
+
+  nlohmann::json read_body = nlohmann::json::parse(R"({"model": "from-body"})");
+  const std::optional<LlmBindingRead> arrived = read(header_only, path, read_body, api, later);
+  ASSERT_TRUE(arrived.has_value());
+  EXPECT_EQ(body, read_body);
+  EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "m", "stream": false})"));
+  EXPECT_THAT(peeked->written_headers,
+              ::testing::ElementsAre(::testing::Pair("x-goog-user-project", "later")));
+  EXPECT_EQ(peeked->written_headers, arrived->written_headers);
+
+  // With no binding of the caller's, the one that matched stands alone, as when it was read.
+  const LlmBindingConstSharedPtr anthropic = parseOk(AnthropicApi);
+  body = nlohmann::json::parse(R"({"model": "m"})");
+  peeked = peekClientPath(nullptr, anthropic, {}, "/v1/messages", body);
+  ASSERT_TRUE(peeked.has_value());
+  applyClientRead(*peeked, nullptr, anthropic, body, lookup({{"anthropic-version", "2024-01-01"}}));
+  EXPECT_THAT(peeked->written_headers,
+              ::testing::ElementsAre(::testing::Pair("anthropic-version", "2024-01-01")));
+  EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "m"})"));
 }
 
 // A header edit is handed back whatever the body is; a failure hands back none.

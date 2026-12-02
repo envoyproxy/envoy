@@ -228,6 +228,21 @@ bool removes(const std::vector<const LlmBinding::Mutation*>& edits, absl::string
   });
 }
 
+// The headers `edits` write, as `header` holds them.
+absl::flat_hash_map<std::string, std::string>
+writtenHeaders(const std::vector<const LlmBinding::Mutation*>& edits, const HeaderLookup& header) {
+  absl::flat_hash_map<std::string, std::string> written;
+  for (const LlmBinding::Mutation* mutation : edits) {
+    if (!mutation->isHeader() || !mutation->value.has_value()) {
+      continue;
+    }
+    if (std::optional<std::string> sent = header(mutation->header); sent.has_value()) {
+      written.emplace(mutation->header, *std::move(sent));
+    }
+  }
+  return written;
+}
+
 // Reads the path and `body` under `binding` without modifying `body`, so `peekClientPath` and
 // `readClientPath` always agree on what matched.
 std::optional<LlmBindingRead> readRequest(const LlmBinding& binding, const LlmBinding* api_binding,
@@ -259,21 +274,20 @@ std::optional<LlmBindingRead> readRequest(const LlmBinding& binding, const LlmBi
   }
   // Record provider-specific body fields and headers so the caller can strip them and avoid
   // leaking them when routing to a different provider.
-  for (const LlmBinding::Mutation* mutation : edits) {
-    if (!mutation->value.has_value()) {
-      continue;
-    }
-    if (mutation->isHeader()) {
-      if (std::optional<std::string> sent = header(mutation->header); sent.has_value()) {
-        read.written_headers.emplace(mutation->header, *std::move(sent));
+  read.written_headers = writtenHeaders(edits, header);
+  if (body.is_object()) {
+    for (const LlmBinding::Mutation* mutation : edits) {
+      if (mutation->isHeader() || !mutation->value.has_value()) {
+        continue;
       }
-      continue;
-    }
-    if (!body.is_object()) {
-      continue;
-    }
-    if (const auto field = body.find(mutation->body_field); field != body.end()) {
-      read.written_fields.emplace(mutation->body_field, *field);
+      // `model` and `stream` belong to the request and were settled above. Stripping them here
+      // would lose the body's values when those are the ones that stand.
+      if (mutation->body_field == ModelField || mutation->body_field == StreamField) {
+        continue;
+      }
+      if (const auto field = body.find(mutation->body_field); field != body.end()) {
+        read.written_fields.emplace(mutation->body_field, *field);
+      }
     }
   }
   return read;
@@ -307,6 +321,22 @@ readFirstMatch(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSha
     }
   }
   return std::nullopt;
+}
+
+// Writes what `read` decided into `body`.
+void editBody(const LlmBindingRead& read, nlohmann::json& body) {
+  if (!body.is_object()) {
+    return;
+  }
+  for (const auto& entry : read.written_fields) {
+    body.erase(entry.first);
+  }
+  if (read.model_from_path) {
+    body[ModelField] = read.model;
+  }
+  if (read.stream.has_value()) {
+    body[StreamField] = *read.stream;
+  }
 }
 
 } // namespace
@@ -380,20 +410,21 @@ readClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSha
                nlohmann::json& body, const HeaderLookup& header) {
   std::optional<LlmBindingRead> read =
       readFirstMatch(binding, api_binding, client_bindings, path, body, header);
-  if (read.has_value() && body.is_object()) {
-    // Strip provider-written fields before writing path values so a binding that captures `{model}`
-    // and also writes `model` keeps the path's model.
-    for (const auto& entry : read->written_fields) {
-      body.erase(entry.first);
-    }
-    if (read->model_from_path) {
-      body[ModelField] = read->model;
-    }
-    if (read->stream.has_value()) {
-      body[StreamField] = *read->stream;
-    }
+  if (read.has_value()) {
+    editBody(*read, body);
   }
   return read;
+}
+
+void applyClientRead(LlmBindingRead& read, const LlmBindingConstSharedPtr& binding,
+                     const LlmBindingConstSharedPtr& api_binding, nlohmann::json& body,
+                     const HeaderLookup& header) {
+  if (read.binding != nullptr) {
+    // As when it was read: only a binding the caller names takes the API's edits too.
+    const LlmBinding* api = binding != nullptr ? api_binding.get() : nullptr;
+    read.written_headers = writtenHeaders(editsOf(*read.binding, api), header);
+  }
+  editBody(read, body);
 }
 
 std::optional<LlmBindingRead>

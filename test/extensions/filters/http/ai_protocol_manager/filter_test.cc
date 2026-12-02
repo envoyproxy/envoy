@@ -1432,6 +1432,8 @@ public:
     uint64_t payload_bytes;
     LlmBindingConstSharedPtr request_binding;
     LlmBindingConstSharedPtr response_binding;
+    // The model the request's own read of its path names; empty when no binding matches.
+    std::string path_model;
   };
 
   ContextRecordingAiFilter(const AiFilterContext& context, std::vector<Seen>& seen,
@@ -1447,7 +1449,8 @@ public:
     seen_.push_back({context_.request_protocol, request->protocol(),
                      std::string(context_.request_headers.getPathValue()), &context_.stream_info,
                      context_.request_payload_bytes, context_.request_binding,
-                     context_.response_binding});
+                     context_.response_binding,
+                     request->bindingRead().has_value() ? request->bindingRead()->model : ""});
     request->json()["model"] = "rewritten";
     co_return co_await std::move(propagate_request)(std::move(request));
   }
@@ -1581,6 +1584,11 @@ TEST_F(AiProtocolManagerFilterStateTest, RouteBindingsReachTheAiFilters) {
   EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/gateway/{model}/chat");
   ASSERT_NE(seen[0].response_binding, nullptr);
   EXPECT_EQ(seen[0].response_binding->pattern()->source(), "/v1/messages");
+  const absl::StatusOr<LlmBindingConstSharedPtr> published = LlmBindingObject::fromFilterState(
+      *callbacks_.stream_info_.filterState(), FilterStateKeys::BindingRequest);
+  ASSERT_TRUE(published.ok());
+  ASSERT_NE(*published, nullptr);
+  EXPECT_EQ((*published)->pattern()->source(), "/gateway/{model}/chat");
 }
 
 // The route's request binding is how its clients carry the route's API, so it lapses for a
@@ -1590,6 +1598,26 @@ TEST_F(AiProtocolManagerFilterStateTest, RouteRequestBindingLapsesForAnotherApi)
   ASSERT_EQ(seen.size(), 1);
   EXPECT_EQ(seen[0].request_binding, nullptr);
   EXPECT_NE(seen[0].response_binding, nullptr);
+  EXPECT_FALSE(
+      callbacks_.stream_info_.filterState()->hasDataWithName(FilterStateKeys::BindingRequest));
+}
+
+// The request is given its path and the resolved binding, so an AI filter asks the request for
+// what the path names instead of reading the path itself.
+TEST_F(AiProtocolManagerFilterStateTest, TheRequestReadsItsPathUnderTheResolvedBinding) {
+  PerRouteProto route = chatRoute();
+  route.mutable_request()->mutable_binding()->set_uri_pattern("/chat/{model}");
+  const auto seen = runWithFilterState(LLMProtocol::Unspecified, route);
+  ASSERT_EQ(seen.size(), 1);
+  EXPECT_EQ(seen[0].path, "/chat/completions");
+  EXPECT_EQ(seen[0].path_model, "completions");
+}
+
+// No binding names the path, so the request has nothing to read.
+TEST_F(AiProtocolManagerFilterStateTest, TheRequestReadsNothingWhenNoBindingMatches) {
+  const auto seen = runWithFilterState(LLMProtocol::Unspecified);
+  ASSERT_EQ(seen.size(), 1);
+  EXPECT_TRUE(seen[0].path_model.empty());
 }
 
 TEST_F(AiProtocolManagerFilterStateTest, FilterStateRequestBindingReplacesTheRoutes) {

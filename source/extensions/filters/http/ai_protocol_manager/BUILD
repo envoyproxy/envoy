@@ -321,6 +321,7 @@ envoy_cc_library(
     hdrs = ["ai_request.h"],
     deps = [
         ":json_with_ext_buf_lib",
+        ":llm_binding_lib",
         ":token_usage_lib",
         "@nlohmann_json//:json",
     ],
@@ -528,6 +529,7 @@ envoy_cc_library(
     deps = [
         ":ai_filter_lib",
         ":ai_filter_state_lib",
+        ":api_bindings_lib",
         ":buffer_manager_lib",
         ":external_buffer_interface",
         ":filter_chain_bridge_lib",

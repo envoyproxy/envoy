@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -33,6 +34,11 @@ const ApiBindings& apiBindings(LLMProtocol protocol);
 std::optional<LlmBindingRead> peekClientPath(LLMProtocol protocol,
                                              const LlmBindingConstSharedPtr& binding,
                                              absl::string_view path, const nlohmann::json& body);
+
+// `peekClientPath` with `path` and `binding` held, for `AiRequest::bindingRead()` to run once per
+// request. `path` is copied so the reader does not depend on the request's headers staying alive.
+std::function<std::optional<LlmBindingRead>(LLMProtocol protocol, const nlohmann::json& body)>
+clientPathReader(absl::string_view path, LlmBindingConstSharedPtr binding);
 
 } // namespace AiProtocolManager
 } // namespace HttpFilters

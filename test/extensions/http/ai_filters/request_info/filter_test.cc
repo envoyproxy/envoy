@@ -11,6 +11,7 @@
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
@@ -35,6 +36,7 @@ namespace {
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
 using HttpFilters::AiProtocolManager::BufferManager;
+using HttpFilters::AiProtocolManager::clientPathReader;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FilterManager;
 using HttpFilters::AiProtocolManager::InMemoryExternalBufferFactory;
@@ -81,6 +83,7 @@ public:
 
     absl::Status status;
     bool completed = false;
+    // Core hands the request the path and the binding for the filter to read.
     manager.startRequest(
         std::move(doc), &buffer_manager_, *dispatcher_, stream_info_,
         [&status, &completed](absl::Status s) {
@@ -88,7 +91,7 @@ public:
           completed = true;
         },
         /*request_headers=*/nullptr, /*local_reply_fn=*/nullptr, /*always_serialize=*/true,
-        protocol);
+        protocol, clientPathReader(path, request_binding_));
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
@@ -293,7 +296,7 @@ TEST_F(RequestInfoFilterTest, FirstWriterOwnsTheNamespace) {
   EXPECT_EQ(counterValue("duplicate"), 1);
 }
 
-TEST_F(RequestInfoFilterTest, ReadsModelAndStreamFromContextRequestBinding) {
+TEST_F(RequestInfoFilterTest, ReadsModelAndStreamUnderTheRequestBinding) {
   request_binding_ =
       *HttpFilters::AiProtocolManager::LlmBinding::parse("/gw/{model}/{chat|chat-stream}");
   run(R"({"messages":[{"role":"user","content":"hi"}]})", LLMProtocol::OpenAiChatCompletions,

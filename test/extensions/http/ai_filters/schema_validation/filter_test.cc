@@ -7,6 +7,7 @@
 
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
@@ -34,10 +35,12 @@ using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
 using HttpFilters::AiProtocolManager::AiRequest;
 using HttpFilters::AiProtocolManager::BufferManager;
+using HttpFilters::AiProtocolManager::clientPathReader;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FilterManager;
 using HttpFilters::AiProtocolManager::InMemoryExternalBufferFactory;
 using HttpFilters::AiProtocolManager::JsonWithExtBuf;
+using HttpFilters::AiProtocolManager::LlmBindingRead;
 using HttpFilters::AiProtocolManager::LLMProtocol;
 using HttpFilters::AiProtocolManager::LocalReplier;
 
@@ -47,15 +50,20 @@ constexpr absl::string_view ChatPayload =
 // Stands in for the filters after this one, to show what they are handed.
 class ProtocolRecordingFilter : public Common::SyncAiFilter {
 public:
-  explicit ProtocolRecordingFilter(std::optional<LLMProtocol>& seen) : seen_(seen) {}
+  ProtocolRecordingFilter(std::optional<LLMProtocol>& seen, std::string& seen_path_model)
+      : seen_(seen), seen_path_model_(seen_path_model) {}
 
   absl::Status decodeSync(AiRequest& request, LocalReplier) override {
     seen_ = request.protocol();
+    if (const std::optional<LlmBindingRead>& read = request.bindingRead(); read.has_value()) {
+      seen_path_model_ = read->model;
+    }
     return absl::OkStatus();
   }
 
 private:
   std::optional<LLMProtocol>& seen_;
+  std::string& seen_path_model_;
 };
 
 class SchemaValidationFilterTest : public testing::Test {
@@ -79,9 +87,10 @@ public:
         std::make_shared<const SchemaValidationFilterConfig>(proto, *stats_store_.rootScope()),
         AiFilterContext{stream_info_, request_headers_, declared_protocol,
                         /*request_payload_bytes=*/0, LLMProtocol::Unspecified, request_binding_}));
-    filters.push_back(std::make_shared<ProtocolRecordingFilter>(seen_protocol_));
+    filters.push_back(std::make_shared<ProtocolRecordingFilter>(seen_protocol_, seen_path_model_));
     FilterManager manager(std::move(filters));
 
+    // Core hands the request the path and the binding; counted to show the filters share one read.
     manager.startRequest(
         std::move(doc), &buffer_manager_, *dispatcher_, stream_info_,
         [this](absl::Status status) { status_ = std::move(status); }, &request_headers_,
@@ -89,7 +98,12 @@ public:
           reply_code_ = code;
           reply_details_ = std::move(details);
         },
-        /*always_serialize=*/true, declared_protocol);
+        /*always_serialize=*/true, declared_protocol,
+        [this, read = clientPathReader(path, request_binding_)](LLMProtocol protocol,
+                                                                const nlohmann::json& body) {
+          ++path_reads_;
+          return read(protocol, body);
+        });
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
@@ -142,6 +156,9 @@ public:
   std::optional<Http::Code> reply_code_;
   std::string reply_details_;
   std::optional<LLMProtocol> seen_protocol_;
+  // The model the next filter's read of the path names, and how often the path was read.
+  std::string seen_path_model_;
+  int path_reads_{0};
 };
 
 // The filter reads the client's path under the route's request binding, so a chain of it alone
@@ -215,6 +232,28 @@ TEST_F(SchemaValidationFilterTest, ReadsTheRoutesBinding) {
       "/gw/gpt-4o");
   expectForwarded();
   EXPECT_EQ(counterValue("valid"), 1);
+}
+
+// The next filter gets the read this one made, rather than matching the path again.
+TEST_F(SchemaValidationFilterTest, SharesItsPathReadWithTheNextFilter) {
+  run(R"({"anthropic_version":"vertex-2023-10-16","max_tokens":1024,)"
+      R"("messages":[{"role":"user","content":"hi"}]})",
+      LLMProtocol::AnthropicMessages,
+      "/v1/projects/acme/locations/us-east5/publishers/anthropic/models/"
+      "claude-sonnet-4-5@20250929:rawPredict");
+  expectForwarded();
+  EXPECT_EQ(seen_path_model_, "claude-sonnet-4-5@20250929");
+  EXPECT_EQ(path_reads_, 1);
+}
+
+// A detected API is set before the path is read, so the one read is under that API's bindings.
+TEST_F(SchemaValidationFilterTest, ReadsThePathUnderTheDetectedApi) {
+  run(R"({"contents":[{"role":"user","parts":[{"text":"hi"}]}]})", LLMProtocol::Unspecified,
+      "/v1beta/models/gemini-2.5-pro:generateContent");
+  expectForwarded();
+  EXPECT_EQ(seen_protocol_, LLMProtocol::GeminiGenerateContent);
+  EXPECT_EQ(seen_path_model_, "gemini-2.5-pro");
+  EXPECT_EQ(path_reads_, 1);
 }
 
 // `model` must stay inline; an offloaded one is rejected rather than read from the buffer.

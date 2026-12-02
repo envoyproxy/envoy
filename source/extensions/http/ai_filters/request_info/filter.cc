@@ -12,7 +12,7 @@
 #include "source/common/router/string_accessor_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_request.h"
-#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
+#include "source/extensions/filters/http/ai_protocol_manager/llm_binding.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_conversion.h"
 #include "source/extensions/http/ai_filters/request_info/extractor.h"
 
@@ -93,9 +93,7 @@ void RequestInfoFilter::publish(const AiRequest& request) {
 
   // The path names the model, and sometimes the streaming mode, under the binding the request
   // arrived in: Gemini's own, or Vertex AI's for Gemini and Claude.
-  const std::optional<LlmBindingRead> arrived = HttpFilters::AiProtocolManager::peekClientPath(
-      request.protocol(), context_.request_binding, context_.request_headers.getPathValue(),
-      request.json());
+  const std::optional<LlmBindingRead>& arrived = request.bindingRead();
   const RequestAttributes attrs = extractRequestAttributes(
       request.protocol(), request.json(), arrived.has_value() ? &*arrived : nullptr);
   envoy::data::ai::v3::RequestInfo record = toProto(attrs);

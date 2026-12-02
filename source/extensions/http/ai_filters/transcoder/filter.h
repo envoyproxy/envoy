@@ -137,8 +137,8 @@ private:
   absl::StatusOr<Instructions> readInstructions();
   // On failure, `unresolved` says whether the binding needs a value the client's path did not
   // supply, which is the proxy's configuration at fault rather than the request.
-  absl::Status transcodeRequest(nlohmann::json& json, const Instructions& instructions,
-                                bool& unresolved);
+  absl::Status transcodeRequest(HttpFilters::AiProtocolManager::AiRequest& request,
+                                const Instructions& instructions, bool& unresolved);
   // Leaves what a request `ToIr` leg read in this stream's `envoy.ai.binding.read`, for the
   // backend-side leg and for field access.
   void recordRead(HttpFilters::AiProtocolManager::LlmBindingRead&& read);

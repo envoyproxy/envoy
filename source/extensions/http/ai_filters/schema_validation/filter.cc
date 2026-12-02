@@ -4,7 +4,7 @@
 #include <string>
 #include <utility>
 
-#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
+#include "source/extensions/filters/http/ai_protocol_manager/llm_binding.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_conversion.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema.h"
@@ -23,7 +23,6 @@ using HttpFilters::AiProtocolManager::LLMProtocol;
 using HttpFilters::AiProtocolManager::llmProtocolName;
 using HttpFilters::AiProtocolManager::LocalReplier;
 using HttpFilters::AiProtocolManager::PayloadSchema;
-using HttpFilters::AiProtocolManager::peekClientPath;
 
 SchemaValidationFilterConfig::SchemaValidationFilterConfig(
     const envoy::extensions::http::ai_filters::schema_validation::v3::SchemaValidation& proto,
@@ -53,9 +52,7 @@ absl::Status SchemaValidationFilter::decodeSync(AiRequest& request, LocalReplier
   // TODO(penguingao): validate as the parser streams, rejecting an invalid field before the
   // payload ends.
   constexpr absl::string_view ModelInPath[] = {"model"};
-  const std::optional<LlmBindingRead> arrived =
-      peekClientPath(request.protocol(), context_.request_binding,
-                     context_.request_headers.getPathValue(), request.json());
+  const std::optional<LlmBindingRead>& arrived = request.bindingRead();
   const absl::Status status =
       schema->validateRequest(request.json(), arrived.has_value() && arrived->model_from_path
                                                   ? absl::MakeConstSpan(ModelInPath)

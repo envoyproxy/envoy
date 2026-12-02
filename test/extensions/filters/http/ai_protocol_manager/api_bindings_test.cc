@@ -138,6 +138,28 @@ TEST(ApiBindingsTest, AGivenBindingReplacesTheApis) {
   EXPECT_EQ(read->binding, *gateway);
 }
 
+// The reader an `AiRequest` runs holds the path and the binding, and peeks under the protocol it
+// is asked for.
+TEST(ApiBindingsTest, ClientPathReaderPeeksTheHeldPath) {
+  const auto own = clientPathReader("/v1beta/models/gemini-2.5-pro:streamGenerateContent", nullptr);
+  const std::optional<LlmBindingRead> read =
+      own(LLMProtocol::GeminiGenerateContent, nlohmann::json::object());
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->model, "gemini-2.5-pro");
+  EXPECT_EQ(read->stream, true);
+  EXPECT_TRUE(read->written_headers.empty());
+  EXPECT_FALSE(own(LLMProtocol::AnthropicMessages, nlohmann::json::object()).has_value());
+
+  const absl::StatusOr<LlmBindingConstSharedPtr> gateway = LlmBinding::parse("/gw/{model}");
+  ASSERT_TRUE(gateway.ok());
+  const auto bound = clientPathReader("/gw/g", *gateway);
+  const std::optional<LlmBindingRead> under_binding =
+      bound(LLMProtocol::GeminiGenerateContent, nlohmann::json::object());
+  ASSERT_TRUE(under_binding.has_value());
+  EXPECT_EQ(under_binding->binding, *gateway);
+  EXPECT_EQ(under_binding->model, "g");
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters

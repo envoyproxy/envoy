@@ -155,7 +155,7 @@ struct AiFilterContext {
   LLMProtocol response_protocol = LLMProtocol::Unspecified;
   // Resolved client binding: `envoy.ai.binding.request` filter state, else the route's request
   // binding (lapsing when filter state overrides the route's request API); null when neither
-  // names one.
+  // names one. `AiRequest::bindingRead()` is the client's path read under it.
   LlmBindingConstSharedPtr request_binding{};
   // Route-declared backend binding; null when the route names none. The
   // `envoy.ai.binding.response` filter state object replaces it.

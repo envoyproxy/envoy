@@ -13,6 +13,7 @@
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
+#include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
 #include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
@@ -46,12 +47,14 @@ namespace {
 using HttpFilters::AiProtocolManager::AiFilter;
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
+using HttpFilters::AiProtocolManager::AiRequest;
 using HttpFilters::AiProtocolManager::AiRequestPropagator;
 using HttpFilters::AiProtocolManager::AiRequestPtr;
 using HttpFilters::AiProtocolManager::AiRequestReceiver;
 using HttpFilters::AiProtocolManager::AiResponseStreamPropagator;
 using HttpFilters::AiProtocolManager::AiResponseStreamReceiver;
 using HttpFilters::AiProtocolManager::BufferManager;
+using HttpFilters::AiProtocolManager::clientPathReader;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FieldPathSegment;
 using HttpFilters::AiProtocolManager::FilterManager;
@@ -197,7 +200,8 @@ public:
         [this](Http::Code code, std::string details) {
           local_reply_code_ = code;
           local_reply_details_ = std::move(details);
-        });
+        },
+        /*always_serialize=*/true, request_protocol_, binding_reader_);
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
@@ -292,6 +296,10 @@ public:
   // The resolved client binding and the route's backend binding for `makeContext()`.
   LlmBindingConstSharedPtr request_binding_;
   LlmBindingConstSharedPtr route_response_binding_;
+  // What the request itself carries: its protocol and its reader of the client's path. Unset by
+  // default, so a filter reads the path itself unless a test sets both.
+  LLMProtocol request_protocol_{LLMProtocol::Unspecified};
+  AiRequest::BindingReader binding_reader_;
 
   absl::Status status_;
   bool completed_{false};
@@ -701,6 +709,41 @@ TEST_F(TranscoderFilterTest, RequestBindingLiftsTheModelFromTheClientsPath) {
   const LlmBindingRead* read = LlmBindingReadObject::fromFilterState(*stream_info_.filterState());
   ASSERT_NE(read, nullptr);
   EXPECT_EQ(read->model, "claude-sonnet-4-5");
+}
+
+// A `TO_IR` leg applies the read the request already holds instead of matching the path again.
+// The reader here answers for another path, and that answer is the one the body gets.
+TEST_F(TranscoderFilterTest, ToIrAppliesTheReadTheRequestHolds) {
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
+  request_protocol_ = LLMProtocol::AnthropicMessages;
+  binding_reader_ = clientPathReader("/anthropic/from-the-request/stream", request_binding_);
+
+  runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
+                  R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
+                  "/anthropic/claude-sonnet-4-5/messages");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  const nlohmann::json out = forwarded();
+  EXPECT_EQ(out["model"], "from-the-request");
+  EXPECT_EQ(out["stream"], true);
+  const LlmBindingRead* read = LlmBindingReadObject::fromFilterState(*stream_info_.filterState());
+  ASSERT_NE(read, nullptr);
+  EXPECT_EQ(read->model, "from-the-request");
+}
+
+// The request's read is made for the request's protocol. When that is not this filter's dialect,
+// the leg reads the path itself.
+TEST_F(TranscoderFilterTest, ToIrReadsThePathItselfForAnotherProtocol) {
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
+  binding_reader_ = clientPathReader("/anthropic/from-the-request/stream", request_binding_);
+
+  runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
+                  R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
+                  "/anthropic/claude-sonnet-4-5/stream");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  const nlohmann::json out = forwarded();
+  EXPECT_EQ(out["model"], "claude-sonnet-4-5");
 }
 
 // The bindings an instance applies follow its request leg, so the AI Protocol Manager can count a
