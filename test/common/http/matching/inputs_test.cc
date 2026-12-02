@@ -1,18 +1,24 @@
+#include <cstddef>
 #include <memory>
 
+#include "envoy/common/exception.h"
 #include "envoy/http/filter.h"
+#include "envoy/matcher/matcher.h"
 #include "envoy/registry/registry.h"
 
 #include "source/common/http/matching/data_impl.h"
 #include "source/common/http/matching/inputs.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/socket_impl.h"
+#include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/matching/network/common/inputs.h"
 
 #include "test/test_common/test_time.h"
 #include "test/test_common/utility.h"
+
+#include "gtest/gtest.h"
 
 namespace Envoy {
 namespace Http {

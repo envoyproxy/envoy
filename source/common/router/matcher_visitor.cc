@@ -6,6 +6,8 @@
 #include "envoy/type/matcher/v3/http_inputs.pb.h"
 #include "envoy/type/matcher/v3/http_inputs.pb.validate.h"
 
+#include "fmt/format.h"
+
 namespace Envoy {
 namespace Router {
 
