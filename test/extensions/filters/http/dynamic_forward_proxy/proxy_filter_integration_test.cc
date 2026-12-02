@@ -871,13 +871,14 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterReadyInDnsResultPass) {
   initializeWithArgs();
   // Hold the main thread in the event loop pass in which it handles the DNS result. The worker
   // serves the request meanwhile, through the cluster's host map.
-  absl::Notification release_main_thread;
+  // Shared, so that the main thread can still be leaving the wait when the test body returns.
+  auto release_main_thread = std::make_shared<absl::Notification>();
   Network::TestResolver::setAfterResolveCallback(
-      [&release_main_thread]() { release_main_thread.WaitForNotification(); });
-  Cleanup release_on_exit([&release_main_thread]() {
+      [release_main_thread]() { release_main_thread->WaitForNotification(); });
+  Cleanup release_on_exit([release_main_thread]() {
     Network::TestResolver::setAfterResolveCallback(nullptr);
-    if (!release_main_thread.HasBeenNotified()) {
-      release_main_thread.Notify();
+    if (!release_main_thread->HasBeenNotified()) {
+      release_main_thread->Notify();
     }
   });
 
@@ -893,7 +894,7 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterReadyInDnsResultPass) {
   // Write the cluster update before the main thread polls for events again.
   cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
   cds_helper_.setCds({cluster_});
-  release_main_thread.Notify();
+  release_main_thread->Notify();
   test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
   test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
 

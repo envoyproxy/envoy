@@ -1,5 +1,8 @@
 #pragma once
 
+#include <functional>
+#include <utility>
+
 #include "envoy/network/dns_resolver.h"
 
 #include "source/common/api/os_sys_calls_impl.h"
