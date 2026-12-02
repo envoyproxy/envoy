@@ -6337,14 +6337,35 @@ TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyInStreamedMode) {
   processRequestBodyMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
   waitForNextUpstreamRequest();
 
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
   upstream_request_->encodeHeaders(
       Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
       false);
+  // Send a small first chunk and mutate it into a large body while downstream reads are disabled
+  // so downstream high watermark fires and pauses upstream (cluster_0), not the side-stream.
+  constexpr size_t kSmallChunkSize = 10;
   constexpr size_t kLargeDataSize = 128 * 1024;
-  upstream_request_->encodeData(kLargeDataSize, /*end_stream=*/true);
+  upstream_request_->encodeData(kSmallChunkSize, /*end_stream=*/false);
 
   const std::string mutated_body(kLargeDataSize, 'a');
   std::string expected_body;
+  processResponseBodyMessage(*grpc_upstreams_[0], /*first_message=*/false,
+                             [&mutated_body](const HttpBody& body, BodyResponse& body_resp) {
+                               EXPECT_FALSE(body.end_of_stream());
+                               body_resp.mutable_response()->mutable_body_mutation()->set_body(
+                                   mutated_body);
+                               return true;
+                             });
+  expected_body.append(mutated_body);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  // Resume downstream reads so upstream unpauses and can deliver the final chunk.
+  codec_client_->connection()->readDisable(false);
+  upstream_request_->encodeData(kSmallChunkSize, /*end_stream=*/true);
+
   bool end_stream = false;
   while (!end_stream) {
     processResponseBodyMessage(
@@ -6356,7 +6377,6 @@ TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyInStreamedMode) {
         });
     expected_body.append(mutated_body);
   }
-
   verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
 
   verifyDownstreamResponse(*response, 200);

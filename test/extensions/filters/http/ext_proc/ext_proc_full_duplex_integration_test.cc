@@ -1224,7 +1224,20 @@ TEST_P(ExtProcIntegrationTest, DownstreamPushbackSidestreamAndUpstreamFullDuplex
   initializeDownstreamPushbackConfig(ProcessingMode::FULL_DUPLEX_STREAMED, /*send_headers=*/true,
                                      /*send_trailers=*/true);
 
-  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(65535);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), http2_options);
+  Http::TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  request_headers.setMethod("POST");
+  auto encoder_decoder = codec_client_->startRequest(request_headers);
+  request_encoder_ = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+  codec_client_->sendData(*request_encoder_, "hello world", true);
+
   ProcessingRequest req_body;
   EXPECT_TRUE(grpc_upstreams_[0]->waitForHttpConnection(*dispatcher_, processor_connection_));
   EXPECT_TRUE(processor_connection_->waitForNewStream(*dispatcher_, processor_stream_));
@@ -1236,13 +1249,13 @@ TEST_P(ExtProcIntegrationTest, DownstreamPushbackSidestreamAndUpstreamFullDuplex
                                    /*end_of_stream=*/true, /*response=*/false, "hello world");
   waitForNextUpstreamRequest();
 
-  // Disable downstream reading so data backs up in the downstream connection buffer.
+  // Disable downstream reading so data backs up in the downstream HTTP/2 stream buffer.
   codec_client_->connection()->readDisable(true);
 
   upstream_request_->encodeHeaders(
       Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
       false);
-  constexpr size_t kLargeDataSize = 64 * 1024;
+  constexpr size_t kLargeDataSize = 128 * 1024;
   const std::string response_body(kLargeDataSize, 'x');
   upstream_request_->encodeData(response_body, /*end_stream=*/false);
 
@@ -1252,11 +1265,28 @@ TEST_P(ExtProcIntegrationTest, DownstreamPushbackSidestreamAndUpstreamFullDuplex
   ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, body_request));
   ASSERT_TRUE(body_request.has_response_body());
 
+  // Exceed the 65535-byte HTTP/2 initial stream window plus 1024-byte buffer limit so the
+  // downstream stream stays above high watermark while downstream reads are disabled.
   const std::string mutated_body(kLargeDataSize, 'a');
   serverSendBodyRespDuplexStreamed(/*total_resp_body_msg=*/1, processor_stream_,
                                    /*end_of_stream=*/false, /*response=*/true, mutated_body);
 
   verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/true);
+
+  // Send additional BodyResponse chunks while downstream reads remain disabled and verify the
+  // side-stream stays paused (paused > resumed) and delivery does not complete until
+  // readDisable(false).
+  constexpr uint32_t kExtraMutatedChunks = 2;
+  serverSendBodyRespDuplexStreamed(kExtraMutatedChunks, processor_stream_,
+                                   /*end_of_stream=*/false, /*response=*/true, mutated_body);
+  const uint64_t paused_while_blocked =
+      test_server_->counter("cluster.ext_proc_server_0.upstream_flow_control_paused_reading_total")
+          ->value();
+  const uint64_t resumed_while_blocked =
+      test_server_->counter("cluster.ext_proc_server_0.upstream_flow_control_resumed_reading_total")
+          ->value();
+  EXPECT_GT(paused_while_blocked, resumed_while_blocked);
+  EXPECT_LT(response->body().size(), (1 + kExtraMutatedChunks) * kLargeDataSize);
 
   codec_client_->connection()->readDisable(false);
   upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"x-test-trailers", "Yes"}});
@@ -1268,9 +1298,17 @@ TEST_P(ExtProcIntegrationTest, DownstreamPushbackSidestreamAndUpstreamFullDuplex
   serverSendTrailerRespDuplexStreamed(processor_stream_, /*response=*/true);
 
   verifyDownstreamResponse(*response, 200);
+  const uint64_t sidestream_paused =
+      test_server_->counter("cluster.ext_proc_server_0.upstream_flow_control_paused_reading_total")
+          ->value();
+  EXPECT_GE(sidestream_paused, 1);
+  test_server_->waitForCounter(
+      "cluster.ext_proc_server_0.upstream_flow_control_resumed_reading_total",
+      testing::Eq(sidestream_paused));
   EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
   EXPECT_EQ(response->body(),
-            absl::StrCat(mutated_body, std::string(remaining_resp_body_msg, 'r')));
+            absl::StrCat(std::string((1 + kExtraMutatedChunks) * kLargeDataSize, 'a'),
+                         std::string(remaining_resp_body_msg, 'r')));
   ASSERT_TRUE(response->trailers());
   EXPECT_THAT(*(response->trailers()), ContainsHeader("x-test-trailers", "Yes"));
   EXPECT_THAT(*(response->trailers()), ContainsHeader("x-new-trailer", "new"));
