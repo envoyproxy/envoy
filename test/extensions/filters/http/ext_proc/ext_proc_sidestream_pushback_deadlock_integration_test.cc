@@ -41,8 +41,6 @@ protected:
     const std::string fc3_value = flow_control_3_enabled ? "true" : "false";
     scoped_runtime_.mergeValues(
         {{std::string(kFc2Flag), "true"}, {std::string(kFc3Flag), fc3_value}});
-    config_helper_.addRuntimeOverride(kFc2Flag, "true");
-    config_helper_.addRuntimeOverride(kFc3Flag, fc3_value);
   }
 
   // Starts a POST with downstream reads disabled until the upload finishes.
