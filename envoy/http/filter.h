@@ -912,18 +912,15 @@ public:
    * Immediately after subscribing, the side-stream will get a high watermark callback for each
    * outstanding backed up downstream stream or connection buffer.
    */
-  virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) {}
+  virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
   /**
    * This routine is called by StreamFilterSidestreamWatermarkCallbacks to stop subscribing a
    * side-stream to watermark events on the downstream stream and downstream connection.
    *
-   * It is not safe to call this from within onAboveWriteBufferHighWatermark() or
-   * onBelowWriteBufferLowWatermark() of a registered sidestream callback, as FilterManager
-   * iterates sidestream_watermark_callbacks_ directly and removal also synchronously unwinds
-   * outstanding low-watermark callbacks.
+   * Removal synchronously unwinds any outstanding downstream high-watermark callbacks.
    */
-  virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) {}
+  virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
   /**
    * This routine can be called by a filter to subscribe to watermark events on the upstream request

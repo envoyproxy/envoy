@@ -71,9 +71,11 @@ public:
    * watermarks). When disabled, unsubscribes from downstream watermark events.
    */
   void setDownstreamWatermarkPushbackEnabled(bool enabled) {
-    if (!Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.grpc_side_stream_flow_control_3") ||
-        decode_callback_ == nullptr || downstream_pushback_enabled_ == enabled) {
+    if (decode_callback_ == nullptr || downstream_pushback_enabled_ == enabled) {
+      return;
+    }
+    if (enabled && !Runtime::runtimeFeatureEnabled(
+                       "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
       return;
     }
     downstream_pushback_enabled_ = enabled;

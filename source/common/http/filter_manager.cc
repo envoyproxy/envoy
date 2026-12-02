@@ -17,6 +17,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/container/inlined_vector.h"
 #include "matching/data_impl.h"
 
 namespace Envoy {
@@ -2031,8 +2032,15 @@ void FilterManager::callHighWatermarkCallbacks() {
   for (auto watermark_callbacks : watermark_callbacks_) {
     watermark_callbacks->onAboveWriteBufferHighWatermark();
   }
-  for (auto watermark_callbacks : sidestream_watermark_callbacks_) {
-    watermark_callbacks->onAboveWriteBufferHighWatermark();
+  if (!sidestream_watermark_callbacks_.empty()) {
+    absl::InlinedVector<DownstreamWatermarkCallbacks*, 2> sidestream_callbacks(
+        sidestream_watermark_callbacks_.begin(), sidestream_watermark_callbacks_.end());
+    for (auto* watermark_callbacks : sidestream_callbacks) {
+      if (std::find(sidestream_watermark_callbacks_.begin(), sidestream_watermark_callbacks_.end(),
+                    watermark_callbacks) != sidestream_watermark_callbacks_.end()) {
+        watermark_callbacks->onAboveWriteBufferHighWatermark();
+      }
+    }
   }
 }
 
@@ -2046,8 +2054,15 @@ void FilterManager::callLowWatermarkCallbacks() {
   for (auto watermark_callbacks : watermark_callbacks_) {
     watermark_callbacks->onBelowWriteBufferLowWatermark();
   }
-  for (auto watermark_callbacks : sidestream_watermark_callbacks_) {
-    watermark_callbacks->onBelowWriteBufferLowWatermark();
+  if (!sidestream_watermark_callbacks_.empty()) {
+    absl::InlinedVector<DownstreamWatermarkCallbacks*, 2> sidestream_callbacks(
+        sidestream_watermark_callbacks_.begin(), sidestream_watermark_callbacks_.end());
+    for (auto* watermark_callbacks : sidestream_callbacks) {
+      if (std::find(sidestream_watermark_callbacks_.begin(), sidestream_watermark_callbacks_.end(),
+                    watermark_callbacks) != sidestream_watermark_callbacks_.end()) {
+        watermark_callbacks->onBelowWriteBufferLowWatermark();
+      }
+    }
   }
 }
 

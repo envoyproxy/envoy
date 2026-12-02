@@ -265,6 +265,8 @@ private:
     }
   }
 
+  void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
+  void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void sendGoAwayAndClose(bool graceful [[maybe_unused]] = false) override {}
