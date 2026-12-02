@@ -104,8 +104,6 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
   filter_state->setData(FilterStateKeys::ModelResolved, nullptr,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
-  filter_state->setData(FilterStateKeys::TargetResolved, nullptr,
-                        StreamInfo::FilterState::LifeSpan::FilterChain);
   filter_state->setData(FilterStateKeys::BindingResponse, nullptr,
                         StreamInfo::FilterState::LifeSpan::FilterChain);
   context_.stream_info.dynamicMetadata().mutable_typed_filter_metadata()->erase(
@@ -200,12 +198,6 @@ RouteSelectorFilter::decodeSync(HttpFilters::AiProtocolManager::AiRequest&,
   filter_state->setData(FilterStateKeys::ModelResolved,
                         std::make_shared<Router::StringAccessorImpl>(route.model),
                         StreamInfo::FilterState::LifeSpan::FilterChain);
-
-  if (!route.target_name.empty()) {
-    filter_state->setData(FilterStateKeys::TargetResolved,
-                          std::make_shared<Router::StringAccessorImpl>(route.target_name),
-                          StreamInfo::FilterState::LifeSpan::FilterChain);
-  }
 
   if (route.binding != nullptr) {
     filter_state->setData(FilterStateKeys::BindingResponse,

@@ -10,16 +10,12 @@ first retry, and so on. It sets the request's authority to the candidate's
 provider and leaves the candidate's wire API, model and binding as the
 ``envoy.ai.llm_protocol.response``, ``envoy.ai.model.resolved`` and
 ``envoy.ai.binding.response`` :ref:`transcoding instructions
-<config_http_ai_filters_transcoder_instructions>`. It also publishes the
-selected candidate's :ref:`Model.name
-<envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.Model.name>` in
-the ``envoy.ai.target.resolved`` filter state object (a string value readable
-via ``%FILTER_STATE(envoy.ai.target.resolved:PLAIN)%``), and publishes an
+<config_http_ai_filters_transcoder_instructions>`. It also publishes an
 :ref:`envoy.data.ai.v3.SelectedRoute <envoy_v3_api_msg_data.ai.v3.SelectedRoute>`
-typed dynamic metadata record
-under :ref:`selected_route_metadata_namespace
+typed dynamic metadata record under :ref:`selected_route_metadata_namespace
 <envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.selected_route_metadata_namespace>`
-(default ``envoy.ai.selected_route``).
+(default ``envoy.ai.selected_route``), which formatters can read directly via
+``%CEL(metadata.typed_filter_metadata['envoy.ai.selected_route'].target_name)%``.
 
 Quota-aware skipping
 --------------------

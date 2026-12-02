@@ -92,29 +92,14 @@ void RequestInfoFilter::publish(const AiRequest& request) {
   const RequestAttributes attrs = extractRequestAttributes(request.protocol(), request.json(),
                                                            context_.request_headers.getPathValue());
   envoy::data::ai::v3::RequestInfo record = toProto(attrs);
-  std::optional<uint64_t> estimated_input_tokens;
   if (config_->tokensPerByte().has_value()) {
-    estimated_input_tokens =
-        estimateInputTokens(context_.request_payload_bytes, *config_->tokensPerByte());
-    record.mutable_estimated_input_tokens()->set_value(*estimated_input_tokens);
+    record.mutable_estimated_input_tokens()->set_value(
+        estimateInputTokens(context_.request_payload_bytes, *config_->tokensPerByte()));
   }
   Protobuf::Any typed_any;
   MessageUtil::packFrom(typed_any, record);
   stream_info.setDynamicTypedMetadata(config_->metadataNamespace(), typed_any);
   storeModel(attrs.model);
-  const StreamInfo::FilterStateSharedPtr& filter_state = stream_info.filterState();
-  if (!filter_state->hasDataWithName(FilterStateKeys::RequestInfoState)) {
-    HttpFilters::AiProtocolManager::AiRequestInfo fs_info;
-    fs_info.input_llm_protocol = attrs.llm_protocol;
-    fs_info.model = attrs.model;
-    fs_info.max_output_tokens = attrs.max_output_tokens;
-    fs_info.estimated_input_tokens = estimated_input_tokens;
-    filter_state->setData(
-        FilterStateKeys::RequestInfoState,
-        std::make_shared<HttpFilters::AiProtocolManager::RequestInfoFilterStateObject>(
-            std::move(fs_info)),
-        StreamInfo::FilterState::LifeSpan::FilterChain);
-  }
 
   config_->stats().published_.inc();
   if (attrs.malformed) {

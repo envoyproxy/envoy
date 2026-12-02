@@ -66,13 +66,6 @@ logs can read it without unpacking the record, e.g. with
 request names no usable model, and an object a filter ahead already set is
 kept.
 
-Extracted attributes are also stored in the ``envoy.ai.request_info`` filter
-state object with field access (``%FILTER_STATE(envoy.ai.request_info:FIELD:<name>)%``),
-exposing ``estimated_input_tokens``, ``model``, ``max_output_tokens``, and
-``input_llm_protocol``. Like ``envoy.ai.model.request``, this key is a fixed
-per-stream singleton where the first writer wins regardless of
-``metadata_namespace``.
-
 Token estimation
 ----------------
 

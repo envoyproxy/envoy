@@ -1,7 +1,5 @@
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
 
-#include <cstdint>
-#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -84,83 +82,6 @@ std::optional<absl::string_view> stringFromFilterState(const StreamInfo::FilterS
     return std::nullopt;
   }
   return object->asString();
-}
-
-namespace {
-
-StreamInfo::FilterState::Object::FieldType toInt64Field(const std::optional<uint64_t>& value) {
-  if (!value.has_value() || *value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return absl::monostate{};
-  }
-  return static_cast<int64_t>(*value);
-}
-
-StreamInfo::FilterState::Object::FieldType toStringField(const std::string& value) {
-  if (value.empty()) {
-    return absl::monostate{};
-  }
-  return absl::string_view(value);
-}
-
-StreamInfo::FilterState::Object::FieldType toProtocolField(LLMProtocol protocol) {
-  if (protocol == LLMProtocol::Unspecified) {
-    return absl::monostate{};
-  }
-  return llmProtocolName(protocol);
-}
-
-} // namespace
-
-StreamInfo::FilterState::Object::FieldType
-TokenUsageFilterStateObject::getField(absl::string_view field_name) const {
-  if (field_name == "input_tokens") {
-    return toInt64Field(usage_.input_tokens);
-  }
-  if (field_name == "output_tokens") {
-    return toInt64Field(usage_.output_tokens);
-  }
-  if (field_name == "total_tokens") {
-    return toInt64Field(usage_.total_tokens);
-  }
-  if (field_name == "cached_input_tokens") {
-    return toInt64Field(usage_.cached_input_tokens);
-  }
-  if (field_name == "cache_creation_input_tokens") {
-    return toInt64Field(usage_.cache_creation_input_tokens);
-  }
-  if (field_name == "tool_use_input_tokens") {
-    return toInt64Field(usage_.tool_use_input_tokens);
-  }
-  if (field_name == "reasoning_tokens") {
-    return toInt64Field(usage_.reasoning_tokens);
-  }
-  if (field_name == "provider_total_tokens") {
-    return toInt64Field(usage_.provider_total_tokens);
-  }
-  if (field_name == "model") {
-    return toStringField(usage_.model);
-  }
-  if (field_name == "llm_protocol") {
-    return toProtocolField(usage_.llm_protocol);
-  }
-  return absl::monostate{};
-}
-
-StreamInfo::FilterState::Object::FieldType
-RequestInfoFilterStateObject::getField(absl::string_view field_name) const {
-  if (field_name == "estimated_input_tokens") {
-    return toInt64Field(info_.estimated_input_tokens);
-  }
-  if (field_name == "max_output_tokens") {
-    return toInt64Field(info_.max_output_tokens);
-  }
-  if (field_name == "model") {
-    return toStringField(info_.model);
-  }
-  if (field_name == "input_llm_protocol") {
-    return toProtocolField(info_.input_llm_protocol);
-  }
-  return absl::monostate{};
 }
 
 namespace {
@@ -258,17 +179,6 @@ public:
 };
 
 REGISTER_FACTORY(ResolvedModelObjectFactory, StreamInfo::FilterState::ObjectFactory);
-
-class ResolvedTargetObjectFactory : public StreamInfo::FilterState::ObjectFactory {
-public:
-  std::string name() const override { return std::string(FilterStateKeys::TargetResolved); }
-  std::unique_ptr<StreamInfo::FilterState::Object>
-  createFromBytes(absl::string_view data) const override {
-    return stringFromBytes(data);
-  }
-};
-
-REGISTER_FACTORY(ResolvedTargetObjectFactory, StreamInfo::FilterState::ObjectFactory);
 
 } // namespace
 

@@ -698,14 +698,6 @@ TEST_F(AiProtocolManagerFilterResponseTest, SseUsagePublishedAtEndOfStream) {
   EXPECT_FALSE(typed->has_input_token_details());
   EXPECT_FALSE(typed->has_output_token_details());
   EXPECT_EQ(typed->extraction_status(), envoy::data::ai::v3::TokenUsage::COMPLETE);
-
-  const auto* usage_fs =
-      encoder_callbacks_.stream_info_.filterState()->getDataReadOnly<TokenUsageFilterStateObject>(
-          FilterStateKeys::TokenUsageState);
-  ASSERT_NE(usage_fs, nullptr);
-  EXPECT_EQ(absl::get<int64_t>(usage_fs->getField("input_tokens")), 19);
-  EXPECT_EQ(absl::get<int64_t>(usage_fs->getField("output_tokens")), 10);
-  EXPECT_EQ(absl::get<int64_t>(usage_fs->getField("total_tokens")), 29);
 }
 
 // A degraded stream -- some usage extracted, then an event over the cap --
@@ -827,11 +819,6 @@ TEST_F(AiProtocolManagerFilterResponseTest, ExtractionFailurePublishesStatusOnly
   EXPECT_EQ(typed->model(), "gpt-4o");
   EXPECT_FALSE(typed->has_total_tokens()); // No counts recovered.
   EXPECT_FALSE(typed->has_input_tokens());
-  // Status-only FAILED records do not populate envoy.ai.token_usage filter state.
-  EXPECT_EQ(
-      encoder_callbacks_.stream_info_.filterState()->getDataReadOnly<TokenUsageFilterStateObject>(
-          FilterStateKeys::TokenUsageState),
-      nullptr);
 }
 
 // A clean stream that simply carries no usage still publishes nothing.
@@ -899,10 +886,6 @@ TEST_F(AiProtocolManagerFilterResponseTest, DuplicatePublicationSkipped) {
   EXPECT_TRUE(typed_metadata_writes_.empty()); // No second write.
   EXPECT_EQ(counterValue("token_usage_duplicate"), 1);
   EXPECT_EQ(counterValue("token_usage_found"), 0);
-  EXPECT_EQ(
-      encoder_callbacks_.stream_info_.filterState()->getDataReadOnly<TokenUsageFilterStateObject>(
-          FilterStateKeys::TokenUsageState),
-      nullptr);
 }
 
 // The provider-reported total is surfaced separately when it disagrees with

@@ -844,10 +844,6 @@ bool AiProtocolManagerFilter::finalizeResponseHandling() {
     config_->stats().token_usage_total_mismatch_.inc();
   }
   config_->stats().token_usage_found_.inc();
-  encoder_callbacks_->streamInfo().filterState()->setData(
-      FilterStateKeys::TokenUsageState,
-      std::make_shared<TokenUsageFilterStateObject>(std::move(usage)),
-      StreamInfo::FilterState::LifeSpan::FilterChain);
   ENVOY_LOG(trace, "ai_protocol_manager: token usage published to namespace {}",
             config_->metadataNamespace());
   return true;
