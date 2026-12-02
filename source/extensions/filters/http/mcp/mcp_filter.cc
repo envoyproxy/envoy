@@ -991,68 +991,9 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data) {
       const auto& meta_fields = meta_value->struct_value().fields();
       if (config_->propagateTraceContext().has_value()) {
         injectTraceContextIntoHeaders(meta_fields, *headers);
-
-        // Reparent the active span.
-        //
-        // MCP version 2026-07-28 puts the traceparent in the body instead of a
-        // header. If the traceparent was not duplicated in a header, the active
-        // span was created without the necessary context, meaning its trace ID
-        // and parent ID are based on nothing, and are therefore disconnected
-        // from the body's traceparent. Left unchecked, this would break the
-        // distributed trace.
-        //
-        // To ensure the distributed trace is coherent, we will reparent the
-        // active span below the body's traceparent. We must rewrite the body so
-        // any upstream spans are descendants of the active span.
-        Tracing::Span& active_span = decoder_callbacks_->activeSpan();
-        const std::string new_parent_id = active_span.getSpanId();
-
-        bool update_parent = false;
-        bool rewrite_body_and_headers = false;
-
-        switch (config_->propagateTraceContext()->mode()) {
-        case TraceContextPropagationConfig::COPY:
-          break;
-        case TraceContextPropagationConfig::COPY_AND_REPARENT_SPAN:
-          update_parent = true;
-          break;
-        case TraceContextPropagationConfig::REWRITE_AND_REPARENT_SPAN:
-          update_parent = true;
-          rewrite_body_and_headers = true;
-          break;
-        default:
-          ENVOY_LOG_EVERY_POW_2(
-              warn, "Unrecognized trace context propagation mode ({}), defaulting to COPY",
-              absl::StrCat(config_->propagateTraceContext()->mode()));
-        }
-
-        if (update_parent &&
-            meta_fields.contains(Filters::Common::Mcp::McpConstants::TRACEPARENT_FIELD) &&
-            !new_parent_id.empty()) {
-          Tracing::HttpTraceContext trace_context(*headers);
-          active_span.updateParent(trace_context, /*preserve_headers=*/!rewrite_body_and_headers);
-
-          std::string new_tracestate = active_span.getTracestate();
-
-          if (rewrite_body_and_headers) {
-            decoder_callbacks_->addDecodedData(data, /*streaming_filter=*/true);
-
-            Buffer::Instance* decoding_buffer = nullptr;
-            decoder_callbacks_->modifyDecodingBuffer(
-                [&decoding_buffer](Buffer::Instance& b) { decoding_buffer = &b; });
-            ASSERT(decoding_buffer != nullptr);
-
-            if (absl::Status status = JsonPathParser::rewriteTraceContext(
-                    *decoding_buffer, new_parent_id, std::move(new_tracestate));
-                !status.ok()) {
-              ENVOY_LOG_EVERY_POW_2(warn, "MCP filter failed to rewrite traceparent: {}",
-                                    status.ToString());
-            } else {
-              headers->setContentLength(decoding_buffer->length());
-            }
-          }
-        }
+        maybeReparentActiveSpan(meta_fields, *headers, data);
       }
+
       if (config_->propagateBaggage().has_value()) {
         injectBaggage(meta_fields, *headers);
       }
@@ -1147,6 +1088,76 @@ void McpFilter::setDynamicMetadataStatus(Protobuf::Struct metadata) {
   decoder_callbacks_->streamInfo().setDynamicMetadata(config_->metadataNamespace(), metadata);
   ENVOY_STREAM_LOG(debug, "MCP filter set dynamic metadata: {}", *decoder_callbacks_,
                    metadata.DebugString());
+}
+
+// Reparents the active span if permitted by `TraceContextPropagationConfig`. Also rewrites the
+// request body in `data` if permitted, so that upstream spans are parented beneath the active span.
+// Updates the Content-Length header after successfully rewriting the request body.
+//
+// This is necesary because MCP version 2026-07-28 puts the traceparent in the body instead of a
+// header. If the traceparent was not duplicated in a header, the active span was created without
+// the necessary context, meaning its trace ID and parent ID are based on nothing, and are therefore
+// disconnected from the body's traceparent. Left unchecked, this would break the distributed trace.
+//
+// To ensure the distributed trace is coherent, we reparent the active span below the body's
+// traceparent. We must rewrite the body so any upstream spans are descendants of the active span.
+void McpFilter::maybeReparentActiveSpan(
+    const Protobuf::Map<std::string, Protobuf::Value>& meta_fields, Http::RequestHeaderMap& headers,
+    Buffer::Instance& data) {
+  bool update_parent = false;
+  bool rewrite_body_and_headers = false;
+
+  switch (config_->propagateTraceContext()->mode()) {
+  case TraceContextPropagationConfig::COPY:
+    break;
+  case TraceContextPropagationConfig::COPY_AND_REPARENT_SPAN:
+    update_parent = true;
+    break;
+  case TraceContextPropagationConfig::REWRITE_AND_REPARENT_SPAN:
+    update_parent = true;
+    rewrite_body_and_headers = true;
+    break;
+  default:
+    ENVOY_LOG_EVERY_POW_2(warn,
+                          "Unrecognized trace context propagation mode ({}), defaulting to COPY",
+                          absl::StrCat(config_->propagateTraceContext()->mode()));
+  }
+  if (!update_parent) {
+    ENVOY_LOG(debug, "Not reparenting active span due to update_parent");
+    return;
+  }
+
+  Tracing::Span& active_span = decoder_callbacks_->activeSpan();
+  const std::string new_parent_id = active_span.getSpanId();
+  if (new_parent_id.empty()) {
+    ENVOY_LOG(debug, "Not reparenting active span because new_parent_id is empty");
+    return;
+  }
+  if (!meta_fields.contains(Filters::Common::Mcp::McpConstants::TRACEPARENT_FIELD)) {
+    ENVOY_LOG(debug, "Not reparenting active span because meta_fields has no traceparent");
+    return;
+  }
+
+  active_span.updateParent(Tracing::HttpTraceContext(headers),
+                           /*preserve_headers=*/!rewrite_body_and_headers);
+
+  if (!rewrite_body_and_headers) {
+    return;
+  }
+  decoder_callbacks_->addDecodedData(data, /*streaming_filter=*/true);
+
+  Buffer::Instance* decoding_buffer = nullptr;
+  decoder_callbacks_->modifyDecodingBuffer(
+      [&decoding_buffer](Buffer::Instance& b) { decoding_buffer = &b; });
+  ASSERT(decoding_buffer != nullptr);
+
+  if (absl::Status status = JsonPathParser::rewriteTraceContext(*decoding_buffer, new_parent_id,
+                                                                active_span.getTracestate());
+      !status.ok()) {
+    ENVOY_LOG_EVERY_POW_2(warn, "MCP filter failed to rewrite traceparent: {}", status.ToString());
+  } else {
+    headers.setContentLength(decoding_buffer->length());
+  }
 }
 
 } // namespace Mcp

@@ -132,11 +132,11 @@ absl::Status rewriteBuffer(Buffer::Instance& body, absl::Span<BufferEdit> edits)
   absl::c_stable_sort(edits, [](const BufferEdit& a, const BufferEdit& b) {
     return a.target.start < b.target.start;
   });
-  for (const BufferEdit& edit : edits) {
-    // If the edit is not within bounds, there's a bug in `TraceContextLocator` or
-    // `rewriteTraceContext()`.
-    ASSERT(edit.target.end <= body.length());
-  }
+  // If the edit is not within bounds, there's a bug in `TraceContextLocator` or
+  // `rewriteTraceContext()`.
+  ASSERT(absl::c_all_of(edits, [body_length = body.length()](const BufferEdit& edit) {
+    return edit.target.end <= body_length;
+  }));
 
   Buffer::OwnedImpl rewritten;
   size_t cursor = 0;

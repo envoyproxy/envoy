@@ -4251,8 +4251,8 @@ TEST_F(McpFilterTest, TraceContextReparentActiveSpan) {
 
       EXPECT_CALL(decoder_callbacks_.active_span_, getSpanId())
           .WillOnce(Return(std::string("21b6bcb2a5588606")));
-      EXPECT_CALL(decoder_callbacks_.active_span_, getTracestate())
-          .WillOnce(Return(std::string("foobar=123")));
+      ON_CALL(decoder_callbacks_.active_span_, getTracestate())
+          .WillByDefault(Return(std::string("foobar=123")));
       // The active span should be updated with a `TraceContext` derived from the
       // body's traceparent, not the incoming traceparent header.
       EXPECT_CALL(decoder_callbacks_.active_span_,
