@@ -539,8 +539,73 @@ TEST_F(ClusterTest, CoalescedRemoveThenAdd) {
             cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]->address()->asString());
 }
 
-// Destroying the cluster with a pending publish destroys the flush without publishing.
+// Destroying the cluster with a pending publish destroys the flush without publishing, and drains
+// the connection pools of the hosts in it, which the workers were never sent.
 TEST_F(ClusterTest, CoalescedDestroyWithPendingUpdate) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  // Requests can already use the host, and so open connection pools to it.
+  EXPECT_CALL(*host_map_["host1:0"], touch());
+  Upstream::HostConstSharedPtr pending_host =
+      lb_->chooseHost(setHostAndReturnContext("host1:0")).host;
+  ASSERT_NE(nullptr, pending_host);
+  lb_.reset();
+  thread_aware_lb_.reset();
+  lb_factory_.reset();
+  EXPECT_CALL(host_update_flush_destroyed_, Call());
+  Upstream::ClusterManager::DrainConnectionsPoolPredicate predicate;
+  EXPECT_CALL(server_context_.cluster_manager_,
+              drainOrCloseConnPools(_, ConnectionPool::DrainBehavior::DrainAndDelete))
+      .WillOnce(testing::SaveArg<0>(&predicate));
+  cluster_.reset();
+  testing::Mock::VerifyAndClearExpectations(&host_update_flush_destroyed_);
+
+  // Only the pools of the unpublished host are drained.
+  ASSERT_TRUE(predicate != nullptr);
+  NiceMock<Http::ConnectionPool::MockInstance> pending_pool;
+  EXPECT_CALL(pending_pool, host()).WillOnce(Return(pending_host));
+  EXPECT_TRUE(predicate(pending_pool));
+  NiceMock<Http::ConnectionPool::MockInstance> other_pool;
+  EXPECT_FALSE(predicate(other_pool));
+}
+
+// A host added and removed before the publish is only queued as removed. Requests could use it
+// in between, so its connection pools are drained as well.
+TEST_F(ClusterTest, CoalescedDestroyWithPendingRemoval) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+
+  EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  EXPECT_CALL(*host_map_["host1:0"], touch());
+  Upstream::HostConstSharedPtr removed_host =
+      lb_->chooseHost(setHostAndReturnContext("host1:0")).host;
+  ASSERT_NE(nullptr, removed_host);
+  update_callbacks_->onDnsHostRemove("host1:0");
+  EXPECT_EQ(nullptr, lb_->chooseHost(setHostAndReturnContext("host1:0")).host);
+  lb_.reset();
+  thread_aware_lb_.reset();
+  lb_factory_.reset();
+  Upstream::ClusterManager::DrainConnectionsPoolPredicate predicate;
+  EXPECT_CALL(server_context_.cluster_manager_,
+              drainOrCloseConnPools(_, ConnectionPool::DrainBehavior::DrainAndDelete))
+      .WillOnce(testing::SaveArg<0>(&predicate));
+  cluster_.reset();
+
+  ASSERT_TRUE(predicate != nullptr);
+  NiceMock<Http::ConnectionPool::MockInstance> removed_pool;
+  EXPECT_CALL(removed_pool, host()).WillOnce(Return(removed_host));
+  EXPECT_TRUE(predicate(removed_pool));
+  NiceMock<Http::ConnectionPool::MockInstance> other_pool;
+  EXPECT_FALSE(predicate(other_pool));
+}
+
+// A worker that is choosing a host can release the last reference to the cluster. The drain is
+// then posted to the main thread, and is skipped if the cluster manager has shut down by then.
+TEST_F(ClusterTest, CoalescedDestroyWithPendingUpdateOffMainThread) {
   initialize(default_yaml_config_, false, true);
   makeTestHost("host1:0", "1.2.3.4");
 
@@ -549,9 +614,39 @@ TEST_F(ClusterTest, CoalescedDestroyWithPendingUpdate) {
   lb_.reset();
   thread_aware_lb_.reset();
   lb_factory_.reset();
-  EXPECT_CALL(host_update_flush_destroyed_, Call());
+  Event::PostCb drain;
+  EXPECT_CALL(server_context_.dispatcher_, isThreadSafe()).WillRepeatedly(Return(false));
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).WillOnce([&drain](Event::PostCb cb) {
+    drain = std::move(cb);
+  });
+  EXPECT_CALL(server_context_.cluster_manager_, drainOrCloseConnPools(_, _)).Times(0);
   cluster_.reset();
-  testing::Mock::VerifyAndClearExpectations(&host_update_flush_destroyed_);
+  testing::Mock::VerifyAndClearExpectations(&server_context_.cluster_manager_);
+  testing::Mock::VerifyAndClearExpectations(&server_context_.dispatcher_);
+
+  ASSERT_TRUE(drain != nullptr);
+  EXPECT_CALL(server_context_.cluster_manager_, isShutdown())
+      .WillOnce(Return(false))
+      .WillOnce(Return(true));
+  EXPECT_CALL(server_context_.cluster_manager_,
+              drainOrCloseConnPools(_, ConnectionPool::DrainBehavior::DrainAndDelete));
+  drain();
+  drain();
+}
+
+// Destroying the cluster with nothing pending drains nothing.
+TEST_F(ClusterTest, CoalescedDestroyWithoutPendingUpdate) {
+  initialize(default_yaml_config_, false, true);
+  makeTestHost("host1:0", "1.2.3.4");
+
+  EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
+  EXPECT_TRUE(update_callbacks_->onDnsHostAddOrUpdate("host1:0", host_map_["host1:0"]).ok());
+  host_update_flush_->invokeCallback();
+  lb_.reset();
+  thread_aware_lb_.reset();
+  lb_factory_.reset();
+  EXPECT_CALL(server_context_.cluster_manager_, drainOrCloseConnPools(_, _)).Times(0);
+  cluster_.reset();
 }
 
 // A publish carries only the hosts added since the previous publish.

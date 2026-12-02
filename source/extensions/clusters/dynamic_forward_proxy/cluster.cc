@@ -101,6 +101,35 @@ Cluster::~Cluster() {
   if (cm_.isShutdown()) {
     return;
   }
+  // The hosts of a publish that has not run were never sent to the workers, but requests may
+  // already have opened connection pools to them through the host map. When the cluster goes away
+  // the workers only drain the pools of the hosts they were sent, so drain these directly.
+  if (!pending_hosts_added_.empty() || !pending_hosts_removed_.empty()) {
+    // The predicate is run on the workers. It owns the hosts, so that none of them can be freed
+    // and its address reused by another host before the predicate has run.
+    auto hosts = std::make_shared<absl::flat_hash_set<Upstream::HostDescriptionConstSharedPtr>>();
+    for (const auto& host : pending_hosts_added_) {
+      hosts->insert(host);
+    }
+    for (const auto& host : pending_hosts_removed_) {
+      hosts->insert(host);
+    }
+    auto drain = [&cm = cm_, hosts]() {
+      if (cm.isShutdown()) {
+        return;
+      }
+      cm.drainOrCloseConnPools(
+          [hosts](ConnectionPool::Instance& pool) { return hosts->contains(pool.host()); },
+          ConnectionPool::DrainBehavior::DrainAndDelete);
+    };
+    // A worker that is choosing a host can hold the last reference to the cluster, and the pools
+    // can only be drained from the main thread.
+    if (main_thread_dispatcher_.isThreadSafe()) {
+      drain();
+    } else {
+      main_thread_dispatcher_.post(std::move(drain));
+    }
+  }
   // Should remove all sub clusters, otherwise, might be memory leaking.
   // This lock is useless, just make compiler happy.
   absl::WriterMutexLock lock{cluster_map_lock_};

@@ -6,8 +6,9 @@ Membership stats and the workers' host set view may lag by at most one event loo
 ``membership_change`` and ``cluster_manager.cluster_updated`` count once per publish rather than
 once per DNS result. Connection pools of a removed host are drained when the pending publish runs.
 A drain that reaches a worker before the pending publish, such as Envoy Mobile's on a network
-change, and a strict override host pick miss hosts added since the last publish, and updating or
-removing the cluster cancels the pending publish, so pools to those hosts close only on idle
-timeout. Clusters with outlier detection or health checking keep publishing once per DNS result.
+change, and a strict override host pick miss hosts added since the last publish, so pools to those
+hosts close only on idle timeout. Updating or removing the cluster cancels the pending publish and
+drains the pools of the hosts in it. Clusters with outlier detection or health checking keep
+publishing once per DNS result.
 This behavior can be reverted by setting the runtime guard
 ``envoy.reloadable_features.dfp_cluster_coalesce_host_updates`` to ``false``.
