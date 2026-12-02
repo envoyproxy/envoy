@@ -11,6 +11,9 @@ on:
     - created
 
 env:
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_1: &ts-command envoyproxy/toolshed/actions/github/command@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_2: &ts-envoy-retest envoyproxy/toolshed/actions/envoy/retest@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
   CI_DEBUG: ${{ vars.CI_DEBUG }}
 
 
@@ -28,7 +31,7 @@ jobs:
          && github.actor != 'dependabot[bot]'
       }}
     steps:
-    - uses: envoyproxy/toolshed/actions/github/command@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+    - uses: *ts-command
       name: Parse command from comment
       id: command
       with:
@@ -38,20 +41,18 @@ jobs:
 
     # /retest
     # The command parser may retain a carriage return in the command for CRLF comments.
-    - uses: envoyproxy/toolshed/actions/appauth@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+    - uses: *ts-appauth
       if: ${{ startsWith(steps.command.outputs.command, 'retest') }}
       id: appauth-retest
       name: Appauth (retest)
       with:
         key: ${{ secrets.ENVOY_CI_APP_KEY }}
         app_id: ${{ secrets.ENVOY_CI_APP_ID }}
-    - uses: envoyproxy/toolshed/actions/retest@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+    - uses: *ts-envoy-retest
       if: ${{ startsWith(steps.command.outputs.command, 'retest') }}
       name: Retest
       with:
         token: ${{ steps.appauth-retest.outputs.token }}
-        azp_org: cncf
-        azp_token: ${{ secrets.AZP_TOKEN }}
         comment-id: ${{ github.event.comment.id }}
         pr-url: ${{ github.event.issue.pull_request.url }}
         app-owner: ci-envoy
