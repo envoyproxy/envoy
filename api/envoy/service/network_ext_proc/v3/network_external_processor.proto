@@ -99,12 +99,6 @@ message ProcessingRequest {
   // If this is set, ``read_data`` and ``new_connection`` should not be set.
   Data write_data = 2;
 
-  // NewConnection contains connection information sent when a downstream connection is
-  // established and
-  // :ref:`process_new_connection <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.ProcessingMode.process_new_connection>`
-  // is set to ``SEND``. If this is set, ``read_data`` and ``write_data`` should not be set.
-  NewConnection new_connection = 5;
-
   // Optional metadata associated with the request.
   // This can include connection properties, filter configuration, and any other
   // contextual information that might be useful for processing decisions.
@@ -117,6 +111,12 @@ message ProcessingRequest {
   // list in the configuration. Each entry in the list is populated
   // from the standard :ref:`attributes <arch_overview_attributes>` supported in the data plane.
   map<string, google.protobuf.Struct> attributes = 4;
+
+  // NewConnection contains connection information sent when a downstream connection is
+  // established and
+  // :ref:`process_new_connection <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.ProcessingMode.process_new_connection>`
+  // is set to ``SEND``. If this is set, ``read_data`` and ``write_data`` should not be set.
+  NewConnection new_connection = 5;
 }
 
 // ProcessingResponse contains the response from the external processing server to Envoy.
