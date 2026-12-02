@@ -158,11 +158,13 @@ void GradientController::updateMinRTT() {
 
 std::chrono::milliseconds GradientController::applyJitter(std::chrono::milliseconds interval,
                                                           double jitter_pct) const {
-  if (jitter_pct == 0) {
+  // There is no jitter to apply when the range is zero, and a zero range must not be used as the
+  // divisor below.
+  const uint32_t jitter_range_ms = std::ceil(interval.count() * jitter_pct);
+  if (jitter_range_ms == 0) {
     return interval;
   }
 
-  const uint32_t jitter_range_ms = std::ceil(interval.count() * jitter_pct);
   return std::chrono::milliseconds(interval.count() + (random_.random() % jitter_range_ms));
 }
 

@@ -264,6 +264,24 @@ min_rtt_calc_params:
   EXPECT_EQ(config.minRTTBufferPercent(), .77);
 }
 
+// Verify that a runtime override of zero for the minRTT calculation interval is ignored.
+TEST_F(GradientControllerConfigTest, MinRTTCalcIntervalRuntimeZero) {
+  const std::string yaml = R"EOF(
+concurrency_limit_params:
+  concurrency_update_interval: 0.123s
+min_rtt_calc_params:
+  interval: 31s
+)EOF";
+
+  auto config = makeConfig(yaml, runtime_);
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 31000)).WillOnce(Return(0));
+  EXPECT_EQ(config.minRTTCalcInterval(), std::chrono::seconds(31));
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger(_, 31000)).WillOnce(Return(1));
+  EXPECT_EQ(config.minRTTCalcInterval(), std::chrono::milliseconds(1));
+}
+
 TEST_F(GradientControllerConfigTest, DefaultValuesTest) {
   const std::string yaml = R"EOF(
 concurrency_limit_params:
@@ -950,6 +968,96 @@ min_rtt_calc_params:
   // Set the minRTT- this will trigger the timer for the next minRTT calculation.
   EXPECT_CALL(*rtt_timer, enableTimer(std::chrono::milliseconds(45000), _));
   // Verify the sample timer is reset after the minRTT calculation occurs.
+  EXPECT_CALL(*sample_timer, enableTimer(std::chrono::milliseconds(123), _));
+  for (int i = 0; i < 6; ++i) {
+    tryForward(controller, true);
+    time_system_.advanceTimeAndRun(std::chrono::milliseconds(5), *dispatcher_,
+                                   Event::Dispatcher::RunType::Block);
+    sampleLatency(controller, std::chrono::milliseconds(5));
+  }
+}
+
+// Verify that a runtime override of zero for the minRTT calculation interval does not result in a
+// zero jitter range. The next minRTT calculation is scheduled from the configured interval.
+TEST_F(GradientControllerTest, TimerAccuracyTestRuntimeZeroInterval) {
+  const std::string yaml = R"EOF(
+sample_aggregate_percentile:
+  value: 50
+concurrency_limit_params:
+  max_concurrency_limit:
+  concurrency_update_interval: 0.123s
+min_rtt_calc_params:
+  jitter:
+    value: 10.0
+  interval: 100s
+  request_count: 5
+)EOF";
+
+  ON_CALL(runtime_.snapshot_,
+          getInteger("adaptive_concurrency.gradient_controller.min_rtt_calc_interval_ms", _))
+      .WillByDefault(Return(0));
+
+  NiceMock<Event::MockDispatcher> fake_dispatcher;
+  auto sample_timer = new Event::MockTimer();
+  auto rtt_timer = new Event::MockTimer();
+
+  EXPECT_CALL(fake_dispatcher, createTimer_(_))
+      .Times(2)
+      .WillOnce(Return(rtt_timer))
+      .WillOnce(Return(sample_timer));
+  EXPECT_CALL(*sample_timer, enableTimer(std::chrono::milliseconds(123), _));
+  auto controller = std::make_shared<GradientController>(
+      makeConfig(yaml, runtime_), fake_dispatcher, runtime_, "test_prefix.", *stats_.rootScope(),
+      random_, time_system_);
+
+  // Setting the minRTT triggers the timer for the next minRTT calculation. The jitter is applied to
+  // the configured interval.
+  EXPECT_CALL(random_, random()).WillOnce(Return(15000));
+  EXPECT_CALL(*rtt_timer, enableTimer(std::chrono::milliseconds(105000), _));
+  EXPECT_CALL(*sample_timer, enableTimer(std::chrono::milliseconds(123), _));
+  for (int i = 0; i < 6; ++i) {
+    tryForward(controller, true);
+    time_system_.advanceTimeAndRun(std::chrono::milliseconds(5), *dispatcher_,
+                                   Event::Dispatcher::RunType::Block);
+    sampleLatency(controller, std::chrono::milliseconds(5));
+  }
+}
+
+// Verify that a runtime override of zero for the minRTT calculation interval does not schedule the
+// next minRTT calculation immediately when there is no jitter.
+TEST_F(GradientControllerTest, TimerAccuracyTestRuntimeZeroIntervalNoJitter) {
+  const std::string yaml = R"EOF(
+sample_aggregate_percentile:
+  value: 50
+concurrency_limit_params:
+  max_concurrency_limit:
+  concurrency_update_interval: 0.123s
+min_rtt_calc_params:
+  jitter:
+    value: 0.0
+  interval: 45s
+  request_count: 5
+)EOF";
+
+  ON_CALL(runtime_.snapshot_,
+          getInteger("adaptive_concurrency.gradient_controller.min_rtt_calc_interval_ms", _))
+      .WillByDefault(Return(0));
+
+  NiceMock<Event::MockDispatcher> fake_dispatcher;
+  auto sample_timer = new Event::MockTimer();
+  auto rtt_timer = new Event::MockTimer();
+
+  EXPECT_CALL(fake_dispatcher, createTimer_(_))
+      .Times(2)
+      .WillOnce(Return(rtt_timer))
+      .WillOnce(Return(sample_timer));
+  EXPECT_CALL(*sample_timer, enableTimer(std::chrono::milliseconds(123), _));
+  auto controller = std::make_shared<GradientController>(
+      makeConfig(yaml, runtime_), fake_dispatcher, runtime_, "test_prefix.", *stats_.rootScope(),
+      random_, time_system_);
+
+  // Setting the minRTT triggers the timer for the next minRTT calculation.
+  EXPECT_CALL(*rtt_timer, enableTimer(std::chrono::milliseconds(45000), _));
   EXPECT_CALL(*sample_timer, enableTimer(std::chrono::milliseconds(123), _));
   for (int i = 0; i < 6; ++i) {
     tryForward(controller, true);

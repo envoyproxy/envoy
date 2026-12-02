@@ -53,6 +53,12 @@ public:
   std::chrono::milliseconds minRTTCalcInterval() const {
     const auto ms = runtime_.snapshot().getInteger(RuntimeKeys::get().MinRTTCalcIntervalKey,
                                                    min_rtt_calc_interval_.count());
+    // The configured interval is at least 1ms when the minRTT is sampled. A runtime value of zero
+    // would start the next minRTT calculation as soon as the previous one completes, so it is
+    // ignored in favor of the configured interval.
+    if (ms == 0) {
+      return min_rtt_calc_interval_;
+    }
     return std::chrono::milliseconds(ms);
   }
 
