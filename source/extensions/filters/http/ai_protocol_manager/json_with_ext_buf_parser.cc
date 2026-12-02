@@ -58,7 +58,7 @@ void JsonWithExtBufParser::setError(absl::Status status) {
 }
 
 absl::StatusOr<nlohmann::json*> JsonWithExtBufParser::attach(nlohmann::json&& value) {
-  // After an error the stack may no longer match the cursor; attach nothing.
+  // Defense in depth: once an error is recorded, build nothing more.
   if (!status_.ok()) {
     return status_;
   }
