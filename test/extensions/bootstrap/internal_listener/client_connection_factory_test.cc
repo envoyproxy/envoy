@@ -206,10 +206,10 @@ private:
   const Http::TestResponseHeaderMapImpl headers_;
 };
 
-absl::optional<absl::string_view> destination(const StreamInfo::FilterState::Object& object) {
+std::optional<absl::string_view> destination(const StreamInfo::FilterState::Object& object) {
   const auto value = object.getField("X-Destination-IP");
   const auto* string_value = absl::get_if<absl::string_view>(&value);
-  return string_value != nullptr ? absl::make_optional(*string_value) : absl::nullopt;
+  return string_value != nullptr ? std::make_optional(*string_value) : std::nullopt;
 }
 
 TEST_F(ClientConnectionFactoryTest, SharesTunnelStateWithTheActualConnection) {
@@ -266,7 +266,7 @@ TEST_F(ClientConnectionFactoryTest, SharesTunnelStateWithTheActualConnection) {
     EXPECT_TRUE(client_state->objectsSharedWithUpstreamConnection()->empty());
     // Readers see no field and no serialization until the server side sets the response.
     EXPECT_TRUE(tunnel_state->hasFieldSupport());
-    EXPECT_EQ(absl::nullopt, destination(*tunnel_state));
+    EXPECT_EQ(std::nullopt, destination(*tunnel_state));
     EXPECT_EQ(nullptr, tunnel_state->serializeAsProto());
     tunnel_state->setResponseHeaders(
         std::make_shared<TestTunnelHeaders>(absl::StrCat("192.0.2.", i)));
