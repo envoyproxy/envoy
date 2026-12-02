@@ -7733,7 +7733,7 @@ TEST_F(HttpFilterTest, EmitClientSpanPerRouteOverride) {
   filter_->onDestroy();
 }
 
-TEST_F(HttpFilterTest, DownstreamWatermarkPushbackOnlyForFullDuplexStreamedBodyInBothDirections) {
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackModeOverride) {
   scoped_runtime_.mergeValues(
       {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
   initialize(R"EOF(
