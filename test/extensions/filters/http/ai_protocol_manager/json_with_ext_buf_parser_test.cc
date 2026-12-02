@@ -327,6 +327,15 @@ TEST_F(JsonWithExtBufParserTest, SecondRootValueIsRejected) {
   EXPECT_TRUE(parser.takeDocument().json().is_null());
 }
 
+// A value callback's own error is recorded too, so later callbacks return it.
+TEST_F(JsonWithExtBufParserTest, ValueCallbackErrorIsRecorded) {
+  JsonWithExtBufParser parser(config_);
+  EXPECT_THAT(parser.onNumber("", "1e400", /*depth=*/1, /*token_start=*/0, /*token_end=*/5),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(parser.onNull("", /*depth=*/1, /*token_start=*/5, /*token_end=*/9),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+}
+
 // A reference is only as good as the offsets behind it, so a range that cannot
 // even span the two quotes is refused rather than recorded.
 TEST_F(JsonWithExtBufParserTest, OffloadedStringWithImpossibleRangeIsRejected) {

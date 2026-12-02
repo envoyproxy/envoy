@@ -282,6 +282,74 @@ TEST_F(FlatteningJsonCodecTest, RejectsInvalidAndTruncatedJson) {
               HasStatusCode(absl::StatusCode::kInvalidArgument));
 }
 
+// The decoder callbacks below are driven directly. A correct cursor never emits
+// these sequences, but the decoder still returns an error so the cursor stops,
+// and records it so onData() reports it.
+
+TEST_F(FlatteningJsonCodecTest, DecoderRejectsContainerCloseWithNothingOpen) {
+  FlatteningJsonDecoder decoder;
+  EXPECT_THAT(decoder.onContainerClose(/*depth=*/1, /*token_end=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+
+  Buffer::OwnedImpl buf("{}");
+  EXPECT_THAT(decoder.onData(buf, /*end_stream=*/true).status(),
+              HasStatusCode(absl::StatusCode::kInternal));
+}
+
+TEST_F(FlatteningJsonCodecTest, DecoderRejectsSecondRootValue) {
+  {
+    FlatteningJsonDecoder decoder;
+    ASSERT_OK(decoder.onContainerOpen("", /*is_dict=*/true, /*depth=*/1, /*token_start=*/0));
+    ASSERT_OK(decoder.onContainerClose(/*depth=*/1, /*token_end=*/2));
+    EXPECT_THAT(decoder.onContainerOpen("", /*is_dict=*/true, /*depth=*/1, /*token_start=*/2),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    FlatteningJsonDecoder decoder;
+    ASSERT_OK(decoder.onNull("", /*depth=*/1, /*token_start=*/0, /*token_end=*/4));
+    EXPECT_THAT(decoder.onNull("", /*depth=*/1, /*token_start=*/4, /*token_end=*/8),
+                HasStatusCode(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+// openStringCapture returns bool, so its error reaches the cursor through
+// closeStringCapture.
+TEST_F(FlatteningJsonCodecTest, DecoderReturnsStringErrorFromCloseStringCapture) {
+  FlatteningJsonDecoder decoder;
+  ASSERT_OK(decoder.onNull("", /*depth=*/1, /*token_start=*/0, /*token_end=*/4));
+
+  // A second root value: recorded on open, returned on close.
+  EXPECT_FALSE(decoder.openStringCapture("", /*depth=*/1, /*token_start=*/4));
+  EXPECT_THAT(decoder.closeStringCapture("", /*depth=*/1, /*token_end=*/6),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(FlatteningJsonCodecTest, DecoderCallbacksReturnTheRecordedError) {
+  FlatteningJsonDecoder decoder;
+  EXPECT_THAT(decoder.onContainerClose(/*depth=*/1, /*token_end=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+
+  EXPECT_FALSE(decoder.openStringCapture("s", /*depth=*/1, /*token_start=*/0));
+  EXPECT_FALSE(decoder.onStringChunk("s", /*depth=*/1, "abc"));
+  EXPECT_THAT(decoder.closeStringCapture("s", /*depth=*/1, /*token_end=*/5),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(decoder.onNull("n", /*depth=*/1, /*token_start=*/0, /*token_end=*/4),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(decoder.onContainerOpen("c", /*is_dict=*/true, /*depth=*/1, /*token_start=*/0),
+              HasStatusCode(absl::StatusCode::kInternal));
+  EXPECT_THAT(decoder.onContainerClose(/*depth=*/1, /*token_end=*/1),
+              HasStatusCode(absl::StatusCode::kInternal));
+}
+
+// A value callback's own error is recorded too, so later callbacks return it.
+TEST_F(FlatteningJsonCodecTest, DecoderRecordsValueCallbackError) {
+  FlatteningJsonDecoder decoder;
+  EXPECT_THAT(decoder.onNumber("", "1e400", /*depth=*/1, /*token_start=*/0, /*token_end=*/5),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(decoder.onNull("", /*depth=*/1, /*token_start=*/5, /*token_end=*/9),
+              HasStatusCode(absl::StatusCode::kInvalidArgument));
+}
+
 TEST_F(FlatteningJsonCodecTest, SerializerHandlesEmptyStreamAndRejectsConflictingPaths) {
   // Empty batch stream emits "{}" on finish().
   ASSERT_THAT(serializeBatches({}), IsOk());

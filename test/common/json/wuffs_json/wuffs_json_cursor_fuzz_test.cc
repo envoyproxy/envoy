@@ -119,7 +119,7 @@ public:
     }
     absl::StrAppend(&trace_, "\n");
     capturing_ = false;
-    return absl::OkStatus();
+    return abortIfDue();
   }
 
   absl::Status onKey(absl::string_view key, int depth, size_t token_start) override {
@@ -145,19 +145,19 @@ public:
                       size_t token_end) override {
     absl::StrAppend(&trace_, "null|", absl::CEscape(key), "|", depth, "|", token_start, "|",
                     token_end, "|", matchesValue(), "\n");
-    return absl::OkStatus();
+    return abortIfDue();
   }
 
   absl::Status onContainerOpen(absl::string_view key, bool is_dict, int depth,
                                size_t token_start) override {
     absl::StrAppend(&trace_, "open|", absl::CEscape(key), "|", is_dict, "|", depth, "|",
                     token_start, "|", cursor_->matchesContainerPatternPath(pattern_), "\n");
-    return absl::OkStatus();
+    return abortIfDue();
   }
 
   absl::Status onContainerClose(int depth, size_t token_end) override {
     absl::StrAppend(&trace_, "close|", depth, "|", token_end, "\n");
-    return absl::OkStatus();
+    return abortIfDue();
   }
 
 private:

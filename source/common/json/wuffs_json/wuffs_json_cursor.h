@@ -80,6 +80,7 @@ public:
   //     Called when a non-key string chain completes (closing " seen).
   //     Always fires, even if openStringCapture returned false.
   //     `token_end` is the byte offset immediately past the closing ".
+  //     Return a non-OK Status to abort parsing.
   //
   //   onKey(key, depth)
   //     Called when a dict key completes. Return a non-OK Status to abort
@@ -95,6 +96,7 @@ public:
   //
   //   onNull(key, depth)
   //     Called for JSON null literals.
+  //     Return a non-OK Status to abort parsing.
   //
   //   onContainerOpen(key, is_dict, depth, token_start)
   //     Called after depth has been incremented for a { or [ open.
@@ -102,10 +104,12 @@ public:
   //     parent is an array or this is the root container.
   //     `token_start` is the byte offset of the opening delimiter in the original
   //     body stream, useful for byte-range recording.
+  //     Return a non-OK Status to abort parsing.
   //
   //   onContainerClose(depth, token_end)
   //     Called with the container's depth before decrement and the byte offset
   //     immediately after the closing } or ].
+  //     Return a non-OK Status to abort parsing.
   class Handler {
   public:
     virtual ~Handler() = default;
@@ -180,7 +184,9 @@ public:
   WuffsJsonCursor& operator=(WuffsJsonCursor&&) = delete;
 
   // Feed one body chunk. Set closed=true on the final chunk (signals EOF to Wuffs).
-  // Returns non-OK on malformed JSON or internal allocation failure.
+  // Returns non-OK on malformed JSON, a handler error, or internal allocation
+  // failure. An error is final: later calls return it again, and the position
+  // and path queries below are unspecified.
   absl::Status feed(absl::string_view chunk, bool closed);
 
   // One level of a structural pattern-path match: a dict key or an array wildcard.

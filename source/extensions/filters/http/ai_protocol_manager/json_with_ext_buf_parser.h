@@ -106,8 +106,8 @@ private:
   // attach() for a new empty container, which becomes the current one.
   absl::Status pushContainer(bool is_dict);
 
-  // Records the first callback error. Later callbacks return it without
-  // touching the DOM, and feed() reports it.
+  // Records the first callback error. Callbacks return the recorded status,
+  // and feed() reports it.
   void setError(absl::Status status);
 
   const Config config_;

@@ -195,24 +195,25 @@ absl::Status FlatteningJsonDecoder::onKey(absl::string_view, int, size_t) {
 absl::Status FlatteningJsonDecoder::onNumber(absl::string_view key, absl::string_view raw, int,
                                              size_t, size_t) {
   std::int64_t as_int = 0;
-  if (absl::SimpleAtoi(raw, &as_int)) {
-    return emitLeafValue(key, nlohmann::json(as_int));
-  }
   std::uint64_t as_uint = 0;
-  if (absl::SimpleAtoi(raw, &as_uint)) {
-    return emitLeafValue(key, nlohmann::json(as_uint));
-  }
   double as_double = 0;
-  if (!absl::SimpleAtod(raw, &as_double) || !std::isfinite(as_double)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("ai json: unrepresentable number \"", raw, "\""));
+  if (absl::SimpleAtoi(raw, &as_int)) {
+    setError(emitLeafValue(key, nlohmann::json(as_int)));
+  } else if (absl::SimpleAtoi(raw, &as_uint)) {
+    setError(emitLeafValue(key, nlohmann::json(as_uint)));
+  } else if (absl::SimpleAtod(raw, &as_double) && std::isfinite(as_double)) {
+    setError(emitLeafValue(key, nlohmann::json(as_double)));
+  } else {
+    setError(
+        absl::InvalidArgumentError(absl::StrCat("ai json: unrepresentable number \"", raw, "\"")));
   }
-  return emitLeafValue(key, nlohmann::json(as_double));
+  return status_;
 }
 
 absl::Status FlatteningJsonDecoder::onBoolean(absl::string_view key, bool value, int, size_t,
                                               size_t) {
-  return emitLeafValue(key, nlohmann::json(value));
+  setError(emitLeafValue(key, nlohmann::json(value)));
+  return status_;
 }
 
 absl::Status FlatteningJsonDecoder::onNull(absl::string_view key, int, size_t, size_t) {

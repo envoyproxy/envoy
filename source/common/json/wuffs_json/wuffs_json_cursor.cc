@@ -262,6 +262,7 @@ absl::Status WuffsJsonCursor::handleStructureToken(uint64_t token_detail, size_t
   } else {
     const int pop_depth = depth_;
     --depth_;
+    // An error skips the update below. Safe: feed() never resumes after one.
     if (auto s = handler_.onContainerClose(pop_depth, body_src_pos_); !s.ok()) {
       return s;
     }
@@ -330,6 +331,7 @@ absl::Status WuffsJsonCursor::handleStringToken(absl::string_view raw, uint64_t 
       const absl::string_view value_key = (depth_ < kMaxTrackedDepth && is_dict_[depth_])
                                               ? absl::string_view(key_stack_[depth_])
                                               : absl::string_view();
+      // An error skips the resets below. Safe: feed() never resumes after one.
       if (auto s = handler_.closeStringCapture(value_key, depth_, body_src_pos_); !s.ok()) {
         return s;
       }

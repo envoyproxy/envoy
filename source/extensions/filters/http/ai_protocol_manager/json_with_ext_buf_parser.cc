@@ -165,25 +165,26 @@ absl::Status JsonWithExtBufParser::onNumber(absl::string_view, absl::string_view
   // Preserve the integer type where the literal allows it: `"max_tokens": 1024`
   // must not come back as 1024.0. Signed first so negatives do not hit double.
   std::int64_t as_int = 0;
-  if (absl::SimpleAtoi(raw, &as_int)) {
-    return addValue(nlohmann::json(as_int));
-  }
   std::uint64_t as_uint = 0;
-  if (absl::SimpleAtoi(raw, &as_uint)) {
-    return addValue(nlohmann::json(as_uint));
-  }
   double as_double = 0;
-  if (!absl::SimpleAtod(raw, &as_double) || !std::isfinite(as_double)) {
+  if (absl::SimpleAtoi(raw, &as_int)) {
+    setError(addValue(nlohmann::json(as_int)));
+  } else if (absl::SimpleAtoi(raw, &as_uint)) {
+    setError(addValue(nlohmann::json(as_uint)));
+  } else if (absl::SimpleAtod(raw, &as_double) && std::isfinite(as_double)) {
+    setError(addValue(nlohmann::json(as_double)));
+  } else {
     // A literal that overflows a double (1e400) would be stored and then
     // serialized back as null, silently changing the value.
-    return absl::InvalidArgumentError(
-        absl::StrCat("ai json: unrepresentable number \"", raw, "\""));
+    setError(
+        absl::InvalidArgumentError(absl::StrCat("ai json: unrepresentable number \"", raw, "\"")));
   }
-  return addValue(nlohmann::json(as_double));
+  return status_;
 }
 
 absl::Status JsonWithExtBufParser::onBoolean(absl::string_view, bool value, int, size_t, size_t) {
-  return addValue(nlohmann::json(value));
+  setError(addValue(nlohmann::json(value)));
+  return status_;
 }
 
 absl::Status JsonWithExtBufParser::onNull(absl::string_view, int, size_t, size_t) {
