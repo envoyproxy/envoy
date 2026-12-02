@@ -15,7 +15,13 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 
 // [#protodoc-title: HTTP header matcher]
 
-// Specifies the way to match an HTTP header.
+// Specifies the way to match an HTTP header that may have multiple values.
+// RFC 9110 section 5.2 https://www.rfc-editor.org/info/rfc9110/#section-5.2
+// defines how header values are delimited and their order.
+// Individual header lines with the same name and values delmited by a comma ``,`` are
+// combined into the header value list, in the order they were observed.
+// Note that the semicolon ``;`` is used as the value delimiter for the ``Cookie`` and ``Set-Cookie``
+// headers.
 message HttpHeaderMatcher {
   enum MatchBehavior {
     // Envoy's default behavior is FULL_SET_MATCH.
@@ -34,7 +40,8 @@ message HttpHeaderMatcher {
     INTERSECTION_MATCH = 3;
   }
 
-  // List of matchers for header values. The outcome of the match is also determined by the ``match_behavior``
+  // List of matchers for header values. Depending on the 
+  // The outcome of the match is also determined by the ``match_behavior``
   // and the ``order_must_match`` options.
   repeated StringMatcher values = 1 [(validate.rules).repeated = {min_items: 1}];
 
