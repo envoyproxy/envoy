@@ -5,6 +5,8 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
+    "envoy_extension_cc_benchmark_binary",
     "envoy_extension_cc_fuzz_test",
     "envoy_extension_cc_test",
 )
@@ -87,6 +89,28 @@ envoy_extension_cc_test(
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
     ],
+)
+
+envoy_extension_cc_benchmark_binary(
+    name = "mcp_filter_benchmark",
+    srcs = ["mcp_filter_benchmark.cc"],
+    extension_names = ["envoy.filters.http.mcp"],
+    deps = [
+        "//source/common/buffer:buffer_lib",
+        "//source/common/memory:stats_lib",
+        "//source/extensions/filters/http/mcp:mcp_filter_lib",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/server:factory_context_mocks",
+        "@abseil-cpp//absl/strings",
+        "@benchmark",
+        "@envoy_api//envoy/extensions/filters/http/mcp/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_benchmark_test(
+    name = "mcp_filter_benchmark_test",
+    benchmark_binary = "mcp_filter_benchmark",
+    extension_names = ["envoy.filters.http.mcp"],
 )
 
 envoy_extension_cc_fuzz_test(

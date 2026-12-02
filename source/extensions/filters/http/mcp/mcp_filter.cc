@@ -571,12 +571,12 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
     return Http::FilterDataStatus::Continue;
   }
 
-  if (!parser_) {
-    parser_ = std::make_unique<JsonPathParser>(parserConfig());
-  }
-
   if (parsing_complete_) {
     return Http::FilterDataStatus::Continue;
+  }
+
+  if (!parser_) {
+    parser_ = std::make_unique<JsonPathParser>(parserConfig());
   }
 
   ENVOY_LOG(trace, "decodeData: buffer_size={}, already_parsed={}, end_stream={}", data.length(),
@@ -696,6 +696,9 @@ void McpFilter::recordErrorState(absl::string_view error_msg, Filters::Common::M
 
 void McpFilter::sendErrorReply(absl::string_view error_msg, Filters::Common::Mcp::Status status) {
   recordErrorState(error_msg, status);
+  // Release parser buffers before dispatching the local reply to avoid mutating
+  // member state after sendLocalReply().
+  parser_.reset();
 
   decoder_callbacks_->sendLocalReply(Http::Code::BadRequest, error_msg, nullptr, std::nullopt,
                                      statusToString(status));
@@ -771,6 +774,10 @@ void McpFilter::sendJsonRpcErrorReply(int error_code, absl::string_view error_ms
   (*error->mutable_fields())["message"].set_string_value(error_msg);
 
   const std::string body = MessageUtil::getJsonStringFromMessageOrError(reply);
+
+  // Release parser buffers after copying the request id into the reply and
+  // before dispatching the local reply.
+  parser_.reset();
 
   decoder_callbacks_->sendLocalReply(
       Http::Code::BadRequest, body,
@@ -980,6 +987,10 @@ Http::FilterDataStatus McpFilter::completeParsing() {
       }
     }
   }
+
+  // Release parser buffers once all extracted fields have been read and before
+  // invoking stream metadata or route-cache callbacks.
+  parser_.reset();
 
   const bool has_metadata = !metadata.fields().empty();
   const bool should_store_metadata = has_metadata || is_exceeding_limit_ ||
