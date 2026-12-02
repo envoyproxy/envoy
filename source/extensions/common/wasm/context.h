@@ -14,7 +14,6 @@
 #include "envoy/http/filter.h"
 #include "envoy/network/dns.h"
 #include "envoy/stats/sink.h"
-#include "envoy/tcp/conn_pool.h"
 #include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -23,7 +22,6 @@
 #include "source/extensions/common/wasm/plugin.h"
 #include "source/extensions/filters/common/expr/cel_state.h"
 #include "source/extensions/filters/common/expr/evaluator.h"
-#include "source/extensions/filters/network/common/redis/codec.h"
 
 #include "include/proxy-wasm/wasm.h"
 
@@ -186,6 +184,12 @@ public:
   // proxy_wasm::ContextBase
   void onDownstreamConnectionClose(CloseType) override;
   void onUpstreamConnectionClose(CloseType) override;
+  // Delivers a forced Failure for any redis_call still outstanding on this context before
+  // ContextBase::onDone()'s guest callback runs -- every teardown path (this function's callers,
+  // onCloseTCP(), and WasmBase::startShutdown() for root contexts) calls onDelete() immediately
+  // after onDone() returns, which erases the guest's own registration for this context id; past
+  // that point no host-to-guest callback can reach it. See context.cc for the full explanation.
+  bool onDone() override;
 
   // Http::StreamFilterBase. Note: This calls onDone() in Wasm.
   void onDestroy() override;
@@ -269,9 +273,7 @@ public:
   WasmResult redisCall(std::string_view cluster, std::vector<std::string> command_args,
                        uint32_t timeout_millis, uint32_t* call_id_ptr);
 
-  void setNextRedisCallIdForTesting(uint32_t next_call_id) {
-    next_redis_call_id_ = next_call_id;
-  }
+  void setNextRedisCallIdForTesting(uint32_t next_call_id) { next_redis_call_id_ = next_call_id; }
   void onRedisCallTimeoutForTesting(uint32_t call_id) { onRedisCallTimeout(call_id); }
 
   // Stats/Metrics
@@ -395,55 +397,16 @@ protected:
   };
 
   // Speaks RESP2 over a pooled Tcp::ConnectionPool connection; one request/reply per handler.
-  struct RedisCallHandler
-      : public Tcp::ConnectionPool::Callbacks,
-        public Tcp::ConnectionPool::UpstreamCallbacks,
-        public ::Envoy::Extensions::NetworkFilters::Common::Redis::DecoderCallbacks {
-    void onPoolFailure(Tcp::ConnectionPool::PoolFailureReason, absl::string_view,
-                       Upstream::HostDescriptionConstSharedPtr) override {
-      cancel_handle_ = nullptr;
-      context_->onRedisCallFailure(call_id_); // May destroy *this*; nothing may follow.
-    }
-    void onPoolReady(Tcp::ConnectionPool::ConnectionDataPtr&& conn,
-                     Upstream::HostDescriptionConstSharedPtr) override {
-      cancel_handle_ = nullptr;
-      conn_data_ = std::move(conn);
-      conn_data_->addUpstreamCallbacks(*this);
-      conn_data_->connection().write(encoded_request_, false);
-    }
-
-    // Tcp::ConnectionPool::UpstreamCallbacks / Network::ConnectionCallbacks
-    void onUpstreamData(::Envoy::Buffer::Instance& data, bool) override;
-    void onEvent(Network::ConnectionEvent event) override;
-    void onAboveWriteBufferHighWatermark() override {}
-    void onBelowWriteBufferLowWatermark() override {}
-
-    // Common::Redis::DecoderCallbacks
-    void
-    onRespValue(::Envoy::Extensions::NetworkFilters::Common::Redis::RespValuePtr&& value) override;
-
-    void deferredFailure();
-
-    Context* context_; // The Context that issued the call; owns this handler in its map.
-    uint32_t call_id_;
-    ::Envoy::Buffer::OwnedImpl encoded_request_;
-    Tcp::ConnectionPool::Cancellable* cancel_handle_ = nullptr;
-    // Null until onPoolReady; closed and nulled once the call completes, or sooner if the
-    // connection becomes unsafe to reuse (see completing_ for the extra-reply case).
-    Tcp::ConnectionPool::ConnectionDataPtr conn_data_;
-    ::Envoy::Extensions::NetworkFilters::Common::Redis::DecoderPtr decoder_;
-    uint64_t received_bytes_ = 0; // Checked against kMaxRedisResponseBytes before each decode().
-    Event::TimerPtr timer_;
-    // Guards against a timer racing a just-posted completion, and against decode() reporting a
-    // second, unsolicited reply on the same connection.
-    bool completing_ = false;
-  };
+  // Defined out-of-line in context.cc: it needs the Redis codec/Tcp::ConnectionPool headers,
+  // which must not leak into context.h (every Wasm build, including the Null VM and
+  // non-network filter contexts, includes this header -- pulling in Redis's nested `Common`
+  // namespace here causes ambiguous `Common::Wasm` lookups in unrelated Wasm TUs, e.g.
+  // wasm_filter_test.cc).
+  struct RedisCallHandler;
 
   void onHttpCallSuccess(uint32_t token, Envoy::Http::ResponseMessagePtr&& response);
   void onHttpCallFailure(uint32_t token, Http::AsyncClient::FailureReason reason);
 
-  void onRedisCallSuccess(uint32_t call_id,
-                          ::Envoy::Extensions::NetworkFilters::Common::Redis::RespValuePtr&& value);
   void onRedisCallFailure(uint32_t call_id);
   void onRedisCallTimeout(uint32_t call_id);
   // Builds a RedisCallResult for call_id and delivers it directly to the guest via

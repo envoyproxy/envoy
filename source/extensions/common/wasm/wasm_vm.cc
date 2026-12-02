@@ -79,8 +79,8 @@ bool EnvoyWasmVmIntegration::getNullVmFunction(std::string_view function_name, b
             static_cast<proxy_wasm::null_plugin::EnvoyRootContext*>(root)->onRedisCallResult(
                 call_id, data_size);
           } else {
-            static_cast<proxy_wasm::null_plugin::EnvoyContext*>(context_base)->onRedisCallResult(
-                call_id, data_size);
+            static_cast<proxy_wasm::null_plugin::EnvoyContext*>(context_base)
+                ->onRedisCallResult(call_id, data_size);
           }
         };
     return true;

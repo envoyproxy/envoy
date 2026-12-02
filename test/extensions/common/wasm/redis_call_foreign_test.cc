@@ -57,8 +57,8 @@ public:
     // exactly what finishRedisCall() delivers -- the same contract test_redis_call_cpp.cc's real
     // onRedisCallResult() consumes via getBufferBytes(WasmBufferType::CallData, ...).
     wasm_->setOnRedisCallResultForTesting(
-        [this](proxy_wasm::ContextBase* ctx, proxy_wasm::Word context_id,
-               proxy_wasm::Word call_id, proxy_wasm::Word data_size) {
+        [this](proxy_wasm::ContextBase* ctx, proxy_wasm::Word context_id, proxy_wasm::Word call_id,
+               proxy_wasm::Word data_size) {
           ++delivery_count_;
           delivered_context_id_ = context_id.u32();
           delivered_call_id_ = call_id.u32();
@@ -230,8 +230,8 @@ TEST_F(RedisCallForeignTest, WriteSerializesBinaryArgWithEmbeddedNulAndCrlfAsExa
 }
 
 // The delivered result is a RESP2 re-encoding of what the decoder parsed (see
-// Context::onRedisCallSuccess), not the original wire bytes -- assert the exact re-encoded bytes
-// per reply shape, not just a substring match.
+// RedisCallHandler::deliverSuccess), not the original wire bytes -- assert the exact re-encoded
+// bytes per reply shape, not just a substring match.
 TEST_F(RedisCallForeignTest, ResultBytesForIntegerReplyAreExactResp2) {
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"INCR", "counter"}, &result_buffer);
@@ -304,8 +304,8 @@ TEST_F(RedisCallForeignTest, ResultBytesForErrorReplyAreExactResp2) {
   EXPECT_EQ(delivery_count_, 1);
   auto redis_result = lastDeliveredResult();
   // A Redis-level error reply is still a successfully-completed call from redis_call()'s own
-  // perspective (see Context::onRedisCallSuccess) -- RedisCallResult::Ok, not Failure; the error
-  // itself is surfaced in the response bytes for the module to interpret.
+  // perspective (see RedisCallHandler::deliverSuccess) -- RedisCallResult::Ok, not Failure; the
+  // error itself is surfaced in the response bytes for the module to interpret.
   EXPECT_EQ(redis_result.status(), envoy::source::extensions::common::wasm::RedisCallResult::Ok);
   EXPECT_EQ(redis_result.response(),
             "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
@@ -380,7 +380,8 @@ TEST_F(RedisCallForeignTest, RootDestroyedAfterDeferredCompletionPostedIsSafe) {
   // RedisCallHandler::onRespValue/deferredFailure post the actual completion to the dispatcher
   // rather than completing inline (see their comments), capturing the Context* plus its alive_
   // flag. Destroying the Context between that post and the dispatcher running it must not leave
-  // the posted lambda holding a dangling pointer.
+  // the posted lambda holding a dangling pointer, and the call must still be resolved -- not
+  // silently dropped -- by the destruction itself.
   std::string result_buffer;
   auto* upstream_callbacks = startCallAndConnect(kCluster, {"GET", "mykey"}, &result_buffer);
   ASSERT_NE(upstream_callbacks, nullptr);
@@ -391,11 +392,19 @@ TEST_F(RedisCallForeignTest, RootDestroyedAfterDeferredCompletionPostedIsSafe) {
   proxy_wasm::current_context_ = nullptr;
   context_.reset();
 
-  // Running the already-posted completion must be a no-op: ~Context() flips *alive_ to false
-  // precisely so the posted lambda checks that instead of dereferencing the now-destroyed
-  // Context -- so nothing is ever delivered for it.
+  // ~Context() flips *alive_ to false before cancelOutstandingRedisCalls() runs, so the posted
+  // completion above is guaranteed to no-op instead of dereferencing the now-destroyed Context --
+  // but cancelOutstandingRedisCalls() still delivers a forced Failure for this handler
+  // synchronously, during context_.reset() itself, precisely because that posted completion can
+  // no longer be relied on.
+  EXPECT_EQ(delivery_count_, 1);
+  EXPECT_EQ(lastDeliveredResult().status(),
+            envoy::source::extensions::common::wasm::RedisCallResult::Failure);
+
+  // Running the already-posted completion must still be a safe no-op -- and, just as important,
+  // must not deliver a second result for the same call.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  EXPECT_EQ(delivery_count_, 0);
+  EXPECT_EQ(delivery_count_, 1);
 }
 
 TEST_F(RedisCallForeignTest, ProtocolErrorOnMalformedReplyCompletesSynchronously) {

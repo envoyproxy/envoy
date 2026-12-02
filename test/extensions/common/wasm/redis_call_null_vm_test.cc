@@ -259,6 +259,11 @@ TEST_F(RedisCallAbiBoundaryTest, SuccessStartsCallThroughRealAbi) {
   plugin_handle_ = getOrCreateThreadLocalPlugin(wasm_, plugin_, *dispatcher_, create_root);
   wasm_ = plugin_handle_->wasmHandle();
   proxy_wasm::current_context_ = root_context_;
+
+  // The call started above is left outstanding when the fixture tears down below: onDone()
+  // forces a Failure delivery through the real ABI before the guest-side context registration is
+  // torn down (see Context::onDone() in context.cc).
+  EXPECT_CALL(*root_context_, log_(spdlog::level::warn, testing::HasSubstr("status=2")));
 }
 
 TEST_F(RedisCallAbiBoundaryTest, EmptyCommandArgsIsBadArgumentThroughRealAbi) {
