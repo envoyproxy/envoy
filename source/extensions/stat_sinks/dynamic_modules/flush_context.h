@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,13 @@ struct DynamicModuleStatsSinkFlushContext {
   // The fixed tags whose names the cached metric does not already use. They are reported before
   // cached_tags_. The pointers borrow fixed_tags_.
   std::vector<const Stats::Tag*> cached_fixed_tags_;
+
+  // Marks an own tag name that matches no fixed tag in tag_name_to_fixed_index_.
+  static constexpr size_t kNoFixedTagMatch = std::numeric_limits<size_t>::max();
+  // Maps each own tag name seen in this snapshot to the index in fixed_tags_ of the fixed tag with
+  // the same name, or kNoFixedTagMatch. Each distinct tag name is then decoded once per snapshot
+  // rather than once per metric. The StatNames borrow the metrics, which the snapshot keeps alive.
+  Stats::StatNameHashMap<size_t> tag_name_to_fixed_index_;
 };
 
 /**

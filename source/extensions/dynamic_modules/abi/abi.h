@@ -18187,8 +18187,9 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_extracted_
 /**
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count returns the number of
  * tags on the counter at the given index. The tags include the fixed tags (e.g. from the
- * ``--stats-tag`` CLI option), reported before the counter's own tags. The same applies to the tags
- * of the other metric types.
+ * ``--stats-tag`` CLI option), reported before the counter's own tags. A fixed tag is omitted when
+ * the counter has its own tag with the same raw (unsanitized) name. The same applies to the tags of
+ * the other metric types.
  *
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @param index is the index of the counter (0-based).

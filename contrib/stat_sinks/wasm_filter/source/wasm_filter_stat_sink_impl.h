@@ -103,7 +103,7 @@ void buildBufferToSnapshotMaps(Stats::MetricSnapshot& snapshot, StatsFilterConte
 // through to the inner sink unchanged.
 void processFilterDecisionsAndFlush(Stats::MetricSnapshot& snapshot, StatsFilterContext& context,
                                     Stats::TagVector& global_tags, Stats::SymbolTable& symbol_table,
-                                    Stats::Sink& inner_sink, Stats::TagSpan fixed_tags = {});
+                                    Stats::Sink& inner_sink, Stats::TagSpan fixed_tags);
 
 // Wraps an existing MetricSnapshot, applying:
 //   - Filtering by kept indices

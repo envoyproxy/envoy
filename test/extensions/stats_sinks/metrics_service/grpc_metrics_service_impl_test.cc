@@ -339,7 +339,7 @@ TEST_F(MetricsServiceSinkTest, FlushPredicate) {
   {
     MetricsFlusher flusher(true, true,
                            envoy::config::metrics::v3::HistogramEmitMode::SUMMARY_AND_HISTOGRAM);
-    auto metrics = flusher.flush(snapshot_);
+    auto metrics = flusher.flush(snapshot_, {});
     EXPECT_EQ(1, metrics->size());
   }
 
@@ -348,7 +348,7 @@ TEST_F(MetricsServiceSinkTest, FlushPredicate) {
     MetricsFlusher flusher(true, true,
                            envoy::config::metrics::v3::HistogramEmitMode::SUMMARY_AND_HISTOGRAM,
                            [](const auto&) { return true; });
-    auto metrics = flusher.flush(snapshot_);
+    auto metrics = flusher.flush(snapshot_, {});
     EXPECT_EQ(2, metrics->size());
   }
 
@@ -356,7 +356,7 @@ TEST_F(MetricsServiceSinkTest, FlushPredicate) {
   MetricsFlusher flusher(true, true,
                          envoy::config::metrics::v3::HistogramEmitMode::SUMMARY_AND_HISTOGRAM,
                          [](const auto&) { return false; });
-  auto metrics = flusher.flush(snapshot_);
+  auto metrics = flusher.flush(snapshot_, {});
   EXPECT_EQ(0, metrics->size());
 }
 

@@ -31,7 +31,7 @@ public:
   // The fixed_tags are added to the tags of every metric, unless the metric has its own tag with
   // the same name.
   std::vector<std::string> flush(Stats::MetricSnapshot& snapshot, uint32_t batch_size,
-                                 Stats::TagSpan fixed_tags = {}) const;
+                                 Stats::TagSpan fixed_tags) const;
 
 private:
   std::vector<std::string> flushJson(Stats::MetricSnapshot& snapshot, uint32_t batch_size,

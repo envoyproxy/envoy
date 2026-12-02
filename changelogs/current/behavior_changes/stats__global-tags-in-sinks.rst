@@ -15,6 +15,12 @@ of storing them in each stat. This changes the exported tags as follows:
   endpoint metrics could report both.
 * For a repeated tag name, the first fixed tag wins, so a command line tag takes precedence over a
   ``fixed_value`` tag with the same name, as before.
+* A ``fixed_value`` tag no longer prevents a later extractor with the same tag name from running.
+  For example, for a ``fixed_value`` tag named ``envoy.cluster_name`` without
+  :ref:`allow_default_tag_overrides
+  <envoy_v3_api_field_config.metrics.v3.StatsConfig.allow_default_tag_overrides>`, the default
+  cluster extractor now runs, which changes the tag value and the tag extracted name of the cluster
+  metrics.
 * Fixed tags no longer appear in the tags read from a stat object. Dynamic module stats sinks and
   Wasm stats filter plugins still see them in each metric's tags. The TCP statsd, hystrix and Wasm
   stats sinks, which do not export tags, ignore them.
@@ -24,5 +30,6 @@ of storing them in each stat. This changes the exported tags as follows:
 
 For C++ extensions, ``Stats::Sink::flush()`` and ``Stats::Sink::onHistogramComplete()`` now take
 the fixed tags as an extra argument, ``Stats::Store::fixedTags()`` is now ``const``,
-``Stats::TagProducer::produceTags()`` no longer returns the fixed tags, and
+``Stats::TagProducer::produceTags()`` no longer returns the fixed tags,
+``Stats::Store::extractAndAppendTags()`` no longer appends them, and
 ``Stats::TagExtractorFixedImpl`` is removed. Out-of-tree stats sinks must be updated.

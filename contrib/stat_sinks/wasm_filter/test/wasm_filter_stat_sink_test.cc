@@ -1092,6 +1092,62 @@ TEST_F(GetAllMetricTagsTest, ReturnsAllTags) {
   EXPECT_EQ(gauge_count, 2);
 }
 
+TEST_F(GetAllMetricTagsTest, FixedTagsMergedWithOwnTags) {
+  // The fixed envoy.cluster_name is overridden by the own tag of counter_a_, gauge_a_ and
+  // histogram_a_.
+  const Stats::TagVector fixed_tags{{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  ctx_.fixed_tags = fixed_tags;
+
+  std::string result_buf;
+  auto alloc = [&result_buf](size_t size) -> void* {
+    result_buf.resize(size);
+    return result_buf.data();
+  };
+
+  auto ff = getFF("stats_filter_get_all_metric_tags");
+  proxy_wasm::WasmBase wasm_base(nullptr, "", "", "", {}, {});
+  EXPECT_EQ(ff(wasm_base, "", alloc), proxy_wasm::WasmResult::Ok);
+
+  size_t offset = 0;
+  auto readU32 = [&]() {
+    uint32_t out = 0;
+    memcpy(&out, result_buf.data() + offset, sizeof(uint32_t));
+    offset += sizeof(uint32_t);
+    return out;
+  };
+  auto readStr = [&]() {
+    const uint32_t len = readU32();
+    std::string out(result_buf.data() + offset, len);
+    offset += len;
+    return out;
+  };
+  auto readTags = [&]() {
+    Stats::TagVector tags;
+    const uint32_t count = readU32();
+    for (uint32_t i = 0; i < count; ++i) {
+      std::string name = readStr();
+      tags.push_back({std::move(name), readStr()});
+    }
+    return tags;
+  };
+  const Stats::TagVector overridden{{"zone", "a"}, {"envoy.cluster_name", "local_service"}};
+
+  // Counters.
+  ASSERT_EQ(3, readU32());
+  EXPECT_EQ(overridden, readTags());
+  EXPECT_EQ(fixed_tags, readTags());
+  EXPECT_EQ(fixed_tags, readTags());
+  // Gauges.
+  ASSERT_EQ(2, readU32());
+  EXPECT_EQ(overridden, readTags());
+  EXPECT_EQ(fixed_tags, readTags());
+  // Histograms.
+  ASSERT_EQ(2, readU32());
+  EXPECT_EQ(overridden, readTags());
+  EXPECT_EQ(fixed_tags, readTags());
+  EXPECT_EQ(result_buf.size(), offset);
+}
+
 TEST(StatsFilterGetAllMetricTagsTest, NoActiveContext) {
   setActiveContext(nullptr);
   EXPECT_EQ(callFF("stats_filter_get_all_metric_tags", ""),
@@ -1243,7 +1299,7 @@ TEST_F(ProcessFilterDecisionsTest, NoDecisionsNoEnrichments_Passthrough) {
   Stats::TagVector global_tags;
 
   EXPECT_CALL(inner_sink_, flush(testing::Ref(snapshot_), testing::_));
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, FixedTagsPassedToInnerSink) {
@@ -1271,7 +1327,7 @@ TEST_F(ProcessFilterDecisionsTest, GlobalTagsOnly_KeepAllAndEnrich) {
         EXPECT_EQ(tags.back().name_, "dc");
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, FilterDecisions_KeepSubset) {
@@ -1291,7 +1347,7 @@ TEST_F(ProcessFilterDecisionsTest, FilterDecisions_KeepSubset) {
         EXPECT_EQ(s.gauges()[0].get().name(), "connections_active");
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, FilterDecisions_UnusedMetricsPassThrough) {
@@ -1312,7 +1368,7 @@ TEST_F(ProcessFilterDecisionsTest, FilterDecisions_UnusedMetricsPassThrough) {
         EXPECT_EQ(s.gauges().size(), 2);
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, IndexTranslation) {
@@ -1342,7 +1398,7 @@ TEST_F(ProcessFilterDecisionsTest, IndexTranslation) {
         EXPECT_TRUE(found_5xx);
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, NameOverrideTranslation) {
@@ -1362,7 +1418,7 @@ TEST_F(ProcessFilterDecisionsTest, NameOverrideTranslation) {
         EXPECT_EQ(s.gauges()[0].get().name(), "envoy.membership");
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, SyntheticMetrics_NoFilterDecisions) {
@@ -1381,7 +1437,7 @@ TEST_F(ProcessFilterDecisionsTest, SyntheticMetrics_NoFilterDecisions) {
         EXPECT_EQ(s.gauges().back().get().name(), "custom.gauge");
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, HistogramFilterDecisions) {
@@ -1401,7 +1457,7 @@ TEST_F(ProcessFilterDecisionsTest, HistogramFilterDecisions) {
         EXPECT_EQ(s.histograms()[0].get().name(), "upstream_rq_time");
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, OutOfRangeBufferIndicesIgnored) {
@@ -1414,7 +1470,7 @@ TEST_F(ProcessFilterDecisionsTest, OutOfRangeBufferIndicesIgnored) {
   Stats::TagVector global_tags;
 
   EXPECT_CALL(inner_sink_, flush(testing::_, testing::_));
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, NameOverrideOutOfRangeMapping) {
@@ -1430,7 +1486,7 @@ TEST_F(ProcessFilterDecisionsTest, NameOverrideOutOfRangeMapping) {
   Stats::TagVector global_tags;
 
   EXPECT_CALL(inner_sink_, flush(testing::_, testing::_));
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, CombinedFilterEnrichSyntheticOverride) {
@@ -1456,7 +1512,7 @@ TEST_F(ProcessFilterDecisionsTest, CombinedFilterEnrichSyntheticOverride) {
         EXPECT_GE(syn_tags.size(), 2);
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, EmitCalledWithEmptySets_DropsAllUsedMetrics) {
@@ -1474,7 +1530,7 @@ TEST_F(ProcessFilterDecisionsTest, EmitCalledWithEmptySets_DropsAllUsedMetrics) 
         EXPECT_EQ(s.histograms().size(), 0);
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, EmitCalledWithEmptySets_UnusedMetricsStillPassThrough) {
@@ -1495,7 +1551,7 @@ TEST_F(ProcessFilterDecisionsTest, EmitCalledWithEmptySets_UnusedMetricsStillPas
         EXPECT_EQ(s.gauges()[0].get().name(), "connections_active");
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 TEST_F(ProcessFilterDecisionsTest, EmitCalledNoHistogramBlock_HistogramsPassThrough) {
@@ -1515,7 +1571,7 @@ TEST_F(ProcessFilterDecisionsTest, EmitCalledNoHistogramBlock_HistogramsPassThro
         EXPECT_EQ(s.histograms().size(), 2);
       });
 
-  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_);
+  processFilterDecisionsAndFlush(snapshot_, ctx, global_tags, symbol_table_, inner_sink_, {});
 }
 
 // ====================================================================

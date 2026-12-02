@@ -2,6 +2,7 @@
 #include <thread>
 #include <vector>
 
+#include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink.h"
@@ -184,6 +185,44 @@ TEST_F(DynamicModuleStatsSinkTest, FlushPassesSnapshotContext) {
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
 
   sink.flush(snapshot, {});
+  EXPECT_EQ(1, recorder.flush_calls);
+  g_recorder = nullptr;
+}
+
+TEST_F(DynamicModuleStatsSinkTest, FlushReportsFixedTags) {
+  CallRecorder recorder;
+  g_recorder = &recorder;
+
+  config_->on_flush_ = [](envoy_dynamic_module_type_stat_sink_config_module_ptr,
+                          envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_ptr) {
+    g_recorder->flush_calls++;
+    std::vector<Stats::Tag> tags;
+    size_t tag_count = 0;
+    ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+        snapshot_ptr, 0, &tag_count));
+    for (size_t i = 0; i < tag_count; i++) {
+      char name[64];
+      char value[64];
+      size_t name_size = 0;
+      size_t value_size = 0;
+      ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+          snapshot_ptr, 0, i, name, sizeof(name), &name_size, value, sizeof(value), &value_size));
+      tags.push_back({std::string(name, name_size), std::string(value, value_size)});
+    }
+    // The counter's own envoy.cluster_name tag wins over the fixed tag with the same name.
+    EXPECT_EQ((std::vector<Stats::Tag>{{"zone", "a"}, {"envoy.cluster_name", "foo"}}), tags);
+  };
+
+  DynamicModuleStatsSink sink(config_);
+  NiceMock<Stats::MockMetricSnapshot> snapshot;
+  ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
+  NiceMock<Stats::MockCounter> c0;
+  c0.name_ = "cluster.foo.rq_total";
+  c0.setTags({{"envoy.cluster_name", "foo"}});
+  snapshot.counters_.push_back({/*delta=*/1, c0});
+
+  const Stats::TagVector fixed_tags{{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  sink.flush(snapshot, fixed_tags);
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
 }

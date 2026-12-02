@@ -98,7 +98,7 @@ public:
                                     Http::ResponseHeaderMap& response_headers,
                                     Buffer::Instance& response, const StatsParams& params,
                                     const Stats::CustomStatNamespaces& custom_namespaces,
-                                    Stats::TagSpan fixed_tags = {});
+                                    Stats::TagSpan fixed_tags);
 
   static uint64_t
   statsAsPrometheusText(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -108,7 +108,7 @@ public:
                         const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
                         const StatsParams& params,
                         const Stats::CustomStatNamespaces& custom_namespaces,
-                        Stats::TagSpan fixed_tags = {});
+                        Stats::TagSpan fixed_tags);
 
   static uint64_t statsAsPrometheusProtobuf(
       const std::vector<Stats::CounterSharedPtr>& counters,
@@ -117,7 +117,7 @@ public:
       const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
       const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
       Buffer::Instance& response, const StatsParams& params,
-      const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags = {});
+      const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags);
 
   static uint64_t
   generateWithOutputFormat(const std::vector<Stats::CounterSharedPtr>& counters,
@@ -127,7 +127,7 @@ public:
                            const Upstream::ClusterManager& cluster_manager,
                            Buffer::Instance& response, const StatsParams& params,
                            const Stats::CustomStatNamespaces& custom_namespaces,
-                           OutputFormat& output_format, Stats::TagSpan fixed_tags = {});
+                           OutputFormat& output_format, Stats::TagSpan fixed_tags);
 
   /**
    * Format the given tags, returning a string as a comma-separated list
@@ -135,7 +135,7 @@ public:
    * sanitized, come first, except those the given tags override.
    */
   static std::string formattedTags(std::vector<Stats::Tag>&& tags,
-                                   Stats::TagSpan sanitized_fixed_tags = {});
+                                   Stats::TagSpan sanitized_fixed_tags);
 
   /**
    * Validate the given params, returning an error on invalid arguments

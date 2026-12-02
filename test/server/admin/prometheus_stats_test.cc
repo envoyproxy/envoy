@@ -214,7 +214,7 @@ TEST_F(PrometheusStatsFormatterTest, FormattedTags) {
   tags.push_back(tag3);
   std::string expected = "a_tag_name=\"a.tag-value\",another_tag_name=\"another_tag-value\","
                          "replace_problematic=\"val\\\"ue with\\\\ some\\n issues\"";
-  auto actual = PrometheusStatsFormatter::formattedTags(std::move(tags));
+  auto actual = PrometheusStatsFormatter::formattedTags(std::move(tags), {});
   EXPECT_EQ(expected, actual);
 }
 
@@ -237,7 +237,7 @@ TEST_F(PrometheusStatsFormatterTest, MetricNameCollison) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(2UL, size);
 }
 
@@ -260,7 +260,7 @@ TEST_F(PrometheusStatsFormatterTest, UniqueMetricName) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(4UL, size);
 }
 
@@ -278,7 +278,7 @@ TEST_F(PrometheusStatsFormatterTest, HistogramWithNoValuesAndNoTags) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_histogram1 histogram
@@ -323,7 +323,7 @@ TEST_F(PrometheusStatsFormatterTest, SummaryWithNoValuesAndNoTags) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-      custom_namespaces);
+      custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_histogram1 summary
@@ -386,7 +386,7 @@ envoy_cluster_default_total_match_count{envoy_cluster_name="x"} 0
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1, size);
   EXPECT_EQ(expected_output, response.toString());
 }
@@ -407,7 +407,7 @@ TEST_F(PrometheusStatsFormatterTest, HistogramWithNonDefaultBuckets) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_histogram1 histogram
@@ -447,7 +447,7 @@ TEST_F(PrometheusStatsFormatterTest, HistogramWithScaledPercent) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_histogram1 histogram
@@ -482,7 +482,7 @@ TEST_F(PrometheusStatsFormatterTest, HistogramWithHighCounts) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_histogram1 histogram
@@ -547,7 +547,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithAllMetricTypes) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(12UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_cluster_test_1_upstream_cx_total counter
@@ -625,7 +625,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithTextReadoutsInGaugeFormat) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(4UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_cluster_upstream_cx_total_count counter
@@ -693,6 +693,29 @@ envoy_cluster_endpoint_c1{region="us-east",zone="a",envoy_cluster_name="cluster1
   EXPECT_EQ(expected_output, response.toString());
 }
 
+TEST_F(PrometheusStatsFormatterTest, HistogramBucketsWithOnlyFixedTags) {
+  Stats::CustomStatNamespacesImpl custom_namespaces;
+
+  HistogramWrapper h1_cumulative;
+  Stats::HistogramStatisticsImpl h1_cumulative_statistics(h1_cumulative.getHistogram());
+  auto histogram = makeHistogram("histogram1", {});
+  ON_CALL(*histogram, cumulativeStatistics()).WillByDefault(ReturnRef(h1_cumulative_statistics));
+  addHistogram(histogram);
+
+  Buffer::OwnedImpl response;
+  const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
+      counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
+      StatsParams(), custom_namespaces, {{"zone", "a"}});
+  EXPECT_EQ(1UL, size);
+
+  const std::string output = response.toString();
+  EXPECT_THAT(output, HasSubstr("# TYPE envoy_histogram1 histogram\n"));
+  EXPECT_THAT(output, HasSubstr("envoy_histogram1_bucket{zone=\"a\",le=\"0.5\"} 0\n"));
+  EXPECT_THAT(output, HasSubstr("envoy_histogram1_bucket{zone=\"a\",le=\"+Inf\"} 0\n"));
+  EXPECT_THAT(output, HasSubstr("envoy_histogram1_sum{zone=\"a\"} 0\n"));
+  EXPECT_THAT(output, HasSubstr("envoy_histogram1_count{zone=\"a\"} 0\n"));
+}
+
 TEST_F(PrometheusStatsFormatterTest, OutputWithFixedTagsSanitizedNameCollision) {
   Stats::CustomStatNamespacesImpl custom_namespaces;
 
@@ -750,7 +773,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputSortedByMetricName) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response,
-      StatsParams(), custom_namespaces);
+      StatsParams(), custom_namespaces, {});
   EXPECT_EQ(6UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_cluster_upstream_cx_connect_fail counter
@@ -936,7 +959,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithUsedOnly) {
   params.used_only_ = true;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-      custom_namespaces);
+      custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   const std::string expected_output = R"EOF(# TYPE envoy_cluster_test_1_upstream_rq_time histogram
@@ -983,7 +1006,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithHiddenGauge) {
     params.hidden_ = HiddenFlag::Exclude;
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     const std::string expected_output =
         R"EOF(# TYPE envoy_cluster_test_cluster_2_upstream_cx_total gauge
 envoy_cluster_test_cluster_2_upstream_cx_total{another_tag_name_3="another_tag_3-value"} 0
@@ -996,7 +1019,7 @@ envoy_cluster_test_cluster_2_upstream_cx_total{another_tag_name_3="another_tag_3
     params.hidden_ = HiddenFlag::ShowOnly;
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     const std::string expected_output =
         R"EOF(# TYPE envoy_cluster_test_cluster_2_upstream_cx_total gauge
 envoy_cluster_test_cluster_2_upstream_cx_total{another_tag_name_4="another_tag_4-value"} 0
@@ -1009,7 +1032,7 @@ envoy_cluster_test_cluster_2_upstream_cx_total{another_tag_name_4="another_tag_4
     params.hidden_ = HiddenFlag::Include;
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     const std::string expected_output =
         R"EOF(# TYPE envoy_cluster_test_cluster_2_upstream_cx_total gauge
 envoy_cluster_test_cluster_2_upstream_cx_total{another_tag_name_3="another_tag_3-value"} 0
@@ -1042,7 +1065,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithUsedOnlyHistogram) {
     Buffer::OwnedImpl response;
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     EXPECT_EQ(0UL, size);
   }
 
@@ -1053,7 +1076,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputWithUsedOnlyHistogram) {
     Buffer::OwnedImpl response;
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     EXPECT_EQ(1UL, size);
   }
 }
@@ -1092,7 +1115,7 @@ envoy_cluster_test_1_upstream_cx_total{a_tag_name="a.tag-value"} 0
               params.parse("/stats?filter=cluster.test_1.upstream_cx_total", response));
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     EXPECT_EQ(1UL, size);
     EXPECT_EQ(expected_output, response.toString());
   }
@@ -1104,7 +1127,7 @@ envoy_cluster_test_1_upstream_cx_total{a_tag_name="a.tag-value"} 0
               params.parse("/stats?filter=cluster.test_1.upstream_cx_total&safe", response));
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     EXPECT_EQ(1UL, size);
     EXPECT_EQ(expected_output, response.toString());
   }
@@ -1116,7 +1139,7 @@ envoy_cluster_test_1_upstream_cx_total{a_tag_name="a.tag-value"} 0
     ASSERT_EQ(Http::Code::OK, params.parse("/stats?filter=cluster.test_1.endpoint.*c1", response));
     const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusText(
         counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response, params,
-        custom_namespaces);
+        custom_namespaces, {});
     const std::string expected =
         R"EOF(# TYPE envoy_cluster_endpoint_c1 counter
 envoy_cluster_endpoint_c1{envoy_cluster_name="test_1",envoy_endpoint_address="127.0.0.1:80"} 11
@@ -1211,7 +1234,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithCountersAndGauges) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, StatsParams(), custom_namespaces);
+      response, StatsParams(), custom_namespaces, {});
   EXPECT_EQ(3UL, size);
 
   EXPECT_EQ("application/vnd.google.protobuf; "
@@ -1258,7 +1281,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithHistogram) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, StatsParams(), custom_namespaces);
+      response, StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -1318,7 +1341,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithHistogramPercent) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, StatsParams(), custom_namespaces);
+      response, StatsParams(), custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -1364,7 +1387,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithSummary) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces);
+      response, params, custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -1399,7 +1422,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithTextReadouts) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, StatsParams(), custom_namespaces);
+      response, StatsParams(), custom_namespaces, {});
   EXPECT_EQ(2UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -1440,7 +1463,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithMultipleTags) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, StatsParams(), custom_namespaces);
+      response, StatsParams(), custom_namespaces, {});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(1, families.size());
@@ -1592,7 +1615,7 @@ TEST_F(PrometheusStatsFormatterTest, ContentNegotiationProtobufAcceptHeader) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheus(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, request_headers,
-      response_headers, response, StatsParams(), custom_namespaces);
+      response_headers, response, StatsParams(), custom_namespaces, {});
 
   EXPECT_EQ("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; "
             "encoding=delimited",
@@ -1616,7 +1639,7 @@ TEST_F(PrometheusStatsFormatterTest, ContentNegotiationTextPlainAcceptHeader) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheus(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, request_headers,
-      response_headers, response, StatsParams(), custom_namespaces);
+      response_headers, response, StatsParams(), custom_namespaces, {});
 
   EXPECT_TRUE(response_headers.getContentTypeValue().empty());
 
@@ -1635,7 +1658,7 @@ TEST_F(PrometheusStatsFormatterTest, ContentNegotiationDefaultToText) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheus(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, request_headers,
-      response_headers, response, StatsParams(), custom_namespaces);
+      response_headers, response, StatsParams(), custom_namespaces, {});
 
   // Should default to text format
   std::string output = response.toString();
@@ -1657,7 +1680,7 @@ TEST_F(PrometheusStatsFormatterTest, QueryParamOverridesAcceptHeader) {
 
   PrometheusStatsFormatter::statsAsPrometheus(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, request_headers,
-      response_headers, response, params, custom_namespaces);
+      response_headers, response, params, custom_namespaces, {});
 
   // Query param should override Accept header - should use protobuf
   EXPECT_EQ("application/vnd.google.protobuf; "
@@ -1720,7 +1743,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithNativeHistogram) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces);
+      response, params, custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -1793,7 +1816,7 @@ TEST_F(PrometheusStatsFormatterTest, ProtobufOutputWithNativeHistogramEmptyBucke
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters_, gauges_, histograms_, textReadouts_, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces);
+      response, params, custom_namespaces, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -1917,7 +1940,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramUsesPrometheusBucketInd
     Buffer::OwnedImpl response;
     EXPECT_EQ(1, PrometheusStatsFormatter::statsAsPrometheusProtobuf(
                      {}, {}, {parent_histogram}, {}, endpoints_helper_->cm_, response_headers,
-                     response, params, custom_namespaces_));
+                     response, params, custom_namespaces_, {}));
 
     const auto families = parsePrometheusProtobuf(response.toString());
     ASSERT_EQ(1, families.size());
@@ -1961,7 +1984,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramWithOnlyZeros) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2013,7 +2036,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramWithZerosAndPositiveVal
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2064,7 +2087,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramWithBoundaryValues) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2135,7 +2158,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramWithWideRange) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2193,7 +2216,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramSchemaReduction) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2251,7 +2274,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramWithPercent) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2400,7 +2423,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramSparseDataAccuracy) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                                       endpoints_helper_->cm_, response_headers,
-                                                      response, params, custom_namespaces_);
+                                                      response, params, custom_namespaces_, {});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(1, families.size());
@@ -2478,7 +2501,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramDenseDataAccuracy) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                                       endpoints_helper_->cm_, response_headers,
-                                                      response, params, custom_namespaces_);
+                                                      response, params, custom_namespaces_, {});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(1, families.size());
@@ -2555,7 +2578,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramBucketIndexAccuracy) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                                       endpoints_helper_->cm_, response_headers,
-                                                      response, params, custom_namespaces_);
+                                                      response, params, custom_namespaces_, {});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(1, families.size());
@@ -2615,7 +2638,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramVerySparseData) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                                       endpoints_helper_->cm_, response_headers,
-                                                      response, params, custom_namespaces_);
+                                                      response, params, custom_namespaces_, {});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(1, families.size());
@@ -2685,7 +2708,7 @@ TEST_F(RealHistogramNativePrometheusTest, TraditionalHistogramWithPercent) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2757,7 +2780,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramCumulativeAccuracy) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                                       endpoints_helper_->cm_, response_headers,
-                                                      response, params, custom_namespaces_);
+                                                      response, params, custom_namespaces_, {});
 
   auto families = parsePrometheusProtobuf(response.toString());
   ASSERT_EQ(1, families.size());
@@ -2863,7 +2886,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramNormalDistribution) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -2965,7 +2988,7 @@ TEST_F(RealHistogramNativePrometheusTest, NativeHistogramSchemaFallback) {
   Buffer::OwnedImpl response;
   const uint64_t size = PrometheusStatsFormatter::statsAsPrometheusProtobuf(
       counters, gauges, histograms, text_readouts, endpoints_helper_->cm_, response_headers,
-      response, params, custom_namespaces_);
+      response, params, custom_namespaces_, {});
   EXPECT_EQ(1UL, size);
 
   auto families = parsePrometheusProtobuf(response.toString());
@@ -3220,7 +3243,7 @@ protected:
       Buffer::OwnedImpl response;
       ASSERT_EQ(1, PrometheusStatsFormatter::statsAsPrometheusProtobuf(
                        {}, {}, {parent_histogram}, {}, endpoints_helper_->cm_, response_headers,
-                       response, params, custom_namespaces_));
+                       response, params, custom_namespaces_, {}));
       const auto families = parsePrometheusProtobuf(response.toString());
       ASSERT_EQ(1, families.size());
       ASSERT_EQ(1, families[0].metric_size());
@@ -3306,7 +3329,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputUnordered) {
   Buffer::OwnedImpl sorted_response;
   PrometheusStatsFormatter::statsAsPrometheusText(counters_, gauges_, histograms_, textReadouts_,
                                                   endpoints_helper_->cm_, sorted_response,
-                                                  StatsParams(), custom_namespaces);
+                                                  StatsParams(), custom_namespaces, {});
 
   StatsParams params;
   Buffer::OwnedImpl parse_response;
@@ -3314,7 +3337,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputUnordered) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusText(counters_, gauges_, histograms_, textReadouts_,
                                                   endpoints_helper_->cm_, response, params,
-                                                  custom_namespaces);
+                                                  custom_namespaces, {});
 
   EXPECT_EQ(sortedLines(sorted_response.toString()), sortedLines(response.toString()));
 
@@ -3357,7 +3380,7 @@ TEST_F(PrometheusStatsFormatterTest, OutputSortedWhenGuardDisabled) {
   Buffer::OwnedImpl response;
   PrometheusStatsFormatter::statsAsPrometheusText(counters_, gauges_, histograms_, textReadouts_,
                                                   endpoints_helper_->cm_, response, params,
-                                                  custom_namespaces);
+                                                  custom_namespaces, {});
 
   EXPECT_EQ(R"EOF(# TYPE envoy_cluster_upstream_cx_connect_fail counter
 envoy_cluster_upstream_cx_connect_fail{cluster="aaa"} 0

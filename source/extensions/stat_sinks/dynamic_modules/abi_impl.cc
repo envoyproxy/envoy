@@ -15,6 +15,7 @@
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink_config.h"
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 
@@ -92,32 +93,35 @@ size_t cacheTags(DynamicModuleStatsSinkFlushContext& context, const Envoy::Stats
           return true;
         });
     if (!context.fixed_tags_.empty()) {
-      // The own tag names are only decoded when there are fixed tags to deduplicate against.
+      // The own tag names are only decoded when there are fixed tags to deduplicate against, and
+      // then only the first time each name is seen in the snapshot.
       const Envoy::Stats::SymbolTable& symbol_table = metric.constSymbolTable();
-      std::vector<std::string> own_names;
-      own_names.reserve(context.cached_tags_.size());
+      absl::InlinedVector<bool, 8> overridden(context.fixed_tags_.size(), false);
       for (const auto& tag : context.cached_tags_) {
-        own_names.push_back(symbol_table.toString(tag.first));
+        auto [it, inserted] = context.tag_name_to_fixed_index_.try_emplace(
+            tag.first, DynamicModuleStatsSinkFlushContext::kNoFixedTagMatch);
+        if (inserted) {
+          const std::string name = symbol_table.toString(tag.first);
+          for (size_t i = 0; i < context.fixed_tags_.size(); ++i) {
+            if (context.fixed_tags_[i].name_ == name) {
+              it->second = i;
+              break;
+            }
+          }
+        }
+        if (it->second != DynamicModuleStatsSinkFlushContext::kNoFixedTagMatch) {
+          overridden[it->second] = true;
+        }
       }
-      for (const Envoy::Stats::Tag& fixed_tag : context.fixed_tags_) {
-        if (std::find(own_names.begin(), own_names.end(), fixed_tag.name_) == own_names.end()) {
-          context.cached_fixed_tags_.push_back(&fixed_tag);
+      for (size_t i = 0; i < context.fixed_tags_.size(); ++i) {
+        if (!overridden[i]) {
+          context.cached_fixed_tags_.push_back(&context.fixed_tags_[i]);
         }
       }
     }
     context.cached_metric_ = &metric;
   }
   return context.cached_tags_.size() + context.cached_fixed_tags_.size();
-}
-
-// Copies a string into a module buffer with the same truncation contract as serializeToBuffer:
-// returns the full size and writes at most capacity bytes.
-size_t copyToBuffer(absl::string_view str, char* buffer, size_t capacity) {
-  const size_t copy_size = std::min(str.size(), capacity);
-  if (copy_size > 0) {
-    memcpy(buffer, str.data(), copy_size); // NOLINT(safe-memcpy)
-  }
-  return str.size();
 }
 
 // Reports the number of tags on the metric at index. Uses the flush context tag cache so a full
@@ -150,8 +154,8 @@ bool getTag(DynamicModuleStatsSinkFlushContext& context, const MetricRefs& metri
   const size_t num_fixed_tags = context.cached_fixed_tags_.size();
   if (tag_index < num_fixed_tags) {
     const Envoy::Stats::Tag& fixed_tag = *context.cached_fixed_tags_[tag_index];
-    *name_size = copyToBuffer(fixed_tag.name_, name_buffer, name_buffer_capacity);
-    *value_size = copyToBuffer(fixed_tag.value_, value_buffer, value_buffer_capacity);
+    copyToModuleBuffer(fixed_tag.name_, name_buffer, name_buffer_capacity, name_size);
+    copyToModuleBuffer(fixed_tag.value_, value_buffer, value_buffer_capacity, value_size);
     return true;
   }
   const Envoy::Stats::StatNameTag& tag = context.cached_tags_[tag_index - num_fixed_tags];

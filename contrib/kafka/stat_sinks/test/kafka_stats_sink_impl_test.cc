@@ -82,7 +82,7 @@ TEST_F(JsonFlusherTest, FlushCountersAndGauges) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   const auto& msg = messages[0];
@@ -100,7 +100,7 @@ TEST_F(JsonFlusherTest, FlushWithBatching) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 1);
+  auto messages = flusher_.flush(snapshot_, 1, {});
   ASSERT_EQ(2, messages.size());
 
   EXPECT_NE(messages[0].find("\"type\":\"counter\""), std::string::npos);
@@ -110,7 +110,7 @@ TEST_F(JsonFlusherTest, FlushWithBatching) {
 TEST_F(JsonFlusherTest, FlushEmptySnapshot) {
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
   EXPECT_EQ(messages[0], "{\"metrics\":[]}");
 }
@@ -124,7 +124,7 @@ TEST_F(JsonFlusherTest, AbsoluteCounterValues) {
   counters_.push_back({5, counter_});
   wireSnapshot();
 
-  auto messages = abs_flusher.flush(snapshot_, 0);
+  auto messages = abs_flusher.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
   EXPECT_NE(messages[0].find("\"value\":10"), std::string::npos);
   EXPECT_EQ(messages[0].find("\"delta\""), std::string::npos);
@@ -134,7 +134,7 @@ TEST_F(JsonFlusherTest, TagsEmitted) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   EXPECT_NE(messages[0].find("\"tags\":{"), std::string::npos);
@@ -165,7 +165,7 @@ TEST_F(JsonFlusherTest, TagsDisabled) {
   counters_.push_back({5, counter_});
   wireSnapshot();
 
-  auto messages = no_tags_flusher.flush(snapshot_, 0);
+  auto messages = no_tags_flusher.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
   EXPECT_EQ(messages[0].find("\"tags\""), std::string::npos);
   EXPECT_NE(messages[0].find("\"name\":\"test.counter.env.prod\""), std::string::npos);
@@ -175,7 +175,7 @@ TEST_F(JsonFlusherTest, FlushHistogram) {
   addHistogram();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   const auto& msg = messages[0];
@@ -207,7 +207,7 @@ TEST_F(ProtobufFlusherTest, FlushCountersAndGauges) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   auto msg = parseMessage(messages[0]);
@@ -238,7 +238,7 @@ TEST_F(ProtobufFlusherTest, AbsoluteCounterValues) {
   counters_.push_back({5, counter_});
   wireSnapshot();
 
-  auto messages = abs_flusher.flush(snapshot_, 0);
+  auto messages = abs_flusher.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   auto msg = parseMessage(messages[0]);
@@ -250,7 +250,7 @@ TEST_F(ProtobufFlusherTest, DeltaCounterValues) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   auto msg = parseMessage(messages[0]);
   EXPECT_EQ(5, msg.envoy_metrics(0).metric(0).counter().value());
 }
@@ -259,7 +259,7 @@ TEST_F(ProtobufFlusherTest, FlushWithBatching) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 1);
+  auto messages = flusher_.flush(snapshot_, 1, {});
   ASSERT_EQ(2, messages.size());
 
   auto msg0 = parseMessage(messages[0]);
@@ -274,7 +274,7 @@ TEST_F(ProtobufFlusherTest, FlushWithBatching) {
 TEST_F(ProtobufFlusherTest, FlushEmptySnapshot) {
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   auto msg = parseMessage(messages[0]);
@@ -285,7 +285,7 @@ TEST_F(ProtobufFlusherTest, LabelsEmitted) {
   setupCounterAndGauge();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   auto msg = parseMessage(messages[0]);
 
   const auto& counter_metric = msg.envoy_metrics(0).metric(0);
@@ -331,7 +331,7 @@ TEST_F(ProtobufFlusherTest, LabelsDisabled) {
   counters_.push_back({5, counter_});
   wireSnapshot();
 
-  auto messages = no_labels_flusher.flush(snapshot_, 0);
+  auto messages = no_labels_flusher.flush(snapshot_, 0, {});
   auto msg = parseMessage(messages[0]);
   ASSERT_EQ(1, msg.envoy_metrics_size());
   EXPECT_EQ("test.counter.env.prod", msg.envoy_metrics(0).name());
@@ -342,7 +342,7 @@ TEST_F(ProtobufFlusherTest, FlushHistogram) {
   addHistogram();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 0);
+  auto messages = flusher_.flush(snapshot_, 0, {});
   ASSERT_EQ(1, messages.size());
 
   auto msg = parseMessage(messages[0]);
@@ -361,7 +361,7 @@ TEST_F(ProtobufFlusherTest, FlushMixedMetricsWithBatching) {
   addHistogram();
   wireSnapshot();
 
-  auto messages = flusher_.flush(snapshot_, 2);
+  auto messages = flusher_.flush(snapshot_, 2, {});
   ASSERT_EQ(2, messages.size());
 
   auto msg0 = parseMessage(messages[0]);
@@ -441,6 +441,32 @@ TEST_F(KafkaStatsSinkTest, ProtobufFormatProducesToKafka) {
   KafkaMetricsFlusher flusher(true, true, SerializationFormat::Protobuf);
   KafkaStatsSink sink(std::move(mock_producer), "test-topic", 0, std::move(flusher));
   sink.flush(snapshot_, {});
+}
+
+TEST_F(KafkaStatsSinkTest, FlushWithFixedTags) {
+  setupCounterAndGauge();
+  wireSnapshot();
+
+  auto mock_producer = std::make_unique<NiceMock<NetworkFilters::Kafka::Mesh::MockKafkaProducer>>();
+  auto* producer_ptr = mock_producer.get();
+
+  std::string payload;
+  EXPECT_CALL(*producer_ptr, produce(std::string("test-topic"), _, _, _, _, _, _, _, _, _))
+      .WillOnce([&payload](const std::string, int32_t, int, void* data, size_t len, const void*,
+                           size_t, int64_t, RdKafka::Headers*, void*) {
+        payload.assign(static_cast<const char*>(data), len);
+        return RdKafka::ERR_NO_ERROR;
+      });
+  EXPECT_CALL(*producer_ptr, poll(0));
+
+  KafkaStatsSink sink(std::move(mock_producer), "test-topic", 0, KafkaMetricsFlusher(true, true));
+  const Stats::TagVector fixed_tags{{"env", "fixed"}, {"zone", "a"}};
+  sink.flush(snapshot_, fixed_tags);
+
+  // The own env tag wins over the fixed one.
+  EXPECT_NE(payload.find("\"env\":\"prod\""), std::string::npos);
+  EXPECT_EQ(payload.find("\"env\":\"fixed\""), std::string::npos);
+  EXPECT_NE(payload.find("\"zone\":\"a\""), std::string::npos);
 }
 
 } // namespace

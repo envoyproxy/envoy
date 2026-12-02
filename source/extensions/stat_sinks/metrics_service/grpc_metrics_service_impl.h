@@ -107,7 +107,7 @@ public:
 
   // The fixed_tags are added as labels to every metric, unless the metric has its own tag with
   // the same name.
-  MetricsPtr flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags = {}) const;
+  MetricsPtr flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan fixed_tags) const;
 
 private:
   void flushCounter(io::prometheus::client::MetricFamily& metrics_family,
