@@ -4531,6 +4531,115 @@ TEST_F(StaticClusterImplTest, CustomUpstreamLocalAddressSelector) {
                              .address_->asString());
 }
 
+// Records what createLocalAddressSelectorWithConfig() receives.
+class ConfigRecordingLocalAddressSelectorFactory : public UpstreamLocalAddressSelectorFactory {
+public:
+  absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr> createLocalAddressSelectorWithConfig(
+      const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context,
+      Stats::Scope& stats_scope, std::vector<UpstreamLocalAddress> upstream_local_addresses,
+      absl::string_view cluster_name, bool uses_bootstrap_bind_config) const override {
+    config_value_ = dynamic_cast<const Protobuf::StringValue&>(config).value();
+    context_ = &context;
+    stats_scope_ = &stats_scope;
+    cluster_name_ = std::string(cluster_name);
+    uses_bootstrap_bind_config_ = uses_bootstrap_bind_config;
+    return TestUpstreamLocalAddressSelectorFactory().createLocalAddressSelector(
+        std::move(upstream_local_addresses), cluster_name_);
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::StringValue>();
+  }
+
+  std::string name() const override { return "test.config.recording.local.address.selector"; }
+
+  mutable std::string config_value_;
+  mutable Server::Configuration::ServerFactoryContext* context_{};
+  mutable Stats::Scope* stats_scope_{};
+  mutable std::string cluster_name_;
+  mutable std::optional<bool> uses_bootstrap_bind_config_;
+};
+
+void setRecordingLocalAddressSelector(envoy::config::core::v3::BindConfig& bind_config) {
+  bind_config.mutable_source_address()->set_address("1.2.3.5");
+  auto* selector_config = bind_config.mutable_local_address_selector();
+  selector_config->set_name("test.config.recording.local.address.selector");
+  Protobuf::StringValue value;
+  value.set_value("selector-config");
+  std::ignore = selector_config->mutable_typed_config()->PackFrom(value);
+}
+
+// A selector factory that overrides createLocalAddressSelectorWithConfig() gets its unpacked
+// typed_config, the server context, the cluster's stats scope, and the cluster name.
+TEST_F(StaticClusterImplTest, LocalAddressSelectorReceivesConfig) {
+  ConfigRecordingLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  setRecordingLocalAddressSelector(*config.mutable_upstream_bind_config());
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+
+  EXPECT_EQ("selector-config", factory.config_value_);
+  EXPECT_EQ(&server_context_, factory.context_);
+  EXPECT_EQ(&cluster->info()->statsScope(), factory.stats_scope_);
+  EXPECT_EQ("staticcluster", factory.cluster_name_);
+  EXPECT_EQ(false, factory.uses_bootstrap_bind_config_);
+  Network::Address::InstanceConstSharedPtr remote_address =
+      std::make_shared<Network::Address::Ipv4Instance>("3.4.5.6", 80, nullptr);
+  EXPECT_EQ("1.2.3.5:0", cluster->info()
+                             ->getUpstreamLocalAddressSelector()
+                             ->getUpstreamLocalAddress(remote_address, nullptr, {})
+                             .address_->asString());
+}
+
+// A cluster without its own bind config gets a selector from the bootstrap's bind config, which
+// still receives the name of the cluster.
+TEST_F(StaticClusterImplTest, BootstrapLocalAddressSelectorReceivesClusterName) {
+  ConfigRecordingLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  setRecordingLocalAddressSelector(server_context_.cluster_manager_.mutableBindConfig());
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  std::shared_ptr<StaticClusterImpl> cluster = createCluster(config, factory_context);
+
+  EXPECT_EQ("selector-config", factory.config_value_);
+  EXPECT_EQ("staticcluster", factory.cluster_name_);
+  EXPECT_EQ(true, factory.uses_bootstrap_bind_config_);
+}
+
+// A factory that overrides neither creation method fails the cluster instead of crashing.
+TEST_F(StaticClusterImplTest, LocalAddressSelectorWithoutCreateMethodIsRejected) {
+  class NoCreateLocalAddressSelectorFactory : public UpstreamLocalAddressSelectorFactory {
+  public:
+    ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+      return std::make_unique<Protobuf::StringValue>();
+    }
+    std::string name() const override { return "test.no.create.local.address.selector"; }
+  };
+  NoCreateLocalAddressSelectorFactory factory;
+  Registry::InjectFactory<UpstreamLocalAddressSelectorFactory> registration(factory);
+  envoy::config::cluster::v3::Cluster config;
+  config.set_name("staticcluster");
+  config.mutable_connect_timeout();
+  auto* selector_config = config.mutable_upstream_bind_config()->mutable_local_address_selector();
+  selector_config->set_name("test.no.create.local.address.selector");
+  std::ignore = selector_config->mutable_typed_config()->PackFrom(Protobuf::StringValue());
+
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+  EXPECT_THAT_THROWS_MESSAGE(
+      createCluster(config, factory_context), EnvoyException,
+      testing::HasSubstr("must override createLocalAddressSelectorWithConfig()"));
+}
+
 TEST_F(StaticClusterImplTest, HappyEyeballsConfig) {
   const std::string yaml = R"EOF(
     name: name
@@ -5229,6 +5338,83 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, SameHostMovedToLowerPriorityIsNo
 
   // Removing the host from the priority it now owns clears the entry.
   updateHosts(0, {}, {}, {host});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+}
+
+// Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
+class UpdateHostsInOrderBatch : public PrioritySet::BatchUpdateCb {
+public:
+  struct PriorityUpdate {
+    uint32_t priority;
+    HostVector hosts;
+    HostVector hosts_added;
+    HostVector hosts_removed;
+  };
+
+  UpdateHostsInOrderBatch(std::vector<PriorityUpdate> updates,
+                          HostsPerLocalitySharedPtr hosts_per_locality)
+      : updates_(std::move(updates)), hosts_per_locality_(std::move(hosts_per_locality)) {}
+
+  // PrioritySet::BatchUpdateCb
+  void batchUpdate(PrioritySet::HostUpdateCb& cb) override {
+    for (const PriorityUpdate& update : updates_) {
+      auto hosts = std::make_shared<const HostVector>(update.hosts);
+      cb.updateHosts(update.priority,
+                     updateHostsParams(hosts, hosts_per_locality_,
+                                       std::make_shared<const HealthyHostVector>(*hosts),
+                                       hosts_per_locality_),
+                     {}, update.hosts_added, update.hosts_removed, std::nullopt, std::nullopt);
+    }
+  }
+
+private:
+  const std::vector<PriorityUpdate> updates_;
+  const HostsPerLocalitySharedPtr hosts_per_locality_;
+};
+
+// Replacing a host with a new host instance at the same address in another priority during a batch
+// update preserves the new host regardless of priority update order.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest,
+       ReplacedHostMovedAcrossPrioritiesInBatchIsNotEvicted) {
+  HostSharedPtr old_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  updateHosts(1, {old_p1}, {old_p1}, {});
+  EXPECT_EQ(old_p1, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Move 127.0.0.1:80 from priority 1 to priority 0 with a new Host instance, updating priority 0
+  // before priority 1.
+  HostSharedPtr new_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  UpdateHostsInOrderBatch move_to_p0({{0, {new_p0}, {new_p0}, {}}, {1, {}, {}, {old_p1}}},
+                                     hosts_per_locality_);
+  priority_set_.batchHostUpdate(move_to_p0);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(new_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Move 127.0.0.1:80 back from priority 0 to priority 1 with a new Host instance, updating
+  // priority 1 before priority 0 (as when healthy priorities update first).
+  HostSharedPtr new_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  UpdateHostsInOrderBatch move_to_p1({{1, {new_p1}, {new_p1}, {}}, {0, {}, {}, {new_p0}}},
+                                     hosts_per_locality_);
+  priority_set_.batchHostUpdate(move_to_p1);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(new_p1, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+}
+
+// A host added during a batch update at an address owned by a host of another priority that is not
+// removed in the same batch is not deferred beyond the batch: a later removal of the owning host
+// outside of a batch update erases the address, as without batch updates (see
+// FirstHostWinsAndRemovalIsPriorityGuarded).
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, HostAddedAtOwnedAddressInBatchIsNotDeferred) {
+  HostSharedPtr host_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  updateHosts(0, {host_p0}, {host_p0}, {});
+
+  // Add a new Host instance at the same address to priority 1, while priority 0 keeps its host.
+  HostSharedPtr host_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  UpdateHostsInOrderBatch add_to_p1({{1, {host_p1}, {host_p1}, {}}}, hosts_per_locality_);
+  priority_set_.batchHostUpdate(add_to_p1);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  updateHosts(0, {}, {}, {host_p0});
   EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
 }
 

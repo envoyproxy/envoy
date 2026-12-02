@@ -369,6 +369,34 @@ TEST_P(XdsFailoverAdsIntegrationTest, StartupPrimaryNotResponding) {
   validateAllXdsResponsesAndDataplaneRequest(failover_xds_stream_.get());
 }
 
+// Validates that Envoy can be shut down while a stream to the primary is open, after a failure
+// of the primary and before the primary responded. The stream is closed as the server shuts
+// down, which is the second consecutive failure of the primary, and at that point a stream to
+// the failover cannot be established.
+TEST_P(XdsFailoverAdsIntegrationTest, ShutdownWithPrimaryStreamAfterPrimaryFailure) {
+  // With EnvoyGrpc a stream is established using the thread local cluster, which is being
+  // destroyed when the stream is closed.
+  SKIP_IF_GRPC_CLIENT(Grpc::ClientType::GoogleGrpc);
+  initialize();
+
+  // Expect a connection to the primary. Reject the connection immediately.
+  primaryConnectionFailure();
+  ASSERT_TRUE(xds_connection_->waitForDisconnect());
+
+  // The CDS request fails when the primary disconnects. After that fetch the config
+  // dump to ensure that the retry timer kicks in.
+  waitForPrimaryXdsRetryTimer();
+
+  // Expect another connection attempt to the primary. The stream is not responded to.
+  createXdsConnection();
+  ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
+
+  // Shut the server down with the stream open.
+  test_server_.reset();
+  ASSERT_TRUE(xds_connection_->waitForDisconnect());
+  xds_connection_.reset();
+}
+
 // Validates that when there's a failover defined, and the primary returns a
 // gRPC failure, then Envoy will use the failover, and will receive a valid config.
 TEST_P(XdsFailoverAdsIntegrationTest, StartupPrimaryGrpcFailure) {
