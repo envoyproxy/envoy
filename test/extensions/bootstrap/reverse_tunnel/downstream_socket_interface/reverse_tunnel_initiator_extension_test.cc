@@ -1465,7 +1465,6 @@ public:
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
     return std::make_unique<envoy::config::core::v3::KeepaliveSettings>();
   }
-  std::string category() const override { return "envoy.reverse_tunnel.initiator_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.initiator_handshake.test"; }
 
   absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
@@ -1520,6 +1519,48 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeSelectsFactory) {
   EXPECT_EQ(12345, custom_extension->handshakeTimeoutMs());
 }
 
+// A custom handshake factory that returns no configurator is rejected at load.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeNullConfiguratorThrows) {
+  TestInitiatorHandshakeConfiguratorFactory test_factory;
+  test_factory.configurator_ = nullptr;
+  Registry::InjectFactory<InitiatorHandshakeConfiguratorFactory> injection(test_factory);
+
+  auto custom_config = config_;
+  auto* custom = custom_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.initiator_handshake.test");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  EXPECT_THROW_WITH_MESSAGE(
+      std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+      EnvoyException, "reverse_tunnel: the custom initiator handshake returned no configurator");
+}
+
+// A custom handshake timeout outside the range http_handshake allows is rejected at load.
+TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeTimeoutOutOfRangeThrows) {
+  for (const auto timeout : {std::chrono::milliseconds{0}, std::chrono::milliseconds{-1},
+                             std::chrono::milliseconds{300001}}) {
+    TestInitiatorHandshakeConfiguratorFactory test_factory;
+    test_factory.configurator_ = std::make_shared<TestInitiatorHandshakeConfigurator>(timeout);
+    Registry::InjectFactory<InitiatorHandshakeConfiguratorFactory> injection(test_factory);
+
+    auto custom_config = config_;
+    auto* custom = custom_config.mutable_custom_handshake();
+    custom->set_name("envoy.reverse_tunnel.initiator_handshake.test");
+    envoy::config::core::v3::KeepaliveSettings keepalive;
+    keepalive.mutable_timeout()->set_seconds(1);
+    std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+    EXPECT_THROW_WITH_MESSAGE(
+        std::ignore = std::make_unique<ReverseTunnelInitiatorExtension>(context_, custom_config),
+        EnvoyException,
+        fmt::format("reverse_tunnel: the custom initiator handshake timeout must be in "
+                    "(0s, 300s], got {}ms",
+                    timeout.count()));
+  }
+}
+
 // The built-in HTTP/1 handshake selected through custom_handshake takes its framing from its
 // typed config.
 TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigFraming) {
@@ -1530,6 +1571,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigFrami
       DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig http_config;
   http_config.set_request_path("/explicit");
   http_config.set_use_http_upgrade(true);
+  http_config.mutable_handshake_timeout()->set_seconds(25);
   auto* header = http_config.add_additional_headers()->mutable_header();
   header->set_key("x-explicit");
   header->set_value("value");
@@ -1543,6 +1585,7 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, CustomHandshakeHttp1TypedConfigFrami
   EXPECT_TRUE(http1->framingForTest().use_http_upgrade);
   ASSERT_EQ(http1->framingForTest().additional_headers.size(), 1);
   EXPECT_EQ(http1->framingForTest().additional_headers[0].header().key(), "x-explicit");
+  EXPECT_EQ(25000, extension->handshakeTimeoutMs());
 }
 
 // Formatted headers are only built for http_handshake, so the HTTP/1 typed config rejects them.

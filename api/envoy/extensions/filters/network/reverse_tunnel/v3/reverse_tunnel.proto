@@ -212,8 +212,8 @@ message ReverseTunnel {
   // handshake configured by the top-level ``request_path``, ``request_method``, and
   // ``use_http_upgrade`` fields. The extension receives ``typed_config`` and owns the handshake
   // framing; setting this field together with any of those top-level fields is rejected. The
-  // filter's identifier validation, cluster-name enforcement, JWT authentication, and connection
-  // limits still apply.
+  // filter's identifier validation, cluster-name enforcement, JWT authentication, connection
+  // limits, and ``handshake_timeout`` still apply.
   // [#extension-category: envoy.reverse_tunnel.responder_handshake]
   config.core.v3.TypedExtensionConfig custom_handshake = 12;
 }

@@ -57,7 +57,7 @@ typed_config:
 )EOF");
 
     if (use_custom_handshake_) {
-      config_helper_.addBootstrapExtension(R"EOF(
+      config_helper_.addBootstrapExtension(fmt::format(R"EOF(
 name: envoy.bootstrap.reverse_tunnel.downstream_socket_interface
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface
@@ -66,7 +66,9 @@ typed_config:
     name: envoy.reverse_tunnel.initiator_handshake.http1
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface.HttpHandshakeConfig
-)EOF");
+      request_path: "{}"
+)EOF",
+                                                       downstream_handshake_request_path_));
     } else {
       config_helper_.addBootstrapExtension(fmt::format(R"EOF(
 name: envoy.bootstrap.reverse_tunnel.downstream_socket_interface
@@ -571,8 +573,9 @@ void ReverseTunnelFilterIntegrationTest::runEndToEndReverseConnectionHandshakeSc
     if (use_custom_handshake_) {
       auto* custom = rt_config.mutable_custom_handshake();
       custom->set_name("envoy.reverse_tunnel.responder_handshake.http1");
-      std::ignore = custom->mutable_typed_config()->PackFrom(
-          envoy::extensions::filters::network::reverse_tunnel::v3::HttpHandshakeConfig());
+      envoy::extensions::filters::network::reverse_tunnel::v3::HttpHandshakeConfig http_config;
+      http_config.set_request_path(upstream_request_path_);
+      std::ignore = custom->mutable_typed_config()->PackFrom(http_config);
     } else {
       rt_config.set_request_path(upstream_request_path_);
       rt_config.set_request_method(envoy::config::core::v3::GET);
@@ -855,11 +858,13 @@ TEST_P(ReverseTunnelFilterIntegrationTest, EndToEndReverseConnectionHandshakeCus
   runEndToEndReverseConnectionHandshakeScenario();
 }
 
-// Both ends select the built-in HTTP/1 handshake through the custom_handshake extension path,
-// proving the factory lookup and configurator construction work end to end.
+// Both ends select the built-in HTTP/1 handshake through the custom_handshake extension path with
+// the same non-default request path, so the handshake fails if either end ignores its typed config.
 TEST_P(ReverseTunnelFilterIntegrationTest, EndToEndReverseConnectionHandshakeCustomHandshake) {
   DISABLE_IF_ADMIN_DISABLED;
   use_custom_handshake_ = true;
+  downstream_handshake_request_path_ = "/custom/reverse";
+  upstream_request_path_ = downstream_handshake_request_path_;
   runEndToEndReverseConnectionHandshakeScenario();
 }
 

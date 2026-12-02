@@ -167,7 +167,6 @@ public:
         envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
             DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig>();
   }
-  std::string category() const override { return "envoy.reverse_tunnel.initiator_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.initiator_handshake.http1"; }
 
   absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>

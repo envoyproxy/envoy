@@ -126,7 +126,22 @@ ReverseTunnelInitiatorExtension::createCustomHandshakeConfigurator(
       config.custom_handshake());
   auto typed_config = Config::Utility::translateAnyToFactoryConfig(
       config.custom_handshake().typed_config(), context_.messageValidationVisitor(), factory);
-  return factory.createConfigurator(*typed_config, context_);
+  auto configurator = factory.createConfigurator(*typed_config, context_);
+  if (!configurator.ok()) {
+    return configurator.status();
+  }
+  if (configurator.value() == nullptr) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: the custom initiator handshake returned no configurator");
+  }
+  // Same range as http_handshake.handshake_timeout.
+  const std::chrono::milliseconds timeout = configurator.value()->handshakeTimeout();
+  if (timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::seconds(300)) {
+    return absl::InvalidArgumentError(fmt::format(
+        "reverse_tunnel: the custom initiator handshake timeout must be in (0s, 300s], got {}ms",
+        timeout.count()));
+  }
+  return configurator;
 }
 
 void ReverseTunnelInitiatorExtension::emitAccessLog(

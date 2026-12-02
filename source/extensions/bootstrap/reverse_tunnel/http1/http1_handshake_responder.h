@@ -131,7 +131,6 @@ public:
     return std::make_unique<
         envoy::extensions::filters::network::reverse_tunnel::v3::HttpHandshakeConfig>();
   }
-  std::string category() const override { return "envoy.reverse_tunnel.responder_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.responder_handshake.http1"; }
 
   absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>

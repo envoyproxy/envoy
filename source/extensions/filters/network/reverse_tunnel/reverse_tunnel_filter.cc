@@ -149,9 +149,12 @@ absl::StatusOr<std::shared_ptr<ReverseTunnelFilterConfig>> ReverseTunnelFilterCo
     if (!custom_configurator.ok()) {
       return custom_configurator.status();
     }
+    if (custom_configurator.value() == nullptr) {
+      return absl::InvalidArgumentError(
+          "reverse_tunnel: the custom responder handshake returned no configurator");
+    }
     handshake_configurator = std::move(custom_configurator.value());
-  }
-  if (handshake_configurator == nullptr) {
+  } else {
     handshake_configurator =
         std::make_shared<Bootstrap::ReverseConnection::Http1HandshakeResponderConfigurator>(
             Bootstrap::ReverseConnection::makeHandshakeRequestSpec(

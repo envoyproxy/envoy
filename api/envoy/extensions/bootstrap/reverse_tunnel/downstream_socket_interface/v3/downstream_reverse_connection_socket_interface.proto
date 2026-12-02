@@ -44,7 +44,8 @@ message DownstreamReverseConnectionSocketInterface {
 
     // Formatter extensions usable in ``additional_headers`` substitution. See the formatter
     // extensions documentation for details. When set, ``additional_headers`` values are evaluated
-    // as substitution format strings; when empty, the values are sent literally.
+    // as substitution format strings; when empty, the values are sent literally. Rejected when
+    // this message is the ``typed_config`` of ``custom_handshake``.
     // [#extension-category: envoy.formatter]
     repeated config.core.v3.TypedExtensionConfig formatters = 4;
 

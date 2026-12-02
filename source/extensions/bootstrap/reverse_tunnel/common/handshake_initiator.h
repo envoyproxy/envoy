@@ -227,7 +227,7 @@ class InitiatorHandshakeConfigurator {
 public:
   virtual ~InitiatorHandshakeConfigurator() = default;
 
-  // Never returns null.
+  // Never returns null. Runs concurrently on every worker.
   virtual std::unique_ptr<InitiatorHandshake>
   createHandshake(InitiatorHandshakeCallbacks& callbacks) const = 0;
 
@@ -250,8 +250,11 @@ class InitiatorHandshakeConfiguratorFactory : public Config::TypedFactory {
 public:
   ~InitiatorHandshakeConfiguratorFactory() override = default;
 
-  // Creates a configurator from the extension's typed config. Called once per socket interface
-  // config, on the main thread, at configuration load.
+  std::string category() const override { return "envoy.reverse_tunnel.initiator_handshake"; }
+
+  // Creates a configurator from the extension's typed config. Called once, on the main thread, in
+  // the bootstrap extension's constructor: before the cluster manager exists and before workers
+  // register with thread-local storage. An OK result must not be null.
   virtual absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::ServerFactoryContext& context) PURE;

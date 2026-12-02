@@ -536,7 +536,6 @@ public:
   ProtobufTypes::MessagePtr createEmptyConfigProto() override {
     return std::make_unique<envoy::config::core::v3::KeepaliveSettings>();
   }
-  std::string category() const override { return "envoy.reverse_tunnel.responder_handshake"; }
   std::string name() const override { return "envoy.reverse_tunnel.responder_handshake.test"; }
 
   absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>
@@ -579,22 +578,49 @@ request_method: POST
   EXPECT_FALSE(http1->specForTest().use_http_upgrade);
 }
 
+// custom_handshake is rejected together with any of the top-level HTTP/1 framing fields.
 TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeWithLegacyFramingFieldsRejected) {
-  ReverseTunnelProto proto_config;
-  proto_config.set_request_path("/legacy");
-  proto_config.mutable_custom_handshake()->set_name(
-      "envoy.reverse_tunnel.responder_handshake.test");
+  const std::vector<std::function<void(ReverseTunnelProto&)>> set_framing_field = {
+      [](ReverseTunnelProto& config) { config.set_request_path("/legacy"); },
+      [](ReverseTunnelProto& config) { config.set_request_method(envoy::config::core::v3::POST); },
+      [](ReverseTunnelProto& config) { config.set_use_http_upgrade(true); },
+  };
+  for (const auto& set_field : set_framing_field) {
+    ReverseTunnelProto proto_config;
+    set_field(proto_config);
+    proto_config.mutable_custom_handshake()->set_name(
+        "envoy.reverse_tunnel.responder_handshake.test");
 
-  NiceMock<Server::Configuration::MockFactoryContext> context;
-  auto result = ReverseTunnelFilterConfig::create(proto_config, context);
-  ASSERT_THAT(result,
-              HasStatusMessage(testing::HasSubstr("custom_handshake cannot be set together with")));
+    NiceMock<Server::Configuration::MockFactoryContext> context;
+    auto result = ReverseTunnelFilterConfig::create(proto_config, context);
+    EXPECT_THAT(result, HasStatusMessage(
+                            testing::HasSubstr("custom_handshake cannot be set together with")));
+  }
 }
 
-// A custom_handshake extension selects its factory by type URL and the factory's configurator is
-// installed on the filter config.
+// A custom_handshake extension selects its factory by type URL, not by name, and the factory's
+// configurator is installed on the filter config.
 TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeSelectsFactory) {
   TestResponderHandshakeConfiguratorFactory test_factory;
+  Registry::InjectFactory<ResponderHandshakeConfiguratorFactory> injection(test_factory);
+
+  ReverseTunnelProto proto_config;
+  auto* custom = proto_config.mutable_custom_handshake();
+  custom->set_name("unregistered_name");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto config = ReverseTunnelFilterConfig::create(proto_config, context);
+  ASSERT_OK(config);
+  EXPECT_EQ(test_factory.configurator_.get(), &config.value()->handshakeConfigurator());
+}
+
+// A factory that returns no configurator fails the filter config.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeNullConfiguratorRejected) {
+  TestResponderHandshakeConfiguratorFactory test_factory;
+  test_factory.configurator_ = nullptr;
   Registry::InjectFactory<ResponderHandshakeConfiguratorFactory> injection(test_factory);
 
   ReverseTunnelProto proto_config;
@@ -605,9 +631,8 @@ TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeSelectsFactory) {
   std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
 
   NiceMock<Server::Configuration::MockFactoryContext> context;
-  auto config = ReverseTunnelFilterConfig::create(proto_config, context);
-  ASSERT_OK(config);
-  EXPECT_EQ(test_factory.configurator_.get(), &config.value()->handshakeConfigurator());
+  auto result = ReverseTunnelFilterConfig::create(proto_config, context);
+  EXPECT_THAT(result, HasStatusMessage(testing::HasSubstr("returned no configurator")));
 }
 
 // An error from the factory's createConfigurator() fails the filter config.

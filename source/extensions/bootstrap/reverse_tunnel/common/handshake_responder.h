@@ -109,7 +109,7 @@ class ResponderHandshakeConfigurator {
 public:
   virtual ~ResponderHandshakeConfigurator() = default;
 
-  // Never returns null.
+  // Never returns null. Runs concurrently on every worker.
   virtual ResponderHandshakePtr createHandshake(ResponderHandshakeCallbacks& callbacks) const = 0;
 };
 
@@ -125,8 +125,10 @@ class ResponderHandshakeConfiguratorFactory : public Config::TypedFactory {
 public:
   ~ResponderHandshakeConfiguratorFactory() override = default;
 
+  std::string category() const override { return "envoy.reverse_tunnel.responder_handshake"; }
+
   // Creates a configurator from the extension's typed config. Called once per filter config, on
-  // the main thread, at configuration load.
+  // the main thread, at configuration load. An OK result must not be null.
   virtual absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>
   createConfigurator(const Protobuf::Message& config,
                      Server::Configuration::FactoryContext& context) PURE;
