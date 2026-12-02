@@ -236,7 +236,7 @@ TEST_F(PayloadReaderTest, SingleFlightSemaphoreSerializesReadsAcrossMidReadCance
   auto state = std::make_shared<ControlledReadExternalBuffer::SharedState>();
   state->payload = "0123456789";
   auto ext = std::make_shared<ControlledReadExternalBuffer>(state);
-  PayloadReaderSharedPtr reader = PayloadReader::fromExternalBuffer(std::move(ext), 10);
+  PayloadReaderSharedPtr reader = PayloadReader::fromExternalBuffer(std::move(ext));
 
   absl::StatusOr<Buffer::InstancePtr> res1 = absl::UnknownError("pending1");
   auto handle1 = Coroutine::launch(
@@ -294,7 +294,7 @@ TEST_F(PayloadReaderTest, ExternalReadFailureMarksReaderFailedAndFailsSubsequent
   auto state = std::make_shared<ControlledReadExternalBuffer::SharedState>();
   state->payload = "0123456789";
   auto ext = std::make_shared<ControlledReadExternalBuffer>(state);
-  PayloadReaderSharedPtr reader = PayloadReader::fromExternalBuffer(std::move(ext), 10);
+  PayloadReaderSharedPtr reader = PayloadReader::fromExternalBuffer(std::move(ext));
   EXPECT_FALSE(reader->hasFailed());
 
   absl::StatusOr<Buffer::InstancePtr> res1 = absl::UnknownError("pending1");
@@ -349,7 +349,7 @@ TEST_F(PayloadReaderTest, CancelMidReadAndDropLastRefDestroysExternalBufferImmed
 
   auto ext = std::make_shared<PendingCallbackExternalBuffer>();
   std::weak_ptr<ExternalBuffer> weak_ext = ext;
-  PayloadReaderSharedPtr reader = PayloadReader::fromExternalBuffer(std::move(ext), 10);
+  PayloadReaderSharedPtr reader = PayloadReader::fromExternalBuffer(std::move(ext));
   std::weak_ptr<PayloadReader> weak_reader = reader;
 
   absl::StatusOr<Buffer::InstancePtr> res = absl::UnknownError("pending");
@@ -411,7 +411,7 @@ TEST_F(PayloadReaderTest, InvalidExternalChunksFailAndPoisonReader) {
 
   for (Mode mode : {Mode::Null, Mode::Empty, Mode::Short, Mode::Oversized}) {
     PayloadReaderSharedPtr reader =
-        PayloadReader::fromExternalBuffer(std::make_shared<InvalidChunkExternalBuffer>(mode), 4);
+        PayloadReader::fromExternalBuffer(std::make_shared<InvalidChunkExternalBuffer>(mode));
     absl::StatusOr<Buffer::InstancePtr> chunk_or = absl::UnknownError("pending");
     auto handle = Coroutine::launch(
         reader->readChunk(0, 4), executor_,
@@ -420,6 +420,46 @@ TEST_F(PayloadReaderTest, InvalidExternalChunksFailAndPoisonReader) {
     drain();
 
     EXPECT_THAT(chunk_or.status(), HasStatusCode(absl::StatusCode::kDataLoss));
+    EXPECT_TRUE(reader->hasFailed());
+    EXPECT_FALSE(reader->allBytesReadable());
+  }
+}
+
+TEST_F(PayloadReaderTest, CompleteExternalHandoffWithMismatchedOrNullBufferFailsWaiters) {
+  // 1) Length mismatch between pending expectation and handed-off ExternalBuffer.
+  {
+    PayloadReaderSharedPtr reader = PayloadReader::createPendingExternal(10);
+    absl::StatusOr<Buffer::InstancePtr> wait_res = absl::UnknownError("pending");
+    auto handle = Coroutine::launch(
+        reader->readChunk(0, 5), executor_,
+        [&wait_res](absl::StatusOr<Buffer::InstancePtr> res) { wait_res = std::move(res); },
+        Coroutine::StartMode::Inline);
+
+    InMemoryExternalBufferFactory factory;
+    std::shared_ptr<ExternalBuffer> ext = factory.createBuffer(*dispatcher_);
+    ext->write(std::make_unique<Buffer::OwnedImpl>("short"), /*end_stream=*/true,
+               [](ExternalBufferStatus) {});
+    drain();
+
+    reader->completeExternalHandoff(std::move(ext));
+    drain();
+    EXPECT_THAT(wait_res.status(), HasStatusCode(absl::StatusCode::kDataLoss));
+    EXPECT_TRUE(reader->hasFailed());
+    EXPECT_FALSE(reader->allBytesReadable());
+  }
+
+  // 2) Null ExternalBuffer handed off.
+  {
+    PayloadReaderSharedPtr reader = PayloadReader::createPendingExternal(10);
+    absl::StatusOr<Buffer::InstancePtr> wait_res = absl::UnknownError("pending");
+    auto handle = Coroutine::launch(
+        reader->readChunk(0, 5), executor_,
+        [&wait_res](absl::StatusOr<Buffer::InstancePtr> res) { wait_res = std::move(res); },
+        Coroutine::StartMode::Inline);
+
+    reader->completeExternalHandoff(nullptr);
+    drain();
+    EXPECT_THAT(wait_res.status(), HasStatusCode(absl::StatusCode::kDataLoss));
     EXPECT_TRUE(reader->hasFailed());
     EXPECT_FALSE(reader->allBytesReadable());
   }

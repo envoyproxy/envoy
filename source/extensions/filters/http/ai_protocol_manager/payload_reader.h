@@ -25,9 +25,8 @@ public:
   // Adopts `data` (draining it) into an immediately readable in-memory PayloadReader.
   static std::shared_ptr<PayloadReader> fromInMemory(Buffer::Instance& data);
 
-  // Wraps an already-flushed `buffer` of `length` bytes in an immediately readable PayloadReader.
-  static std::shared_ptr<PayloadReader> fromExternalBuffer(std::shared_ptr<ExternalBuffer> buffer,
-                                                           uint64_t length);
+  // Wraps an already-flushed `buffer` in an immediately readable PayloadReader.
+  static std::shared_ptr<PayloadReader> fromExternalBuffer(std::shared_ptr<ExternalBuffer> buffer);
 
   // Creates a PayloadReader of `length` bytes whose ExternalBuffer flush is still in flight.
   static std::shared_ptr<PayloadReader> createPendingExternal(uint64_t length);
@@ -59,7 +58,8 @@ public:
   // ExternalBuffer::read() until the underlying callback returns.
   Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> readChunk(uint64_t offset, uint64_t length);
 
-  // Handoff hooks invoked once a pending ExternalBuffer flush finishes.
+  // Handoff hooks invoked once a pending ExternalBuffer flush finishes. If `buffer` is null or its
+  // length disagrees with the expected payload length, completeExternalHandoff() fails the handoff.
   void completeExternalHandoff(std::shared_ptr<ExternalBuffer> buffer);
   void failExternalHandoff();
 

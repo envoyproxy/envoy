@@ -50,7 +50,7 @@ protected:
     ext->write(std::make_unique<Buffer::OwnedImpl>(bytes), /*end_stream=*/true,
                [](ExternalBufferStatus) {});
     drain();
-    return PayloadReader::fromExternalBuffer(std::move(ext), bytes.size());
+    return PayloadReader::fromExternalBuffer(std::move(ext));
   }
 
   Coroutine::Task<absl::Status> stream(PayloadReader& reader, uint64_t offset, uint64_t length) {

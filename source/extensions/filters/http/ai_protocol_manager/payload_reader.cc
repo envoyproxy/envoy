@@ -88,11 +88,10 @@ PayloadReaderSharedPtr PayloadReader::fromInMemory(Buffer::Instance& data) {
   return reader;
 }
 
-PayloadReaderSharedPtr PayloadReader::fromExternalBuffer(std::shared_ptr<ExternalBuffer> buffer,
-                                                         uint64_t length) {
+PayloadReaderSharedPtr PayloadReader::fromExternalBuffer(std::shared_ptr<ExternalBuffer> buffer) {
   ASSERT(buffer != nullptr);
   PayloadReaderSharedPtr reader(new PayloadReader());
-  reader->total_length_ = length;
+  reader->total_length_ = buffer->length();
   reader->buffer_ = std::move(buffer);
   reader->read_sem_ = std::make_shared<Coroutine::Semaphore>(1);
   return reader;
@@ -148,7 +147,11 @@ void PayloadReader::completeExternalHandoff(std::shared_ptr<ExternalBuffer> buff
   if (!pending_permit_.hasPermits()) {
     return;
   }
-  ASSERT(buffer != nullptr);
+  if (buffer == nullptr || buffer->length() != total_length_) {
+    failed_ = true;
+    pending_permit_.release();
+    return;
+  }
   buffer_ = std::move(buffer);
   pending_permit_.release();
 }
