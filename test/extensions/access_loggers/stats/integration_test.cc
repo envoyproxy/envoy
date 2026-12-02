@@ -140,9 +140,10 @@ TEST_P(StatsAccessLogIntegrationTest, ExplicitTagsExportFixedTags) {
   ASSERT_TRUE(admin_response->complete());
   EXPECT_EQ("200", admin_response->headers().getStatusValue());
   // The stat has explicit tags, so it is not tag-extracted, but still exports the fixed tag.
-  EXPECT_THAT(admin_response->body(),
-              testing::HasSubstr(
-                  "envoy_test_stat_prefix_fixedcounter{zone=\"a\",fixed_tag=\"fixed_value\"} 42\n"));
+  EXPECT_THAT(
+      admin_response->body(),
+      testing::HasSubstr(
+          "envoy_test_stat_prefix_fixedcounter{zone=\"a\",fixed_tag=\"fixed_value\"} 42\n"));
 #endif
 }
 
