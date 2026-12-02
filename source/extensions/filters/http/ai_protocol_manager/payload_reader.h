@@ -49,7 +49,8 @@ public:
   // True if external storage failed during durability handoff or on a subsequent read.
   bool hasFailed() const { return failed_; }
 
-  // Reads `[offset, offset + max_length)` as a coroutine. Zero-length and inline reads complete
+  // Reads `[offset, offset + max_length)` as a coroutine. The caller must keep this PayloadReader
+  // alive until the returned Task completes or is cancelled. Zero-length and inline reads complete
   // synchronously without suspending; ExternalBuffer reads serialize single-flight access (and
   // suspend while a pending flush is in flight) via a 1-permit semaphore so cancelling one attempt
   // mid-read via CoroutineContext cannot overlap a second ExternalBuffer::read() until the

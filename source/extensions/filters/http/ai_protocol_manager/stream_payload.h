@@ -14,7 +14,8 @@ namespace HttpFilters {
 namespace AiProtocolManager {
 
 // Helper coroutine that reads `[offset, offset + length)` from `source` in bounded chunks and
-// injects them into `writer`.
+// injects them into `writer`. Both `source` and `writer` must outlive the returned Task until it
+// completes or is cancelled.
 Coroutine::Task<absl::Status> streamPayload(PayloadReader& source, uint64_t offset, uint64_t length,
                                             ChainWriter& writer);
 

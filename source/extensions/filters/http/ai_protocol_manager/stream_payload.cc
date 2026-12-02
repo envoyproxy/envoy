@@ -19,11 +19,10 @@ namespace AiProtocolManager {
 
 Coroutine::Task<absl::Status> streamPayload(PayloadReader& source, uint64_t offset, uint64_t length,
                                             ChainWriter& writer) {
-  PayloadReaderSharedPtr reader = source.shared_from_this();
-  if (reader->hasFailed()) {
+  if (source.hasFailed()) {
     co_return absl::DataLossError("external buffer failed");
   }
-  if (offset > reader->length() || length > reader->length() - offset) {
+  if (offset > source.length() || length > source.length() - offset) {
     co_return absl::InvalidArgumentError("payload stream range out of bounds");
   }
 
@@ -31,7 +30,7 @@ Coroutine::Task<absl::Status> streamPayload(PayloadReader& source, uint64_t offs
   const uint64_t end = offset + length;
   while (current < end) {
     const uint64_t chunk_len = std::min(ChainWriter::WriteChunkSize, end - current);
-    ASSIGN_OR_CO_RETURN(Buffer::InstancePtr chunk, co_await reader->readChunk(current, chunk_len));
+    ASSIGN_OR_CO_RETURN(Buffer::InstancePtr chunk, co_await source.readChunk(current, chunk_len));
     if (chunk == nullptr || chunk->length() == 0 || chunk->length() > chunk_len) {
       co_return absl::DataLossError("external buffer returned invalid chunk");
     }

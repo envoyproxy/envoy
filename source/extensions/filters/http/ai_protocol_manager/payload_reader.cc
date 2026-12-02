@@ -32,23 +32,21 @@ namespace AiProtocolManager {
 //     upstream retry) cannot overlap an orphaned read, and is released before `complete()` so an
 //     uncontended caller can re-acquire immediately without suspending.
 //   - A weak reader reference avoids a strong `PayloadReader <-> ExternalBuffer` cycle while the
-//     read is in flight: `ReadExternalBuffer::reader_` keeps the reader alive while uncancelled,
-//     any external holder (e.g. retry state) keeps it alive across mid-read cancellation, and
+//     read is in flight: the caller keeps `PayloadReader` alive while the read Task is active,
+//     any other external holder (e.g. retry state) keeps it alive across mid-read cancellation, and
 //     dropping the last external holder destroys `ExternalBuffer` immediately to cancel I/O.
 class PayloadReader::ReadExternalBuffer
     : public Coroutine::LeafAwaitable<absl::StatusOr<Buffer::InstancePtr>> {
 public:
-  ReadExternalBuffer(PayloadReaderSharedPtr reader, uint64_t offset, uint64_t max_length,
+  ReadExternalBuffer(PayloadReader& reader, uint64_t offset, uint64_t max_length,
                      Coroutine::SemaphoreReservation permit)
-      : reader_(std::move(reader)), offset_(offset), max_length_(max_length),
-        permit_(std::move(permit)) {}
+      : reader_(reader), offset_(offset), max_length_(max_length), permit_(std::move(permit)) {}
 
 protected:
   void onStart() override {
     auto on_read = [this, alive = std::weak_ptr<bool>(alive_),
-                    weak_reader = std::weak_ptr<PayloadReader>(reader_),
-                    permit = std::move(permit_)](ExternalBufferStatus status,
-                                                 Buffer::InstancePtr data) mutable {
+                    weak_reader = reader_.weak_from_this(), permit = std::move(permit_)](
+                       ExternalBufferStatus status, Buffer::InstancePtr data) mutable {
       absl::StatusOr<Buffer::InstancePtr> result;
       if (status != ExternalBufferStatus::Ok) {
         if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
@@ -63,13 +61,13 @@ protected:
         complete(std::move(result));
       }
     };
-    reader_->buffer_->read(offset_, max_length_, std::move(on_read));
+    reader_.buffer_->read(offset_, max_length_, std::move(on_read));
   }
 
   void onCancel() override { alive_.reset(); }
 
 private:
-  PayloadReaderSharedPtr reader_;
+  PayloadReader& reader_;
   uint64_t offset_;
   uint64_t max_length_;
   Coroutine::SemaphoreReservation permit_;
@@ -114,30 +112,29 @@ PayloadReaderSharedPtr PayloadReader::createFailed(uint64_t length) {
 
 Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(uint64_t offset,
                                                                               uint64_t max_length) {
-  PayloadReaderSharedPtr self = shared_from_this();
-  if (self->failed_) {
+  if (failed_) {
     co_return absl::DataLossError("external buffer failed");
   }
-  if (offset > self->total_length_ || max_length > self->total_length_ - offset) {
+  if (offset > total_length_ || max_length > total_length_ - offset) {
     co_return absl::InvalidArgumentError("payload read range out of bounds");
   }
   if (max_length == 0) {
     co_return std::make_unique<Buffer::OwnedImpl>();
   }
-  if (!self->pending_permit_.hasPermits() && self->buffer_ == nullptr) {
+  if (!pending_permit_.hasPermits() && buffer_ == nullptr) {
     auto data = std::make_unique<Buffer::OwnedImpl>();
     auto bytes = std::make_unique<uint8_t[]>(max_length);
-    self->in_memory_.copyOut(offset, max_length, bytes.get());
+    in_memory_.copyOut(offset, max_length, bytes.get());
     data->add(bytes.get(), max_length);
     co_return data;
   }
 
-  ASSIGN_OR_CO_RETURN(Coroutine::SemaphoreReservation permit, co_await self->read_sem_->acquire(1));
-  if (self->failed_) {
+  ASSIGN_OR_CO_RETURN(Coroutine::SemaphoreReservation permit, co_await read_sem_->acquire(1));
+  if (failed_) {
     co_return absl::DataLossError("external buffer failed");
   }
 
-  co_return co_await ReadExternalBuffer(self, offset, max_length, std::move(permit));
+  co_return co_await ReadExternalBuffer(*this, offset, max_length, std::move(permit));
 }
 
 void PayloadReader::completeExternalHandoff(std::shared_ptr<ExternalBuffer> buffer) {
