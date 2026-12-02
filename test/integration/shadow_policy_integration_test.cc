@@ -624,6 +624,51 @@ TEST_P(ShadowPolicyRetryAndTimeoutIntegrationTest, MirrorPerTryTimeoutWithinMirr
   closeConnectionsAndCleanup();
 }
 
+// A mirror attempt reset before the end of the request leaves a retry waiting for its backoff timer
+// when the request completes. Without a per try timeout, the mirror timeout still ends the mirror.
+TEST_P(ShadowPolicyRetryAndTimeoutIntegrationTest, MirrorTimeoutDuringRetryBackoff) {
+  mirror_policy_modifier_ = [](envoy::config::route::v3::RouteAction::RequestMirrorPolicy& policy) {
+    policy.set_stat_prefix("test_mirror");
+    policy.mutable_retry_policy()->set_retry_on("reset");
+    policy.mutable_retry_policy()->mutable_num_retries()->set_value(1);
+    // The jittered backoff is drawn below the base interval, which keeps the retry in backoff for
+    // the whole test.
+    policy.mutable_retry_policy()->mutable_retry_back_off()->mutable_base_interval()->set_seconds(
+        1000000);
+    policy.mutable_timeout()->set_nanos(200 * 1000 * 1000);
+  };
+  initialConfigSetup("cluster_1", "");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder =
+      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                 {":path", "/test/long/url"},
+                                                                 {":scheme", "http"},
+                                                                 {":authority", "sni.lyft.com"}});
+  response_ = std::move(encoder_decoder.second);
+
+  ASSERT_TRUE(
+      fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_shadow_));
+  mirror_attempts_.emplace_back();
+  ASSERT_TRUE(
+      fake_upstream_connection_shadow_->waitForNewStream(*dispatcher_, mirror_attempts_.back()));
+  mirror_attempts_.back()->encodeResetStream();
+  test_server_->waitForCounter("cluster.cluster_1.upstream_rq_rx_reset", Eq(1));
+
+  // The request completes while the mirror retry is in backoff.
+  body_size_ = 10;
+  codec_client_->sendData(encoder_decoder.first, body_size_, true);
+
+  test_server_->waitForCounter("mirror.test_mirror.rq_failure", Eq(1));
+  EXPECT_EQ(1, test_server_->counter("mirror.test_mirror.rq_started")->value());
+  EXPECT_EQ(0, test_server_->counter("mirror.test_mirror.rq_success")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_1.upstream_rq_retry")->value());
+
+  completePrimaryRequest();
+  closeConnectionsAndCleanup();
+}
+
 TEST_P(ShadowPolicyIntegrationTest, BasicWithLimits) {
   initialConfigSetup("cluster_1", "");
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
