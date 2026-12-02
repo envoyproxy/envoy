@@ -210,6 +210,7 @@ message Cluster {
     // length. This may be a xdstp:// URL.
     string service_name = 2;
 
+    // [#not-implemented-hide:]
     // If set to ``true``, when active health checking is configured, Envoy will retain healthy
     // hosts removed by service discovery while newly added endpoints await their initial active
     // health check and fewer than :ref:`healthy_panic_threshold
@@ -272,7 +273,14 @@ message Cluster {
     //     retained hosts are removed even if healthy capacity remains below
     //     ``healthy_panic_threshold``, so unreachable or degraded replacement endpoints do not keep
     //     removed hosts retained indefinitely.
-    //   * This option should not be combined with :ref:`close_connections_on_host_set_change
+    //   * To bound memory and active health checking overhead during rapid EDS churn, at most
+    //     ``eligible_endpoints - healthy_endpoints`` healthy removed hosts are retained per
+    //     priority (where ``eligible_endpoints`` is the priority's configured endpoints excluding
+    //     ``DRAINING`` and immediate health check failures, and ``healthy_endpoints`` is those
+    //     already strictly healthy), so total healthy capacity never exceeds the priority's
+    //     eligible advertised size. Freshly removed healthy hosts are preferred over previously
+    //     retained hosts when enforcing this cap.
+    //   * This option cannot be combined with :ref:`close_connections_on_host_set_change
     //     <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.close_connections_on_host_set_change>`.
     bool graceful_host_removal = 3;
   }

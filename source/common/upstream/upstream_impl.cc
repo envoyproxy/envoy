@@ -1485,6 +1485,12 @@ ClusterInfoImpl::ClusterInfoImpl(
   }
 #endif
 
+  if (graceful_host_removal_ && common_lb_config_->close_connections_on_host_set_change()) {
+    creation_status = absl::InvalidArgumentError(
+        "graceful_host_removal cannot be combined with close_connections_on_host_set_change");
+    return;
+  }
+
   // Both LoadStatsReporter interface implementations and per_endpoint_stats need to `latch()` the
   // counters, so if both are
   // configured they will interfere with each other and both get incorrect values.

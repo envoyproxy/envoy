@@ -5567,6 +5567,21 @@ TEST_P(ParametrizedClusterInfoImplTest, EdsServiceNamePopulation) {
   )EOF";
   EXPECT_THROW_WITH_MESSAGE(makeCluster(unexpected_eds_config_yaml), EnvoyException,
                             "eds_cluster_config set in a non-EDS cluster");
+
+  const std::string conflicting_graceful_removal_yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    type: EDS
+    lb_policy: ROUND_ROBIN
+    eds_cluster_config:
+      service_name: service_foo
+      graceful_host_removal: true
+    common_lb_config:
+      close_connections_on_host_set_change: true
+  )EOF";
+  EXPECT_THROW_WITH_MESSAGE(
+      makeCluster(conflicting_graceful_removal_yaml), EnvoyException,
+      "graceful_host_removal cannot be combined with close_connections_on_host_set_change");
 }
 
 // Typed metadata loading throws exception.

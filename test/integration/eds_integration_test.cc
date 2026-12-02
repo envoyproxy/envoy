@@ -3,6 +3,7 @@
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/config/endpoint/v3/endpoint.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+#include "envoy/thread_local/thread_local.h"
 #include "envoy/type/v3/http.pb.h"
 
 #include "source/common/upstream/load_balancer_context_base.h"
@@ -12,6 +13,7 @@
 #include "test/test_common/network_utility.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -159,10 +161,11 @@ public:
     }
   }
 
-  void initializeTest(
-      bool http_active_hc,
-      std::function<void(envoy::config::cluster::v3::Cluster& cluster)> cluster_modifier) {
-    setUpstreamCount(4);
+  void
+  initializeTest(bool http_active_hc,
+                 std::function<void(envoy::config::cluster::v3::Cluster& cluster)> cluster_modifier,
+                 uint32_t upstream_count = 4) {
+    setUpstreamCount(upstream_count);
     if (codec_client_type_ == envoy::type::v3::HTTP2) {
       setUpstreamProtocol(Http::CodecType::HTTP2);
     }
@@ -243,11 +246,131 @@ public:
     cleanupUpstreamAndDownstream();
   }
 
+  void initializeRingHashLocalityWeightedTest(uint32_t upstream_count) {
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+          route->mutable_route()->add_hash_policy()->mutable_header()->set_header_name(
+              "x-hash-key");
+        });
+
+    initializeTest(
+        /*http_active_hc=*/true,
+        [](envoy::config::cluster::v3::Cluster& cluster) {
+          cluster.set_lb_policy(envoy::config::cluster::v3::Cluster::RING_HASH);
+          cluster.mutable_common_lb_config()->mutable_locality_weighted_lb_config();
+          cluster.mutable_common_lb_config()->mutable_update_merge_window()->set_seconds(0);
+          cluster.mutable_eds_cluster_config()->set_graceful_host_removal(true);
+          // Keep periodic health checks from racing with warmup checks during the test.
+          cluster.mutable_health_checks(0)->mutable_interval()->set_seconds(60);
+          cluster.mutable_health_checks(0)->mutable_no_traffic_interval()->set_seconds(60);
+        },
+        upstream_count);
+
+    hc_conns_.resize(upstream_count);
+    hc_streams_.resize(upstream_count);
+    data_conns_.resize(upstream_count);
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+  }
+
+  void addLocalityEndpoints(envoy::config::endpoint::v3::ClusterLoadAssignment& cla,
+                            const std::string& zone, uint32_t weight,
+                            const std::vector<uint32_t>& upstreams) {
+    auto* locality_lb_endpoints = cla.add_endpoints();
+    locality_lb_endpoints->mutable_locality()->set_zone(zone);
+    locality_lb_endpoints->mutable_load_balancing_weight()->set_value(weight);
+    for (uint32_t idx : upstreams) {
+      setUpstreamAddress(idx, *locality_lb_endpoints->add_lb_endpoints());
+    }
+  }
+
+  void waitForHealthCheck(uint32_t idx) {
+    ASSERT_TRUE(fake_upstreams_[idx]->waitForHttpConnection(*dispatcher_, hc_conns_[idx]));
+    ASSERT_TRUE(hc_conns_[idx]->waitForNewStream(*dispatcher_, hc_streams_[idx]));
+    ASSERT_TRUE(hc_streams_[idx]->waitForEndStream(*dispatcher_));
+    EXPECT_EQ("/healthcheck", hc_streams_[idx]->headers().getPathValue());
+  }
+
+  void passHealthCheck(uint32_t idx) {
+    hc_streams_[idx]->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  }
+
+  void waitForLbUpdateOnWorkerThread() {
+    absl::Notification done_notification;
+    ThreadLocal::TypedSlotPtr<> slot;
+    test_server_->server().dispatcher().post([&] {
+      slot = ThreadLocal::TypedSlot<>::makeUnique(test_server_->server().threadLocal());
+      slot->set(
+          [](Event::Dispatcher&) -> ThreadLocal::ThreadLocalObjectSharedPtr { return nullptr; });
+      slot->runOnAllThreads([](OptRef<ThreadLocal::ThreadLocalObject>) {},
+                            [&slot, &done_notification] {
+                              slot.reset(nullptr);
+                              done_notification.Notify();
+                            });
+    });
+    done_notification.WaitForNotification();
+  }
+
+  uint32_t sendHashedRequest(const std::string& key,
+                             const std::vector<uint32_t>& active_upstreams) {
+    Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                           {":path", "/cluster_0"},
+                                           {":scheme", "http"},
+                                           {":authority", "foo.com"},
+                                           {"x-hash-key", key}};
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    while (bound.withinBound()) {
+      for (uint32_t idx : active_upstreams) {
+        if (data_conns_[idx] != nullptr && !data_conns_[idx]->connected()) {
+          data_conns_[idx].reset();
+        }
+        if (data_conns_[idx] == nullptr &&
+            !fake_upstreams_[idx]->waitForHttpConnection(*dispatcher_, data_conns_[idx],
+                                                         std::chrono::milliseconds(5))) {
+          continue;
+        }
+        FakeStreamPtr stream;
+        if (data_conns_[idx]->waitForNewStream(*dispatcher_, stream,
+                                               std::chrono::milliseconds(5))) {
+          RELEASE_ASSERT(stream->waitForEndStream(*dispatcher_), "stream end timeout");
+          EXPECT_EQ("/cluster_0", stream->headers().getPathValue());
+          stream->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+          RELEASE_ASSERT(response->waitForEndStream(), "response end timeout");
+          EXPECT_EQ("200", response->headers().getStatusValue());
+          return idx;
+        }
+      }
+    }
+    ADD_FAILURE() << "Timed out waiting for upstream request for key " << key;
+    return active_upstreams.size();
+  }
+
+  void cleanupRingHashConnections() {
+    for (auto& conn : hc_conns_) {
+      if (conn != nullptr && conn->connected()) {
+        ASSERT_TRUE(conn->close());
+        ASSERT_TRUE(conn->waitForDisconnect());
+      }
+    }
+    for (auto& conn : data_conns_) {
+      if (conn != nullptr && conn->connected()) {
+        ASSERT_TRUE(conn->close());
+        ASSERT_TRUE(conn->waitForDisconnect());
+      }
+    }
+    codec_client_->close();
+  }
+
   envoy::type::v3::CodecClientType codec_client_type_{};
   const bool deferred_cluster_creation_{};
   EdsHelper eds_helper_;
   CdsHelper cds_helper_;
   envoy::config::cluster::v3::Cluster cluster_;
+  std::vector<FakeHttpConnectionPtr> hc_conns_;
+  std::vector<FakeStreamPtr> hc_streams_;
+  std::vector<FakeHttpConnectionPtr> data_conns_;
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -857,6 +980,197 @@ TEST_P(EdsIntegrationTest, LoadBalancerRejectsEndpointsWithHealthcheck) {
   options.load_balancing_weight = UINT32_MAX - 1;
   setEndpoints(options, true, false);
   test_server_->waitForCounter("cluster.cluster_0.update_rejected", Ge(1));
+}
+
+// Verify RING_HASH with locality_weighted_lb_config and graceful_host_removal across two
+// localities in a single priority when removing and adding localities/endpoints.
+TEST_P(EdsIntegrationTest, GracefulHostRemovalRingHashLocalityWeighted) {
+  initializeRingHashLocalityWeightedTest(/*upstream_count=*/6);
+
+  // Step 1: Initial single-priority configuration with locality A (upstream 0) and B (upstream 1).
+  envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+  cla.set_cluster_name("cluster_0");
+  addLocalityEndpoints(cla, "loc_a", 50, {0});
+  addLocalityEndpoints(cla, "loc_b", 50, {1});
+  sendPlainEds(cla);
+  waitForHealthCheck(0);
+  waitForHealthCheck(1);
+  passHealthCheck(0);
+  passHealthCheck(1);
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+  waitForLbUpdateOnWorkerThread();
+
+  absl::flat_hash_set<uint32_t> hit_upstreams;
+  for (int i = 0; i < 24; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("step1-", i), {0, 1}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(0, 1));
+
+  // Step 2: Remove locality A completely from EDS and replace locality B's endpoint 1 with two
+  // warming endpoints (2, 3) in locality B. Both 0 (in removed loc_a) and 1 (in loc_b) are
+  // retained with preserved locality weights so RING_HASH continues routing to both localities.
+  cla.clear_endpoints();
+  addLocalityEndpoints(cla, "loc_b", 50, {2, 3});
+  sendPlainEds(cla);
+  waitForHealthCheck(2);
+  waitForHealthCheck(3);
+  EXPECT_EQ(4, test_server_->gauge("cluster.cluster_0.membership_total")->value());
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_healthy")->value());
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_excluded")->value());
+  waitForLbUpdateOnWorkerThread();
+
+  hit_upstreams.clear();
+  for (int i = 0; i < 24; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("step2-", i), {0, 1}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(0, 1));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.lb_healthy_panic")->value());
+
+  // Step 3: Endpoint 2 in loc_b passes HC (1/2 = 50% >= 50%), dropping retained 0 and 1 and
+  // pruning loc_a. Traffic now routes exclusively to 2 while 3 is still warming.
+  passHealthCheck(2);
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(1));
+  waitForLbUpdateOnWorkerThread();
+
+  hit_upstreams.clear();
+  for (int i = 0; i < 8; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("step3-", i), {2}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(2));
+
+  // Step 4: Endpoint 3 passes HC, then remove loc_b and add loc_a (weight 80) with warming
+  // endpoints 4 and 5. Retained endpoints 2 and 3 in loc_b keep serving while loc_a warms up.
+  passHealthCheck(3);
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+
+  cla.clear_endpoints();
+  addLocalityEndpoints(cla, "loc_a", 80, {4, 5});
+  sendPlainEds(cla);
+  waitForHealthCheck(4);
+  waitForHealthCheck(5);
+  EXPECT_EQ(4, test_server_->gauge("cluster.cluster_0.membership_total")->value());
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_healthy")->value());
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_excluded")->value());
+  waitForLbUpdateOnWorkerThread();
+
+  hit_upstreams.clear();
+  for (int i = 0; i < 24; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("step4-", i), {2, 3}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(2, 3));
+
+  // Endpoint 4 in loc_a passes HC (1/2 = 50%): retained 2 and 3 are dropped and loc_b is pruned.
+  passHealthCheck(4);
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(1));
+  waitForLbUpdateOnWorkerThread();
+  EXPECT_EQ(4U, sendHashedRequest("step4-done", {4}));
+
+  passHealthCheck(5);
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+  waitForLbUpdateOnWorkerThread();
+  hit_upstreams.clear();
+  for (int i = 0; i < 24; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("step5-", i), {4, 5}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(4, 5));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.lb_healthy_panic")->value());
+
+  cleanupRingHashConnections();
+}
+
+// Verify RING_HASH with locality_weighted_lb_config and graceful_host_removal when partially
+// replacing endpoints across two localities in a single priority (keeping one locality healthy
+// while replacing the other, then vice versa).
+TEST_P(EdsIntegrationTest, GracefulHostRemovalRingHashLocalityWeightedPartialReplacement) {
+  initializeRingHashLocalityWeightedTest(/*upstream_count=*/7);
+
+  // Start with upstream 0 in loc_a (weight 60) and upstreams 1, 2 in loc_b (weight 40).
+  envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+  cla.set_cluster_name("cluster_0");
+  addLocalityEndpoints(cla, "loc_a", 60, {0});
+  addLocalityEndpoints(cla, "loc_b", 40, {1, 2});
+  sendPlainEds(cla);
+  for (uint32_t idx : {0U, 1U, 2U}) {
+    waitForHealthCheck(idx);
+    passHealthCheck(idx);
+  }
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(3));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+  waitForLbUpdateOnWorkerThread();
+
+  // Keep 0 in loc_a, replace 1 and 2 in loc_b with warming 3 and 4 (1/3 = 33% < 50%).
+  // Both 1 and 2 in loc_b are retained alongside kept 0 in loc_a.
+  cla.clear_endpoints();
+  addLocalityEndpoints(cla, "loc_a", 60, {0});
+  addLocalityEndpoints(cla, "loc_b", 40, {3, 4});
+  sendPlainEds(cla);
+  waitForHealthCheck(3);
+  waitForHealthCheck(4);
+  EXPECT_EQ(5, test_server_->gauge("cluster.cluster_0.membership_total")->value());
+  EXPECT_EQ(3, test_server_->gauge("cluster.cluster_0.membership_healthy")->value());
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_excluded")->value());
+  waitForLbUpdateOnWorkerThread();
+
+  absl::flat_hash_set<uint32_t> hit_upstreams;
+  for (int i = 0; i < 40; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("partial1-", i), {0, 1, 2}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(0, 1, 2));
+
+  // 3 in loc_b passes HC (2/3 >= 50%), dropping retained 1 and 2 while 4 warms up.
+  passHealthCheck(3);
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(3));
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(1));
+
+  // Wait for 4 to pass HC, then keep 3 in loc_b (remove 4) and replace 0 in loc_a with warming 5
+  // and 6 (1/3 = 33% < 50%): 0 in loc_a and 4 in loc_b are retained alongside kept 3 in loc_b.
+  passHealthCheck(4);
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(3));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+
+  cla.clear_endpoints();
+  addLocalityEndpoints(cla, "loc_a", 60, {5, 6});
+  addLocalityEndpoints(cla, "loc_b", 40, {3});
+  sendPlainEds(cla);
+  waitForHealthCheck(5);
+  waitForHealthCheck(6);
+  EXPECT_EQ(5, test_server_->gauge("cluster.cluster_0.membership_total")->value());
+  EXPECT_EQ(3, test_server_->gauge("cluster.cluster_0.membership_healthy")->value());
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_excluded")->value());
+  waitForLbUpdateOnWorkerThread();
+
+  hit_upstreams.clear();
+  for (int i = 0; i < 40; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("partial2-", i), {0, 3, 4}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(0, 3, 4));
+
+  // 5 in loc_a passes HC (2/3 >= 50%), dropping retained 0 and 4.
+  passHealthCheck(5);
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(3));
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(2));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(1));
+  passHealthCheck(6);
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(3));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+  waitForLbUpdateOnWorkerThread();
+
+  hit_upstreams.clear();
+  for (int i = 0; i < 40; ++i) {
+    hit_upstreams.insert(sendHashedRequest(absl::StrCat("partial3-", i), {3, 5, 6}));
+  }
+  EXPECT_THAT(hit_upstreams, UnorderedElementsAre(3, 5, 6));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.lb_healthy_panic")->value());
+
+  cleanupRingHashConnections();
 }
 
 } // namespace
