@@ -31,6 +31,12 @@ void DynamicModuleListenerFilter::initializeInModuleFilter() {
 }
 
 void DynamicModuleListenerFilter::destroy() {
+  // Stop the schedulers before the destroy hook, which may join a module thread that is committing
+  // an event. Setting destroyed_ first keeps a scheduler created by the hook inactive.
+  destroyed_ = true;
+  if (scheduler_target_ != nullptr) {
+    scheduler_target_->clear();
+  }
   // Cancel all pending HTTP callouts before destroying the filter.
   for (auto& callout : http_callouts_) {
     if (callout.second->request_ != nullptr) {
@@ -45,13 +51,27 @@ void DynamicModuleListenerFilter::destroy() {
   }
   // Clear the cached dispatcher so any concurrent foreign-thread `commit()` short-circuits.
   cached_dispatcher_.store(nullptr, std::memory_order_release);
-  destroyed_ = true;
+}
+
+const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleListenerFilter>&
+DynamicModuleListenerFilter::ensureSchedulerTarget() {
+  if (scheduler_target_ == nullptr) {
+    scheduler_target_ =
+        std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleListenerFilter>>();
+    // Otherwise onAccept() initializes it, or it stays inactive after the teardown.
+    if (callbacks_ != nullptr && !destroyed_) {
+      scheduler_target_->initialize(callbacks_->dispatcher(), weak_from_this());
+    }
+  }
+  return scheduler_target_;
 }
 
 Network::FilterStatus DynamicModuleListenerFilter::onAccept(Network::ListenerFilterCallbacks& cb) {
   callbacks_ = &cb;
-  // Publish the worker dispatcher for cross-thread `commit()`; see `dispatcher()`.
   cached_dispatcher_.store(&cb.dispatcher(), std::memory_order_release);
+  if (scheduler_target_ != nullptr && !destroyed_) {
+    scheduler_target_->initialize(cb.dispatcher(), weak_from_this());
+  }
 
   worker_index_ = cb.dispatcher().workerId().value_or(0);
   // Delay the in-module filter initialization until callbacks are set
@@ -186,9 +206,8 @@ void DynamicModuleListenerFilter::HttpCalloutCallback::onSuccess(
 
 void DynamicModuleListenerFilter::HttpCalloutCallback::onFailure(
     const Http::AsyncClient::Request&, Http::AsyncClient::FailureReason reason) {
-  // Copy the filter shared_ptr and callout id to the local scope since
-  // on_listener_filter_http_callout_done_ might cause destruction of the filter. That eventually
-  // ends up deallocating this callback itself.
+  // Copy the filter shared_ptr and callout id to the local scope since removing the callout below
+  // frees this callback.
   DynamicModuleListenerFilterSharedPtr filter = filter_.lock();
   uint64_t callout_id = callout_id_;
   // request_ is set only after the async client accepts the callout. Gating on it avoids a
@@ -210,10 +229,17 @@ void DynamicModuleListenerFilter::HttpCalloutCallback::onFailure(
       break;
     }
 
-    DynamicModuleListenerFilter::HookScope hook_scope(*filter);
-    filter->config_->on_listener_filter_http_callout_done_(filter->thisAsVoidPtr(),
-                                                           filter->in_module_filter_, callout_id,
-                                                           result, nullptr, 0, nullptr, 0);
+    // This can run inside a cluster manager update, so report it from a posted callback.
+    filter->dispatcher()->post([weak_filter = filter_, callout_id, result]() {
+      DynamicModuleListenerFilterSharedPtr filter = weak_filter.lock();
+      if (filter == nullptr || filter->in_module_filter_ == nullptr) {
+        return;
+      }
+      DynamicModuleListenerFilter::HookScope hook_scope(*filter);
+      filter->config_->on_listener_filter_http_callout_done_(filter->thisAsVoidPtr(),
+                                                             filter->in_module_filter_, callout_id,
+                                                             result, nullptr, 0, nullptr, 0);
+    });
   }
 
   // Remove the callout from the map.

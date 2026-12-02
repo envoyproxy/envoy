@@ -15,6 +15,7 @@
 #include "test/mocks/thread_local/mocks.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/status_utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -116,7 +117,8 @@ TEST_F(ReverseTunnelInitiatorTest, CreateBootstrapExtension) {
       DownstreamReverseConnectionSocketInterface config;
 
   auto extension = socket_interface_->createBootstrapExtension(config, context_);
-  EXPECT_NE(extension, nullptr);
+  ASSERT_OK(extension);
+  EXPECT_NE(*extension, nullptr);
 
   // Verify extension is stored in socket interface.
   EXPECT_NE(socket_interface_->getExtension(), nullptr);
@@ -254,7 +256,7 @@ TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithReverseConnectionAddress) {
   EXPECT_NE(reverse_handle, nullptr);
 }
 
-TEST_F(ReverseTunnelInitiatorTest, SocketUsesCustomHandshakeRequestPathFromExtension) {
+TEST_F(ReverseTunnelInitiatorTest, SocketUsesHandshakeConfiguratorFromExtension) {
   config_.mutable_http_handshake()->set_request_path("/custom/handshake");
   extension_ = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
   setupThreadLocalSlot();
@@ -272,7 +274,7 @@ TEST_F(ReverseTunnelInitiatorTest, SocketUsesCustomHandshakeRequestPathFromExten
   ASSERT_NE(socket, nullptr);
   auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
   ASSERT_NE(reverse_handle, nullptr);
-  EXPECT_EQ(reverse_handle->requestPath(), "/custom/handshake");
+  EXPECT_EQ(reverse_handle->handshakeConfigurator(), extension_->handshakeConfigurator().get());
 }
 
 TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketStreamIPv4) {

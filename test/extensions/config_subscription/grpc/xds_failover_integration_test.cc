@@ -151,11 +151,8 @@ public:
           TestEnvironment::runfilesPath("test/config/integration/certs/upstreamkey.pem"));
       auto cfg = *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
           tls_context, factory_context_, {}, false);
-      // upstream_stats_store_ should have been initialized be prior call to
-      // BaseIntegrationTest::createXdsUpstream().
-      ASSERT(upstream_stats_store_ != nullptr);
       auto context = *Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-          std::move(cfg), context_manager_, *upstream_stats_store_->rootScope());
+          std::move(cfg), context_manager_, upstreamStatsScope());
       addFakeUpstream(std::move(context), Http::CodecType::HTTP2, /*autonomous_upstream=*/false);
     }
     failover_xds_upstream_ = fake_upstreams_.back().get();
@@ -370,6 +367,34 @@ TEST_P(XdsFailoverAdsIntegrationTest, StartupPrimaryNotResponding) {
 
   // Ensure basic flow using the failover source works.
   validateAllXdsResponsesAndDataplaneRequest(failover_xds_stream_.get());
+}
+
+// Validates that Envoy can be shut down while a stream to the primary is open, after a failure
+// of the primary and before the primary responded. The stream is closed as the server shuts
+// down, which is the second consecutive failure of the primary, and at that point a stream to
+// the failover cannot be established.
+TEST_P(XdsFailoverAdsIntegrationTest, ShutdownWithPrimaryStreamAfterPrimaryFailure) {
+  // With EnvoyGrpc a stream is established using the thread local cluster, which is being
+  // destroyed when the stream is closed.
+  SKIP_IF_GRPC_CLIENT(Grpc::ClientType::GoogleGrpc);
+  initialize();
+
+  // Expect a connection to the primary. Reject the connection immediately.
+  primaryConnectionFailure();
+  ASSERT_TRUE(xds_connection_->waitForDisconnect());
+
+  // The CDS request fails when the primary disconnects. After that fetch the config
+  // dump to ensure that the retry timer kicks in.
+  waitForPrimaryXdsRetryTimer();
+
+  // Expect another connection attempt to the primary. The stream is not responded to.
+  createXdsConnection();
+  ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
+
+  // Shut the server down with the stream open.
+  test_server_.reset();
+  ASSERT_TRUE(xds_connection_->waitForDisconnect());
+  xds_connection_.reset();
 }
 
 // Validates that when there's a failover defined, and the primary returns a
