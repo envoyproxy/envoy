@@ -210,8 +210,9 @@ message TcpProxy {
 
     // For a TCP proxy on an internal listener, save the headers of an established tunnel for
     // requests using the internal connection. They can read them via
-    // ``UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:<header-name>)``.
-    // Header names are case-insensitive; missing or repeated headers have no field value.
+    // ``%UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:<header-name>)%``.
+    // Header names are case-insensitive. A missing or repeated header has no field value, except
+    // that Envoy joins a repeated inline header such as ``via`` into one comma-separated value.
     // No headers are inserted into application requests or responses.
     //
     // Defaults to false. This retains the response headers for the lifetime of the internal

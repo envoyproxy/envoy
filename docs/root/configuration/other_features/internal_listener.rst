@@ -93,8 +93,9 @@ upstream connection's filter state under the key ``envoy.internal_listener.tunne
 internal TCP proxy sets the headers on it once, when a response establishes an open tunnel, so every
 request on that connection reads the same headers. This also works when an access log retains the
 connection state after the connection closes. A different upstream connection has independent state,
-including when a request is retried. The listener side holds the same object under a key only the
-TCP proxy reads, so access logs on the internal listener do not find an empty copy of it.
+and a retried request reads the state of whichever connection it lands on. The listener side holds
+the same object under a key only the TCP proxy reads, so access logs on the internal listener do not
+find an empty copy of it.
 
 Before the tunnel is established, or if the header is missing or repeated, the field is absent.
 Rejected responses and responses that immediately end the tunnel are not saved. No application

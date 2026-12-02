@@ -825,10 +825,7 @@ public:
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-destination-ip: 198.51.100.9\r\n\r\nOK", false);
     ASSERT_TRUE(response.waitForEndStream());
     EXPECT_EQ("200", response.headers().getStatusValue());
-    EXPECT_EQ("198.51.100.9", response.headers()
-                                  .get(Http::LowerCaseString("x-destination-ip"))[0]
-                                  ->value()
-                                  .getStringView());
+    EXPECT_THAT(response.headers(), ContainsHeader("x-destination-ip", "198.51.100.9"));
   }
 
   std::string waitForTunnelAccessLog(uint32_t entry = 0) {

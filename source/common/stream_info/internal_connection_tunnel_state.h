@@ -38,7 +38,7 @@ public:
   bool hasFieldSupport() const override { return true; }
   // Returns the value of a header that appears exactly once. Names are case-insensitive.
   FieldType getField(absl::string_view name) const override {
-    if (response_headers_ == nullptr) {
+    if (response_headers_ == nullptr || !Http::validHeaderString(name)) {
       return absl::monostate{};
     }
     const auto values = response_headers_->value().get(Http::LowerCaseString(name));
