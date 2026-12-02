@@ -42,11 +42,11 @@ namespace Upstream {
  *     - Latched `rq_total_` is non-zero.
  *     - Any custom load metrics are non-zero in `LoadMetricStats`.
  * - envoy.restart_features.lrs_skip_idle_clusters: If true, the hosts of a cluster are only
- *   visited (and their stats latched) when the cluster's
- *   `ClusterLoadReportStats::upstream_host_load_updates_` counter moved since the last report or
- *   the last visit found requests in progress. This does not change what is reported: a cluster
- *   that is skipped would not have contributed any locality stats. It merely avoids walking the
- *   hosts of idle clusters, which dominates the cost of load reporting with many clusters.
+ *   visited (and their stats latched) when the cluster's host load updates
+ *   (`ClusterInfo::hostLoadUpdates()`) were marked since the last report or the last visit found
+ *   requests in progress. This does not change what is reported: a cluster that is skipped would
+ *   not have contributed any locality stats. It merely avoids walking the hosts of idle clusters,
+ *   which dominates the cost of load reporting with many clusters.
  */
 class LoadStatsReporterImpl
     : public LoadStatsReporter,

@@ -4805,16 +4805,16 @@ class RouterHostLoadUpdatesTest : public RouterTest, public testing::WithParamIn
 
 INSTANTIATE_TEST_SUITE_P(LrsSkipIdleClusters, RouterHostLoadUpdatesTest, Bool());
 
-// Validate that an error and a success charged to the upstream host are counted as host load
-// updates of its cluster (see ClusterLoadReportStats::upstream_host_load_updates_) if
-// envoy.restart_features.lrs_skip_idle_clusters is enabled, and are not counted otherwise.
-TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessCountAsHostLoadUpdates) {
-  const bool count_host_load_updates = GetParam();
+// Validate that an error and a success charged to the upstream host each mark the host load
+// updates of its cluster (see Upstream::HostLoadUpdates) if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled, and do not mark them otherwise.
+TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessMarkHostLoadUpdates) {
+  const bool mark_host_load_updates = GetParam();
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters",
-                               count_host_load_updates ? "true" : "false"}});
-  const Stats::Counter& host_load_updates = cm_.thread_local_cluster_.conn_pool_.host_->cluster_
-                                                .load_report_stats_.upstream_host_load_updates_;
+                               mark_host_load_updates ? "true" : "false"}});
+  Upstream::HostLoadUpdates& host_load_updates =
+      cm_.thread_local_cluster_.conn_pool_.host_->cluster_.host_load_updates_;
 
   NiceMock<Http::MockRequestEncoder> encoder1;
   Http::ResponseDecoder* response_decoder = nullptr;
@@ -4828,6 +4828,7 @@ TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessCountAsHostLoadUpdates) {
   HttpTestUtility::addDefaultHeaders(headers);
   router_->decodeHeaders(headers, true);
   EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
+  EXPECT_FALSE(host_load_updates.take());
 
   // The 5xx response is charged to the host as an error.
   router_->retry_state_->expectHeadersRetry();
@@ -4837,7 +4838,7 @@ TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessCountAsHostLoadUpdates) {
               putResult(_, std::optional<uint64_t>(503)));
   response_decoder->decodeHeaders(std::move(response_headers1), true);
   EXPECT_TRUE(verifyHostUpstreamStats(0, 1));
-  EXPECT_EQ(count_host_load_updates ? 1U : 0U, host_load_updates.value());
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
 
   // The retry gets a normal response, which is charged to the host as a success.
   NiceMock<Http::MockRequestEncoder> encoder2;
@@ -4855,7 +4856,7 @@ TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessCountAsHostLoadUpdates) {
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(std::move(response_headers2), true);
   EXPECT_TRUE(verifyHostUpstreamStats(1, 1));
-  EXPECT_EQ(count_host_load_updates ? 2U : 0U, host_load_updates.value());
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
 }
 
 // Verify that upstream_rq_retry_backoff_exponential_ is incremented when the retry

@@ -122,10 +122,12 @@ class LoadMetricStatsImpl : public LoadMetricStats {
 public:
   LoadMetricStatsImpl() = default;
   /**
-   * @param update_counter counter incremented after every add(), see
-   *        ClusterLoadReportStats::upstream_host_load_updates_.
+   * @param host_load_updates the host load updates of the host's cluster, which are marked after
+   *        every add() if envoy.restart_features.lrs_skip_idle_clusters is enabled, see
+   *        HostLoadUpdates.
    */
-  explicit LoadMetricStatsImpl(Stats::Counter& update_counter) : update_counter_(&update_counter) {}
+  explicit LoadMetricStatsImpl(HostLoadUpdates& host_load_updates)
+      : host_load_updates_(&host_load_updates) {}
 
   void add(const absl::string_view key, double value) override;
   StatMapPtr latch() override;
@@ -133,7 +135,7 @@ public:
 private:
   absl::Mutex mu_;
   StatMapPtr map_ ABSL_GUARDED_BY(mu_);
-  Stats::Counter* const update_counter_{nullptr};
+  HostLoadUpdates* const host_load_updates_{nullptr};
 };
 
 /**
@@ -1063,6 +1065,8 @@ public:
 
   ClusterLoadReportStats& loadReportStats() const override { return load_report_stats_; }
 
+  HostLoadUpdates& hostLoadUpdates() const override { return host_load_updates_; }
+
   ClusterTimeoutBudgetStatsOptRef timeoutBudgetStats() const override {
     if (optional_cluster_stats_ == nullptr ||
         optional_cluster_stats_->timeout_budget_stats_ == nullptr) {
@@ -1226,6 +1230,7 @@ private:
   mutable ClusterEndpointStats endpoint_stats_;
   Stats::IsolatedStoreImpl load_report_stats_store_;
   mutable ClusterLoadReportStats load_report_stats_;
+  mutable HostLoadUpdates host_load_updates_;
   const std::unique_ptr<OptionalClusterStats> optional_cluster_stats_;
   const uint64_t features_;
   mutable ResourceManagers resource_managers_;

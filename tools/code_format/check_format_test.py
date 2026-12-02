@@ -16,8 +16,8 @@ import check_format  # noqa: E402
 
 
 class HostLoadUpdateTest(unittest.TestCase):
-    """The per-host load report stats must be updated through HostUtility, which also counts a host
-    load update on the cluster (ClusterLoadReportStats::upstream_host_load_updates_)."""
+    """The per-host load report stats must be updated through HostUtility, which also marks the
+    host load updates of the cluster (ClusterInfo::hostLoadUpdates())."""
 
     ERROR_PREFIX = "Don't update HostStats::rq_total_, rq_success_ or rq_error_ directly"
 

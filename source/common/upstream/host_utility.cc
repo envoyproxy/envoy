@@ -90,9 +90,9 @@ void setHealthFlag(Upstream::Host::HealthFlag flag, const Host& host, std::strin
   }
 }
 
-void countHostLoadUpdate(const HostDescription& host) {
+void markHostLoadUpdate(const HostDescription& host) {
   if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.restart_features.lrs_skip_idle_clusters")) {
-    host.cluster().loadReportStats().upstream_host_load_updates_.inc();
+    host.cluster().hostLoadUpdates().mark();
   }
 }
 
@@ -258,22 +258,22 @@ void HostUtility::forEachOrcaLoadReportRecipient(
   }
 }
 
-// The host stat is updated first and the cluster's update counter second, see
-// ClusterLoadReportStats::upstream_host_load_updates_.
+// The host stat is updated first and the host load updates of the cluster are marked second, see
+// HostLoadUpdates.
 void HostUtility::chargeRequestIssued(const HostDescription& host) {
   host.stats().rq_total_.inc();
   host.stats().rq_active_.inc();
-  countHostLoadUpdate(host);
+  markHostLoadUpdate(host);
 }
 
 void HostUtility::chargeRequestSuccess(const HostDescription& host) {
   host.stats().rq_success_.inc();
-  countHostLoadUpdate(host);
+  markHostLoadUpdate(host);
 }
 
 void HostUtility::chargeRequestError(const HostDescription& host) {
   host.stats().rq_error_.inc();
-  countHostLoadUpdate(host);
+  markHostLoadUpdate(host);
 }
 
 } // namespace Upstream

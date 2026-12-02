@@ -722,35 +722,33 @@ class ConnPoolImplBaseHostLoadUpdatesTest : public ConnPoolImplBaseTest,
 
 INSTANTIATE_TEST_SUITE_P(LrsSkipIdleClusters, ConnPoolImplBaseHostLoadUpdatesTest, testing::Bool());
 
-// Attaching a stream to a client counts a request issued on the host. It also counts a host load
-// update on the cluster (see ClusterLoadReportStats::upstream_host_load_updates_) if
-// envoy.restart_features.lrs_skip_idle_clusters is enabled. Closing the stream never counts as a
-// host load update.
-TEST_P(ConnPoolImplBaseHostLoadUpdatesTest, AttachStreamRecordsHostLoadUpdate) {
-  const uint64_t expected_host_load_updates = GetParam() ? 1 : 0;
+// Attaching a stream to a client counts a request issued on the host. It also marks the host load
+// updates of the cluster (see Upstream::HostLoadUpdates) if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled. Closing the stream never marks them.
+TEST_P(ConnPoolImplBaseHostLoadUpdatesTest, AttachStreamMarksHostLoadUpdates) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
   EXPECT_CALL(dispatcher_, createTimer_(_)).Times(AnyNumber());
-  Stats::Counter& host_load_updates = cluster_->load_report_stats_.upstream_host_load_updates_;
+  Upstream::HostLoadUpdates& host_load_updates = cluster_->host_load_updates_;
 
   EXPECT_CALL(pool_, instantiateActiveClient);
   pool_.newStreamImpl(context_, /*can_send_early_data=*/false);
   ASSERT_EQ(1, clients_.size());
   EXPECT_EQ(0U, host_->stats().rq_total_.value());
-  EXPECT_EQ(0U, host_load_updates.value());
+  EXPECT_FALSE(host_load_updates.take());
 
   // The stream is attached to the client once the connection is established.
   EXPECT_CALL(pool_, onPoolReady);
   clients_.back()->onEvent(Network::ConnectionEvent::Connected);
   EXPECT_EQ(1U, host_->stats().rq_total_.value());
   EXPECT_EQ(1U, host_->stats().rq_active_.value());
-  EXPECT_EQ(expected_host_load_updates, host_load_updates.value());
+  EXPECT_EQ(GetParam(), host_load_updates.take());
 
   clients_.back()->active_streams_ = 0;
   pool_.onStreamClosed(*clients_.back(), false);
   EXPECT_EQ(0U, host_->stats().rq_active_.value());
-  EXPECT_EQ(expected_host_load_updates, host_load_updates.value());
+  EXPECT_FALSE(host_load_updates.take());
 
   dispatcher_.clearDeferredDeleteList();
   clients_.back()->onEvent(Network::ConnectionEvent::RemoteClose);

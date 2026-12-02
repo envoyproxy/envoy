@@ -610,11 +610,10 @@ void LoadMetricStatsImpl::add(const absl::string_view key, double value) {
     ++stat.num_requests_with_metric;
     stat.total_metric_value += value;
   }
-  // Must happen after the host-level update, see
-  // ClusterLoadReportStats::upstream_host_load_updates_.
+  // Must happen after the host-level update, see HostLoadUpdates.
   if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.restart_features.lrs_skip_idle_clusters")) {
-    if (update_counter_ != nullptr) {
-      update_counter_->inc();
+    if (host_load_updates_ != nullptr) {
+      host_load_updates_->mark();
     }
   }
 }
@@ -672,8 +671,7 @@ HostDescriptionImplBase::HostDescriptionImplBase(
       endpoint_metadata_(endpoint_metadata), locality_metadata_(locality_metadata),
       locality_(std::move(locality)),
       locality_zone_stat_name_(locality_->zone(), cluster->statsScope().symbolTable()),
-      load_metric_stats_(cluster->loadReportStats().upstream_host_load_updates_),
-      priority_(priority),
+      load_metric_stats_(cluster->hostLoadUpdates()), priority_(priority),
       // TODO(wbpcode): This should be resolved.
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
       socket_factory_(resolveTransportSocketFactory(dest_address, endpoint_metadata_.get())) {

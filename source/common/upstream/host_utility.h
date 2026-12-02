@@ -73,25 +73,26 @@ public:
 
   /**
    * Charges a request issued to a host for EDS load reporting: increments HostStats::rq_total_
-   * and HostStats::rq_active_ and counts a host load update on the host's cluster. rq_active_ is
-   * decremented directly when the request completes; that does not count as a host load update.
+   * and HostStats::rq_active_ and marks the host load updates of the host's cluster. rq_active_
+   * is decremented directly when the request completes; that is not a host load update.
    *
    * The per-host load report stats (rq_total_, rq_success_ and rq_error_) must only be updated
-   * through these helpers, which increment the host stat first and
-   * ClusterLoadReportStats::upstream_host_load_updates_ second, see the documentation of that
-   * counter in envoy/upstream/upstream.h. tools/code_format/check_format.py enforces this.
+   * through these helpers, which increment the host stat first and mark
+   * ClusterInfo::hostLoadUpdates() second, see the documentation of HostLoadUpdates in
+   * envoy/upstream/upstream.h. tools/code_format/check_format.py enforces this. The host load
+   * updates are only marked if envoy.restart_features.lrs_skip_idle_clusters is enabled.
    */
   static void chargeRequestIssued(const HostDescription& host);
 
   /**
    * Charges a successful request to a host for EDS load reporting: increments
-   * HostStats::rq_success_ and counts a host load update on the host's cluster.
+   * HostStats::rq_success_ and marks the host load updates of the host's cluster.
    */
   static void chargeRequestSuccess(const HostDescription& host);
 
   /**
    * Charges a failed request to a host for EDS load reporting: increments HostStats::rq_error_
-   * and counts a host load update on the host's cluster.
+   * and marks the host load updates of the host's cluster.
    */
   static void chargeRequestError(const HostDescription& host);
 };

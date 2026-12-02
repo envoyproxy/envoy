@@ -214,7 +214,7 @@ paths:
 
   # Files that may update the per-host load report stats (HostStats::rq_total_, rq_success_ and
   # rq_error_) directly. Everything else must use the HostUtility::chargeRequest*() helpers, which
-  # also count a host load update on the cluster (ClusterLoadReportStats::upstream_host_load_updates_).
+  # also mark the host load updates of the cluster (ClusterInfo::hostLoadUpdates()).
   host_load_update:
     include:
     - source/common/upstream/host_utility.cc

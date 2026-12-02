@@ -35,12 +35,10 @@ namespace Envoy {
 namespace Upstream {
 namespace {
 
-// The data plane updates a host's load stats first and then increments the cluster's
-// upstream_host_load_updates_ counter (see ClusterLoadReportStats). The mock hosts used in these
-// tests are not wired to their cluster, so the tests have to do the same by hand.
-void recordHostLoadUpdate(const Cluster& cluster) {
-  cluster.info()->loadReportStats().upstream_host_load_updates_.inc();
-}
+// The data plane updates a host's load stats first and then marks the host load updates of the
+// cluster (see HostLoadUpdates). The mock hosts used in these tests are not wired to their
+// cluster, so the tests have to do the same by hand.
+void recordHostLoadUpdate(const Cluster& cluster) { cluster.info()->hostLoadUpdates().mark(); }
 
 // Base of the fixtures below, which run every test with the skipping of idle clusters
 // (envoy.restart_features.lrs_skip_idle_clusters) both enabled and disabled. The reports must

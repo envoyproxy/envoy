@@ -32,9 +32,7 @@ MakeRequestTemplate(const LocalInfo::LocalInfo& local_info) {
 }
 
 // Latches the load stats of a newly tracked cluster and of all its hosts, so that only load
-// incurred from now on is reported for it. Like in addClusterStats(), the host load update counter
-// is latched before the host stats, so that an update racing with this is observed by the next
-// latch of the counter.
+// incurred from now on is reported for it.
 //
 // The custom load metrics of the hosts (HostDescription::loadMetricStats()) are deliberately not
 // latched, which preserves the long-standing behavior: metrics recorded before the cluster was
@@ -46,7 +44,6 @@ MakeRequestTemplate(const LocalInfo::LocalInfo& local_info) {
 // cluster. LoadStatsReporterImplTest.NewlyTrackedClusterStatsAreLatched* pin the current behavior.
 void latchClusterLoadStats(const Cluster& cluster) {
   ClusterLoadReportStats& load_report_stats = cluster.info()->loadReportStats();
-  load_report_stats.upstream_host_load_updates_.latch();
   for (const HostSetPtr& host_set : cluster.prioritySet().hostSetsPerPriority()) {
     for (const HostSharedPtr& host : host_set->hosts()) {
       host->stats().rq_success_.latch();
@@ -175,12 +172,12 @@ void LoadStatsReporterImpl::addClusterStats(
     cluster_stats->set_cluster_service_name(name);
   }
   ClusterLoadReportStats& load_report_stats = cluster_info->loadReportStats();
-  // Latch the host load update counter before visiting the hosts. Writers update the host stats
-  // before incrementing the counter, so any update that this visit does not observe is observed by
-  // the next latch of the counter: skipping a cluster never loses an update, it is at most
-  // reported one period later.
-  const bool hosts_updated = load_report_stats.upstream_host_load_updates_.latch() != 0;
-  if (!skip_idle_clusters || hosts_updated || state.requests_in_progress) {
+  // Take the host load updates before visiting the hosts. Writers update the host stats before
+  // marking them, so any update that this visit does not observe is found by the next take():
+  // skipping a cluster never loses an update, it is at most reported one period later. The
+  // updates are only marked, and therefore only taken, if idle clusters are skipped.
+  const bool hosts_updated = !skip_idle_clusters || cluster_info->hostLoadUpdates().take();
+  if (hosts_updated || state.requests_in_progress) {
     state.requests_in_progress =
         addLocalityStats(*cluster_stats, cluster, report_load_for_non_zero_stats);
   }

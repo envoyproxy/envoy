@@ -394,9 +394,9 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_fixed_heap_use_allocated);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_use_oghttp2);
 
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_least_request_lb_count_pending_requests);
-// Skip visiting the hosts of clusters without load to report in the LRS client, and count the
-// host load updates that this relies on, see ClusterLoadReportStats::upstream_host_load_updates_.
-// A restart feature, as the data plane, which counts the updates, and the LRS client, which skips
+// Skip visiting the hosts of clusters without load to report in the LRS client, and mark the
+// host load updates that this relies on, see HostLoadUpdates in envoy/upstream/upstream.h.
+// A restart feature, as the data plane, which marks the updates, and the LRS client, which skips
 // the clusters without any, must agree. The cluster bookkeeping of the LRS client, which was
 // reworked in #49353, is not guarded.
 // TODO(pradeepcrao): Flip to true after prod testing.

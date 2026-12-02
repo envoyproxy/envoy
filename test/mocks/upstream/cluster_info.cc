@@ -118,6 +118,7 @@ MockClusterInfo::MockClusterInfo()
     return *transport_socket_matcher_;
   });
   ON_CALL(*this, loadReportStats()).WillByDefault(ReturnRef(load_report_stats_));
+  ON_CALL(*this, hostLoadUpdates()).WillByDefault(ReturnRef(host_load_updates_));
   ON_CALL(*this, requestResponseSizeStats())
       .WillByDefault(Return(ClusterRequestResponseSizeStatsOptRef(*request_response_size_stats_)));
   ON_CALL(*this, timeoutBudgetStats())

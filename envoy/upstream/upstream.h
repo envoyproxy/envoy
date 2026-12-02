@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -946,19 +947,11 @@ public:
  * total_dropped_requests and dropped_requests, which correspond to the upstream_rq_dropped and
  * upstream_rq_drop_overload counter here. These are latched by LoadStatsReporter interface
  * implementations, independent of the normal stats sink flushing.
- *
- * upstream_host_load_updates counts updates to the per-host load report stats of the cluster's
- * hosts: requests issued (HostStats::rq_total_), requests completed (HostStats::rq_success_ and
- * HostStats::rq_error_) and custom load metrics recorded (LoadMetricStats::add()). Writers MUST
- * update the host-level stat first and increment this counter second; the request stats are
- * updated through HostUtility::chargeRequestIssued/Success/Error(), which does both. It is never
- * reported to the LRS server; LoadStatsReporter implementations latch it to detect clusters whose
- * hosts have nothing to report, so that they do not need to visit every host of every cluster.
+
  */
 #define ALL_CLUSTER_LOAD_REPORT_STATS(COUNTER, GAUGE, HISTOGRAM, TEXT_READOUT, STATNAME)           \
   COUNTER(upstream_rq_dropped)                                                                     \
-  COUNTER(upstream_rq_drop_overload)                                                               \
-  COUNTER(upstream_host_load_updates)
+  COUNTER(upstream_rq_drop_overload)
 
 /**
  * Cluster circuit breakers gauges. Note that we do not generate a stats
@@ -1166,6 +1159,47 @@ class TypedLoadBalancerFactory;
  */
 using AddressSelectFn = std::function<const Network::Address::InstanceConstSharedPtr(
     const Network::Address::InstanceConstSharedPtr&)>;
+
+/**
+ * Tracks whether the per-host load report stats of a cluster's hosts were updated since the load
+ * stats reporter last took the updates. The per-host load report stats are the requests issued
+ * (HostStats::rq_total_), the requests completed (HostStats::rq_success_ and
+ * HostStats::rq_error_) and the custom load metrics recorded (LoadMetricStats::add()). This lets
+ * LoadStatsReporter implementations detect clusters whose hosts have nothing to report, so that
+ * they do not need to visit every host of every cluster.
+ *
+ * Writers MUST update the host-level stat first and call mark() second; the request stats are
+ * updated through HostUtility::chargeRequestIssued/Success/Error(), which does both. Reporters
+ * MUST call take() before they visit the hosts. An update that a visit does not observe is then
+ * marked after the take() that preceded the visit, so it is found by the next take(): skipping a
+ * cluster never loses an update, it is at most reported one period later.
+ *
+ * Updates are only marked if envoy.restart_features.lrs_skip_idle_clusters is enabled, so take()
+ * can only be relied on in that case.
+ */
+class HostLoadUpdates {
+public:
+  /**
+   * Marks the per-host load report stats of the cluster as updated. This is called for every
+   * request by all workers, so the flag is tested first and only written if it is not set yet:
+   * writing it unconditionally would make the workers contend for its cache line. The test must
+   * remain a sequentially consistent load; with a weaker one a writer could miss a concurrent
+   * take() and leave an update unmarked that the reporter did not observe.
+   */
+  void mark() {
+    if (!updated_.load()) {
+      updated_.store(true);
+    }
+  }
+
+  /**
+   * @return bool whether mark() was called since the last call of take(). Resets the mark.
+   */
+  bool take() { return updated_.exchange(false); }
+
+private:
+  std::atomic<bool> updated_{false};
+};
 
 /**
  * Information about a given upstream cluster.
@@ -1398,6 +1432,12 @@ public:
    * @return ClusterLoadReportStats& load report stats for this cluster.
    */
   virtual ClusterLoadReportStats& loadReportStats() const PURE;
+
+  /**
+   * @return HostLoadUpdates& whether the per-host load report stats of this cluster's hosts were
+   *         updated since the load stats reporter last took the updates.
+   */
+  virtual HostLoadUpdates& hostLoadUpdates() const PURE;
 
   /**
    * @return ClusterRequestResponseSizeStatsOptRef stats to track headers/body sizes of

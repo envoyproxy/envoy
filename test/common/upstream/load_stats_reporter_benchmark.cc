@@ -62,6 +62,11 @@ public:
   // per-cluster path (edsServiceName(), loadReportStats(), prioritySet() and the host set) still go
   // through gmock, which inflates the per-cluster floor of all variants equally.
   const std::string& name() const override { return name_; }
+
+  // Only called on the per-cluster path when idle clusters are skipped. Bypass gmock for it as
+  // well, so that its overhead is not charged to just the variants that skip idle clusters; in
+  // production ClusterInfoImpl::hostLoadUpdates() is a plain accessor.
+  HostLoadUpdates& hostLoadUpdates() const override { return host_load_updates_; }
 };
 
 class BenchmarkCluster : public NiceMock<MockClusterMockPrioritySet> {
@@ -249,7 +254,7 @@ void bmSendLoadStatsRequest(::benchmark::State& state, bool skip_idle_clusters,
            cluster.prioritySet().hostSetsPerPriority()[0]->hostsPerLocality().get()[0]) {
         // What the data plane records for a request that was issued, completed successfully and
         // carried an ORCA load report. The hosts are real HostImpls, so recording the load metric
-        // also counts a host load update on the cluster when idle clusters are skipped.
+        // also marks the host load updates of the cluster when idle clusters are skipped.
         host->stats().rq_total_.inc();
         host->stats().rq_success_.inc();
         host->loadMetricStats().add("cpu_utilization", 0.5);

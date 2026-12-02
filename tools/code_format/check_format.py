@@ -776,16 +776,16 @@ class FormatChecker:
             report_error(
                 "Don't lookup stats by name at runtime; use StatName saved during construction")
 
-        # The per-host load report stats must be updated through HostUtility, which also counts a
-        # host load update on the cluster. The LRS client relies on that counter to skip the hosts
+        # The per-host load report stats must be updated through HostUtility, which also marks the
+        # host load updates of the cluster. The LRS client relies on that mark to skip the hosts
         # of clusters without load to report, so a direct update may not be reported in time.
         if self.is_in_subdir(file_path, 'source', 'contrib') and \
             not self.allow_listed_for_host_load_update(file_path) and \
             self.config.re["host_load_stats_update"].search(line):
             report_error(
                 "Don't update HostStats::rq_total_, rq_success_ or rq_error_ directly; use "
-                "HostUtility::chargeRequestIssued/Success/Error(), which also count a host load "
-                "update on the cluster (see ClusterLoadReportStats::upstream_host_load_updates_)")
+                "HostUtility::chargeRequestIssued/Success/Error(), which also mark the host load "
+                "updates of the cluster (see ClusterInfo::hostLoadUpdates())")
 
         if self.config.re["mangled_protobuf_name"].search(line):
             report_error("Don't use mangled Protobuf names for enum constants")
