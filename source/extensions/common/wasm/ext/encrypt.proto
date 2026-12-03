@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package envoy.source.extensions.common.wasm;
+
+// Arguments for encrypting data.
+//
+// The ``algorithm`` uses the case-sensitive JWA names from RFC 7518:
+//
+// * Key encryption with an RSA public key: ``RSA1_5``, ``RSA-OAEP``, ``RSA-OAEP-256``,
+//   ``RSA-OAEP-384``, ``RSA-OAEP-512``. The key goes in ``key`` (DER) or ``key_pem`` (PEM).
+// * AES-GCM: ``A128GCM``, ``A192GCM``, ``A256GCM`` (also accepted as ``A128GCMKW``,
+//   ``A192GCMKW``, ``A256GCMKW``). ``key`` is the raw AES key.
+// * AES-CBC with HMAC-SHA2: ``A128CBC-HS256``, ``A192CBC-HS384``, ``A256CBC-HS512``. ``key`` is
+//   the raw composite key (MAC key followed by the encryption key).
+message EncryptArguments {
+  string algorithm = 1; // JWA algorithm name (e.g., "RSA-OAEP-256", "A256GCM")
+  bytes key = 2;        // Public key in DER format for RSA, raw key otherwise
+  string key_pem = 3;   // Public key in PEM format for RSA (mutually exclusive with key)
+  bytes plaintext = 4;  // Data to encrypt
+  bytes iv = 5;         // Initialization vector for GCM/CBC; generated randomly when empty
+  bytes aad = 6;        // Additional authenticated data for GCM/CBC
+}
+
+// Result of the encryption.
+message EncryptResult {
+  bool result = 1;      // True if encryption was successful
+  bytes ciphertext = 2; // The encrypted data
+  bytes iv = 3;         // Initialization vector used (GCM/CBC only)
+  bytes tag = 4;        // Authentication tag (GCM/CBC only)
+  string error = 5;     // Error message if encryption failed
+};

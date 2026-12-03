@@ -4,9 +4,13 @@
 #include "source/common/crypto/utility.h"
 #include "source/common/crypto/utility_impl.h"
 
+#include "test/test_common/environment.h"
 #include "test/test_common/status_utility.h"
 
 #include "gtest/gtest.h"
+#include "openssl/pem.h"
+#include "openssl/rsa.h"
+#include "openssl/x509.h"
 
 namespace Envoy {
 namespace Common {
@@ -729,6 +733,344 @@ TEST(UtilityTest, TestSha256DigestFromStringViewMatchesBuffer) {
 
   EXPECT_EQ(Hex::encode(UtilitySingleton::get().getSha256Digest(buffer)),
             Hex::encode(UtilitySingleton::get().getSha256Digest(buffer.toString())));
+}
+
+//
+// Encryption and decryption.
+//
+
+std::vector<uint8_t> toBytes(absl::string_view text) {
+  return std::vector<uint8_t>(text.begin(), text.end());
+}
+
+std::vector<uint8_t> fromHex(absl::string_view hex) { return Hex::decode(std::string(hex)); }
+
+std::string readTlsTestData(absl::string_view file) {
+  return TestEnvironment::readFileToStringForTest(
+      TestEnvironment::runfilesPath(absl::StrCat("test/common/tls/test_data/", file)));
+}
+
+PKeyObjectPtr rsaPrivateKey() {
+  return UtilitySingleton::get().importPrivateKeyPEM(readTlsTestData("san_dns_key.pem"));
+}
+
+// The public key of san_dns_key.pem, taken from its certificate.
+PKeyObjectPtr rsaPublicKey() {
+  const std::string pem = readTlsTestData("san_dns_cert.pem");
+  bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(pem.data(), pem.size()));
+  bssl::UniquePtr<X509> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
+  RELEASE_ASSERT(cert != nullptr, "Failed to read san_dns_cert.pem");
+  return std::make_unique<PKeyObject>(X509_get_pubkey(cert.get()));
+}
+
+// RSA algorithm name and the OAEP digest it must use (nullptr for PKCS#1 v1.5).
+using RsaCase = std::pair<std::string, const EVP_MD* (*)()>;
+
+class RsaEncryptionTest : public testing::TestWithParam<RsaCase> {};
+
+INSTANTIATE_TEST_SUITE_P(Algorithms, RsaEncryptionTest,
+                         testing::Values(RsaCase{"RSA1_5", nullptr}, RsaCase{"RSA-OAEP", EVP_sha1},
+                                         RsaCase{"RSA-OAEP-256", EVP_sha256},
+                                         RsaCase{"RSA-OAEP-384", EVP_sha384},
+                                         RsaCase{"RSA-OAEP-512", EVP_sha512}));
+
+TEST_P(RsaEncryptionTest, RoundTrip) {
+  const auto& [algorithm, md] = GetParam();
+  const auto plaintext = toBytes("a content encryption key");
+  auto public_key = rsaPublicKey();
+  auto private_key = rsaPrivateKey();
+
+  auto ciphertext = UtilitySingleton::get().encryptAsymmetric(algorithm, *public_key, plaintext);
+  ASSERT_OK(ciphertext);
+  EXPECT_EQ(256, ciphertext->size());
+  auto decrypted = UtilitySingleton::get().decryptAsymmetric(algorithm, *private_key, *ciphertext);
+  ASSERT_OK(decrypted);
+  EXPECT_EQ(plaintext, *decrypted);
+
+  // The ciphertext uses the padding and digest the algorithm name requires: decrypt it with
+  // BoringSSL configured directly.
+  bssl::UniquePtr<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new(private_key->getEVP_PKEY(), nullptr));
+  ASSERT_EQ(1, EVP_PKEY_decrypt_init(ctx.get()));
+  if (md == nullptr) {
+    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING));
+  } else {
+    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING));
+    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), md()));
+    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), md()));
+  }
+  std::vector<uint8_t> reference(256);
+  size_t reference_len = reference.size();
+  ASSERT_EQ(1, EVP_PKEY_decrypt(ctx.get(), reference.data(), &reference_len, ciphertext->data(),
+                                ciphertext->size()));
+  reference.resize(reference_len);
+  EXPECT_EQ(plaintext, reference);
+}
+
+TEST_P(RsaEncryptionTest, Errors) {
+  const std::string& algorithm = GetParam().first;
+  const std::string invalid_key = absl::StrCat("Invalid key: ", algorithm, " requires an RSA key.");
+  auto public_key = rsaPublicKey();
+  auto private_key = rsaPrivateKey();
+
+  auto ec_key =
+      UtilitySingleton::get().importPrivateKeyPEM(readTlsTestData("selfsigned_ecdsa_p256_key.pem"));
+  ASSERT_NE(nullptr, ec_key->getEVP_PKEY());
+  EXPECT_THAT(UtilitySingleton::get().encryptAsymmetric(algorithm, *ec_key, toBytes("data")),
+              HasStatusMessage(invalid_key));
+  PKeyObject empty_key;
+  EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric(algorithm, empty_key, toBytes("data")),
+              HasStatusMessage(invalid_key));
+
+  EXPECT_THAT(UtilitySingleton::get().encryptAsymmetric(algorithm, *public_key,
+                                                        std::vector<uint8_t>(256, 'a')),
+              HasStatusMessage("Failed to encrypt."));
+
+  auto ciphertext =
+      UtilitySingleton::get().encryptAsymmetric(algorithm, *public_key, toBytes("data"));
+  ASSERT_OK(ciphertext);
+  (*ciphertext)[10] ^= 0x01;
+  EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric(algorithm, *private_key, *ciphertext),
+              HasStatusMessage("Failed to decrypt."));
+}
+
+TEST(UtilityTest, RsaUnsupportedAlgorithm) {
+  auto public_key = rsaPublicKey();
+  EXPECT_THAT(
+      UtilitySingleton::get().encryptAsymmetric("RSA-OAEP-1024", *public_key, toBytes("data")),
+      HasStatusMessage("RSA-OAEP-1024 is not supported."));
+  EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric("A128GCM", *public_key, toBytes("data")),
+              HasStatusMessage("A128GCM is not supported."));
+  // Algorithm names are case-sensitive.
+  EXPECT_THAT(
+      UtilitySingleton::get().encryptAsymmetric("rsa-oaep-256", *public_key, toBytes("data")),
+      HasStatusMessage("rsa-oaep-256 is not supported."));
+}
+
+// Symmetric algorithm, key length, and the expected ciphertext and tag of a published test vector.
+struct SymmetricCase {
+  std::string algorithm;
+  size_t key_length;
+  std::string ciphertext;
+  std::string tag;
+};
+
+// Test cases 2, 8 and 14 of the GCM specification: all-zero key and IV, 16 zero bytes of plaintext.
+class AesGcmTest : public testing::TestWithParam<SymmetricCase> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    Algorithms, AesGcmTest,
+    testing::Values(SymmetricCase{"A128GCM", 16, "0388dace60b6a392f328c2b971b2fe78",
+                                  "ab6e47d42cec13bdf53a67b21257bddf"},
+                    SymmetricCase{"A192GCM", 24, "98e7247c07f0fe411c267e4384b0f600",
+                                  "2ff58d80033927ab8ef4d4587514f0fb"},
+                    SymmetricCase{"A256GCM", 32, "cea7403d4d606b6e074ec5d3baf39d18",
+                                  "d0d1c8a799996bf0265b98b5d48ab919"},
+                    SymmetricCase{"A128GCMKW", 16, "0388dace60b6a392f328c2b971b2fe78",
+                                  "ab6e47d42cec13bdf53a67b21257bddf"},
+                    SymmetricCase{"A192GCMKW", 24, "98e7247c07f0fe411c267e4384b0f600",
+                                  "2ff58d80033927ab8ef4d4587514f0fb"},
+                    SymmetricCase{"A256GCMKW", 32, "cea7403d4d606b6e074ec5d3baf39d18",
+                                  "d0d1c8a799996bf0265b98b5d48ab919"}));
+
+TEST_P(AesGcmTest, KnownAnswer) {
+  const auto& param = GetParam();
+  const std::vector<uint8_t> key(param.key_length, 0);
+  const std::vector<uint8_t> iv(12, 0);
+  const std::vector<uint8_t> plaintext(16, 0);
+
+  auto encrypted =
+      UtilitySingleton::get().encryptSymmetric(param.algorithm, key, plaintext, iv, {});
+  ASSERT_OK(encrypted);
+  EXPECT_EQ(param.ciphertext, Hex::encode(encrypted->ciphertext));
+  EXPECT_EQ(iv, encrypted->iv);
+  EXPECT_EQ(param.tag, Hex::encode(encrypted->tag));
+
+  auto decrypted = UtilitySingleton::get().decryptSymmetric(
+      param.algorithm, key, fromHex(param.ciphertext), iv, {}, fromHex(param.tag));
+  ASSERT_OK(decrypted);
+  EXPECT_EQ(plaintext, *decrypted);
+}
+
+TEST_P(AesGcmTest, Errors) {
+  const auto& param = GetParam();
+  const std::vector<uint8_t> key(param.key_length, 0);
+  const auto aad = toBytes("protected header");
+
+  // An empty IV generates a random one.
+  auto encrypted = UtilitySingleton::get().encryptSymmetric(param.algorithm, key, {}, {}, aad);
+  ASSERT_OK(encrypted);
+  EXPECT_EQ(12, encrypted->iv.size());
+  auto decrypted = UtilitySingleton::get().decryptSymmetric(param.algorithm, key, {}, encrypted->iv,
+                                                            aad, encrypted->tag);
+  ASSERT_OK(decrypted);
+  EXPECT_TRUE(decrypted->empty());
+
+  auto bad_tag = encrypted->tag;
+  bad_tag[0] ^= 0x01;
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, {}, encrypted->iv, aad,
+                                                       bad_tag),
+              HasStatusMessage("Failed to decrypt: authentication failed."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, {}, encrypted->iv, {},
+                                                       encrypted->tag),
+              HasStatusMessage("Failed to decrypt: authentication failed."));
+
+  EXPECT_THAT(UtilitySingleton::get().encryptSymmetric(param.algorithm, key, {},
+                                                       std::vector<uint8_t>(16), {}),
+              HasStatusMessage("Invalid IV length: expected 12 bytes, got 16."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, {},
+                                                       std::vector<uint8_t>(8), {}, bad_tag),
+              HasStatusMessage("Invalid IV length: expected 12 bytes, got 8."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, {}, encrypted->iv, {},
+                                                       std::vector<uint8_t>(12)),
+              HasStatusMessage("Invalid tag length: expected 16 bytes, got 12."));
+}
+
+// RFC 7518 appendix B. The key is the bytes 0x00, 0x01, ... of the given length.
+constexpr absl::string_view kCbcPlaintext =
+    "A cipher system must not be required to be secret, and it must be able to fall into the "
+    "hands of the enemy without inconvenience";
+constexpr absl::string_view kCbcAad = "The second principle of Auguste Kerckhoffs";
+constexpr absl::string_view kCbcIv = "1af38c2dc2b96ffdd86694092341bc04";
+
+std::vector<uint8_t> rfc7518Key(size_t length) {
+  std::vector<uint8_t> key(length);
+  for (size_t i = 0; i < length; ++i) {
+    key[i] = static_cast<uint8_t>(i);
+  }
+  return key;
+}
+
+class AesCbcHmacTest : public testing::TestWithParam<SymmetricCase> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    Algorithms, AesCbcHmacTest,
+    testing::Values(
+        SymmetricCase{"A128CBC-HS256", 32,
+                      "c80edfa32ddf39d5ef00c0b468834279a2e46a1b8049f792f76bfe54b903a9c9a94ac9b47ad2"
+                      "655c5f10f9aef71427e2fc6f9b3f399a221489f16362c703233609d45ac69864e3321cf82935"
+                      "ac4096c86e133314c54019e8ca7980dfa4b9cf1b384c486f3a54c51078158ee5d79de59fbd34"
+                      "d848b3d69550a67646344427ade54b8851ffb598f7f80074b9473c82e2db",
+                      "652c3fa36b0a7c5b3219fab3a30bc1c4"},
+        SymmetricCase{"A192CBC-HS384", 48,
+                      "ea65da6b59e61edb419be62d19712ae5d303eeb50052d0dfd6697f77224c8edb000d279bdc14"
+                      "c1072654bd30944230c657bed4ca0c9f4a8466f22b226d1746214bf8cfc2400add9f5126e479"
+                      "663fc90b3bed787a2f0ffcbf3904be2a641d5c2105bfe591bae23b1d7449e532eef60a9ac8bb"
+                      "6c6b01d35d49787bcd57ef484927f280adc91ac0c4e79c7b11efc60054e3",
+                      "8490ac0e58949bfe51875d733f93ac2075168039ccc733d7"},
+        SymmetricCase{"A256CBC-HS512", 64,
+                      "4affaaadb78c31c5da4b1b590d10ffbd3dd8d5d302423526912da037ecbcc7bd822c301dd67c"
+                      "373bccb584ad3e9279c2e6d12a1374b77f077553df829410446b36ebd97066296ae6427ea75c"
+                      "2e0846a11a09ccf5370dc80bfecbad28c73f09b3a3b75e662a2594410ae496b2e2e6609e31e6"
+                      "e02cc837f053d21f37ff4f51950bbe2638d09dd7a4930930806d0703b1f6",
+                      "4dd3b4c088a7f45c216839645b2012bf2e6269a8c56a816dbc1b267761955bc5"}));
+
+TEST_P(AesCbcHmacTest, KnownAnswer) {
+  const auto& param = GetParam();
+  const auto key = rfc7518Key(param.key_length);
+
+  auto encrypted = UtilitySingleton::get().encryptSymmetric(
+      param.algorithm, key, toBytes(kCbcPlaintext), fromHex(kCbcIv), toBytes(kCbcAad));
+  ASSERT_OK(encrypted);
+  EXPECT_EQ(param.ciphertext, Hex::encode(encrypted->ciphertext));
+  EXPECT_EQ(kCbcIv, Hex::encode(encrypted->iv));
+  EXPECT_EQ(param.tag, Hex::encode(encrypted->tag));
+
+  auto decrypted = UtilitySingleton::get().decryptSymmetric(
+      param.algorithm, key, fromHex(param.ciphertext), fromHex(kCbcIv), toBytes(kCbcAad),
+      fromHex(param.tag));
+  ASSERT_OK(decrypted);
+  EXPECT_EQ(toBytes(kCbcPlaintext), *decrypted);
+}
+
+TEST_P(AesCbcHmacTest, Errors) {
+  const auto& param = GetParam();
+  const auto key = rfc7518Key(param.key_length);
+  const auto ciphertext = fromHex(param.ciphertext);
+  const auto iv = fromHex(kCbcIv);
+
+  // An empty IV generates a random one, and empty plaintext is padded to one block.
+  auto encrypted = UtilitySingleton::get().encryptSymmetric(param.algorithm, key, {}, {}, {});
+  ASSERT_OK(encrypted);
+  EXPECT_EQ(16, encrypted->iv.size());
+  EXPECT_EQ(16, encrypted->ciphertext.size());
+  EXPECT_EQ(param.key_length / 2, encrypted->tag.size());
+  auto decrypted = UtilitySingleton::get().decryptSymmetric(
+      param.algorithm, key, encrypted->ciphertext, encrypted->iv, {}, encrypted->tag);
+  ASSERT_OK(decrypted);
+  EXPECT_TRUE(decrypted->empty());
+
+  auto bad_tag = fromHex(param.tag);
+  bad_tag.back() ^= 0x01;
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, ciphertext, iv,
+                                                       toBytes(kCbcAad), bad_tag),
+              HasStatusMessage("Failed to decrypt: authentication failed."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, ciphertext, iv, {},
+                                                       fromHex(param.tag)),
+              HasStatusMessage("Failed to decrypt: authentication failed."));
+
+  EXPECT_THAT(UtilitySingleton::get().encryptSymmetric(param.algorithm, key, {},
+                                                       std::vector<uint8_t>(12), {}),
+              HasStatusMessage("Invalid IV length: expected 16 bytes, got 12."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, ciphertext,
+                                                       std::vector<uint8_t>(12), {}, bad_tag),
+              HasStatusMessage("Invalid IV length: expected 16 bytes, got 12."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(param.algorithm, key, ciphertext, iv, {},
+                                                       std::vector<uint8_t>(8)),
+              HasStatusMessage(absl::StrCat("Invalid tag length: expected ", param.key_length / 2,
+                                            " bytes, got 8.")));
+}
+
+// An authentic ciphertext with invalid padding can only be created with the MAC key, so the tag is
+// computed here: HMAC-SHA256(MAC_KEY, IV || E || AL) truncated to 16 bytes, with empty AAD.
+TEST(UtilityTest, AesCbcHmacInvalidPadding) {
+  const auto key = rfc7518Key(32);
+  const std::vector<uint8_t> mac_key(key.begin(), key.begin() + 16);
+  const auto iv = fromHex(kCbcIv);
+  // Encrypting 16 zero bytes gives two blocks. The first block alone decrypts to a block ending in
+  // 0x00, which is not valid PKCS#7 padding.
+  auto encrypted = UtilitySingleton::get().encryptSymmetric("A128CBC-HS256", key,
+                                                            std::vector<uint8_t>(16, 0), iv, {});
+  ASSERT_OK(encrypted);
+  const std::vector<uint8_t> first_block(encrypted->ciphertext.begin(),
+                                         encrypted->ciphertext.begin() + 16);
+
+  std::string mac_input(iv.begin(), iv.end());
+  mac_input.append(first_block.begin(), first_block.end());
+  mac_input.append(8, '\0');
+  auto tag = UtilitySingleton::get().getSha256Hmac(mac_key, mac_input);
+  tag.resize(16);
+  EXPECT_THAT(
+      UtilitySingleton::get().decryptSymmetric("A128CBC-HS256", key, first_block, iv, {}, tag),
+      HasStatusMessage("Failed to decrypt."));
+}
+
+TEST(UtilityTest, SymmetricInvalidAlgorithmAndKeyLength) {
+  EXPECT_THAT(
+      UtilitySingleton::get().encryptSymmetric("A128CTR", std::vector<uint8_t>(16), {}, {}, {}),
+      HasStatusMessage("A128CTR is not supported."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric("RSA-OAEP", std::vector<uint8_t>(16), {}, {},
+                                                       {}, {}),
+              HasStatusMessage("RSA-OAEP is not supported."));
+  // Algorithm names are case-sensitive.
+  EXPECT_THAT(
+      UtilitySingleton::get().encryptSymmetric("a256gcm", std::vector<uint8_t>(32), {}, {}, {}),
+      HasStatusMessage("a256gcm is not supported."));
+
+  for (const auto& [algorithm, key_length] :
+       std::vector<std::pair<std::string, size_t>>{{"A128GCM", 16},
+                                                   {"A192GCM", 24},
+                                                   {"A256GCM", 32},
+                                                   {"A128CBC-HS256", 32},
+                                                   {"A192CBC-HS384", 48},
+                                                   {"A256CBC-HS512", 64}}) {
+    const std::string message = absl::StrCat("Invalid key length for ", algorithm, ": expected ",
+                                             key_length, " bytes, got ", key_length - 1, ".");
+    const std::vector<uint8_t> short_key(key_length - 1);
+    EXPECT_THAT(UtilitySingleton::get().encryptSymmetric(algorithm, short_key, {}, {}, {}),
+                HasStatusMessage(message));
+    EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(algorithm, short_key, {}, {}, {}, {}),
+                HasStatusMessage(message));
+  }
 }
 
 } // namespace

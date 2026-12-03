@@ -1,5 +1,7 @@
 #include "source/common/common/logger.h"
 #include "source/extensions/common/wasm/ext/declare_property.pb.h"
+#include "source/extensions/common/wasm/ext/decrypt.pb.h"
+#include "source/extensions/common/wasm/ext/encrypt.pb.h"
 #include "source/extensions/common/wasm/ext/set_envoy_filter_state.pb.h"
 #include "source/extensions/common/wasm/ext/sign.pb.h"
 #include "source/extensions/common/wasm/ext/verify_signature.pb.h"
@@ -13,6 +15,7 @@
 #include "source/common/crypto/crypto_impl.h"
 #include "source/common/crypto/utility.h"
 
+#include "absl/strings/match.h"
 #include "absl/types/span.h"
 #include "zlib.h"
 
@@ -64,6 +67,31 @@ importPrivateKey(Envoy::Common::Crypto::Utility& crypto_util,
   } else {
     return nullptr; // No key provided
   }
+}
+
+absl::Span<const uint8_t> toSpan(const std::string& data) {
+  return absl::MakeSpan(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+
+// The RSA key encryption algorithms (RSA1_5, RSA-OAEP, ...) use a public/private key pair. All
+// other algorithms use a raw symmetric key.
+bool isAsymmetricEncryptionAlgorithm(absl::string_view algorithm) {
+  return absl::StartsWith(algorithm, "RSA");
+}
+
+// Helper function to import an RSA key from either PEM or DER format. Returns nullptr if both or
+// neither are provided.
+Envoy::Common::Crypto::PKeyObjectPtr
+importEncryptionKey(Envoy::Common::Crypto::Utility& crypto_util, const std::string& der,
+                    const std::string& pem, bool is_public) {
+  if (der.empty() == pem.empty()) {
+    return nullptr;
+  }
+  if (!pem.empty()) {
+    return is_public ? crypto_util.importPublicKeyPEM(pem) : crypto_util.importPrivateKeyPEM(pem);
+  }
+  return is_public ? crypto_util.importPublicKeyDER(toSpan(der))
+                   : crypto_util.importPrivateKeyDER(toSpan(der));
 }
 } // namespace
 namespace Extensions {
@@ -165,6 +193,93 @@ RegisterForeignFunction registerSignForeignFunction(
         return WasmResult::Ok;
       }
       return WasmResult::BadArgument;
+    });
+
+RegisterForeignFunction registerEncryptForeignFunction(
+    "encrypt",
+    [](WasmBase&, std::string_view arguments,
+       const std::function<void*(size_t size)>& alloc_result) -> WasmResult {
+      envoy::source::extensions::common::wasm::EncryptArguments args;
+      if (!args.ParseFromString(arguments)) {
+        return WasmResult::BadArgument;
+      }
+
+      auto& crypto_util = Envoy::Common::Crypto::UtilitySingleton::get();
+      envoy::source::extensions::common::wasm::EncryptResult encryption_result;
+      absl::Status status;
+      if (isAsymmetricEncryptionAlgorithm(args.algorithm())) {
+        auto key = importEncryptionKey(crypto_util, args.key(), args.key_pem(), true);
+        if (!key) {
+          return WasmResult::BadArgument;
+        }
+        auto output =
+            crypto_util.encryptAsymmetric(args.algorithm(), *key, toSpan(args.plaintext()));
+        status = output.status();
+        if (output.ok()) {
+          encryption_result.set_ciphertext(output->data(), output->size());
+        }
+      } else {
+        if (!args.key_pem().empty()) {
+          return WasmResult::BadArgument; // PEM keys are only used by the RSA algorithms.
+        }
+        auto output = crypto_util.encryptSymmetric(args.algorithm(), toSpan(args.key()),
+                                                   toSpan(args.plaintext()), toSpan(args.iv()),
+                                                   toSpan(args.aad()));
+        status = output.status();
+        if (output.ok()) {
+          encryption_result.set_ciphertext(output->ciphertext.data(), output->ciphertext.size());
+          encryption_result.set_iv(output->iv.data(), output->iv.size());
+          encryption_result.set_tag(output->tag.data(), output->tag.size());
+        }
+      }
+      encryption_result.set_result(status.ok());
+      encryption_result.set_error(status.message());
+
+      auto size = encryption_result.ByteSizeLong();
+      auto result = alloc_result(size);
+      std::ignore = encryption_result.SerializeToArray(result, static_cast<int>(size));
+      return WasmResult::Ok;
+    });
+
+RegisterForeignFunction registerDecryptForeignFunction(
+    "decrypt",
+    [](WasmBase&, std::string_view arguments,
+       const std::function<void*(size_t size)>& alloc_result) -> WasmResult {
+      envoy::source::extensions::common::wasm::DecryptArguments args;
+      if (!args.ParseFromString(arguments)) {
+        return WasmResult::BadArgument;
+      }
+
+      auto& crypto_util = Envoy::Common::Crypto::UtilitySingleton::get();
+      absl::StatusOr<std::vector<uint8_t>> output;
+      if (isAsymmetricEncryptionAlgorithm(args.algorithm())) {
+        auto key = importEncryptionKey(crypto_util, args.key(), args.key_pem(), false);
+        if (!key) {
+          return WasmResult::BadArgument;
+        }
+        output = crypto_util.decryptAsymmetric(args.algorithm(), *key, toSpan(args.ciphertext()));
+      } else {
+        if (!args.key_pem().empty()) {
+          return WasmResult::BadArgument; // PEM keys are only used by the RSA algorithms.
+        }
+        output = crypto_util.decryptSymmetric(args.algorithm(), toSpan(args.key()),
+                                              toSpan(args.ciphertext()), toSpan(args.iv()),
+                                              toSpan(args.aad()), toSpan(args.tag()));
+      }
+
+      envoy::source::extensions::common::wasm::DecryptResult decryption_result;
+      if (output.ok()) {
+        decryption_result.set_result(true);
+        decryption_result.set_plaintext(output->data(), output->size());
+      } else {
+        decryption_result.set_result(false);
+        decryption_result.set_error(output.status().message());
+      }
+
+      auto size = decryption_result.ByteSizeLong();
+      auto result = alloc_result(size);
+      std::ignore = decryption_result.SerializeToArray(result, static_cast<int>(size));
+      return WasmResult::Ok;
     });
 
 RegisterForeignFunction registerCompressForeignFunction(

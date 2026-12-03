@@ -32,6 +32,8 @@ envoy_cc_library(
     ],
     deps = [
         ":declare_property_cc_proto",
+        ":decrypt_cc_proto",
+        ":encrypt_cc_proto",
         ":set_envoy_filter_state_cc_proto",
         ":sign_cc_proto",
         ":verify_signature_cc_proto",
@@ -49,6 +51,8 @@ cc_library(
     tags = ["manual"],
     deps = [
         ":declare_property_cc_proto",
+        ":decrypt_cc_proto",
+        ":encrypt_cc_proto",
         ":node_subset_cc_proto",
         ":set_envoy_filter_state_cc_proto",
         ":sign_cc_proto",
@@ -131,4 +135,28 @@ proto_library(
 cc_proto_library(
     name = "sign_cc_proto",
     deps = [":sign_proto"],
+)
+
+# NB: this target is compiled both to native code and to Wasm. Hence the generic rule.
+proto_library(
+    name = "encrypt_proto",
+    srcs = ["encrypt.proto"],
+)
+
+# NB: this target is compiled both to native code and to Wasm. Hence the generic rule.
+cc_proto_library(
+    name = "encrypt_cc_proto",
+    deps = [":encrypt_proto"],
+)
+
+# NB: this target is compiled both to native code and to Wasm. Hence the generic rule.
+proto_library(
+    name = "decrypt_proto",
+    srcs = ["decrypt.proto"],
+)
+
+# NB: this target is compiled both to native code and to Wasm. Hence the generic rule.
+cc_proto_library(
+    name = "decrypt_cc_proto",
+    deps = [":decrypt_proto"],
 )

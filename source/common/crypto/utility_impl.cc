@@ -1,12 +1,20 @@
 #include "source/common/crypto/utility_impl.h"
 
+#include <limits>
+#include <optional>
+
 #include "source/common/common/assert.h"
 #include "source/common/crypto/crypto_impl.h"
 
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "openssl/cipher.h"
+#include "openssl/err.h"
+#include "openssl/mem.h"
 #include "openssl/pem.h"
+#include "openssl/rand.h"
+#include "openssl/rsa.h"
 
 namespace Envoy {
 namespace Common {
@@ -131,7 +139,417 @@ PKeyObjectPtr importKeyDER(absl::Span<const uint8_t> key, ParseFunction parse_fu
   CBS cbs({key.data(), key.size()});
   return std::make_unique<KeyObjectType>(parse_func(&cbs));
 }
+
+// Clears the SSL error queue so that failures don't leak into unrelated SSL operations on the
+// same thread, and returns an internal error with the given message.
+absl::Status sslError(absl::string_view message) {
+  ERR_clear_error();
+  return absl::InternalError(message);
+}
+
+absl::Status unsupportedAlgorithm(absl::string_view algorithm) {
+  return absl::InvalidArgumentError(absl::StrCat(algorithm, " is not supported."));
+}
+
+// RSA key encryption algorithms (RFC 7518 section 4.2 and 4.3).
+struct RsaAlgorithm {
+  int padding;
+  // OAEP and MGF1 digest. nullptr for PKCS#1 v1.5.
+  const EVP_MD* md;
+};
+
+std::optional<RsaAlgorithm> getRsaAlgorithm(absl::string_view name) {
+  if (name == "RSA1_5") {
+    return RsaAlgorithm{RSA_PKCS1_PADDING, nullptr};
+  } else if (name == "RSA-OAEP") {
+    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha1()};
+  } else if (name == "RSA-OAEP-256") {
+    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha256()};
+  } else if (name == "RSA-OAEP-384") {
+    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha384()};
+  } else if (name == "RSA-OAEP-512") {
+    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha512()};
+  }
+  return std::nullopt;
+}
+
+absl::StatusOr<std::vector<uint8_t>> rsaCrypt(bool encrypt, absl::string_view algorithm,
+                                              PKeyObject& key, absl::Span<const uint8_t> input) {
+  const auto alg = getRsaAlgorithm(algorithm);
+  if (!alg.has_value()) {
+    return unsupportedAlgorithm(algorithm);
+  }
+
+  EVP_PKEY* pkey = key.getEVP_PKEY();
+  if (pkey == nullptr || EVP_PKEY_id(pkey) != EVP_PKEY_RSA) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid key: ", algorithm, " requires an RSA key."));
+  }
+
+  bssl::UniquePtr<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new(pkey, nullptr));
+  if (ctx == nullptr) {
+    return sslError("Failed to create key context.");
+  }
+
+  const int init_ok = encrypt ? EVP_PKEY_encrypt_init(ctx.get()) : EVP_PKEY_decrypt_init(ctx.get());
+  if (init_ok != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx.get(), alg->padding) != 1) {
+    return sslError("Failed to initialize RSA context.");
+  }
+  if (alg->md != nullptr && (EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), alg->md) != 1 ||
+                             EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), alg->md) != 1)) {
+    return sslError("Failed to set the OAEP digest.");
+  }
+
+  auto* const operation = encrypt ? EVP_PKEY_encrypt : EVP_PKEY_decrypt;
+  size_t out_len = 0;
+  if (operation(ctx.get(), nullptr, &out_len, input.data(), input.size()) != 1) {
+    return sslError("Failed to get the output length.");
+  }
+  std::vector<uint8_t> out(out_len);
+  if (operation(ctx.get(), out.data(), &out_len, input.data(), input.size()) != 1) {
+    return sslError(encrypt ? "Failed to encrypt." : "Failed to decrypt.");
+  }
+  out.resize(out_len);
+  return out;
+}
+
+// Symmetric algorithms (RFC 7518 sections 4.7, 5.2 and 5.3).
+enum class SymmetricMode { Gcm, CbcHmac };
+
+struct SymmetricAlgorithm {
+  SymmetricMode mode;
+  // Total key length in bytes. For CbcHmac this is the MAC key plus the encryption key.
+  size_t key_length;
+  const EVP_CIPHER* cipher;
+  // HMAC digest for CbcHmac, nullptr otherwise.
+  const EVP_MD* md;
+};
+
+std::optional<SymmetricAlgorithm> getSymmetricAlgorithm(absl::string_view name) {
+  if (name == "A128GCM" || name == "A128GCMKW") {
+    return SymmetricAlgorithm{SymmetricMode::Gcm, 16, EVP_aes_128_gcm(), nullptr};
+  } else if (name == "A192GCM" || name == "A192GCMKW") {
+    return SymmetricAlgorithm{SymmetricMode::Gcm, 24, EVP_aes_192_gcm(), nullptr};
+  } else if (name == "A256GCM" || name == "A256GCMKW") {
+    return SymmetricAlgorithm{SymmetricMode::Gcm, 32, EVP_aes_256_gcm(), nullptr};
+  } else if (name == "A128CBC-HS256") {
+    return SymmetricAlgorithm{SymmetricMode::CbcHmac, 32, EVP_aes_128_cbc(), EVP_sha256()};
+  } else if (name == "A192CBC-HS384") {
+    return SymmetricAlgorithm{SymmetricMode::CbcHmac, 48, EVP_aes_192_cbc(), EVP_sha384()};
+  } else if (name == "A256CBC-HS512") {
+    return SymmetricAlgorithm{SymmetricMode::CbcHmac, 64, EVP_aes_256_cbc(), EVP_sha512()};
+  }
+  return std::nullopt;
+}
+
+constexpr size_t kGcmIvLength = 12;
+constexpr size_t kGcmTagLength = 16;
+constexpr size_t kCbcIvLength = 16;
+
+// The EVP_CIPHER interface takes int lengths.
+bool fitsInt(absl::Span<const uint8_t> data) {
+  return data.size() <= static_cast<size_t>(std::numeric_limits<int>::max() - 32);
+}
+
+// Returns the caller's IV, or a random one when empty.
+absl::StatusOr<std::vector<uint8_t>> getOrGenerateIv(absl::Span<const uint8_t> iv, size_t length) {
+  if (iv.empty()) {
+    std::vector<uint8_t> generated(length);
+    RELEASE_ASSERT(RAND_bytes(generated.data(), generated.size()) == 1,
+                   "Failed to generate random IV");
+    return generated;
+  }
+  if (iv.size() != length) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid IV length: expected ", length, " bytes, got ", iv.size(), "."));
+  }
+  return std::vector<uint8_t>(iv.begin(), iv.end());
+}
+
+absl::Status checkIvLength(absl::Span<const uint8_t> iv, size_t length) {
+  if (iv.size() != length) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid IV length: expected ", length, " bytes, got ", iv.size(), "."));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status checkTagLength(absl::Span<const uint8_t> tag, size_t length) {
+  if (tag.size() != length) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid tag length: expected ", length, " bytes, got ", tag.size(), "."));
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<SymmetricEncryptionResult> aesGcmEncrypt(const EVP_CIPHER* cipher,
+                                                        absl::Span<const uint8_t> key,
+                                                        absl::Span<const uint8_t> plaintext,
+                                                        absl::Span<const uint8_t> iv,
+                                                        absl::Span<const uint8_t> aad) {
+  SymmetricEncryptionResult result;
+  auto iv_or = getOrGenerateIv(iv, kGcmIvLength);
+  if (!iv_or.ok()) {
+    return iv_or.status();
+  }
+  result.iv = std::move(*iv_or);
+
+  bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  if (ctx == nullptr ||
+      EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, key.data(), result.iv.data()) != 1) {
+    return sslError("Failed to initialize cipher.");
+  }
+
+  int len = 0;
+  // A null output buffer passes the input as additional authenticated data.
+  if (!aad.empty() &&
+      EVP_EncryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size())) != 1) {
+    return sslError("Failed to process additional authenticated data.");
+  }
+  result.ciphertext.resize(plaintext.size());
+  int out_len = 0;
+  if (!plaintext.empty()) {
+    if (EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len, plaintext.data(),
+                          static_cast<int>(plaintext.size())) != 1) {
+      return sslError("Failed to encrypt.");
+    }
+    out_len = len;
+  }
+  if (EVP_EncryptFinal_ex(ctx.get(), result.ciphertext.data() + out_len, &len) != 1) {
+    return sslError("Failed to encrypt.");
+  }
+  result.ciphertext.resize(out_len + len);
+
+  result.tag.resize(kGcmTagLength);
+  if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, kGcmTagLength, result.tag.data()) != 1) {
+    return sslError("Failed to get the authentication tag.");
+  }
+  return result;
+}
+
+absl::StatusOr<std::vector<uint8_t>>
+aesGcmDecrypt(const EVP_CIPHER* cipher, absl::Span<const uint8_t> key,
+              absl::Span<const uint8_t> ciphertext, absl::Span<const uint8_t> iv,
+              absl::Span<const uint8_t> aad, absl::Span<const uint8_t> tag) {
+  if (auto status = checkIvLength(iv, kGcmIvLength); !status.ok()) {
+    return status;
+  }
+  if (auto status = checkTagLength(tag, kGcmTagLength); !status.ok()) {
+    return status;
+  }
+
+  bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  if (ctx == nullptr ||
+      EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, key.data(), iv.data()) != 1) {
+    return sslError("Failed to initialize cipher.");
+  }
+
+  int len = 0;
+  if (!aad.empty() &&
+      EVP_DecryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size())) != 1) {
+    return sslError("Failed to process additional authenticated data.");
+  }
+  std::vector<uint8_t> plaintext(ciphertext.size());
+  int out_len = 0;
+  if (!ciphertext.empty()) {
+    if (EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, ciphertext.data(),
+                          static_cast<int>(ciphertext.size())) != 1) {
+      return sslError("Failed to decrypt.");
+    }
+    out_len = len;
+  }
+  if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, kGcmTagLength,
+                          const_cast<uint8_t*>(tag.data())) != 1) {
+    return sslError("Failed to set the authentication tag.");
+  }
+  if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + out_len, &len) != 1) {
+    return sslError("Failed to decrypt: authentication failed.");
+  }
+  plaintext.resize(out_len + len);
+  return plaintext;
+}
+
+// Computes the AES-CBC-HMAC-SHA2 authentication tag (RFC 7518 section 5.2.2.1):
+// the first T_LEN bytes of HMAC(MAC_KEY, A || IV || E || AL), where T_LEN is the MAC key length.
+std::vector<uint8_t> cbcHmacTag(const EVP_MD* md, absl::Span<const uint8_t> mac_key,
+                                absl::Span<const uint8_t> aad, absl::Span<const uint8_t> iv,
+                                absl::Span<const uint8_t> ciphertext) {
+  std::vector<uint8_t> input;
+  input.reserve(aad.size() + iv.size() + ciphertext.size() + 8);
+  input.insert(input.end(), aad.begin(), aad.end());
+  input.insert(input.end(), iv.begin(), iv.end());
+  input.insert(input.end(), ciphertext.begin(), ciphertext.end());
+  // AL: the number of bits in the AAD as a 64-bit big-endian integer.
+  const uint64_t aad_bits = static_cast<uint64_t>(aad.size()) * 8;
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    input.push_back(static_cast<uint8_t>(aad_bits >> shift));
+  }
+
+  std::vector<uint8_t> mac(EVP_MAX_MD_SIZE);
+  unsigned int mac_len = 0;
+  const auto* ret =
+      HMAC(md, mac_key.data(), mac_key.size(), input.data(), input.size(), mac.data(), &mac_len);
+  RELEASE_ASSERT(ret != nullptr, "Failed to create HMAC");
+  RELEASE_ASSERT(mac_len >= mac_key.size(), "HMAC output shorter than the tag");
+  mac.resize(mac_key.size());
+  return mac;
+}
+
+absl::StatusOr<SymmetricEncryptionResult> aesCbcHmacEncrypt(const SymmetricAlgorithm& alg,
+                                                            absl::Span<const uint8_t> key,
+                                                            absl::Span<const uint8_t> plaintext,
+                                                            absl::Span<const uint8_t> iv,
+                                                            absl::Span<const uint8_t> aad) {
+  const size_t half = alg.key_length / 2;
+  const auto mac_key = key.first(half);
+  const auto enc_key = key.subspan(half);
+
+  SymmetricEncryptionResult result;
+  auto iv_or = getOrGenerateIv(iv, kCbcIvLength);
+  if (!iv_or.ok()) {
+    return iv_or.status();
+  }
+  result.iv = std::move(*iv_or);
+
+  bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  if (ctx == nullptr ||
+      EVP_EncryptInit_ex(ctx.get(), alg.cipher, nullptr, enc_key.data(), result.iv.data()) != 1) {
+    return sslError("Failed to initialize cipher.");
+  }
+
+  // PKCS#7 padding adds up to one block.
+  result.ciphertext.resize(plaintext.size() + kCbcIvLength);
+  int len = 0;
+  int out_len = 0;
+  if (!plaintext.empty()) {
+    if (EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len, plaintext.data(),
+                          static_cast<int>(plaintext.size())) != 1) {
+      return sslError("Failed to encrypt.");
+    }
+    out_len = len;
+  }
+  if (EVP_EncryptFinal_ex(ctx.get(), result.ciphertext.data() + out_len, &len) != 1) {
+    return sslError("Failed to encrypt.");
+  }
+  result.ciphertext.resize(out_len + len);
+
+  result.tag = cbcHmacTag(alg.md, mac_key, aad, result.iv, result.ciphertext);
+  return result;
+}
+
+absl::StatusOr<std::vector<uint8_t>>
+aesCbcHmacDecrypt(const SymmetricAlgorithm& alg, absl::Span<const uint8_t> key,
+                  absl::Span<const uint8_t> ciphertext, absl::Span<const uint8_t> iv,
+                  absl::Span<const uint8_t> aad, absl::Span<const uint8_t> tag) {
+  const size_t half = alg.key_length / 2;
+  const auto mac_key = key.first(half);
+  const auto enc_key = key.subspan(half);
+
+  if (auto status = checkIvLength(iv, kCbcIvLength); !status.ok()) {
+    return status;
+  }
+  if (auto status = checkTagLength(tag, half); !status.ok()) {
+    return status;
+  }
+
+  // Authenticate before decrypting.
+  const auto expected_tag = cbcHmacTag(alg.md, mac_key, aad, iv, ciphertext);
+  if (CRYPTO_memcmp(expected_tag.data(), tag.data(), tag.size()) != 0) {
+    return absl::InvalidArgumentError("Failed to decrypt: authentication failed.");
+  }
+
+  bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  if (ctx == nullptr ||
+      EVP_DecryptInit_ex(ctx.get(), alg.cipher, nullptr, enc_key.data(), iv.data()) != 1) {
+    return sslError("Failed to initialize cipher.");
+  }
+
+  std::vector<uint8_t> plaintext(ciphertext.size() + kCbcIvLength);
+  int len = 0;
+  int out_len = 0;
+  if (!ciphertext.empty()) {
+    if (EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, ciphertext.data(),
+                          static_cast<int>(ciphertext.size())) != 1) {
+      return sslError("Failed to decrypt.");
+    }
+    out_len = len;
+  }
+  if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + out_len, &len) != 1) {
+    return sslError("Failed to decrypt.");
+  }
+  plaintext.resize(out_len + len);
+  return plaintext;
+}
+
+absl::StatusOr<SymmetricAlgorithm> getSymmetricAlgorithmForKey(absl::string_view algorithm,
+                                                               absl::Span<const uint8_t> key) {
+  const auto alg = getSymmetricAlgorithm(algorithm);
+  if (!alg.has_value()) {
+    return unsupportedAlgorithm(algorithm);
+  }
+  if (key.size() != alg->key_length) {
+    return absl::InvalidArgumentError(absl::StrCat("Invalid key length for ", algorithm,
+                                                   ": expected ", alg->key_length, " bytes, got ",
+                                                   key.size(), "."));
+  }
+  return *alg;
+}
+
 } // namespace
+
+absl::StatusOr<std::vector<uint8_t>>
+UtilityImpl::encryptAsymmetric(absl::string_view algorithm, PKeyObject& key,
+                               absl::Span<const uint8_t> plaintext) {
+  return rsaCrypt(true, algorithm, key, plaintext);
+}
+
+absl::StatusOr<std::vector<uint8_t>>
+UtilityImpl::decryptAsymmetric(absl::string_view algorithm, PKeyObject& key,
+                               absl::Span<const uint8_t> ciphertext) {
+  return rsaCrypt(false, algorithm, key, ciphertext);
+}
+
+absl::StatusOr<SymmetricEncryptionResult>
+UtilityImpl::encryptSymmetric(absl::string_view algorithm, absl::Span<const uint8_t> key,
+                              absl::Span<const uint8_t> plaintext, absl::Span<const uint8_t> iv,
+                              absl::Span<const uint8_t> aad) {
+  const auto alg = getSymmetricAlgorithmForKey(algorithm, key);
+  if (!alg.ok()) {
+    return alg.status();
+  }
+  if (!fitsInt(plaintext) || !fitsInt(aad)) {
+    return absl::InvalidArgumentError("Input is too large.");
+  }
+
+  switch (alg->mode) {
+  case SymmetricMode::Gcm:
+    return aesGcmEncrypt(alg->cipher, key, plaintext, iv, aad);
+  case SymmetricMode::CbcHmac:
+    return aesCbcHmacEncrypt(*alg, key, plaintext, iv, aad);
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
+
+absl::StatusOr<std::vector<uint8_t>>
+UtilityImpl::decryptSymmetric(absl::string_view algorithm, absl::Span<const uint8_t> key,
+                              absl::Span<const uint8_t> ciphertext, absl::Span<const uint8_t> iv,
+                              absl::Span<const uint8_t> aad, absl::Span<const uint8_t> tag) {
+  const auto alg = getSymmetricAlgorithmForKey(algorithm, key);
+  if (!alg.ok()) {
+    return alg.status();
+  }
+  if (!fitsInt(ciphertext) || !fitsInt(aad)) {
+    return absl::InvalidArgumentError("Input is too large.");
+  }
+
+  switch (alg->mode) {
+  case SymmetricMode::Gcm:
+    return aesGcmDecrypt(alg->cipher, key, ciphertext, iv, aad, tag);
+  case SymmetricMode::CbcHmac:
+    return aesCbcHmacDecrypt(*alg, key, ciphertext, iv, aad, tag);
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
 
 PKeyObjectPtr UtilityImpl::importPublicKeyPEM(absl::string_view key) {
   return importKeyPEM<PKeyObject>(key, PEM_read_bio_PUBKEY);

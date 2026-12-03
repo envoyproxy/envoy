@@ -16,6 +16,18 @@ namespace Envoy {
 namespace Common {
 namespace Crypto {
 
+/**
+ * Output of a symmetric encryption.
+ */
+struct SymmetricEncryptionResult {
+  // The encrypted data.
+  std::vector<uint8_t> ciphertext;
+  // The initialization vector used. Empty for algorithms without one.
+  std::vector<uint8_t> iv;
+  // The authentication tag. Empty for algorithms without one.
+  std::vector<uint8_t> tag;
+};
+
 class Utility {
 public:
   virtual ~Utility() = default;
@@ -70,6 +82,63 @@ public:
    */
   virtual absl::StatusOr<std::vector<uint8_t>>
   sign(absl::string_view hash_function, PKeyObject& key, absl::Span<const uint8_t> text) PURE;
+
+  /**
+   * Encrypt data with an RSA public key.
+   * @param algorithm JWA key encryption algorithm name (RFC 7518): RSA1_5, RSA-OAEP,
+   * RSA-OAEP-256, RSA-OAEP-384 or RSA-OAEP-512
+   * @param key PKeyObject containing an RSA public key (imported via importPublicKey*())
+   * @param plaintext data to encrypt
+   * @return the ciphertext on success, or error status on failure
+   */
+  virtual absl::StatusOr<std::vector<uint8_t>>
+  encryptAsymmetric(absl::string_view algorithm, PKeyObject& key,
+                    absl::Span<const uint8_t> plaintext) PURE;
+
+  /**
+   * Decrypt data with an RSA private key.
+   * @param algorithm JWA key encryption algorithm name, see encryptAsymmetric()
+   * @param key PKeyObject containing an RSA private key (imported via importPrivateKey*())
+   * @param ciphertext data to decrypt
+   * @return the plaintext on success, or error status on failure
+   */
+  virtual absl::StatusOr<std::vector<uint8_t>>
+  decryptAsymmetric(absl::string_view algorithm, PKeyObject& key,
+                    absl::Span<const uint8_t> ciphertext) PURE;
+
+  /**
+   * Encrypt data with a symmetric key.
+   * @param algorithm JWA algorithm name (RFC 7518): A128GCM, A192GCM, A256GCM (or the
+   * A128GCMKW, A192GCMKW, A256GCMKW aliases), A128CBC-HS256, A192CBC-HS384 or A256CBC-HS512
+   * @param key raw key. For the AES-CBC-HMAC algorithms this is the composite key: the MAC key
+   * followed by the encryption key
+   * @param plaintext data to encrypt
+   * @param iv initialization vector for GCM (12 bytes) and CBC (16 bytes). A random one is
+   * generated when empty
+   * @param aad additional authenticated data
+   * @return the ciphertext, initialization vector and authentication tag on success, or error
+   * status on failure
+   */
+  virtual absl::StatusOr<SymmetricEncryptionResult>
+  encryptSymmetric(absl::string_view algorithm, absl::Span<const uint8_t> key,
+                   absl::Span<const uint8_t> plaintext, absl::Span<const uint8_t> iv,
+                   absl::Span<const uint8_t> aad) PURE;
+
+  /**
+   * Decrypt data with a symmetric key.
+   * @param algorithm JWA algorithm name, see encryptSymmetric()
+   * @param key raw key, see encryptSymmetric()
+   * @param ciphertext data to decrypt
+   * @param iv initialization vector used for encryption
+   * @param aad additional authenticated data used for encryption
+   * @param tag authentication tag produced by encryption
+   * @return the plaintext on success, or error status on failure (including authentication
+   * failures)
+   */
+  virtual absl::StatusOr<std::vector<uint8_t>>
+  decryptSymmetric(absl::string_view algorithm, absl::Span<const uint8_t> key,
+                   absl::Span<const uint8_t> ciphertext, absl::Span<const uint8_t> iv,
+                   absl::Span<const uint8_t> aad, absl::Span<const uint8_t> tag) PURE;
 
   /**
    * Import public key from PEM format.

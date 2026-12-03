@@ -12,6 +12,8 @@
 #include "proxy_wasm_intrinsics_lite.h"
 
 #include "source/extensions/common/wasm/ext/declare_property.pb.h"
+#include "source/extensions/common/wasm/ext/decrypt.pb.h"
+#include "source/extensions/common/wasm/ext/encrypt.pb.h"
 #include "source/extensions/common/wasm/ext/envoy_proxy_wasm_api.h"
 #include "source/extensions/common/wasm/ext/sign.pb.h"
 #include "source/extensions/common/wasm/ext/verify_signature.pb.h"
@@ -1256,6 +1258,222 @@ void TestRootContext::onTick() {
         logInfo("mutual exclusion test passed: both PEM and DER keys rejected");
       } else {
         logError("mutual exclusion test failed: should have rejected both PEM and DER keys");
+      }
+      ::free(out);
+    }
+  } else if (test_ == "encrypt_decrypt") {
+    using envoy::source::extensions::common::wasm::DecryptArguments;
+    using envoy::source::extensions::common::wasm::DecryptResult;
+    using envoy::source::extensions::common::wasm::EncryptArguments;
+    using envoy::source::extensions::common::wasm::EncryptResult;
+
+    // Calls a foreign function and parses its result. Returns false if the call is rejected.
+    auto call = [](absl::string_view function, const auto& args, auto& result) -> bool {
+      std::string in;
+      std::ignore = args.SerializeToString(&in);
+      char* out = nullptr;
+      size_t out_size = 0;
+      const WasmResult status = proxy_call_foreign_function(function.data(), function.size(),
+                                                            in.data(), in.size(), &out, &out_size);
+      if (status == WasmResult::Ok) {
+        std::ignore = result.ParseFromString(absl::string_view(out, out_size));
+      }
+      ::free(out);
+      return status == WasmResult::Ok;
+    };
+    auto fromHex = [](absl::string_view hex) {
+      auto nibble = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+      std::string bytes;
+      for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        bytes.push_back(static_cast<char>(nibble(hex[i]) << 4 | nibble(hex[i + 1])));
+      }
+      return bytes;
+    };
+
+    // RSA public key (DER) and the matching private key (PEM).
+    static const std::string public_key_der = fromHex(
+        "30820122300d06092a864886f70d01010105000382010f003082010a0282010100ab00602244c40755c6dfe4"
+        "dd2072ee2c7742c95540be00ba2aeaf79fc55f34414073dc85e9f548e460c380288a90fb0e9026f50fbc3902"
+        "d75a2021562e37a35198f3e73b133b8a1c928b46ea9cc138240687dbb552f4840f2212e498624e6b72526473"
+        "0482da0f5ec7f8fcd46ca54a56182d0ba854083d4a639eb3f52bef6c4c8e684890450cf1f2ed5ea40ecb1650"
+        "ba57d7ef194b8637cd2db6142b3d099d09864e77f9b99c243dca3390af032ae56fe2bb52ae0c7ea2092997dc"
+        "6696552cbe053245c64b96fd7b3842ff934de85108dad2f26fac7d66bf9492c0431961a95bb2d52b8e54a3fa"
+        "96b572a70f13d98afd553b0df265ef506afc75e554d1e79f990203010001");
+    static const std::string private_key_pem =
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCrAGAiRMQHVcbf\n"
+        "5N0gcu4sd0LJVUC+ALoq6vefxV80QUBz3IXp9UjkYMOAKIqQ+w6QJvUPvDkC11og\n"
+        "IVYuN6NRmPPnOxM7ihySi0bqnME4JAaH27VS9IQPIhLkmGJOa3JSZHMEgtoPXsf4\n"
+        "/NRspUpWGC0LqFQIPUpjnrP1K+9sTI5oSJBFDPHy7V6kDssWULpX1+8ZS4Y3zS22\n"
+        "FCs9CZ0Jhk53+bmcJD3KM5CvAyrlb+K7Uq4MfqIJKZfcZpZVLL4FMkXGS5b9ezhC\n"
+        "/5NN6FEI2tLyb6x9Zr+UksBDGWGpW7LVK45Uo/qWtXKnDxPZiv1VOw3yZe9Qavx1\n"
+        "5VTR55+ZAgMBAAECggEANtib/OHJbgDZFJ63Pd0e/ywRQ7oQVeCt1W4fliMb8gqr\n"
+        "vX2RhgSiKH3Qtp5KM04S0bFtEGrybjLcOUn39kLqIxXHxPZxqLsXhvkc+crlPjhv\n"
+        "z8tsUPsUEDaBkMg/X5+ev0ZwjZXakut3gCi3iVFKkmqWqBKJQUtHPMR+O7inxjgR\n"
+        "fI7ToXDdx+XYkUDiKKETWeHsxQ9qHY41CIHww6iTDPABIyYI4DCmCOeEk8ANCzgP\n"
+        "nGAYIdqjmCFOX4bv7HEhJgo1mzOCUh4d7wx0H052oxJjeq2K91kNa6JrClJEAfXN\n"
+        "zIKBzTmvt3LwjNwzG9tinkjsJpe1GKpDEGMGhiFhsQKBgQDX82sRkaBvaEBtc9+6\n"
+        "Qs/vagAq6fhy3f5ApNHkbdlr8JF1awSMHPBY44XDS9NPdf5HU3N+yhbwx1CPqKaG\n"
+        "C+z4e5xc58nh0MuPd7VDneEpQH+1w0LOrc63oMbIG4iMldYnMCTfLSqtSycxVVPp\n"
+        "XM6nOz3jWbRJ43GY0Y4nVp8MfwKBgQDKtuts3iQtR763twK95Nrqp9K3YpIsFiN2\n"
+        "8q2U1QSO9DAPhl3qb++qU32OT02pUOK9HI+suhC3s+E8BnpCz8ncWK7bNi5WQcZP\n"
+        "ultfLpuqUk5FUBgw6KInj3HcnwyKlmXumzsGdKU7WqAJTIJpq6rEw0fqP8oz3YPL\n"
+        "FNkRBIQn5wKBgHwrT84bUQeeByWoMeVUk2FTLuN+Ashxkscyvik9bH3fJpRAQ64Y\n"
+        "2a4SrRAdYlRXQS1b85Xct5Ic2Nqxm4aKBujdkovtDyzTtKg6qbRGbHgeyRAHRTu3\n"
+        "vpvhS0s2Ya6MXUXNLfZRby+Tfeak7InLPlvz+WLnan3t1JyNKdK+wNcbAoGALKib\n"
+        "uQI/ahJSO9r/qaIPcH7Ed04p8bh226+e+hjrxiqZo/HwIsPCQv3dvUpPS6vcJ9lw\n"
+        "9ZaQNEhWqIisyqdIS1jmPLj1AF/BNrNRieiUtrMnNzHsAmpdvuVlKjuH4cg8cJKW\n"
+        "MFfmRusyMpo+aNU+69Yxs7OV8lMsw8K2B3+9NaUCgYABKcg6AlePlqBZ07eyK+OY\n"
+        "2IEF6oYLCphoCRgOZgQvHoX1lic2kQNa2DrEIesCX2dvXhsDnPMohE72cV+MtkIs\n"
+        "sh7Y/RcdKPh8o2NpNNJWAtQaBaGZUw/GbiY45Znjj6Fk75YAq5Ur/Nt/olutm3Gs\n"
+        "rPhuDD3J2UnFkZ243ia5vw==\n"
+        "-----END PRIVATE KEY-----\n";
+    static const std::string plaintext = "hello world";
+
+    // Content encryption with AES-GCM.
+    {
+      EncryptArguments args;
+      args.set_algorithm("A256GCM");
+      args.set_key(std::string(32, 'k'));
+      args.set_plaintext(plaintext);
+      args.set_aad("protected header");
+      EncryptResult encrypted;
+      if (call("encrypt", args, encrypted) && encrypted.result()) {
+        DecryptArguments decrypt_args;
+        decrypt_args.set_algorithm("A256GCM");
+        decrypt_args.set_key(std::string(32, 'k'));
+        decrypt_args.set_ciphertext(encrypted.ciphertext());
+        decrypt_args.set_iv(encrypted.iv());
+        decrypt_args.set_aad("protected header");
+        decrypt_args.set_tag(encrypted.tag());
+        DecryptResult decrypted;
+        if (call("decrypt", decrypt_args, decrypted) && decrypted.result() &&
+            decrypted.plaintext() == plaintext) {
+          logInfo("A256GCM round trip succeeded");
+        } else {
+          logError("A256GCM decrypt failed: " + decrypted.error());
+        }
+
+        // A modified tag fails authentication.
+        std::string tag = encrypted.tag();
+        tag[0] ^= 1;
+        decrypt_args.set_tag(tag);
+        DecryptResult tampered;
+        if (call("decrypt", decrypt_args, tampered) && !tampered.result()) {
+          logError(tampered.error());
+        }
+      } else {
+        logError("A256GCM encrypt failed: " + encrypted.error());
+      }
+    }
+
+    // Key encryption with RSA-OAEP-256: DER public key to encrypt, PEM private key to decrypt.
+    {
+      EncryptArguments args;
+      args.set_algorithm("RSA-OAEP-256");
+      args.set_key(public_key_der);
+      args.set_plaintext(plaintext);
+      EncryptResult encrypted;
+      if (call("encrypt", args, encrypted) && encrypted.result()) {
+        DecryptArguments decrypt_args;
+        decrypt_args.set_algorithm("RSA-OAEP-256");
+        decrypt_args.set_key_pem(private_key_pem);
+        decrypt_args.set_ciphertext(encrypted.ciphertext());
+        DecryptResult decrypted;
+        if (call("decrypt", decrypt_args, decrypted) && decrypted.result() &&
+            decrypted.plaintext() == plaintext) {
+          logInfo("RSA-OAEP-256 round trip succeeded");
+        } else {
+          logError("RSA-OAEP-256 decrypt failed: " + decrypted.error());
+        }
+      } else {
+        logError("RSA-OAEP-256 encrypt failed: " + encrypted.error());
+      }
+    }
+
+    // Errors reported in the result.
+    {
+      EncryptArguments args;
+      args.set_algorithm("A512GCM");
+      args.set_key(std::string(64, 'k'));
+      args.set_plaintext(plaintext);
+      EncryptResult result;
+      if (call("encrypt", args, result) && !result.result()) {
+        logError(result.error());
+      }
+    }
+    {
+      DecryptArguments args;
+      args.set_algorithm("A128GCM");
+      args.set_key(std::string(15, 'k'));
+      args.set_ciphertext(std::string(24, 'c'));
+      DecryptResult result;
+      if (call("decrypt", args, result) && !result.result()) {
+        logError(result.error());
+      }
+    }
+
+    // Invalid arguments are rejected.
+    {
+      EncryptArguments args;
+      args.set_algorithm("RSA-OAEP");
+      args.set_key(public_key_der);
+      args.set_key_pem("dummy_pem_key");
+      args.set_plaintext(plaintext);
+      EncryptResult result;
+      if (!call("encrypt", args, result)) {
+        logInfo("encrypt rejected both DER and PEM keys");
+      }
+    }
+    {
+      DecryptArguments args;
+      args.set_algorithm("RSA-OAEP");
+      args.set_ciphertext(plaintext);
+      DecryptResult result;
+      if (!call("decrypt", args, result)) {
+        logInfo("decrypt rejected a missing key");
+      }
+    }
+    {
+      EncryptArguments args;
+      args.set_algorithm("A128GCM");
+      args.set_key_pem(private_key_pem);
+      args.set_plaintext(plaintext);
+      EncryptResult result;
+      if (!call("encrypt", args, result)) {
+        logInfo("encrypt rejected a PEM key for A128GCM");
+      }
+    }
+    {
+      DecryptArguments args;
+      args.set_algorithm("A128GCM");
+      args.set_key_pem(private_key_pem);
+      DecryptResult result;
+      if (!call("decrypt", args, result)) {
+        logInfo("decrypt rejected a PEM key for A128GCM");
+      }
+    }
+    {
+      const std::string function = "encrypt";
+      const std::string garbage = "\xff\xff\xff";
+      char* out = nullptr;
+      size_t out_size = 0;
+      if (WasmResult::BadArgument == proxy_call_foreign_function(function.data(), function.size(),
+                                                                 garbage.data(), garbage.size(),
+                                                                 &out, &out_size)) {
+        logInfo("encrypt rejected malformed arguments");
+      }
+      ::free(out);
+    }
+    {
+      const std::string function = "decrypt";
+      const std::string garbage = "\xff\xff\xff";
+      char* out = nullptr;
+      size_t out_size = 0;
+      if (WasmResult::BadArgument == proxy_call_foreign_function(function.data(), function.size(),
+                                                                 garbage.data(), garbage.size(),
+                                                                 &out, &out_size)) {
+        logInfo("decrypt rejected malformed arguments");
       }
       ::free(out);
     }

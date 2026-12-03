@@ -76,6 +76,12 @@ Envoy offers additional functionality over the Proxy-Wasm ABI via `proxy_call_fo
 
 * ``sign`` creates cryptographic signatures.
 * ``verify_signature`` verifies cryptographic signatures.
+* ``encrypt`` encrypts data with the JSON Web Algorithms (JWA) key management and content
+  encryption algorithms: ``RSA1_5``, ``RSA-OAEP``, ``RSA-OAEP-256``, ``RSA-OAEP-384``,
+  ``RSA-OAEP-512``, ``A128GCM``, ``A192GCM``, ``A256GCM`` (also accepted as ``A128GCMKW``,
+  ``A192GCMKW`` and ``A256GCMKW``), ``A128CBC-HS256``, ``A192CBC-HS384`` and ``A256CBC-HS512``.
+  Algorithm names are case-sensitive, as in RFC 7518.
+* ``decrypt`` decrypts data encrypted with the same algorithms as ``encrypt``.
 * ``compress`` applies ``zlib`` compression.
 * ``uncompress`` applies ``zlib`` decompression.
 * ``declare_property`` creates a placeholder filter state object with the type information.

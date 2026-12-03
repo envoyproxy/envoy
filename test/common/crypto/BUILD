@@ -15,11 +15,13 @@ envoy_cc_test(
     srcs = [
         "utility_test.cc",
     ],
+    data = ["//test/common/tls/test_data:certs"],
     external_deps = ["ssl"],
     deps = [
         "//source/common/buffer:buffer_lib",
         "//source/common/common:hex_lib",
         "//source/common/crypto:utility_lib",
+        "//test/test_common:environment_lib",
         "//test/test_common:status_utility_lib",
     ],
 )

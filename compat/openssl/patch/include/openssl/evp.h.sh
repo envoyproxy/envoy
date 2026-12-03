@@ -35,6 +35,8 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl EVP_PKEY_CTX_set_rsa_padding \
   --uncomment-func-decl EVP_PKEY_encrypt_init \
   --uncomment-func-decl EVP_PKEY_encrypt \
+  --uncomment-func-decl EVP_PKEY_decrypt_init \
+  --uncomment-func-decl EVP_PKEY_decrypt \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(EVP_PKEY_CTX,' \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(EVP_PKEY,' \
   --uncomment-regex 'BORINGSSL_MAKE_UP_REF(EVP_PKEY,' \
