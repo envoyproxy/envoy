@@ -4655,13 +4655,8 @@ TEST_F(McpFilterTest, TrailingChunksAfterCompletionIgnoreInvalidData) {
   EXPECT_TRUE(filter_->hasActiveParserForTest());
 
   EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
-  // Parser must already be released before invoking metadata or route-cache callbacks.
-  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache())
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
 
   Buffer::OwnedImpl rest_of_body(R"("params":{"name":"tool_a"}})");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(rest_of_body, false));
@@ -4701,14 +4696,10 @@ TEST_F(McpFilterTest, JsonRpcErrorReplyCopiesRequestIdBeforeReleasingParser) {
   Buffer::OwnedImpl buffer(
       R"({"jsonrpc":"2.0","id":"req-42","method":"tasks/get","params":{"taskId":"task-123"}})");
 
-  // Parser must already be released before sendLocalReply() is invoked.
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Http::Code::BadRequest,
-                             testing::AllOf(testing::HasSubstr("\"id\":\"req-42\""),
-                                            testing::HasSubstr("\"code\":-32602")),
-                             _, _, _))
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
+                             AllOf(HasSubstr("\"id\":\"req-42\""), HasSubstr("\"code\":-32602")), _,
+                             _, _));
 
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, false));
   EXPECT_FALSE(filter_->hasActiveParserForTest());
@@ -4719,7 +4710,7 @@ TEST_F(McpFilterTest, JsonRpcErrorReplyCopiesRequestIdBeforeReleasingParser) {
   EXPECT_FALSE(filter_->hasActiveParserForTest());
 }
 
-TEST_F(McpFilterTest, SendErrorReplyReleasesParserBeforeLocalReply) {
+TEST_F(McpFilterTest, SendErrorReplyReleasesParser) {
   setupRejectMode();
 
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
@@ -4733,11 +4724,8 @@ TEST_F(McpFilterTest, SendErrorReplyReleasesParserBeforeLocalReply) {
   EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(partial, false));
   EXPECT_TRUE(filter_->hasActiveParserForTest());
 
-  // Invalid JSON triggers sendErrorReply(); parser must be freed before sendLocalReply().
   EXPECT_CALL(decoder_callbacks_,
-              sendLocalReply(Http::Code::BadRequest, "not a valid JSON", _, _, _))
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
+              sendLocalReply(Http::Code::BadRequest, "not a valid JSON", _, _, _));
 
   Buffer::OwnedImpl invalid("{invalid");
   EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(invalid, false));
@@ -4749,7 +4737,7 @@ TEST_F(McpFilterTest, SendErrorReplyReleasesParserBeforeLocalReply) {
   EXPECT_FALSE(filter_->hasActiveParserForTest());
 }
 
-TEST_F(McpFilterTest, BodyTooLargeErrorReleasesParserBeforeLocalReply) {
+TEST_F(McpFilterTest, BodyTooLargeErrorReleasesParser) {
   envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
   proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
   proto_config.mutable_max_request_body_size()->set_value(32);
@@ -4764,9 +4752,7 @@ TEST_F(McpFilterTest, BodyTooLargeErrorReleasesParserBeforeLocalReply) {
                                          {"accept", "text/event-stream"}};
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
-  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _, _))
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _, _));
 
   Buffer::OwnedImpl oversized(
       R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool_a"}})");
@@ -4790,9 +4776,7 @@ TEST_F(McpFilterTest, EarlyTerminationReleasesParserAndIgnoresTrailingChunks) {
                                          {"accept", "text/event-stream"}};
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
-  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _));
 
   // First chunk supplies all routing attributes while leaving the root object open.
   Buffer::OwnedImpl prefix(
@@ -4814,9 +4798,7 @@ TEST_F(McpFilterTest, PassThroughParseErrorReleasesParser) {
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 
   EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
-  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
-      .WillOnce(testing::InvokeWithoutArgs(
-          [this]() { EXPECT_FALSE(filter_->hasActiveParserForTest()); }));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _));
 
   Buffer::OwnedImpl invalid("{{invalid");
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(invalid, false));

@@ -1,5 +1,3 @@
-Fixed the :ref:`MCP filter <config_http_filters_mcp>` retaining its streaming JSON parser and
-internal string buffers for the full lifetime of an HTTP stream. The filter now releases the parser
-immediately after body parsing completes or before dispatching local error replies, and checks
-completion state before allocating a parser on trailing chunks. This significantly reduces per-stream
-heap retention while requests await upstream responses.
+Fixed the :ref:`MCP filter <config_http_filters_mcp>` keeping its streaming JSON parser, and the
+buffers it grew while parsing the request body, until the stream ended. The parser is now released
+as soon as body parsing completes or the request is rejected.
