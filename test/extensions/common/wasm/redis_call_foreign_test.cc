@@ -931,7 +931,7 @@ TEST_F(RedisCallForeignTest, MalformedArgumentBytesAreBadArgument) {
 
 TEST(RedisCallBufferToStringForTestingTest, CoversAllBackingStores) {
   // Buffer::toStringForTesting() (context.h) has three backing stores. finishRedisCall() only
-  // ever exercises the std::string_view/data_ fallback (via buffer_.set(serialized)); the other
+  // ever exercises the absl::string_view/data_ fallback (via buffer_.set(serialized)); the other
   // two -- a real Envoy::Buffer::Instance*, and heap-owned bytes, both used elsewhere by
   // Context::getBuffer()/onResolveDns() -- are exercised directly here instead.
   Buffer buffer;
@@ -948,7 +948,7 @@ TEST(RedisCallBufferToStringForTestingTest, CoversAllBackingStores) {
   buffer.set(std::move(owned_data), static_cast<uint32_t>(kOwned.size()));
   EXPECT_EQ(buffer.toStringForTesting(), "owned-backed");
 
-  buffer.set(std::string_view("view-backed"));
+  buffer.set(absl::string_view("view-backed"));
   EXPECT_EQ(buffer.toStringForTesting(), "view-backed");
 }
 
