@@ -368,7 +368,7 @@ function bazel_envoy_api_go_build() {
         | tr '\n' ' ')"
     echo "${GO_PROTOS[@]}" | grep -q envoy_api || echo "No go proto targets found"
     bazel build "${BAZEL_BUILD_OPTIONS[@]}" \
-            --experimental_proto_descriptor_sets_include_source_info \
+            --@protobuf//bazel/flags:experimental_proto_descriptor_sets_include_source_info=true \
             --remote_download_outputs=all \
             "${GO_PROTOS[@]}"
     rm -rf build_go
