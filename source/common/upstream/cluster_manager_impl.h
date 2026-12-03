@@ -45,6 +45,7 @@
 #include "source/common/upstream/upstream_impl.h"
 
 #include "absl/container/btree_map.h"
+#include "absl/functional/function_ref.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -630,6 +631,7 @@ private:
       // Upstream::ThreadLocalCluster
       const PrioritySet& prioritySet() override { return priority_set_; }
       ClusterInfoConstSharedPtr info() override { return cluster_info_; }
+      const ClusterInfo& infoRef() const { return *cluster_info_; }
       LoadBalancer& loadBalancer() override { return *lb_; }
       HostSelectionResponse chooseHost(LoadBalancerContext* context) override;
       std::optional<HttpPoolData> httpConnPool(HostConstSharedPtr host, ResourcePriority priority,
@@ -714,11 +716,11 @@ private:
       };
 
       Http::ConnectionPool::Instance*
-      httpConnPoolImpl(HostConstSharedPtr host, ResourcePriority priority,
+      httpConnPoolImpl(const HostConstSharedPtr& host, ResourcePriority priority,
                        std::optional<Http::Protocol> downstream_protocol,
                        LoadBalancerContext* context);
 
-      Tcp::ConnectionPool::Instance* tcpConnPoolImpl(HostConstSharedPtr host,
+      Tcp::ConnectionPool::Instance* tcpConnPoolImpl(const HostConstSharedPtr& host,
                                                      ResourcePriority priority,
                                                      LoadBalancerContext* context);
 
@@ -832,6 +834,9 @@ private:
     absl::node_hash_map<HostConstSharedPtr, ConnPoolsContainer> host_http_conn_pool_map_;
     absl::node_hash_map<HostConstSharedPtr, TcpConnPoolsContainer> host_tcp_conn_pool_map_;
     absl::node_hash_map<HostConstSharedPtr, TcpConnectionsMap> host_tcp_conn_map_;
+
+    // Reusable thread-local scratch buffer for connection pool hash keys.
+    std::vector<uint8_t> scratch_hash_key_;
 
     std::list<Envoy::Upstream::ClusterUpdateCallbacks*> update_callbacks_;
     const PrioritySet* local_priority_set_{};
@@ -988,7 +993,7 @@ private:
   void clusterWarmingToActive(const std::string& cluster_name);
   static void maybePreconnect(ThreadLocalClusterManagerImpl::ClusterEntry& cluster_entry,
                               const ClusterConnectivityState& cluster_manager_state,
-                              std::function<ConnectionPool::Instance*()> preconnect_pool);
+                              absl::FunctionRef<ConnectionPool::Instance*()> preconnect_pool);
 
   ClusterDiscoveryCallbackHandlePtr
   requestOnDemandClusterDiscovery(uint64_t subscription_key, std::string name,

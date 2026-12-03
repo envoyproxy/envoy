@@ -31,6 +31,7 @@
 #include "envoy/upstream/types.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "fmt/format.h"
@@ -1621,6 +1622,15 @@ public:
    */
   virtual std::vector<Http::Protocol>
   upstreamHttpProtocol(std::optional<Http::Protocol> downstream_protocol) const PURE;
+
+  /**
+   * Allocation-free variant of upstreamHttpProtocol for hot-path callers.
+   */
+  virtual absl::InlinedVector<Http::Protocol, 3>
+  upstreamHttpProtocolInlined(std::optional<Http::Protocol> downstream_protocol) const {
+    auto protocols = upstreamHttpProtocol(downstream_protocol);
+    return {protocols.begin(), protocols.end()};
+  }
 
   /**
    * @return the Http1 Codec Stats.

@@ -7017,6 +7017,24 @@ TEST_F(ClusterInfoImplTest, UseDownstreamHttpProtocolWithDowngrade) {
   // This will get downgraded because the cluster does not support HTTP/3
   EXPECT_EQ(Http::Protocol::Http2,
             cluster->info()->upstreamHttpProtocol({Http::Protocol::Http3})[0]);
+
+  for (const auto proto : {std::optional<Http::Protocol>{std::nullopt},
+                           std::optional<Http::Protocol>{Http::Protocol::Http10},
+                           std::optional<Http::Protocol>{Http::Protocol::Http11},
+                           std::optional<Http::Protocol>{Http::Protocol::Http2},
+                           std::optional<Http::Protocol>{Http::Protocol::Http3}}) {
+    const auto vec = cluster->info()->upstreamHttpProtocol(proto);
+    const auto inlined = cluster->info()->upstreamHttpProtocolInlined(proto);
+    EXPECT_EQ(std::vector<Http::Protocol>(inlined.begin(), inlined.end()), vec);
+  }
+
+  // Verify base ClusterInfo::upstreamHttpProtocolInlined() fallback delegates to
+  // upstreamHttpProtocol() for mock/custom subclasses.
+  NiceMock<MockClusterInfo> mock_info;
+  EXPECT_CALL(mock_info, upstreamHttpProtocol(std::optional<Http::Protocol>{Http::Protocol::Http2}))
+      .WillOnce(Return(std::vector<Http::Protocol>{Http::Protocol::Http2, Http::Protocol::Http11}));
+  const auto fallback = mock_info.upstreamHttpProtocolInlined(Http::Protocol::Http2);
+  EXPECT_THAT(fallback, testing::ElementsAre(Http::Protocol::Http2, Http::Protocol::Http11));
 }
 
 TEST_F(ClusterInfoImplTest, UpstreamHttp2Protocol) {

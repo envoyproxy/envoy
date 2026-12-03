@@ -1834,8 +1834,8 @@ void ClusterInfoImpl::createNetworkFilterChain(Network::Connection& connection) 
   }
 }
 
-std::vector<Http::Protocol>
-ClusterInfoImpl::upstreamHttpProtocol(std::optional<Http::Protocol> downstream_protocol) const {
+absl::InlinedVector<Http::Protocol, 3> ClusterInfoImpl::upstreamHttpProtocolInlined(
+    std::optional<Http::Protocol> downstream_protocol) const {
   if (downstream_protocol.has_value() &&
       features_ & Upstream::ClusterInfo::Features::USE_DOWNSTREAM_PROTOCOL) {
     if (downstream_protocol.value() == Http::Protocol::Http3 &&
@@ -1862,6 +1862,12 @@ ClusterInfoImpl::upstreamHttpProtocol(std::optional<Http::Protocol> downstream_p
 
   return {(features_ & Upstream::ClusterInfo::Features::HTTP2) ? Http::Protocol::Http2
                                                                : Http::Protocol::Http11};
+}
+
+std::vector<Http::Protocol>
+ClusterInfoImpl::upstreamHttpProtocol(std::optional<Http::Protocol> downstream_protocol) const {
+  const auto protocols = upstreamHttpProtocolInlined(downstream_protocol);
+  return {protocols.begin(), protocols.end()};
 }
 
 std::optional<bool>

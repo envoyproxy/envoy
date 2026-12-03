@@ -149,13 +149,19 @@ HostUtility::selectOverrideHost(const HostLookupMap* host_map, HostStatusSet sta
     return {};
   }
 
-  const bool strict_mode = override_host->strict;
+  return selectOverrideHost(host_map, status, *override_host);
+}
+
+HostUtility::OverrideHostSelectionResult
+HostUtility::selectOverrideHost(const HostLookupMap* host_map, HostStatusSet status,
+                                const LoadBalancerContext::OverrideHost& override_host) {
+  const bool strict_mode = override_host.strict;
 
   if (host_map == nullptr) {
     return {nullptr, strict_mode, OverrideHostSelectionStatus::NotFound};
   }
 
-  HostConstSharedPtr host = host_map->findHost(override_host->host);
+  HostConstSharedPtr host = host_map->findHost(override_host.host);
 
   // The override host cannot be found in the host map.
   if (host == nullptr) {

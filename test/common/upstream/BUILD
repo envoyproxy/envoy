@@ -1217,3 +1217,32 @@ envoy_benchmark_test(
     name = "load_stats_reporter_benchmark_test",
     benchmark_binary = "load_stats_reporter_benchmark",
 )
+
+envoy_cc_benchmark_binary(
+    name = "http_conn_pool_benchmark",
+    srcs = ["http_conn_pool_benchmark.cc"],
+    deps = [
+        ":cluster_manager_impl_test_common",
+        ":test_cluster_manager",
+        "//envoy/common:optref_lib",
+        "//envoy/http:conn_pool_interface",
+        "//envoy/upstream:thread_local_cluster_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/config:null_grpc_mux_lib",
+        "//source/common/upstream:load_balancer_context_base_lib",
+        "//source/extensions/clusters/static:static_cluster_lib",
+        "//source/extensions/load_balancing_policies/round_robin:config",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/network:network_mocks",
+        "//test/test_common:registry_lib",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:status_utility_lib",
+        "@benchmark",
+        "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "http_conn_pool_benchmark_test",
+    benchmark_binary = "http_conn_pool_benchmark",
+)
