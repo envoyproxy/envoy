@@ -2006,7 +2006,7 @@ void FilterManager::maybeEndEncode(bool end_stream) {
     state_.encoder_filter_chain_complete_ = true;
     if (state_.deferred_no_error_reset_) {
       state_.deferred_no_error_reset_ = false;
-      filter_manager_callbacks_.resetStream(StreamResetReason::RemoteResetNoError, "");
+      resetStream(StreamResetReason::RemoteResetNoError, "");
       return;
     }
     if (filter_manager_callbacks_.isHalfCloseEnabled()) {
@@ -2540,7 +2540,6 @@ void FilterManager::responseDataDrained() {
 
 void FilterManager::resetStream(StreamResetReason reason,
                                 absl::string_view transport_failure_reason) {
-<<<<<<< HEAD
   // A clean upstream reset follows the complete response, but encoder filters may still be
   // holding its final data or trailers. Let them deliver end_stream to the codec before closing
   // the downstream request half, so the reset cannot discard buffered response data. A reset
@@ -2556,19 +2555,10 @@ void FilterManager::resetStream(StreamResetReason reason,
   }
   state_.deferred_no_error_reset_ = false;
 
-  // Stop filter chain iteration if stream is reset while filter decoding or encoding callbacks
-  // are running.
-  if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
-    state_.decoder_filter_chain_aborted_ = true;
-  } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
-    state_.encoder_filter_chain_aborted_ = true;
-  }
-=======
   state_.decoder_filter_chain_aborted_ = true;
   state_.encoder_filter_chain_aborted_ = true;
   state_.saw_local_reset_ = true;
   prepared_local_reply_.reset();
->>>>>>> upstream/main
 
   filter_manager_callbacks_.resetStream(reason, transport_failure_reason);
 }
