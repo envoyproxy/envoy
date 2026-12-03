@@ -8030,8 +8030,6 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledForBodylessRequestWithS
     response_trailer_mode: "SEND"
   )EOF");
 
-  // Bodyless request (end_stream = true) with request_header_mode: SKIP sends no request-path
-  // message; decoding state is complete and Idle, so push-back is enabled immediately.
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
   EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
   filter_->onDestroy();
