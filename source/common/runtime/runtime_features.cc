@@ -245,6 +245,10 @@ RUNTIME_GUARD(envoy_reloadable_features_uhv_allow_malformed_url_encoding);
 RUNTIME_GUARD(envoy_reloadable_features_unambiguous_tls_session_context_id);
 RUNTIME_GUARD(envoy_reloadable_features_unified_mux);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_bind_config_fix_port_exhaustion);
+// When enabled, local replies from upstream HTTP filters traverse upstream encoder filters and the
+// router, where they can be retried. Downstream local_reply_config rules and downstream
+// onLocalReply() callbacks do not run for them.
+RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_local_reply_via_upstream_filter_chain);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_http_filters_correct_stats_prefix);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_wasm_filter_uses_root_scope);
 RUNTIME_GUARD(envoy_reloadable_features_uri_template_mixed_variable_literals);
