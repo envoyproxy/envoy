@@ -2845,6 +2845,59 @@ TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightPreservedUntilRetainedH
   EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
 }
 
+// Validate that when a locality remains present in EDS during an endpoint rotation but
+// intentionally omits load_balancing_weight, its previous weight is not restored (and cannot leak
+// permanently after retained hosts are dropped).
+TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightNotRestoredDuringRotation) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 70);
+  addEndpoint(81, 0, 0, "loc_b", 30);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Keep loc_a in the assignment with a new warming endpoint 82 while omitting its
+  // load_balancing_weight (meaning weight 0), and rotate loc_b to warming endpoint 83.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(82, 0, 0, "loc_a", 0);
+  addEndpoint(83, 0, 0, "loc_b", 30);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80", "1.2.3.4:81"));
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    if (region == "loc_a") {
+      EXPECT_EQ(0U, (*hostSet(0).localityWeights())[i]);
+    } else {
+      EXPECT_EQ("loc_b", region);
+      EXPECT_EQ(30U, (*hostSet(0).localityWeights())[i]);
+    }
+  }
+
+  // Once 83 passes HC (1/2 = 50%), 80 and 81 are dropped while loc_a still has endpoint 82.
+  // Verify loc_a keeps weight 0 (no leaked stale weight 70).
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:83"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    if (region == "loc_a") {
+      EXPECT_EQ(0U, (*hostSet(0).localityWeights())[i]);
+    } else {
+      EXPECT_EQ("loc_b", region);
+      EXPECT_EQ(30U, (*hostSet(0).localityWeights())[i]);
+    }
+  }
+
+  // A subsequent identical update does not rebuild the cluster.
+  const uint64_t update_no_rebuild = updateNoRebuildCount();
+  updateEndpoints();
+  EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
 // Verifies that if an endpoint is moved to a new priority, the active hc status is preserved.
 TEST_F(EdsTest, EndpointMovedToNewPriorityWithDrain) {
   envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;

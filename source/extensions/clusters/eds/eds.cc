@@ -872,15 +872,25 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
     PriorityUpdate& update = updates[priority];
     LocalityWeightsMap& locality_weights_map = locality_weights_map_[priority];
     LocalityWeightsMap& new_locality_weights_map = priority_state[priority].second;
-    // Preserve locality weights for localities that are absent from the new assignment but still
-    // have retained hosts, so locality-weighted load balancers keep routing to those retained
-    // hosts.
-    for (const HostSharedPtr& host : *update.hosts) {
-      if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL) &&
-          !new_locality_weights_map.contains(host->locality())) {
-        const auto it = locality_weights_map.find(host->locality());
-        if (it != locality_weights_map.end()) {
-          new_locality_weights_map.emplace(host->locality(), it->second);
+    // Preserve locality weights only for localities that are absent from the new assignment's
+    // hosts (not localities whose load_balancing_weight was intentionally omitted) and still have
+    // retained hosts, so locality-weighted load balancers keep routing to those retained hosts.
+    if (!locality_weights_map.empty()) {
+      absl::flat_hash_set<envoy::config::core::v3::Locality, LocalityHash, LocalityEqualTo>
+          new_assignment_localities;
+      for (const HostSharedPtr& host : *update.hosts) {
+        if (!host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+          new_assignment_localities.insert(host->locality());
+        }
+      }
+      for (const HostSharedPtr& host : *update.hosts) {
+        if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL) &&
+            !new_assignment_localities.contains(host->locality()) &&
+            !new_locality_weights_map.contains(host->locality())) {
+          const auto it = locality_weights_map.find(host->locality());
+          if (it != locality_weights_map.end()) {
+            new_locality_weights_map.emplace(host->locality(), it->second);
+          }
         }
       }
     }
