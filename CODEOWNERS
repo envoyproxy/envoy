@@ -206,10 +206,14 @@
 /*/extensions/filters/http/priority_load_shed @kbaichoo @botengyao
 # HTTP Kill Request
 /*/extensions/filters/http/kill_request @qqustc @yanavlasov
+# Rate limit AI routes descriptor
+/*/extensions/rate_limit_descriptors/ai_routes @botengyao @penguingao @rblaze
 # Rate limit expression descriptor
 /*/extensions/rate_limit_descriptors/expr @kyessenov @cpakulski
 # Rate limit JWT claim descriptor
 /*/extensions/rate_limit_descriptors/jwt_claim @wbpcode @ramaraochavali
+# Rate limit AI routes response consumer
+/*/extensions/rate_limit_response_consumers/ai_routes @botengyao @penguingao @rblaze
 # hash input matcher
 /*/extensions/matching/input_matchers/consistent_hashing @donyu @mattklein123
 # runtime fraction input matcher
