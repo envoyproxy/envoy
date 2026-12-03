@@ -92,6 +92,47 @@ void testHttpConfigStreamReset(envoy_dynamic_module_type_http_filter_config_envo
   recordTestHookCall(stream_id, reason);
 }
 
+// Calls every callback that sends a response, resets the stream or continues the filter chain, the
+// way a module that acts on a local reply or on the end of the stream would.
+bool g_recreate_stream_result = true;
+bool g_append_body_result = true;
+
+void callEveryStreamControlCallback(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr) {
+  envoy_dynamic_module_callback_http_send_response(filter_ptr, 503, nullptr, 0, {nullptr, 0},
+                                                   {nullptr, 0});
+  envoy_dynamic_module_callback_http_send_response_headers(filter_ptr, nullptr, 0, false);
+  envoy_dynamic_module_callback_http_send_response_data(filter_ptr, {nullptr, 0}, false);
+  envoy_dynamic_module_callback_http_send_response_trailers(filter_ptr, nullptr, 0);
+  envoy_dynamic_module_callback_http_filter_reset_stream(
+      filter_ptr, envoy_dynamic_module_type_http_filter_stream_reset_reason_LocalReset,
+      {nullptr, 0});
+  envoy_dynamic_module_callback_http_filter_send_go_away_and_close(filter_ptr, false);
+  envoy_dynamic_module_callback_http_filter_send_go_away_and_close(filter_ptr, true);
+  const bool appended_request = envoy_dynamic_module_callback_http_append_body(
+      filter_ptr, envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {"x", 1});
+  const bool appended_response = envoy_dynamic_module_callback_http_append_body(
+      filter_ptr, envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {"x", 1});
+  g_append_body_result = appended_request && appended_response;
+  g_recreate_stream_result =
+      envoy_dynamic_module_callback_http_filter_recreate_stream(filter_ptr, nullptr, 0);
+  envoy_dynamic_module_callback_http_filter_continue_decoding(filter_ptr);
+  envoy_dynamic_module_callback_http_filter_continue_encoding(filter_ptr);
+}
+
+envoy_dynamic_module_type_on_http_filter_local_reply_status
+testLocalReplyCallsStreamControl(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                                 envoy_dynamic_module_type_http_filter_module_ptr, uint32_t,
+                                 envoy_dynamic_module_type_envoy_buffer, bool) {
+  callEveryStreamControlCallback(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue;
+}
+
+void testStreamCompleteCallsStreamControl(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+    envoy_dynamic_module_type_http_filter_module_ptr) {
+  callEveryStreamControlCallback(filter_ptr);
+}
+
 } // namespace
 
 INSTANTIATE_TEST_SUITE_P(LanguageTests, DynamicModuleTestLanguages, testing::Values("c", "rust"),
@@ -792,6 +833,145 @@ TEST_P(DynamicModuleHttpLanguageTests, LocalReplyCallbacks) {
   EXPECT_EQ(Http::LocalErrorStatus::ContinueAndResetStream, filter->onLocalReply(local_reply_data));
 
   filter->onDestroy();
+}
+
+// A module that sends a response, resets the stream or continues the chain from the local reply
+// hook or the stream complete hook acts where the filter manager forbids it. The hook runs with a
+// local reply already in progress, or after the stream completed, so the calls are dropped.
+class DynamicModuleHttpStreamControlGuardTest : public testing::Test {
+public:
+  void SetUp() override {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath("no_op", "c"), false);
+    ASSERT_OK(dynamic_module);
+    auto filter_config_or_status = newDynamicModuleHttpFilterConfig(
+        "stream_control_guard", "", DefaultMetricsNamespace, false,
+        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
+    ASSERT_OK(filter_config_or_status);
+    config_ = filter_config_or_status.value();
+    filter_ = std::make_shared<DynamicModuleHttpFilter>(config_, stats_store_.symbolTable(), 0);
+    filter_->initializeInModuleFilter();
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+    g_recreate_stream_result = true;
+    g_append_body_result = true;
+  }
+
+  void TearDown() override { filter_->onDestroy(); }
+
+  // `graceful_go_aways` is the number of graceful go away calls that reach the mock, which the
+  // guard leaves alone.
+  void expectEveryStreamControlDropped(int graceful_go_aways = 1) {
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, encodeData(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, encodeTrailers_(_)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, resetStream(_, _)).Times(0);
+    // An immediate go away resets every stream, this one included. A graceful one only drains.
+    EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(false)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(true)).Times(graceful_go_aways);
+    EXPECT_CALL(decoder_callbacks_, addDecodedData(_, _)).Times(0);
+    EXPECT_CALL(encoder_callbacks_, addEncodedData(_, _)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, recreateStream(_)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+    EXPECT_CALL(encoder_callbacks_, continueEncoding()).Times(0);
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  DynamicModuleHttpFilterConfigSharedPtr config_;
+  std::shared_ptr<DynamicModuleHttpFilter> filter_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+};
+
+TEST_F(DynamicModuleHttpStreamControlGuardTest, LocalReplyHookDropsStreamControl) {
+  config_->on_http_filter_local_reply_ = testLocalReplyCallsStreamControl;
+  expectEveryStreamControlDropped();
+
+  const Http::StreamFilterBase::LocalReplyData local_reply_data{Http::Code::Unauthorized,
+                                                                std::nullopt, "local-reply", false};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+  EXPECT_FALSE(g_recreate_stream_result);
+  EXPECT_FALSE(g_append_body_result);
+}
+
+// The guard covers only the hook, so the same calls work once it has returned.
+TEST_F(DynamicModuleHttpStreamControlGuardTest, StreamControlWorksAfterLocalReplyHook) {
+  config_->on_http_filter_local_reply_ = testLocalReplyCallsStreamControl;
+  {
+    expectEveryStreamControlDropped();
+    const Http::StreamFilterBase::LocalReplyData local_reply_data{
+        Http::Code::Unauthorized, std::nullopt, "local-reply", false};
+    filter_->onLocalReply(local_reply_data);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+
+  EXPECT_CALL(decoder_callbacks_, resetStream(Http::StreamResetReason::LocalReset, _));
+  EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(false));
+  EXPECT_CALL(decoder_callbacks_, sendGoAwayAndClose(true));
+  EXPECT_CALL(decoder_callbacks_, recreateStream(testing::IsNull()))
+      .WillOnce(testing::Return(true));
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::ServiceUnavailable, _, _, _, _))
+      .WillOnce(testing::Return());
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, false));
+  EXPECT_CALL(decoder_callbacks_, encodeData(_, false));
+  EXPECT_CALL(decoder_callbacks_, encodeTrailers_(_));
+  EXPECT_CALL(decoder_callbacks_, addDecodedData(_, true));
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, true));
+  callEveryStreamControlCallback(static_cast<void*>(filter_.get()));
+  EXPECT_TRUE(g_recreate_stream_result);
+  EXPECT_TRUE(g_append_body_result);
+}
+
+// Appending to data that is already buffered can cross the buffer limit, which makes the filter
+// manager send a local reply, so the append is dropped in the local reply hook too.
+TEST_F(DynamicModuleHttpStreamControlGuardTest, AppendToBufferedBodyDroppedInLocalReplyHook) {
+  Buffer::OwnedImpl request_buffer("request");
+  Buffer::OwnedImpl response_buffer("response");
+  ON_CALL(decoder_callbacks_, decodingBuffer()).WillByDefault(testing::Return(&request_buffer));
+  ON_CALL(encoder_callbacks_, encodingBuffer()).WillByDefault(testing::Return(&response_buffer));
+  config_->on_http_filter_local_reply_ = testLocalReplyCallsStreamControl;
+  {
+    expectEveryStreamControlDropped();
+    EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_)).Times(0);
+    EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_)).Times(0);
+    const Http::StreamFilterBase::LocalReplyData local_reply_data{
+        Http::Code::Unauthorized, std::nullopt, "local-reply", false};
+    filter_->onLocalReply(local_reply_data);
+    EXPECT_FALSE(g_append_body_result);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+
+  // Once the hook has returned the same appends reach the buffers.
+  EXPECT_CALL(decoder_callbacks_, modifyDecodingBuffer(_));
+  EXPECT_CALL(encoder_callbacks_, modifyEncodingBuffer(_));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      static_cast<void*>(filter_.get()),
+      envoy_dynamic_module_type_http_body_type_BufferedRequestBody, {"x", 1}));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_append_body(
+      static_cast<void*>(filter_.get()),
+      envoy_dynamic_module_type_http_body_type_BufferedResponseBody, {"x", 1}));
+}
+
+TEST_F(DynamicModuleHttpStreamControlGuardTest, StreamCompleteHookDropsStreamControl) {
+  config_->on_http_filter_stream_complete_ = testStreamCompleteCallsStreamControl;
+  // Two rounds of calls reach the mock, the hook and the one after it.
+  expectEveryStreamControlDropped(2);
+
+  filter_->onStreamComplete();
+  EXPECT_FALSE(g_recreate_stream_result);
+  EXPECT_FALSE(g_append_body_result);
+
+  // The stream stays complete, so a call after the hook is dropped too.
+  g_recreate_stream_result = true;
+  g_append_body_result = true;
+  callEveryStreamControlCallback(static_cast<void*>(filter_.get()));
+  EXPECT_FALSE(g_recreate_stream_result);
+  EXPECT_FALSE(g_append_body_result);
 }
 
 TEST_P(DynamicModuleHttpLanguageTests, ResetStream) {
