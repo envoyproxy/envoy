@@ -1017,7 +1017,7 @@ public:
     return *http_protocol_options_;
   }
   absl::Status configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                   Server::Configuration::ServerFactoryContext& context);
+                                   Server::Configuration::UpstreamFactoryContext& context);
   ProtocolOptionsConfigConstSharedPtr
   extensionProtocolOptions(const std::string& name) const override;
   OptRef<const Http::ClientCodecFactory> upstreamHttpClientCodecFactory() const override {

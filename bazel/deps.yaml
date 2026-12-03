@@ -880,7 +880,7 @@ protobuf:
   project_desc: "Language-neutral, platform-neutral extensible mechanism for serializing structured data"
   project_url: "https://developers.google.com/protocol-buffers"
   apparent_name: com_google_protobuf
-  release_date: "2026-06-11"
+  release_date: "2026-11-12"
   use_category:
   - dataplane_core
   - controlplane
