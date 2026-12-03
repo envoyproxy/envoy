@@ -323,6 +323,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
   ///
   /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
+  ///
+  /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
+  /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
+  /// made from here on.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
@@ -439,6 +443,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// Returns the action to take after the local reply hook completes:
   /// - Continue: Send the local reply as normal.
   /// - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+  ///
+  /// A local reply is already in progress, so Envoy drops a call to send a response, reset or
+  /// recreate the stream, send an immediate go away, continue the filter chain or append to a
+  /// buffered body made from here. Return `ContinueAndResetStream` to reset the stream.
   fn on_local_reply(
     &self,
     _envoy_filter: &mut EHF,

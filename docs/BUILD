@@ -78,6 +78,7 @@ filegroup(
             "root/operations/_include/traffic_tapping_*.yaml",
             "root/configuration/http/http_filters/_include/checksum_filter.yaml",
             "root/configuration/http/http_filters/_include/client_cert_filter.yaml",
+            "root/configuration/http/http_filters/_include/ai-protocol-manager-token-usage-cel.yaml",
             "root/configuration/http/http_filters/_include/dns-cache-circuit-breaker.yaml",
             "root/configuration/http/http_filters/_include/geoip-filter.yaml",
             "root/configuration/listeners/network_filters/_include/geoip-network-filter.yaml",
@@ -97,6 +98,7 @@ filegroup(
     ) + select({
         "@envoy//bazel:windows_x86_64": [],
         "//conditions:default": [
+            "root/configuration/http/http_filters/_include/ai-protocol-manager-token-usage-cel.yaml",
             "root/configuration/http/http_filters/_include/dns-cache-circuit-breaker.yaml",
             "root/intro/arch_overview/security/_include/ssl.yaml",
         ],

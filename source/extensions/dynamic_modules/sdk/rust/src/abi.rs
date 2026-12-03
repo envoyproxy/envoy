@@ -1458,6 +1458,10 @@ unsafe extern "C" {
  Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  same filter is on the stack, because a hook that ends the stream completes it inline.
 
+ The stream is already complete, so Envoy drops every call the module makes from here on to send a
+ response, reset the stream, recreate the stream, send an immediate go away, continue the filter
+ chain or append to a buffered body.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
  @param filter_module_ptr is the pointer to the in-module HTTP filter created by
@@ -1846,6 +1850,11 @@ unsafe extern "C" {
  The return value controls what happens after all filters have been informed:
  - Continue: Send the local reply as normal.
  - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+
+ A local reply is already in progress while this hook runs, so Envoy drops every call the module
+ makes from inside it to send a response, reset the stream, recreate the stream, send an
+ immediate go away, continue the filter chain or append to a buffered body. Return
+ ContinueAndResetStream to reset the stream.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.

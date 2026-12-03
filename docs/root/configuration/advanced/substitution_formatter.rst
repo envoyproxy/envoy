@@ -1896,6 +1896,11 @@ Current supported substitution commands include:
 
     ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
 
+    Typed dynamic metadata is read through ``metadata.typed_filter_metadata``. For example,
+    ``%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens)%`` logs the
+    output token count published by the :ref:`AI Protocol Manager
+    <config_http_filters_ai_protocol_manager_token_usage_cel>` as a number.
+
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
 

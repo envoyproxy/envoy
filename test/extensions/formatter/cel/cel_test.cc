@@ -1,4 +1,5 @@
 #include "envoy/config/core/v3/substitution_format_string.pb.validate.h"
+#include "envoy/data/ai/v3/token_usage.pb.h"
 
 #include "source/common/formatter/substitution_format_string.h"
 #include "source/common/formatter/substitution_formatter.h"
@@ -721,6 +722,38 @@ TEST_F(CELFormatterTest, TestTypedJsonFormat) {
   auto formatter =
       *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
   EXPECT_EQ("{\"methodSize\":3,\"missingHeaderUnusedMaxLength\":null,\"shortMethod\":\"GE\"}\n",
+            formatter->format(formatter_context_, stream_info_));
+}
+
+TEST_F(CELFormatterTest, TestTypedFilterMetadata) {
+  envoy::data::ai::v3::TokenUsage usage;
+  usage.set_model("gpt-4o");
+  usage.mutable_input_tokens()->set_value(12);
+  usage.mutable_output_tokens()->set_value(30);
+  usage.set_extraction_status(envoy::data::ai::v3::TokenUsage::COMPLETE);
+  ASSERT_TRUE(
+      (*stream_info_.metadata_.mutable_typed_filter_metadata())["envoy.ai.token_usage"].PackFrom(
+          usage));
+  EXPECT_CALL(testing::Const(stream_info_), dynamicMetadata()).Times(testing::AnyNumber());
+
+  const std::string yaml = R"EOF(
+  json_format:
+    model: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].model)%"
+    inputTokens: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].input_tokens)%"
+    cachedTokens: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].input_token_details.cached_tokens)%"
+    totalTokens: "%TYPED_CEL(has(metadata.typed_filter_metadata['envoy.ai.token_usage'].total_tokens) ? metadata.typed_filter_metadata['envoy.ai.token_usage'].total_tokens : null)%"
+    status: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].extraction_status)%"
+    otherNamespace: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.other'].model)%"
+    record: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'])%"
+)EOF";
+  TestUtility::loadFromYaml(yaml, config_);
+
+  auto formatter =
+      *Envoy::Formatter::SubstitutionFormatStringUtils::fromProtoConfig(config_, context_);
+  // Unset wrapper fields read as zero unless guarded with has().
+  EXPECT_EQ("{\"cachedTokens\":0,\"inputTokens\":12,\"model\":\"gpt-4o\",\"otherNamespace\":null,"
+            "\"record\":{\"extraction_status\":\"COMPLETE\",\"input_tokens\":\"12\",\"model\":"
+            "\"gpt-4o\",\"output_tokens\":\"30\"},\"status\":1,\"totalTokens\":null}\n",
             formatter->format(formatter_context_, stream_info_));
 }
 #endif
