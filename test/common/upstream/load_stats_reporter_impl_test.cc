@@ -6,6 +6,7 @@
 #include "envoy/service/load_stats/v3/lrs.pb.h"
 
 #include "source/common/network/address_impl.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/common/upstream/load_stats_reporter_impl.h"
 
 #include "test/common/upstream/utility.h"
@@ -33,22 +34,6 @@ using testing::Return;
 // //test/integration:load_stats_reporter.
 namespace Envoy {
 namespace Upstream {
-
-class LoadStatsReporterTest {
-public:
-  static Envoy::Stats::PrimitiveCounter& requestTotal(const HostDescription& host) {
-    return host.stats().rq_total_;
-  }
-
-  static Envoy::Stats::PrimitiveCounter& requestSuccess(const HostDescription& host) {
-    return host.stats().rq_success_;
-  }
-
-  static Envoy::Stats::PrimitiveCounter& requestError(const HostDescription& host) {
-    return host.stats().rq_error_;
-  }
-};
-
 namespace {
 
 // The data plane updates a host's load stats first and then marks the host load updates of the
@@ -56,10 +41,17 @@ namespace {
 // cluster, so the tests have to do the same by hand.
 void recordHostLoadUpdate(const Cluster& cluster) { cluster.info()->hostLoadUpdates().mark(); }
 
+// Charges an issued request without leaving rq_active_ incremented (for tests that simulate
+// completed requests or isolate rq_total_).
+void chargeRequestTotalOnly(const HostDescription& host) {
+  HostUtility::chargeRequestIssued(host);
+  host.stats().rq_active_.dec();
+}
+
 // Base of the fixtures below, which run every test with the skipping of idle clusters
 // (envoy.restart_features.lrs_skip_idle_clusters) both enabled and disabled. The reports must
 // be identical in both cases.
-class LoadStatsReporterImplTestBase : public testing::Test, public LoadStatsReporterTest {
+class LoadStatsReporterImplTestBase : public testing::Test {
 public:
   explicit LoadStatsReporterImplTestBase(bool skip_idle_clusters)
       : skip_idle_clusters_(skip_idle_clusters), retry_timer_(new Event::MockTimer()),
@@ -197,8 +189,8 @@ public:
   // Records a successful request with custom load metrics on host, which belongs to cluster.
   static void addStats(const Cluster& cluster, const HostSharedPtr& host, double a, double b = 0,
                        double c = 0, double d = 0) {
-    requestTotal(*host).inc();
-    requestSuccess(*host).inc();
+    chargeRequestTotalOnly(*host);
+    HostUtility::chargeRequestSuccess(*host);
     host->loadMetricStats().add("metric_a", a);
     if (b != 0) {
       host->loadMetricStats().add("metric_b", b);
@@ -619,9 +611,9 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   response_timer_cb_();
 
   // Traffic between previous request and next response. Previous latched metrics are cleared.
-  requestSuccess(*host1).inc();
+  HostUtility::chargeRequestSuccess(*host1);
 
-  requestTotal(*host1).inc();
+  chargeRequestTotalOnly(*host1);
   host1->loadMetricStats().add("metric_a", 1.41421);
   host1->loadMetricStats().add("metric_e", 2.71828);
   recordHostLoadUpdate(cluster);
@@ -699,8 +691,10 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadWhenRqActiveIsNonZero) {
   HostSharedPtr host1 = makeTestHost("host1", locality);
   host_set.hosts_per_locality_ = makeHostsPerLocality({{host1}});
 
-  // Set rq_active to non-zero, rq_issued to zero.
+  // Set rq_active to non-zero, rq_issued to zero. In production rq_active implies a request was
+  // issued, which marked hostLoadUpdates().
   host1->stats().rq_active_.set(5);
+  recordHostLoadUpdate(cluster);
   // Do not call addStats to ensure rq_issued and rq_success remain 0.
 
   cluster.info_->eds_service_name_ = "eds_service_for_foo";
@@ -764,7 +758,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
 
   // Set rq_success to non-zero, all others to zero. This is done after foo is tracked, as request
   // stats from before that are discarded.
-  requestSuccess(*host1).inc();
+  HostUtility::chargeRequestSuccess(*host1);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -822,7 +816,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
 
   // Set rq_error to non-zero, all others to zero. This is done after foo is tracked, as request
   // stats from before that are discarded.
-  requestError(*host1).inc();
+  HostUtility::chargeRequestError(*host1);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -935,7 +929,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
 
   // Set rq_success to non-zero, all others to zero. This is done after foo is tracked, as request
   // stats from before that are discarded.
-  requestSuccess(*host1).inc();
+  HostUtility::chargeRequestSuccess(*host1);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -1058,8 +1052,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatched) {
 
   // Load from before foo is tracked: a successful and a failed request, and some drops.
   addStats(cluster, host, 10.0);
-  requestTotal(*host).inc();
-  requestError(*host).inc();
+  chargeRequestTotalOnly(*host);
+  HostUtility::chargeRequestError(*host);
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
@@ -1084,8 +1078,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatched) {
 
   // Load from after foo is tracked is reported in full.
   addStats(cluster, host, 20.0);
-  requestTotal(*host).inc();
-  requestError(*host).inc();
+  chargeRequestTotalOnly(*host);
+  HostUtility::chargeRequestError(*host);
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
@@ -1138,8 +1132,8 @@ TEST_P(LoadStatsReporterImplTest,
 
   // Load from before foo is tracked: a successful and a failed request, and some drops.
   addStats(cluster, host, 10.0);
-  requestTotal(*host).inc();
-  requestError(*host).inc();
+  chargeRequestTotalOnly(*host);
+  HostUtility::chargeRequestError(*host);
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
@@ -1160,8 +1154,8 @@ TEST_P(LoadStatsReporterImplTest,
 
   // Load from after foo is tracked.
   addStats(cluster, host, 20.0);
-  requestTotal(*host).inc();
-  requestError(*host).inc();
+  chargeRequestTotalOnly(*host);
+  HostUtility::chargeRequestError(*host);
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
@@ -1216,8 +1210,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClust
 
   // Only foo is active when the response arrives. Its load so far is discarded.
   addActiveCluster("foo", foo_cluster);
-  requestTotal(*foo_host).inc();
-  requestSuccess(*foo_host).inc();
+  chargeRequestTotalOnly(*foo_host);
+  HostUtility::chargeRequestSuccess(*foo_host);
   recordHostLoadUpdate(foo_cluster);
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
@@ -1225,12 +1219,12 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClust
   // bar becomes active. It is not tracked until the next load report period starts, which is
   // right after the next report. That report therefore only has the load of foo.
   addActiveCluster("bar", bar_cluster);
-  requestTotal(*bar_host).inc();
-  requestSuccess(*bar_host).inc();
+  chargeRequestTotalOnly(*bar_host);
+  HostUtility::chargeRequestSuccess(*bar_host);
   recordHostLoadUpdate(bar_cluster);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(3);
-  requestTotal(*foo_host).inc();
-  requestSuccess(*foo_host).inc();
+  chargeRequestTotalOnly(*foo_host);
+  HostUtility::chargeRequestSuccess(*foo_host);
   recordHostLoadUpdate(foo_cluster);
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -1252,8 +1246,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClust
   response_timer_cb_();
 
   // bar is tracked now, and its load so far has been discarded as well.
-  requestTotal(*bar_host).inc();
-  requestSuccess(*bar_host).inc();
+  chargeRequestTotalOnly(*bar_host);
+  HostUtility::chargeRequestSuccess(*bar_host);
   recordHostLoadUpdate(bar_cluster);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(7);
   time_system_.advanceTimeWait(std::chrono::microseconds(2));
@@ -1651,8 +1645,10 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqActive) {
   addActiveCluster("foo", cluster);
   deliverLoadStatsResponse({"foo"});
 
-  // Set rq_active to non-zero, all others to zero.
+  // Set rq_active to non-zero, all others to zero. In production rq_active implies a request was
+  // issued, which marked hostLoadUpdates().
   host->stats().rq_active_.set(5);
+  recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
     envoy::config::endpoint::v3::ClusterStats expected_cluster_stats;
@@ -1692,7 +1688,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqIssued) {
   deliverLoadStatsResponse({"foo"});
 
   // Set rq_total to non-zero, all others to zero.
-  requestTotal(*host).inc();
+  chargeRequestTotalOnly(*host);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -1797,8 +1793,7 @@ TEST_P(LoadStatsReporterImplTest, RequestCompletionIsReportedWhenIdleClustersAre
   deliverLoadStatsResponse({"foo"});
 
   // Period 1: a request is issued and stays in progress.
-  requestTotal(*host).inc();
-  host->stats().rq_active_.inc();
+  HostUtility::chargeRequestIssued(*host);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
@@ -1817,7 +1812,7 @@ TEST_P(LoadStatsReporterImplTest, RequestCompletionIsReportedWhenIdleClustersAre
 
   // Period 2: the request completes successfully, nothing new is issued.
   host->stats().rq_active_.dec();
-  requestSuccess(*host).inc();
+  HostUtility::chargeRequestSuccess(*host);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
@@ -1878,8 +1873,7 @@ TEST_P(LoadStatsReporterImplTest, RequestsInProgressKeepClusterVisited) {
   deliverLoadStatsResponse({"foo"});
 
   // Period 1: a long-lived request is issued.
-  requestTotal(*host).inc();
-  host->stats().rq_active_.inc();
+  HostUtility::chargeRequestIssued(*host);
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
@@ -1974,6 +1968,287 @@ TEST_P(LoadStatsReporterImplTest, IdleClusterHostsAreNotVisitedSendAllClusters) 
   expectHostsVisited(foo_host_set, false);
   expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1)),
                      makeClusterStats("bar", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+}
+
+// Validate that once a cluster is idle (state.requests_in_progress == false), each individual
+// host load update type (rq_success, rq_error, custom metric, rq_total) independently wakes it so
+// its hosts are visited and reported.
+TEST_P(LoadStatsReporterImplTest, IdleClusterWokenByEachHostLoadUpdate) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.report_load_for_non_zero_stats", "true"}});
+
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("mars");
+  HostSharedPtr host = makeTestHost("host", locality);
+  host_set.hosts_ = {host};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
+  addActiveCluster("foo", cluster);
+  deliverLoadStatsResponse({"foo"});
+
+  auto expectIdlePeriod = [&](bool expected_visited) {
+    time_system_.advanceTimeWait(std::chrono::microseconds(1));
+    expectHostsVisited(host_set, expected_visited);
+    expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+    EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+    response_timer_cb_();
+    verifyHostVisitExpectations();
+  };
+
+  // First visit clears requests_in_progress; second report confirms the cluster is now idle.
+  expectIdlePeriod(/*expected_visited=*/true);
+  expectIdlePeriod(/*expected_visited=*/false);
+
+  // Wake from idle with rq_success alone.
+  HostUtility::chargeRequestSuccess(*host);
+  recordHostLoadUpdate(cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("mars");
+    loc->set_total_successful_requests(1);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+  expectIdlePeriod(/*expected_visited=*/false);
+
+  // Wake from idle with rq_error alone.
+  HostUtility::chargeRequestError(*host);
+  recordHostLoadUpdate(cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("mars");
+    loc->set_total_error_requests(1);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+  expectIdlePeriod(/*expected_visited=*/false);
+
+  // Wake from idle with a custom load metric alone.
+  host->loadMetricStats().add("metric_a", 7.0);
+  recordHostLoadUpdate(cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("mars");
+    addStatExpectation(loc, "metric_a", 1, 7.0);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+  expectIdlePeriod(/*expected_visited=*/false);
+
+  // Wake from idle with rq_total alone.
+  chargeRequestTotalOnly(*host);
+  recordHostLoadUpdate(cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("mars");
+    loc->set_total_issued_requests(1);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+  expectIdlePeriod(/*expected_visited=*/false);
+}
+
+// Validate that hostLoadUpdates() is only consumed (taken) when
+// envoy.restart_features.lrs_skip_idle_clusters is enabled.
+TEST_P(LoadStatsReporterImplTest, HostLoadUpdatesOnlyTakenWhenSkippingIdleClusters) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  addActiveCluster("foo", cluster);
+  deliverLoadStatsResponse({"foo"});
+
+  cluster.info_->hostLoadUpdates().mark();
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // When skipping is enabled, take() consumed the mark; when disabled, it was left untouched.
+  EXPECT_EQ(!skipIdleClusters(), cluster.info_->hostLoadUpdates().take());
+}
+
+// Validate that requests in progress in a non-zero priority/locality keep the cluster visited
+// across reports even when priority 0 / locality 0 is idle.
+TEST_P(LoadStatsReporterImplTest, RequestsInProgressAcrossPrioritiesAndLocalities) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set0 = *cluster.prioritySet().getMockHostSet(0);
+  MockHostSet& host_set1 = *cluster.prioritySet().getMockHostSet(1);
+  ::envoy::config::core::v3::Locality locality0;
+  locality0.set_region("mars");
+  ::envoy::config::core::v3::Locality locality1;
+  locality1.set_region("venus");
+  HostSharedPtr host0 = makeTestHost("host0", locality0);
+  HostSharedPtr host1 = makeTestHost("host1", locality1);
+  host_set0.hosts_ = {host0};
+  host_set0.hosts_per_locality_ = makeHostsPerLocality({{host0}});
+  host_set1.hosts_ = {host1};
+  host_set1.hosts_per_locality_ = makeHostsPerLocality({{host1}});
+  addActiveCluster("foo", cluster);
+  deliverLoadStatsResponse({"foo"});
+
+  // Period 1: request issued on priority 1 / locality1 while priority 0 / locality0 stays idle.
+  HostUtility::chargeRequestIssued(*host1);
+  recordHostLoadUpdate(cluster);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set0, true);
+  expectHostsVisited(host_set1, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("venus");
+    loc->set_priority(1);
+    loc->set_total_issued_requests(1);
+    loc->set_total_requests_in_progress(1);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Period 2: no updates, but priority 1 still has a request in progress so the cluster is visited.
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set0, true);
+  expectHostsVisited(host_set1, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("venus");
+    loc->set_priority(1);
+    loc->set_total_requests_in_progress(1);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Period 3: request ends without success/error; visited once more to observe rq_active == 0.
+  host1->stats().rq_active_.dec();
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set0, true);
+  expectHostsVisited(host_set1, true);
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Period 4: both priorities are now idle and skipped.
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set0, false);
+  expectHostsVisited(host_set1, false);
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+}
+
+// Validate that when an idle cluster is replaced under the same name (e.g. a CDS update), new
+// host load updates on the replacement cluster still wake it and are reported.
+TEST_P(LoadStatsReporterImplTest, ReplacedIdleClusterWithHostsReportsNewLoad) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("mars");
+
+  NiceMock<MockClusterMockPrioritySet> cluster1;
+  MockHostSet& host_set1 = *cluster1.prioritySet().getMockHostSet(0);
+  HostSharedPtr host1 = makeTestHost("host1", locality);
+  host_set1.hosts_ = {host1};
+  host_set1.hosts_per_locality_ = makeHostsPerLocality({{host1}});
+  addActiveCluster("foo", cluster1);
+  deliverLoadStatsResponse({"foo"});
+
+  // Period 1 (initial visit) and Period 2 (idle).
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set1, true);
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set1, false);
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Replace "foo" with a new cluster instance while it is idle.
+  NiceMock<MockClusterMockPrioritySet> cluster2;
+  MockHostSet& host_set2 = *cluster2.prioritySet().getMockHostSet(0);
+  HostSharedPtr host2 = makeTestHost("host2", locality);
+  host_set2.hosts_ = {host2};
+  host_set2.hosts_per_locality_ = makeHostsPerLocality({{host2}});
+  removeActiveCluster("foo");
+  addActiveCluster("foo", cluster2);
+
+  // Period 3: still idle under the replacement cluster.
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set2, false);
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Period 4: load on the replacement cluster marks its HostLoadUpdates and is reported.
+  addStats(cluster2, host2, 5.0);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectHostsVisited(host_set2, true);
+  {
+    envoy::config::endpoint::v3::ClusterStats expected =
+        makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->set_region("mars");
+    loc->set_total_successful_requests(1);
+    loc->set_total_issued_requests(1);
+    addStatExpectation(loc, "metric_a", 1, 5.0);
+    expectSendMessage({expected});
+  }
   EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
   response_timer_cb_();
   verifyHostVisitExpectations();

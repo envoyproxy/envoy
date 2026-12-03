@@ -45,6 +45,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/common/router:string_accessor_lib",
         "//source/common/stream_info:filter_state_lib",
         "//source/common/upstream:host_lookup_map_lib",
+        "//source/common/upstream:host_utility_lib",
         "//source/extensions/clusters/dynamic_modules:cluster_lib",
         "//source/extensions/clusters/dynamic_modules:persistent_host_set_lib",
         "//source/extensions/dynamic_modules:abi_impl",

@@ -1186,6 +1186,7 @@ envoy_cc_benchmark_binary(
         "//envoy/upstream:cluster_manager_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/stats:isolated_store_lib",
+        "//source/common/upstream:host_utility_lib",
         "//source/common/upstream:load_stats_reporter_lib",
         "//test/common/upstream:utility_lib",
         "//test/mocks/event:event_mocks",

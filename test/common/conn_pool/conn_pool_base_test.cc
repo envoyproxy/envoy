@@ -716,32 +716,46 @@ TEST_F(ConnPoolImplBaseTest, PoolIdleNotConnected) {
   pool_.drainConnectionsImpl(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
 }
 
-// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
-class ConnPoolImplBaseHostLoadUpdatesTest : public ConnPoolImplBaseTest,
-                                            public testing::WithParamInterface<bool> {};
+class ScopedLrsSkipIdleClustersRuntime {
+protected:
+  explicit ScopedLrsSkipIdleClustersRuntime(bool skip_idle_clusters) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
+  }
 
-INSTANTIATE_TEST_SUITE_P(LrsSkipIdleClusters, ConnPoolImplBaseHostLoadUpdatesTest, testing::Bool());
+  TestScopedRuntime scoped_runtime_;
+};
+
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class ConnPoolImplBaseHostLoadUpdatesTest : public testing::WithParamInterface<bool>,
+                                            private ScopedLrsSkipIdleClustersRuntime,
+                                            public ConnPoolImplBaseTest {
+protected:
+  ConnPoolImplBaseHostLoadUpdatesTest() : ScopedLrsSkipIdleClustersRuntime(GetParam()) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, ConnPoolImplBaseHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
 
 // Attaching a stream to a client counts a request issued on the host. It also marks the host load
 // updates of the cluster (see Upstream::HostLoadUpdates) if
 // envoy.restart_features.lrs_skip_idle_clusters is enabled. Closing the stream never marks them.
 TEST_P(ConnPoolImplBaseHostLoadUpdatesTest, AttachStreamMarksHostLoadUpdates) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
   EXPECT_CALL(dispatcher_, createTimer_(_)).Times(AnyNumber());
   Upstream::HostLoadUpdates& host_load_updates = cluster_->host_load_updates_;
 
   EXPECT_CALL(pool_, instantiateActiveClient);
   pool_.newStreamImpl(context_, /*can_send_early_data=*/false);
   ASSERT_EQ(1, clients_.size());
-  EXPECT_EQ(0U, host_->stats().rq_total_.value());
+  EXPECT_EQ(0U, host_->stats().rqTotal().value());
   EXPECT_FALSE(host_load_updates.take());
 
   // The stream is attached to the client once the connection is established.
   EXPECT_CALL(pool_, onPoolReady);
   clients_.back()->onEvent(Network::ConnectionEvent::Connected);
-  EXPECT_EQ(1U, host_->stats().rq_total_.value());
+  EXPECT_EQ(1U, host_->stats().rqTotal().value());
   EXPECT_EQ(1U, host_->stats().rq_active_.value());
   EXPECT_EQ(GetParam(), host_load_updates.take());
 

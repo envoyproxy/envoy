@@ -2349,6 +2349,7 @@ envoy_cc_test(
     deps = [
         ":http_integration_lib",
         "//envoy/network:address_interface",
+        "//source/common/common:fmt_lib",
         "//test/common/grpc:grpc_client_integration_lib",
         "//test/config:utility_lib",
         "//test/test_common:environment_lib",

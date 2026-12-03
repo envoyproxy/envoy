@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -25,7 +26,6 @@ class StreamInfo;
 namespace Upstream {
 
 class HostUtility;
-class LoadStatsReporterTest;
 
 using OrcaLoadReport = xds::data::orca::v3::OrcaLoadReport;
 
@@ -39,11 +39,10 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  * latched by LoadStatsReporter interface implementations, independent of the normal stats sink
  * flushing.
  *
- * The stats are split into public and private groups. Updates to `rq_error`,
- * `rq_success` and `rq_total` can be made using helper methods in
- * Envoy::Upstram::HostUtility, to keep track of clusters that have load to
+ * The stats are split into public and private groups. Updates to `rq_error_`,
+ * `rq_success_` and `rq_total_` must be made using helper methods in
+ * Envoy::Upstream::HostUtility, to keep track of clusters that have load to
  * report.
-
  */
 #define ALL_PUBLIC_HOST_STATS(COUNTER, GAUGE)                                                      \
   COUNTER(cx_connect_fail)                                                                         \
@@ -63,18 +62,28 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  */
 struct HostStats {
   ALL_PUBLIC_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
-  // Provide access to name,counter pairs.
+  // Provide access to name,counter pairs, sorted by name.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters() {
-    return {ALL_PUBLIC_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
-                ALL_PRIVATE_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
+    std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters{
+        ALL_PUBLIC_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+            ALL_PRIVATE_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
+    std::sort(counters.begin(), counters.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return counters;
   }
 
+  // Provide access to name,gauge pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveGaugeReference>> gauges() {
     return {ALL_PUBLIC_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
   }
 
+  // Read-only accessors for private load-reporting request counters. Mutations must go through
+  // Envoy::Upstream::HostUtility so ClusterInfo::hostLoadUpdates() stays consistent.
+  const Stats::PrimitiveCounter& rqError() const { return rq_error_; }
+  const Stats::PrimitiveCounter& rqSuccess() const { return rq_success_; }
+  const Stats::PrimitiveCounter& rqTotal() const { return rq_total_; }
+
   friend class HostUtility;
-  friend class LoadStatsReporterTest;
 
 private:
   ALL_PRIVATE_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT);

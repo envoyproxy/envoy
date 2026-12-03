@@ -34,6 +34,7 @@ envoy_extension_cc_dyn_module_test(
         },
     },
     deps = [
+        "//source/common/upstream:host_utility_lib",
         "//source/common/upstream:upstream_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/load_balancing_policies/dynamic_modules:config",

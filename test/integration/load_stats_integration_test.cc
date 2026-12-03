@@ -552,7 +552,7 @@ public:
 };
 
 INSTANTIATE_TEST_SUITE_P(
-    IpVersionsClientType, LoadStatsIntegrationTest,
+    IpVersionsClientTypeSkipIdleClusters, LoadStatsIntegrationTest,
     testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                      testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
                      testing::Bool()),
@@ -859,6 +859,13 @@ TEST_P(LoadStatsIntegrationTest, RequestActiveForMultipleWindows) {
 
   // Third window: rq_success=0. Stats are NOT sent for the locality.
   ASSERT_TRUE(waitForLoadStatsRequest({}, 0, false, true));
+
+  // Fourth window: send a new request after the idle window to verify end-to-end wake-up.
+  cleanupUpstreamAndDownstream();
+  initiateClientConnection();
+  waitForUpstreamResponse(0, 200);
+  ASSERT_TRUE(
+      waitForLoadStatsRequest({localityStats("winter", /*success*/ 1, 0, 0, 1)}, 0, false, true));
 
   cleanupUpstreamAndDownstream();
   cleanupLoadStatsConnection();

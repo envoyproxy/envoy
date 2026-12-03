@@ -4800,19 +4800,34 @@ TEST_F(RouterTest, RetryUpstream5xx) {
   EXPECT_EQ(1UL, route_stats_context_impl_->stats().upstream_rq_retry_success_.value());
 }
 
-// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
-class RouterHostLoadUpdatesTest : public RouterTest, public testing::WithParamInterface<bool> {};
+class ScopedLrsSkipIdleClustersRuntime {
+protected:
+  explicit ScopedLrsSkipIdleClustersRuntime(bool skip_idle_clusters) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
+  }
 
-INSTANTIATE_TEST_SUITE_P(LrsSkipIdleClusters, RouterHostLoadUpdatesTest, Bool());
+  TestScopedRuntime scoped_runtime_;
+};
+
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class RouterHostLoadUpdatesTest : public testing::WithParamInterface<bool>,
+                                  private ScopedLrsSkipIdleClustersRuntime,
+                                  public RouterTest {
+protected:
+  RouterHostLoadUpdatesTest() : ScopedLrsSkipIdleClustersRuntime(GetParam()) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, RouterHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
 
 // Validate that an error and a success charged to the upstream host each mark the host load
 // updates of its cluster (see Upstream::HostLoadUpdates) if
 // envoy.restart_features.lrs_skip_idle_clusters is enabled, and do not mark them otherwise.
 TEST_P(RouterHostLoadUpdatesTest, ErrorAndSuccessMarkHostLoadUpdates) {
   const bool mark_host_load_updates = GetParam();
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters",
-                               mark_host_load_updates ? "true" : "false"}});
   Upstream::HostLoadUpdates& host_load_updates =
       cm_.thread_local_cluster_.conn_pool_.host_->cluster_.host_load_updates_;
 

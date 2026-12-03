@@ -1920,19 +1920,26 @@ TEST_F(HostImplTest, HostCluster) {
 }
 
 // The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
-class HostImplHostLoadUpdatesTest : public HostImplTest,
-                                    public testing::WithParamInterface<bool> {};
+class HostImplHostLoadUpdatesTest : public HostImplTest, public testing::WithParamInterface<bool> {
+protected:
+  HostImplHostLoadUpdatesTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
+  }
 
-INSTANTIATE_TEST_SUITE_P(LrsSkipIdleClusters, HostImplHostLoadUpdatesTest, testing::Bool());
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, HostImplHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
 
 // Recording a custom load metric on a host marks the host load updates of its cluster if
 // envoy.restart_features.lrs_skip_idle_clusters is enabled, which is how the load stats reporter
 // then detects clusters with load to report. The metric is recorded on the host either way.
 TEST_P(HostImplHostLoadUpdatesTest, LoadMetricStatsMarkClusterHostLoadUpdates) {
   const bool mark_host_load_updates = GetParam();
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters",
-                               mark_host_load_updates ? "true" : "false"}});
   MockClusterMockPrioritySet cluster;
   HostSharedPtr host = makeTestHost(cluster.info_, "tcp://10.0.0.1:1234", 1);
   HostLoadUpdates& host_load_updates = cluster.info_->host_load_updates_;

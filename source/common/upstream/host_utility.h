@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "envoy/stats/primitive_stats.h"
@@ -78,36 +79,51 @@ public:
    *
    * The per-host load report stats (rq_total_, rq_success_ and rq_error_) must only be updated
    * through these helpers, which increment the host stat first and mark
-   * ClusterInfo::hostLoadUpdates() second, see the documentation of HostLoadUpdates in
-   * envoy/upstream/upstream.h. The host load
-   * updates are only marked if envoy.restart_features.lrs_skip_idle_clusters is enabled.
+   * ClusterInfo::hostLoadUpdates() second; see the documentation of HostLoadUpdates in
+   * envoy/upstream/upstream.h. The host load updates are only marked if
+   * envoy.restart_features.lrs_skip_idle_clusters is enabled.
+   *
+   * @param host the upstream host to charge.
    */
   static void chargeRequestIssued(const HostDescription& host);
 
   /**
    * Charges a successful request to a host for EDS load reporting: increments
    * HostStats::rq_success_ and marks the host load updates of the host's cluster.
+   *
+   * @param host the upstream host to charge.
    */
   static void chargeRequestSuccess(const HostDescription& host);
 
   /**
    * Charges a failed request to a host for EDS load reporting: increments HostStats::rq_error_
    * and marks the host load updates of the host's cluster.
+   *
+   * @param host the upstream host to charge.
    */
   static void chargeRequestError(const HostDescription& host);
 
   /**
-   * Calls latch() on HostStats::rq_total.
+   * Latches HostStats::rq_total_ for load reporting.
+   *
+   * @param host the upstream host whose issued request counter to latch.
+   * @return uint64_t the latched delta of HostStats::rq_total_.
    */
   static uint64_t latchRequestIssued(const HostDescription& host);
 
   /**
-   * Calls latch() on HostStats::rq_success.
+   * Latches HostStats::rq_success_ for load reporting.
+   *
+   * @param host the upstream host whose successful request counter to latch.
+   * @return uint64_t the latched delta of HostStats::rq_success_.
    */
   static uint64_t latchRequestSuccess(const HostDescription& host);
 
   /**
-   * Calls latch() on HostStats::rq_error.
+   * Latches HostStats::rq_error_ for load reporting.
+   *
+   * @param host the upstream host whose failed request counter to latch.
+   * @return uint64_t the latched delta of HostStats::rq_error_.
    */
   static uint64_t latchRequestError(const HostDescription& host);
 };

@@ -24,6 +24,7 @@
 #include "envoy/upstream/upstream.h"
 
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/common/upstream/host_utility.h"
 #include "source/common/upstream/load_stats_reporter_impl.h"
 
 #include "test/benchmark/main.h"
@@ -58,9 +59,10 @@ public:
 
   // The reporter looks clusters up by name on every report. Bypass gmock for it, whose per-call
   // overhead (hundreds of nanoseconds) would otherwise dominate the per-cluster cost; in
-  // production ClusterInfoImpl::name() is a plain accessor. The other mocked accessors on the
-  // per-cluster path (edsServiceName(), loadReportStats(), prioritySet() and the host set) still go
-  // through gmock, which inflates the per-cluster floor of all variants equally.
+  // production ClusterInfoImpl::name() is a plain accessor. Other mocked accessors that run for
+  // every cluster (edsServiceName() and loadReportStats()) still go through gmock, inflating the
+  // per-cluster floor of all variants equally; prioritySet() and the host set also go through
+  // gmock, so skipping idle clusters avoids their mock overhead as well.
   const std::string& name() const override { return name_; }
 
   // Only called on the per-cluster path when idle clusters are skipped. Bypass gmock for it as
@@ -231,9 +233,8 @@ void bmSendLoadStatsRequest(::benchmark::State& state, bool skip_idle_clusters,
     return;
   }
   TestScopedRuntime scoped_runtime;
-  if (skip_idle_clusters) {
-    scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters", "true"}});
-  }
+  scoped_runtime.mergeValues(
+      {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
 
   BenchmarkFixture fixture;
   std::vector<std::shared_ptr<BenchmarkCluster>> clusters;
@@ -253,10 +254,12 @@ void bmSendLoadStatsRequest(::benchmark::State& state, bool skip_idle_clusters,
       for (const HostSharedPtr& host :
            cluster.prioritySet().hostSetsPerPriority()[0]->hostsPerLocality().get()[0]) {
         // What the data plane records for a request that was issued, completed successfully and
-        // carried an ORCA load report. The hosts are real HostImpls, so recording the load metric
-        // also marks the host load updates of the cluster when idle clusters are skipped.
-        host->stats().rq_total_.inc();
-        host->stats().rq_success_.inc();
+        // carried an ORCA load report. The hosts are real HostImpls, so both HostUtility and
+        // LoadMetricStatsImpl mark the host load updates of the cluster when idle clusters are
+        // skipped.
+        HostUtility::chargeRequestIssued(*host);
+        host->stats().rq_active_.dec();
+        HostUtility::chargeRequestSuccess(*host);
         host->loadMetricStats().add("cpu_utilization", 0.5);
       }
     }

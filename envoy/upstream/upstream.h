@@ -30,6 +30,7 @@
 #include "envoy/upstream/resource_manager.h"
 #include "envoy/upstream/types.h"
 
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
@@ -1176,8 +1177,10 @@ using AddressSelectFn = std::function<const Network::Address::InstanceConstShare
  *
  * Updates are only marked if envoy.restart_features.lrs_skip_idle_clusters is enabled, so take()
  * can only be relied on in that case.
+ * Aligned to a cache line so that writes to neighboring fields (such as ClusterLoadReportStats)
+ * or to updated_ on take() do not cause false sharing with hot cluster metadata on worker threads.
  */
-class HostLoadUpdates {
+class alignas(ABSL_CACHELINE_SIZE) HostLoadUpdates {
 public:
   /**
    * Marks the per-host load report stats of the cluster as updated. This is called for every
@@ -1185,6 +1188,11 @@ public:
    * writing it unconditionally would make the workers contend for its cache line. The test must
    * remain a sequentially consistent load; with a weaker one a writer could miss a concurrent
    * take() and leave an update unmarked that the reporter did not observe.
+   *
+   * Correctness also relies on the preceding host-level stat updates being ordered before this
+   * load: Stats::PrimitiveCounter::add() and latch() must remain sequentially consistent
+   * (`std::memory_order_seq_cst`), and LoadMetricStatsImpl::add() must release its mutex before
+   * calling mark() (synchronizing with LoadMetricStatsImpl::latch() on the same mutex).
    */
   void mark() {
     if (!updated_.load()) {

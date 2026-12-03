@@ -23,6 +23,9 @@ public:
 
   uint64_t value() const { return value_; }
 
+  // Note: add() and latch() must remain sequentially consistent (`std::memory_order_seq_cst`).
+  // Upstream::HostLoadUpdates::mark() relies on sequential consistency between pending_increment_
+  // updates/latches and its flag load/exchange so no host load update can be missed by LRS.
   void add(uint64_t amount) {
     value_ += amount;
     pending_increment_ += amount;
