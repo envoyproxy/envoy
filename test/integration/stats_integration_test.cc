@@ -949,5 +949,34 @@ TEST_P(HttpStatsTagsModeIntegrationTest, RouterAndUpstreamFilterStatsAreIdentica
   }
 }
 
+TEST_P(StatsTagsModeIntegrationTest, CliStatsTagsAreExportedInBothModes) {
+  cli_stats_tags_ = {{"clitag", "clivalue"}};
+  initialize();
+
+  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->useExplicitTags(), explicitTags());
+
+  // The CLI tag is a global tag added on export, not stored in each stat.
+  checkExpectation(*test_server_, {"cluster.cluster_0.upstream_cx_total",
+                                   "cluster.upstream_cx_total",
+                                   {{Config::TagNames::get().CLUSTER_NAME, "cluster_0"}}});
+  checkExpectation(*test_server_, {"server.live", "server.live", {}});
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats/prometheus", "", Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(),
+              testing::HasSubstr("envoy_cluster_upstream_cx_total{clitag=\"clivalue\","
+                                 "envoy_cluster_name=\"cluster_0\"} 0\n"));
+  EXPECT_THAT(response->body(),
+              testing::HasSubstr("envoy_http_downstream_rq_total{clitag=\"clivalue\","
+                                 "envoy_http_conn_manager_prefix=\"config_test\"} 0\n"));
+  EXPECT_THAT(response->body(), testing::HasSubstr("envoy_server_live{clitag=\"clivalue\"} 1\n"));
+#endif
+}
+
 } // namespace
 } // namespace Envoy

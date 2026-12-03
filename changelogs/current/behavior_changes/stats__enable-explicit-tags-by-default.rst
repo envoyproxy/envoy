@@ -5,8 +5,20 @@ only when the stats configuration carries no custom tag extraction rules, that i
 :ref:`stats_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.stats_tags>` is empty and
 :ref:`use_all_default_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>`
 is left at its default of ``true``; any other stats configuration keeps the legacy tag extraction
-logic. The flat stat names, the tag-extracted names and the tags are the same in both modes. The
-mode is chosen once at startup and can be reverted by setting the runtime guard
+logic. The flat stat names are the same in both modes, and in most cases so are the tag-extracted
+names and the tags, with these differences:
+
+* A tag value that contains dots is kept whole. For example, for a cluster named
+  ``backend.default.svc``, the ``envoy.cluster_name`` tag is now ``backend.default.svc`` and the
+  tag-extracted name is ``cluster.upstream_cx_total``, where the default regexes gave ``backend``
+  and ``cluster.default.svc.upstream_cx_total``. The same applies to other tag values with dots.
+* The tags of a stat are listed with the tags of its scope first, so the labels of the admin
+  ``/stats/prometheus`` endpoint may come in a different order.
+* The default tag extraction regexes are not applied to a stat that has tags from its scope or its
+  own, so a part of its name that a regex would extract, such as a trailing ``_rq_503``, is no
+  longer turned into a tag.
+
+The mode is chosen once at startup and can be reverted by setting the runtime guard
 ``envoy.restart_features.enable_stats_explicit_tags`` to ``false``. This guard can **only** be
 overridden in a
 :ref:`static layer <envoy_v3_api_field_config.bootstrap.v3.RuntimeLayer.static_layer>` of the

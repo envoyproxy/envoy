@@ -7,7 +7,7 @@ of storing them in each stat. This changes the exported tags as follows:
 
 * Stats created with explicit tags now get the fixed tags. This includes the stats of the stats
   access logger, labeled dynamic module metrics, and all stats when
-  ``envoy.reloadable_features.enable_stats_explicit_tags`` is enabled.
+  ``envoy.restart_features.enable_stats_explicit_tags`` is enabled.
 * The fixed tags are listed before each metric's own tags. Previously some extracted tags, such as
   ``envoy.response_code``, came before them. The OpenTelemetry stats sink still sorts its
   attributes.

@@ -58,7 +58,6 @@
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
-#include "absl/flags/reflection.h"
 #include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -602,8 +601,6 @@ TEST_P(ServerInstanceImplExplicitTagsTest, EnabledByDefault) {
 }
 
 TEST_P(ServerInstanceImplExplicitTagsTest, DisabledByRuntimeGuard) {
-  // The saver restores the guard when the test ends.
-  absl::FlagSaver saver;
   Runtime::maybeSetRuntimeGuard("envoy.restart_features.enable_stats_explicit_tags", false);
   EXPECT_FALSE(bootServerAndGetExplicitTags("test/server/test_data/server/empty_bootstrap.yaml"));
 }
@@ -629,8 +626,13 @@ TEST_P(ServerInstanceImplExplicitTagsTest, DisabledByNestedStaticRuntimeLayer) {
       "test/server/test_data/server/stats_explicit_tags_nested_static_layer_bootstrap.yaml"));
 }
 
+TEST_P(ServerInstanceImplExplicitTagsTest, DiskRuntimeLayerHasNoEffect) {
+  // The disk layer sets the guard to false, but it is loaded after the mode is chosen.
+  EXPECT_TRUE(bootServerAndGetExplicitTags(
+      "test/server/test_data/server/stats_explicit_tags_disk_layer_bootstrap.yaml"));
+}
+
 TEST_P(ServerInstanceImplExplicitTagsTest, LaterStaticRuntimeLayerWins) {
-  absl::FlagSaver saver;
   Runtime::maybeSetRuntimeGuard("envoy.restart_features.enable_stats_explicit_tags", false);
   // false, then an admin layer, then true.
   EXPECT_TRUE(bootServerAndGetExplicitTags(

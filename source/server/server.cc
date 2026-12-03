@@ -9,7 +9,6 @@
 
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/common/exception.h"
-#include "envoy/common/optref.h"
 #include "envoy/common/time.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.validate.h"
@@ -64,7 +63,6 @@
 #include "source/server/utils.h"
 
 #include "absl/flags/flag.h"
-#include "absl/strings/match.h"
 
 namespace Envoy {
 namespace Server {
@@ -386,31 +384,11 @@ registerCustomInlineHeadersFromBootstrap(const envoy::config::bootstrap::v3::Boo
   return absl::OkStatus();
 }
 
-// Finds the value of a runtime key in a runtime static layer, where the key may be spelled flat or
-// split into nested structs, the same as the runtime loader accepts.
-OptRef<const Protobuf::Value> findStaticLayerValue(const Protobuf::Struct& layer,
-                                                   absl::string_view key) {
-  for (const auto& [name, value] : layer.fields()) {
-    if (name == key) {
-      return value;
-    }
-    if (!value.has_struct_value() || key.size() <= name.size() || !absl::StartsWith(key, name) ||
-        key[name.size()] != '.') {
-      continue;
-    }
-    if (auto nested = findStaticLayerValue(value.struct_value(), key.substr(name.size() + 1));
-        nested.has_value()) {
-      return nested;
-    }
-  }
-  return {};
-}
-
 // The runtime guard enabling the explicit stats tags is needed before the runtime loader is
-// created, so it can ONLY be overridden by the static layers of the bootstrap, which are checked
-// directly here; disk, admin and RTDS layers have no effect on it. As in the runtime loader, a
-// later layer overrides an earlier one, values are parsed the same way (e.g. 0 is false) and a
-// value that is not a boolean leaves the guard at its default.
+// created, so it can ONLY be overridden by the static layers of the bootstrap, which are parsed
+// here as the runtime loader parses them; disk, admin and RTDS layers have no effect on it. As in
+// the runtime loader, a later layer overrides an earlier one and a value that is not a boolean
+// leaves the guard at its default.
 bool statsExplicitTagsEnabled(const envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
   constexpr absl::string_view key = "envoy.restart_features.enable_stats_explicit_tags";
   const bool default_value = Runtime::runtimeFeatureEnabled(key);
@@ -419,8 +397,11 @@ bool statsExplicitTagsEnabled(const envoy::config::bootstrap::v3::Bootstrap& boo
     if (!layer.has_static_layer()) {
       continue;
     }
-    if (auto value = findStaticLayerValue(layer.static_layer(), key); value.has_value()) {
-      enabled = Runtime::SnapshotImpl::createEntry(*value, "").bool_value_.value_or(default_value);
+    absl::Status status;
+    const Runtime::ProtoLayer proto_layer(layer.name(), layer.static_layer(), status);
+    const auto it = proto_layer.values().find(key);
+    if (status.ok() && it != proto_layer.values().end()) {
+      enabled = it->second.bool_value_.value_or(default_value);
     }
   }
   return enabled;
@@ -546,11 +527,14 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     const auto& stats_config = bootstrap_.stats_config();
     const bool use_all_default_tags =
         !stats_config.has_use_all_default_tags() || stats_config.use_all_default_tags().value();
-    if (stats_config.stats_tags().empty() && use_all_default_tags &&
-        statsExplicitTagsEnabled(bootstrap_)) {
+    const bool explicit_tags = stats_config.stats_tags().empty() && use_all_default_tags &&
+                               statsExplicitTagsEnabled(bootstrap_);
+    if (explicit_tags) {
       stats_store_.setUseExplicitTags(true);
       http_context_.setUseExplicitTags(true);
     }
+    // Later runtime layers may still change the guard, so this is where the mode in use is shown.
+    ENVOY_LOG(info, "stats tags mode: {}", explicit_tags ? "explicit tags" : "tag extraction");
   }
 
   if (bootstrap_.has_application_log_config()) {

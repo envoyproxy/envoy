@@ -33,7 +33,17 @@ configure this behavior via :ref:`the Tag Specifier configuration <envoy_v3_api_
   :ref:`use_all_default_tags
   <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>` is left at its default
   of ``true``, Envoy takes the tags of a statistic from the code that creates it instead of
-  extracting them from the canonical string. The resulting names and tags are the same.
+  extracting them from the canonical string. The canonical strings are the same, and so are the
+  tags in most cases, with these differences:
+
+  * A tag value that contains dots is kept whole, e.g. the cluster name tag of a cluster named
+    ``backend.default.svc`` is ``backend.default.svc`` rather than ``backend``.
+  * The tags of a statistic are listed with the tags of its scope first, so Prometheus labels may
+    come in a different order.
+  * The default tag extraction rules are not applied to a statistic that already has tags from its
+    scope or its own, so a part of its name such as a trailing ``_rq_503`` is not turned into a
+    tag.
+
   This is controlled by the ``envoy.restart_features.enable_stats_explicit_tags`` runtime guard,
   which is read once at startup, before the runtime is loaded. It can **only** be overridden in a
   :ref:`static layer <envoy_v3_api_field_config.bootstrap.v3.RuntimeLayer.static_layer>` of the
