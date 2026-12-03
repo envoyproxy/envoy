@@ -381,19 +381,13 @@ unpacked into its ``TokenUsage`` fields (see :ref:`attributes
 <arch_overview_attributes>`). In an access log, ``%TYPED_CEL%`` keeps counts as
 JSON numbers:
 
-.. code-block:: yaml
-
-  access_log:
-  - name: envoy.access_loggers.stdout
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
-      log_format:
-        json_format:
-          model: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].model)%"
-          input_tokens: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].input_tokens)%"
-          output_tokens: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens)%"
-          cached_tokens: "%TYPED_CEL(has(metadata.typed_filter_metadata['envoy.ai.token_usage'].input_token_details.cached_tokens) ? metadata.typed_filter_metadata['envoy.ai.token_usage'].input_token_details.cached_tokens : null)%"
-          usage: "%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'])%"
+.. literalinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
+    :language: yaml
+    :lines: 14-26
+    :lineno-start: 14
+    :emphasize-lines: 6-13
+    :linenos:
+    :caption: :download:`ai-protocol-manager-token-usage-cel.yaml <_include/ai-protocol-manager-token-usage-cel.yaml>`
 
 For a response with 12 input and 30 output tokens and no cache details, this
 logs:
