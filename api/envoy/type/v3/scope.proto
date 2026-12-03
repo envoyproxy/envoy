@@ -34,12 +34,17 @@ message Scope {
   // The eviction will happen only if the :ref:`stats_eviction_interval <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_eviction_interval>` is configured in
   // the bootstrap.
   //
-  // When the scope itself is destroyed (for example, the scope of an access logger is destroyed
-  // when the filter chain that owns it is drained after a listener update), its counters are not
-  // deleted immediately. They are kept until an eviction sweep finds them unused, so a
-  // scope created later (for example, by the replacement filter chain) that uses the same stat
-  // names continues from the existing values. Until then, these counters are still reported by the
-  // admin interface and the stats sinks. Gauges, histograms and text readouts are not retained.
+  // When eviction is configured in the bootstrap (a :ref:`stats_eviction_interval
+  // <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.stats_eviction_interval>` or a non-zero
+  // :ref:`runtime_stats_eviction_interval
+  // <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.runtime_stats_eviction_interval>`) and the
+  // scope itself is destroyed (for example, the scope of an access logger is destroyed when the
+  // filter chain that owns it is drained after a listener update), its counters are not deleted
+  // immediately. They are kept until an eviction sweep finds them unused, so a scope created later
+  // (for example, by the replacement filter chain) that uses the same stat names continues from the
+  // existing values. Until then, these counters are still reported by the admin interface and the
+  // stats sinks. Without eviction configured, they are deleted when the scope is destroyed. Gauges,
+  // histograms and text readouts are not retained.
   bool enable_eviction = 4;
 
   // The stats scope prefix.
