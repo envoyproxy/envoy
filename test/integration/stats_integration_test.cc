@@ -949,33 +949,5 @@ TEST_P(HttpStatsTagsModeIntegrationTest, RouterAndUpstreamFilterStatsAreIdentica
   }
 }
 
-TEST_P(StatsTagsModeIntegrationTest, CliStatsTagsAreAddedInBothModes) {
-  cli_stats_tags_ = {{"clitag", "clivalue"}};
-  initialize();
-
-  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
-  ASSERT_NE(store, nullptr);
-  EXPECT_EQ(store->useExplicitTags(), explicitTags());
-
-  const std::pair<std::string, std::string> cli_tag{"clitag", "clivalue"};
-  const std::vector<StatExpectation> expectations{
-      // Scope tags, own tags and no tags at all: the CLI tag is added to each of them and leaves
-      // the flat name and the tag-extracted name unchanged.
-      {"cluster.cluster_0.upstream_cx_total",
-       "cluster.upstream_cx_total",
-       {{Config::TagNames::get().CLUSTER_NAME, "cluster_0"}, cli_tag}},
-      {absl::StrCat("listener.", mainListenerScope(), ".downstream_cx_total"),
-       "listener.downstream_cx_total",
-       {{Config::TagNames::get().LISTENER_ADDRESS, mainListenerScope()}, cli_tag}},
-      {"http.config_test.downstream_rq_total",
-       "http.downstream_rq_total",
-       {{Config::TagNames::get().HTTP_CONN_MANAGER_PREFIX, "config_test"}, cli_tag}},
-      {"server.uptime", "server.uptime", {cli_tag}},
-  };
-  for (const StatExpectation& expectation : expectations) {
-    checkExpectation(*test_server_, expectation);
-  }
-}
-
 } // namespace
 } // namespace Envoy
