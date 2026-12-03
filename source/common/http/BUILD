@@ -160,6 +160,8 @@ envoy_cc_library(
         "//envoy/http:header_map_interface",
         "//envoy/stats:stats_interface",
         "//source/common/common:enum_to_int",
+        "//source/common/common:non_copyable",
+        "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
         "//source/common/config:well_known_names",
         "//source/common/stats:symbol_table_lib",

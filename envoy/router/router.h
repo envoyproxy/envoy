@@ -407,6 +407,11 @@ public:
    */
   virtual VirtualClusterStats& stats() const PURE;
 
+  /**
+   * @return the cache of the response stats charged under this virtual cluster.
+   */
+  virtual Http::CodeStatsCache& codeStatsCache() const PURE;
+
   static VirtualClusterStats generateStats(Stats::Scope& scope,
                                            const VirtualClusterStatNames& stat_names) {
     Stats::LiteScopeHelper helper(scope);

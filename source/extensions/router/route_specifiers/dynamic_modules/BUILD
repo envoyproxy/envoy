@@ -43,6 +43,7 @@ envoy_cc_library(
         "//source/common/common:thread_lib",
         "//source/common/config:metadata_lib",
         "//source/common/config:well_known_names",
+        "//source/common/http:codes_lib",
         "//source/common/http:hash_policy_lib",
         "//source/common/http:header_map_lib",
         "//source/common/http:header_utility_lib",

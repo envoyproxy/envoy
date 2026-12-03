@@ -390,6 +390,13 @@ void Filter::chargeUpstreamCode(uint64_t response_status_code,
     const bool internal_request = Http::HeaderUtility::isEnvoyInternalRequest(*downstream_headers_);
 
     Stats::StatName upstream_zone = upstreamZone(upstream_host);
+    // The stats of the virtual cluster and the route are charged only when they are named, so only
+    // then are their caches passed along.
+    const Stats::StatName vcluster_stat_name =
+        request_vcluster_ ? request_vcluster_->statName() : config_->empty_stat_name_;
+    const Stats::StatName route_stat_name = route_stats_context_.has_value()
+                                                ? route_stats_context_->statName()
+                                                : config_->empty_stat_name_;
     Http::CodeStats::ResponseStatInfo info{
         config_->scope_,
         cluster_->statsScope(),
@@ -397,12 +404,13 @@ void Filter::chargeUpstreamCode(uint64_t response_status_code,
         response_status_code,
         internal_request,
         route_->virtualHost().statName(),
-        request_vcluster_ ? request_vcluster_->statName() : config_->empty_stat_name_,
-        route_stats_context_.has_value() ? route_stats_context_->statName()
-                                         : config_->empty_stat_name_,
+        vcluster_stat_name,
+        route_stat_name,
         config_->zone_name_,
         upstream_zone,
-        is_canary};
+        is_canary,
+        vcluster_stat_name.empty() ? nullptr : &request_vcluster_->codeStatsCache(),
+        route_stat_name.empty() ? nullptr : &route_stats_context_->codeStatsCache()};
 
     Http::CodeStats& code_stats = httpContext().codeStats();
     code_stats.chargeResponseStat(info, exclude_http_code_stats_);
@@ -2266,6 +2274,13 @@ void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
     const bool internal_request = Http::HeaderUtility::isEnvoyInternalRequest(*downstream_headers_);
 
     Http::CodeStats& code_stats = httpContext().codeStats();
+    // The stats of the virtual cluster and the route are charged only when they are named, so only
+    // then are their caches passed along.
+    const Stats::StatName vcluster_stat_name =
+        request_vcluster_ ? request_vcluster_->statName() : config_->empty_stat_name_;
+    const Stats::StatName route_stat_name = route_stats_context_.has_value()
+                                                ? route_stats_context_->statName()
+                                                : config_->empty_stat_name_;
     Http::CodeStats::ResponseTimingInfo info{
         config_->scope_,
         cluster_->statsScope(),
@@ -2274,11 +2289,12 @@ void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
         upstream_request.upstreamCanary(),
         internal_request,
         route_->virtualHost().statName(),
-        request_vcluster_ ? request_vcluster_->statName() : config_->empty_stat_name_,
-        route_stats_context_.has_value() ? route_stats_context_->statName()
-                                         : config_->empty_stat_name_,
+        vcluster_stat_name,
+        route_stat_name,
         config_->zone_name_,
-        upstreamZone(upstream_request.upstreamHost())};
+        upstreamZone(upstream_request.upstreamHost()),
+        vcluster_stat_name.empty() ? nullptr : &request_vcluster_->codeStatsCache(),
+        route_stat_name.empty() ? nullptr : &route_stats_context_->codeStatsCache()};
 
     code_stats.chargeResponseTiming(info);
 
