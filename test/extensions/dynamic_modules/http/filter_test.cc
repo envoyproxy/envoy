@@ -858,7 +858,8 @@ public:
 
   void TearDown() override { filter_->onDestroy(); }
 
-  // `graceful_go_aways` is how many graceful go aways reach the mock, which the guard leaves alone.
+  // `graceful_go_aways` is the number of graceful go away calls that reach the mock, which the guard
+  // leaves alone.
   void expectEveryStreamControlDropped(int graceful_go_aways = 1) {
     EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
     EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).Times(0);
