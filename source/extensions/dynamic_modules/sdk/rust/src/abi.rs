@@ -7120,6 +7120,15 @@ unsafe extern "C" {
     /** envoy_dynamic_module_callback_listener_filter_continue_filter_chain is called by the module to
  continue the filter chain after returning StopIteration.
 
+ A continue from inside envoy_dynamic_module_on_listener_filter_on_accept or _on_data takes effect
+ after that hook returns, and the other callbacks keep working until then, while the runtime
+ guard envoy.reloadable_features.listener_filter_reentrant_continue_guard is on. A continue from
+ inside _on_close has no effect. A continue with success from any other hook, such as
+ envoy_dynamic_module_on_listener_filter_scheduled or
+ envoy_dynamic_module_on_listener_filter_http_callout_done, takes effect at once and may hand the
+ socket over to the new connection, so from then on the callbacks that read or change the socket,
+ the stream info, the filter state or the dynamic metadata return their failure value.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  @param success is true if the filter execution was successful, false if the connection should
  be closed.*/

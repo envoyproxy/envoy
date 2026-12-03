@@ -58,7 +58,8 @@ DynamicModuleListenerFilter::ensureSchedulerTarget() {
   if (scheduler_target_ == nullptr) {
     scheduler_target_ =
         std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleListenerFilter>>();
-    // Otherwise onAccept() initializes it, or it stays inactive after the teardown.
+    // Otherwise onAccept() initializes it. It stays inactive after the teardown, and after a
+    // continue that dropped the callbacks.
     if (callbacks_ != nullptr && !destroyed_) {
       scheduler_target_->initialize(callbacks_->dispatcher(), weak_from_this());
     }
@@ -66,7 +67,24 @@ DynamicModuleListenerFilter::ensureSchedulerTarget() {
   return scheduler_target_;
 }
 
+void DynamicModuleListenerFilter::continueFilterChain(bool success) {
+  if (callbacks_ == nullptr) {
+    return;
+  }
+  Network::ListenerFilterCallbacks* callbacks = callbacks_;
+  if (success && accept_hook_depth_ == 0) {
+    // The continue runs now. With the last filter it moves the socket and the stream info out to
+    // the new connection, and this filter cannot tell whether it is the last, so the callbacks are
+    // not used again, even though this hook may still call back into the filter. A failure keeps
+    // the socket until the hook returns.
+    ENVOY_LOG(debug, "dynamic module: dropping the listener callbacks after a continue");
+    callbacks_ = nullptr;
+  }
+  callbacks->continueFilterChain(success);
+}
+
 Network::FilterStatus DynamicModuleListenerFilter::onAccept(Network::ListenerFilterCallbacks& cb) {
+  AcceptHookScope accept_hook_scope(*this);
   callbacks_ = &cb;
   cached_dispatcher_.store(&cb.dispatcher(), std::memory_order_release);
   if (scheduler_target_ != nullptr && !destroyed_) {
@@ -90,6 +108,7 @@ Network::FilterStatus DynamicModuleListenerFilter::onAccept(Network::ListenerFil
 }
 
 Network::FilterStatus DynamicModuleListenerFilter::onData(Network::ListenerFilterBuffer& buffer) {
+  AcceptHookScope accept_hook_scope(*this);
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return Network::FilterStatus::Continue;
@@ -106,6 +125,7 @@ Network::FilterStatus DynamicModuleListenerFilter::onData(Network::ListenerFilte
 }
 
 void DynamicModuleListenerFilter::onClose() {
+  AcceptHookScope accept_hook_scope(*this);
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     return;
