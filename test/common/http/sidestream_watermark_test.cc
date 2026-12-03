@@ -25,11 +25,11 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, MultipleConcurrentCallbacks) 
   StreamFilterSidestreamWatermarkCallbacks watermark_callbacks;
   watermark_callbacks.setDecoderFilterCallbacks(&decoder_callbacks);
 
-  // Add two concurrent side-streams before enabling pushback (e.g., multiple shadow streams).
+  // Add two concurrent side-streams before enabling push-back (e.g., multiple shadow streams).
   watermark_callbacks.addDownstreamWatermarkCallbacks(sidestream_cb1);
   watermark_callbacks.addDownstreamWatermarkCallbacks(sidestream_cb2);
 
-  // Enabling pushback subscribes both callbacks.
+  // Enabling push-back subscribes both callbacks.
   EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(sidestream_cb1)));
   EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(sidestream_cb2)));
   watermark_callbacks.setDownstreamWatermarkPushbackEnabled(true);
@@ -38,11 +38,11 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, MultipleConcurrentCallbacks) 
   EXPECT_CALL(decoder_callbacks, removeSidestreamWatermarkCallbacks(Ref(sidestream_cb1)));
   watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb1);
 
-  // Disabling pushback unsubscribes the remaining callback.
+  // Disabling push-back unsubscribes the remaining callback.
   EXPECT_CALL(decoder_callbacks, removeSidestreamWatermarkCallbacks(Ref(sidestream_cb2)));
   watermark_callbacks.setDownstreamWatermarkPushbackEnabled(false);
 
-  // Removing the second callback after pushback is disabled is a no-op on decoder_callbacks.
+  // Removing the second callback after push-back is disabled is a no-op on decoder_callbacks.
   watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb2);
 }
 
