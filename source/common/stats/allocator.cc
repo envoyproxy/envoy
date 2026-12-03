@@ -52,6 +52,9 @@ uint16_t Allocator::TagExtractedNameInternTable::intern(StatName name, StatName 
   if (tag_extracted_name.empty()) {
     return EmptyTagExtractedName;
   }
+  // Full stat names are unique across live metrics in Allocator, so untagged stats
+  // (tag_extracted_name == name) cannot share a slot with other untagged stats. Delegating to
+  // statName() avoids consuming table capacity while still avoiding a duplicate in StatNameList.
   if (tag_extracted_name == name) {
     return SameAsStatName;
   }
@@ -64,6 +67,7 @@ uint16_t Allocator::TagExtractedNameInternTable::intern(StatName name, StatName 
     return id;
   }
 
+  // Prefer recycled slot IDs before growing entries_; fall back to MetricImpl once at capacity.
   uint16_t id;
   if (!free_ids_.empty()) {
     id = free_ids_.back();
@@ -78,12 +82,17 @@ uint16_t Allocator::TagExtractedNameInternTable::intern(StatName name, StatName 
   Entry& entry = entries_[id];
   ASSERT(entry.ref_count == 0);
   ASSERT(!entry.storage.has_value());
+  // StatNameStorage owns its encoded bytes on the heap via unique_ptr, so later reallocations of
+  // entries_ do not move bytes; pointers stored in chunks_ and keys in name_to_id_ stay valid.
   entry.storage.emplace(tag_extracted_name, symbol_table);
   entry.ref_count = 1;
 
   const uint8_t* bytes = entry.storage->bytes();
   const uint32_t chunk_idx = id >> ChunkShift;
   const uint32_t slot_idx = id & (ChunkSize - 1);
+  // All mutations are serialized by Allocator::mutex_, so the load here can be relaxed. Publish
+  // the new storage bytes with release ordering so lock-free acquire loads in get() observe both
+  // the chunk pointer and the initialized StatNameStorage bytes.
   Chunk* chunk = chunks_[chunk_idx].load(std::memory_order_relaxed);
   if (chunk == nullptr) {
     chunk = new Chunk();
@@ -93,6 +102,7 @@ uint16_t Allocator::TagExtractedNameInternTable::intern(StatName name, StatName 
     chunk->entries[slot_idx].store(bytes, std::memory_order_release);
   }
 
+  // Key name_to_id_ on the interned storage rather than the caller's transient tag_extracted_name.
   auto inserted = name_to_id_.emplace(entry.storage->statName(), id);
   ASSERT(inserted.second);
   return id;
@@ -188,6 +198,7 @@ public:
   SymbolTable& symbolTable() final { return alloc_.symbolTable(); }
   StatName tagExtractedStatName() const override {
     if (tag_extracted_name_id_ < Allocator::MaxInternedTagExtractedNames) {
+      // The tag-extracted name was interned.
       return alloc_.internedTagExtractedStatName(tag_extracted_name_id_);
     }
     if (tag_extracted_name_id_ == Allocator::TagExtractedNameInternTable::SameAsStatName) {
@@ -196,6 +207,7 @@ public:
     if (tag_extracted_name_id_ == Allocator::TagExtractedNameInternTable::EmptyTagExtractedName) {
       return StatName();
     }
+    // Fall through to decoding the tag-extracted name in the usual way.
     return MetricImpl<BaseClass>::tagExtractedStatName();
   }
   bool used() const override { return flags_ & Metric::Flags::Used; }
