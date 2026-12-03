@@ -33,6 +33,22 @@ using testing::Return;
 // //test/integration:load_stats_reporter.
 namespace Envoy {
 namespace Upstream {
+
+class LoadStatsReporterTest {
+public:
+  static Envoy::Stats::PrimitiveCounter& requestTotal(const HostDescription& host) {
+    return host.stats().rq_total_;
+  }
+
+  static Envoy::Stats::PrimitiveCounter& requestSuccess(const HostDescription& host) {
+    return host.stats().rq_success_;
+  }
+
+  static Envoy::Stats::PrimitiveCounter& requestError(const HostDescription& host) {
+    return host.stats().rq_error_;
+  }
+};
+
 namespace {
 
 // The data plane updates a host's load stats first and then marks the host load updates of the
@@ -43,7 +59,7 @@ void recordHostLoadUpdate(const Cluster& cluster) { cluster.info()->hostLoadUpda
 // Base of the fixtures below, which run every test with the skipping of idle clusters
 // (envoy.restart_features.lrs_skip_idle_clusters) both enabled and disabled. The reports must
 // be identical in both cases.
-class LoadStatsReporterImplTestBase : public testing::Test {
+class LoadStatsReporterImplTestBase : public testing::Test, public LoadStatsReporterTest {
 public:
   explicit LoadStatsReporterImplTestBase(bool skip_idle_clusters)
       : skip_idle_clusters_(skip_idle_clusters), retry_timer_(new Event::MockTimer()),
@@ -176,6 +192,24 @@ public:
       testing::Mock::VerifyAndClearExpectations(host_set);
     }
     host_sets_with_expectations_.clear();
+  }
+
+  // Records a successful request with custom load metrics on host, which belongs to cluster.
+  static void addStats(const Cluster& cluster, const HostSharedPtr& host, double a, double b = 0,
+                       double c = 0, double d = 0) {
+    requestTotal(*host).inc();
+    requestSuccess(*host).inc();
+    host->loadMetricStats().add("metric_a", a);
+    if (b != 0) {
+      host->loadMetricStats().add("metric_b", b);
+    }
+    if (c != 0) {
+      host->loadMetricStats().add("metric_c", c);
+    }
+    if (d != 0) {
+      host->loadMetricStats().add("metric_d", d);
+    }
+    recordHostLoadUpdate(cluster);
   }
 
   const bool skip_idle_clusters_;
@@ -371,24 +405,6 @@ HostSharedPtr makeTestHost(const std::string& hostname,
   auto address = std::make_shared<Envoy::Network::Address::Ipv4Instance>("127.0.0.1", 80);
   ON_CALL(*host, address()).WillByDefault(::testing::Return(address));
   return host;
-}
-
-// Records a successful request with custom load metrics on host, which belongs to cluster.
-void addStats(const Cluster& cluster, const HostSharedPtr& host, double a, double b = 0,
-              double c = 0, double d = 0) {
-  host->stats().rq_total_.inc();
-  host->stats().rq_success_.inc();
-  host->loadMetricStats().add("metric_a", a);
-  if (b != 0) {
-    host->loadMetricStats().add("metric_b", b);
-  }
-  if (c != 0) {
-    host->loadMetricStats().add("metric_c", c);
-  }
-  if (d != 0) {
-    host->loadMetricStats().add("metric_d", d);
-  }
-  recordHostLoadUpdate(cluster);
 }
 
 void addStatExpectation(envoy::config::endpoint::v3::UpstreamLocalityStats* stats,
@@ -603,9 +619,9 @@ TEST_P(LoadStatsReporterImplTest, UpstreamLocalityStats) {
   response_timer_cb_();
 
   // Traffic between previous request and next response. Previous latched metrics are cleared.
-  host1->stats().rq_success_.inc();
+  requestSuccess(*host1).inc();
 
-  host1->stats().rq_total_.inc();
+  requestTotal(*host1).inc();
   host1->loadMetricStats().add("metric_a", 1.41421);
   host1->loadMetricStats().add("metric_e", 2.71828);
   recordHostLoadUpdate(cluster);
@@ -748,7 +764,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqSuccess) {
 
   // Set rq_success to non-zero, all others to zero. This is done after foo is tracked, as request
   // stats from before that are discarded.
-  host1->stats().rq_success_.inc();
+  requestSuccess(*host1).inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -806,7 +822,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqError) {
 
   // Set rq_error to non-zero, all others to zero. This is done after foo is tracked, as request
   // stats from before that are discarded.
-  host1->stats().rq_error_.inc();
+  requestError(*host1).inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -919,7 +935,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsDisabled) {
 
   // Set rq_success to non-zero, all others to zero. This is done after foo is tracked, as request
   // stats from before that are discarded.
-  host1->stats().rq_success_.inc();
+  requestSuccess(*host1).inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -1042,8 +1058,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatched) {
 
   // Load from before foo is tracked: a successful and a failed request, and some drops.
   addStats(cluster, host, 10.0);
-  host->stats().rq_total_.inc();
-  host->stats().rq_error_.inc();
+  requestTotal(*host).inc();
+  requestError(*host).inc();
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
@@ -1068,8 +1084,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatched) {
 
   // Load from after foo is tracked is reported in full.
   addStats(cluster, host, 20.0);
-  host->stats().rq_total_.inc();
-  host->stats().rq_error_.inc();
+  requestTotal(*host).inc();
+  requestError(*host).inc();
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
@@ -1122,8 +1138,8 @@ TEST_P(LoadStatsReporterImplTest,
 
   // Load from before foo is tracked: a successful and a failed request, and some drops.
   addStats(cluster, host, 10.0);
-  host->stats().rq_total_.inc();
-  host->stats().rq_error_.inc();
+  requestTotal(*host).inc();
+  requestError(*host).inc();
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(3);
@@ -1144,8 +1160,8 @@ TEST_P(LoadStatsReporterImplTest,
 
   // Load from after foo is tracked.
   addStats(cluster, host, 20.0);
-  host->stats().rq_total_.inc();
-  host->stats().rq_error_.inc();
+  requestTotal(*host).inc();
+  requestError(*host).inc();
   recordHostLoadUpdate(cluster);
   cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   cluster.info_->load_report_stats_.upstream_rq_drop_overload_.add(7);
@@ -1200,8 +1216,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClust
 
   // Only foo is active when the response arrives. Its load so far is discarded.
   addActiveCluster("foo", foo_cluster);
-  foo_host->stats().rq_total_.inc();
-  foo_host->stats().rq_success_.inc();
+  requestTotal(*foo_host).inc();
+  requestSuccess(*foo_host).inc();
   recordHostLoadUpdate(foo_cluster);
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(2);
   deliverLoadStatsResponse({}, /*report_endpoint_granularity=*/false, /*send_all_clusters=*/true);
@@ -1209,12 +1225,12 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClust
   // bar becomes active. It is not tracked until the next load report period starts, which is
   // right after the next report. That report therefore only has the load of foo.
   addActiveCluster("bar", bar_cluster);
-  bar_host->stats().rq_total_.inc();
-  bar_host->stats().rq_success_.inc();
+  requestTotal(*bar_host).inc();
+  requestSuccess(*bar_host).inc();
   recordHostLoadUpdate(bar_cluster);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(3);
-  foo_host->stats().rq_total_.inc();
-  foo_host->stats().rq_success_.inc();
+  requestTotal(*foo_host).inc();
+  requestSuccess(*foo_host).inc();
   recordHostLoadUpdate(foo_cluster);
   foo_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(5);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -1236,8 +1252,8 @@ TEST_P(LoadStatsReporterImplTest, NewlyTrackedClusterStatsAreLatchedSendAllClust
   response_timer_cb_();
 
   // bar is tracked now, and its load so far has been discarded as well.
-  bar_host->stats().rq_total_.inc();
-  bar_host->stats().rq_success_.inc();
+  requestTotal(*bar_host).inc();
+  requestSuccess(*bar_host).inc();
   recordHostLoadUpdate(bar_cluster);
   bar_cluster.info_->load_report_stats_.upstream_rq_dropped_.add(7);
   time_system_.advanceTimeWait(std::chrono::microseconds(2));
@@ -1676,7 +1692,7 @@ TEST_P(LoadStatsReporterImplTest, ReportLoadForNonZeroStatsRqIssued) {
   deliverLoadStatsResponse({"foo"});
 
   // Set rq_total to non-zero, all others to zero.
-  host->stats().rq_total_.inc();
+  requestTotal(*host).inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   {
@@ -1781,7 +1797,7 @@ TEST_P(LoadStatsReporterImplTest, RequestCompletionIsReportedWhenIdleClustersAre
   deliverLoadStatsResponse({"foo"});
 
   // Period 1: a request is issued and stays in progress.
-  host->stats().rq_total_.inc();
+  requestTotal(*host).inc();
   host->stats().rq_active_.inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
@@ -1801,7 +1817,7 @@ TEST_P(LoadStatsReporterImplTest, RequestCompletionIsReportedWhenIdleClustersAre
 
   // Period 2: the request completes successfully, nothing new is issued.
   host->stats().rq_active_.dec();
-  host->stats().rq_success_.inc();
+  requestSuccess(*host).inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectHostsVisited(host_set, true);
@@ -1862,7 +1878,7 @@ TEST_P(LoadStatsReporterImplTest, RequestsInProgressKeepClusterVisited) {
   deliverLoadStatsResponse({"foo"});
 
   // Period 1: a long-lived request is issued.
-  host->stats().rq_total_.inc();
+  requestTotal(*host).inc();
   host->stats().rq_active_.inc();
   recordHostLoadUpdate(cluster);
   time_system_.advanceTimeWait(std::chrono::microseconds(1));

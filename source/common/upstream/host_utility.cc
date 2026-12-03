@@ -276,5 +276,17 @@ void HostUtility::chargeRequestError(const HostDescription& host) {
   markHostLoadUpdate(host);
 }
 
+uint64_t HostUtility::latchRequestIssued(const HostDescription& host) {
+  return host.stats().rq_total_.latch();
+}
+
+uint64_t HostUtility::latchRequestSuccess(const HostDescription& host) {
+  return host.stats().rq_success_.latch();
+}
+
+uint64_t HostUtility::latchRequestError(const HostDescription& host) {
+  return host.stats().rq_error_.latch();
+}
+
 } // namespace Upstream
 } // namespace Envoy

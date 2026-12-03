@@ -325,6 +325,7 @@ envoy_cc_library(
     srcs = ["load_stats_reporter_impl.cc"],
     hdrs = ["load_stats_reporter_impl.h"],
     deps = [
+        ":host_utility_lib",
         "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:stats_macros",

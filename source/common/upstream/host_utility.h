@@ -95,6 +95,21 @@ public:
    * and marks the host load updates of the host's cluster.
    */
   static void chargeRequestError(const HostDescription& host);
+
+  /**
+   * Calls latch() on HostStats::rq_total.
+   */
+  static uint64_t latchRequestIssued(const HostDescription& host);
+
+  /**
+   * Calls latch() on HostStats::rq_success.
+   */
+  static uint64_t latchRequestSuccess(const HostDescription& host);
+
+  /**
+   * Calls latch() on HostStats::rq_error.
+   */
+  static uint64_t latchRequestError(const HostDescription& host);
 };
 
 } // namespace Upstream

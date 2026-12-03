@@ -14,6 +14,7 @@
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/upstream/host_utility.h"
 
 #include "absl/container/flat_hash_map.h"
 
@@ -46,9 +47,9 @@ void latchClusterLoadStats(const Cluster& cluster) {
   ClusterLoadReportStats& load_report_stats = cluster.info()->loadReportStats();
   for (const HostSetPtr& host_set : cluster.prioritySet().hostSetsPerPriority()) {
     for (const HostSharedPtr& host : host_set->hosts()) {
-      host->stats().rq_success_.latch();
-      host->stats().rq_error_.latch();
-      host->stats().rq_total_.latch();
+      HostUtility::latchRequestIssued(*host);
+      HostUtility::latchRequestSuccess(*host);
+      HostUtility::latchRequestError(*host);
     }
   }
   load_report_stats.upstream_rq_dropped_.latch();
@@ -219,10 +220,10 @@ bool LoadStatsReporterImpl::addLocalityStats(
       locality_stats->set_priority(host_set->priority());
 
       for (const HostSharedPtr& host : hosts) {
-        uint64_t host_rq_success = host->stats().rq_success_.latch();
-        uint64_t host_rq_error = host->stats().rq_error_.latch();
+        uint64_t host_rq_success = HostUtility::latchRequestSuccess(*host);
+        uint64_t host_rq_error = HostUtility::latchRequestError(*host);
         uint64_t host_rq_active = host->stats().rq_active_.value();
-        uint64_t host_rq_issued = host->stats().rq_total_.latch();
+        uint64_t host_rq_issued = HostUtility::latchRequestIssued(*host);
 
         // Check if the host has any load stats updates. If the host has no load stats updates, we
         // skip it.

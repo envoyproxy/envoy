@@ -24,6 +24,9 @@ class StreamInfo;
 } // namespace StreamInfo
 namespace Upstream {
 
+class HostUtility;
+class LoadStatsReporterTest;
+
 using OrcaLoadReport = xds::data::orca::v3::OrcaLoadReport;
 
 using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Metadata>;
@@ -35,34 +38,46 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  * envoy.api.v2.endpoint.UpstreamLocalityStats for the definitions of success/error. These are
  * latched by LoadStatsReporter interface implementations, independent of the normal stats sink
  * flushing.
+ *
+ * The stats are split into public and private groups. Updates to `rq_error`,
+ * `rq_success` and `rq_total` can be made using helper methods in
+ * Envoy::Upstram::HostUtility, to keep track of clusters that have load to
+ * report.
 
  */
-#define ALL_HOST_STATS(COUNTER, GAUGE)                                                             \
+#define ALL_PUBLIC_HOST_STATS(COUNTER, GAUGE)                                                      \
   COUNTER(cx_connect_fail)                                                                         \
   COUNTER(cx_total)                                                                                \
-  COUNTER(rq_error)                                                                                \
-  COUNTER(rq_success)                                                                              \
   COUNTER(rq_timeout)                                                                              \
-  COUNTER(rq_total)                                                                                \
   GAUGE(cx_active)                                                                                 \
   GAUGE(rq_active)                                                                                 \
   GAUGE(rq_pending_active)
+
+#define ALL_PRIVATE_HOST_STATS(COUNTER)                                                            \
+  COUNTER(rq_error)                                                                                \
+  COUNTER(rq_success)                                                                              \
+  COUNTER(rq_total)
 
 /**
  * All per host stats defined. @see stats_macros.h
  */
 struct HostStats {
-  ALL_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
-
+  ALL_PUBLIC_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
   // Provide access to name,counter pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters() {
-    return {ALL_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)};
+    return {ALL_PUBLIC_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+                ALL_PRIVATE_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
   }
 
-  // Provide access to name,gauge pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveGaugeReference>> gauges() {
-    return {ALL_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
+    return {ALL_PUBLIC_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
   }
+
+  friend class HostUtility;
+  friend class LoadStatsReporterTest;
+
+private:
+  ALL_PRIVATE_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT);
 };
 
 /**
