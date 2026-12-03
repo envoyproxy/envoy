@@ -178,11 +178,9 @@ Because capacity is tracked per worker via synchronous feedback and ``updateReso
 overload ``actions`` (which will not trigger, and the server-wide ``overload.<name>.pressure``
 gauge stays ``0``).
 
-All four fields on ``AdaptiveWorkerCapacityConfig`` are optional and default to ``bucket_size: 0.2s``,
-``refill_rate_adaptation_time: 1s``, ``target_worker_utilization: 0.85``, and
-``min_bucket_utilization_for_rate_increase: 0.80``, so an empty configuration works out of the box.
-A responsive OverloadManager ``refresh_interval`` such as ``0.25s`` pairs well with the ``1s``
-default adaptation time.
+All fields on ``AdaptiveWorkerCapacityConfig`` are optional and have defaults (documented in the
+proto reference), so an empty configuration works out of the box. A responsive OverloadManager
+``refresh_interval`` such as ``0.25s`` pairs well with the default adaptation time.
 
 Example configuration:
 
@@ -193,10 +191,6 @@ Example configuration:
      - name: "envoy.resource_monitors.adaptive_worker_capacity"
        typed_config:
          "@type": type.googleapis.com/envoy.extensions.resource_monitors.adaptive_worker_capacity.v3.AdaptiveWorkerCapacityConfig
-         bucket_size: 0.2s
-         refill_rate_adaptation_time: 1s
-         target_worker_utilization: 0.85
-         min_bucket_utilization_for_rate_increase: 0.80
    loadshed_points:
      - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
        triggers:
