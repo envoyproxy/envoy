@@ -894,22 +894,30 @@ TEST_P(StatsMatcherIntegrationTest, DEPRECATED_FEATURE_TEST(IncludeExact)) {
   EXPECT_EQ(response_->body(), "listener_manager.listener_create_success: 1\n");
 }
 
-// Emits num_chunks chunks of chunk_size bytes and counts the chunks produced.
+// Emits num_chunks chunks of chunk_size bytes, counts the chunks produced and notifies
+// all_produced after the last one.
 class CountingChunksRequest : public Server::Admin::Request {
 public:
-  CountingChunksRequest(uint32_t num_chunks, uint32_t chunk_size, std::atomic<uint32_t>& produced)
-      : num_chunks_(num_chunks), chunk_size_(chunk_size), produced_(produced) {}
+  CountingChunksRequest(uint32_t num_chunks, uint32_t chunk_size, std::atomic<uint32_t>& produced,
+                        absl::Notification& all_produced)
+      : num_chunks_(num_chunks), chunk_size_(chunk_size), produced_(produced),
+        all_produced_(all_produced) {}
 
   Http::Code start(Http::ResponseHeaderMap&) override { return Http::Code::OK; }
   bool nextChunk(Buffer::Instance& response) override {
     response.add(std::string(chunk_size_, 'a'));
-    return ++produced_ < num_chunks_;
+    if (++produced_ < num_chunks_) {
+      return true;
+    }
+    all_produced_.Notify();
+    return false;
   }
 
 private:
   const uint32_t num_chunks_;
   const uint32_t chunk_size_;
   std::atomic<uint32_t>& produced_;
+  absl::Notification& all_produced_;
 };
 
 class AdminFlowControlIntegrationTest : public SocketInterfaceSwap,
@@ -934,7 +942,8 @@ public:
     ASSERT_TRUE(test_server_->server().admin()->addStreamingHandler(
         "/chunks", "chunks",
         [this](Server::AdminStream&) -> Server::Admin::RequestPtr {
-          return std::make_unique<CountingChunksRequest>(NumChunks, ChunkSize, produced_);
+          return std::make_unique<CountingChunksRequest>(NumChunks, ChunkSize, produced_,
+                                                         all_produced_);
         },
         true, false));
     // Dispatcher callbacks must be created on the main thread.
@@ -988,6 +997,7 @@ public:
   }
 
   std::atomic<uint32_t> produced_{0};
+  absl::Notification all_produced_;
   Event::SchedulableCallbackPtr next_iteration_cb_;
   absl::Notification* iteration_done_{};
 };
@@ -1004,8 +1014,8 @@ TEST_P(AdminFlowControlIntegrationTest, StalledClientStopsAdminResponseProductio
 
   test_server_->waitForGauge("http.admin.downstream_cx_tx_bytes_buffered",
                              testing::Ge(BufferLimit));
-  // Without flow control these iterations would produce the whole response.
-  waitForMainThreadIterations(2 * NumChunks);
+  // Without flow control these iterations would produce much more than 2 chunks.
+  waitForMainThreadIterations(8 * NumChunks);
   // A chunk is as large as the limit, so the first one already raises the high watermark.
   EXPECT_LE(produced_.load(), 2u);
   EXPECT_LE(test_server_->gauge("http.admin.downstream_cx_tx_bytes_buffered")->value(),
@@ -1024,7 +1034,8 @@ TEST_P(AdminFlowControlIntegrationTest, NoBufferLimitProducesWholeResponse) {
 
   test_server_->waitForGauge("http.admin.downstream_cx_tx_bytes_buffered", testing::Ge(ChunkSize));
   // Without a limit the whole response is produced even though nothing is written.
-  waitForMainThreadIterations(2 * NumChunks);
+  ASSERT_TRUE(
+      all_produced_.WaitForNotificationWithTimeout(absl::FromChrono(TestUtility::DefaultTimeout)));
   EXPECT_EQ(NumChunks, produced_.load());
 
   write_matcher_->setResumeWrites();
