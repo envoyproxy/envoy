@@ -189,6 +189,13 @@ protected:
   absl::flat_hash_set<std::string>
   effectiveResources(const absl::flat_hash_set<std::string>& resources,
                      const SubscriptionOptions& options);
+  // Replaces the names the given watch is interested in with 'effective_resources', which are
+  // already normalized, and updates the subscription accordingly.
+  void setWatchInterest(const std::string& type_url, Watch* watch,
+                        const absl::flat_hash_set<std::string>& effective_resources);
+  // Tells the config tracker about resources no watch is interested in any more.
+  void notifyResourcesUnsubscribed(const std::string& type_url,
+                                   const absl::flat_hash_set<std::string>& removed);
   void handleEstablishedStream();
   void handleStreamEstablishmentFailure(bool next_attempt_may_send_initial_resource_version);
   // May modify the order of the resources in response_proto to put all the
@@ -254,6 +261,13 @@ private:
   // Determines the order of initial discovery requests. (Assumes that subscriptions are added
   // to this GrpcMux in the order of Envoy's dependency ordering).
   std::list<std::string> subscription_ordering_;
+
+  // Whether the subscription selector extension is enabled. Then the legacy wildcard is never used.
+  const bool enable_subscription_selectors_{false};
+  // Whether a subscription to every resource of a type is tracked as the "*" wildcard instead of an
+  // empty interest (envoy.restart_features.xds_explicit_wildcard_interest). Always true with the
+  // subscription selectors, which need to tell "*" from no interest.
+  const bool explicit_wildcard_interest_{false};
 
   // Whether to enable the optimization of only including the node field in the very first
   // discovery request in an xDS gRPC stream (really just one: *not* per-type_url).

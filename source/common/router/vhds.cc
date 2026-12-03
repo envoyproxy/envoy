@@ -86,17 +86,25 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
                                    VhdsConfigUpdateReceiver& receiver, Init::Manager& init_manager,
                                    absl::Status& status)
     : receiver_(receiver), route_config_name_(route_config.name()),
+      use_subscription_selectors_(Envoy::Config::Utility::hasClientFeature(
+          factory_context.localInfo().node(), Envoy::Config::SubscriptionSelectorsClientFeature)),
       scope_(createStatsScope(factory_context.scope(), stat_prefix, from_rds, route_config_name_)),
       stats_({ALL_VHDS_STATS(POOL_COUNTER(*scope_))}),
       init_target_(fmt::format("VhdsConfigSubscription {}", route_config_name_),
                    [this]() {
-                     // Start with no concrete subscription; virtual hosts are fetched on demand.
                      // Accept every resource under this route configuration's namespace, so that
-                     // on-demand virtual hosts -- whose resource names are
-                     // "<route_config_name>/<vhost>" -- are routed back to this subscription's
-                     // watch without being subscribed on the wire.
+                     // virtual hosts -- whose resource names are "<route_config_name>/<vhost>" --
+                     // are routed back to this subscription's watch without being subscribed on the
+                     // wire.
                      subscription_->accept({route_config_name_ + "/*"});
-                     subscription_->start({});
+                     if (use_subscription_selectors_) {
+                       // Announce this route configuration's prefix without subscribing to any
+                       // concrete virtual hosts; the management server echoes the placeholder in
+                       // removed_resources to signal readiness.
+                       subscription_->start({emptySubscriptionName(route_config_name_)});
+                     } else {
+                       subscription_->start({});
+                     }
                    }),
       resource_type_helper_(factory_context.messageValidationContext().dynamicValidationVisitor(),
                             "name") {

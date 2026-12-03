@@ -634,6 +634,42 @@ INSTANTIATE_TEST_SUITE_P(
     AllConfigs, BootstrapExtensionValidationServerTest,
     ::testing::ValuesIn(BootstrapExtensionValidationServerTest::getAllConfigFiles()));
 
+class XdsSubscriptionSelectorsValidationServerTest : public ValidationServerTest {
+public:
+  static void SetUpTestSuite() { // NOLINT(readability-identifier-naming)
+    setupTestDirectory();
+  }
+
+  static void setupTestDirectory() {
+    directory_ = TestEnvironment::runfilesPath("test/server/config_validation/test_data/");
+  }
+
+  static const std::vector<std::string> getAllConfigFiles() {
+    setupTestDirectory();
+    return {"xds_subscription_selectors_without_unified_mux.yaml",
+            "xds_subscription_selectors_client_feature_without_unified_mux.yaml"};
+  }
+};
+
+TEST_P(XdsSubscriptionSelectorsValidationServerTest, RequiresUnifiedMux) {
+  Thread::MutexBasicLockable access_log_lock;
+  Stats::IsolatedStoreImpl stats_store;
+  DangerousDeprecatedTestTime time_system;
+  EXPECT_THROW_WITH_MESSAGE(
+      ValidationInstance server(options_, time_system.timeSystem(),
+                                Network::Address::InstanceConstSharedPtr(), stats_store,
+                                access_log_lock, component_factory_, Thread::threadFactoryForTest(),
+                                Filesystem::fileSystemForTest()),
+      EnvoyException,
+      "xDS subscription selectors (enable_xds_subscription_selectors or the "
+      "envoy.config.xds_subscription_selectors client feature) require "
+      "envoy.reloadable_features.unified_mux");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllConfigs, XdsSubscriptionSelectorsValidationServerTest,
+    ::testing::ValuesIn(XdsSubscriptionSelectorsValidationServerTest::getAllConfigFiles()));
+
 } // namespace
 } // namespace Server
 } // namespace Envoy

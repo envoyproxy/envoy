@@ -34,6 +34,7 @@ namespace {
 
 using ::Envoy::StatusHelpers::HasStatusMessage;
 using ::Envoy::StatusHelpers::IsOk;
+using ::testing::_;
 using ::testing::Not;
 
 class MockRouteConfigUpdateObserver : public Rds::RouteConfigUpdateObserver {
@@ -765,6 +766,55 @@ vhds:
   EXPECT_EQ("vhost.rds.domain", virtual_hosts[0].domains(0));
   EXPECT_EQ("overlapping_vhost", virtual_hosts[1].name());
   EXPECT_EQ("vhost.vhds.domain", virtual_hosts[1].domains(0));
+}
+
+TEST_F(VhdsTest, SubscriptionSelectorsStartWithEmptySelectorAndBecomeReadyOnEmptyUpdate) {
+  factory_context_.local_info_.node_.add_client_features(
+      std::string(Envoy::Config::SubscriptionSelectorsClientFeature));
+
+  const auto route_config =
+      TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+
+  // The subscription only exists once onRdsUpdate() creates it, so set the expectations then.
+  auto& subscription_factory = factory_context_.cluster_manager_.subscription_factory_;
+  EXPECT_CALL(subscription_factory, subscriptionFromConfigSource(_, _, _, _, _, _))
+      .WillOnce([&subscription_factory](
+                    const envoy::config::core::v3::ConfigSource&, absl::string_view, Stats::Scope&,
+                    Envoy::Config::SubscriptionCallbacks& callbacks,
+                    Envoy::Config::OpaqueResourceDecoderSharedPtr decoder,
+                    const Envoy::Config::SubscriptionOptions&) -> Envoy::Config::SubscriptionPtr {
+        auto subscription = std::make_unique<NiceMock<Envoy::Config::MockSubscription>>();
+        EXPECT_CALL(*subscription, accept(absl::flat_hash_set<std::string>{"my_route/*"}));
+        EXPECT_CALL(*subscription, start(absl::flat_hash_set<std::string>{"my_route/-"}));
+        subscription_factory.subscription_ = subscription.get();
+        subscription_factory.callbacks_ = &callbacks;
+        subscription_factory.resource_decoder_ = std::move(decoder);
+        return subscription;
+      });
+
+  MockRouteConfigUpdateObserver observer;
+  RouteConfigUpdatePtr config_update_info = makeReceiver();
+  config_update_info->setObserver(observer);
+  EXPECT_OK(config_update_info->onRdsUpdate(route_config, "1"));
+  EXPECT_TRUE(config_update_info->configWarming());
+
+  // The server echoes "my_route/-" in removed_resources: no virtual host is removed.
+  EXPECT_CALL(observer, onConfigWarmed());
+  const auto no_added = buildAddedResources({});
+  const auto no_decoded =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(no_added);
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "my_route/-";
+  EXPECT_OK(subscription_factory.callbacks_->onConfigUpdate(no_decoded.refvec_, removed, "1"));
+
+  EXPECT_FALSE(config_update_info->configWarming());
+  EXPECT_NE(nullptr, config_update_info->parsedConfiguration());
+  EXPECT_EQ(0UL, routeConfiguration(*config_update_info).virtual_hosts_size());
+}
+
+TEST_F(VhdsTest, SubscriptionSelectorsEmptyRouteConfigNameUsesTopLevelEmptySelector) {
+  EXPECT_EQ("my_route/-", VhdsSubscription::emptySubscriptionName("my_route"));
+  EXPECT_EQ("-", VhdsSubscription::emptySubscriptionName(""));
 }
 
 } // namespace

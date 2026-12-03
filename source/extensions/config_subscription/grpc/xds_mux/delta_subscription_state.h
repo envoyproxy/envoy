@@ -21,7 +21,9 @@ class DeltaSubscriptionState
                                    envoy::service::discovery::v3::DeltaDiscoveryRequest> {
 public:
   DeltaSubscriptionState(std::string type_url, UntypedConfigUpdateCallbacks& watch_map,
-                         Event::Dispatcher& dispatcher, XdsConfigTrackerOptRef xds_config_tracker);
+                         Event::Dispatcher& dispatcher, XdsConfigTrackerOptRef xds_config_tracker,
+                         bool explicit_wildcard_interest,
+                         bool enable_subscription_selectors = false);
 
   ~DeltaSubscriptionState() override;
 
@@ -83,12 +85,21 @@ private:
   OptRef<ResourceState> getRequestedResourceState(absl::string_view resource_name);
   OptRef<const ResourceState> getRequestedResourceState(absl::string_view resource_name) const;
 
+  bool isCoveredByPrefixGlob(absl::string_view resource_name) const;
+  bool isCoveredByWildcardOrPrefixGlob(absl::string_view resource_name) const;
+  std::optional<std::string> takePrefixGlobResourceVersion(absl::string_view resource_name);
+  OptRef<const std::string> getPrefixGlobResourceVersion(absl::string_view resource_name) const;
+  bool erasePrefixGlobResource(absl::string_view resource_name);
+
   bool isInitialRequestForLegacyWildcard();
+  // subscriptionUpdatePending() when explicit_wildcard_interest_ is false.
+  bool legacySubscriptionUpdatePending() const;
 
   // Not all xDS resources support heartbeats due to there being specific information encoded in
   // an empty response, which is indistinguishable from a heartbeat in some cases. For now we just
   // disable heartbeats for these resources (currently only VHDS).
   const bool supports_heartbeats_;
+  const bool enable_subscription_selectors_{false};
 
   // A map from resource name to per-resource version. The keys of this map are exactly the resource
   // names we are currently interested in. Those in the waitingForServer state currently don't have
@@ -98,10 +109,20 @@ private:
   // A map from resource name to per-resource version. The keys of this map are resource names we
   // have received as a part of the wildcard subscription.
   absl::node_hash_map<std::string, std::string> wildcard_resource_state_;
+  // Active "<prefix>/*" glob subscriptions, keyed by "<prefix>". Each bucket maps concrete
+  // resource names received under that prefix glob to their versions. A covered resource that was
+  // received via the wildcard before the glob was added may still be in wildcard_resource_state_
+  // until the server sends a new version or update of it, or the wildcard is unsubscribed.
+  absl::node_hash_map<std::string, absl::node_hash_map<std::string, std::string>>
+      prefix_glob_resource_state_;
   // Used for storing resources that we lost interest in, but could
-  // also be a part of wildcard subscription.
+  // also be a part of wildcard or prefix-glob subscription.
   absl::node_hash_map<std::string, std::string> ambiguous_resource_state_;
 
+  // Whether the owner passes a subscription to every resource as "*" (the unified mux with
+  // envoy.restart_features.xds_explicit_wildcard_interest) rather than as no names (the legacy
+  // delta mux).
+  const bool explicit_wildcard_interest_{false};
   bool in_initial_legacy_wildcard_{true};
   bool any_request_sent_yet_in_current_stream_{};
   bool should_send_initial_resource_versions_{true};
@@ -115,19 +136,24 @@ private:
 
 class DeltaSubscriptionStateFactory : public SubscriptionStateFactory<DeltaSubscriptionState> {
 public:
-  DeltaSubscriptionStateFactory(Event::Dispatcher& dispatcher) : dispatcher_(dispatcher) {}
+  DeltaSubscriptionStateFactory(Event::Dispatcher& dispatcher,
+                                bool enable_subscription_selectors = false)
+      : dispatcher_(dispatcher), enable_subscription_selectors_(enable_subscription_selectors) {}
   ~DeltaSubscriptionStateFactory() override = default;
   std::unique_ptr<DeltaSubscriptionState>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
-                        OpaqueResourceDecoderSharedPtr, XdsConfigTrackerOptRef xds_config_tracker,
+                        OpaqueResourceDecoderSharedPtr, bool explicit_wildcard_interest,
+                        XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef /*xds_resources_delegate*/,
                         const std::string& /*target_xds_authority*/) override {
     return std::make_unique<DeltaSubscriptionState>(type_url, callbacks, dispatcher_,
-                                                    xds_config_tracker);
+                                                    xds_config_tracker, explicit_wildcard_interest,
+                                                    enable_subscription_selectors_);
   }
 
 private:
   Event::Dispatcher& dispatcher_;
+  const bool enable_subscription_selectors_{false};
 };
 
 } // namespace XdsMux

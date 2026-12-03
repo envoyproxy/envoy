@@ -54,6 +54,9 @@ public:
                                        absl::string_view domain) {
     return absl::StrCat(route_config_name, "/", domain);
   }
+  static std::string emptySubscriptionName(absl::string_view route_config_name) {
+    return route_config_name.empty() ? "-" : absl::StrCat(route_config_name, "/-");
+  }
   static absl::string_view
   aliasToDomainName(absl::string_view alias ABSL_ATTRIBUTE_LIFETIME_BOUND) {
     const auto pos = alias.find_last_of('/');
@@ -82,6 +85,7 @@ private:
   // update and publishes it to its observer once it is warmed up.
   VhdsConfigUpdateReceiver& receiver_;
   const std::string route_config_name_;
+  const bool use_subscription_selectors_{false};
   Stats::ScopeSharedPtr scope_;
   VhdsStats stats_;
   Envoy::Config::SubscriptionPtr subscription_;

@@ -91,13 +91,14 @@ class WatchMap : public UntypedConfigUpdateCallbacks, public Logger::Loggable<Lo
 public:
   WatchMap(const std::string& type_url, CustomConfigValidators* config_validators,
            EdsResourcesCacheOptRef eds_resources_cache, Event::Dispatcher& dispatcher,
-           bool is_delta)
+           bool is_delta, bool enable_subscription_selectors = false)
       : type_url_(type_url), config_validators_(config_validators),
         eds_resources_cache_(eds_resources_cache), is_delta_(is_delta),
         replay_enabled_(type_url == secretTypeUrl()),
         replay_cb_(replay_enabled_
                        ? dispatcher.createSchedulableCallback([this] { replayCachedResources(); })
-                       : nullptr) {
+                       : nullptr),
+        enable_subscription_selectors_(enable_subscription_selectors) {
     // If eds resources cache is provided, then the type must be ClusterLoadAssignment.
     ASSERT(!eds_resources_cache_.has_value() ||
            (type_url == Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>()));
@@ -204,7 +205,8 @@ private:
   absl::flat_hash_set<std::string>
   findRemovals(const absl::flat_hash_set<std::string>& newly_removed_from_watch, Watch* watch);
 
-  // Returns the union of watch_interest_[resource_name] and wildcard_watches_.
+  // Returns the union of watch_interest_[resource_name], the "<prefix>/*" watches covering
+  // resource_name, and wildcard_watches_.
   absl::flat_hash_set<Watch*> watchesInterestedIn(const std::string& resource_name);
 
   static const std::string& secretTypeUrl();
@@ -230,6 +232,11 @@ private:
   // 1) Acts as a reference count; no watches care anymore ==> the resource can be removed.
   // 2) Enables efficient lookup of all interested watches when a resource has been updated.
   absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> watch_interest_;
+  // Routing index of the "<prefix>/*" selectors in watch_interest_, keyed by "<prefix>" so that a
+  // resource is matched by its namespace without building the selector name. watch_interest_
+  // remains the reference count of the selectors. Only used when the subscription selector
+  // extension is enabled.
+  absl::flat_hash_map<std::string, absl::flat_hash_set<Watch*>> prefix_glob_interest_;
 
   // Glob interest registered via accept(). Unlike wildcard_watches_/watch_interest_
   // above, these affect routing only and never contribute to the subscription. Parallel to
@@ -256,6 +263,7 @@ private:
   const bool replay_enabled_;
   // Only created when replay is enabled for this type.
   Event::SchedulableCallbackPtr replay_cb_;
+  const bool enable_subscription_selectors_{false};
 };
 
 } // namespace Config

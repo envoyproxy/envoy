@@ -246,6 +246,21 @@ absl::flat_hash_set<Watch*> WatchMap::watchesInterestedIn(const std::string& res
       ret.insert(watch);
     }
   }
+  // With the selector extension, a non-xdstp resource "<prefix>/<name>" is also routed to the
+  // watches subscribed to "<prefix>/*", in addition to those subscribed to the exact name. This
+  // includes the "<prefix>/-" placeholder, which a server lists in removed_resources to tell that
+  // there is no resource under "<prefix>/" yet. A "*" or "<prefix>/*" in a response is not a
+  // pattern there, but a plain resource name routed like any other.
+  // TODO(wbpcode): only the prefix before the last '/' is matched for now. Add multi-level prefix
+  // support if necessary, e.g. route "a/b/c" to the watches subscribed to "a/*" as well.
+  if (!prefix_glob_interest_.empty() && !is_xdstp) {
+    const absl::string_view ns = Utility::resourceNamespace(resource_name);
+    if (!ns.empty()) {
+      if (auto glob_it = prefix_glob_interest_.find(ns); glob_it != prefix_glob_interest_.end()) {
+        ret.insert(glob_it->second.begin(), glob_it->second.end());
+      }
+    }
+  }
   return ret;
 }
 
@@ -469,6 +484,9 @@ WatchMap::findAdditions(const absl::flat_hash_set<std::string>& newly_added_to_w
                         Watch* watch) {
   absl::flat_hash_set<std::string> newly_added_to_subscription;
   for (const auto& name : newly_added_to_watch) {
+    if (enable_subscription_selectors_ && Utility::isPrefixGlob(name)) {
+      prefix_glob_interest_[Utility::selectorPrefix(name)].insert(watch);
+    }
     auto entry = watch_interest_.find(name);
     if (entry == watch_interest_.end()) {
       newly_added_to_subscription.insert(name);
@@ -488,6 +506,15 @@ WatchMap::findRemovals(const absl::flat_hash_set<std::string>& newly_removed_fro
                        Watch* watch) {
   absl::flat_hash_set<std::string> newly_removed_from_subscription;
   for (const auto& name : newly_removed_from_watch) {
+    if (enable_subscription_selectors_ && Utility::isPrefixGlob(name)) {
+      if (auto glob_it = prefix_glob_interest_.find(Utility::selectorPrefix(name));
+          glob_it != prefix_glob_interest_.end()) {
+        glob_it->second.erase(watch);
+        if (glob_it->second.empty()) {
+          prefix_glob_interest_.erase(glob_it);
+        }
+      }
+    }
     auto entry = watch_interest_.find(name);
     RELEASE_ASSERT(
         entry != watch_interest_.end(),

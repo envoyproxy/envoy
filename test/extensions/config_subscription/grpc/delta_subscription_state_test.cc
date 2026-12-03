@@ -56,10 +56,11 @@ Protobuf::RepeatedPtrField<std::string> populateRepeatedString(std::vector<std::
 
 class DeltaSubscriptionStateTestBase : public testing::Test {
 protected:
-  DeltaSubscriptionStateTestBase(const std::string& type_url) {
+  DeltaSubscriptionStateTestBase(const std::string& type_url,
+                                 bool explicit_wildcard_interest = true) {
     ttl_timer_ = new Event::MockTimer(&dispatcher_);
     state_ = std::make_unique<Envoy::Config::XdsMux::DeltaSubscriptionState>(
-        type_url, callbacks_, dispatcher_, XdsConfigTrackerOptRef());
+        type_url, callbacks_, dispatcher_, XdsConfigTrackerOptRef(), explicit_wildcard_interest);
   }
 
   void updateSubscriptionInterest(const absl::flat_hash_set<std::string>& cur_added,
@@ -161,10 +162,19 @@ public:
   DeltaSubscriptionStateTestBlank() : DeltaSubscriptionStateTestBase(TypeUrl) {}
 };
 
+// The owner passes a wildcard watch as no names, as the legacy delta mux does.
+class LegacyWildcardDeltaSubscriptionStateTestBlank : public DeltaSubscriptionStateTestBase {
+public:
+  LegacyWildcardDeltaSubscriptionStateTestBlank()
+      : DeltaSubscriptionStateTestBase(TypeUrl, /*explicit_wildcard_interest=*/false) {}
+};
+
 // Checks if subscriptionUpdatePending returns correct value depending on scenario.
 TEST_F(DeltaSubscriptionStateTestBlank, SubscriptionPendingTest) {
-  // We should send a request, because nothing has been sent out yet. Note that this means
-  // subscribing to the wildcard resource.
+  // Nothing to send while we are not interested in anything.
+  EXPECT_FALSE(subscriptionUpdatePending());
+  // We should send a request, because nothing has been sent out yet.
+  updateSubscriptionInterest({WildcardStr}, {});
   EXPECT_TRUE(subscriptionUpdatePending());
   getNextRequestAckless();
 
@@ -199,8 +209,37 @@ TEST_F(DeltaSubscriptionStateTestBlank, SubscriptionPendingTest) {
   EXPECT_FALSE(subscriptionUpdatePending());
 }
 
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank, SubscriptionPendingTest) {
+  // The wildcard watch: with the flag off the mux passes no names to the state.
+  updateSubscriptionInterest({}, {});
+  EXPECT_TRUE(subscriptionUpdatePending());
+  getNextRequestAckless();
+
+  EXPECT_FALSE(subscriptionUpdatePending());
+  updateSubscriptionInterest({}, {});
+  EXPECT_FALSE(subscriptionUpdatePending());
+
+  updateSubscriptionInterest({"foo"}, {});
+  EXPECT_TRUE(subscriptionUpdatePending());
+  getNextRequestAckless();
+
+  EXPECT_FALSE(subscriptionUpdatePending());
+  markStreamFresh(true);
+  EXPECT_TRUE(subscriptionUpdatePending());
+  getNextRequestAckless();
+
+  EXPECT_FALSE(subscriptionUpdatePending());
+  updateSubscriptionInterest({}, {WildcardStr, "foo"});
+  EXPECT_TRUE(subscriptionUpdatePending());
+  getNextRequestAckless();
+
+  markStreamFresh(true);
+  EXPECT_FALSE(subscriptionUpdatePending());
+}
+
 TEST_F(DeltaSubscriptionStateTestBlank, DynamicContextChange) {
   // Initial request
+  updateSubscriptionInterest({WildcardStr}, {});
   EXPECT_TRUE(subscriptionUpdatePending());
   getNextRequestAckless();
   EXPECT_FALSE(subscriptionUpdatePending());
@@ -211,6 +250,18 @@ TEST_F(DeltaSubscriptionStateTestBlank, DynamicContextChange) {
   EXPECT_TRUE(subscriptionUpdatePending());
   state_->clearDynamicContextChanged();
   EXPECT_FALSE(state_->dynamicContextChanged());
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank, DynamicContextChange) {
+  // The wildcard watch: with the flag off the mux passes no names to the state.
+  updateSubscriptionInterest({}, {});
+  EXPECT_TRUE(subscriptionUpdatePending());
+  getNextRequestAckless();
+  EXPECT_FALSE(subscriptionUpdatePending());
+
+  state_->setDynamicContextChanged();
+  EXPECT_TRUE(subscriptionUpdatePending());
+  state_->clearDynamicContextChanged();
 }
 
 // Check if requested resources are dropped from the cache immediately after losing interest in them
@@ -321,7 +372,7 @@ TEST_F(DeltaSubscriptionStateTestBlank, ResourceTransitionWithWildcardFromReques
 // Check that we move the resource from wildcard subscription to requested without losing version
 // information about it.
 TEST_F(DeltaSubscriptionStateTestBlank, ResourceTransitionWithWildcardFromWildcardToRequested) {
-  updateSubscriptionInterest({}, {});
+  updateSubscriptionInterest({WildcardStr}, {});
   auto req = getNextRequestAckless();
   EXPECT_TRUE(req->resource_names_subscribe().empty());
   EXPECT_TRUE(req->resource_names_unsubscribe().empty());
@@ -333,6 +384,22 @@ TEST_F(DeltaSubscriptionStateTestBlank, ResourceTransitionWithWildcardFromWildca
   req = getNextRequestAckless();
   EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr, "foo"));
   EXPECT_TRUE(req->resource_names_unsubscribe().empty());
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("foo", "1"), Pair("wild1", "1")));
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank,
+       ResourceTransitionWithWildcardFromWildcardToRequested) {
+  // The wildcard watch: with the flag off the mux passes no names to the state.
+  updateSubscriptionInterest({}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  deliverSimpleDiscoveryResponse({{"foo", "1"}, {"wild1", "1"}}, {}, "d1");
+
+  updateSubscriptionInterest({"foo"}, {});
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr, "foo"));
   EXPECT_THAT(req->initial_resource_versions(),
               UnorderedElementsAre(Pair("foo", "1"), Pair("wild1", "1")));
 }
@@ -360,7 +427,7 @@ TEST_F(DeltaSubscriptionStateTestBlank, ResourceTransitionWithWildcardFromAmbigu
 
 // Check if we correctly decide to send a legacy wildcard initial request.
 TEST_F(DeltaSubscriptionStateTestBlank, LegacyWildcardInitialRequests) {
-  updateSubscriptionInterest({}, {});
+  updateSubscriptionInterest({WildcardStr}, {});
   auto req = getNextRequestAckless();
   EXPECT_TRUE(req->resource_names_subscribe().empty());
   EXPECT_TRUE(req->resource_names_unsubscribe().empty());
@@ -389,6 +456,82 @@ TEST_F(DeltaSubscriptionStateTestBlank, LegacyWildcardInitialRequests) {
   req = getNextRequestAckless();
   EXPECT_TRUE(req->resource_names_subscribe().empty());
   EXPECT_TRUE(req->resource_names_unsubscribe().empty());
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank, LegacyWildcardInitialRequests) {
+  // The wildcard watch: with the flag off the mux passes no names to the state.
+  updateSubscriptionInterest({}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  deliverSimpleDiscoveryResponse({{"wild1", "1"}}, {}, "d1");
+
+  updateSubscriptionInterest({}, {"unknown"});
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  EXPECT_TRUE(req->resource_names_unsubscribe().empty());
+
+  updateSubscriptionInterest({"foo"}, {});
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("foo"));
+  deliverSimpleDiscoveryResponse({{"foo", "1"}}, {}, "d1");
+  updateSubscriptionInterest({}, {"foo"});
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("foo"));
+  deliverSimpleDiscoveryResponse({}, {"foo"}, "d1");
+
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  EXPECT_TRUE(req->resource_names_unsubscribe().empty());
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, WildcardAndNameBeforeFirstRequestNamesWildcard) {
+  updateSubscriptionInterest({WildcardStr}, {});
+  updateSubscriptionInterest({"foo"}, {});
+  // The wildcard can't be sent in the legacy form next to a name, so it is named.
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr, "foo"));
+  deliverSimpleDiscoveryResponse({{"foo", "1"}, {"wild1", "1"}}, {}, "d1");
+
+  updateSubscriptionInterest({}, {"foo"});
+  req = getNextRequestAckless();
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("foo"));
+
+  // Back to only the wildcard, so the reconnect uses the legacy form again.
+  markStreamFresh(true);
+  req = getNextRequestAckless();
+  EXPECT_TRUE(req->resource_names_subscribe().empty());
+  EXPECT_THAT(req->initial_resource_versions(),
+              UnorderedElementsAre(Pair("foo", "1"), Pair("wild1", "1")));
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank,
+       WildcardAndNameBeforeFirstRequestLosesWildcard) {
+  // The wildcard watch: with the flag off the mux passes no names to the state.
+  updateSubscriptionInterest({}, {});
+  updateSubscriptionInterest({"foo"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("foo"));
+}
+
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingLastNameBeforeFirstRequestSendsNothing) {
+  updateSubscriptionInterest({"foo"}, {});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  updateSubscriptionInterest({}, {"foo"});
+  // An empty first request would be read as the legacy wildcard.
+  EXPECT_FALSE(subscriptionUpdatePending());
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank,
+       UnsubscribingLastNameBeforeFirstRequestSendsLegacyWildcard) {
+  updateSubscriptionInterest({"foo"}, {});
+  getNextRequestAckless();
+  markStreamFresh(true);
+  updateSubscriptionInterest({}, {"foo"});
+  EXPECT_TRUE(subscriptionUpdatePending());
 }
 
 // Validate that the resources versions are updated and sent upon reconnection.
@@ -520,13 +663,19 @@ class DeltaSubscriptionStateTestWithResources : public DeltaSubscriptionStateTes
 protected:
   DeltaSubscriptionStateTestWithResources(
       const std::string& type_url,
-      const absl::flat_hash_set<std::string> initial_resources = {"name1", "name2", "name3"})
-      : DeltaSubscriptionStateTestBase(type_url) {
+      const absl::flat_hash_set<std::string> initial_resources = {"name1", "name2", "name3"},
+      bool explicit_wildcard_interest = true)
+      : DeltaSubscriptionStateTestBase(type_url, explicit_wildcard_interest) {
     updateSubscriptionInterest(initial_resources, {});
     auto cur_request = getNextRequestAckless();
-    EXPECT_THAT(cur_request->resource_names_subscribe(),
-                // UnorderedElementsAre("name1", "name2", "name3"));
-                UnorderedElementsAreArray(initial_resources.cbegin(), initial_resources.cend()));
+    if (initial_resources.empty() ||
+        initial_resources == absl::flat_hash_set<std::string>{WildcardStr}) {
+      // A lone wildcard is sent in the legacy form.
+      EXPECT_TRUE(cur_request->resource_names_subscribe().empty());
+    } else {
+      EXPECT_THAT(cur_request->resource_names_subscribe(),
+                  UnorderedElementsAreArray(initial_resources.cbegin(), initial_resources.cend()));
+    }
   }
 };
 
@@ -535,11 +684,24 @@ public:
   DeltaSubscriptionStateTest() : DeltaSubscriptionStateTestWithResources(TypeUrl) {}
 };
 
-// Delta subscription state of a wildcard subscription request.
-class WildcardDeltaSubscriptionStateTest : public DeltaSubscriptionStateTestWithResources {
+// Delta subscription state of a wildcard subscription request. The parameter is whether the owner
+// passes the wildcard watch as "*" (the unified mux) or as no names (the legacy delta mux); the
+// requests are the same either way.
+class WildcardDeltaSubscriptionStateTest : public DeltaSubscriptionStateTestWithResources,
+                                           public testing::WithParamInterface<bool> {
 public:
-  WildcardDeltaSubscriptionStateTest() : DeltaSubscriptionStateTestWithResources(TypeUrl, {}) {}
+  WildcardDeltaSubscriptionStateTest()
+      : DeltaSubscriptionStateTestWithResources(TypeUrl,
+                                                GetParam()
+                                                    ? absl::flat_hash_set<std::string>{WildcardStr}
+                                                    : absl::flat_hash_set<std::string>{},
+                                                /*explicit_wildcard_interest=*/GetParam()) {}
 };
+
+INSTANTIATE_TEST_SUITE_P(ExplicitOrLegacyWildcard, WildcardDeltaSubscriptionStateTest,
+                         testing::Bool(), [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "ExplicitWildcard" : "LegacyWildcard";
+                         });
 
 // Basic gaining/losing interest in resources should lead to subscription updates.
 TEST_F(DeltaSubscriptionStateTest, SubscribeAndUnsubscribe) {
@@ -863,7 +1025,7 @@ TEST_F(DeltaSubscriptionStateTest, SwitchIntoWildcardMode) {
 // for the Envoy's state (hence the need for initial_resource_versions), and the
 // resource_names_subscribe and resource_names_unsubscribe must be empty if we haven't gained any
 // new explicit interest in a resource. In such case, the client should send an empty request.
-TEST_F(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnectImplicit) {
+TEST_P(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnectImplicit) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   EXPECT_CALL(*ttl_timer_, disableTimer());
@@ -883,7 +1045,7 @@ TEST_F(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnect
 // resource_names_unsubscribe must be empty (as is expected of every wildcard first message). The
 // resource_names_subscribe should contain all the resources we are explicitly interested in and a
 // special resource denoting a wildcard subscription.
-TEST_F(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnectExplicit) {
+TEST_P(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnectExplicit) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   EXPECT_CALL(*ttl_timer_, disableTimer());
@@ -904,7 +1066,7 @@ TEST_F(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnect
 // subscription and then reconnection. The second request should look
 // like a non-wildcard request, so mention all the known resources in
 // the initial request.
-TEST_F(WildcardDeltaSubscriptionStateTest, CancellingImplicitWildcardSubscription) {
+TEST_P(WildcardDeltaSubscriptionStateTest, CancellingImplicitWildcardSubscription) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   EXPECT_CALL(*ttl_timer_, disableTimer());
@@ -929,7 +1091,7 @@ TEST_F(WildcardDeltaSubscriptionStateTest, CancellingImplicitWildcardSubscriptio
 // subscription and then reconnection. The second request should look
 // like a non-wildcard request, so mention all the known resources in
 // the initial request.
-TEST_F(WildcardDeltaSubscriptionStateTest, CancellingExplicitWildcardSubscription) {
+TEST_P(WildcardDeltaSubscriptionStateTest, CancellingExplicitWildcardSubscription) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   EXPECT_CALL(*ttl_timer_, disableTimer());
@@ -958,7 +1120,7 @@ TEST_F(WildcardDeltaSubscriptionStateTest, CancellingExplicitWildcardSubscriptio
 // Check that resource changes from being interested in implicitly to explicitly when we update the
 // subscription interest. Such resources will show up in the initial wildcard requests
 // too. Receiving the update on such resource will not change their interest mode.
-TEST_F(WildcardDeltaSubscriptionStateTest, ExplicitInterestOverridesImplicit) {
+TEST_P(WildcardDeltaSubscriptionStateTest, ExplicitInterestOverridesImplicit) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2_a =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   EXPECT_CALL(*ttl_timer_, disableTimer()).Times(2);
@@ -999,7 +1161,7 @@ TEST_F(WildcardDeltaSubscriptionStateTest, ExplicitInterestOverridesImplicit) {
 // Check that resource changes from being interested in implicitly to explicitly when we update the
 // subscription interest. Such resources will show up in the initial wildcard requests
 // too. Receiving the update on such resource will not change their interest mode.
-TEST_F(WildcardDeltaSubscriptionStateTest, ResetToLegacyWildcardBehaviorOnStreamReset) {
+TEST_P(WildcardDeltaSubscriptionStateTest, ResetToLegacyWildcardBehaviorOnStreamReset) {
   // verify that we will send the legacy wildcard subscription request
   // after stream reset
   updateSubscriptionInterest({"resource"}, {});
@@ -1033,7 +1195,7 @@ TEST_F(WildcardDeltaSubscriptionStateTest, ResetToLegacyWildcardBehaviorOnStream
 }
 
 // All resources from the server should be tracked.
-TEST_F(WildcardDeltaSubscriptionStateTest, AllResourcesFromServerAreTrackedInWildcardXDS) {
+TEST_P(WildcardDeltaSubscriptionStateTest, AllResourcesFromServerAreTrackedInWildcardXDS) {
   { // Add "name4", "name5", "name6"
     updateSubscriptionInterest({"name4", "name5", "name6"}, {});
     auto cur_request = getNextRequestAckless();
@@ -1397,6 +1559,381 @@ TEST_F(VhdsDeltaSubscriptionStateTest, ResourceTTL) {
   // Heartbeat update should not be propagated to the subscription callback.
   EXPECT_CALL(*ttl_timer_, enabled());
   deliverDiscoveryResponse(create_resource_with_ttl(false), {}, "debug1", "nonce1", true, 1);
+}
+
+class SubscriptionSelectorsDeltaSubscriptionStateTest : public testing::Test {
+protected:
+  SubscriptionSelectorsDeltaSubscriptionStateTest() {
+    ttl_timer_ = new Event::MockTimer(&dispatcher_);
+    state_ = std::make_unique<Envoy::Config::XdsMux::DeltaSubscriptionState>(
+        TypeUrl, callbacks_, dispatcher_, XdsConfigTrackerOptRef(),
+        /*explicit_wildcard_interest=*/true, /*enable_subscription_selectors=*/true);
+  }
+
+  UpdateAck
+  deliverResponse(const Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource>& added,
+                  const Protobuf::RepeatedPtrField<std::string>& removed,
+                  const std::string& version, const std::string& nonce,
+                  std::optional<uint64_t> expected_non_heartbeat = std::nullopt) {
+    envoy::service::discovery::v3::DeltaDiscoveryResponse msg;
+    msg.set_type_url(TypeUrl);
+    msg.set_system_version_info(version);
+    msg.set_nonce(nonce);
+    *msg.mutable_resources() = added;
+    *msg.mutable_removed_resources() = removed;
+    EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+        .WillOnce(
+            [expected_non_heartbeat](const auto& non_heartbeat_added, const auto&, const auto&) {
+              if (expected_non_heartbeat.has_value()) {
+                EXPECT_EQ(*expected_non_heartbeat, non_heartbeat_added.size());
+              }
+            });
+    return state_->handleResponse(msg);
+  }
+
+  NiceMock<MockUntypedConfigUpdateCallbacks> callbacks_;
+  NiceMock<Event::MockDispatcher> dispatcher_;
+  Event::MockTimer* ttl_timer_;
+  std::unique_ptr<Envoy::Config::XdsMux::DeltaSubscriptionState> state_;
+};
+
+// Subscribing to "-" or "<prefix>/-" on start suppresses legacy wildcard, echoes in
+// removed_resources keep the placeholder subscribed, and placeholders never appear in
+// initial_resource_versions on reconnect.
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, EmptySelectorsSuppressLegacyWildcard) {
+  state_->updateSubscriptionInterest({"route_a/-", "-"}, {});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("route_a/-", "-"));
+    EXPECT_TRUE(req->resource_names_unsubscribe().empty());
+    EXPECT_TRUE(req->initial_resource_versions().empty());
+  }
+
+  // Server echoes placeholders in removed_resources to signal readiness.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse({}, populateRepeatedString({"route_a/-", "-"}), "v1", "n1");
+
+  // Reconnect: placeholders are re-subscribed and absent from initial_resource_versions.
+  state_->markStreamFresh(true);
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("route_a/-", "-"));
+    EXPECT_TRUE(req->initial_resource_versions().empty());
+  }
+
+  // Unsubscribing placeholders sends resource_names_unsubscribe without leaving ambiguous state.
+  state_->updateSubscriptionInterest({}, {"route_a/-", "-"});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_TRUE(req->resource_names_subscribe().empty());
+    EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("route_a/-", "-"));
+  }
+}
+
+// "<prefix>/*" tracks concrete resource versions for reconnect initial_resource_versions,
+// heartbeats, removals, and TTL expiry; deeper nested names are not matched.
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, PrefixGlobTracksVersionsHeartbeatsAndTtl) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+
+  state_->updateSubscriptionInterest({"ns1/*"}, {});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+  }
+
+  // Deliver matching concrete resources plus an unrelated resource and a deeper nested resource.
+  {
+    Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+    auto add_res = [&](const std::string& name, const std::string& version, bool with_ttl) {
+      auto* r = added.Add();
+      r->set_name(name);
+      r->set_version(version);
+      r->mutable_resource()->set_type_url(TypeUrl);
+      if (with_ttl) {
+        r->mutable_ttl()->set_seconds(1);
+      }
+    };
+    add_res("ns1/a", "v1", true);
+    add_res("ns1/b", "v2", false);
+    add_res("ns1/sub/deep", "v3", false);
+    add_res("ns2/x", "v4", false);
+
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverResponse(added, {}, "sys1", "n1", 4);
+  }
+
+  // Heartbeat for ns1/b (empty resource with matching version) is recognized as a heartbeat.
+  {
+    Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> heartbeat;
+    auto* r = heartbeat.Add();
+    r->set_name("ns1/b");
+    r->set_version("v2");
+    EXPECT_CALL(*ttl_timer_, enabled()).WillRepeatedly(testing::Return(true));
+    deliverResponse(heartbeat, {}, "sys2", "n2", 0);
+  }
+
+  // Reconnect includes only ns1/a and ns1/b in initial_resource_versions (not ns1/*, not deep, not
+  // ns2/x).
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+    EXPECT_THAT(req->initial_resource_versions(),
+                UnorderedElementsAre(Pair("ns1/a", "v1"), Pair("ns1/b", "v2")));
+  }
+
+  // TTL expiry of ns1/a removes it and notifies callbacks.
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto&, const auto& removed, const auto&) {
+        EXPECT_THAT(removed, UnorderedElementsAre("ns1/a"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+
+  // Removal of ns1/b via removed_resources drops its version.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse({}, populateRepeatedString({"ns1/b"}), "sys3", "n3");
+
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+    EXPECT_TRUE(req->initial_resource_versions().empty());
+  }
+}
+
+// Overlap between "<prefix>/*", concrete "<prefix>/<item>", and "*" follows ambiguity rules and
+// scopes cache cleanup to the unsubscribed selector.
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, PrefixGlobOverlapAndUnsubscribe) {
+  state_->updateSubscriptionInterest({"ns1/*", "ns2/*"}, {});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*", "ns2/*"));
+  }
+
+  {
+    Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+    for (const auto& [name, ver] :
+         std::vector<std::pair<std::string, std::string>>{{"ns1/a", "v1"}, {"ns2/b", "v2"}}) {
+      auto* r = added.Add();
+      r->set_name(name);
+      r->set_version(ver);
+      r->mutable_resource()->set_type_url(TypeUrl);
+    }
+    EXPECT_CALL(*ttl_timer_, disableTimer());
+    deliverResponse(added, {}, "sys1", "n1");
+  }
+
+  // Promote ns1/a to explicit subscription, then unsubscribe ns1/a while ns1/* is still active:
+  // ns1/a moves to ambiguous state and remains in initial_resource_versions until resolved.
+  state_->updateSubscriptionInterest({"ns1/a"}, {});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/a"));
+  }
+  state_->updateSubscriptionInterest({}, {"ns1/a"});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("ns1/a"));
+  }
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*", "ns2/*"));
+    EXPECT_THAT(req->initial_resource_versions(),
+                UnorderedElementsAre(Pair("ns1/a", "v1"), Pair("ns2/b", "v2")));
+  }
+
+  // Unsubscribing ns1/* clears ns1/a (ambiguous under ns1) while preserving ns2/b under ns2/*.
+  state_->updateSubscriptionInterest({}, {"ns1/*"});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("ns1/*"));
+  }
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns2/*"));
+    EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns2/b", "v2")));
+  }
+
+  // Adding "*" then removing "ns2/*" preserves ns2/b under "*"; removing "*" then drops it.
+  state_->updateSubscriptionInterest({WildcardStr}, {});
+  state_->getNextRequestAckless();
+  state_->updateSubscriptionInterest({}, {"ns2/*"});
+  state_->getNextRequestAckless();
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr));
+    EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns2/b", "v2")));
+  }
+  state_->updateSubscriptionInterest({}, {WildcardStr});
+  state_->getNextRequestAckless();
+  state_->markStreamFresh(true);
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+}
+
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, LoneWildcardIsSentExplicitly) {
+  state_->updateSubscriptionInterest({WildcardStr}, {});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr));
+    EXPECT_TRUE(req->initial_resource_versions().empty());
+  }
+
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+  auto* resource = added.Add();
+  resource->set_name("foo");
+  resource->set_version("v1");
+  resource->mutable_resource()->set_type_url(TypeUrl);
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse(added, {}, "v1", "n1");
+
+  // On reconnect "*" is still sent explicitly, with the versions received via it.
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr));
+    EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("foo", "v1")));
+  }
+}
+
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, NoInterestSendsNoLegacyWildcard) {
+  state_->updateSubscriptionInterest({"foo"}, {});
+  state_->getNextRequestAckless();
+  state_->updateSubscriptionInterest({}, {"foo"});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_TRUE(req->resource_names_subscribe().empty());
+    EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre("foo"));
+  }
+
+  // An empty first request would be read as the legacy wildcard, so none is sent.
+  state_->markStreamFresh(true);
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+
+  // Interest in every resource is then sent as "*".
+  state_->updateSubscriptionInterest({WildcardStr}, {});
+  EXPECT_THAT(state_->getNextRequestAckless()->resource_names_subscribe(),
+              UnorderedElementsAre(WildcardStr));
+}
+
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, WildcardInResponseHoldsNoVersion) {
+  state_->updateSubscriptionInterest({WildcardStr}, {});
+  state_->getNextRequestAckless();
+
+  // The server should not send "*" back; if it does, it is a plain name whose version is not kept.
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+  auto* resource = added.Add();
+  resource->set_name(WildcardStr);
+  resource->set_version("v1");
+  resource->mutable_resource()->set_type_url(TypeUrl);
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse(added, {}, "v1", "n1", 1);
+
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr));
+    EXPECT_TRUE(req->initial_resource_versions().empty());
+  }
+}
+
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest,
+       RemovingWildcardMovesCoveredVersionsToActiveGlob) {
+  state_->updateSubscriptionInterest({WildcardStr, "ns1/c", "other/d"}, {});
+  state_->getNextRequestAckless();
+
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+  for (const auto& [name, version] : std::vector<std::pair<std::string, std::string>>{
+           {"ns1/a", "v1"}, {"ns2/b", "v2"}, {"ns1/c", "v3"}, {"other/d", "v4"}}) {
+    auto* resource = added.Add();
+    resource->set_name(name);
+    resource->set_version(version);
+    resource->mutable_resource()->set_type_url(TypeUrl);
+  }
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse(added, {}, "v1", "n1", 4);
+
+  // ns1/a stays a wildcard resource when ns1/* is added; ns1/c and other/d become ambiguous.
+  state_->updateSubscriptionInterest({"ns1/*"}, {"ns1/c", "other/d"});
+  state_->getNextRequestAckless();
+
+  // Removing "*" keeps only what ns1/* still covers.
+  state_->updateSubscriptionInterest({}, {WildcardStr});
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_unsubscribe(), UnorderedElementsAre(WildcardStr));
+  }
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
+    EXPECT_THAT(req->initial_resource_versions(),
+                UnorderedElementsAre(Pair("ns1/a", "v1"), Pair("ns1/c", "v3")));
+  }
+
+  // ns1/a now lives in the glob bucket: a body-less resource at its version is a heartbeat, and a
+  // removal drops it.
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> heartbeat;
+  auto* resource = heartbeat.Add();
+  resource->set_name("ns1/a");
+  resource->set_version("v1");
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse(heartbeat, {}, "v2", "n2", 0);
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse({}, populateRepeatedString({"ns1/a", "ns1/c"}), "v3", "n3");
+  state_->markStreamFresh(true);
+  EXPECT_TRUE(state_->getNextRequestAckless()->initial_resource_versions().empty());
+}
+
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, SelectorNamesInResponseHoldNoVersion) {
+  state_->updateSubscriptionInterest({"ns1/*", "ns1/-", "-"}, {});
+  state_->getNextRequestAckless();
+
+  // A server should not send these back as resources; if it does, the watches still get them, but
+  // no version is kept.
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+  for (const std::string name : {"ns1/*", "ns1/-", "-"}) {
+    auto* resource = added.Add();
+    resource->set_name(name);
+    resource->set_version("v1");
+    resource->mutable_resource()->set_type_url(TypeUrl);
+  }
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse(added, {}, "v1", "n1", 3);
+
+  state_->markStreamFresh(true);
+  {
+    auto req = state_->getNextRequestAckless();
+    EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*", "ns1/-", "-"));
+    EXPECT_TRUE(req->initial_resource_versions().empty());
+  }
+}
+
+TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, ResourcesOutsideActiveGlobsAreIgnored) {
+  state_->updateSubscriptionInterest({"ns1/*"}, {});
+  state_->getNextRequestAckless();
+
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added;
+  for (const std::string name : {"ns2/a", "ns1/sub/b", "c"}) {
+    auto* resource = added.Add();
+    resource->set_name(name);
+    resource->set_version("v1");
+    resource->mutable_resource()->set_type_url(TypeUrl);
+  }
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  deliverResponse(added, {}, "v1", "n1", 3);
+
+  state_->markStreamFresh(true);
+  EXPECT_TRUE(state_->getNextRequestAckless()->initial_resource_versions().empty());
 }
 
 } // namespace

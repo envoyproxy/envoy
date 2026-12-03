@@ -42,7 +42,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // <config_overview_bootstrap>` for more detail.
 
 // Bootstrap :ref:`configuration overview <config_overview_bootstrap>`.
-// [#next-free-field: 46]
+// [#next-free-field: 47]
 message Bootstrap {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.bootstrap.v2.Bootstrap";
@@ -462,6 +462,37 @@ message Bootstrap {
   //
   // Defaults to ``false``.
   bool enable_breaking_changes_observability = 45;
+
+  // Enables Envoy's xDS subscription selector extension (``-``, ``<prefix>/-``, ``*``, and
+  // ``<prefix>/*``) for non-``xdstp://`` xDS resource names.
+  //
+  // When enabled:
+  //
+  // * Envoy automatically advertises ``envoy.config.xds_subscription_selectors`` in
+  //   :ref:`node.client_features <envoy_v3_api_field_config.core.v3.Node.client_features>`.
+  // * Envoy's xDS transport recognizes ``-`` / ``<prefix>/-`` as placeholder resource names for
+  //   explicit empty subscriptions, and ``*`` / ``<prefix>/*`` as patterns (the wildcard and
+  //   single-level prefix globs) that are only meaningful in requests.
+  // * Only the last ``/`` of a resource name separates its prefix from the rest of the name, and
+  //   any earlier ``/`` is part of the prefix. For example, ``a/b/c`` is under the prefix ``a/b``,
+  //   so it matches ``a/b/*`` but not ``a/*``. This is a limitation of Envoy's current
+  //   implementation and may be relaxed in the future.
+  // * Envoy never relies on the legacy wildcard (no resource names) for any resource type: a
+  //   subscription to every resource is always sent as an explicit ``*``, and a SotW request with
+  //   no interest is sent as ``-`` instead of an empty list. This applies to every subscription
+  //   on every management server, so all of them must support this extension.
+  // * :ref:`VHDS <envoy_v3_api_msg_config.route.v3.Vhds>` subscriptions start with
+  //   ``<route_config_name>/-``.
+  //
+  // Adding ``envoy.config.xds_subscription_selectors`` to ``node.client_features`` directly has
+  // the same effect as this field.
+  //
+  // This is an Envoy-specific extension to xDS; see
+  // :ref:`subscription selectors <xds_protocol_envoy_subscription_selectors>` for the full
+  // contract. Requires the ``envoy.reloadable_features.unified_mux`` runtime feature, which is
+  // enabled by default. Envoy rejects the bootstrap if that feature is disabled at startup, and it
+  // must not be disabled later at runtime either. Defaults to ``false``.
+  google.protobuf.BoolValue enable_xds_subscription_selectors = 46;
 }
 
 // Administration interface :ref:`operations documentation
