@@ -911,6 +911,70 @@ TEST_F(RedisCallForeignTest, ClosesConnectionWhenSecondReplyIsOnlyPartial) {
   EXPECT_THAT(redis_result.response(), testing::HasSubstr("PONG"));
 }
 
+TEST_F(RedisCallForeignTest, MalformedArgumentBytesAreBadArgument) {
+  // Exercises registerRedisCallForeignFunction's RedisCallArguments::ParseFromString() failure
+  // branch itself (foreign.cc) -- every other BadArgument test in this file calls through
+  // callRedis(), which always serializes well-formed RedisCallArguments bytes and so only ever
+  // reaches the semantic validation inside Context::redisCall().
+  std::string result_buffer;
+  auto function = proxy_wasm::getForeignFunction("redis_call");
+  // An unterminated varint (continuation bit set throughout) is guaranteed-malformed protobuf; it
+  // stands in for any wire corruption that could reach this foreign function.
+  const std::string malformed_arguments(11, '\xFF');
+  auto result = function(*wasm_, malformed_arguments, [&result_buffer](size_t size) -> void* {
+    result_buffer.resize(size);
+    return result_buffer.data();
+  });
+  EXPECT_EQ(result, WasmResult::BadArgument);
+  EXPECT_TRUE(result_buffer.empty());
+}
+
+TEST(RedisCallBufferToStringForTestingTest, CoversAllBackingStores) {
+  // Buffer::toStringForTesting() (context.h) has three backing stores. finishRedisCall() only
+  // ever exercises the std::string_view/data_ fallback (via buffer_.set(serialized)); the other
+  // two -- a real Envoy::Buffer::Instance*, and heap-owned bytes, both used elsewhere by
+  // Context::getBuffer()/onResolveDns() -- are exercised directly here instead.
+  Buffer buffer;
+
+  Envoy::Buffer::OwnedImpl instance_data("instance-backed");
+  buffer.set(&instance_data);
+  EXPECT_EQ(buffer.toStringForTesting(), "instance-backed");
+
+  constexpr absl::string_view kOwned = "owned-backed";
+  auto owned_data = std::make_unique<char[]>(kOwned.size());
+  for (size_t i = 0; i < kOwned.size(); ++i) {
+    owned_data[i] = kOwned[i];
+  }
+  buffer.set(std::move(owned_data), static_cast<uint32_t>(kOwned.size()));
+  EXPECT_EQ(buffer.toStringForTesting(), "owned-backed");
+
+  buffer.set(std::string_view("view-backed"));
+  EXPECT_EQ(buffer.toStringForTesting(), "view-backed");
+}
+
+TEST(RedisCallArgumentsProtoTest, CommandArgsRoundTripSupportsIndexedAccess) {
+  // command_args is the only repeated field among this directory's protos; foreign.cc only ever
+  // reads it back via iteration (RedisCallArguments::command_args().begin()/.end()). Exercise the
+  // indexed/size accessors too, since a caller serializing a RedisCallArguments is reasonably
+  // expected to be able to inspect it the same way.
+  envoy::source::extensions::common::wasm::RedisCallArguments args;
+  args.set_cluster("redis_cluster");
+  args.add_command_args("SET");
+  args.add_command_args("mykey");
+  args.set_timeout_millis(500);
+
+  std::string serialized;
+  ASSERT_TRUE(args.SerializeToString(&serialized));
+
+  envoy::source::extensions::common::wasm::RedisCallArguments parsed;
+  ASSERT_TRUE(parsed.ParseFromString(serialized));
+  ASSERT_EQ(parsed.command_args_size(), 2);
+  EXPECT_EQ(parsed.command_args(0), "SET");
+  EXPECT_EQ(parsed.command_args(1), "mykey");
+  EXPECT_EQ(parsed.cluster(), "redis_cluster");
+  EXPECT_EQ(parsed.timeout_millis(), 500);
+}
+
 } // namespace Wasm
 } // namespace Common
 } // namespace Extensions
