@@ -765,6 +765,264 @@ TEST_F(AllocatorTest, ForEachSinkedTextReadout) {
   EXPECT_EQ(num_iterations, 0);
 }
 
+TEST_F(AllocatorTest, TagExtractedNameInterningSharedAcrossMetrics) {
+  const StatName tag_extracted = makeStat("cluster.upstream_rq_total");
+  const StatName tag_key = makeStat("cluster_name");
+  const StatName tag_val_a = makeStat("a");
+  const StatName tag_val_b = makeStat("b");
+  const StatName tag_val_c = makeStat("c");
+
+  CounterSharedPtr c1 = alloc_.makeCounter(makeStat("cluster.a.upstream_rq_total"), tag_extracted,
+                                           {{tag_key, tag_val_a}});
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+
+  CounterSharedPtr c2 = alloc_.makeCounter(makeStat("cluster.b.upstream_rq_total"), tag_extracted,
+                                           {{tag_key, tag_val_b}});
+  GaugeSharedPtr g = alloc_.makeGauge(makeStat("cluster.c.upstream_rq_total"), tag_extracted,
+                                      {{tag_key, tag_val_c}}, Gauge::ImportMode::Accumulate);
+  TextReadoutSharedPtr t = alloc_.makeTextReadout(makeStat("cluster.d.upstream_rq_total"),
+                                                  tag_extracted, {{tag_key, tag_val_a}});
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+
+  // All metrics sharing the interned tag-extracted name resolve to the exact same canonical bytes.
+  EXPECT_EQ(tag_extracted, c1->tagExtractedStatName());
+  EXPECT_EQ(c1->tagExtractedStatName().dataIncludingSize(),
+            c2->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ(c1->tagExtractedStatName().dataIncludingSize(),
+            g->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ(c1->tagExtractedStatName().dataIncludingSize(),
+            t->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ("cluster.upstream_rq_total", c1->tagExtractedName());
+  EXPECT_EQ("cluster.upstream_rq_total", g->tagExtractedName());
+  EXPECT_EQ("cluster.upstream_rq_total", t->tagExtractedName());
+
+  // Tags are still preserved in each metric's StatNameList.
+  ASSERT_EQ(1, c1->tags().size());
+  EXPECT_EQ("cluster_name", c1->tags()[0].name_);
+  EXPECT_EQ("a", c1->tags()[0].value_);
+  ASSERT_EQ(1, c2->tags().size());
+  EXPECT_EQ("b", c2->tags()[0].value_);
+
+  // Dropping some metrics keeps the interned slot alive for the remaining ones.
+  c1.reset();
+  g.reset();
+  t.reset();
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(tag_extracted, c2->tagExtractedStatName());
+  EXPECT_EQ("cluster.upstream_rq_total", c2->tagExtractedName());
+
+  // Dropping the last metric frees the slot and its symbol references.
+  c2.reset();
+  EXPECT_EQ(0, alloc_.internedTagExtractedNameCountForTest());
+
+  // A subsequent metric with a different tag-extracted name reuses the freed slot.
+  const StatName other_tag_extracted = makeStat("http.downstream_rq_total");
+  CounterSharedPtr c3 =
+      alloc_.makeCounter(makeStat("http.ingress.downstream_rq_total"), other_tag_extracted, {});
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(other_tag_extracted, c3->tagExtractedStatName());
+  EXPECT_EQ("http.downstream_rq_total", c3->tagExtractedName());
+  c3.reset();
+  EXPECT_EQ(0, alloc_.internedTagExtractedNameCountForTest());
+}
+
+TEST_F(AllocatorTest, TagExtractedNameSentinels) {
+  // Empty tag-extracted name does not consume an intern slot.
+  CounterSharedPtr empty_counter = alloc_.makeCounter(makeStat("empty.counter"), StatName(), {});
+  EXPECT_EQ(0, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_TRUE(empty_counter->tagExtractedStatName().empty());
+  EXPECT_EQ("", empty_counter->tagExtractedName());
+
+  // When tag_extracted_name == name, the metric reuses its own statName() without interning.
+  const StatName same_counter_name = makeStat("server.uptime");
+  const StatName same_gauge_name = makeStat("server.live");
+  const StatName same_text_name = makeStat("server.version");
+  const StatName tag_key = makeStat("env");
+  const StatName tag_val = makeStat("prod");
+
+  CounterSharedPtr same_counter =
+      alloc_.makeCounter(same_counter_name, same_counter_name, {{tag_key, tag_val}});
+  GaugeSharedPtr same_gauge =
+      alloc_.makeGauge(same_gauge_name, same_gauge_name, {}, Gauge::ImportMode::Accumulate);
+  TextReadoutSharedPtr same_text = alloc_.makeTextReadout(same_text_name, same_text_name, {});
+  EXPECT_EQ(0, alloc_.internedTagExtractedNameCountForTest());
+
+  EXPECT_EQ(same_counter->statName().dataIncludingSize(),
+            same_counter->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ("server.uptime", same_counter->tagExtractedName());
+  ASSERT_EQ(1, same_counter->tags().size());
+  EXPECT_EQ("env", same_counter->tags()[0].name_);
+  EXPECT_EQ("prod", same_counter->tags()[0].value_);
+
+  EXPECT_EQ(same_gauge->statName().dataIncludingSize(),
+            same_gauge->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ("server.live", same_gauge->tagExtractedName());
+
+  EXPECT_EQ(same_text->statName().dataIncludingSize(),
+            same_text->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ("server.version", same_text->tagExtractedName());
+}
+
+TEST_F(AllocatorTest, TagExtractedNameInterningDynamicAndLongNames) {
+  StatNameDynamicPool dynamic_pool(symbol_table_);
+  const StatName dynamic_tag_extracted = dynamic_pool.add("dynamic.tag.extracted");
+  CounterSharedPtr c1 = alloc_.makeCounter(makeStat("stat.1"), dynamic_tag_extracted, {});
+  CounterSharedPtr c2 = alloc_.makeCounter(makeStat("stat.2"), dynamic_tag_extracted, {});
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(c1->tagExtractedStatName().dataIncludingSize(),
+            c2->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ("dynamic.tag.extracted", c1->tagExtractedName());
+
+  // Multi-byte varint length prefix (> 127 bytes).
+  const std::string long_name(200, 'x');
+  const StatName long_tag_extracted = dynamic_pool.add(long_name);
+  CounterSharedPtr c3 = alloc_.makeCounter(makeStat("stat.3"), long_tag_extracted, {});
+  CounterSharedPtr c4 = alloc_.makeCounter(makeStat("stat.4"), long_tag_extracted, {});
+  EXPECT_EQ(2, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(c3->tagExtractedStatName().dataIncludingSize(),
+            c4->tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ(long_name, c3->tagExtractedName());
+  EXPECT_EQ(long_name, c4->tagExtractedName());
+}
+
+TEST_F(AllocatorTest, TagExtractedNameInterningOverflowAndReclamation) {
+  StatNameDynamicPool dynamic_pool(symbol_table_);
+  std::vector<CounterSharedPtr> counters;
+  counters.reserve(Allocator::MaxInternedTagExtractedNames);
+
+  for (uint32_t i = 0; i < Allocator::MaxInternedTagExtractedNames; ++i) {
+    const StatName full_name = dynamic_pool.add(absl::StrCat("full.", i));
+    const StatName tag_extracted = dynamic_pool.add(absl::StrCat("base.", i));
+    counters.push_back(alloc_.makeCounter(full_name, tag_extracted, {}));
+  }
+  EXPECT_EQ(Allocator::MaxInternedTagExtractedNames, alloc_.internedTagExtractedNameCountForTest());
+
+  // Spot-check entries across multiple chunks.
+  EXPECT_EQ("base.0", counters.front()->tagExtractedName());
+  EXPECT_EQ("base.256", counters[256]->tagExtractedName());
+  EXPECT_EQ(absl::StrCat("base.", Allocator::MaxInternedTagExtractedNames - 1),
+            counters.back()->tagExtractedName());
+
+  // Once the table is full, new tag-extracted names fall back to MetricImpl storage.
+  const StatName overflow_tag_extracted = makeStat("overflow.base");
+  const StatName tag_key = makeStat("k");
+  const StatName tag_val = makeStat("v");
+  CounterSharedPtr overflow1 =
+      alloc_.makeCounter(makeStat("overflow.1"), overflow_tag_extracted, {{tag_key, tag_val}});
+  CounterSharedPtr overflow2 =
+      alloc_.makeCounter(makeStat("overflow.2"), overflow_tag_extracted, {{tag_key, tag_val}});
+  EXPECT_EQ(Allocator::MaxInternedTagExtractedNames, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(overflow_tag_extracted, overflow1->tagExtractedStatName());
+  EXPECT_EQ(overflow_tag_extracted, overflow2->tagExtractedStatName());
+  EXPECT_EQ("overflow.base", overflow1->tagExtractedName());
+  EXPECT_NE(overflow1->tagExtractedStatName().dataIncludingSize(),
+            overflow2->tagExtractedStatName().dataIncludingSize());
+  ASSERT_EQ(1, overflow1->tags().size());
+  EXPECT_EQ("k", overflow1->tags()[0].name_);
+  EXPECT_EQ("v", overflow1->tags()[0].value_);
+
+  // Freeing an interned stat makes a slot available for subsequent stats.
+  counters[0].reset();
+  EXPECT_EQ(Allocator::MaxInternedTagExtractedNames - 1,
+            alloc_.internedTagExtractedNameCountForTest());
+
+  const StatName reclaimed_tag_extracted = makeStat("reclaimed.base");
+  CounterSharedPtr reclaimed1 =
+      alloc_.makeCounter(makeStat("reclaimed.1"), reclaimed_tag_extracted, {});
+  CounterSharedPtr reclaimed2 =
+      alloc_.makeCounter(makeStat("reclaimed.2"), reclaimed_tag_extracted, {});
+  EXPECT_EQ(Allocator::MaxInternedTagExtractedNames, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(reclaimed_tag_extracted, reclaimed1->tagExtractedStatName());
+  EXPECT_EQ(reclaimed1->tagExtractedStatName().dataIncludingSize(),
+            reclaimed2->tagExtractedStatName().dataIncludingSize());
+
+  overflow1.reset();
+  overflow2.reset();
+  reclaimed1.reset();
+  reclaimed2.reset();
+  counters.clear();
+  EXPECT_EQ(0, alloc_.internedTagExtractedNameCountForTest());
+}
+
+TEST_F(AllocatorTest, TagExtractedNameInterningMarkedForDeletion) {
+  are_stats_marked_for_deletion_ = true;
+  const StatName tag_extracted = makeStat("deleted.base");
+
+  CounterSharedPtr c = alloc_.makeCounter(makeStat("deleted.c"), tag_extracted, {});
+  GaugeSharedPtr g =
+      alloc_.makeGauge(makeStat("deleted.g"), tag_extracted, {}, Gauge::ImportMode::Accumulate);
+  TextReadoutSharedPtr t = alloc_.makeTextReadout(makeStat("deleted.t"), tag_extracted, {});
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+
+  Counter& c_ref = *c;
+  Gauge& g_ref = *g;
+  TextReadout& t_ref = *t;
+  alloc_.markCounterForDeletion(c);
+  alloc_.markGaugeForDeletion(g);
+  alloc_.markTextReadoutForDeletion(t);
+  c.reset();
+  g.reset();
+  t.reset();
+
+  // Deleted stats retained by Allocator still resolve their interned tag-extracted name cleanly
+  // until ~Allocator() releases them before destroying the intern table.
+  EXPECT_EQ(1, alloc_.internedTagExtractedNameCountForTest());
+  EXPECT_EQ(tag_extracted, c_ref.tagExtractedStatName());
+  EXPECT_EQ(c_ref.tagExtractedStatName().dataIncludingSize(),
+            g_ref.tagExtractedStatName().dataIncludingSize());
+  EXPECT_EQ(c_ref.tagExtractedStatName().dataIncludingSize(),
+            t_ref.tagExtractedStatName().dataIncludingSize());
+}
+
+TEST_F(AllocatorTest, TagExtractedNameInterningConcurrent) {
+  const uint32_t num_threads = 8;
+  const uint32_t num_bases = 16;
+  const uint32_t iters = 2000;
+
+  std::vector<StatName> bases;
+  bases.reserve(num_bases);
+  for (uint32_t b = 0; b < num_bases; ++b) {
+    bases.push_back(makeStat(absl::StrCat("concurrent.base.", b)));
+  }
+
+  std::vector<std::vector<StatName>> per_thread_names(num_threads);
+  for (uint32_t t = 0; t < num_threads; ++t) {
+    per_thread_names[t].reserve(num_bases);
+    for (uint32_t b = 0; b < num_bases; ++b) {
+      per_thread_names[t].push_back(makeStat(absl::StrCat("concurrent.t", t, ".b", b)));
+    }
+  }
+
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  std::vector<Thread::ThreadPtr> threads;
+  absl::Notification go;
+  for (uint32_t t = 0; t < num_threads; ++t) {
+    threads.push_back(thread_factory.createThread([&, t]() {
+      go.WaitForNotification();
+      for (uint32_t i = 0; i < iters; ++i) {
+        const uint32_t b = (i + t) % num_bases;
+        const StatName full_name = per_thread_names[t][b];
+        const StatName base = bases[b];
+        if (i % 3 == 0) {
+          CounterSharedPtr c = alloc_.makeCounter(full_name, base, {});
+          EXPECT_EQ(base, c->tagExtractedStatName());
+        } else if (i % 3 == 1) {
+          GaugeSharedPtr g = alloc_.makeGauge(full_name, base, {}, Gauge::ImportMode::Accumulate);
+          EXPECT_EQ(base, g->tagExtractedStatName());
+        } else {
+          TextReadoutSharedPtr tr = alloc_.makeTextReadout(full_name, base, {});
+          EXPECT_EQ(base, tr->tagExtractedStatName());
+        }
+      }
+    }));
+  }
+  go.Notify();
+  for (auto& thread : threads) {
+    thread->join();
+  }
+  EXPECT_EQ(0, alloc_.internedTagExtractedNameCountForTest());
+}
+
 } // namespace
 } // namespace Stats
 } // namespace Envoy

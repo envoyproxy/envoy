@@ -1,13 +1,19 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
 
+#include "source/common/common/non_copyable.h"
 #include "source/common/common/thread.h"
 #include "source/common/common/thread_synchronizer.h"
 #include "source/common/stats/metric_impl.h"
+#include "source/common/stats/symbol_table.h"
 
 #include "absl/container/flat_hash_set.h"
 
@@ -106,6 +112,17 @@ public:
   bool isMutexLockedForTest();
 
   /**
+   * @return the number of currently interned distinct tag-extracted stat names, exposed for
+   * testing purposes.
+   */
+  size_t internedTagExtractedNameCountForTest() const;
+
+  /**
+   * Maximum number of distinct tag-extracted stat names interned per Allocator.
+   */
+  static constexpr uint16_t MaxInternedTagExtractedNames = 8192;
+
+  /**
    * Mark rejected stats as deleted by moving them to a different vector, so they don't show up
    * when iterating over stats, but prevent crashes when trying to access references to them.
    * Note that allocating a stat with the same name after calling this will
@@ -142,9 +159,81 @@ private:
   StatPointerSet<Gauge> sinked_gauges_ ABSL_GUARDED_BY(mutex_);
   StatPointerSet<TextReadout> sinked_text_readouts_ ABSL_GUARDED_BY(mutex_);
 
+  // Bounded, reference-counted table of canonical tag-extracted StatNames.
+  //
+  // Many metrics typically share a small set of distinct tag-extracted names. Interning them lets
+  // StatsSharedImpl::tagExtractedStatName() resolve a 16-bit ID (stored in existing padding after
+  // flags_) through a cache-resident table without chasing each metric's StatNameList::storage_
+  // buffer, and avoids duplicating the tag-extracted name inside each metric's StatNameList.
+  //
+  // Mutations (intern/release) happen under Allocator::mutex_. Lookups by ID are lock-free:
+  // entries are stored in lazily allocated fixed-size chunks whose pointers are never invalidated,
+  // and a slot's storage remains live for as long as any metric holds a reference to its ID.
+  class TagExtractedNameInternTable : NonCopyable {
+  public:
+    static constexpr uint32_t ChunkShift = 8;
+    static constexpr uint32_t ChunkSize = 1u << ChunkShift;
+    static constexpr uint32_t MaxChunks = MaxInternedTagExtractedNames / ChunkSize;
+    static constexpr uint16_t SameAsStatName = 0xFFFD;
+    static constexpr uint16_t EmptyTagExtractedName = 0xFFFE;
+    static constexpr uint16_t NotInterned = 0xFFFF;
+    static_assert(MaxInternedTagExtractedNames == ChunkSize * MaxChunks);
+    static_assert(MaxInternedTagExtractedNames <= SameAsStatName);
+
+    TagExtractedNameInternTable();
+    ~TagExtractedNameInternTable();
+
+    uint16_t intern(StatName name, StatName tag_extracted_name, SymbolTable& symbol_table);
+    void release(uint16_t id, SymbolTable& symbol_table);
+    size_t size() const { return name_to_id_.size(); }
+
+    StatName get(uint16_t id) const {
+      ASSERT(id < MaxInternedTagExtractedNames);
+      const Chunk* chunk = chunks_[id >> ChunkShift].load(std::memory_order_acquire);
+      ASSERT(chunk != nullptr);
+      const uint8_t* bytes = chunk->entries[id & (ChunkSize - 1)].load(std::memory_order_acquire);
+      ASSERT(bytes != nullptr);
+      return StatName(bytes);
+    }
+
+  private:
+    struct Chunk {
+      Chunk();
+      std::array<std::atomic<const uint8_t*>, ChunkSize> entries;
+    };
+
+    struct Entry {
+      std::optional<StatNameStorage> storage;
+      uint32_t ref_count{0};
+    };
+
+    // Lock-free lookup table; chunk pointers are written once (on lazy allocation) and deleted
+    // only in ~TagExtractedNameInternTable().
+    std::array<std::atomic<Chunk*>, MaxChunks> chunks_;
+
+    // Metadata guarded externally by Allocator::mutex_.
+    std::vector<Entry> entries_;
+    std::vector<uint16_t> free_ids_;
+    StatNameHashMap<uint16_t> name_to_id_;
+  };
+
+  uint16_t internTagExtractedNameLockHeld(StatName name, StatName tag_extracted_name)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    return tag_extracted_names_.intern(name, tag_extracted_name, symbol_table_);
+  }
+
+  void releaseTagExtractedNameLockHeld(uint16_t id) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    tag_extracted_names_.release(id, symbol_table_);
+  }
+
+  StatName internedTagExtractedStatName(uint16_t id) const { return tag_extracted_names_.get(id); }
+
   // Predicates used to filter stats to be flushed.
   std::unique_ptr<SinkPredicates> sink_predicates_;
   SymbolTable& symbol_table_;
+
+  // Declared before deleted_*_ so it outlives stats released during Allocator destruction.
+  TagExtractedNameInternTable tag_extracted_names_;
 
   Thread::ThreadSynchronizer sync_;
 

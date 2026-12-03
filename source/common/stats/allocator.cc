@@ -24,6 +24,102 @@ namespace Stats {
 
 const char Allocator::DecrementToZeroSyncPoint[] = "decrement-zero";
 
+Allocator::TagExtractedNameInternTable::Chunk::Chunk() {
+  for (auto& entry : entries) {
+    entry.store(nullptr, std::memory_order_relaxed);
+  }
+}
+
+Allocator::TagExtractedNameInternTable::TagExtractedNameInternTable() {
+  for (auto& chunk : chunks_) {
+    chunk.store(nullptr, std::memory_order_relaxed);
+  }
+}
+
+Allocator::TagExtractedNameInternTable::~TagExtractedNameInternTable() {
+  ASSERT(name_to_id_.empty());
+  for (const auto& entry : entries_) {
+    ASSERT(entry.ref_count == 0);
+    ASSERT(!entry.storage.has_value());
+  }
+  for (auto& chunk : chunks_) {
+    delete chunk.load(std::memory_order_relaxed);
+  }
+}
+
+uint16_t Allocator::TagExtractedNameInternTable::intern(StatName name, StatName tag_extracted_name,
+                                                        SymbolTable& symbol_table) {
+  if (tag_extracted_name.empty()) {
+    return EmptyTagExtractedName;
+  }
+  if (tag_extracted_name == name) {
+    return SameAsStatName;
+  }
+
+  auto iter = name_to_id_.find(tag_extracted_name);
+  if (iter != name_to_id_.end()) {
+    const uint16_t id = iter->second;
+    ASSERT(entries_[id].ref_count > 0);
+    ++entries_[id].ref_count;
+    return id;
+  }
+
+  uint16_t id;
+  if (!free_ids_.empty()) {
+    id = free_ids_.back();
+    free_ids_.pop_back();
+  } else if (entries_.size() < MaxInternedTagExtractedNames) {
+    id = static_cast<uint16_t>(entries_.size());
+    entries_.emplace_back();
+  } else {
+    return NotInterned;
+  }
+
+  Entry& entry = entries_[id];
+  ASSERT(entry.ref_count == 0);
+  ASSERT(!entry.storage.has_value());
+  entry.storage.emplace(tag_extracted_name, symbol_table);
+  entry.ref_count = 1;
+
+  const uint8_t* bytes = entry.storage->bytes();
+  const uint32_t chunk_idx = id >> ChunkShift;
+  const uint32_t slot_idx = id & (ChunkSize - 1);
+  Chunk* chunk = chunks_[chunk_idx].load(std::memory_order_relaxed);
+  if (chunk == nullptr) {
+    chunk = new Chunk();
+    chunk->entries[slot_idx].store(bytes, std::memory_order_relaxed);
+    chunks_[chunk_idx].store(chunk, std::memory_order_release);
+  } else {
+    chunk->entries[slot_idx].store(bytes, std::memory_order_release);
+  }
+
+  auto inserted = name_to_id_.emplace(entry.storage->statName(), id);
+  ASSERT(inserted.second);
+  return id;
+}
+
+void Allocator::TagExtractedNameInternTable::release(uint16_t id, SymbolTable& symbol_table) {
+  if (id >= MaxInternedTagExtractedNames) {
+    return;
+  }
+  Entry& entry = entries_[id];
+  ASSERT(entry.ref_count > 0);
+  if (--entry.ref_count > 0) {
+    return;
+  }
+
+  const size_t erased = name_to_id_.erase(entry.storage->statName());
+  ASSERT(erased == 1);
+
+  Chunk* chunk = chunks_[id >> ChunkShift].load(std::memory_order_relaxed);
+  ASSERT(chunk != nullptr);
+  chunk->entries[id & (ChunkSize - 1)].store(nullptr, std::memory_order_relaxed);
+
+  entry.storage->free(symbol_table);
+  entry.storage.reset();
+  free_ids_.push_back(id);
+}
+
 Allocator::~Allocator() {
   ASSERT(counters_.empty());
   ASSERT(gauges_.empty());
@@ -71,9 +167,14 @@ void Allocator::debugPrint() {
 template <class BaseClass> class StatsSharedImpl : public MetricImpl<BaseClass> {
 public:
   StatsSharedImpl(StatName name, Allocator& alloc, StatName tag_extracted_name,
-                  StatNameTagSpan stat_name_tags)
-      : MetricImpl<BaseClass>(name, tag_extracted_name, stat_name_tags, alloc.symbolTable()),
-        alloc_(alloc) {}
+                  StatNameTagSpan stat_name_tags, uint16_t tag_extracted_name_id)
+      : MetricImpl<BaseClass>(name,
+                              tag_extracted_name_id ==
+                                      Allocator::TagExtractedNameInternTable::NotInterned
+                                  ? tag_extracted_name
+                                  : StatName(),
+                              stat_name_tags, alloc.symbolTable()),
+        alloc_(alloc), tag_extracted_name_id_(tag_extracted_name_id) {}
 
   ~StatsSharedImpl() override {
     // MetricImpl must be explicitly cleared() before destruction, otherwise it
@@ -85,6 +186,18 @@ public:
 
   // Metric
   SymbolTable& symbolTable() final { return alloc_.symbolTable(); }
+  StatName tagExtractedStatName() const override {
+    if (tag_extracted_name_id_ < Allocator::MaxInternedTagExtractedNames) {
+      return alloc_.internedTagExtractedStatName(tag_extracted_name_id_);
+    }
+    if (tag_extracted_name_id_ == Allocator::TagExtractedNameInternTable::SameAsStatName) {
+      return MetricImpl<BaseClass>::statName();
+    }
+    if (tag_extracted_name_id_ == Allocator::TagExtractedNameInternTable::EmptyTagExtractedName) {
+      return StatName();
+    }
+    return MetricImpl<BaseClass>::tagExtractedStatName();
+  }
   bool used() const override { return flags_ & Metric::Flags::Used; }
   void markUnused() override { flags_ &= ~Metric::Flags::Used; }
   bool hidden() const override { return flags_ & Metric::Flags::Hidden; }
@@ -105,6 +218,7 @@ public:
     if (--ref_count_ == 0) {
       alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
       removeFromSetLockHeld();
+      alloc_.releaseTagExtractedNameLockHeld(tag_extracted_name_id_);
       return true;
     }
     return false;
@@ -134,13 +248,21 @@ protected:
   std::atomic<uint32_t> ref_count_{0};
 
   std::atomic<uint16_t> flags_{0};
+
+  // Index into Allocator::tag_extracted_names_, or one of its sentinel values.
+  // Stored in the 2-byte padding after flags_ so StatsSharedImpl does not grow.
+  const uint16_t tag_extracted_name_id_;
 };
+
+static_assert(sizeof(StatsSharedImpl<Counter>) ==
+              sizeof(MetricImpl<Counter>) + sizeof(Allocator*) + sizeof(std::atomic<uint32_t>) +
+                  sizeof(std::atomic<uint16_t>) + sizeof(uint16_t));
 
 class CounterImpl : public StatsSharedImpl<Counter> {
 public:
   CounterImpl(StatName name, Allocator& alloc, StatName tag_extracted_name,
-              StatNameTagSpan stat_name_tags)
-      : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
+              StatNameTagSpan stat_name_tags, uint16_t tag_extracted_name_id)
+      : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags, tag_extracted_name_id) {}
 
   void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
     const size_t count = alloc_.counters_.erase(statName());
@@ -169,8 +291,8 @@ private:
 class GaugeImpl : public StatsSharedImpl<Gauge> {
 public:
   GaugeImpl(StatName name, Allocator& alloc, StatName tag_extracted_name,
-            StatNameTagSpan stat_name_tags, ImportMode import_mode)
-      : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {
+            StatNameTagSpan stat_name_tags, ImportMode import_mode, uint16_t tag_extracted_name_id)
+      : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags, tag_extracted_name_id) {
     switch (import_mode) {
     case ImportMode::Accumulate:
       flags_ |= Flags::LogicAccumulate;
@@ -270,8 +392,8 @@ private:
 class TextReadoutImpl : public StatsSharedImpl<TextReadout> {
 public:
   TextReadoutImpl(StatName name, Allocator& alloc, StatName tag_extracted_name,
-                  StatNameTagSpan stat_name_tags)
-      : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
+                  StatNameTagSpan stat_name_tags, uint16_t tag_extracted_name_id)
+      : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags, tag_extracted_name_id) {}
 
   void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
     const size_t count = alloc_.text_readouts_.erase(statName());
@@ -342,8 +464,9 @@ GaugeSharedPtr Allocator::makeGauge(StatName name, StatName tag_extracted_name,
   if (iter != gauges_.end()) {
     return {*iter};
   }
-  auto gauge =
-      GaugeSharedPtr(new GaugeImpl(name, *this, tag_extracted_name, stat_name_tags, import_mode));
+  const uint16_t tag_extracted_name_id = internTagExtractedNameLockHeld(name, tag_extracted_name);
+  auto gauge = GaugeSharedPtr(new GaugeImpl(name, *this, tag_extracted_name, stat_name_tags,
+                                            import_mode, tag_extracted_name_id));
   gauges_.insert(gauge.get());
   // Add gauge to sinked_gauges_ if it matches the sink predicate.
   if (sink_predicates_ != nullptr && sink_predicates_->includeGauge(*gauge)) {
@@ -362,8 +485,9 @@ TextReadoutSharedPtr Allocator::makeTextReadout(StatName name, StatName tag_extr
   if (iter != text_readouts_.end()) {
     return {*iter};
   }
-  auto text_readout =
-      TextReadoutSharedPtr(new TextReadoutImpl(name, *this, tag_extracted_name, stat_name_tags));
+  const uint16_t tag_extracted_name_id = internTagExtractedNameLockHeld(name, tag_extracted_name);
+  auto text_readout = TextReadoutSharedPtr(
+      new TextReadoutImpl(name, *this, tag_extracted_name, stat_name_tags, tag_extracted_name_id));
   text_readouts_.insert(text_readout.get());
   // Add text_readout to sinked_text_readouts_ if it matches the sink predicate.
   if (sink_predicates_ != nullptr && sink_predicates_->includeTextReadout(*text_readout)) {
@@ -381,9 +505,20 @@ bool Allocator::isMutexLockedForTest() {
   return !locked;
 }
 
+size_t Allocator::internedTagExtractedNameCountForTest() const {
+  Thread::LockGuard lock(mutex_);
+  return tag_extracted_names_.size();
+}
+
 Counter* Allocator::makeCounterInternal(StatName name, StatName tag_extracted_name,
                                         StatNameTagSpan stat_name_tags) {
-  return new CounterImpl(name, *this, tag_extracted_name, stat_name_tags);
+  // Always invoked from makeCounter() while mutex_ is held (including via test overrides such as
+  // NotifyingAllocator::makeCounterInternal).
+  const uint16_t tag_extracted_name_id = [this, name,
+                                          tag_extracted_name]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    return internTagExtractedNameLockHeld(name, tag_extracted_name);
+  }();
+  return new CounterImpl(name, *this, tag_extracted_name, stat_name_tags, tag_extracted_name_id);
 }
 
 void Allocator::forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const {
