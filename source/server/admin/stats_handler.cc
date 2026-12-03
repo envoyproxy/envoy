@@ -190,7 +190,7 @@ void StatsHandler::prometheusRender(Stats::Store& stats,
                                        : std::vector<Stats::TextReadoutSharedPtr>();
   PrometheusStatsFormatter::statsAsPrometheus(
       stats.counters(), stats.gauges(), stats.histograms(), text_readouts_vec, cluster_manager,
-      request_headers, response_headers, response, params, custom_namespaces);
+      request_headers, response_headers, response, params, custom_namespaces, stats.fixedTags());
 }
 
 Http::Code StatsHandler::handlerContention(Http::ResponseHeaderMap& response_headers,

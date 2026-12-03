@@ -519,6 +519,7 @@ envoy_cc_test(
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:allocator_lib",
         "//source/common/stats:symbol_table_lib",
+        "//source/common/stats:tag_producer_lib",
         "//source/common/stats:thread_local_store_lib",
         "//source/common/tls:server_context_config_lib",
         "//source/common/version:version_lib",
