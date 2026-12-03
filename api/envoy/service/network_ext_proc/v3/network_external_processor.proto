@@ -148,7 +148,7 @@ message ProcessingRequest {
 
   // Flow control initialization
   //
-  // Mmust be set in the initial message on the stream.
+  // Must be set in the initial message on the stream.
   // Not used in subsequent messages.
   //
   // [#not-implemented-hide:]
