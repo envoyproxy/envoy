@@ -177,6 +177,32 @@ TEST_F(RedisCallNullVmTest, OutstandingConnectedCallDestroyedByContextTeardownCl
   plugin_handle_.reset(); // Runs ~Context() on root_context_ synchronously: forces Failure now.
 }
 
+// Every test above delivers its result to root_context_, whose guest-side type
+// (RedisCallNullPluginRootContext, test_data/test_redis_call_cpp.cc) overrides
+// onRedisCallResult(). Production stream contexts (http/network filters) are non-root;
+// test_redis_call_cpp.cc registers the generic EnvoyContext as their context factory, which does
+// not override onRedisCallResult(), so delivery to one falls through to EnvoyContextBase's empty
+// default (ext/envoy_proxy_wasm_api.h). This test creates such a stream context to exercise that
+// default handler, and wasm_vm.cc's non-root dispatch branch that reaches it.
+TEST_F(RedisCallNullVmTest, ResultDeliveredToNonRootContextUsesDefaultNoOpHandler) {
+  auto stream_context =
+      std::make_unique<TestContext>(wasm_->wasm().get(), root_context_->id(), plugin_handle_);
+  stream_context->onCreate(); // Registers the guest-side EnvoyContext under this context id.
+
+  proxy_wasm::current_context_ = stream_context.get();
+  std::string result_buffer;
+  auto* upstream_callbacks = startCallAndConnect(kCluster, {"PING"}, &result_buffer);
+  ASSERT_NE(upstream_callbacks, nullptr);
+
+  // No log_ expectation: EnvoyContextBase::onRedisCallResult()'s default body is empty, so the
+  // module never logs anything for this delivery.
+  auto reply = simpleStringReply("PONG");
+  upstream_callbacks->onUpstreamData(reply, false);
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  proxy_wasm::current_context_ = root_context_;
+}
+
 // Unlike RedisCallNullVmTest above, which calls redis_call via a direct
 // proxy_wasm::getForeignFunction() lookup, this fixture drives the plugin's own onConfigure()
 // (test_data/test_redis_call_cpp.cc) to invoke proxy_call_foreign_function itself, exercising the
