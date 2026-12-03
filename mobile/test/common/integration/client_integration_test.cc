@@ -721,6 +721,7 @@ TEST_P(ClientIntegrationTest, Http3LargeResponseWithRecvMmsg) {
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
 
   builder_.setQuicClientPreferGro(false);
+  builder_.addRuntimeGuard("disallow_quic_client_udp_mmsg", false);
 
   initialize();
   std::string data(1024 * 64, 'a');
@@ -758,6 +759,7 @@ TEST_P(ClientIntegrationTest, Http3LargeResponseWithGroRecvMmsg) {
   const bool supports_mmsg = sys_calls.supportsMmsg();
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
 
+  builder_.addRuntimeGuard("disallow_quic_client_udp_mmsg", false);
   builder_.addRuntimeGuard("udp_gro_with_recvmmsg", true);
 
   initialize();

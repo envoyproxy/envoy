@@ -902,8 +902,6 @@ public:
 
   void SetUp() override {
     EXPECT_CALL(os_sys_calls_, supportsUdpGro()).WillRepeatedly(Return(false));
-    scoped_runtime_.mergeValues(
-        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "true"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
 
@@ -912,7 +910,6 @@ protected:
   const bool is_udp_gro_supported_on_platform_;
 
 private:
-  TestScopedRuntime scoped_runtime_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_;
 };
 
@@ -922,7 +919,7 @@ INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionDisallowMmsgTests,
                                           testing::Bool()));
 
 // Ensures that the Network::Utility::readFromSocket function uses `recvmsg` for client QUIC
-// connections when GRO is not supported and `disallow_quic_client_udp_mmsg` is enabled.
+// connections when GRO is not supported.
 TEST_P(EnvoyQuicClientSessionDisallowMmsgTest, UsesRecvMsgWhenNoGro) {
   // Have to connect the QUIC session, so that the socket is set up so we can do I/O on it.
   envoy_quic_session_->connect();
@@ -965,6 +962,9 @@ class EnvoyQuicClientSessionAllowMmsgTest : public EnvoyQuicClientSessionTest {
 public:
   void SetUp() override {
     EXPECT_CALL(os_sys_calls_, supportsUdpGro()).WillRepeatedly(Return(false));
+
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "false"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
 
@@ -972,6 +972,7 @@ protected:
   NiceMock<MockOsSysCallsImpl> os_sys_calls_;
 
 private:
+  TestScopedRuntime scoped_runtime_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_{&os_sys_calls_};
 };
 
@@ -992,7 +993,7 @@ TEST_P(EnvoyQuicClientSessionAllowMmsgTest, UsesRecvMmsgWhenNoGroAndMmsgAllowed)
   slice.mem_ = write_data.data();
   slice.len_ = write_data.length();
 
-  // Make sure recvmmsg is used by default when GRO isn't supported.
+  // Make sure recvmmsg is used when GRO isn't supported.
   EXPECT_CALL(os_sys_calls_, supportsUdpGro()).WillRepeatedly(Return(false));
   EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _)).Times(0);
   EXPECT_CALL(os_sys_calls_, recvmmsg(_, _, _, _, _))
@@ -1013,8 +1014,13 @@ class EnvoyQuicClientSessionDisableGroTest : public EnvoyQuicClientSessionTest {
 public:
   void SetUp() override {
     prefer_gro_ = false;
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "false"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
+
+private:
+  TestScopedRuntime scoped_runtime_;
 };
 
 INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionDisableGroTests,
@@ -1120,6 +1126,8 @@ public:
 
   void SetUp() override {
     prefer_gro_ = false;
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "false"}});
     EXPECT_CALL(os_sys_calls_, supportsUdpGro())
         .WillRepeatedly(Return(is_udp_gro_supported_on_platform_));
     EXPECT_CALL(os_sys_calls_, supportsMmsg()).WillRepeatedly(Return(false));
@@ -1131,6 +1139,7 @@ protected:
   const bool is_udp_gro_supported_on_platform_;
 
 private:
+  TestScopedRuntime scoped_runtime_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector_;
 };
 
@@ -1174,7 +1183,9 @@ TEST_P(EnvoyQuicClientSessionDisableGroNoMmsgTest, UsesRecvMsgWhenGroDisabledAnd
 class EnvoyQuicClientSessionGroWithRecvMmsgTest : public EnvoyQuicClientSessionTest {
 public:
   void SetUp() override {
-    scoped_runtime_.mergeValues({{"envoy.reloadable_features.udp_gro_with_recvmmsg", "true"}});
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.disallow_quic_client_udp_mmsg", "false"},
+         {"envoy.reloadable_features.udp_gro_with_recvmmsg", "true"}});
     EnvoyQuicClientSessionTest::SetUp();
   }
 

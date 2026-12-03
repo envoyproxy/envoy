@@ -2586,9 +2586,12 @@ TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesConfiguredSniWithRuntimeGuard
 
 // Verifies that QUIC client connections (both downstream client and Envoy's upstream HTTP/3
 // client) leave `UDP_GRO` unset and use `recvmmsg()` end-to-end when
-// `QuicProtocolOptions.client_udp_socket_config.prefer_gro` is set to false.
+// `QuicProtocolOptions.client_udp_socket_config.prefer_gro` is set to false and `recvmmsg()` is
+// allowed.
 TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWhenPreferGroDisabled) {
   setUpstreamProtocol(Http::CodecType::HTTP3);
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.disallow_quic_client_udp_mmsg",
+                                    "false");
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     ConfigHelper::HttpProtocolOptions protocol_options;
     protocol_options.mutable_explicit_http_config()
@@ -2646,9 +2649,12 @@ TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWhenPreferGroDisabled) {
 }
 
 // Verifies that QUIC client connections use `recvmmsg()` combined with `UDP_GRO` end-to-end when
-// `prefer_gro` is true (default) and `envoy.reloadable_features.udp_gro_with_recvmmsg` is enabled.
+// `prefer_gro` is true (default), `recvmmsg()` is allowed, and
+// `envoy.reloadable_features.udp_gro_with_recvmmsg` is enabled.
 TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWithGroWhenGuardEnabled) {
   setUpstreamProtocol(Http::CodecType::HTTP3);
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.disallow_quic_client_udp_mmsg",
+                                    "false");
   config_helper_.addRuntimeOverride("envoy.reloadable_features.udp_gro_with_recvmmsg", "true");
   initialize();
 
