@@ -1201,7 +1201,12 @@ void FcdsSharedFilterChainManager::unsubscribe(const std::string& filter_chain_n
     SubscriptionState& state = *iter->second;
     state.handles_.erase(&handle);
     if (state.handles_.empty()) {
+      const bool had_active_filter_chain = state.api_->filterChain() != nullptr;
+      committed_filter_chain_names_.erase(filter_chain_name);
       subscriptions_.erase(iter);
+      if (had_active_filter_chain) {
+        scheduleTlsUpdate();
+      }
     }
   }
 }
@@ -1340,6 +1345,9 @@ void FcdsSharedFilterChainManager::onFilterChainRemoved(
 }
 
 void FcdsSharedFilterChainManager::scheduleTlsUpdate() {
+  if (server_context_.threadLocal().isShutdown()) {
+    return;
+  }
   // Skip rearming when a publish is already queued for this iteration.
   if (!tls_update_cb_->enabled()) {
     // Pause filter chain discovery until the coalesced publish is posted to workers.
