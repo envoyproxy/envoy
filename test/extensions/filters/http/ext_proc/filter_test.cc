@@ -7980,6 +7980,94 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestHeadersWith
   filter_->onDestroy();
 }
 
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterBufferedRequestBody) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Buffering the request body and sending it to ext_proc keeps push-back disabled while the
+  // BufferedBodyCallback is in flight.
+  Buffer::OwnedImpl buffered_body;
+  setUpDecodingBuffering(buffered_body);
+  Buffer::OwnedImpl body("request-body");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(body, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once the buffered request body response arrives, callback state returns to Idle with
+  // completeBodyAvailable() == true, enabling downstream push-back.
+  auto response = std::make_unique<ProcessingResponse>();
+  response->mutable_request_body();
+  stream_callbacks_->onReceiveMessage(std::move(response));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledForBodylessRequestWithSkipHeaders) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // Bodyless request (end_stream = true) with request_header_mode: SKIP sends no request-path
+  // message; decoding state is complete and Idle, so push-back is enabled immediately.
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestDataWithoutTrailers) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "NONE"
+    request_trailer_mode: "SEND"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Headers response arrives before end_stream; trailers may still follow so push-back stays off.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Request completes with end_stream = true and no trailers; decoding state is complete and Idle,
+  // so push-back is enabled.
+  Buffer::OwnedImpl body("request-body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
 } // namespace
 
 } // namespace ExternalProcessing

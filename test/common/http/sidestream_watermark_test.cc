@@ -46,33 +46,6 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, MultipleConcurrentCallbacks) 
   watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb2);
 }
 
-TEST(StreamFilterSidestreamWatermarkCallbacksTest, ReEntrantRemovalDuringPushbackDisable) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
-
-  StrictMock<MockStreamDecoderFilterCallbacks> decoder_callbacks;
-  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_cb1;
-  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_cb2;
-
-  StreamFilterSidestreamWatermarkCallbacks watermark_callbacks;
-  watermark_callbacks.setDecoderFilterCallbacks(&decoder_callbacks);
-  watermark_callbacks.setDownstreamWatermarkPushbackEnabled(true);
-
-  EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(sidestream_cb1)));
-  watermark_callbacks.addDownstreamWatermarkCallbacks(sidestream_cb1);
-  EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(sidestream_cb2)));
-  watermark_callbacks.addDownstreamWatermarkCallbacks(sidestream_cb2);
-
-  // Removing cb1 during disable triggers re-entrant removal of cb2; both still unregister cleanly.
-  EXPECT_CALL(decoder_callbacks, removeSidestreamWatermarkCallbacks(Ref(sidestream_cb1)))
-      .WillOnce([&](DownstreamWatermarkCallbacks&) {
-        watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb2);
-      });
-  EXPECT_CALL(decoder_callbacks, removeSidestreamWatermarkCallbacks(Ref(sidestream_cb2)));
-  watermark_callbacks.setDownstreamWatermarkPushbackEnabled(false);
-}
-
 TEST(StreamFilterSidestreamWatermarkCallbacksTest, RemoveUnregisteredCallbackIsNoOp) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(

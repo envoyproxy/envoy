@@ -79,9 +79,7 @@ public:
       return;
     }
     downstream_pushback_enabled_ = enabled;
-    // Snapshot to tolerate re-entrant removeDownstreamWatermarkCallbacks() during unwind.
-    auto callbacks_snapshot = downstream_watermark_callbacks_;
-    for (auto* callbacks : callbacks_snapshot) {
+    for (auto* callbacks : downstream_watermark_callbacks_) {
       if (downstream_pushback_enabled_) {
         decode_callback_->addSidestreamWatermarkCallbacks(*callbacks);
       } else {

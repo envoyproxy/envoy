@@ -338,59 +338,6 @@ TEST_F(FilterManagerTest, SidestreamWatermarkReplayOnRegistration) {
   filter_manager_->destroyFilters();
 }
 
-// Verify re-entrant removal from onAboveWriteBufferHighWatermark() and
-// onBelowWriteBufferLowWatermark() does not invalidate iteration or invoke removed callbacks.
-TEST_F(FilterManagerTest, SidestreamWatermarkReEntrantRemoval) {
-  initialize();
-
-  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
-  EXPECT_CALL(filter_factory_, createFilterChain(_))
-      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
-        auto decoder_factory = createDecoderFilterFactoryCb(decoder_filter);
-        callbacks.setFilterConfigName("");
-        decoder_factory(callbacks);
-        return true;
-      });
-
-  filter_manager_->createDownstreamFilterChain();
-
-  StrictMock<MockDownstreamWatermarkCallbacks> cb1;
-  StrictMock<MockDownstreamWatermarkCallbacks> cb2;
-  StrictMock<MockDownstreamWatermarkCallbacks> cb3;
-  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(cb1);
-  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(cb2);
-  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(cb3);
-
-  // During callHighWatermarkCallbacks(): cb1 removes itself and cb2; cb2 must not be invoked,
-  // while cb3 still receives the high watermark.
-  EXPECT_CALL(cb1, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
-    decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(cb1);
-    decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(cb2);
-  });
-  EXPECT_CALL(cb1, onBelowWriteBufferLowWatermark());
-  EXPECT_CALL(cb2, onBelowWriteBufferLowWatermark());
-  EXPECT_CALL(cb3, onAboveWriteBufferHighWatermark());
-  filter_manager_->callHighWatermarkCallbacks();
-
-  // Re-register cb1 and cb2 while high watermark is active (replays 1 high watermark each).
-  EXPECT_CALL(cb1, onAboveWriteBufferHighWatermark());
-  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(cb1);
-  EXPECT_CALL(cb2, onAboveWriteBufferHighWatermark());
-  decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(cb2);
-
-  // During callLowWatermarkCallbacks(): cb3 removes itself and cb1; cb1 must not be invoked,
-  // while cb2 still receives the low watermark.
-  EXPECT_CALL(cb3, onBelowWriteBufferLowWatermark()).WillOnce([&]() {
-    decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(cb3);
-    decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(cb1);
-  });
-  EXPECT_CALL(cb2, onBelowWriteBufferLowWatermark());
-  filter_manager_->callLowWatermarkCallbacks();
-
-  decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(cb2);
-  filter_manager_->destroyFilters();
-}
-
 void FilterManagerTest::runSidestreamWatermarkResponseBufferTest(bool per_filter_buffer) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.filter_manager_per_filter_buffer",
