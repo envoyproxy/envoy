@@ -213,7 +213,9 @@ void FilterStateImpl::setIndexedDataGeneric(FilterStateIndex index, std::shared_
                                             FilterState::LifeSpan life_span,
                                             StreamSharingMayImpactPooling stream_sharing) {
   const size_t idx = static_cast<size_t>(index);
-  ASSERT(idx < FilterStateIndexCount);
+  if (idx >= FilterStateIndexCount) {
+    return;
+  }
   const bool is_canonical = data != nullptr;
   storeIndexedData(index, std::move(data), is_canonical, life_span, stream_sharing);
 }

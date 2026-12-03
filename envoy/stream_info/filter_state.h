@@ -108,8 +108,9 @@ constexpr size_t FilterStateIndexCount = 0
 
 /**
  * Maps each FilterStateIndex to its canonical FilterState::Object subclass.
- * Any bound type must inherit non-virtually from FilterState::Object so that indexed lookups
- * can safely downcast via static_cast once write-time type invariants are enforced.
+ * Any bound type must inherit non-virtually from FilterState::Object so that slots written via
+ * compile-time setIndexedData<Index>() and marked canonical can safely downcast via static_cast,
+ * while unmarked slots fall back to dynamic_cast.
  */
 template <FilterStateIndex Index> struct FilterStateIndexTraits;
 #define GENERATE_INDEX_TRAITS(enum_val, string_val, obj_type)                                      \
@@ -410,10 +411,16 @@ public:
 
   /**
    * Returns the stored Object* at index and sets is_canonical to true only if the slot was written
-   * via compile-time setIndexedData<Index>() (guaranteeing the returned pointer points directly to
-   * IndexedFilterStateType<index>'s own FilterState::Object base subobject).
-   * Defaults to setting is_canonical = false and delegating to getIndexedData*Generic(index) so
-   * external subclasses and mocks safely fall back to dynamic_cast without needing to override.
+   * via compile-time setIndexedData<Index>(). Setting is_canonical = true promises that the
+   * returned non-null Object* points directly to IndexedFilterStateType<index>'s own
+   * FilterState::Object base subobject; getIndexedDataReadOnly<Index>() and
+   * getIndexedDataMutable<Index>() rely on this promise to perform an unchecked static_cast in
+   * release builds.
+   *
+   * Subclasses should override both getIndexedDataReadOnlyCanonical() and
+   * getIndexedDataMutableCanonical(), or neither. Both default to setting is_canonical = false and
+   * delegating to getIndexedData*Generic(index) so external subclasses and mocks safely fall back
+   * to dynamic_cast without needing to override.
    */
   virtual const Object* getIndexedDataReadOnlyCanonical(FilterStateIndex index,
                                                         bool& is_canonical) const {

@@ -1,4 +1,5 @@
 #include <functional>
+#include <string>
 #include <type_traits>
 
 #include "envoy/common/exception.h"
@@ -124,7 +125,7 @@ static_assert(
 static_assert(!CanSetIndexedData<FilterStateIndex::OriginalConnectPort, FilterState::Object>);
 static_assert(!CanSetIndexedData<FilterStateIndex::OriginalConnectPort, SimpleType>);
 
-template <FilterStateIndex Index> void expectMismatchedStringWriteRejected(FilterState& state) {
+template <FilterStateIndex Index> void expectMismatchedStringWriteUnmarked(FilterState& state) {
   const std::string name = std::string(FilterState::indexToName(Index));
   state.setData(name, std::make_shared<SimpleType>(91), FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(state.hasIndexedData(Index));
@@ -893,14 +894,15 @@ TEST_F(FilterStateImplTest, IndexedFilterStateMismatchedStringWriteSafety) {
                         FilterState::indexToName(FilterStateIndex::UpstreamSubjectAltNames))
                     ->access());
 
-  // Verify runtime mismatched-type string writes are kept out of indexed storage for every index.
+  // Verify runtime mismatched-type string writes are stored unmarked and return nullptr from typed
+  // getters for every index.
   resetFilterState();
-  expectMismatchedStringWriteRejected<FilterStateIndex::LocalReplyOwner>(filterState());
-  expectMismatchedStringWriteRejected<FilterStateIndex::UpstreamServerName>(filterState());
-  expectMismatchedStringWriteRejected<FilterStateIndex::UpstreamSocketOptions>(filterState());
-  expectMismatchedStringWriteRejected<FilterStateIndex::UpstreamSubjectAltNames>(filterState());
-  expectMismatchedStringWriteRejected<FilterStateIndex::NetworkNamespace>(filterState());
-  expectMismatchedStringWriteRejected<FilterStateIndex::OriginalConnectPort>(filterState());
+  expectMismatchedStringWriteUnmarked<FilterStateIndex::LocalReplyOwner>(filterState());
+  expectMismatchedStringWriteUnmarked<FilterStateIndex::UpstreamServerName>(filterState());
+  expectMismatchedStringWriteUnmarked<FilterStateIndex::UpstreamSocketOptions>(filterState());
+  expectMismatchedStringWriteUnmarked<FilterStateIndex::UpstreamSubjectAltNames>(filterState());
+  expectMismatchedStringWriteUnmarked<FilterStateIndex::NetworkNamespace>(filterState());
+  expectMismatchedStringWriteUnmarked<FilterStateIndex::OriginalConnectPort>(filterState());
 }
 
 TEST_F(FilterStateImplTest, TypedIndexedFilterStateParentPropagation) {
@@ -911,8 +913,47 @@ TEST_F(FilterStateImplTest, TypedIndexedFilterStateParentPropagation) {
   auto child_state =
       std::make_shared<FilterStateImpl>(parent_state, FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(child_state->hasIndexedData(FilterStateIndex::OriginalConnectPort));
+  EXPECT_TRUE(isCanonicalReadOnly(*child_state, FilterStateIndex::OriginalConnectPort));
+  EXPECT_TRUE(isCanonicalMutable(*child_state, FilterStateIndex::OriginalConnectPort));
   EXPECT_EQ(200u,
             child_state->getIndexedDataReadOnly<FilterStateIndex::OriginalConnectPort>()->value());
+
+  // Typed write promoted from a shorter-lifespan child to a longer-lifespan parent must stay
+  // canonical when read back through the child (both with lazy and pre-existing parents).
+  FilterStateImpl lazy_child(FilterState::LifeSpan::FilterChain);
+  lazy_child.setIndexedData<FilterStateIndex::UpstreamServerName>(
+      std::make_shared<Network::UpstreamServerName>("promoted.example.com"),
+      FilterState::LifeSpan::Connection);
+  EXPECT_TRUE(isCanonicalReadOnly(lazy_child, FilterStateIndex::UpstreamServerName));
+  EXPECT_TRUE(isCanonicalMutable(lazy_child, FilterStateIndex::UpstreamServerName));
+  ASSERT_NE(nullptr, lazy_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
+  EXPECT_EQ("promoted.example.com",
+            lazy_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>()->value());
+
+  auto explicit_parent = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Connection);
+  FilterStateImpl explicit_child(explicit_parent, FilterState::LifeSpan::FilterChain);
+  explicit_child.setIndexedData<FilterStateIndex::UpstreamServerName>(
+      std::make_shared<Network::UpstreamServerName>("explicit-parent.example.com"),
+      FilterState::LifeSpan::Connection);
+  EXPECT_TRUE(isCanonicalReadOnly(explicit_child, FilterStateIndex::UpstreamServerName));
+  EXPECT_TRUE(isCanonicalMutable(explicit_child, FilterStateIndex::UpstreamServerName));
+  EXPECT_TRUE(isCanonicalReadOnly(*explicit_parent, FilterStateIndex::UpstreamServerName));
+  ASSERT_NE(nullptr, explicit_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>());
+  EXPECT_EQ("explicit-parent.example.com",
+            explicit_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>()->value());
+
+  // Contrast with a by-name write promoted to a parent: it must remain unmarked.
+  explicit_child.setData(Network::UpstreamSubjectAltNames::key(),
+                         std::make_shared<Network::UpstreamSubjectAltNames>(
+                             std::vector<std::string>{"san.example.com"}),
+                         FilterState::LifeSpan::Connection);
+  EXPECT_FALSE(isCanonicalReadOnly(explicit_child, FilterStateIndex::UpstreamSubjectAltNames));
+  EXPECT_FALSE(isCanonicalMutable(explicit_child, FilterStateIndex::UpstreamSubjectAltNames));
+  ASSERT_NE(nullptr,
+            explicit_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamSubjectAltNames>());
+  EXPECT_EQ(
+      std::vector<std::string>{"san.example.com"},
+      explicit_child.getIndexedDataReadOnly<FilterStateIndex::UpstreamSubjectAltNames>()->value());
 
   // Test parent propagation of typed indexed data (Mutable/Shared).
   auto parent_shared = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Connection);
@@ -1207,6 +1248,70 @@ TEST_F(FilterStateImplTest, IndexedFilterStateReentrantDestructorOverwrite) {
   EXPECT_EQ("from-destructor.example.com",
             filterState().getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>()->value());
   EXPECT_EQ(1u, filterState().objectsSharedWithUpstreamConnection()->size());
+
+  // 3. Unindexed setData() overwrite must also stay safe when the previous object's destructor
+  // re-enters setData(), inserts enough keys to trigger map reallocation, and writes back to the
+  // same key.
+  class ReentrantSimpleType : public SimpleType {
+  public:
+    ReentrantSimpleType(int value, FilterState& state, std::function<void(FilterState&)> on_destroy)
+        : SimpleType(value), state_(state), on_destroy_(std::move(on_destroy)) {}
+    ~ReentrantSimpleType() override {
+      if (on_destroy_) {
+        on_destroy_(state_);
+      }
+    }
+
+  private:
+    FilterState& state_;
+    std::function<void(FilterState&)> on_destroy_;
+  };
+
+  resetFilterState();
+  bool unindexed_observed_in_destructor = false;
+  filterState().setData(
+      "unindexed_reentrant_key",
+      std::make_shared<ReentrantSimpleType>(
+          1, filterState(),
+          [&unindexed_observed_in_destructor](FilterState& state) {
+            unindexed_observed_in_destructor = true;
+            ASSERT_NE(nullptr, state.getDataReadOnly<SimpleType>("unindexed_reentrant_key"));
+            EXPECT_EQ(2, state.getDataReadOnly<SimpleType>("unindexed_reentrant_key")->access());
+            // Insert additional keys to force flat_hash_map growth/reallocation, then overwrite
+            // the original key; the outer setData() must not clobber or dereference stale storage.
+            for (int i = 0; i < 64; ++i) {
+              state.setData("rehash_trigger_" + std::to_string(i), std::make_shared<SimpleType>(i),
+                            FilterState::LifeSpan::FilterChain);
+            }
+            state.setData("unindexed_reentrant_key", std::make_shared<SimpleType>(3),
+                          FilterState::LifeSpan::FilterChain,
+                          StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+          }),
+      FilterState::LifeSpan::FilterChain, StreamSharingMayImpactPooling::None);
+
+  filterState().setData("unindexed_reentrant_key", std::make_shared<SimpleType>(2),
+                        FilterState::LifeSpan::FilterChain, StreamSharingMayImpactPooling::None);
+  EXPECT_TRUE(unindexed_observed_in_destructor);
+  ASSERT_NE(nullptr, filterState().getDataReadOnly<SimpleType>("unindexed_reentrant_key"));
+  EXPECT_EQ(3, filterState().getDataReadOnly<SimpleType>("unindexed_reentrant_key")->access());
+  ASSERT_EQ(1u, filterState().objectsSharedWithUpstreamConnection()->size());
+  EXPECT_EQ("unindexed_reentrant_key",
+            filterState().objectsSharedWithUpstreamConnection()->at(0).name_);
+}
+
+TEST_F(FilterStateImplTest, SetIndexedDataGenericOutOfRangeNoOp) {
+  class ExposedFilterStateImpl : public FilterStateImpl {
+  public:
+    using FilterStateImpl::FilterStateImpl;
+    using FilterStateImpl::setIndexedDataGeneric;
+  };
+
+  ExposedFilterStateImpl state(FilterState::LifeSpan::FilterChain);
+  const auto invalid_index = static_cast<FilterStateIndex>(FilterStateIndexCount);
+  state.setIndexedDataGeneric(invalid_index, std::make_shared<SimpleType>(1),
+                              FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(state.hasIndexedData(invalid_index));
+  EXPECT_FALSE(state.hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
 }
 
 TEST_F(FilterStateImplTest, MinimalFilterStateSubclassCompatibility) {
