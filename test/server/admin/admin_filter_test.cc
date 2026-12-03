@@ -218,6 +218,8 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, AdminFilterFlowControlTest,
 
 TEST_P(AdminFilterFlowControlTest, PausesOnHighWatermarkAndResumesOnLowWatermark) {
   setBufferLimit(1024);
+  // The limit only bounds responses, so request bodies are not limited.
+  EXPECT_CALL(callbacks_, setBufferLimit(0));
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(3);
   auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
@@ -243,6 +245,8 @@ TEST_P(AdminFilterFlowControlTest, PausesOnHighWatermarkAndResumesOnLowWatermark
 
 TEST_P(AdminFilterFlowControlTest, NoFlowControlWithoutYielding) {
   setBufferLimit(1024);
+  // Request bodies are not limited even without flow control.
+  EXPECT_CALL(callbacks_, setBufferLimit(0));
   EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_)).Times(0);
   AdminFilter filter(admin_);
   filter.setDecoderFilterCallbacks(callbacks_);
@@ -350,6 +354,7 @@ TEST_P(AdminFilterFlowControlTest, DestroyWhilePausedReleasesRequest) {
 
 TEST_P(AdminFilterFlowControlTest, NoBufferLimitSkipsFlowControl) {
   setBufferLimit(0);
+  EXPECT_CALL(callbacks_, setBufferLimit(_)).Times(0);
   EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_)).Times(0);
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(2);

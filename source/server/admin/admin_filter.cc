@@ -12,13 +12,19 @@ AdminFilter::AdminFilter(const Admin& admin)
 
 void AdminFilter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
   PassThroughFilter::setDecoderFilterCallbacks(callbacks);
-  // With a buffer limit on the admin connection, stop producing chunks while the client has not
-  // drained the response buffered so far. Registering replays a high watermark that is already
-  // raised, so the response may start paused.
   const auto connection = decoder_callbacks_->connection();
-  if (!yield_between_chunks_ || !connection.has_value() || connection->bufferLimit() == 0) {
+  if (!connection.has_value() || connection->bufferLimit() == 0) {
     return;
   }
+  // The connection buffer limit is only meant to bound admin responses. The stream's filter buffer
+  // limit is derived from it and decodeData() buffers the whole request body, so lift that limit
+  // to keep request bodies unbounded as without a buffer limit.
+  decoder_callbacks_->setBufferLimit(0);
+  if (!yield_between_chunks_) {
+    return;
+  }
+  // Stop producing chunks while the client has not drained the response buffered so far.
+  // Registering replays a high watermark that is already raised, so the response may start paused.
   watermark_callbacks_registered_ = true;
   decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
 }
@@ -131,7 +137,8 @@ void AdminFilter::onComplete() {
   }
   // A chunk that pushes the downstream above its high watermark stops here; the low watermark
   // schedules the next one.
-  if (const bool more_data = encodeNextChunk(); !more_data || paused()) {
+  const bool more_data = encodeNextChunk();
+  if (!more_data || paused()) {
     return;
   }
   scheduleNextChunk();
@@ -182,7 +189,8 @@ void AdminFilter::scheduleNextChunk() {
       if (request_ == nullptr || paused()) {
         return;
       }
-      if (const bool more_data = encodeNextChunk(); !more_data || paused()) {
+      const bool more_data = encodeNextChunk();
+      if (!more_data || paused()) {
         return;
       }
       scheduleNextChunk();

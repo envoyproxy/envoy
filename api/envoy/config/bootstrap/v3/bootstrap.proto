@@ -523,13 +523,11 @@ message Admin {
   // controlled: the next chunk is produced only after the client has drained the response
   // buffered so far below half of this limit, so a slow client does not make Envoy buffer the
   // whole response. Envoy may still buffer up to about this limit plus one chunk. Responses
-  // produced in a single chunk, such as ``/config_dump``, are buffered whole as before.
+  // produced in a single chunk, such as ``/ready``, are buffered whole as before. For HTTP/2 admin
+  // connections, the initial stream window is set to this limit clamped to between 65535 bytes and
+  // 16 MiB, and the per-stream buffers are bounded by that window.
   //
-  // For HTTP/1 admin connections, request bodies larger than this limit are rejected with
-  // ``413 Payload Too Large``. For HTTP/2 admin connections, the initial stream window is set to
-  // this limit clamped to between 65535 bytes and 16 MiB, and the per-stream buffers are bounded
-  // by that window instead: request bodies larger than it are rejected with
-  // ``413 Payload Too Large``.
+  // This limit does not bound admin request bodies, which are still buffered whole.
   //
   // Admin connections have no write buffer high watermark timeout or idle timeout, so a stalled
   // client that never drains its response stays paused, with its buffered data held in memory,

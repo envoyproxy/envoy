@@ -3,6 +3,7 @@
 #include <string>
 
 #include "envoy/admin/v3/config_dump.pb.h"
+#include "envoy/common/optref.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/metrics/v3/stats.pb.h"
@@ -22,6 +23,7 @@
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "gtest/gtest.h"
 #include "spdlog/spdlog.h"
@@ -894,19 +896,19 @@ TEST_P(StatsMatcherIntegrationTest, DEPRECATED_FEATURE_TEST(IncludeExact)) {
   EXPECT_EQ(response_->body(), "listener_manager.listener_create_success: 1\n");
 }
 
-// Emits num_chunks chunks of chunk_size bytes, counts the chunks produced and notifies
-// all_produced after the last one.
+// Emits num_chunks chunks of chunk_size bytes, counts the chunks produced in num_produced and
+// notifies all_produced after the last one.
 class CountingChunksRequest : public Server::Admin::Request {
 public:
-  CountingChunksRequest(uint32_t num_chunks, uint32_t chunk_size, std::atomic<uint32_t>& produced,
-                        absl::Notification& all_produced)
-      : num_chunks_(num_chunks), chunk_size_(chunk_size), produced_(produced),
+  CountingChunksRequest(uint32_t num_chunks, uint32_t chunk_size,
+                        std::atomic<uint32_t>& num_produced, absl::Notification& all_produced)
+      : num_chunks_(num_chunks), chunk_size_(chunk_size), num_produced_(num_produced),
         all_produced_(all_produced) {}
 
   Http::Code start(Http::ResponseHeaderMap&) override { return Http::Code::OK; }
   bool nextChunk(Buffer::Instance& response) override {
     response.add(std::string(chunk_size_, 'a'));
-    if (++produced_ < num_chunks_) {
+    if (++num_produced_ < num_chunks_) {
       return true;
     }
     all_produced_.Notify();
@@ -916,7 +918,7 @@ public:
 private:
   const uint32_t num_chunks_;
   const uint32_t chunk_size_;
-  std::atomic<uint32_t>& produced_;
+  std::atomic<uint32_t>& num_produced_;
   absl::Notification& all_produced_;
 };
 
@@ -942,8 +944,17 @@ public:
     ASSERT_TRUE(test_server_->server().admin()->addStreamingHandler(
         "/chunks", "chunks",
         [this](Server::AdminStream&) -> Server::Admin::RequestPtr {
-          return std::make_unique<CountingChunksRequest>(NumChunks, ChunkSize, produced_,
+          return std::make_unique<CountingChunksRequest>(NumChunks, ChunkSize, num_produced_,
                                                          all_produced_);
+        },
+        true, false));
+    ASSERT_TRUE(test_server_->server().admin()->addHandler(
+        "/body_size", "body_size",
+        [](Http::ResponseHeaderMap&, Buffer::Instance& response,
+           Server::AdminStream& admin_stream) -> Http::Code {
+          const Buffer::Instance* body = admin_stream.getRequestBody();
+          response.add(absl::StrCat(body == nullptr ? 0 : body->length()));
+          return Http::Code::OK;
         },
         true, false));
     // Dispatcher callbacks must be created on the main thread.
@@ -978,28 +989,24 @@ public:
     done.WaitForNotification();
   }
 
-  // Blocks until the main thread has started a new event loop iteration. A posted callback alone
-  // is not enough, as several posts may run within the same iteration.
-  void waitForMainThreadIteration() {
-    absl::Notification done;
-    iteration_done_ = &done;
-    // libevent locks the event base, so this is safe off the main thread.
-    next_iteration_cb_->scheduleCallbackNextIteration();
-    done.WaitForNotification();
-  }
-
-  // An unpaused response produces a chunk per event loop iteration, so this many iterations are
-  // enough to produce all of it.
+  // Blocks until the main thread has started this many new event loop iterations. A posted
+  // callback alone is not enough, as several posts may run within the same iteration. An unpaused
+  // response produces a chunk per event loop iteration.
   void waitForMainThreadIterations(uint32_t iterations) {
     for (uint32_t i = 0; i < iterations; ++i) {
-      waitForMainThreadIteration();
+      absl::Notification done;
+      iteration_done_ = done;
+      // libevent locks the event base, so this is safe off the main thread.
+      next_iteration_cb_->scheduleCallbackNextIteration();
+      done.WaitForNotification();
+      iteration_done_.reset();
     }
   }
 
-  std::atomic<uint32_t> produced_{0};
+  std::atomic<uint32_t> num_produced_{0};
   absl::Notification all_produced_;
   Event::SchedulableCallbackPtr next_iteration_cb_;
-  absl::Notification* iteration_done_{};
+  OptRef<absl::Notification> iteration_done_;
 };
 
 INSTANTIATE_TEST_SUITE_P(Protocols, AdminFlowControlIntegrationTest,
@@ -1017,7 +1024,7 @@ TEST_P(AdminFlowControlIntegrationTest, StalledClientStopsAdminResponseProductio
   // Without flow control these iterations would produce much more than 2 chunks.
   waitForMainThreadIterations(8 * NumChunks);
   // A chunk is as large as the limit, so the first one already raises the high watermark.
-  EXPECT_LE(produced_.load(), 2u);
+  EXPECT_LE(num_produced_.load(), 2u);
   EXPECT_LE(test_server_->gauge("http.admin.downstream_cx_tx_bytes_buffered")->value(),
             BufferLimit + ChunkSize);
 
@@ -1025,7 +1032,7 @@ TEST_P(AdminFlowControlIntegrationTest, StalledClientStopsAdminResponseProductio
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ(NumChunks * ChunkSize, response->body().size());
-  EXPECT_EQ(NumChunks, produced_.load());
+  EXPECT_EQ(NumChunks, num_produced_.load());
 }
 
 TEST_P(AdminFlowControlIntegrationTest, NoBufferLimitProducesWholeResponse) {
@@ -1036,24 +1043,31 @@ TEST_P(AdminFlowControlIntegrationTest, NoBufferLimitProducesWholeResponse) {
   // Without a limit the whole response is produced even though nothing is written.
   ASSERT_TRUE(
       all_produced_.WaitForNotificationWithTimeout(absl::FromChrono(TestUtility::DefaultTimeout)));
-  EXPECT_EQ(NumChunks, produced_.load());
+  EXPECT_EQ(NumChunks, num_produced_.load());
 
   write_matcher_->setResumeWrites();
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ(NumChunks * ChunkSize, response->body().size());
 }
 
-TEST_P(AdminFlowControlIntegrationTest, OversizedRequestBodyRejected) {
+TEST_P(AdminFlowControlIntegrationTest, RequestBodyNotLimitedByBufferLimit) {
   initializeWithBufferLimit(BufferLimit);
   codec_client_ = makeHttpConnection(lookupPort("admin"));
-  // Larger than the HTTP/2 stream window, which is clamped to its 65535 byte minimum here.
-  IntegrationStreamDecoderPtr response = codec_client_->makeRequestWithBody(
-      Http::TestRequestHeaderMapImpl{
-          {":method", "POST"}, {":path", "/chunks"}, {":scheme", "http"}, {":authority", "admin"}},
-      128 * 1024);
-  ASSERT_TRUE(response->waitForEndStream());
-  EXPECT_EQ("413", response->headers().getStatusValue());
-  EXPECT_EQ(0u, produced_.load());
+  // 65536 bytes crosses the clamped HTTP/2 stream window only with the END_STREAM frame. 1 MiB is
+  // far larger than both the buffer limit and that window.
+  for (const uint64_t body_size : {65536u, 1024u * 1024u}) {
+    IntegrationStreamDecoderPtr response =
+        codec_client_->makeRequestWithBody(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                          {":path", "/body_size"},
+                                                                          {":scheme", "http"},
+                                                                          {":authority", "admin"}},
+                                           body_size);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    // The handler sees the whole body.
+    EXPECT_EQ(absl::StrCat(body_size), response->body());
+  }
+  EXPECT_EQ(0, test_server_->counter("http.admin.downstream_rq_too_large")->value());
 }
 
 } // namespace Envoy
