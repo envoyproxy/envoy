@@ -44,7 +44,7 @@ if [[ -n "$missing" ]]; then
     echo "-fvisibility=hidden:" >&2
     echo "$missing" >&2
     echo >&2
-    echo "Annotate the declaration in abi.h with ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT." >&2
+    echo "Annotate the declaration in abi.h with ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT and make sure it is at global scope (not in a namespace)." >&2
     exit 1
 fi
 

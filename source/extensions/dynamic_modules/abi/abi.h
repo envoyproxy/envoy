@@ -143,11 +143,14 @@ const char* __attribute__((weak)) envoy_dynamic_modules_abi_version =
 #include <stdint.h>
 #endif
 
-// Windows exports are already handled by bazel/exported_symbols_windows.def.
-#if defined(_WIN32)
-#define ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
-#else
+// ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT should be attached to functions provided by dynamic modules
+// that are called by Envoy. The functions must be defined at global scope (not within a namespace).
+#if !defined(_WIN32)
+// Exported functions are marked always visible so they can be found during load.
 #define ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT __attribute__((visibility("default")))
+#else
+// Windows exports are already handled by bazel/exported_symbols_windows.def.
+#define ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 #endif
 
 // =============================================================================
