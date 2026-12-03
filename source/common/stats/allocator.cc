@@ -214,11 +214,16 @@ public:
     child_value_ -= amount;
   }
   uint64_t value() const override {
+    // StatMerger::mergeGauges() can write a parent value after another thread's
+    // mergeImportMode(NeverImport) has cleared it, so a NeverImport gauge leaves its parent value
+    // out (NeverImport is never cleared). The flags are loaded last, so that a value written after
+    // the gauge became NeverImport is always read together with the NeverImport flag.
+    const uint64_t child = child_value_;
     const uint64_t parent = parent_value_;
     if (parent == 0 || (flags_ & Flags::NeverImport)) {
-      return child_value_;
+      return child;
     }
-    return child_value_ + parent;
+    return child + parent;
   }
 
   // TODO(diazalan): Rename importMode and to more generic name
