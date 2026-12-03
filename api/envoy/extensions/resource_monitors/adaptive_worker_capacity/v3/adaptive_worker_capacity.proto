@@ -24,9 +24,9 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // headroom is available and ``1.0`` when burst capacity is exhausted, while adapting its refill
 // rate to track ``target_worker_utilization``.
 message AdaptiveWorkerCapacityConfig {
-  // Size of the token bucket as a duration. Multiplied by the current refill rate, this defines
-  // the maximum burst capacity (max tokens) the bucket can hold. Must be positive if set.
-  // Defaults to 0.2s.
+  // Size of the token bucket as a duration. The maximum burst capacity is this duration
+  // multiplied by the current refill rate, clamped to between one and ``1e12`` tokens.
+  // Must be positive if set. Defaults to 0.2s.
   google.protobuf.Duration bucket_size = 1 [(validate.rules).duration = {gt {}}];
 
   // Base time constant for log-linear adjustment of the token refill rate. At full error
