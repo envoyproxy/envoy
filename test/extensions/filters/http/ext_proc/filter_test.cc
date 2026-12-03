@@ -7932,6 +7932,54 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackDisabledWhenRuntimeFlagFalse) 
   filter_->onDestroy();
 }
 
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledWithoutRequestProcessing) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "NONE"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // With no request-phase external processing configured, downstream push-back is enabled on
+  // decodeHeaders even when the request body is still streaming (end_stream = false).
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestHeadersWithBodyModeNone) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // While request headers processing is in flight, downstream push-back stays disabled.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once the request headers response arrives, noMoreExternalProcess() becomes true and downstream
+  // push-back is enabled immediately even before the request body finishes (end_stream = false).
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
 } // namespace
 
 } // namespace ExternalProcessing

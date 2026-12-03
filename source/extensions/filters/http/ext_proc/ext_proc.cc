@@ -724,14 +724,14 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
 
 void Filter::updateDownstreamWatermarkPushback() {
   // Enable downstream watermark push back on the side-stream when response body mode is
-  // FULL_DUPLEX_STREAMED and the complete downstream request has arrived. For non-FULL_DUPLEX
-  // request body modes, also wait until request-phase external processing has finished so the
-  // request-phase message timeout timer cannot expire while the side-stream is paused.
+  // FULL_DUPLEX_STREAMED and either there is no more request-path external processing, or request
+  // body mode is FULL_DUPLEX_STREAMED and the complete downstream request has arrived.
   // For STREAMED response mode, the flow control is done by the chunk_queue size check.
-  const bool should_enable = decoding_state_.completeBodyAvailable() &&
-                             (decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED ||
-                              decoding_state_.noMoreExternalProcess()) &&
-                             (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED);
+  const bool should_enable =
+      (decoding_state_.noMoreExternalProcess() ||
+       (decoding_state_.completeBodyAvailable() &&
+        decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED)) &&
+      (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED);
   watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(should_enable);
 }
 
