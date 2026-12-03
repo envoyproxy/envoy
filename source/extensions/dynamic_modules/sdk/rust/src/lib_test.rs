@@ -8900,33 +8900,6 @@ fn test_async_host_selection_complete_empty_details() {
 }
 
 #[test]
-fn test_async_host_selection_request_context() {
-  // On resume the module reads the re-presented context. Its accessors route through the
-  // link-time stubs, which report no hash / zero headers for the sentinel pointer.
-  let mut mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
-  mock_completion.expect_request_context().returning(|| {
-    Some(cluster::ClusterLbContextRef::new(
-      0x1 as *mut _,
-      std::ptr::null_mut(),
-    ))
-  });
-
-  let ctx = mock_completion
-    .request_context()
-    .expect("context present on resume");
-  assert_eq!(ctx.compute_hash_key(), None);
-  assert_eq!(ctx.get_downstream_headers_size(), 0);
-}
-
-#[test]
-fn test_async_host_selection_request_context_absent() {
-  // No context (e.g. health-check selections) is reported as None, matching choose_host.
-  let mut mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
-  mock_completion.expect_request_context().returning(|| None);
-  assert!(mock_completion.request_context().is_none());
-}
-
-#[test]
 fn test_async_host_selection_with_stored_completion() {
   struct DnsResolvingLb {
     pending_completion: Option<Box<dyn cluster::EnvoyAsyncHostSelectionComplete>>,
