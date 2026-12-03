@@ -82,7 +82,7 @@ uint16_t Allocator::TagExtractedNameInternTable::intern(StatName name, StatName 
   Entry& entry = entries_[id];
   ASSERT(entry.ref_count == 0);
   ASSERT(!entry.storage.has_value());
-  // StatNameStorage owns its encoded bytes on the heap via unique_ptr, so later reallocations of
+  // StatNameStorage owns its encoded bytes on the heap via unique_ptr, so later re-allocations of
   // entries_ do not move bytes; pointers stored in chunks_ and keys in name_to_id_ stay valid.
   entry.storage.emplace(tag_extracted_name, symbol_table);
   entry.ref_count = 1;
