@@ -20,6 +20,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // The QUIC configurations below provide the transport socket configuration for downstream/upstream QUIC.
 
 // Configuration for Downstream QUIC transport socket. This provides Google's implementation of Google QUIC and IETF QUIC to Envoy.
+// [#next-free-field: 6]
 message QuicDownstreamTransport {
   tls.v3.DownstreamTlsContext downstream_tls_context = 1
       [(validate.rules).message = {required: true}];
@@ -44,6 +45,21 @@ message QuicDownstreamTransport {
   // <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.disable_stateless_session_resumption>`
   // to be false, because that field controls the underlying TLS session tickets.
   google.protobuf.BoolValue enable_resumption = 3;
+
+  // If true, the ``JA3`` fingerprint hash of the client is computed from the TLS ClientHello of the
+  // QUIC handshake, as the :ref:`TLS inspector <config_listener_filters_tls_inspector>` does for TCP
+  // connections, and made available as ``%TLS_JA3_FINGERPRINT%`` and to filters. The ClientHello is
+  // only seen after the filter chain is selected, so the fingerprint cannot be used to select one.
+  // Defaults to false.
+  google.protobuf.BoolValue enable_ja3_fingerprinting = 4;
+
+  // If true, the ``JA4`` fingerprint of the client is computed from the TLS ClientHello of the QUIC
+  // handshake, as the :ref:`TLS inspector <config_listener_filters_tls_inspector>` does for TCP
+  // connections, and made available as ``%TLS_JA4_FINGERPRINT%`` and to filters. The fingerprint
+  // starts with ``q``, which identifies QUIC as the transport. The ClientHello is only seen after
+  // the filter chain is selected, so the fingerprint cannot be used to select one.
+  // Defaults to false.
+  google.protobuf.BoolValue enable_ja4_fingerprinting = 5;
 }
 
 // Configuration for Upstream QUIC transport socket. This provides Google's implementation of Google QUIC and IETF QUIC to Envoy.

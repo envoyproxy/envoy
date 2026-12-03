@@ -70,6 +70,44 @@ downstream_tls_context:
   verifyQuicServerTransportSocketFactory(yaml, true);
 }
 
+TEST_F(QuicServerTransportSocketFactoryConfigTest, ClientHelloFingerprinting) {
+  const std::string tls_context = R"EOF(
+downstream_tls_context:
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"
+)EOF";
+  auto create = [this](const std::string& yaml) {
+    envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport proto_config;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), proto_config);
+    return THROW_OR_RETURN_VALUE(
+        config_factory_.createTransportSocketFactory(proto_config, context_, {}),
+        Network::DownstreamTransportSocketFactoryPtr);
+  };
+
+  // Off by default.
+  auto factory = create(tls_context);
+  EXPECT_FALSE(static_cast<QuicServerTransportSocketFactory&>(*factory).ja3FingerprintingEnabled());
+  EXPECT_FALSE(static_cast<QuicServerTransportSocketFactory&>(*factory).ja4FingerprintingEnabled());
+
+  factory = create(tls_context + R"EOF(
+enable_ja3_fingerprinting:
+  value: true
+)EOF");
+  EXPECT_TRUE(static_cast<QuicServerTransportSocketFactory&>(*factory).ja3FingerprintingEnabled());
+  EXPECT_FALSE(static_cast<QuicServerTransportSocketFactory&>(*factory).ja4FingerprintingEnabled());
+
+  factory = create(tls_context + R"EOF(
+enable_ja4_fingerprinting:
+  value: true
+)EOF");
+  EXPECT_FALSE(static_cast<QuicServerTransportSocketFactory&>(*factory).ja3FingerprintingEnabled());
+  EXPECT_TRUE(static_cast<QuicServerTransportSocketFactory&>(*factory).ja4FingerprintingEnabled());
+}
+
 TEST_F(QuicServerTransportSocketFactoryConfigTest, EarlyDataExplicitlyDisabled) {
   const std::string yaml = TestEnvironment::substitute(R"EOF(
 downstream_tls_context:

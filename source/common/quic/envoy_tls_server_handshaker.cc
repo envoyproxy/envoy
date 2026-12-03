@@ -5,6 +5,8 @@
 #include "source/common/quic/envoy_quic_proof_verifier.h"
 #include "source/common/quic/envoy_quic_server_session.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/ja3_fingerprint.h"
+#include "source/common/tls/ja4_fingerprint.h"
 
 #include "absl/types/span.h"
 
@@ -13,8 +15,11 @@ namespace Quic {
 
 EnvoyTlsServerHandshaker::EnvoyTlsServerHandshaker(
     quic::QuicSession* session, const quic::QuicCryptoServerConfig* crypto_config,
-    Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption)
-    : TlsServerHandshaker(session, crypto_config), pinned_ssl_ctx_(std::move(pinned_ssl_ctx)) {
+    Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption,
+    bool enable_ja3_fingerprinting, bool enable_ja4_fingerprinting)
+    : TlsServerHandshaker(session, crypto_config), pinned_ssl_ctx_(std::move(pinned_ssl_ctx)),
+      enable_ja3_fingerprinting_(enable_ja3_fingerprinting),
+      enable_ja4_fingerprinting_(enable_ja4_fingerprinting) {
   SSL_set_ex_data(ssl(), handshakerExDataIndex(), this);
   bool refuse_resumption = disable_resumption;
   // The pinned server context is null until the downstream secrets are loaded, and its session
@@ -74,6 +79,25 @@ void EnvoyTlsServerHandshaker::keylogCallback(const SSL* ssl, const char* line) 
       static_cast<EnvoyQuicServerSession*>(handshaker->session())->connectionInfoProvider();
   handshaker->pinnedServerContext()->maybeWriteKeyLog(line, info.localAddress().get(),
                                                       info.remoteAddress().get());
+}
+
+ssl_select_cert_result_t
+EnvoyTlsServerHandshaker::EarlySelectCertCallback(const SSL_CLIENT_HELLO* client_hello) {
+  if (!client_hello_fingerprinted_ && (enable_ja3_fingerprinting_ || enable_ja4_fingerprinting_)) {
+    client_hello_fingerprinted_ = true;
+    ASSERT(dynamic_cast<EnvoyQuicServerSession*>(session()) != nullptr);
+    Network::ConnectionInfoSetter& info =
+        static_cast<EnvoyQuicServerSession*>(session())->connectionInfoSetter();
+    if (enable_ja3_fingerprinting_) {
+      using Extensions::TransportSockets::Tls::JA3Fingerprinter;
+      info.setJA3Hash(JA3Fingerprinter::hash(JA3Fingerprinter::create(client_hello)));
+    }
+    if (enable_ja4_fingerprinting_) {
+      using Extensions::TransportSockets::Tls::JA4Fingerprinter;
+      info.setJA4Hash(JA4Fingerprinter::create(client_hello, JA4Fingerprinter::Protocol::QUIC));
+    }
+  }
+  return TlsServerHandshaker::EarlySelectCertCallback(client_hello);
 }
 
 quic::QuicAsyncStatus EnvoyTlsServerHandshaker::VerifyCertChain(

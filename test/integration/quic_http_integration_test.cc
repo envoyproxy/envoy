@@ -113,6 +113,33 @@ TEST_P(QuicHttpIntegrationTest, GetRequestAndEmptyResponse) {
   EXPECT_THAT(log, testing::MatchesRegex("TLSv1.3 TLS_(AES_128_GCM|CHACHA20_POLY1305)_SHA256 -"));
 }
 
+TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprintsAreNotComputedByDefault) {
+  useAccessLog("%TLS_JA3_FINGERPRINT% %TLS_JA4_FINGERPRINT%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("- -", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprints) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* ts = bootstrap.mutable_static_resources()
+                   ->mutable_listeners(0)
+                   ->mutable_filter_chains(0)
+                   ->mutable_transport_socket();
+    auto quic_transport_socket_config = MessageUtil::anyConvert<
+        envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+        *ts->mutable_typed_config());
+    quic_transport_socket_config.mutable_enable_ja3_fingerprinting()->set_value(true);
+    quic_transport_socket_config.mutable_enable_ja4_fingerprinting()->set_value(true);
+    std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+  });
+  useAccessLog("%TLS_JA3_FINGERPRINT% %TLS_JA4_FINGERPRINT%");
+  testRouterHeaderOnlyRequestAndResponse();
+  // The JA3 hash is an MD5 digest. The JA4 fingerprint starts with `q` for QUIC, followed by the
+  // TLS version, SNI presence, cipher and extension counts and the first and last ALPN characters.
+  EXPECT_THAT(waitForAccessLog(access_log_name_),
+              testing::MatchesRegex("[0-9a-f]{32} q13[di][0-9]{4}h3_[0-9a-f]{12}_[0-9a-f]{12}"));
+}
+
 TEST_P(QuicHttpIntegrationTest, DualStackListenerServesIpv4ClientUsingDefaultWriter) {
   if (version_ != Network::Address::IpVersion::v4) {
     GTEST_SKIP() << "This regression requires an IPv4 client.";
