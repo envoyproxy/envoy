@@ -92,7 +92,7 @@ public:
     // Split subcommand on ':' to extract filename and optional watch directory,
     // preserving Windows drive prefixes such as "C:\" or "C:/".
     // Format: /path/to/file or /path/to/file:/path/to/watch
-    auto find_delimiter = [&](size_t start) -> size_t {
+    auto find_delimiter = [subcommand](size_t start) -> size_t {
       size_t pos = start;
       if (pos + 2 < subcommand.size()) {
         const char drive = subcommand[pos];
