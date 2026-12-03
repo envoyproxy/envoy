@@ -2499,7 +2499,7 @@ void FilterManager::responseDataTooLarge(ActiveStreamFilterBase* owner) {
   if (state_.encoder_filters_streaming_) {
     state_.response_buffer_backpressure_applied_ = true;
     ENVOY_STREAM_LOG(debug, "Disabling upstream stream due to filter callbacks.", *this);
-    callHighWatermarkCallbacks();
+    callEncoderFilterHighWatermarkCallbacks();
   } else {
     filter_manager_callbacks_.onResponseDataTooLarge();
 
@@ -2522,7 +2522,7 @@ void FilterManager::responseDataDrained() {
   if (state_.response_buffer_backpressure_applied_) {
     state_.response_buffer_backpressure_applied_ = false;
     ENVOY_STREAM_LOG(debug, "Enabling upstream stream due to filter callbacks.", *this);
-    callLowWatermarkCallbacks();
+    callEncoderFilterLowWatermarkCallbacks();
   }
 }
 
