@@ -369,14 +369,16 @@ TEST_P(XdsFailoverAdsIntegrationTest, StartupPrimaryNotResponding) {
   validateAllXdsResponsesAndDataplaneRequest(failover_xds_stream_.get());
 }
 
-// Validates that Envoy can be shut down while a stream to the primary is open, after a failure
-// of the primary and before the primary responded. The stream is closed as the server shuts
-// down, which is the second consecutive failure of the primary, and at that point a stream to
-// the failover cannot be established.
-TEST_P(XdsFailoverAdsIntegrationTest, ShutdownWithPrimaryStreamAfterPrimaryFailure) {
-  // With EnvoyGrpc a stream is established using the thread local cluster, which is being
-  // destroyed when the stream is closed.
-  SKIP_IF_GRPC_CLIENT(Grpc::ClientType::GoogleGrpc);
+// Regression test: validates that Envoy does not crash, and does not connect to the failover,
+// when it is shut down while a stream to the primary is open, after a failure of the primary and
+// before the primary responded.
+//
+// The stream is closed as the server shuts down, which is the second consecutive failure of the
+// primary, and so what triggers the failover. With EnvoyGrpc a stream is established using the
+// thread local cluster, which is being destroyed at that point: establishing the stream to the
+// failover from the callback of the primary stream, as was done, crashed. GoogleGrpc does not use
+// the thread local cluster, and is run to validate that the shutdown is the same for it.
+TEST_P(XdsFailoverAdsIntegrationTest, ShutdownWithPrimaryStreamAfterPrimaryFailureDoesNotCrash) {
   initialize();
 
   // Expect a connection to the primary. Reject the connection immediately.
@@ -391,10 +393,21 @@ TEST_P(XdsFailoverAdsIntegrationTest, ShutdownWithPrimaryStreamAfterPrimaryFailu
   createXdsConnection();
   ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
 
-  // Shut the server down with the stream open.
+  // Shut the server down with the stream open. This is where Envoy crashed before the fix: there
+  // is no other failure to expect here, the validation is that the server shuts down, and that
+  // the test gets past this.
   test_server_.reset();
   ASSERT_TRUE(xds_connection_->waitForDisconnect());
   xds_connection_.reset();
+
+  // The connection to the failover is deferred, and is not made once the server is shutting down,
+  // so a failure is expected here. Setting smaller timeout to avoid long execution times.
+  // This is only validated for EnvoyGrpc: a GoogleGrpc client may connect when it is created,
+  // so with it there can be a connection to the failover from before the shutdown.
+  if (clientType() == Grpc::ClientType::EnvoyGrpc) {
+    EXPECT_FALSE(failover_xds_upstream_->waitForHttpConnection(
+        *dispatcher_, failover_xds_connection_, std::chrono::seconds(1)));
+  }
 }
 
 // Validates that when there's a failover defined, and the primary returns a
