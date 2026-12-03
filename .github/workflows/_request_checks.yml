@@ -47,11 +47,11 @@ on:
 
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_1: &ts-checks envoyproxy/toolshed/actions/github/checks@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_2: &ts-env-save envoyproxy/toolshed/actions/github/env/save@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_4: &ts-json-table envoyproxy/toolshed/actions/json/table@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_1: &ts-checks envoyproxy/toolshed/actions/github/checks@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_2: &ts-env-save envoyproxy/toolshed/actions/github/env/save@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_4: &ts-json-table envoyproxy/toolshed/actions/json/table@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
   CI_DEBUG: ${{ (vars.CI_DEBUG || vars.RUNNER_DEBUG) && true || false }}
 
 
