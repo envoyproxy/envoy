@@ -574,6 +574,44 @@ TEST(CommonAbiImplTest, GetRuntimeMissingKeyReturnsDefault) {
   EXPECT_DOUBLE_EQ(2.5, envoy_dynamic_module_callback_get_runtime_number(key, 2.5));
 }
 
+TEST(CommonAbiImplTest, GetRuntimeStringReturnsTheTextOfTheValue) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const std::string text = "80:15100,8080:15101";
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(absl::string_view("some.mapping")))
+      .WillOnce(Return(Envoy::Runtime::Snapshot::ConstStringOptRef(text)));
+
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_module_buffer key = {"some.mapping", 12};
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_EQ(text, absl::string_view(result.ptr, result.length));
+}
+
+TEST(CommonAbiImplTest, GetRuntimeStringOfMissingKeyLeavesTheResult) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.runtime_loader_.snapshot_, get(testing::_))
+      .WillByDefault(Return(Envoy::Runtime::Snapshot::ConstStringOptRef()));
+
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_module_buffer key = {"missing.key", 11};
+  envoy_dynamic_module_type_envoy_buffer result = {"untouched", 9};
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_EQ("untouched", absl::string_view(result.ptr, result.length));
+}
+
+TEST(CommonAbiImplTest, GetRuntimeStringHonorsBufferLength) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const std::string text = "text";
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(absl::string_view("some.key")))
+      .WillOnce(Return(Envoy::Runtime::Snapshot::ConstStringOptRef(text)));
+
+  ScopedThreadLocalServerContextSetter setter(context);
+  // The key buffer is longer than the key: only its length counts.
+  envoy_dynamic_module_type_module_buffer key = {"some.key.and more", 8};
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+}
+
 // Verifies that the callbacks fall back to the caller supplied default, rather than failing
 // closed on a fixed value, when the server context has not been installed.
 TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
@@ -582,6 +620,8 @@ TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
   EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_bool(key, false));
   EXPECT_EQ(99u, envoy_dynamic_module_callback_get_runtime_int(key, 99));
   EXPECT_DOUBLE_EQ(9.5, envoy_dynamic_module_callback_get_runtime_number(key, 9.5));
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
 }
 
 // Verifies that calling off the main thread is legal and simply yields the default. The server
@@ -592,6 +632,7 @@ TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
   EXPECT_CALL(context.runtime_loader_.snapshot_, getBoolean(testing::_, testing::_)).Times(0);
   EXPECT_CALL(context.runtime_loader_.snapshot_, getInteger(testing::_, testing::_)).Times(0);
   EXPECT_CALL(context.runtime_loader_.snapshot_, getDouble(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(testing::_)).Times(0);
 
   ScopedThreadLocalServerContextSetter setter(context);
   std::thread t([] {
@@ -600,6 +641,8 @@ TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
     EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_bool(key, false));
     EXPECT_EQ(7u, envoy_dynamic_module_callback_get_runtime_int(key, 7));
     EXPECT_DOUBLE_EQ(3.5, envoy_dynamic_module_callback_get_runtime_number(key, 3.5));
+    envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+    EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
   });
   t.join();
 }
@@ -667,8 +710,28 @@ WEAK_STUB(BootstrapExtensionFileWatcherAddWatch,
                                                                                    {nullptr, 0}, 0))
 WEAK_STUB(BootstrapExtensionEnableClusterLifecycle,
           envoy_dynamic_module_callback_bootstrap_extension_enable_cluster_lifecycle(nullptr))
+WEAK_STUB(BootstrapExtensionSubscribeEcds,
+          envoy_dynamic_module_callback_bootstrap_extension_subscribe_ecds(nullptr, {nullptr, 0},
+                                                                           {nullptr, 0}))
+WEAK_STUB(BootstrapExtensionConfigSnapshotNew,
+          envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_new(nullptr, nullptr, 0,
+                                                                                {nullptr, 0},
+                                                                                nullptr))
+WEAK_STUB(BootstrapExtensionConfigSnapshotSerialize,
+          envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_serialize(nullptr,
+                                                                                      nullptr,
+                                                                                      nullptr))
+WEAK_STUB(BootstrapExtensionConfigSnapshotDelete,
+          envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_delete(nullptr))
 WEAK_STUB(BootstrapExtensionEnableListenerLifecycle,
           envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle(nullptr))
+WEAK_STUB(BootstrapExtensionEnableSecretLifecycle,
+          envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(nullptr))
+WEAK_STUB(BootstrapExtensionSetXdsNotifications,
+          envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications(nullptr, true))
+WEAK_STUB(BootstrapExtensionEnableRuntimeUpdate,
+          envoy_dynamic_module_callback_bootstrap_extension_enable_runtime_update(nullptr,
+                                                                                  {nullptr, 0}))
 WEAK_STUB(BootstrapExtensionRunOnAllWorkers,
           envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers(nullptr, 1))
 WEAK_STUB(BootstrapExtensionEnableClusterWriter,
@@ -687,6 +750,16 @@ WEAK_STUB(BootstrapExtensionListenerWriterAddOrUpdate,
 WEAK_STUB(BootstrapExtensionListenerWriterRemove,
           envoy_dynamic_module_callback_bootstrap_extension_listener_writer_remove(nullptr,
                                                                                    {nullptr, 0}))
+WEAK_STUB(
+    BootstrapExtensionEnableFilterChainConfigWriter,
+    envoy_dynamic_module_callback_bootstrap_extension_enable_filter_chain_config_writer(nullptr))
+WEAK_STUB(
+    BootstrapExtensionFilterChainConfigWriterAddOrUpdate,
+    envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_add_or_update(
+        nullptr, {nullptr, 0}, {nullptr, 0}, nullptr))
+WEAK_STUB(BootstrapExtensionFilterChainConfigWriterRemove,
+          envoy_dynamic_module_callback_bootstrap_extension_filter_chain_config_writer_remove(
+              nullptr, {nullptr, 0}))
 
 WEAK_STUB(BootstrapExtensionRegisterAdminHandler,
           envoy_dynamic_module_callback_bootstrap_extension_register_admin_handler(
@@ -1095,6 +1168,16 @@ WEAK_STUB(LbConfigDefineHistogram,
 WEAK_STUB(LbConfigRecordHistogramValue,
           envoy_dynamic_module_callback_lb_config_record_histogram_value(nullptr, 0, nullptr, 0,
                                                                          100))
+WEAK_STUB(LbConfigHttpCallout,
+          envoy_dynamic_module_callback_lb_config_http_callout(nullptr, nullptr, {nullptr, 0},
+                                                               nullptr, 0, {nullptr, 0}, 0))
+WEAK_STUB(LbConfigEnableTimer, envoy_dynamic_module_callback_lb_config_enable_timer(nullptr, 0))
+WEAK_STUB(LbConfigDisableTimer, envoy_dynamic_module_callback_lb_config_disable_timer(nullptr))
+WEAK_STUB(LbConfigScheduleOnServerInitialized,
+          envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+              nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending))
+WEAK_STUB(LbConfigSignalInitComplete,
+          envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr))
 
 WEAK_STUB(MatcherGetHeadersSize,
           envoy_dynamic_module_callback_matcher_get_headers_size(
@@ -1107,6 +1190,10 @@ WEAK_STUB(MatcherGetHeaderValue,
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
               nullptr, 0, nullptr))
 WEAK_STUB(MatcherSetError, envoy_dynamic_module_callback_matcher_set_error(nullptr))
+
+WEAK_STUB(LocalAddressSelectorSetAddress,
+          envoy_dynamic_module_callback_local_address_selector_set_address(nullptr, {nullptr, 0},
+                                                                           0))
 WEAK_STUB(MatcherDataInputGetHeaderValue,
           envoy_dynamic_module_callback_matcher_data_input_get_header_value(
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
@@ -1804,6 +1891,9 @@ WEAK_STUB(UpstreamBridgeSendResponseData,
 WEAK_STUB(UpstreamBridgeSendResponseTrailers,
           envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_trailers(nullptr,
                                                                                         nullptr, 0))
+WEAK_STUB(UpstreamBridgeEnableUpstreamConnectionReuse,
+          envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse(
+              nullptr))
 
 WEAK_STUB(NetworkSetDynamicMetadataBool,
           envoy_dynamic_module_callback_network_set_dynamic_metadata_bool(nullptr, {nullptr, 0},
@@ -1865,6 +1955,22 @@ WEAK_STUB(HttpGetMetadataListString, envoy_dynamic_module_callback_http_get_meta
 WEAK_STUB(HttpGetMetadataListBool, envoy_dynamic_module_callback_http_get_metadata_list_bool(
                                        nullptr, envoy_dynamic_module_type_metadata_source_Dynamic,
                                        {nullptr, 0}, {nullptr, 0}, 0, nullptr))
+
+WEAK_STUB(HttpGetMetadataNestedString,
+          envoy_dynamic_module_callback_http_get_metadata_nested_string(
+              nullptr, envoy_dynamic_module_type_metadata_source_Dynamic, {nullptr, 0}, nullptr, 0,
+              nullptr))
+WEAK_STUB(HttpGetMetadataNestedNumber,
+          envoy_dynamic_module_callback_http_get_metadata_nested_number(
+              nullptr, envoy_dynamic_module_type_metadata_source_Dynamic, {nullptr, 0}, nullptr, 0,
+              nullptr))
+WEAK_STUB(HttpGetMetadataNestedBool, envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+                                         nullptr, envoy_dynamic_module_type_metadata_source_Dynamic,
+                                         {nullptr, 0}, nullptr, 0, nullptr))
+WEAK_STUB(HttpGetMetadataNestedListSize,
+          envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+              nullptr, envoy_dynamic_module_type_metadata_source_Dynamic, {nullptr, 0}, nullptr, 0,
+              nullptr))
 
 WEAK_STUB(TracerGetTraceContextValue,
           envoy_dynamic_module_callback_tracer_get_trace_context_value(nullptr, {nullptr, 0},

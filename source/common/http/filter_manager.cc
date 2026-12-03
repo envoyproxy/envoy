@@ -1,6 +1,9 @@
 #include "source/common/http/filter_manager.h"
 
 #include <functional>
+#include <limits>
+#include <ranges>
+#include <utility>
 
 #include "envoy/http/header_map.h"
 #include "envoy/matcher/matcher.h"
@@ -56,7 +59,112 @@ void finalizeHeaders(FilterManagerCallbacks& callbacks, StreamInfo::StreamInfo& 
   }
 }
 
+// With per-filter buffer, a body added while the headers pass through the chain is moved into the
+// buffer of the filter that sends it on, so the whole body is sent once from there, as with the
+// shared buffer. That is the first filter that added a body to a header-only stream, or the filter
+// whose continuation resumed the headers.
+template <class Iterator>
+void coalesceBodyAddedInHeaders(Iterator sender, Iterator current, Iterator end) {
+  if (sender == end || sender == current || (*current)->buffered_data_ == nullptr) {
+    return;
+  }
+  if ((*sender)->buffered_data_ == nullptr) {
+    (*sender)->buffered_data_ = (*sender)->createBuffer();
+  }
+  (*sender)->buffered_data_->move(*(*current)->buffered_data_);
+  (*current)->buffered_data_.reset();
+}
+
 } // namespace
+
+// Own buffer of a filter with per-filter buffer enabled. It reports its length changes to the
+// PerFilterBufferTracker of its direction instead of applying watermarks to itself. Every mutation
+// of a WatermarkBuffer, including being drained as the source of a move, runs one of the overridden
+// check hooks.
+class PerFilterBuffer : public Buffer::WatermarkBuffer {
+public:
+  explicit PerFilterBuffer(PerFilterBufferTracker& tracker)
+      : Buffer::WatermarkBuffer([] {}, [] {}, [] {}), tracker_(tracker) {}
+  ~PerFilterBuffer() override { tracker_.release(reported_length_); }
+
+  using Buffer::WatermarkBuffer::prepend;
+  void prepend(Instance& data) override {
+    tracker_.deferChecks();
+    Buffer::WatermarkBuffer::prepend(data);
+    tracker_.resumeChecks();
+  }
+  void move(Instance& rhs) override {
+    tracker_.deferChecks();
+    Buffer::WatermarkBuffer::move(rhs);
+    tracker_.resumeChecks();
+  }
+  void move(Instance& rhs, uint64_t length) override {
+    tracker_.deferChecks();
+    Buffer::WatermarkBuffer::move(rhs, length);
+    tracker_.resumeChecks();
+  }
+  void move(Instance& rhs, uint64_t length, bool reset_drain_trackers_and_accounting) override {
+    tracker_.deferChecks();
+    Buffer::WatermarkBuffer::move(rhs, length, reset_drain_trackers_and_accounting);
+    tracker_.resumeChecks();
+  }
+
+protected:
+  void checkHighAndOverflowWatermarks() override { tracker_.update(*this); }
+  void checkLowWatermark() override { tracker_.update(*this); }
+
+private:
+  friend class PerFilterBufferTracker;
+
+  PerFilterBufferTracker& tracker_;
+  // Length last reported to the tracker.
+  uint64_t reported_length_{};
+};
+
+// Records the filter as active for the scope, restoring the previously active filter on exit
+// so that nested iterations do not clear the record of the outer one.
+class PerFilterBufferTracker::ActiveFilterScope {
+public:
+  ActiveFilterScope(PerFilterBufferTracker& tracker, ActiveStreamFilterBase& filter)
+      : tracker_(tracker), previous_(std::exchange(tracker.active_filter_, &filter)) {}
+  ~ActiveFilterScope() { tracker_.active_filter_ = previous_; }
+
+private:
+  PerFilterBufferTracker& tracker_;
+  ActiveStreamFilterBase* const previous_;
+};
+
+void PerFilterBufferTracker::update(PerFilterBuffer& buffer) {
+  const uint64_t length = buffer.length();
+  // The total always includes the last reported length of every live buffer.
+  ASSERT(total_ >= buffer.reported_length_);
+  total_ -= buffer.reported_length_;
+  ASSERT(total_ <= std::numeric_limits<uint64_t>::max() - length);
+  total_ += length;
+  buffer.reported_length_ = length;
+  check();
+}
+
+void PerFilterBufferTracker::check() {
+  if (defer_depth_ > 0) {
+    return;
+  }
+  if (high_watermark_ != 0 && total_ > high_watermark_) {
+    if (!above_high_watermark_called_) {
+      above_high_watermark_called_ = true;
+      above_high_watermark_();
+    }
+    return;
+  }
+  if (above_high_watermark_called_ && (high_watermark_ == 0 || total_ <= low_watermark_)) {
+    above_high_watermark_called_ = false;
+    below_low_watermark_();
+  }
+}
+
+bool ActiveStreamFilterBase::observedEndStream() const {
+  return parent_.per_filter_buffer_ ? observed_end_stream_ : streamObservedEndStream();
+}
 
 void ActiveStreamFilterBase::commonContinue() {
   if (!canContinue()) {
@@ -237,8 +345,12 @@ bool ActiveStreamFilterBase::commonHandleAfterDataCallback(
       if (parent_.state_.filter_added_data_in_data_callback_ &&
           provided_data_nonempty_before_callback && provided_data.length() == 0 && bufferedData() &&
           bufferedData().get() != &provided_data && bufferedData()->length() > 0 &&
-          Runtime::runtimeFeatureEnabled(
-              "envoy.reloadable_features.filter_manager_forward_added_data_on_continue")) {
+          // With per-filter buffer, data replayed from an earlier filter's buffer is always moved
+          // into this filter's own buffer by addDecodedData()/addEncodedData(), so it must
+          // always be forwarded.
+          (parent_.per_filter_buffer_ ||
+           Runtime::runtimeFeatureEnabled(
+               "envoy.reloadable_features.filter_manager_forward_added_data_on_continue"))) {
         provided_data.move(*bufferedData());
       }
     }
@@ -248,15 +360,25 @@ bool ActiveStreamFilterBase::commonHandleAfterDataCallback(
         status == FilterDataStatus::StopIterationAndWatermark) {
       buffer_was_streaming = status == FilterDataStatus::StopIterationAndWatermark;
       commonHandleBufferData(provided_data);
-    } else if (observedEndStream() && !hasTrailers() && !bufferedData() &&
-               // If the stream is destroyed, no need to handle the data buffer or trailers.
-               // This can occur if the filter calls sendLocalReply.
-               !parent_.state_.destroyed_) {
-      // If this filter is doing StopIterationNoBuffer and this stream is terminated with a zero
-      // byte data frame, we need to create an empty buffer to make sure that when commonContinue
-      // is called, the pipeline resumes with an empty data frame with end_stream = true
-      ASSERT(end_stream_);
-      bufferedData() = createBuffer();
+    } else {
+      // StopIterationNoBuffer: the filter has consumed the data. With per-filter buffer, drop
+      // whatever it left, as the codecs do for the data they dispatch. Otherwise data replayed
+      // from an earlier filter's buffer would stay there and be replayed again. A filter replayed
+      // its own buffer (after StopAll) keeps it: e.g. the router keeps the body there for retries.
+      if (parent_.per_filter_buffer_ && &provided_data != bufferedData().get()) {
+        provided_data.drain(provided_data.length());
+      }
+      if (observedEndStream() && !hasTrailers() && !bufferedData() &&
+          // If the stream is destroyed, no need to handle the data buffer or trailers.
+          // This can occur if the filter calls sendLocalReply.
+          !parent_.state_.destroyed_) {
+        // If this filter is doing StopIterationNoBuffer and this stream is terminated with a zero
+        // byte data frame, we need to create an empty buffer to make sure that when
+        // commonContinue is called, the pipeline resumes with an empty data frame with
+        // end_stream = true
+        ASSERT(end_stream_);
+        bufferedData() = createBuffer();
+      }
     }
 
     return false;
@@ -269,6 +391,14 @@ bool ActiveStreamFilterBase::commonHandleAfterTrailersCallback(FilterTrailersSta
 
   if (status == FilterTrailersStatus::Continue) {
     if (iteration_state_ == IterationState::StopSingleIteration) {
+      // Trailers are this filter's last frame. If it was resuming from StopAllIteration and
+      // re-buffered the body before returning Continue from its trailers callback, this nested
+      // commonContinue() runs while the outer resume still has iterate_from_current_filter_ set;
+      // clear it so the nested pass starts at the next filter rather than re-entering this one
+      // (which already has end_stream_ set).
+      if (parent_.forward_held_trailers_) {
+        iterate_from_current_filter_ = false;
+      }
       commonContinue();
       return false;
     } else {
@@ -395,8 +525,10 @@ void ActiveStreamFilterBase::sendLocalReply(
     Code code, absl::string_view body,
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
-  if (!streamInfo().filterState()->hasIndexedData(StreamInfo::FilterStateIndex::LocalReplyOwner)) {
-    streamInfo().filterState()->setIndexedData(
+  if (!parent_.streamDestroyedOrReset() && parent_.prepared_local_reply_ == nullptr &&
+      !parent_.localReplyStreamInfo().filterState()->hasIndexedData(
+          StreamInfo::FilterStateIndex::LocalReplyOwner)) {
+    parent_.localReplyStreamInfo().filterState()->setIndexedData(
         StreamInfo::FilterStateIndex::LocalReplyOwner,
         std::make_shared<LocalReplyOwnerObject>(filter_context_.config_name),
         StreamInfo::FilterState::LifeSpan::FilterChain);
@@ -418,10 +550,14 @@ bool ActiveStreamEncoderFilter::canContinue() {
   // As with ActiveStreamDecoderFilter::canContinue() make sure we do not
   // continue if a local reply has been sent or ActiveStreamDecoderFilter::recreateStream() is
   // called, etc.
-  return !parent_.state_.encoder_filter_chain_complete_ && !parent_.stopEncoderFilterChain();
+  return !parent_.streamDestroyedOrReset() && !parent_.state_.encoder_filter_chain_complete_ &&
+         !parent_.stopEncoderFilterChain();
 }
 
 Buffer::InstancePtr ActiveStreamDecoderFilter::createBuffer() {
+  if (parent_.per_filter_buffer_) {
+    return std::make_unique<PerFilterBuffer>(parent_.request_buffer_tracker_);
+  }
   auto buffer = dispatcher().getWatermarkFactory().createBuffer(
       [this]() -> void { parent_.requestDataDrained(); },
       [this]() -> void { parent_.requestDataTooLarge(this); },
@@ -431,10 +567,12 @@ Buffer::InstancePtr ActiveStreamDecoderFilter::createBuffer() {
 }
 
 Buffer::InstancePtr& ActiveStreamDecoderFilter::bufferedData() {
-  return parent_.buffered_request_data_;
+  return parent_.per_filter_buffer_ ? buffered_data_ : parent_.buffered_request_data_;
 }
 
-bool ActiveStreamDecoderFilter::observedEndStream() { return parent_.decoderObservedEndStream(); }
+bool ActiveStreamDecoderFilter::streamObservedEndStream() const {
+  return parent_.decoderObservedEndStream();
+}
 
 void ActiveStreamDecoderFilter::doHeaders(bool end_stream) {
   parent_.decodeHeaders(this, *parent_.filter_manager_callbacks_.requestHeaders(), end_stream);
@@ -500,12 +638,18 @@ MetadataMapVector& ActiveStreamDecoderFilter::addDecodedMetadata() {
 void ActiveStreamDecoderFilter::injectDecodedDataToFilterChain(Buffer::Instance& data,
                                                                bool end_stream) {
   injectDecodedHeadersToFilterChain(false);
-  if (Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.ext_proc_inject_data_with_state_update")) {
+  // The end-of-stream marker originates (or is retracted) at this filter's position.
+  observed_end_stream_ = end_stream;
+  // With per-filter buffer, the stream-level flag is left untouched: it records what the
+  // downstream client actually sent. Pending injection is tracked separately, so the lifecycle
+  // checks can still tell that the request body is not fully through.
+  if (parent_.per_filter_buffer_) {
+    parent_.state().decoder_injection_pending_ = !end_stream;
+  } else if (parent_.inject_data_with_state_update_) {
     parent_.state().observed_decode_end_stream_ = end_stream;
-    ENVOY_STREAM_LOG(trace, "injectDecodedDataToFilterChain with end_stream updated: {}", parent_,
-                     end_stream);
   }
+  ENVOY_STREAM_LOG(trace, "injectDecodedDataToFilterChain with end_stream: {}", parent_,
+                   end_stream);
   parent_.decodeData(this, data, end_stream,
                      FilterManager::FilterIterationStartState::CanStartFromCurrent);
 }
@@ -513,6 +657,8 @@ void ActiveStreamDecoderFilter::injectDecodedDataToFilterChain(Buffer::Instance&
 void ActiveStreamDecoderFilter::injectDecodedHeadersToFilterChain(bool end_stream) {
   if (!headers_continued_) {
     headers_continued_ = true;
+    // Headers injected with end of stream carry the marker from this filter's position.
+    observed_end_stream_ |= end_stream;
     doHeaders(end_stream);
   }
 }
@@ -528,7 +674,13 @@ bool ActiveStreamDecoderFilter::shouldLoadShed() const { return parent_.shouldLo
 
 void ActiveStreamDecoderFilter::modifyDecodingBuffer(
     std::function<void(Buffer::Instance&)> callback) {
-  ASSERT(parent_.state_.latest_data_decoding_filter_ == this);
+  PerFilterBufferTracker::ActiveFilterScope buffer_scope(parent_.request_buffer_tracker_, *this);
+  // With per-filter buffer, the filter only modifies the data it holds itself.
+  ASSERT(parent_.per_filter_buffer_ || parent_.state_.latest_data_decoding_filter_ == this);
+  if (parent_.per_filter_buffer_ && bufferedData() == nullptr) {
+    IS_ENVOY_BUG("modifyDecodingBuffer() called by a filter that holds no buffered data");
+    return;
+  }
   callback(*bufferedData());
 }
 
@@ -633,6 +785,10 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
   StreamDecoderFilters::Iterator entry =
       commonDecodePrefix(filter, FilterIterationStartState::AlwaysStartFromNext);
   StreamDecoderFilters::Iterator continue_data_entry = decoder_filters_.end();
+  // When a continuation resumes the headers without the end of stream, the resuming filter sends
+  // its body on after the headers, so it also sends a body added by later filters.
+  const StreamDecoderFilters::Iterator resumed_entry =
+      (filter != nullptr && !end_stream) ? filter->entry() : decoder_filters_.end();
   bool terminal_filter_decoded_end_stream = false;
   ASSERT(!state_.decoder_filter_chain_complete_ || entry == decoder_filters_.end() ||
          (*entry)->end_stream_);
@@ -642,6 +798,8 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
     ASSERT(!(state_.filter_call_state_ & FilterCallState::DecodeHeaders));
     state_.filter_call_state_ |= FilterCallState::DecodeHeaders;
     (*entry)->end_stream_ = (end_stream && continue_data_entry == decoder_filters_.end());
+    // |= as the marker latches: a later non-terminal delivery must not retract it.
+    (*entry)->observed_end_stream_ |= (*entry)->end_stream_;
     if ((*entry)->end_stream_) {
       state_.filter_call_state_ |= FilterCallState::EndOfStream;
     }
@@ -651,11 +809,24 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
       state_.filter_call_state_ &= ~FilterCallState::EndOfStream;
     }
     if (state_.decoder_filter_chain_aborted_) {
-      executeLocalReplyIfPrepared();
       ENVOY_STREAM_LOG(trace,
                        "decodeHeaders filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
+      // Finish this filter's bookkeeping, including decodeComplete(), before running the prepared
+      // local reply. Running the local reply encodes the response and may complete or reset the
+      // stream synchronously, destroying the filters.
       status = FilterHeadersStatus::StopIteration;
+      (*entry)->processed_headers_ = true;
+      (*entry)->commonHandleAfterHeadersCallback(status, end_stream);
+      if ((*entry)->end_stream_ && !state_.destroyed_) {
+        (*entry)->handle_->decodeComplete();
+      }
+      executeLocalReplyIfPrepared();
+      if (end_stream && !state_.destroyed_ &&
+          !filter_manager_callbacks_.responseHeaders().has_value()) {
+        disarmRequestTimeout();
+      }
+      return;
     }
 
     ASSERT(!(status == FilterHeadersStatus::ContinueAndDontEndStream && !(*entry)->end_stream_),
@@ -668,19 +839,23 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
     (*entry)->processed_headers_ = true;
 
     const auto continue_iteration = (*entry)->commonHandleAfterHeadersCallback(status, end_stream);
+    if (per_filter_buffer_) {
+      coalesceBodyAddedInHeaders(continue_data_entry != decoder_filters_.end() ? continue_data_entry
+                                                                               : resumed_entry,
+                                 entry, decoder_filters_.end());
+    }
     ENVOY_BUG(!continue_iteration || !stopDecoderFilterChain(),
               fmt::format(
                   "filter={} did not return StopAll or StopIteration after sending a local reply.",
                   (*entry)->filter_context_.config_name));
 
     // If this filter ended the stream, decodeComplete() should be called for it.
-    if ((*entry)->end_stream_) {
+    if ((*entry)->end_stream_ && !state_.destroyed_) {
       (*entry)->handle_->decodeComplete();
     }
 
     // Skip processing metadata after sending local reply
     if (stopDecoderFilterChain() && std::next(entry) != decoder_filters_.end()) {
-      maybeContinueDecoding(continue_data_entry);
       return;
     }
 
@@ -721,6 +896,9 @@ void FilterManager::decodeHeaders(ActiveStreamDecoderFilter* filter, RequestHead
   }
 
   maybeContinueDecoding(continue_data_entry);
+  if (state_.destroyed_) {
+    return;
+  }
 
   if (end_stream) {
     disarmRequestTimeout();
@@ -750,8 +928,12 @@ void FilterManager::decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instan
 
   for (; entry != decoder_filters_.end(); entry++) {
     ENVOY_EXECUTION_SCOPE(trackedStream(), &(*entry)->filter_context_);
+    PerFilterBufferTracker::ActiveFilterScope buffer_scope(request_buffer_tracker_, **entry);
+    // Recorded before the stop-all check: data parked at a stop-all filter has passed every
+    // earlier filter, so the filter holding it is the one allowed to modify it.
+    recordLatestDataFilter(entry, state_.latest_data_decoding_filter_, decoder_filters_);
     // If the filter pointed by entry has stopped for all frame types, return now.
-    if (handleDataIfStopAll(**entry, data, state_.decoder_filters_streaming_)) {
+    if (handleDataIfStopAll(**entry, data, state_.decoder_filters_streaming_, end_stream)) {
       return;
     }
     // If end_stream_ is marked for a filter, the data is not for this filter and filters after.
@@ -796,14 +978,16 @@ void FilterManager::decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instan
       state_.filter_call_state_ |= FilterCallState::EndOfStream;
     }
 
-    recordLatestDataFilter(entry, state_.latest_data_decoding_filter_, decoder_filters_);
-
     state_.filter_call_state_ |= FilterCallState::DecodeData;
     state_.filter_added_data_in_data_callback_ = false;
     const bool data_nonempty_before_callback = data.length() > 0;
     (*entry)->end_stream_ = end_stream && !filter_manager_callbacks_.requestTrailers();
+    // |= as the marker latches: when trailers are parked at this filter, its own buffered data
+    // is replayed to it with end_stream false, and that delivery must not retract the marker.
+    (*entry)->observed_end_stream_ |= (*entry)->end_stream_;
     FilterDataStatus status = (*entry)->handle_->decodeData(data, (*entry)->end_stream_);
-    if ((*entry)->end_stream_) {
+    // Run decodeComplete() inside the call state so an abort it triggers stops the iteration.
+    if ((*entry)->end_stream_ && !state_.destroyed_) {
       (*entry)->handle_->decodeComplete();
     }
     state_.filter_call_state_ &= ~FilterCallState::DecodeData;
@@ -813,9 +997,13 @@ void FilterManager::decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instan
     ENVOY_STREAM_LOG(trace, "decode data called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
     if (state_.decoder_filter_chain_aborted_) {
-      executeLocalReplyIfPrepared();
       ENVOY_STREAM_LOG(trace, "decodeData filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
+      executeLocalReplyIfPrepared();
+      if (end_stream && !state_.destroyed_ &&
+          !filter_manager_callbacks_.responseHeaders().has_value()) {
+        disarmRequestTimeout();
+      }
       return;
     }
 
@@ -845,6 +1033,10 @@ void FilterManager::decodeData(ActiveStreamDecoderFilter* filter, Buffer::Instan
     }
   }
 
+  if (state_.destroyed_) {
+    return;
+  }
+
   if (forward_held_trailers_) {
     // Trailers added in this pass follow the data from the filter holding them, if it iterates.
     forwardRequestTrailers();
@@ -870,6 +1062,7 @@ RequestTrailerMap& FilterManager::addDecodedTrailers() {
 
 void FilterManager::addDecodedData(ActiveStreamDecoderFilter& filter, Buffer::Instance& data,
                                    bool streaming) {
+  PerFilterBufferTracker::ActiveFilterScope buffer_scope(request_buffer_tracker_, filter);
   if (state_.filter_call_state_ == 0 ||
       (state_.filter_call_state_ & FilterCallState::DecodeHeaders) ||
       (state_.filter_call_state_ & FilterCallState::DecodeData) ||
@@ -912,6 +1105,11 @@ void FilterManager::decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTra
 
   for (; entry != decoder_filters_.end(); entry++) {
     ENVOY_EXECUTION_SCOPE(trackedStream(), &(*entry)->filter_context_);
+    // Trailers carry the end-of-stream marker: it reaches this filter's position whether the
+    // trailers are delivered to it below or parked here because it has stopped. Every current
+    // read of the marker also requires no trailers, so this is not read today; it is kept so a
+    // future reader that does not (e.g. a stream recreation check) sees the marker.
+    (*entry)->observed_end_stream_ = true;
     request_trailers_state_ = {entry->get(), false};
     // If the filter pointed by entry has stopped for all frame type, return now.
     if ((*entry)->stoppedAll()) {
@@ -921,17 +1119,25 @@ void FilterManager::decodeTrailers(ActiveStreamDecoderFilter* filter, RequestTra
     state_.filter_call_state_ |= FilterCallState::DecodeTrailers;
     FilterTrailersStatus status = (*entry)->handle_->decodeTrailers(trailers);
     request_trailers_state_.processed_ = true;
-    (*entry)->handle_->decodeComplete();
     (*entry)->end_stream_ = true;
+    // Run decodeComplete() inside the call state so an abort it triggers stops the iteration.
+    if (!state_.destroyed_) {
+      (*entry)->handle_->decodeComplete();
+    }
     state_.filter_call_state_ &= ~FilterCallState::DecodeTrailers;
     ENVOY_STREAM_LOG(trace, "decode trailers called: filter={} status={}", *this,
                      (*entry)->filter_context_.config_name, static_cast<uint64_t>(status));
     if (state_.decoder_filter_chain_aborted_) {
-      executeLocalReplyIfPrepared();
+      status = FilterTrailersStatus::StopIteration;
       ENVOY_STREAM_LOG(trace,
                        "decodeTrailers filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
-      status = FilterTrailersStatus::StopIteration;
+      (*entry)->commonHandleAfterTrailersCallback(status);
+      executeLocalReplyIfPrepared();
+      if (!state_.destroyed_ && !filter_manager_callbacks_.responseHeaders().has_value()) {
+        disarmRequestTimeout();
+      }
+      return;
     }
 
     processNewlyAddedMetadata();
@@ -1084,7 +1290,12 @@ FilterManager::commonDecodePrefix(ActiveStreamDecoderFilter* filter,
   return std::next(filter->entry());
 }
 
-void DownstreamFilterManager::onLocalReply(StreamFilterBase::LocalReplyData& data) {
+void FilterManager::rewriteLocalReply(ResponseHeaderMap& response_headers, Code& code,
+                                      std::string& /*body*/, absl::string_view& /*content_type*/) {
+  response_headers.setStatus(enumToInt(code));
+}
+
+void FilterManager::onLocalReply(StreamFilterBase::LocalReplyData& data) {
   state_.under_on_local_reply_ = true;
   filter_manager_callbacks_.onLocalReply(data.code_);
 
@@ -1096,7 +1307,7 @@ void DownstreamFilterManager::onLocalReply(StreamFilterBase::LocalReplyData& dat
   state_.under_on_local_reply_ = false;
 }
 
-void DownstreamFilterManager::sendLocalReply(
+void FilterManager::sendLocalReply(
     Code code, absl::string_view body,
     const std::function<void(ResponseHeaderMap& headers)>& modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
@@ -1108,29 +1319,35 @@ void DownstreamFilterManager::sendLocalReply(
   // are running.
   if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
     state_.decoder_filter_chain_aborted_ = true;
-  } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
+  }
+  if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
     state_.encoder_filter_chain_aborted_ = true;
   }
   // When independent half-close is enabled local reply always stops decoder filter chain.
   if (filter_manager_callbacks_.isHalfCloseEnabled()) {
     state_.decoder_filter_chain_aborted_ = true;
   }
-  // For early error handling, do a best-effort attempt to create a filter chain
-  // to ensure access logging. If the filter chain already exists this will be
-  // a no-op.
-  createDownstreamFilterChain();
 
-  streamInfo().setResponseCodeDetails(details);
+  // We ignore this call if the stream was destroyed or reset. We also ignore duplicate calls when
+  // a local reply is already prepared.
+  if (streamDestroyedOrReset() || prepared_local_reply_ != nullptr) {
+    return;
+  }
+
+  onBeforeLocalReply();
+
+  localReplyStreamInfo().setResponseCodeDetails(details);
   StreamFilterBase::LocalReplyData data{code, grpc_status, details, false, body};
   onLocalReply(data);
   if (data.reset_imminent_) {
     ENVOY_STREAM_LOG(debug, "Resetting stream due to {}. onLocalReply requested reset.", *this,
                      details);
-    filter_manager_callbacks_.resetStream(Http::StreamResetReason::LocalReset, "");
+    resetStream(Http::StreamResetReason::LocalReset, "");
     return;
   }
 
-  if (!filter_manager_callbacks_.responseHeaders().has_value() &&
+  if (!state_.non_100_response_headers_encoded_ && !state_.encoder_filter_chain_aborted_ &&
+      !filter_manager_callbacks_.responseHeaders().has_value() &&
       (!filter_manager_callbacks_.informationalHeaders().has_value() ||
        !(state_.filter_call_state_ & FilterCallState::IsEncodingMask))) {
     // If the response has not started at all, or if the only response so far is an informational
@@ -1167,7 +1384,7 @@ void DownstreamFilterManager::sendLocalReply(
     // state machine screwed up, bypass the filter chain and send the local
     // reply directly to the codec.
     //
-    sendDirectLocalReply(code, body, modify_headers, state_.is_head_request_, grpc_status);
+    sendDirectLocalReply(code, body, modify_headers, is_head_request, grpc_status);
   } else {
     // If we land in this branch, response headers have already been sent to the client.
     // All we can do at this point is reset the stream.
@@ -1175,33 +1392,29 @@ void DownstreamFilterManager::sendLocalReply(
                      *this, details);
     // TODO(snowp): This means we increment the tx_reset stat which we weren't doing previously.
     // Intended?
-    filter_manager_callbacks_.resetStream();
+    resetStream(Http::StreamResetReason::LocalReset, "");
   }
 }
 
-void DownstreamFilterManager::prepareLocalReplyViaFilterChain(
+void FilterManager::prepareLocalReplyViaFilterChain(
     bool is_grpc_request, Code code, absl::string_view body,
     const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
   ENVOY_STREAM_LOG(debug, "Preparing local reply with details {}", *this, details);
   ASSERT(!filter_manager_callbacks_.responseHeaders().has_value());
-
-  if (prepared_local_reply_) {
-    return;
-  }
+  ASSERT(prepared_local_reply_ == nullptr);
 
   prepared_local_reply_ = Utility::prepareLocalReply(
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
-            finalizeHeaders(filter_manager_callbacks_, streamInfo(), headers);
+            finalizeLocalReplyHeaders(headers);
             if (modify_headers) {
               modify_headers(headers);
             }
           },
           [this](ResponseHeaderMap& response_headers, Code& code, std::string& body,
                  absl::string_view& content_type) -> void {
-            local_reply_.rewrite(filter_manager_callbacks_.requestHeaders().ptr(), response_headers,
-                                 streamInfo(), code, body, content_type);
+            rewriteLocalReply(response_headers, code, body, content_type);
           },
           [this](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
             filter_manager_callbacks_.setResponseHeaders(std::move(headers));
@@ -1214,20 +1427,37 @@ void DownstreamFilterManager::prepareLocalReplyViaFilterChain(
       Utility::LocalReplyData{is_grpc_request, code, body, grpc_status, is_head_request});
 }
 
-void DownstreamFilterManager::executeLocalReplyIfPrepared() {
-  if (!prepared_local_reply_) {
+void FilterManager::executeLocalReplyIfPrepared() {
+  if (!prepared_local_reply_ || streamDestroyedOrReset()) {
+    prepared_local_reply_.reset();
     return;
   }
 
   ENVOY_STREAM_LOG(debug, "Executing sending local reply.", *this);
-  Utility::encodeLocalReply(state_.destroyed_, std::move(prepared_local_reply_));
+  Utility::encodeLocalReply(
+      [this]() -> bool {
+        return streamDestroyedOrReset() || state_.encoder_filter_chain_aborted_ ||
+               state_.encoder_filter_chain_complete_;
+      },
+      std::move(prepared_local_reply_));
 }
 
 FilterManager::CreateChainResult DownstreamFilterManager::createDownstreamFilterChain() {
   return createFilterChain(filter_chain_factory_);
 }
 
-void DownstreamFilterManager::sendLocalReplyViaFilterChain(
+void DownstreamFilterManager::finalizeLocalReplyHeaders(ResponseHeaderMap& headers) {
+  finalizeHeaders(filter_manager_callbacks_, streamInfo(), headers);
+}
+
+void DownstreamFilterManager::rewriteLocalReply(ResponseHeaderMap& response_headers, Code& code,
+                                                std::string& body,
+                                                absl::string_view& content_type) {
+  local_reply_.rewrite(filter_manager_callbacks_.requestHeaders().ptr(), response_headers,
+                       streamInfo(), code, body, content_type);
+}
+
+void FilterManager::sendLocalReplyViaFilterChain(
     bool is_grpc_request, Code code, absl::string_view body,
     const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
@@ -1235,18 +1465,20 @@ void DownstreamFilterManager::sendLocalReplyViaFilterChain(
   ASSERT(!filter_manager_callbacks_.responseHeaders().has_value());
 
   Utility::sendLocalReply(
-      state_.destroyed_,
+      [this]() -> bool {
+        return streamDestroyedOrReset() || state_.encoder_filter_chain_aborted_ ||
+               state_.encoder_filter_chain_complete_;
+      },
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
-            finalizeHeaders(filter_manager_callbacks_, streamInfo(), headers);
+            finalizeLocalReplyHeaders(headers);
             if (modify_headers) {
               modify_headers(headers);
             }
           },
           [this](ResponseHeaderMap& response_headers, Code& code, std::string& body,
                  absl::string_view& content_type) -> void {
-            local_reply_.rewrite(filter_manager_callbacks_.requestHeaders().ptr(), response_headers,
-                                 streamInfo(), code, body, content_type);
+            rewriteLocalReply(response_headers, code, body, content_type);
           },
           [this](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
             filter_manager_callbacks_.setResponseHeaders(std::move(headers));
@@ -1259,39 +1491,39 @@ void DownstreamFilterManager::sendLocalReplyViaFilterChain(
       Utility::LocalReplyData{is_grpc_request, code, body, grpc_status, is_head_request});
 }
 
-void DownstreamFilterManager::sendDirectLocalReply(
+void FilterManager::sendDirectLocalReply(
     Code code, absl::string_view body,
     const std::function<void(ResponseHeaderMap&)>& modify_headers, bool is_head_request,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status) {
   // Make sure we won't end up with nested watermark calls from the body buffer.
   state_.encoder_filters_streaming_ = true;
+  state_.encoder_filter_chain_aborted_ = true;
   const bool flush_saved_response_metadata = Runtime::runtimeFeatureEnabled(
       "envoy.reloadable_features.direct_local_reply_flush_saved_response_metadata");
   const auto encode_saved_metadata_and_end_stream = [this]() -> void {
     encodeSavedResponseMetadataToCodec();
-    if (state_.saw_downstream_reset_) {
+    if (streamDestroyedOrReset()) {
       return;
     }
     Buffer::OwnedImpl empty_data;
     filter_manager_callbacks_.encodeData(empty_data, true);
-    if (state_.saw_downstream_reset_) {
+    if (streamDestroyedOrReset()) {
       return;
     }
     maybeEndEncode(true);
   };
   Http::Utility::sendLocalReply(
-      state_.destroyed_,
+      [this]() -> bool { return streamDestroyedOrReset(); },
       Utility::EncodeFunctions{
           [this, modify_headers](ResponseHeaderMap& headers) -> void {
-            finalizeHeaders(filter_manager_callbacks_, streamInfo(), headers);
+            finalizeLocalReplyHeaders(headers);
             if (modify_headers) {
               modify_headers(headers);
             }
           },
           [&](ResponseHeaderMap& response_headers, Code& code, std::string& body,
               absl::string_view& content_type) -> void {
-            local_reply_.rewrite(filter_manager_callbacks_.requestHeaders().ptr(), response_headers,
-                                 streamInfo(), code, body, content_type);
+            rewriteLocalReply(response_headers, code, body, content_type);
           },
           [&](ResponseHeaderMapPtr&& response_headers, bool end_stream) -> void {
             // Move the response headers into the FilterManager to make sure they're visible to
@@ -1303,7 +1535,7 @@ void DownstreamFilterManager::sendDirectLocalReply(
             state_.non_100_response_headers_encoded_ = true;
             filter_manager_callbacks_.encodeHeaders(*filter_manager_callbacks_.responseHeaders(),
                                                     end_stream && !end_stream_after_metadata);
-            if (state_.saw_downstream_reset_) {
+            if (streamDestroyedOrReset()) {
               return;
             }
             if (end_stream_after_metadata) {
@@ -1316,7 +1548,7 @@ void DownstreamFilterManager::sendDirectLocalReply(
             const bool end_stream_after_metadata =
                 flush_saved_response_metadata && end_stream && hasSavedResponseMetadata();
             filter_manager_callbacks_.encodeData(data, end_stream && !end_stream_after_metadata);
-            if (state_.saw_downstream_reset_) {
+            if (streamDestroyedOrReset()) {
               return;
             }
             if (end_stream_after_metadata) {
@@ -1365,7 +1597,9 @@ void FilterManager::encode1xxHeaders(ActiveStreamEncoderFilter* filter,
     }
   }
 
-  filter_manager_callbacks_.encode1xxHeaders(headers);
+  if (!streamDestroyedOrReset()) {
+    filter_manager_callbacks_.encode1xxHeaders(headers);
+  }
 }
 
 void FilterManager::maybeContinueEncoding(StreamEncoderFilters::Iterator continue_data_entry) {
@@ -1392,12 +1626,17 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
   StreamEncoderFilters::Iterator entry =
       commonEncodePrefix(filter, end_stream, FilterIterationStartState::AlwaysStartFromNext);
   StreamEncoderFilters::Iterator continue_data_entry = encoder_filters_.end();
+  // See decodeHeaders().
+  const StreamEncoderFilters::Iterator resumed_entry =
+      (filter != nullptr && !end_stream) ? filter->entry() : encoder_filters_.end();
 
   for (; entry != encoder_filters_.end(); entry++) {
     ENVOY_EXECUTION_SCOPE(trackedStream(), &(*entry)->filter_context_);
     ASSERT(!(state_.filter_call_state_ & FilterCallState::EncodeHeaders));
     state_.filter_call_state_ |= FilterCallState::EncodeHeaders;
     (*entry)->end_stream_ = (end_stream && continue_data_entry == encoder_filters_.end());
+    // |= as the marker latches: a later non-terminal delivery must not retract it.
+    (*entry)->observed_end_stream_ |= (*entry)->end_stream_;
     if ((*entry)->end_stream_) {
       state_.filter_call_state_ |= FilterCallState::EndOfStream;
     }
@@ -1423,14 +1662,19 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
     (*entry)->processed_headers_ = true;
 
     const auto continue_iteration = (*entry)->commonHandleAfterHeadersCallback(status, end_stream);
+    if (per_filter_buffer_) {
+      coalesceBodyAddedInHeaders(continue_data_entry != encoder_filters_.end() ? continue_data_entry
+                                                                               : resumed_entry,
+                                 entry, encoder_filters_.end());
+    }
 
     // If this filter ended the stream, encodeComplete() should be called for it.
-    if ((*entry)->end_stream_) {
+    if ((*entry)->end_stream_ && !state_.destroyed_) {
       (*entry)->handle_->encodeComplete();
     }
 
     if (!continue_iteration) {
-      if (!(*entry)->end_stream_) {
+      if (!(*entry)->end_stream_ && !state_.destroyed_) {
         maybeContinueEncoding(continue_data_entry);
       }
       return;
@@ -1461,12 +1705,12 @@ void FilterManager::encodeHeaders(ActiveStreamEncoderFilter* filter, ResponseHea
   const bool modified_end_stream = (end_stream && continue_data_entry == encoder_filters_.end());
   state_.non_100_response_headers_encoded_ = true;
   filter_manager_callbacks_.encodeHeaders(headers, modified_end_stream);
-  if (state_.saw_downstream_reset_) {
+  if (streamDestroyedOrReset()) {
     return;
   }
   maybeEndEncode(modified_end_stream);
 
-  if (!modified_end_stream) {
+  if (!modified_end_stream && !state_.destroyed_) {
     maybeContinueEncoding(continue_data_entry);
   }
 }
@@ -1547,7 +1791,7 @@ void FilterManager::encodeSavedResponseMetadataToCodec() {
     for (auto& metadata_map : *entry->saved_response_metadata_) {
       if (metadata_map != nullptr && !metadata_map->empty()) {
         filter_manager_callbacks_.encodeMetadata(std::move(metadata_map));
-        if (state_.saw_downstream_reset_) {
+        if (streamDestroyedOrReset()) {
           return;
         }
       }
@@ -1569,6 +1813,7 @@ ResponseTrailerMap& FilterManager::addEncodedTrailers() {
 
 void FilterManager::addEncodedData(ActiveStreamEncoderFilter& filter, Buffer::Instance& data,
                                    bool streaming) {
+  PerFilterBufferTracker::ActiveFilterScope buffer_scope(response_buffer_tracker_, filter);
   if (state_.filter_call_state_ == 0 ||
       (state_.filter_call_state_ & FilterCallState::EncodeHeaders) ||
       (state_.filter_call_state_ & FilterCallState::EncodeData) ||
@@ -1607,8 +1852,11 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
   const bool trailers_exists_at_start = filter_manager_callbacks_.responseTrailers().has_value();
   for (; entry != encoder_filters_.end(); entry++) {
     ENVOY_EXECUTION_SCOPE(trackedStream(), &(*entry)->filter_context_);
+    PerFilterBufferTracker::ActiveFilterScope buffer_scope(response_buffer_tracker_, **entry);
+    // See the comment in decodeData().
+    recordLatestDataFilter(entry, state_.latest_data_encoding_filter_, encoder_filters_);
     // If the filter pointed by entry has stopped for all frame type, return now.
-    if (handleDataIfStopAll(**entry, data, state_.encoder_filters_streaming_)) {
+    if (handleDataIfStopAll(**entry, data, state_.encoder_filters_streaming_, end_stream)) {
       return;
     }
     // If end_stream_ is marked for a filter, the data is not for this filter and filters after.
@@ -1626,18 +1874,19 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
       state_.filter_call_state_ |= FilterCallState::EndOfStream;
     }
 
-    recordLatestDataFilter(entry, state_.latest_data_encoding_filter_, encoder_filters_);
-
     state_.filter_added_data_in_data_callback_ = false;
     const bool data_nonempty_before_callback = data.length() > 0;
     (*entry)->end_stream_ = end_stream && !filter_manager_callbacks_.responseTrailers();
+    // |= as the marker latches: when trailers are parked at this filter, its own buffered data
+    // is replayed to it with end_stream false, and that delivery must not retract the marker.
+    (*entry)->observed_end_stream_ |= (*entry)->end_stream_;
     FilterDataStatus status = (*entry)->handle_->encodeData(data, (*entry)->end_stream_);
     if (state_.encoder_filter_chain_aborted_) {
       ENVOY_STREAM_LOG(trace, "encodeData filter iteration aborted due to local reply: filter={}",
                        *this, (*entry)->filter_context_.config_name);
       status = FilterDataStatus::StopIterationNoBuffer;
     }
-    if ((*entry)->end_stream_) {
+    if ((*entry)->end_stream_ && !state_.destroyed_) {
       (*entry)->handle_->encodeComplete();
     }
     state_.filter_call_state_ &= ~FilterCallState::EncodeData;
@@ -1664,7 +1913,7 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
 
   const bool modified_end_stream = end_stream && trailers_added_entry == encoder_filters_.end();
   filter_manager_callbacks_.encodeData(data, modified_end_stream);
-  if (state_.saw_downstream_reset_) {
+  if (streamDestroyedOrReset()) {
     return;
   }
   maybeEndEncode(modified_end_stream);
@@ -1672,7 +1921,7 @@ void FilterManager::encodeData(ActiveStreamEncoderFilter* filter, Buffer::Instan
   if (forward_held_trailers_) {
     // Trailers added in this pass follow the data from the filter holding them, if it iterates.
     forwardResponseTrailers();
-  } else if (trailers_added_entry != encoder_filters_.end()) {
+  } else if (trailers_added_entry != encoder_filters_.end() && !state_.destroyed_) {
     // If trailers were adding during encodeData we need to trigger decodeTrailers in order
     // to allow filters to process the trailers.
     encodeTrailers(trailers_added_entry->get(), *filter_manager_callbacks_.responseTrailers());
@@ -1688,6 +1937,11 @@ void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTr
       commonEncodePrefix(filter, true, filter_iteration_start_state);
   for (; entry != encoder_filters_.end(); entry++) {
     ENVOY_EXECUTION_SCOPE(trackedStream(), &(*entry)->filter_context_);
+    // Trailers carry the end-of-stream marker: it reaches this filter's position whether the
+    // trailers are delivered to it below or parked here because it has stopped. Every current
+    // read of the marker also requires no trailers, so this is not read today; it is kept so a
+    // future reader that does not (e.g. a stream recreation check) sees the marker.
+    (*entry)->observed_end_stream_ = true;
     response_trailers_state_ = {entry->get(), false};
     // If the filter pointed by entry has stopped for all frame type, return now.
     if ((*entry)->stoppedAll()) {
@@ -1697,7 +1951,15 @@ void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTr
     state_.filter_call_state_ |= FilterCallState::EncodeTrailers;
     FilterTrailersStatus status = (*entry)->handle_->encodeTrailers(trailers);
     response_trailers_state_.processed_ = true;
-    (*entry)->handle_->encodeComplete();
+    if (state_.encoder_filter_chain_aborted_) {
+      ENVOY_STREAM_LOG(trace,
+                       "encodeTrailers filter iteration aborted due to local reply: filter={}",
+                       *this, (*entry)->filter_context_.config_name);
+      status = FilterTrailersStatus::StopIteration;
+    }
+    if (!state_.destroyed_) {
+      (*entry)->handle_->encodeComplete();
+    }
     (*entry)->end_stream_ = true;
     state_.filter_call_state_ &= ~FilterCallState::EncodeTrailers;
     ENVOY_STREAM_LOG(trace, "encode trailers called: filter={} status={}", *this,
@@ -1710,7 +1972,7 @@ void FilterManager::encodeTrailers(ActiveStreamEncoderFilter* filter, ResponseTr
   // The trailers have left the chain.
   response_trailers_state_ = {};
   filter_manager_callbacks_.encodeTrailers(trailers);
-  if (state_.saw_downstream_reset_) {
+  if (streamDestroyedOrReset()) {
     return;
   }
   maybeEndEncode(true);
@@ -1725,7 +1987,7 @@ void FilterManager::forwardResponseTrailers() {
   // it, and may already have destroyed the filters.
   if (holder == nullptr || (state_.filter_call_state_ & FilterCallState::EncodeTrailers) ||
       !filter_manager_callbacks_.responseTrailers().has_value() || stopEncoderFilterChain() ||
-      state_.encoder_filter_chain_complete_ || state_.destroyed_ || state_.saw_downstream_reset_) {
+      state_.encoder_filter_chain_complete_ || streamDestroyedOrReset()) {
     return;
   }
   if (!response_trailers_state_.processed_) {
@@ -1787,7 +2049,9 @@ void FilterManager::checkAndCloseStreamIfFullyClosed() {
   // TODO(yanavlasov): to support this case the codec needs to notify HCM that it has closed its low
   // level stream
   //                   to avoid use-after-free when HCM cleans-up its ActiveStream
-  const bool downstream_client_sent_end_stream = decoderObservedEndStream();
+  // A decoder filter still injecting the request body means the request is not finished yet.
+  const bool downstream_client_sent_end_stream =
+      decoderObservedEndStream() && !decoderInjectionPending();
   const bool decoder_filter_chain_paused =
       !state_.decoder_filter_chain_complete_ && !state_.decoder_filter_chain_aborted_;
   if (state_.encoder_filter_chain_complete_ && downstream_client_sent_end_stream &&
@@ -1819,11 +2083,14 @@ bool FilterManager::processNewlyAddedMetadata() {
 }
 
 bool FilterManager::handleDataIfStopAll(ActiveStreamFilterBase& filter, Buffer::Instance& data,
-                                        bool& filter_streaming) {
+                                        bool& filter_streaming, bool end_stream) {
   if (filter.stoppedAll()) {
     ASSERT(!filter.canIterate());
     filter_streaming =
         filter.iteration_state_ == ActiveStreamFilterBase::IterationState::StopAllWatermark;
+    // The data (and the end-of-stream marker, if it carries one) parks at this filter's position
+    // until iteration resumes here.
+    filter.observed_end_stream_ |= end_stream;
     filter.commonHandleBufferData(data);
     return true;
   }
@@ -1873,6 +2140,11 @@ void FilterManager::setBufferLimit(uint64_t new_limit) {
   if (buffered_response_data_) {
     buffered_response_data_->setWatermarks(buffer_limit_);
   }
+  if (!per_filter_buffer_) {
+    return;
+  }
+  request_buffer_tracker_.setLimit(buffer_limit_);
+  response_buffer_tracker_.setLimit(buffer_limit_);
 }
 
 Buffer::InstancePtr FilterManager::takeBufferedRequestData() {
@@ -1880,6 +2152,20 @@ Buffer::InstancePtr FilterManager::takeBufferedRequestData() {
   if (buffered_request_data_ != nullptr && buffered_request_data_->length() > 0) {
     data = std::make_unique<Buffer::OwnedImpl>();
     data->move(*buffered_request_data_);
+  }
+  if (!per_filter_buffer_) {
+    return data;
+  }
+  // Data buffered at a later chain position entered the stream earlier, so walk the chain in
+  // reverse to restore the byte order.
+  for (auto& entry : std::views::reverse(decoder_filters_.entries_)) {
+    Buffer::InstancePtr& buffered = entry->buffered_data_;
+    if (buffered != nullptr && buffered->length() > 0) {
+      if (data == nullptr) {
+        data = std::make_unique<Buffer::OwnedImpl>();
+      }
+      data->move(*buffered);
+    }
   }
   return data;
 }
@@ -2019,8 +2305,11 @@ void ActiveStreamDecoderFilter::removeUpstreamWatermarkCallbacks(
 bool ActiveStreamDecoderFilter::recreateStream(const ResponseHeaderMap* headers) {
   // Because the filter's and the HCM view of if the stream has a body and if
   // the stream is complete may differ, re-check bytesReceived() to make sure
-  // there was no body from the HCM's point of view.
-  if (!observedEndStream()) {
+  // there was no body from the HCM's point of view. This deliberately checks the stream-level
+  // flag rather than this filter's positional marker: recreation requires the whole request to
+  // have been received, wherever it is currently buffered. A filter still injecting the request
+  // body holds bytes the recreated stream would not replay.
+  if (!parent_.decoderObservedEndStream() || parent_.decoderInjectionPending()) {
     return false;
   }
 
@@ -2064,6 +2353,9 @@ Network::Socket::OptionsSharedPtr ActiveStreamDecoderFilter::getUpstreamSocketOp
 }
 
 Buffer::InstancePtr ActiveStreamEncoderFilter::createBuffer() {
+  if (parent_.per_filter_buffer_) {
+    return std::make_unique<PerFilterBuffer>(parent_.response_buffer_tracker_);
+  }
   auto buffer = dispatcher().getWatermarkFactory().createBuffer(
       [this]() -> void { parent_.responseDataDrained(); },
       [this]() -> void { parent_.responseDataTooLarge(nullptr); },
@@ -2072,9 +2364,9 @@ Buffer::InstancePtr ActiveStreamEncoderFilter::createBuffer() {
   return buffer;
 }
 Buffer::InstancePtr& ActiveStreamEncoderFilter::bufferedData() {
-  return parent_.buffered_response_data_;
+  return parent_.per_filter_buffer_ ? buffered_data_ : parent_.buffered_response_data_;
 }
-bool ActiveStreamEncoderFilter::observedEndStream() {
+bool ActiveStreamEncoderFilter::streamObservedEndStream() const {
   return parent_.state_.observed_encode_end_stream_;
 }
 bool ActiveStreamEncoderFilter::has1xxHeaders() {
@@ -2142,12 +2434,15 @@ void ActiveStreamEncoderFilter::addEncodedData(Buffer::Instance& data, bool stre
 void ActiveStreamEncoderFilter::injectEncodedDataToFilterChain(Buffer::Instance& data,
                                                                bool end_stream) {
   injectEncodedHeadersToFilterChain(false);
-  if (Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.ext_proc_inject_data_with_state_update")) {
+  // The end-of-stream marker originates (or is retracted) at this filter's position.
+  observed_end_stream_ = end_stream;
+  // With per-filter buffer, the stream-level flag is left untouched: it records what the
+  // upstream actually sent.
+  if (!parent_.per_filter_buffer_ && parent_.inject_data_with_state_update_) {
     parent_.state_.observed_encode_end_stream_ = end_stream;
-    ENVOY_STREAM_LOG(trace, "injectEncodedDataToFilterChain with end_stream updated: {}", parent_,
-                     end_stream);
   }
+  ENVOY_STREAM_LOG(trace, "injectEncodedDataToFilterChain with end_stream: {}", parent_,
+                   end_stream);
   parent_.encodeData(this, data, end_stream,
                      FilterManager::FilterIterationStartState::CanStartFromCurrent);
 }
@@ -2155,6 +2450,8 @@ void ActiveStreamEncoderFilter::injectEncodedDataToFilterChain(Buffer::Instance&
 void ActiveStreamEncoderFilter::injectEncodedHeadersToFilterChain(bool end_stream) {
   if (!headers_continued_) {
     headers_continued_ = true;
+    // Headers injected with end of stream carry the marker from this filter's position.
+    observed_end_stream_ |= end_stream;
     doHeaders(end_stream);
   }
 }
@@ -2185,7 +2482,13 @@ const Buffer::Instance* ActiveStreamEncoderFilter::encodingBuffer() { return buf
 
 void ActiveStreamEncoderFilter::modifyEncodingBuffer(
     std::function<void(Buffer::Instance&)> callback) {
-  ASSERT(parent_.state_.latest_data_encoding_filter_ == this);
+  PerFilterBufferTracker::ActiveFilterScope buffer_scope(parent_.response_buffer_tracker_, *this);
+  // With per-filter buffer, the filter only modifies the data it holds itself.
+  ASSERT(parent_.per_filter_buffer_ || parent_.state_.latest_data_encoding_filter_ == this);
+  if (parent_.per_filter_buffer_ && bufferedData() == nullptr) {
+    IS_ENVOY_BUG("modifyEncodingBuffer() called by a filter that holds no buffered data");
+    return;
+  }
   callback(*bufferedData());
 }
 
@@ -2231,13 +2534,10 @@ void FilterManager::responseDataDrained() {
 
 void FilterManager::resetStream(StreamResetReason reason,
                                 absl::string_view transport_failure_reason) {
-  // Stop filter chain iteration if stream is reset while filter decoding or encoding callbacks
-  // are running.
-  if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
-    state_.decoder_filter_chain_aborted_ = true;
-  } else if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
-    state_.encoder_filter_chain_aborted_ = true;
-  }
+  state_.decoder_filter_chain_aborted_ = true;
+  state_.encoder_filter_chain_aborted_ = true;
+  state_.saw_local_reset_ = true;
+  prepared_local_reply_.reset();
 
   filter_manager_callbacks_.resetStream(reason, transport_failure_reason);
 }
