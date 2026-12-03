@@ -34,7 +34,7 @@ aio-run-runner==0.4.1 \
     --hash=sha256:03c2978e4c7e1d02a55e25b0c081603d7900387bcce4fe80b8e8af8f3284e05b \
     --hash=sha256:43c80688c50ba3a528d88635fee5653b9f0f40fc4a036e1aeaddf8ada3794d2e
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   aio-run-checker
     #   envoy-base-utils
     #   envoy-docs-sphinx-runner
@@ -509,17 +509,17 @@ envoy-base-utils==0.6.12 \
     --hash=sha256:8b860c9d88493f1eb1044cc48fa9ae953cd31d9da77102d05e9c6af65ff14eae \
     --hash=sha256:d2ab511a1f6f59f7319c6dc6b70088bad139be2165466ed9ce6932b0c96faa02
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-code-check
     #   envoy-docs-sphinx-runner
 envoy-code-check==0.6.10 \
     --hash=sha256:4d76314c019af45d23d7fe004a76e24e8f009040a5743a4a82db2de066a08eb6 \
     --hash=sha256:f0357c197427b2e5c88ddade4a9abef1a35bf86d90ce2b522acdde2288085ff7
-    # via -r requirements.in
+    # via -r tools/python/requirements.in
 envoy-docs-sphinx-runner==0.3.2 \
     --hash=sha256:76ca59da2237b6aabc453ed067808aa7d603913e1de0ad8b2db3dddee99190be \
     --hash=sha256:fb66b380809bf910e45c904477510c0ccb2c808f65ff7a8794d9c65ab3d3bbae
-    # via -r requirements.in
+    # via -r tools/python/requirements.in
 flake8==7.3.0 \
     --hash=sha256:b9696257b9ce8beb888cdbe31cf885c90d31928fe202be0889a7cdafad32f01e \
     --hash=sha256:fe044858146b9fc69b551a4b490d69cf960fcb78ad1edcb84e7fbb1b4a8e3872
@@ -528,115 +528,61 @@ flake8==7.3.0 \
     #   pep8-naming
 frozendict==2.5.1 \
     --hash=sha256:0321bfcaaa30654b358000d1e395dca4710a8202f2e5d4ac228cd22867b7dab9 \
-    --hash=sha256:0321bfcaaa30654b358000d1e395dca4710a8202f2e5d4ac228cd22867b7dab9 \
-    --hash=sha256:03ac45992f8a11bca91641858216b41381f08df7990b843b8719faba40ccafa5 \
     --hash=sha256:03ac45992f8a11bca91641858216b41381f08df7990b843b8719faba40ccafa5 \
     --hash=sha256:06ef3d03b853527c29603a4c3433f94a14cc08041061ce8231d7101a55006320 \
-    --hash=sha256:06ef3d03b853527c29603a4c3433f94a14cc08041061ce8231d7101a55006320 \
-    --hash=sha256:0e2803b9f41dcd3ee6c1680cc425a0e5115b34d26e21f2b167832eac84f6926f \
     --hash=sha256:0e2803b9f41dcd3ee6c1680cc425a0e5115b34d26e21f2b167832eac84f6926f \
     --hash=sha256:10c706277990e80d520df2b3d4c4bc3d17d8e75e1fd278f5cab976d1c40e7182 \
-    --hash=sha256:10c706277990e80d520df2b3d4c4bc3d17d8e75e1fd278f5cab976d1c40e7182 \
-    --hash=sha256:10f3c12ca91910f97c29197372eb11bf1bc4e64ffbff8eb3bc4ca965ecfef1fc \
     --hash=sha256:10f3c12ca91910f97c29197372eb11bf1bc4e64ffbff8eb3bc4ca965ecfef1fc \
     --hash=sha256:11e8070834a81b14ffaef809f4a061dcd0fbab898f9ea07fb8d972b59648771a \
-    --hash=sha256:11e8070834a81b14ffaef809f4a061dcd0fbab898f9ea07fb8d972b59648771a \
-    --hash=sha256:1dd1512f0f1907a63df39fef970b3ddf2c70b95eb16faccdd2cc9a951a5f25c9 \
     --hash=sha256:1dd1512f0f1907a63df39fef970b3ddf2c70b95eb16faccdd2cc9a951a5f25c9 \
     --hash=sha256:22fd0dab2479b5f8bd9e0697351caeb8278b71d790e2aca6ae005c17c7050f41 \
-    --hash=sha256:22fd0dab2479b5f8bd9e0697351caeb8278b71d790e2aca6ae005c17c7050f41 \
-    --hash=sha256:258f1ce2eecaa9bf48d4a6fe5d67ee6780e2b1dadddcc3dcb97eb1610268aa7b \
     --hash=sha256:258f1ce2eecaa9bf48d4a6fe5d67ee6780e2b1dadddcc3dcb97eb1610268aa7b \
     --hash=sha256:268ff626de7d8e740233fba372099e355bffbc7e0a217f7949fda359ad3a51ba \
-    --hash=sha256:268ff626de7d8e740233fba372099e355bffbc7e0a217f7949fda359ad3a51ba \
-    --hash=sha256:2f085ad897a9fdecb3a13eccb8739809204f39b16dc7c63329d492e4fb133661 \
     --hash=sha256:2f085ad897a9fdecb3a13eccb8739809204f39b16dc7c63329d492e4fb133661 \
     --hash=sha256:301cfca94c4f09202488274cbd648cb32a10f3b0c64f830012f045fedb04b72c \
-    --hash=sha256:301cfca94c4f09202488274cbd648cb32a10f3b0c64f830012f045fedb04b72c \
-    --hash=sha256:34e4449bd9d382701ccb64436534712055f1025fb0f294724eecbc3e768771bc \
     --hash=sha256:34e4449bd9d382701ccb64436534712055f1025fb0f294724eecbc3e768771bc \
     --hash=sha256:35a01d3607f8faa2e85daa888941331e044c4b595c5972090669bf2dc42d4199 \
-    --hash=sha256:35a01d3607f8faa2e85daa888941331e044c4b595c5972090669bf2dc42d4199 \
-    --hash=sha256:3b291e54c17740ee02798d7f18290882f36a10b0388b76d89ab51d6fe716399d \
     --hash=sha256:3b291e54c17740ee02798d7f18290882f36a10b0388b76d89ab51d6fe716399d \
     --hash=sha256:3c484e2853f049d9b15f5901fad749e0e506e909a2a09dd4bed208f747768fd9 \
-    --hash=sha256:3c484e2853f049d9b15f5901fad749e0e506e909a2a09dd4bed208f747768fd9 \
-    --hash=sha256:3ec77c06a741bf5b3ec7c6e8bfb2462760941fff01d3605479d989b31dac06de \
     --hash=sha256:3ec77c06a741bf5b3ec7c6e8bfb2462760941fff01d3605479d989b31dac06de \
     --hash=sha256:44b40357abcafe4e12d8065a6166910be81b3ecaf320b9ef117b8f64653f1edf \
-    --hash=sha256:44b40357abcafe4e12d8065a6166910be81b3ecaf320b9ef117b8f64653f1edf \
-    --hash=sha256:4ac6100e4065316d954a6d921178d09e6dc50ac20e49f0848f1a9fa4f2d44352 \
     --hash=sha256:4ac6100e4065316d954a6d921178d09e6dc50ac20e49f0848f1a9fa4f2d44352 \
     --hash=sha256:4c952945ed419af55f0fb80777fdd67c61f80734891cab28e6164bd7d05a877a \
-    --hash=sha256:4c952945ed419af55f0fb80777fdd67c61f80734891cab28e6164bd7d05a877a \
-    --hash=sha256:4f8b7638dd090267de7f3197395fbc2e78a05fc3ecf8c900c9f190476c142238 \
     --hash=sha256:4f8b7638dd090267de7f3197395fbc2e78a05fc3ecf8c900c9f190476c142238 \
     --hash=sha256:4fc9ff72a431efab83f2bf655e2af96d4c709eda3ebef54cd4b6d05e3b7c3940 \
-    --hash=sha256:4fc9ff72a431efab83f2bf655e2af96d4c709eda3ebef54cd4b6d05e3b7c3940 \
-    --hash=sha256:509db063b2b1ecddd328b0aee0e855cedac08b637f3a7b5fe80b6e2535126e9f \
     --hash=sha256:509db063b2b1ecddd328b0aee0e855cedac08b637f3a7b5fe80b6e2535126e9f \
     --hash=sha256:52618b53539e2c4f8dd9ba0427b970acca305e99515618b9e37911104f1067a2 \
-    --hash=sha256:52618b53539e2c4f8dd9ba0427b970acca305e99515618b9e37911104f1067a2 \
-    --hash=sha256:53a8fdc807db8d7e9c05e76b89057b2bcd40f8eb198aeb28138ea33564c7ee0f \
     --hash=sha256:53a8fdc807db8d7e9c05e76b89057b2bcd40f8eb198aeb28138ea33564c7ee0f \
     --hash=sha256:545b7ad020c291f7889215e67484e15064a21d2338e6758cdf81479d42cb61c9 \
-    --hash=sha256:545b7ad020c291f7889215e67484e15064a21d2338e6758cdf81479d42cb61c9 \
-    --hash=sha256:586bd91b6f08c1cce823a724da4eab2a758eb739109a278c3ed427bac2d1a224 \
     --hash=sha256:586bd91b6f08c1cce823a724da4eab2a758eb739109a278c3ed427bac2d1a224 \
     --hash=sha256:6823bd6af19771b7081794ee63e2f1af04bd8181d7f4f945df8d006cecf8d3a9 \
-    --hash=sha256:6823bd6af19771b7081794ee63e2f1af04bd8181d7f4f945df8d006cecf8d3a9 \
-    --hash=sha256:6cf2059c7cc631810587ee59e22d4d31d34bc53cea995750c02b2c8fb874a417 \
     --hash=sha256:6cf2059c7cc631810587ee59e22d4d31d34bc53cea995750c02b2c8fb874a417 \
     --hash=sha256:6e99aacacd020ad70207553a97a82761eecafea5786bb1a9fc721af5027c2dd9 \
-    --hash=sha256:6e99aacacd020ad70207553a97a82761eecafea5786bb1a9fc721af5027c2dd9 \
-    --hash=sha256:75a50a8e4fd232fb242c32b7d78975a7aee2828baa5e9b1e0151d91fda61e2b1 \
     --hash=sha256:75a50a8e4fd232fb242c32b7d78975a7aee2828baa5e9b1e0151d91fda61e2b1 \
     --hash=sha256:8b6cd673dda267d716f6b44a19aa2dbbe43cb0759b2785f224b41c401947f732 \
-    --hash=sha256:8b6cd673dda267d716f6b44a19aa2dbbe43cb0759b2785f224b41c401947f732 \
-    --hash=sha256:8cae5bfba358da3991168560e2455f5df3c11667c8e185b026178a0bbd84a30e \
     --hash=sha256:8cae5bfba358da3991168560e2455f5df3c11667c8e185b026178a0bbd84a30e \
     --hash=sha256:9621fa37304a5fbeaccacd9e5bd4cf601d7d39a1464b6310e04dc07cc9c4eab9 \
-    --hash=sha256:9621fa37304a5fbeaccacd9e5bd4cf601d7d39a1464b6310e04dc07cc9c4eab9 \
-    --hash=sha256:9c8f1f2a776c16d89b40f7648d01ce06fd398031e98e244851616409ed08b54e \
     --hash=sha256:9c8f1f2a776c16d89b40f7648d01ce06fd398031e98e244851616409ed08b54e \
     --hash=sha256:9e2e693e28d1cfb8df26cdeb877c763ceafecaa32cdcfaee513b000bf67727cd \
-    --hash=sha256:9e2e693e28d1cfb8df26cdeb877c763ceafecaa32cdcfaee513b000bf67727cd \
-    --hash=sha256:a0228985e8099f44416bdd949ac4ccf7d916944f11db03e07fefa0835c98a9a3 \
     --hash=sha256:a0228985e8099f44416bdd949ac4ccf7d916944f11db03e07fefa0835c98a9a3 \
     --hash=sha256:a05b2be37c3abbb385df5662f5083a1b88e5bf4237180a45e430d54d4cd44206 \
-    --hash=sha256:a05b2be37c3abbb385df5662f5083a1b88e5bf4237180a45e430d54d4cd44206 \
-    --hash=sha256:a4852ff0507b0aefc1f7956c5724dcbbfdbd298cb7e2fb0e9973a427b3e47936 \
     --hash=sha256:a4852ff0507b0aefc1f7956c5724dcbbfdbd298cb7e2fb0e9973a427b3e47936 \
     --hash=sha256:a7596eacbba13713b82c851bcb5c1da7b44f6a166ef1cf887c4d5fd6d6e9c7d6 \
-    --hash=sha256:a7596eacbba13713b82c851bcb5c1da7b44f6a166ef1cf887c4d5fd6d6e9c7d6 \
-    --hash=sha256:acd3e0c1c296d181b6a58d006b55083fccc1483d1f763e8e040cb1076b72ae23 \
     --hash=sha256:acd3e0c1c296d181b6a58d006b55083fccc1483d1f763e8e040cb1076b72ae23 \
     --hash=sha256:b2521d1e4278ddfaefb2704170a58142e29df48ad4c83c651470985b10cfb792 \
-    --hash=sha256:b2521d1e4278ddfaefb2704170a58142e29df48ad4c83c651470985b10cfb792 \
-    --hash=sha256:b49f3c24b6ebca99521cfd63a54e49e3b99ba298eaddee712cfb823b446683b7 \
     --hash=sha256:b49f3c24b6ebca99521cfd63a54e49e3b99ba298eaddee712cfb823b446683b7 \
     --hash=sha256:b6db50744d31396e2950195aeb1ab4beb7766f277845f4654c871d38b824f5bf \
-    --hash=sha256:b6db50744d31396e2950195aeb1ab4beb7766f277845f4654c871d38b824f5bf \
-    --hash=sha256:b6e602e286b912beca1e12615f50eda6c74646b440c8cfde34221adee6c98c5e \
     --hash=sha256:b6e602e286b912beca1e12615f50eda6c74646b440c8cfde34221adee6c98c5e \
     --hash=sha256:b79b0c133220c5976ff05b8bfe3c1215119caa6255f477a309151fd5e2c2c0c3 \
-    --hash=sha256:b79b0c133220c5976ff05b8bfe3c1215119caa6255f477a309151fd5e2c2c0c3 \
-    --hash=sha256:bd54d261eeb5764e86486a624ea9fdbd76540222a0957fae2f92b2eb1adbb2b9 \
     --hash=sha256:bd54d261eeb5764e86486a624ea9fdbd76540222a0957fae2f92b2eb1adbb2b9 \
     --hash=sha256:bf31d18fbbe835bc043f8a0b984023987cdf6f3f64879e4c73d099ca890d9ff3 \
-    --hash=sha256:bf31d18fbbe835bc043f8a0b984023987cdf6f3f64879e4c73d099ca890d9ff3 \
-    --hash=sha256:c5b320ea059125678f0dc0a821ac5d4f2b42bbba5f95fe7b3830b7a063d960c6 \
     --hash=sha256:c5b320ea059125678f0dc0a821ac5d4f2b42bbba5f95fe7b3830b7a063d960c6 \
     --hash=sha256:c8da4d485d2c1cf7e79291a4c38f35d69adbca75829b8b2ef4ef9d6216cada0f \
-    --hash=sha256:c8da4d485d2c1cf7e79291a4c38f35d69adbca75829b8b2ef4ef9d6216cada0f \
-    --hash=sha256:ddaa5c7538e688e161e2695293c4e2aca0d439594cf4ae2949ac0b323b68f7e9 \
     --hash=sha256:ddaa5c7538e688e161e2695293c4e2aca0d439594cf4ae2949ac0b323b68f7e9 \
     --hash=sha256:fec61966881770afbb3bfd3ce8566a2b42941a8a45ef622501e2599bb61e3790 \
-    --hash=sha256:fec61966881770afbb3bfd3ce8566a2b42941a8a45ef622501e2599bb61e3790 \
-    --hash=sha256:ff31f60c91b8fa91ff1bc8d802f94be3a2386b5250ba19622f06eec9bdabb8f7 \
     --hash=sha256:ff31f60c91b8fa91ff1bc8d802f94be3a2386b5250ba19622f06eec9bdabb8f7
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   aio-run-runner
     #   envoy-base-utils
 frozenlist==1.8.0 \
@@ -795,7 +741,7 @@ jinja2==3.1.6 \
     --hash=sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d \
     --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-base-utils
     #   sphinx
 markupsafe==3.0.3 \
@@ -1149,7 +1095,7 @@ packaging==26.3 \
     --hash=sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   aio-api-github
     #   envoy-base-utils
     #   envoy-code-check
@@ -1293,16 +1239,17 @@ propcache==0.4.1 \
     # via
     #   aiohttp
     #   yarl
-protobuf==7.35.1 \
-    --hash=sha256:11d6b0ec246892d85215b0a13ca6e0233cf5284b68f0ac02646427f4ff88a799 \
-    --hash=sha256:230a75ddfc2de4806e56696ce9640c1cdfdb6543b7cfce98d42a4c0a0e7bdb87 \
-    --hash=sha256:24f857477359a85c0c235261b8ba905fd51b2562f4a64ca1df5473f29850cbf6 \
-    --hash=sha256:353652e4efd0bca5b5fc2656abf8307ef351f0cf938c9eba09f0e09c20a25c30 \
-    --hash=sha256:4bc97768d8fe4ad6743c8a19403e314511ed9f6d13205b687e52421c023ac1b9 \
-    --hash=sha256:74758715c53d7158fb76caf4f0cfdacc5329a4b1bb994f865d6cf302d413a1c4 \
-    --hash=sha256:b73f9489a4b8b1c9cb1f8ed951c736392592edb24b9d6819f36d2e10b171d5b4 \
-    --hash=sha256:ce115a26fe0c39a2c29973d914d327e516a6455464489fe3cd1e51a1b354f81a
+protobuf==7.37.0rc3 \
+    --hash=sha256:213fb9d0692cd967519fc5c125275382f7d7d9136a0a8c6706d9077159a966a8 \
+    --hash=sha256:27519367930f60882852dce5ee5543fa319a42b29dad759b9904ed711f006946 \
+    --hash=sha256:40d4457b40f73f62b0dd822b74408002d3bb358a780a948798ab82783ace7ef9 \
+    --hash=sha256:5def2d257c36ecaf69214de1980b87f78986e29615e2936c3d7c9279cb5536b3 \
+    --hash=sha256:d2cf0886eda14c9f1d2e24493a35890d793543c54b4ba38f6817141bbcf6d8a8 \
+    --hash=sha256:d70dc3346f327aa2b74e27471ffbe79fc5f9405eec4bea2df22afcab8b009348 \
+    --hash=sha256:e4f07716fb26c8225135454c2f7a969744b77a622ca21d25c7d956e0b931a8d2 \
+    --hash=sha256:f0736da2239abd73bc862483dddd99a612c8cca135b0628d112316c24e30dceb
     # via
+    #   -r tools/python/requirements.in
     #   envoy-base-utils
     #   envoy-docs-sphinx-runner
 pycodestyle==2.14.0 \
@@ -1409,7 +1356,7 @@ pyyaml==6.0.3 \
     --hash=sha256:fa160448684b4e94d80416c0fa4aac48967a969efe22931448d853ada8baf926 \
     --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   aio-core
     #   envoy-base-utils
     #   envoy-docs-sphinx-runner
@@ -1434,7 +1381,7 @@ sphinx==8.2.3 \
     --hash=sha256:398ad29dee7f63a75888314e9424d40f52ce5a6a87ae88e7071e80af296ec348 \
     --hash=sha256:4405915165f13521d875a8c29c8970800a0141c14cc5416a38feca4ea5d9b9c3
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
     #   sphinx-copybutton
     #   sphinx-rtd-theme
@@ -1451,7 +1398,7 @@ sphinx-rtd-theme==3.1.0 \
     --hash=sha256:1785824ae8e6632060490f67cf3a72d404a85d2d9fc26bce3619944de5682b89 \
     --hash=sha256:b44276f2c276e909239a4f6c955aa667aaafeb78597923b1c60babc76db78e4c
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
 sphinx-tabs==3.5.0 \
     --hash=sha256:154be49de4d5c8249ea08c5d9bf88ca8f9c31e00a178305a93cbc33e000339e5 \
@@ -1461,25 +1408,25 @@ sphinxcontrib-applehelp==2.0.0 \
     --hash=sha256:2f29ef331735ce958efa4734873f084941970894c6090408b079c61b2e1c06d1 \
     --hash=sha256:4cd3f0ec4ac5dd9c17ec65e9ab272c9b867ea77425228e68ecf08d6b28ddbdb5
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
     #   sphinx
 sphinxcontrib-devhelp==2.0.0 \
     --hash=sha256:411f5d96d445d1d73bb5d52133377b4248ec79db5c793ce7dbe59e074b4dd1ad \
     --hash=sha256:aefb8b83854e4b0998877524d1029fd3e6879210422ee3780459e28a1f03a8a2
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
     #   sphinx
 sphinxcontrib-googleanalytics==0.6 \
     --hash=sha256:9264640a9a0449a088cadaca6794946e60059345752221dae2c6ad986723d3d4 \
     --hash=sha256:dc8740342331ff523b5eda8f5d1ea6176acfa86bbd195e8d67f642db8f2b22c7
-    # via -r requirements.in
+    # via -r tools/python/requirements.in
 sphinxcontrib-htmlhelp==2.1.0 \
     --hash=sha256:166759820b47002d22914d64a075ce08f4c46818e17cfc9470a9786b759b19f8 \
     --hash=sha256:c9e2916ace8aad64cc13a0d233ee22317f2b9025b9cf3295249fa985cc7082e9
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
     #   sphinx
 sphinxcontrib-httpdomain==2.0.0 \
@@ -1500,14 +1447,14 @@ sphinxcontrib-qthelp==2.0.0 \
     --hash=sha256:4fe7d0ac8fc171045be623aba3e2a8f613f8682731f9153bb2e40ece16b9bbab \
     --hash=sha256:b18a828cdba941ccd6ee8445dbe72ffa3ef8cbe7505d8cd1fa0d42d3f2d5f3eb
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
     #   sphinx
 sphinxcontrib-serializinghtml==2.0.0 \
     --hash=sha256:6e2cb0eef194e10c27ec0023bfeb25badbbb5868244cf5bc5bdc04e4464bf331 \
     --hash=sha256:e9d912827f872c029017a53f0ef2180b327c3f7fd23c87229f7a8e8b70031d4d
     # via
-    #   -r requirements.in
+    #   -r tools/python/requirements.in
     #   envoy-docs-sphinx-runner
     #   sphinx
 sphinxext-rediraffe==0.3.0 \

@@ -150,6 +150,7 @@ envoy_cc_test(
     deps = [
         ":admin_instance_lib",
         "//source/common/common:regex_lib",
+        "//source/common/stats:tag_producer_lib",
         "//source/common/stats:thread_local_store_lib",
         "//source/common/thread_local:thread_local_lib",
         "//source/server/admin:utils_lib",
@@ -230,11 +231,13 @@ envoy_cc_benchmark_binary(
     deps = [
         "//source/common/buffer:buffer_lib",
         "//source/common/http:header_map_lib",
+        "//source/common/stats:tag_producer_lib",
         "//source/common/stats:thread_local_store_lib",
         "//source/server/admin:admin_lib",
         "//test/common/stats:real_thread_test_base",
         "//test/mocks/upstream:cluster_manager_mocks",
         "@benchmark",
+        "@envoy_api//envoy/config/metrics/v3:pkg_cc_proto",
     ],
 )
 
