@@ -30,7 +30,9 @@ type WorkerSlotPayload = Box<dyn Any + Send + Sync>;
 ///
 /// This trait must be implemented by the module to handle cluster configuration.
 /// The object is created when the corresponding Envoy cluster configuration is loaded, and
-/// it is dropped when the corresponding Envoy cluster configuration is destroyed.
+/// it is dropped when the corresponding Envoy cluster configuration is destroyed. Envoy drops it
+/// on the main thread, once nothing that uses the configuration remains, which can be after the
+/// [`Cluster`] when a worker slot payload or a pending async host selection outlives it.
 ///
 /// Implementations must be `Send + Sync` since they may be accessed from multiple threads.
 pub trait ClusterConfig: Send + Sync {
@@ -110,7 +112,9 @@ pub trait Cluster: Send + Sync {
   }
 
   /// Called on the main thread when an HTTP callout initiated by
-  /// [`EnvoyCluster::send_http_callout`] receives a response or fails.
+  /// [`EnvoyCluster::send_http_callout`] receives a response or fails. Envoy reports a failure from
+  /// a later callback, and does not call this for the callouts in flight when the cluster is
+  /// destroyed.
   ///
   /// * `envoy_cluster` can be used to interact with the underlying Envoy cluster object.
   /// * `callout_id` is the ID of the callout returned by [`EnvoyCluster::send_http_callout`].
@@ -158,14 +162,25 @@ pub enum PackedAddress {
   V6([u8; 16], u16),
 }
 
-/// A handle for canceling an in-progress asynchronous host selection.
+/// A handle that Envoy releases once it is done with an asynchronous host selection.
 ///
-/// When the stream is destroyed before async host selection completes (e.g., due to a timeout),
-/// Envoy calls [`AsyncHostSelectionHandle::cancel`]. After cancellation, the module must not
-/// call the async completion callback for this operation.
+/// Envoy calls [`AsyncHostSelectionHandle::cancel`] once it is done with the selection. That
+/// happens when the request gives the selection up first, such as on a stream timeout, and also
+/// after Envoy delivered the result the module passed to
+/// [`EnvoyAsyncHostSelectionComplete::complete`]. The handle is dropped right after the call. A
+/// module that must know whether it already completed the selection records whether it called
+/// `complete`, and after a cancellation it must not call the async completion callback for this
+/// operation.
+///
+/// Envoy calls `cancel` on the thread that called [`ClusterLb::choose_host`], and a module thread
+/// can be inside `complete` for the same selection at that moment. A request can hold the
+/// selection after its cluster was removed or replaced, so `cancel` and the drop can run after the
+/// [`ClusterLb`] and the [`Cluster`] are dropped, though always before the [`ClusterConfig`] is.
+/// The handle therefore must not reach load balancer or cluster state it does not own.
 pub trait AsyncHostSelectionHandle: Send {
-  /// Cancel the async host selection. After this call, the module must not deliver a result
-  /// for this operation.
+  /// Called once when Envoy is done with the selection, after a delivered result as well as on a
+  /// cancellation. After this call, the module must not deliver a result for this operation. The
+  /// selection's request context may already be gone, so this must not read it.
   fn cancel(&mut self);
 }
 
@@ -176,9 +191,21 @@ pub trait AsyncHostSelectionHandle: Send {
 /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the async result.
 #[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyAsyncHostSelectionComplete: Send {
-  /// Delivers the async host selection result and consumes the completion. `host` is the selected
-  /// host, or `None` on failure; `details` describes the outcome. Taking `self` by value means the
-  /// context borrowed via `request_context` cannot be read after the result is delivered.
+  /// Passes the async host selection result to Envoy and consumes the completion. `host` is the
+  /// selected host, or `None` on failure; `details` describes the outcome. Taking `self` by value
+  /// means the context borrowed via `request_context` cannot be read after the result is passed.
+  ///
+  /// The module may call this from any thread, inside [`ClusterLb::choose_host`] included. Envoy
+  /// delivers the result later on the thread that called `choose_host`, never inside this call.
+  /// Envoy drops the result when `choose_host` answered synchronously and when the selection was
+  /// cancelled first. It also drops a result for a load balancer that is already gone, so the
+  /// request then waits for its own timeout, which is a known limitation. Envoy tells selections
+  /// apart by their request context, which every attempt of the same request shares and which a
+  /// later request can reuse once the earlier one is gone, so a result that arrives after another
+  /// selection with the same context has started on this load balancer counts as the result of
+  /// that selection. A module that holds one lock across `complete` and
+  /// [`AsyncHostSelectionHandle::cancel`] for a selection, and skips `complete` once `cancel` has
+  /// run, never hands Envoy such a result.
   fn complete(
     self: Box<Self>,
     host: Option<abi::envoy_dynamic_module_type_cluster_host_envoy_ptr>,
@@ -187,7 +214,10 @@ pub trait EnvoyAsyncHostSelectionComplete: Send {
 
   /// The request context `choose_host` received, or `None` when there was none (e.g. health-check
   /// selections). The view's lifetime is tied to the completion, so it cannot outlive it or
-  /// survive `complete`.
+  /// survive `complete`. Envoy reports a cancellation only through
+  /// [`AsyncHostSelectionHandle::cancel`], so a read from another thread can race the request's
+  /// teardown, and a module that completes from another thread copies what it needs inside
+  /// [`ClusterLb::choose_host`].
   fn request_context<'a>(&'a self) -> Option<ClusterLbContextRef<'a>>;
 }
 
@@ -389,9 +419,11 @@ pub trait ClusterLbContext {
 
   /// Creates a per-worker timer on this request's worker dispatcher.
   ///
-  /// The worker dispatcher is captured on this load balancer for the duration of host selection,
-  /// so this is callable during [`ClusterLb::choose_host`]. The timer is not armed on creation;
-  /// call [`EnvoyClusterWorkerTimer::enable`] to arm it. When it fires,
+  /// The worker dispatcher is captured on this load balancer during host selection for a request
+  /// with a downstream connection, so this is callable during [`ClusterLb::choose_host`] once such
+  /// a request has run on this worker. A worker whose load balancer has only served async client
+  /// streams gets `None`. The timer is not armed on creation. Call
+  /// [`EnvoyClusterWorkerTimer::enable`] to arm it. When it fires,
   /// [`ClusterLb::on_worker_timer_fired`] is invoked on this same worker thread.
   ///
   /// Returns `None` if no worker dispatcher is available. The returned handle owns the underlying
@@ -445,8 +477,10 @@ pub trait EnvoyCluster: Send + Sync {
 
   /// Signal that the cluster's initial host discovery is complete.
   ///
-  /// This must be called during or after [`Cluster::on_init`] to allow Envoy to start
-  /// routing traffic to this cluster.
+  /// This must be called from [`ClusterConfig::new_cluster`] onward to allow Envoy to start
+  /// routing traffic to this cluster. Called before [`Cluster::on_init`] returns, for example
+  /// inside [`ClusterConfig::new_cluster`], it takes effect once [`Cluster::on_init`] returns.
+  /// Otherwise it takes effect from a later callback on the main thread.
   fn pre_init_complete(&self);
 
   /// Back the cluster's cross-priority host map with a persistent map instead of the default
@@ -561,14 +595,20 @@ pub trait EnvoyCluster: Send + Sync {
   /// Create a new implementation of the [`EnvoyClusterScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the cluster is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the cluster creation or from the
+  /// main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyClusterScheduler>;
 
   /// Posts the module's worker-event hook to every worker thread registered with the server's
-  /// thread-local engine. The main thread is excluded. Must be called from the main thread.
+  /// thread-local engine. The main thread is excluded. Must be called from the main thread. Called
+  /// inside [`ClusterConfig::new_cluster`], the events are posted once it returns. Once Envoy
+  /// stopped its workers at exit, this does nothing.
   fn run_on_all_workers(&self, event_id: u64);
 
   /// Publishes a raw opaque pointer to every registered thread's worker slot. Must be called
-  /// from the main thread. Most callers should prefer the typed
+  /// from the main thread. Once Envoy stopped its workers at exit, the pointer is released through
+  /// the destroy hook right away. Most callers should prefer the typed
   /// [`EnvoyClusterWorkerSlotExt::worker_slot_set`].
   fn worker_slot_set_raw(
     &self,
@@ -590,7 +630,8 @@ pub trait EnvoyCluster: Send + Sync {
   ///
   /// This must be called on the main thread. The request requires `:method`, `:path`, and `host`
   /// headers to be present. To call from other threads, use the scheduler mechanism to post an
-  /// event to the main thread first.
+  /// event to the main thread first. Off the main thread this reports an Envoy bug and returns
+  /// `CannotCreateRequest`.
   ///
   /// Returns a tuple of the callout initialization result and the callout ID. The callout ID is
   /// only valid if the result is `Success`.
@@ -608,7 +649,8 @@ pub trait EnvoyCluster: Send + Sync {
 /// `&dyn EnvoyCluster` in their callbacks.
 pub trait EnvoyClusterWorkerSlotExt {
   /// Publishes an `Arc<T>` to every registered thread's worker slot. Replaces any prior payload.
-  /// Must be called from the main thread.
+  /// Must be called from the main thread. Once Envoy stopped its workers at exit, `value` is
+  /// dropped before this returns and the prior payload stays.
   fn worker_slot_set<T: Send + Sync + 'static>(&self, value: Arc<T>);
 
   /// Returns the current `Arc<T>` for this thread, or `None` if the slot has not been populated

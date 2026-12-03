@@ -158,11 +158,19 @@ TEST_P(StatsIntegrationTest, WithTagSpecifierWithFixedValue) {
   });
   initialize();
 
+  // Fixed values are fixed tags that are added on export rather than stored in each stat.
   auto live = test_server_->gauge("server.live");
   EXPECT_EQ(live->value(), 1);
-  EXPECT_EQ(live->tags().size(), 1);
-  EXPECT_EQ(live->tags()[0].name_, "test.x");
-  EXPECT_EQ(live->tags()[0].value_, "xxx");
+  EXPECT_TRUE(live->tags().empty());
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats?format=prometheus&filter=^server.live$", "",
+      Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr("envoy_server_live{test_x=\"xxx\"} 1\n"));
+#endif
 }
 
 TEST_P(StatsIntegrationTest, WithoutCert) {
@@ -345,6 +353,7 @@ public:
     const std::string& cluster_name = Config::TagNames::get().CLUSTER_NAME;
     const std::string& hcm_prefix = Config::TagNames::get().HTTP_CONN_MANAGER_PREFIX;
     const std::string& listener_address = Config::TagNames::get().LISTENER_ADDRESS;
+    const std::string& mirror_prefix = Config::TagNames::get().MIRROR_PREFIX;
     const std::string& response_code_class = Config::TagNames::get().RESPONSE_CODE_CLASS;
     const std::string& tcp_prefix = Config::TagNames::get().TCP_PREFIX;
     const std::string& worker_id = Config::TagNames::get().WORKER_ID;
@@ -424,6 +433,13 @@ public:
          "listener.admin.http.downstream_rq_completed",
          {{hcm_prefix, "admin"}}},
 #endif
+        // Request mirror policy scope, `source/common/router/config_impl.cc`.
+        {"mirror.mirror_stats.rq_sampled", "mirror.rq_sampled", {{mirror_prefix, "mirror_stats"}}},
+        {"mirror.mirror_stats.rq_started", "mirror.rq_started", {{mirror_prefix, "mirror_stats"}}},
+        // A stat prefix containing dots is a single tag value.
+        {"mirror.dotted.mirror_stats.rq_sampled",
+         "mirror.rq_sampled",
+         {{mirror_prefix, "dotted.mirror_stats"}}},
         // Per-thread scopes of the worker id migration: a worker thread's 'worker_<id>' segment
         // carries the envoy.worker_id tag and tag-extracts to a literal 'worker', while the main
         // thread's name stays a plain, untagged segment.
@@ -545,6 +561,18 @@ resources:
     std::ignore = metrics_sink->mutable_typed_config()->PackFrom(metrics_config);
 #endif
   });
+
+  // Request mirror policies with a stat prefix, which create the `mirror.<stat prefix>.` scopes.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+        for (const std::string stat_prefix : {"mirror_stats", "dotted.mirror_stats"}) {
+          auto* mirror_policy = route->mutable_route()->add_request_mirror_policies();
+          mirror_policy->set_cluster("cluster_0");
+          mirror_policy->set_stat_prefix(stat_prefix);
+        }
+      });
 
   initialize();
 

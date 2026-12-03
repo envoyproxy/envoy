@@ -24,6 +24,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/allocator_impl.h"
 #include "source/common/stats/symbol_table.h"
+#include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/common/thread_local/thread_local_impl.h"
 #include "source/common/tls/server_context_config_impl.h"
@@ -64,6 +65,7 @@
 
 using testing::_;
 using testing::Assign;
+using testing::ElementsAre;
 using testing::Eq;
 using testing::HasSubstr;
 using testing::InSequence;
@@ -95,7 +97,7 @@ TEST(ServerInstanceUtil, flushHelper) {
 
   Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
   sinks.emplace_back(sink);
-  EXPECT_CALL(*sink, flush(_)).WillOnce([](Stats::MetricSnapshot& snapshot) {
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
     ASSERT_EQ(snapshot.counters().size(), 1);
     EXPECT_EQ(snapshot.counters()[0].counter_.get().name(), "hello");
     EXPECT_EQ(snapshot.counters()[0].delta_, 1);
@@ -125,13 +127,33 @@ TEST(ServerInstanceUtil, flushHelper) {
           f_stat(*histogram);
         }
       });
-  EXPECT_CALL(*sink, flush(_)).WillOnce([](Stats::MetricSnapshot& snapshot) {
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
     EXPECT_TRUE(snapshot.counters().empty());
     EXPECT_TRUE(snapshot.gauges().empty());
     EXPECT_EQ(snapshot.histograms().size(), 1);
     EXPECT_TRUE(snapshot.textReadouts().empty());
   });
   InstanceUtil::flushMetricsToSinks(sinks, mock_store, cm, time_system);
+}
+
+TEST(ServerInstanceUtil, FlushPassesFixedTagsToSinks) {
+  NiceMock<Upstream::MockClusterManager> cm;
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  store.setTagProducer(Stats::TagProducerImpl::createTagProducer(
+                           envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
+                           .value());
+  Event::SimulatedTimeSystem time_system;
+
+  std::list<Stats::SinkPtr> sinks;
+  Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
+  sinks.emplace_back(sink);
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot&, Stats::TagSpan fixed_tags) {
+    EXPECT_THAT(fixed_tags, ElementsAre(Stats::Tag{"cli_tag", "cli_value"}));
+  });
+  InstanceUtil::flushMetricsToSinks(sinks, store, cm, time_system);
+  store.shutdownThreading();
 }
 
 TEST(ServerInstanceUtil, flushImportModeUninitializedGauges) {
@@ -153,7 +175,7 @@ TEST(ServerInstanceUtil, flushImportModeUninitializedGauges) {
 
   Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
   sinks.emplace_back(sink);
-  EXPECT_CALL(*sink, flush(_)).WillOnce([](Stats::MetricSnapshot& snapshot) {
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
     ASSERT_EQ(snapshot.counters().size(), 1);
     EXPECT_EQ(snapshot.counters()[0].counter_.get().name(), "hello");
     EXPECT_EQ(snapshot.counters()[0].delta_, 1);
@@ -309,7 +331,7 @@ protected:
         std::move(process_context_));
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
-    EXPECT_TRUE(server_->api().fileSystem().fileExists(std::string(Platform::null_device_path)));
+    EXPECT_TRUE(server_->api().fileSystem().fileExists(Platform::null_device_path));
   }
 
   void initializeWithHealthCheckParams(const std::string& bootstrap_path, const double timeout,
@@ -328,7 +350,7 @@ protected:
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
 
-    EXPECT_TRUE(server_->api().fileSystem().fileExists(std::string(Platform::null_device_path)));
+    EXPECT_TRUE(server_->api().fileSystem().fileExists(Platform::null_device_path));
   }
 
   Thread::ThreadPtr startTestServer(const std::string& bootstrap_path,
@@ -397,9 +419,9 @@ public:
   CustomStatsSink(Stats::Scope& scope) : stats_flushed_(scope.counterFromString("stats.flushed")) {}
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot&) override { stats_flushed_.inc(); }
+  void flush(Stats::MetricSnapshot&, Stats::TagSpan) override { stats_flushed_.inc(); }
 
-  void onHistogramComplete(const Stats::Histogram&, uint64_t) override {}
+  void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 
 private:
   Stats::Counter& stats_flushed_;
@@ -1368,6 +1390,31 @@ TEST_P(ServerInstanceImplTest, RuntimeNoAdminLayer) {
   EXPECT_EQ("No admin layer specified", response_body);
 }
 
+TEST_P(ServerInstanceImplTest, RuntimeModifyRestartFeatureRejected) {
+  options_.config_yaml_ = "layered_runtime: {layers: [{name: admin, admin_layer: {}}]}";
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Http::TestResponseHeaderMapImpl response_headers;
+  std::string response_body;
+  EXPECT_EQ(Http::Code::BadRequest,
+            server_->admin()->request("/runtime_modify?envoy.restart_features.test_feature=true",
+                                      "POST", response_headers, response_body));
+  EXPECT_FALSE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+}
+
+TEST_P(ServerInstanceImplTest, RuntimeModifyRestartFeatureWithoutFreeze) {
+  options_.config_yaml_ = "layered_runtime: {layers: ["
+                          "{name: static_layer, static_layer: "
+                          "{envoy.restart_features.freeze_restart_features: false}}, "
+                          "{name: admin, admin_layer: {}}]}";
+  initialize("test/server/test_data/server/empty_bootstrap.yaml");
+  Http::TestResponseHeaderMapImpl response_headers;
+  std::string response_body;
+  EXPECT_EQ(Http::Code::OK,
+            server_->admin()->request("/runtime_modify?envoy.restart_features.test_feature=true",
+                                      "POST", response_headers, response_body));
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+}
+
 // Verify that bootstrap fails if RTDS is configured through an EDS cluster
 TEST_P(ServerInstanceImplTest, BootstrapRtdsThroughEdsFails) {
   options_.service_cluster_name_ = "some_service";
@@ -1698,7 +1745,7 @@ TEST_P(ServerInstanceImplTest, WithBootstrapExtensions) {
           ctx.clusterManager().clusters();
         });
         EXPECT_CALL(*mock_extension, onWorkerThreadInitialized());
-        return mock_extension;
+        return BootstrapExtensionPtr{std::move(mock_extension)};
       });
 
   Registry::InjectFactory<Configuration::BootstrapExtensionFactory> registered_factory(
@@ -1715,8 +1762,8 @@ TEST_P(ServerInstanceImplTest, WithBootstrapExtensionsThrowingError) {
   EXPECT_CALL(mock_factory, name()).WillRepeatedly(Return("envoy_test.bootstrap.foo"));
   EXPECT_CALL(mock_factory, createBootstrapExtension(_, _))
       .WillOnce([](const Protobuf::Message&,
-                   Configuration::ServerFactoryContext&) -> BootstrapExtensionPtr {
-        throw EnvoyException("Unable to initiate mock_bootstrap_extension.");
+                   Configuration::ServerFactoryContext&) -> BootstrapExtensionCreationResult {
+        return absl::InvalidArgumentError("Unable to initiate mock_bootstrap_extension.");
       });
 
   Registry::InjectFactory<Configuration::BootstrapExtensionFactory> registered_factory(
@@ -1867,8 +1914,8 @@ public:
             [this]() { cluster_removal_cb_handle_.reset(); })) {}
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot&) override {}
-  void onHistogramComplete(const Stats::Histogram&, uint64_t) override {}
+  void flush(Stats::MetricSnapshot&, Stats::TagSpan) override {}
+  void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 
   // Upstream::ClusterUpdateCallbacks
   void onClusterAddOrUpdate(absl::string_view, Upstream::ThreadLocalClusterCommand&) override {}

@@ -36,6 +36,7 @@
 #endif
 
 using testing::_;
+using testing::ElementsAre;
 using testing::MockFunction;
 using testing::NiceMock;
 using testing::Return;
@@ -331,6 +332,16 @@ TEST_F(DiskLoaderImplTest, GetLayers) {
   EXPECT_EQ(2, store_.counter("runtime.load_success").value());
 }
 
+TEST_F(DiskLoaderImplTest, UpdateCallbackRunsOnDiskLayerChange) {
+  setup();
+  run("test/common/runtime/test_data/current", "envoy_override");
+  MockFunction<void()> update_cb;
+  Common::CallbackHandlePtr handle = loader_->addUpdateCallback(update_cb.AsStdFunction());
+
+  EXPECT_CALL(update_cb, Call());
+  updateDiskLayer(0);
+}
+
 TEST_F(DiskLoaderImplTest, BadDirectory) {
   setup();
   run("/baddir", "/baddir");
@@ -539,6 +550,22 @@ TEST_F(DiskLoaderImplTest, LayersOverride) {
   EXPECT_EQ("Happy cake", loader_->snapshot().get("file15").value().get());
 }
 
+TEST_F(DiskLoaderImplTest, FrozenRestartFeatureLayerLoadError) {
+  const std::string dir = "test/common/runtime/test_data/current/envoy";
+  setup();
+  write(dir + "/envoy.restart_features.test_feature", "true");
+  run("test/common/runtime/test_data/current", "envoy_override");
+  loader_->freezeRestartFeatures();
+
+  TestEnvironment::createSymlink(TestEnvironment::temporaryPath(dir),
+                                 TestEnvironment::temporaryPath(dir + "/loop"));
+  EXPECT_LOG_CONTAINS("error", "ignoring removal of envoy.restart_features.test_feature",
+                      updateDiskLayer(0));
+  EXPECT_EQ(1, store_.counter("runtime.load_error").value());
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+  EXPECT_EQ(1, store_.counter("runtime.restart_feature_ignored").value());
+}
+
 // Validate that multiple admin layers leads to a configuration load failure.
 TEST_F(DiskLoaderImplTest, MultipleAdminLayersFail) {
   setup();
@@ -558,6 +585,18 @@ TEST_F(DiskLoaderImplTest, MultipleAdminLayersFail) {
                                   generator_, validation_visitor_, *api_);
   EXPECT_EQ(loader.status().message(),
             "Too many admin layers specified in LayeredRuntime, at most one may be specified");
+}
+
+TEST_F(DiskLoaderImplTest, ReservedLayerNameFails) {
+  setup();
+  envoy::config::bootstrap::v3::LayeredRuntime layered_runtime;
+  auto* layer = layered_runtime.add_layers();
+  layer->set_name("frozen_restart_features");
+  layer->mutable_admin_layer();
+  absl::StatusOr<std::unique_ptr<Runtime::LoaderImpl>> loader =
+      Runtime::LoaderImpl::create(dispatcher_, tls_, layered_runtime, local_info_, store_,
+                                  generator_, validation_visitor_, *api_);
+  EXPECT_EQ(loader.status().message(), "Reserved layer name: frozen_restart_features");
 }
 
 class StaticLoaderImplTest : public LoaderImplTest {
@@ -630,6 +669,24 @@ TEST_F(StaticLoaderImplTest, RemovedFlags) {
     envoy.reloadable_features.removed_foo: true
   )EOF");
   EXPECT_ENVOY_BUG(setup(), "envoy.reloadable_features.removed_foo");
+}
+
+TEST_F(StaticLoaderImplTest, FrozenRestartFeaturesRejectAdminChanges) {
+  base_ = TestUtility::parseYaml<Protobuf::Struct>(R"EOF(
+    envoy.restart_features.test_feature: true
+  )EOF");
+  setup();
+  loader_->freezeRestartFeatures();
+
+  EXPECT_THAT(loader_->mergeValues({{"envoy.restart_features.test_feature", "false"}}),
+              StatusHelpers::HasStatusCode(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(loader_->mergeValues({{"envoy.restart_features.test_feature", ""}}),
+              StatusHelpers::HasStatusCode(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      loader_->mergeValues({{"foo", "bar"}, {"envoy.restart_features.test_feature", "false"}}),
+      StatusHelpers::HasStatusCode(absl::StatusCode::kFailedPrecondition));
+  EXPECT_FALSE(loader_->snapshot().get("foo").has_value());
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
 }
 
 TEST_F(StaticLoaderImplTest, ProtoParsingInvalidField) {
@@ -899,6 +956,46 @@ TEST_F(StaticLoaderImplTest, RuntimeFromNonWorkerThreads) {
   EXPECT_EQ(original_thread_snapshot_pointer, original_snapshot_pointer);
 }
 
+// Update callbacks run after every loaded snapshot, including one with no change, and observe the
+// new snapshot from both snapshot() and threadsafeSnapshot().
+TEST_F(StaticLoaderImplTest, UpdateCallbackObservesNewSnapshot) {
+  setup();
+  std::vector<std::string> observed;
+  Common::CallbackHandlePtr handle = loader_->addUpdateCallback([&]() {
+    const auto value = loader_->snapshot().get("foo");
+    const auto threadsafe_value = loader_->threadsafeSnapshot()->get("foo");
+    ASSERT_EQ(value.has_value(), threadsafe_value.has_value());
+    if (value.has_value()) {
+      EXPECT_EQ(value.ref(), threadsafe_value.ref());
+    }
+    observed.push_back(value.has_value() ? value.ref() : "<unset>");
+  });
+  EXPECT_TRUE(observed.empty());
+
+  ASSERT_OK(loader_->mergeValues({{"foo", "bar"}}));
+  ASSERT_OK(loader_->mergeValues({{"foo", ""}}));
+  ASSERT_OK(loader_->onWorkerThreadsRegistered());
+  EXPECT_THAT(observed, ElementsAre("bar", "<unset>", "<unset>"));
+}
+
+// A callback stops running once its handle is destroyed, and a handle can outlive the loader.
+TEST_F(StaticLoaderImplTest, UpdateCallbackRemovedWithItsHandle) {
+  setup();
+  MockFunction<void()> first_cb;
+  MockFunction<void()> second_cb;
+  Common::CallbackHandlePtr first_handle = loader_->addUpdateCallback(first_cb.AsStdFunction());
+  Common::CallbackHandlePtr second_handle = loader_->addUpdateCallback(second_cb.AsStdFunction());
+
+  EXPECT_CALL(first_cb, Call());
+  EXPECT_CALL(second_cb, Call()).Times(2);
+  ASSERT_OK(loader_->mergeValues({{"foo", "bar"}}));
+  first_handle.reset();
+  ASSERT_OK(loader_->mergeValues({{"foo", "baz"}}));
+
+  loader_.reset();
+  second_handle.reset();
+}
+
 class DiskLayerTest : public testing::Test {
 protected:
   DiskLayerTest() : api_(Api::createApiForTest()) {}
@@ -1099,6 +1196,106 @@ TEST_F(RtdsLoaderImplTest, WrongResourceName) {
   EXPECT_EQ(2, store_.gauge("runtime.num_layers", Stats::Gauge::ImportMode::NeverImport).value());
 }
 
+TEST_F(RtdsLoaderImplTest, FrozenRestartFeaturesIgnoreRtds) {
+  setup();
+  loader_->freezeRestartFeatures();
+
+  auto runtime = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: some_resource
+    layer:
+      envoy.restart_features.test_feature: true
+  )EOF");
+  EXPECT_CALL(rtds_init_callback_, Call());
+  EXPECT_LOG_CONTAINS("error",
+                      "ignoring envoy.restart_features.test_feature=true in layer some_resource",
+                      doOnConfigUpdateVerifyNoThrow(runtime));
+  EXPECT_FALSE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+  EXPECT_FALSE(loader_->snapshot().runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+  EXPECT_EQ("true", loader_->snapshot()
+                        .getLayers()[1]
+                        ->values()
+                        .at("envoy.restart_features.test_feature")
+                        .raw_string_value_);
+  EXPECT_EQ("frozen_restart_features", loader_->snapshot().getLayers().back()->name());
+  EXPECT_EQ("false", loader_->snapshot()
+                         .getLayers()
+                         .back()
+                         ->values()
+                         .at("envoy.restart_features.test_feature")
+                         .raw_string_value_);
+  EXPECT_EQ(1, store_.counter("runtime.restart_feature_ignored").value());
+
+  // The same ignored value is only logged and counted once.
+  EXPECT_LOG_NOT_CONTAINS("error", "ignoring", doOnConfigUpdateVerifyNoThrow(runtime));
+  EXPECT_EQ(1, store_.counter("runtime.restart_feature_ignored").value());
+}
+
+TEST_F(RtdsLoaderImplTest, FrozenRestartFeatureTopLayerWins) {
+  layers_ = {"some_resource", "another_resource"};
+  setup();
+  loader_->freezeRestartFeatures();
+
+  const auto lower = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: some_resource
+    layer:
+      envoy.restart_features.test_feature: true
+  )EOF");
+  auto upper = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: another_resource
+    layer:
+      envoy.restart_features.test_feature: false
+  )EOF");
+  EXPECT_CALL(rtds_init_callback_, Call());
+  doOnConfigUpdateVerifyNoThrow(lower, 0);
+  EXPECT_EQ(1, store_.counter("runtime.restart_feature_ignored").value());
+  EXPECT_LOG_NOT_CONTAINS("error", "ignoring", doOnConfigUpdateVerifyNoThrow(upper, 1));
+  EXPECT_FALSE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+
+  // The upper layer no longer hides the ignored lower value.
+  upper = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: another_resource
+    layer: {}
+  )EOF");
+  EXPECT_LOG_CONTAINS("error",
+                      "ignoring envoy.restart_features.test_feature=true in layer some_resource",
+                      doOnConfigUpdateVerifyNoThrow(upper, 1));
+  EXPECT_FALSE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+  EXPECT_EQ(2, store_.counter("runtime.restart_feature_ignored").value());
+}
+
+class RtdsLoaderImplFrozenRestartFeatureTest
+    : public RtdsLoaderImplTest,
+      public testing::WithParamInterface<std::pair<std::string, std::string>> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    RemovedOrNonBool, RtdsLoaderImplFrozenRestartFeatureTest,
+    testing::Values(std::make_pair("{}", "ignoring removal of envoy.restart_features.test_feature"),
+                    std::make_pair("{envoy.restart_features.test_feature: foo}",
+                                   "ignoring envoy.restart_features.test_feature=foo")));
+
+TEST_P(RtdsLoaderImplFrozenRestartFeatureTest, KeepsValue) {
+  setup();
+
+  auto runtime = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: some_resource
+    layer:
+      envoy.restart_features.test_feature: true
+  )EOF");
+  EXPECT_CALL(rtds_init_callback_, Call());
+  doOnConfigUpdateVerifyNoThrow(runtime);
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+
+  loader_->freezeRestartFeatures();
+  runtime = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(
+      absl::StrCat("name: some_resource\nlayer: ", GetParam().first));
+  EXPECT_LOG_CONTAINS("error", GetParam().second, doOnConfigUpdateVerifyNoThrow(runtime));
+
+  EXPECT_TRUE(Runtime::runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+  EXPECT_TRUE(loader_->snapshot().runtimeFeatureEnabled("envoy.restart_features.test_feature"));
+  EXPECT_EQ("frozen_restart_features", loader_->snapshot().getLayers().back()->name());
+  EXPECT_EQ(1, store_.counter("runtime.restart_feature_ignored").value());
+}
+
 // Successful update.
 TEST_F(RtdsLoaderImplTest, OnConfigUpdateSuccess) {
   setup();
@@ -1136,6 +1333,40 @@ TEST_F(RtdsLoaderImplTest, OnConfigUpdateSuccess) {
   EXPECT_EQ(3, store_.counter("runtime.load_success").value());
   EXPECT_EQ(3, store_.gauge("runtime.num_keys", Stats::Gauge::ImportMode::NeverImport).value());
   EXPECT_EQ(2, store_.gauge("runtime.num_layers", Stats::Gauge::ImportMode::NeverImport).value());
+}
+
+TEST_F(RtdsLoaderImplTest, UpdateCallbackRunsOnConfigUpdate) {
+  setup();
+  MockFunction<void()> update_cb;
+  Common::CallbackHandlePtr handle = loader_->addUpdateCallback(update_cb.AsStdFunction());
+
+  auto runtime = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: some_resource
+    layer:
+      foo: bar
+  )EOF");
+  EXPECT_CALL(rtds_init_callback_, Call());
+  EXPECT_CALL(update_cb, Call()).WillOnce([this]() {
+    EXPECT_EQ("bar", loader_->snapshot().get("foo").value().get());
+  });
+  doOnConfigUpdateVerifyNoThrow(runtime);
+}
+
+// A snapshot that fails to load does not run the update callbacks.
+TEST_F(RtdsLoaderImplTest, UpdateCallbackSkippedWhenSnapshotFailsToLoad) {
+  setup();
+  MockFunction<void()> update_cb;
+  Common::CallbackHandlePtr handle = loader_->addUpdateCallback(update_cb.AsStdFunction());
+
+  auto runtime = TestUtility::parseYaml<envoy::service::runtime::v3::Runtime>(R"EOF(
+    name: some_resource
+    layer:
+      foo: [bar]
+  )EOF");
+  EXPECT_CALL(update_cb, Call()).Times(0);
+  const auto decoded_resources = TestUtility::decodeResources({runtime});
+  EXPECT_FALSE(rtds_callbacks_[0]->onConfigUpdate(decoded_resources.refvec_, "").ok());
+  EXPECT_EQ("whatevs", loader_->snapshot().get("foo").value().get());
 }
 
 TEST_F(RtdsLoaderImplTest, RuntimeFeatureRemovalRestoresRuntimeGuardDefault) {
@@ -1356,6 +1587,29 @@ TEST_F(RtdsLoaderImplTest, BooleanToStringConversion) {
   doOnConfigUpdateVerifyNoThrow(runtime);
 
   EXPECT_EQ("true", loader_->snapshot().get("toggle").value().get());
+}
+
+TEST(NoRuntime, CachedFeatureEnabledDefaults) {
+  EXPECT_FALSE(ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.test_feature_false"));
+  EXPECT_TRUE(ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.test_feature_true"));
+}
+
+TEST(NoRuntime, CachedFeatureEnabledSeesOverrides) {
+  const auto enabled = []() {
+    return ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.test_feature_false");
+  };
+  EXPECT_FALSE(enabled());
+  maybeSetRuntimeGuard("envoy.reloadable_features.test_feature_false", true);
+  // Same call site, so the cached flag is reused and the new value is read.
+  EXPECT_TRUE(enabled());
+  maybeSetRuntimeGuard("envoy.reloadable_features.test_feature_false", false);
+  EXPECT_FALSE(enabled());
+}
+
+TEST(NoRuntime, CachedFeatureEnabledUnknownFeature) {
+  EXPECT_ENVOY_BUG(
+      EXPECT_FALSE(ENVOY_RUNTIME_FEATURE_ENABLED("envoy.reloadable_features.not_a_feature")),
+      "Unable to find runtime feature envoy.reloadable_features.not_a_feature");
 }
 
 } // namespace
