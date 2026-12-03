@@ -18,6 +18,7 @@
 #include "envoy/event/timer.h"
 #include "envoy/network/dns.h"
 #include "envoy/registry/registry.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/instance.h"
 #include "envoy/server/options.h"
@@ -45,6 +46,7 @@
 #include "source/common/network/socket_interface_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/breaking_changes.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_impl.h"
 #include "source/common/runtime/runtime_keys.h"
 #include "source/common/signal/fatal_error_handler.h"
@@ -138,6 +140,8 @@ InstanceBase::~InstanceBase() {
   ENVOY_LOG(debug, "destroyed listener manager");
   dispatcher_->shutdown();
   ENVOY_LOG(debug, "shut down dispatcher");
+
+  ExtensibleRuntime::ProviderSingleton::clear();
 
 #ifdef ENVOY_PERFETTO
   if (tracing_session_ != nullptr) {
@@ -246,7 +250,7 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot);
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 
@@ -703,6 +707,20 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   runtime_ = component_factory.createRuntime(*this, initial_config);
   validation_context_.setRuntime(runtime());
 
+  if (bootstrap_.layered_runtime().has_extensible_runtime()) {
+    const auto& extensible_runtime = bootstrap_.layered_runtime().extensible_runtime();
+    auto& factory =
+        Config::Utility::getAndCheckFactory<ExtensibleRuntime::ProviderFactory>(extensible_runtime);
+    auto config = Config::Utility::translateAnyToFactoryConfig(
+        extensible_runtime.typed_config(), messageValidationContext().staticValidationVisitor(),
+        factory);
+    extensible_runtime_ = factory.createProvider(*config);
+    if (extensible_runtime_ != nullptr) {
+      ExtensibleRuntime::ProviderSingleton::clear();
+      ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
+    }
+  }
+
   // Initialize the overload manager early so other modules can register for actions.
   auto overload_manager_or_error = createOverloadManager();
   RETURN_IF_NOT_OK(overload_manager_or_error.status());
@@ -1010,6 +1028,9 @@ Runtime::LoaderPtr InstanceUtil::createRuntime(Instance& server,
       server.stats(), server.api().randomGenerator(),
       server.messageValidationContext().dynamicValidationVisitor(), server.api());
   THROW_IF_NOT_OK_REF(loader.status());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.freeze_restart_features")) {
+    (*loader)->freezeRestartFeatures();
+  }
   return std::move(loader.value());
 }
 
@@ -1248,6 +1269,10 @@ void InstanceBase::notifyCallbacksForStage(Stage stage, std::function<void()> co
 ProtobufTypes::MessagePtr InstanceBase::dumpBootstrapConfig() {
   auto config_dump = std::make_unique<envoy::admin::v3::BootstrapConfigDump>();
   config_dump->mutable_bootstrap()->MergeFrom(bootstrap_);
+  // Report the live node's dynamic context, which bootstrap extensions can set via the context
+  // provider and which otherwise only appears in xDS discovery requests.
+  *config_dump->mutable_bootstrap()->mutable_node()->mutable_dynamic_parameters() =
+      localInfo().node().dynamic_parameters();
   TimestampUtil::systemClockToTimestamp(bootstrap_config_update_time_,
                                         *(config_dump->mutable_last_updated()));
   return config_dump;

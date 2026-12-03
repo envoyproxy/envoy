@@ -448,10 +448,11 @@ ConnectionPool::Cancellable* ConnPoolImplBase::newStreamImpl(AttachContext& cont
                  result == ConnectionResult::LoadShed),
             fmt::format("Failed to create expected connection: {}", *this));
   if (result == ConnectionResult::FailedToCreateConnection) {
-    // This currently only happens for HTTP/3 if secrets aren't yet loaded.
+    // This can happen when instantiateActiveClient() returns nullptr (e.g. HTTP/3 secrets aren't
+    // yet loaded, or createConnection() fails such as on network namespace bind failures).
     // Trigger connection failure.
     pending->cancel(Envoy::ConnectionPool::CancelPolicy::CloseExcess);
-    onPoolFailure(nullptr, absl::string_view(),
+    onPoolFailure(host_, absl::string_view(),
                   ConnectionPool::PoolFailureReason::LocalConnectionFailure, context);
     return nullptr;
   } else if (result == ConnectionResult::LoadShed) {

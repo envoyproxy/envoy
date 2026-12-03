@@ -560,6 +560,7 @@ SUBCOMMAND
 SVG
 SVID
 SXG
+Sym
 Symbolizer
 TBD
 TCLAP
@@ -1571,6 +1572,7 @@ superroot
 superset
 supportability
 svc
+symbolizer
 symlink
 symlinked
 symlinks
@@ -1623,6 +1625,7 @@ tos
 traceid
 traceparent
 tracestate
+tracestates
 transcode
 transcoded
 transcoder
@@ -1817,6 +1820,7 @@ kbps
 dataset
 datasets
 smartptr
+JA
 JA3
 JA4
 AiProtocolManager
