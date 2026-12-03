@@ -7,6 +7,7 @@
 #include "envoy/registry/registry.h"
 #include "envoy/server/factory_context.h"
 
+#include "source/common/protobuf/utility.h"
 #include "source/extensions/resource_monitors/adaptive_worker_capacity/adaptive_worker_capacity_monitor.h"
 #include "source/extensions/resource_monitors/adaptive_worker_capacity/refill_rate_controller.h"
 
@@ -31,15 +32,6 @@ constexpr double kDefaultMinBucketUtilizationForRateIncrease = 0.80;
 absl::StatusOr<ParsedAdaptiveWorkerCapacityConfig> parseAdaptiveWorkerCapacityConfig(
     const envoy::extensions::resource_monitors::adaptive_worker_capacity::v3::
         AdaptiveWorkerCapacityConfig& config) {
-  if (config.has_target_worker_utilization() &&
-      std::isnan(config.target_worker_utilization().value())) {
-    return absl::InvalidArgumentError("target_worker_utilization must not be NaN");
-  }
-  if (config.has_min_bucket_utilization_for_rate_increase() &&
-      std::isnan(config.min_bucket_utilization_for_rate_increase().value())) {
-    return absl::InvalidArgumentError("min_bucket_utilization_for_rate_increase must not be NaN");
-  }
-
   ParsedAdaptiveWorkerCapacityConfig parsed;
   parsed.bucket_size = config.has_bucket_size()
                            ? absl::Seconds(config.bucket_size().seconds()) +
@@ -50,13 +42,18 @@ absl::StatusOr<ParsedAdaptiveWorkerCapacityConfig> parseAdaptiveWorkerCapacityCo
           ? absl::Seconds(config.refill_rate_adaptation_time().seconds()) +
                 absl::Nanoseconds(config.refill_rate_adaptation_time().nanos())
           : kDefaultRefillRateAdaptationTime;
-  parsed.controller_options.target_worker_utilization =
-      config.has_target_worker_utilization() ? config.target_worker_utilization().value()
-                                             : kDefaultTargetWorkerUtilization;
+  parsed.controller_options.target_worker_utilization = PROTOBUF_GET_WRAPPED_OR_DEFAULT(
+      config, target_worker_utilization, kDefaultTargetWorkerUtilization);
   parsed.controller_options.min_bucket_utilization_for_rate_increase =
-      config.has_min_bucket_utilization_for_rate_increase()
-          ? config.min_bucket_utilization_for_rate_increase().value()
-          : kDefaultMinBucketUtilizationForRateIncrease;
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, min_bucket_utilization_for_rate_increase,
+                                      kDefaultMinBucketUtilizationForRateIncrease);
+
+  if (std::isnan(parsed.controller_options.target_worker_utilization)) {
+    return absl::InvalidArgumentError("target_worker_utilization must not be NaN");
+  }
+  if (std::isnan(parsed.controller_options.min_bucket_utilization_for_rate_increase)) {
+    return absl::InvalidArgumentError("min_bucket_utilization_for_rate_increase must not be NaN");
+  }
   return parsed;
 }
 

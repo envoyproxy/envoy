@@ -91,6 +91,7 @@ envoy_cc_extension(
         "//envoy/registry",
         "//envoy/server:factory_context_interface",
         "//envoy/server:resource_monitor_config_interface",
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/resource_monitors/common:factory_base_lib",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
