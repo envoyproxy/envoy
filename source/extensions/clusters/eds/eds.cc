@@ -59,7 +59,7 @@ PriorityWarmupState evaluatePriorityWarmupState(const HostVector& hosts,
     }
     if (HostSetImpl::excludedByHealthFlags(*host)) {
       // Hosts excluded by immediate HC failure or EDS draining (or any other non-warming
-      // exclusion) are omitted from panic threshold and warmup calculations, whereas
+      // exclusion) are omitted from panic threshold and warm-up calculations, whereas
       // PENDING_ACTIVE_HC hosts are warming up and remain in eligible_hosts.
       if (!host->healthFlagGet(Host::HealthFlag::PENDING_ACTIVE_HC) ||
           host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL) ||
@@ -519,7 +519,7 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
 
   // Hosts retained with PENDING_DYNAMIC_REMOVAL in a priority are kept while at least one host in
   // that priority is still warming up and the priority has not yet reached the healthy panic
-  // threshold, and are removed once the threshold is met, warmup ends, or they are no longer
+  // threshold, and are removed once the threshold is met, warming ends, or they are no longer
   // healthy.
   const auto& host_sets = prioritySet().hostSetsPerPriority();
   const uint64_t panic_threshold_percent = healthyPanicThresholdPercent();
@@ -832,7 +832,7 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
         }
       }
       // Prefer freshly removed healthy hosts over previously retained hosts so stale hosts age out
-      // when EDS churns repeatedly before warmup completes.
+      // when EDS churns repeatedly before warming completes.
       size_t retained_count = 0;
       const auto retain_from = [&](const HostVector& candidates) {
         for (const HostSharedPtr& host : candidates) {

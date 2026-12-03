@@ -263,7 +263,7 @@ message Cluster {
     //     outlier detection, not marked unhealthy, degraded, or draining by EDS, and not excluded
     //     via immediate health check failure). Any retained host that subsequently fails active
     //     health checking, becomes degraded, or is ejected by outlier detection is removed without
-    //     waiting for warmup to complete.
+    //     waiting for warming to complete.
     //   * Only healthy (not degraded) advertised endpoints count toward reaching
     //     ``healthy_panic_threshold``. Actively health checked advertised endpoints that are not
     //     marked unhealthy or draining by EDS, ejected by outlier detection, or excluded via

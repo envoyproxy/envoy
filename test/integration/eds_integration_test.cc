@@ -262,7 +262,7 @@ public:
           cluster.mutable_common_lb_config()->mutable_locality_weighted_lb_config();
           cluster.mutable_common_lb_config()->mutable_update_merge_window()->set_seconds(0);
           cluster.mutable_eds_cluster_config()->set_graceful_host_removal(true);
-          // Keep periodic health checks from racing with warmup checks during the test.
+          // Keep periodic health checks from racing with initial health checks during the test.
           cluster.mutable_health_checks(0)->mutable_interval()->set_seconds(60);
           cluster.mutable_health_checks(0)->mutable_no_traffic_interval()->set_seconds(60);
         },

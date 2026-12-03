@@ -1414,7 +1414,7 @@ public:
 
   /**
    * @return whether to retain healthy removed hosts while newly added hosts await their initial
-   *         active health check, and remove them once warmup completes.
+   *         active health check, and remove them once warming completes.
    */
   virtual bool gracefulHostRemoval() const PURE;
 
