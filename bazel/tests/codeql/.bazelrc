@@ -9,6 +9,10 @@ common --@rules_python//python/config_settings:bootstrap_impl=script
 common --@protobuf//bazel/flags:prefer_prebuilt_protoc=true
 common --incompatible_enable_proto_toolchain_resolution
 
+# Include paths of external repos are `-isystem`, as they are in Envoy's own build, so that
+# Envoy's warnings (eg `-Wold-style-cast`) are not raised as errors in the headers of its deps.
+build --features=system_include_paths --host_features=system_include_paths
+
 
 #############################################################################
 # ci
