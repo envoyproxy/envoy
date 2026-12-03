@@ -15139,7 +15139,8 @@ bool envoy_dynamic_module_callback_cert_validator_set_filter_state(
  *
  * @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  * @param key is the key string owned by the module.
- * @param value_out is the output buffer where the value owned by Envoy will be stored.
+ * @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ * is valid until the module sets the same key again or the hook returns.
  * @return true if the value was found, false otherwise.
  */
 bool envoy_dynamic_module_callback_cert_validator_get_filter_state(
