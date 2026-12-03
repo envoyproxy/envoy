@@ -15074,6 +15074,14 @@ envoy_dynamic_module_on_cert_validator_do_verify_cert_chain(
  * The return value should be a combination of SSL_VERIFY_* flags (e.g. SSL_VERIFY_PEER,
  * SSL_VERIFY_FAIL_IF_NO_PEER_CERT). Returning 0 means SSL_VERIFY_NONE.
  *
+ * On a downstream TLS context Envoy applies the returned mode, and the listener's
+ * require_client_certificate setting can only add SSL_VERIFY_PEER and
+ * SSL_VERIFY_FAIL_IF_NO_PEER_CERT to it, never remove a flag. A module that returns both flags
+ * rejects a client that sends no certificate whether or not require_client_certificate is set. A
+ * module that returns 0 gets no client certificate request, and with require_client_certificate set
+ * Envoy requires a certificate but does not call do_verify_cert_chain, so every client is rejected.
+ * A module that validates client certificates must therefore return at least SSL_VERIFY_PEER.
+ *
  * @param config_module_ptr is the pointer to the in-module cert validator configuration.
  * @param handshaker_provides_certificates is true if the handshaker provides certificates itself.
  * @return int the SSL verify mode flags.
