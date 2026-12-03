@@ -562,32 +562,43 @@ TYPED_TEST(FilterConfigDiscoveryImplTestParameter, ConfigFailed) {
       config_discovery_test.store_.counter(config_discovery_test.getConfigFailCounter()).value());
 }
 
-TYPED_TEST(FilterConfigDiscoveryImplTestParameter, InitialRemovalCompletesWarming) {
+TYPED_TEST(FilterConfigDiscoveryImplTestParameter, InitialRemovalWaitsForResource) {
   for (bool with_default : {false, true}) {
+    SCOPED_TRACE(with_default);
     TypeParam test;
     test.setup(true, with_default);
+    auto& reloads = test.store_.counter(test.getConfigReloadCounter());
     Protobuf::RepeatedPtrField<std::string> removed;
     removed.Add("foo");
-    EXPECT_CALL(test.init_watcher_, ready());
+    EXPECT_CALL(test.init_watcher_, ready()).Times(0);
     ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "1"));
-    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&test.init_watcher_));
     EXPECT_EQ(with_default, test.provider_->config().has_value());
-    EXPECT_EQ(0, test.store_.counter(test.getConfigReloadCounter()).value());
+    EXPECT_EQ(1, reloads.value());
+
+    const auto decoded =
+        TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+            test.createResponse("2", "foo"));
+    EXPECT_CALL(test.init_watcher_, ready());
+    ASSERT_OK(test.callbacks_->onConfigUpdate(decoded.refvec_, "2"));
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&test.init_watcher_));
+    EXPECT_TRUE(test.provider_->config().has_value());
+    EXPECT_EQ(2, reloads.value());
   }
 }
 
 TEST(FilterConfigDiscoveryTest, SubscriptionOutlivesLastProviderReleasedDuringWarming) {
-  for (bool initial_removal : {true, false}) {
-    SCOPED_TRACE(initial_removal ? "initial removal" : "fetch timeout");
+  for (bool accepted : {true, false}) {
+    SCOPED_TRACE(accepted ? "accepted update" : "fetch timeout");
     NetworkFilterConfigDiscoveryImplTest test;
     test.setup();
     const auto subscription =
         static_cast<FilterConfigSubscription&>(*test.callbacks_).weak_from_this();
     EXPECT_CALL(test.init_watcher_, ready()).WillOnce([&] { test.provider_.reset(); });
-    if (initial_removal) {
-      Protobuf::RepeatedPtrField<std::string> removed;
-      removed.Add("foo");
-      ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "1"));
+    if (accepted) {
+      const auto decoded =
+          TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
+              test.createResponse("1", "foo"));
+      ASSERT_OK(test.callbacks_->onConfigUpdate(decoded.refvec_, "1"));
     } else {
       test.callbacks_->onConfigUpdateFailed(Config::ConfigUpdateFailureReason::FetchTimedout,
                                             nullptr);
@@ -599,33 +610,30 @@ TEST(FilterConfigDiscoveryTest, SubscriptionOutlivesLastProviderReleasedDuringWa
   }
 }
 
-TEST(FilterConfigDiscoveryTest, NetworkFilterRemovalPreservesAnActiveDefault) {
+TEST(FilterConfigDiscoveryTest, IgnoresRemovalForAnotherResource) {
   NetworkFilterConfigDiscoveryImplTest test;
-  test.setup(false, true);
+  test.setup();
   auto& reloads = test.store_.counter(test.getConfigReloadCounter());
   Protobuf::RepeatedPtrField<std::string> removed;
-  removed.Add("foo");
+  removed.Add("bar");
 
-  ASSERT_TRUE(test.provider_->config().has_value());
-  test.filter_factory_.created_ = false;
+  EXPECT_CALL(test.init_watcher_, ready()).Times(0);
   ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "1"));
-  EXPECT_FALSE(test.filter_factory_.created_);
-  EXPECT_TRUE(test.provider_->config().has_value());
+  EXPECT_FALSE(test.provider_->config().has_value());
   EXPECT_EQ(0, reloads.value());
 
   const auto decoded = TestUtility::decodeResources<envoy::config::core::v3::TypedExtensionConfig>(
       test.createResponse("2", "foo", "discovered"));
+  EXPECT_CALL(test.init_watcher_, ready());
   ASSERT_OK(test.callbacks_->onConfigUpdate(decoded.refvec_, "2"));
-  test.filter_factory_.created_ = false;
-  ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "3"));
-  EXPECT_TRUE(test.filter_factory_.created_);
-  EXPECT_EQ(2, reloads.value());
+  EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&test.init_watcher_));
+  ASSERT_TRUE(test.provider_->config().has_value());
+  ASSERT_EQ(1, reloads.value());
 
-  test.filter_factory_.created_ = false;
-  ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "4"));
-  EXPECT_FALSE(test.filter_factory_.created_);
+  ASSERT_OK(test.callbacks_->onConfigUpdate({}, removed, "3"));
   EXPECT_TRUE(test.provider_->config().has_value());
-  EXPECT_EQ(2, reloads.value());
+  EXPECT_TRUE(test.createProvider("foo", true, false)->config().has_value());
+  EXPECT_EQ(1, reloads.value());
 }
 
 TEST(FilterConfigDiscoveryTest, RejectedSharedNetworkFilterChangeKeepsLastAcceptedResource) {

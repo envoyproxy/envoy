@@ -41,14 +41,6 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "containers_lib",
-    hdrs = ["containers.h"],
-    deps = [
-        ":cleanup_lib",
-    ],
-)
-
-envoy_cc_library(
     name = "cpu_affinity_lib",
     srcs = ["cpu_affinity.cc"],
     hdrs = ["cpu_affinity.h"],

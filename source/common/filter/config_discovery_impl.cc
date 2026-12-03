@@ -164,7 +164,10 @@ FilterConfigSubscription::onConfigUpdate(const std::vector<Config::DecodedResour
   for (auto* provider : filter_config_providers_) {
     provider->validateMessage(filter_config_name_, *next->config_, next->factory_name_);
   }
-  return applyConfig(std::move(next));
+  RETURN_IF_NOT_OK(applyConfig(std::move(next)));
+  // Worker updates are queued before listener warming completes.
+  markInitReady();
+  return absl::OkStatus();
 }
 
 absl::Status FilterConfigSubscription::onConfigUpdate(
@@ -172,10 +175,7 @@ absl::Status FilterConfigSubscription::onConfigUpdate(
     const Protobuf::RepeatedPtrField<std::string>& removed_resources, const std::string&) {
   if (!removed_resources.empty()) {
     ASSERT(removed_resources.size() == 1);
-    if (!last_->config_) {
-      // A response can confirm that the resource was already absent. Release initial warming
-      // without rebuilding the active default.
-      markInitReady();
+    if (removed_resources[0] != filter_config_name_) {
       return absl::OkStatus();
     }
     ENVOY_LOG(debug, "Removing filter config {}", filter_config_name_);
@@ -188,7 +188,7 @@ absl::Status FilterConfigSubscription::onConfigUpdate(
   return absl::OkStatus();
 }
 
-absl::Status FilterConfigSubscription::applyConfig(ConfigVersionSharedPtr next) {
+absl::Status FilterConfigSubscription::applyConfig(ConfigVersionSharedPtr&& next) {
   // Providers sharing a subscription may have different factory contexts or defaults. A failure
   // in any of them must leave every worker and the cached resource at the last accepted version.
   std::vector<DynamicFilterConfigProviderImplBase::PreparedConfigUpdate> updates;
@@ -205,8 +205,6 @@ absl::Status FilterConfigSubscription::applyConfig(ConfigVersionSharedPtr next) 
   for (const auto& update : updates) {
     update([completion] {});
   }
-  // Worker updates are queued before listener warming completes.
-  markInitReady();
   return absl::OkStatus();
 }
 

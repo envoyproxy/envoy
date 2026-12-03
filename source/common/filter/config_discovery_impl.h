@@ -480,7 +480,7 @@ private:
 
   void start();
   void markInitReady();
-  absl::Status applyConfig(ConfigVersionSharedPtr next);
+  absl::Status applyConfig(ConfigVersionSharedPtr&& next);
 
   // Config::SubscriptionCallbacks
   absl::Status onConfigUpdate(const std::vector<Config::DecodedResourceRef>& resources,
