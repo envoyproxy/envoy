@@ -213,7 +213,13 @@ public:
     ASSERT(used() || amount == 0);
     child_value_ -= amount;
   }
-  uint64_t value() const override { return child_value_ + parent_value_; }
+  uint64_t value() const override {
+    const uint64_t parent = parent_value_;
+    if (parent == 0 || (flags_ & Flags::NeverImport)) {
+      return child_value_;
+    }
+    return child_value_ + parent;
+  }
 
   // TODO(diazalan): Rename importMode and to more generic name
   ImportMode importMode() const override {
