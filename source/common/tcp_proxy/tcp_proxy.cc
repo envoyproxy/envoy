@@ -799,8 +799,9 @@ Network::FilterStatus Filter::establishUpstreamConnection() {
   transport_socket_options_ =
       Network::TransportSocketOptionsUtility::fromFilterState(*filter_state);
 
-  if (auto typed_state = filter_state->getDataReadOnly<Network::UpstreamSocketOptionsFilterState>(
-          Network::UpstreamSocketOptionsFilterState::key());
+  if (auto typed_state =
+          filter_state
+              ->getIndexedDataReadOnly<StreamInfo::FilterStateIndex::UpstreamSocketOptions>();
       typed_state != nullptr) {
     auto downstream_options = typed_state->value();
     if (!upstream_options_) {
