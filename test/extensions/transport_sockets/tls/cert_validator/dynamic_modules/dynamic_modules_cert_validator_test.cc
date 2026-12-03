@@ -73,7 +73,7 @@ protected:
     if (*verify_mode != SSL_VERIFY_NONE) {
       SSL_CTX_set_custom_verify(
           ssl_ctx.get(), *verify_mode,
-          [](SSL*, uint8_t*) -> enum ssl_verify_result_t { return ssl_verify_ok; });
+          [](SSL*, uint8_t*)->enum ssl_verify_result_t { return ssl_verify_ok; });
     }
     EXPECT_OK(validator.addClientValidationContext(ssl_ctx.get(), require_client_cert));
     return SSL_CTX_get_verify_mode(ssl_ctx.get());
