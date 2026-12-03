@@ -548,7 +548,6 @@ TEST_F(StreamingLocalReplyTest, RequestWithBodyDuplexAndLocalHeadersOnlyResponse
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 }
 
-// TODO(yavlasov): needs gRPC message queue
 // A local response that is only headers can be started in any body mode. In STREAMED mode, as in
 // FULL_DUPLEX_STREAMED, the request headers are sent on when the header response is handled: they
 // must not be once the local response has started.
@@ -585,6 +584,7 @@ TEST_F(StreamingLocalReplyTest, RequestWithBodyStreamedAndLocalHeadersOnlyRespon
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 }
 
+// TODO(yavlasov): needs gRPC message queue
 TEST_F(StreamingLocalReplyTest, DISABLED_RequestWithBodyTogetherDuplexAndLocalResponseWithBody) {
   initialize(R"EOF(
   grpc_service:
