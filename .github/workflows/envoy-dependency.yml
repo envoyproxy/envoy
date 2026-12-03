@@ -51,14 +51,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
   COMMITTER_NAME: dependency-envoy[bot]
   COMMITTER_EMAIL: 148525496+dependency-envoy[bot]@users.noreply.github.com
 
