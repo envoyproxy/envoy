@@ -399,6 +399,10 @@ test_program(name = "upstream_bridge_headers_end_stream_no_body")
 
 test_program(name = "upstream_bridge_terminal_response")
 
+test_program(name = "upstream_bridge_retriable_response")
+
+test_program(name = "upstream_bridge_send_after_end")
+
 test_program(name = "tracer_no_op")
 
 test_program(name = "tracer_no_op_no_reserve_tags")
