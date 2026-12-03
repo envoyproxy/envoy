@@ -242,7 +242,7 @@ public:
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
   void extractAndAppendTags(absl::string_view name, StatNamePool& pool,
                             StatNameTagVector& tags) override;
-  const TagVector& fixedTags() override { return tag_producer_->fixedTags(); };
+  const TagVector& fixedTags() const override { return tag_producer_->fixedTags(); }
   // The fixed tags of the tag producer (e.g. from the --stats-tag CLI option) as StatNames.
   StatNameTagSpan fixedStatNameTags() const { return fixed_stat_name_tags_; }
 

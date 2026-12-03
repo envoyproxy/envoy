@@ -93,6 +93,8 @@ areas:
     title: decompression
   dns:
     title: dns
+  dns_cluster:
+    title: dns_cluster
   dns_resolver:
     title: dns_resolver
   drain:
@@ -218,6 +220,8 @@ areas:
     title: rds
   redis_proxy:
     title: redis_proxy
+  release:
+    title: release
   resource_monitors:
     title: resource_monitors
   reverse_tunnel:
@@ -277,6 +281,9 @@ areas:
     title: watchdog
   websocket:
     title: websocket
+
+  xds:
+    title: xds
 
   zipkin:
     title: zipkin
