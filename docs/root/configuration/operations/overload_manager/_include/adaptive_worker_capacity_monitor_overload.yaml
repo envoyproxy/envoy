@@ -1,0 +1,12 @@
+overload_manager:
+  refresh_interval: 0.25s
+  resource_monitors:
+  - name: "envoy.resource_monitors.adaptive_worker_capacity"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.adaptive_worker_capacity.v3.AdaptiveWorkerCapacityConfig
+  loadshed_points:
+  - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
+    triggers:
+    - name: "envoy.resource_monitors.adaptive_worker_capacity"
+      threshold:
+        value: 1.0

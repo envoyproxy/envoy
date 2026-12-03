@@ -179,24 +179,17 @@ overload ``actions`` (which will not trigger, and the server-wide ``overload.<na
 gauge stays ``0``).
 
 All fields on ``AdaptiveWorkerCapacityConfig`` are optional and have defaults (documented in the
-proto reference), so an empty configuration works out of the box. A responsive OverloadManager
+proto reference), so an empty configuration works out of the box. A responsive ``OverloadManager``
 ``refresh_interval`` such as ``0.25s`` pairs well with the default adaptation time.
 
 Example configuration:
 
-.. code-block:: yaml
-
-   refresh_interval: 0.25s
-   resource_monitors:
-     - name: "envoy.resource_monitors.adaptive_worker_capacity"
-       typed_config:
-         "@type": type.googleapis.com/envoy.extensions.resource_monitors.adaptive_worker_capacity.v3.AdaptiveWorkerCapacityConfig
-   loadshed_points:
-     - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
-       triggers:
-         - name: "envoy.resource_monitors.adaptive_worker_capacity"
-           threshold:
-             value: 1.0
+.. literalinclude:: _include/adaptive_worker_capacity_monitor_overload.yaml
+    :language: yaml
+    :lines: 1-12
+    :emphasize-lines: 3-6
+    :linenos:
+    :caption: :download:`adaptive_worker_capacity_monitor_overload.yaml <_include/adaptive_worker_capacity_monitor_overload.yaml>`
 
 .. _config_overload_manager_triggers:
 

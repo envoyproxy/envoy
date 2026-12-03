@@ -38,9 +38,12 @@ message AdaptiveWorkerCapacityConfig {
   google.protobuf.DoubleValue target_worker_utilization = 3
       [(validate.rules).double = {lt: 1.0 gt: 0.0}];
 
-  // Minimum bucket utilization threshold in ``[0.0, 1.0]`` required before the controller will
-  // scale up the token refill rate when worker utilization is below ``target_worker_utilization``,
-  // preventing the token refill rate from increasing when the server is idle. Defaults to 0.80.
+  // Minimum bucket utilization threshold in ``[0.0, 1.0]`` that time-averaged bucket utilization
+  // must strictly exceed (``>``) before the controller scales up the token refill rate while
+  // worker utilization is below ``target_worker_utilization``, preventing the token refill rate
+  // from increasing when the server is idle. Setting ``0.0`` allows increases whenever any bucket
+  // depletion occurred; setting ``1.0`` disables rate increases after initialization since bucket
+  // utilization is capped at ``1.0``, preventing recovery after throttling. Defaults to 0.80.
   google.protobuf.DoubleValue min_bucket_utilization_for_rate_increase = 4
       [(validate.rules).double = {lte: 1.0 gte: 0.0}];
 }
