@@ -941,7 +941,9 @@ std::unique_ptr<envoy::config::bootstrap::v3::Bootstrap> EngineBuilder::generate
     }
 
     if (quic_client_prefer_gro_.has_value()) {
-      quic_protocol_options->mutable_client_prefer_gro()->set_value(*quic_client_prefer_gro_);
+      quic_protocol_options->mutable_client_udp_socket_config()
+          ->mutable_prefer_gro()
+          ->set_value(*quic_client_prefer_gro_);
     }
 
     if (use_quic_platform_packet_writer_ || enable_quic_connection_migration_) {

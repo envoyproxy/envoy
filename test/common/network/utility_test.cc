@@ -1115,6 +1115,165 @@ TEST_F(ExecInNetnsTest, ValidateNetworkNamespaceOpenFail) {
 }
 #endif
 
+TEST(UtilityTest, ReadFromSocketRecvMmsgWithGroSegmentsAndSingletons) {
+  NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  ON_CALL(os_sys_calls, supportsMmsg()).WillByDefault(Return(true));
+  ON_CALL(os_sys_calls, supportsUdpGro()).WillByDefault(Return(true));
+
+  NiceMock<MockIoHandle> handle;
+  auto local_address = std::make_shared<Address::Ipv4Instance>("127.0.0.1", 10001);
+  auto peer_address = std::make_shared<Address::Ipv4Instance>("127.0.0.1", 20001);
+  NiceMock<MockUdpPacketProcessor> processor;
+  IoHandle::UdpSaveCmsgConfig save_cmsg_config;
+  ON_CALL(processor, saveCmsgConfig()).WillByDefault(ReturnRef(save_cmsg_config));
+  ON_CALL(processor, maxDatagramSize()).WillByDefault(Return(DEFAULT_UDP_MAX_DATAGRAM_SIZE));
+
+  const std::string seg0(1000, 'a');
+  const std::string seg1(1000, 'b');
+  const std::string seg2(500, 'c');
+  const std::string gro_train = seg0 + seg1 + seg2;
+  const std::string singleton(400, 'd');
+
+  EXPECT_CALL(handle, recvmmsg(_, 10001, _, _))
+      .WillOnce([&](RawSliceArrays& slices, uint32_t, const IoHandle::UdpSaveCmsgConfig&,
+                    IoHandle::RecvMsgOutput& output) -> Api::IoCallUint64Result {
+        EXPECT_EQ(NUM_DATAGRAMS_PER_RECEIVE_WITH_GRO, slices.size());
+        EXPECT_EQ(64u * 1024u, slices[0][0].len_);
+        EXPECT_EQ(64u * 1024u, slices[1][0].len_);
+
+        memcpy(slices[0][0].mem_, gro_train.data(), gro_train.size());
+        output.msg_[0].msg_len_ = gro_train.size();
+        output.msg_[0].gso_size_ = 1000;
+        output.msg_[0].tos_ = 0x02;
+        output.msg_[0].local_address_ = local_address;
+        output.msg_[0].peer_address_ = peer_address;
+
+        memcpy(slices[1][0].mem_, singleton.data(), singleton.size());
+        output.msg_[1].msg_len_ = singleton.size();
+        output.msg_[1].gso_size_ = 0;
+        output.msg_[1].tos_ = 0x01;
+        output.msg_[1].local_address_ = local_address;
+        output.msg_[1].peer_address_ = peer_address;
+
+        return {2, Api::IoError::none()};
+      });
+
+  std::vector<std::string> received_payloads;
+  std::vector<uint8_t> received_tos;
+  EXPECT_CALL(processor, processPacket(_, _, _, _, _, _))
+      .Times(4)
+      .WillRepeatedly([&](Address::InstanceConstSharedPtr, Address::InstanceConstSharedPtr,
+                          Buffer::InstancePtr buffer, MonotonicTime, uint8_t tos,
+                          Buffer::OwnedImpl) {
+        EXPECT_EQ(1u, buffer->getRawSlices().size());
+        received_payloads.push_back(buffer->toString());
+        received_tos.push_back(tos);
+      });
+
+  class ZeroTimeSource : public TimeSource {
+  public:
+    SystemTime systemTime() override { return SystemTime(std::chrono::seconds(0)); }
+    MonotonicTime monotonicTime() override { return MonotonicTime(std::chrono::seconds(0)); }
+  };
+  ZeroTimeSource time_source;
+  uint32_t packets_dropped = 0;
+  uint32_t num_packets_read = 0;
+  auto result = Utility::readFromSocket(handle, *local_address, processor, time_source,
+                                        UdpRecvMsgMethod::RecvMmsgWithGro, &packets_dropped,
+                                        &num_packets_read);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(4u, num_packets_read);
+  EXPECT_THAT(received_payloads, testing::ElementsAre(seg0, seg1, seg2, singleton));
+  EXPECT_THAT(received_tos, testing::ElementsAre(0x02, 0x02, 0x02, 0x01));
+}
+
+TEST(UtilityTest, ReadPacketsFromSocketSelectsRecvMmsgWithGroWhenGuardEnabled) {
+  NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  ON_CALL(os_sys_calls, supportsMmsg()).WillByDefault(Return(true));
+  ON_CALL(os_sys_calls, supportsUdpGro()).WillByDefault(Return(true));
+
+  auto local_address = std::make_shared<Address::Ipv4Instance>("127.0.0.1", 10001);
+  NiceMock<MockUdpPacketProcessor> processor;
+  IoHandle::UdpSaveCmsgConfig save_cmsg_config;
+  ON_CALL(processor, saveCmsgConfig()).WillByDefault(ReturnRef(save_cmsg_config));
+  ON_CALL(processor, maxDatagramSize()).WillByDefault(Return(DEFAULT_UDP_MAX_DATAGRAM_SIZE));
+  ON_CALL(processor, numPacketsExpectedPerEventLoop()).WillByDefault(Return(16));
+
+  class ZeroTimeSource : public TimeSource {
+  public:
+    SystemTime systemTime() override { return SystemTime(std::chrono::seconds(0)); }
+    MonotonicTime monotonicTime() override { return MonotonicTime(std::chrono::seconds(0)); }
+  };
+  ZeroTimeSource time_source;
+
+  // Default (udp_gro_with_recvmmsg = false): uses recvmsg with GRO.
+  {
+    NiceMock<MockIoHandle> handle;
+    ON_CALL(handle, supportsUdpGro()).WillByDefault(Return(true));
+    ON_CALL(handle, supportsMmsg()).WillByDefault(Return(true));
+    EXPECT_CALL(handle, recvmmsg(_, _, _, _)).Times(0);
+    EXPECT_CALL(handle, recvmsg(_, _, _, _, _))
+        .WillOnce(Return(Api::IoCallUint64Result{0, IoSocketError::getIoSocketEagainError()}));
+    uint32_t packets_dropped = 0;
+    Utility::readPacketsFromSocket(handle, *local_address, processor, time_source,
+                                   /*allow_gro=*/true, /*allow_mmsg=*/true, packets_dropped);
+  }
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.udp_gro_with_recvmmsg", "true"}});
+
+  // Guard enabled + allow_gro + allow_mmsg: uses recvmmsg with GRO (64 KB buffers).
+  {
+    NiceMock<MockIoHandle> handle;
+    ON_CALL(handle, supportsUdpGro()).WillByDefault(Return(true));
+    ON_CALL(handle, supportsMmsg()).WillByDefault(Return(true));
+    EXPECT_CALL(handle, recvmsg(_, _, _, _, _)).Times(0);
+    EXPECT_CALL(handle, recvmmsg(_, _, _, _))
+        .WillOnce([](RawSliceArrays& slices, uint32_t, const IoHandle::UdpSaveCmsgConfig&,
+                     IoHandle::RecvMsgOutput&) -> Api::IoCallUint64Result {
+          EXPECT_EQ(NUM_DATAGRAMS_PER_RECEIVE_WITH_GRO, slices.size());
+          EXPECT_EQ(64u * 1024u, slices[0][0].len_);
+          return {0, IoSocketError::getIoSocketEagainError()};
+        });
+    uint32_t packets_dropped = 0;
+    Utility::readPacketsFromSocket(handle, *local_address, processor, time_source,
+                                   /*allow_gro=*/true, /*allow_mmsg=*/true, packets_dropped);
+  }
+
+  // Guard enabled + allow_gro + allow_mmsg=false: stays on recvmsg with GRO.
+  {
+    NiceMock<MockIoHandle> handle;
+    ON_CALL(handle, supportsUdpGro()).WillByDefault(Return(true));
+    ON_CALL(handle, supportsMmsg()).WillByDefault(Return(true));
+    EXPECT_CALL(handle, recvmmsg(_, _, _, _)).Times(0);
+    EXPECT_CALL(handle, recvmsg(_, _, _, _, _))
+        .WillOnce(Return(Api::IoCallUint64Result{0, IoSocketError::getIoSocketEagainError()}));
+    uint32_t packets_dropped = 0;
+    Utility::readPacketsFromSocket(handle, *local_address, processor, time_source,
+                                   /*allow_gro=*/true, /*allow_mmsg=*/false, packets_dropped);
+  }
+
+  // Guard enabled + allow_gro=false + allow_mmsg: uses plain recvmmsg (maxDatagramSize buffers).
+  {
+    NiceMock<MockIoHandle> handle;
+    ON_CALL(handle, supportsUdpGro()).WillByDefault(Return(true));
+    ON_CALL(handle, supportsMmsg()).WillByDefault(Return(true));
+    EXPECT_CALL(handle, recvmsg(_, _, _, _, _)).Times(0);
+    EXPECT_CALL(handle, recvmmsg(_, _, _, _))
+        .WillOnce([](RawSliceArrays& slices, uint32_t, const IoHandle::UdpSaveCmsgConfig&,
+                     IoHandle::RecvMsgOutput&) -> Api::IoCallUint64Result {
+          EXPECT_EQ(NUM_DATAGRAMS_PER_RECEIVE, slices.size());
+          EXPECT_EQ(DEFAULT_UDP_MAX_DATAGRAM_SIZE, slices[0][0].len_);
+          return {0, IoSocketError::getIoSocketEagainError()};
+        });
+    uint32_t packets_dropped = 0;
+    Utility::readPacketsFromSocket(handle, *local_address, processor, time_source,
+                                   /*allow_gro=*/false, /*allow_mmsg=*/true, packets_dropped);
+  }
+}
+
 } // namespace
 } // namespace Network
 } // namespace Envoy

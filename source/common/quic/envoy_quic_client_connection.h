@@ -90,8 +90,8 @@ public:
                             const quic::ParsedQuicVersionVector& supported_versions,
                             Event::Dispatcher& dispatcher,
                             Network::ConnectionSocketPtr&& connection_socket,
-                            quic::ConnectionIdGeneratorInterface& generator,
-                            bool prefer_gro = true);
+                            quic::ConnectionIdGeneratorInterface& generator, bool prefer_gro = true,
+                            uint64_t max_rx_datagram_size = Network::DEFAULT_UDP_MAX_DATAGRAM_SIZE);
 
   // Network::UdpPacketProcessor
   void processPacket(Network::Address::InstanceConstSharedPtr local_address,
@@ -202,6 +202,7 @@ private:
   size_t num_packets_with_unknown_dst_address_{0};
   const bool disallow_mmsg_;
   const bool prefer_gro_;
+  const uint64_t max_rx_datagram_size_;
   // If set, the session will handle migration and this class will act as a migration helper.
   // Otherwise, writer_factory_ must be set. And this class will handle port migration upon path
   // degrading and migration to the server preferred address.

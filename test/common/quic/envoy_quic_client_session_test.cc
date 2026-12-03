@@ -1171,6 +1171,86 @@ TEST_P(EnvoyQuicClientSessionDisableGroNoMmsgTest, UsesRecvMsgWhenGroDisabledAnd
                       dispatcher_->run(Event::Dispatcher::RunType::RunUntilExit));
 }
 
+class EnvoyQuicClientSessionGroWithRecvMmsgTest : public EnvoyQuicClientSessionTest {
+public:
+  void SetUp() override {
+    scoped_runtime_.mergeValues({{"envoy.reloadable_features.udp_gro_with_recvmmsg", "true"}});
+    EnvoyQuicClientSessionTest::SetUp();
+  }
+
+private:
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionGroWithRecvMmsgTests,
+                         EnvoyQuicClientSessionGroWithRecvMmsgTest,
+                         testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
+                                          testing::Bool()));
+
+// Exercises `RecvMmsgWithGro` when `prefer_gro` is true (default) and
+// `envoy.reloadable_features.udp_gro_with_recvmmsg` is enabled.
+TEST_P(EnvoyQuicClientSessionGroWithRecvMmsgTest, UsesRecvMmsgWithGroWhenGuardEnabled) {
+  if (!Api::OsSysCallsSingleton::get().supportsUdpGro() ||
+      !Api::OsSysCallsSingleton::get().supportsMmsg()) {
+    GTEST_SKIP() << "Platform doesn't support both GRO and recvmmsg.";
+  }
+
+  int sock_opt = -1;
+  socklen_t sock_len = sizeof(int);
+  EXPECT_EQ(0, quic_connection_->connectionSocket()
+                   ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                   .return_value_);
+  EXPECT_EQ(1, sock_opt);
+
+  std::optional<Network::Address::IpVersion> version = peer_socket_->ipVersion();
+  ASSERT_TRUE(version.has_value());
+
+  quic_connection_->set_client_connection_id(quic_connection_->connection_id());
+  envoy_quic_session_->connect();
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  quic::CrypterPair crypters;
+  quic::CryptoUtils::CreateInitialObfuscators(quic::Perspective::IS_CLIENT, quic_version_[0],
+                                              quic_connection_->connection_id(), &crypters);
+  quic_connection_->InstallDecrypter(quic::ENCRYPTION_INITIAL, std::move(crypters.decrypter));
+
+  char server_hello[] = {
+      0x02, 0x00, 0x00, 0x56, 0x03, 0x03,
+  };
+  constexpr int kEcnValues[] = {0x02, 0x01, 0x03};
+  for (int i = 0; i < 3; ++i) {
+    int optval = kEcnValues[i];
+    Api::SysCallIntResult rv;
+    if (*version == Network::Address::IpVersion::v6) {
+      rv = peer_socket_->setSocketOption(IPPROTO_IPV6, IPV6_TCLASS, &optval, sizeof(optval));
+    } else {
+      rv = peer_socket_->setSocketOption(IPPROTO_IP, IP_TOS, &optval, sizeof(optval));
+    }
+    EXPECT_EQ(0, rv.return_value_);
+
+    auto packet = absl::WrapUnique<quic::QuicEncryptedPacket>(quic::test::ConstructEncryptedPacket(
+        quic_connection_->client_connection_id(), quic_connection_->connection_id(),
+        /*version_flag=*/true, /*reset_flag=*/false, /*packet_number=*/i + 1,
+        std::string(server_hello, sizeof(server_hello)), /*full_padding=*/false,
+        quic::CONNECTION_ID_PRESENT, quic::CONNECTION_ID_PRESENT, quic::PACKET_1BYTE_PACKET_NUMBER,
+        &quic_version_, quic::Perspective::IS_SERVER));
+    Buffer::RawSlice slice{const_cast<char*>(packet->data()), packet->length()};
+    ASSERT_TRUE(peer_socket_->ioHandle().sendmsg(&slice, 1, 0, peer_addr_->ip(), *self_addr_).ok());
+  }
+
+  EXPECT_LOG_CONTAINS("trace", "starting gro recvmmsg with packets", {
+    while (quic_connection_->packetsReceived() < 3) {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    }
+  });
+
+  ASSERT_EQ(3u, quic_connection_->packetsReceived());
+  ASSERT_EQ(3u, quic_connection_->receivedTos().size());
+  EXPECT_EQ(0x02, quic_connection_->receivedTos()[0] & 0x03);
+  EXPECT_EQ(0x01, quic_connection_->receivedTos()[1] & 0x03);
+  EXPECT_EQ(0x03, quic_connection_->receivedTos()[2] & 0x03);
+}
+
 TEST_P(EnvoyQuicClientSessionTest, OnSconePacketUpdatesFilterState) {
   envoy_quic_session_->OnSconePacket(quic::QuicBandwidth::FromKBitsPerSecond(100));
 

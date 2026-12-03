@@ -635,10 +635,18 @@ Api::IoCallUint64Result readFromSocketRecvMmsg(IoHandle& handle,
                                                const Address::Instance& local_address,
                                                UdpPacketProcessor& udp_packet_processor,
                                                TimeSource& time_source, uint32_t* packets_dropped,
-                                               uint32_t* num_packets_read) {
+                                               uint32_t* num_packets_read, bool with_gro = false) {
   ASSERT(Api::OsSysCallsSingleton::get().supportsMmsg(),
          "cannot use recvmmsg when the platform doesn't support it.");
-  const auto max_rx_datagram_size = udp_packet_processor.maxDatagramSize();
+  ASSERT(!with_gro || Api::OsSysCallsSingleton::get().supportsUdpGro(),
+         "cannot use GRO when the platform doesn't support it.");
+  const uint64_t num_datagrams =
+      with_gro ? NUM_DATAGRAMS_PER_RECEIVE_WITH_GRO : NUM_DATAGRAMS_PER_RECEIVE;
+  const uint64_t max_rx_datagram_size =
+      with_gro ? (num_packets_read != nullptr
+                      ? 64 * 1024
+                      : NUM_DATAGRAMS_PER_RECEIVE * udp_packet_processor.maxDatagramSize())
+               : udp_packet_processor.maxDatagramSize();
   if (num_packets_read != nullptr) {
     *num_packets_read = 0;
   }
@@ -656,16 +664,15 @@ Api::IoCallUint64Result readFromSocketRecvMmsg(IoHandle& handle,
   };
   constexpr uint32_t num_slices_per_packet = 1u;
   absl::InlinedVector<BufferAndReservation, NUM_DATAGRAMS_PER_RECEIVE> buffers;
-  RawSliceArrays slices(NUM_DATAGRAMS_PER_RECEIVE,
-                        absl::FixedArray<Buffer::RawSlice>(num_slices_per_packet));
-  for (uint32_t i = 0; i < NUM_DATAGRAMS_PER_RECEIVE; i++) {
+  RawSliceArrays slices(num_datagrams, absl::FixedArray<Buffer::RawSlice>(num_slices_per_packet));
+  for (uint32_t i = 0; i < num_datagrams; i++) {
     buffers.push_back(max_rx_datagram_size);
     slices[i][0] = buffers[i].reservation_.slice();
   }
 
-  IoHandle::RecvMsgOutput output(NUM_DATAGRAMS_PER_RECEIVE, packets_dropped);
-  ENVOY_LOG_MISC(trace, "starting recvmmsg with packets={} max={}", NUM_DATAGRAMS_PER_RECEIVE,
-                 max_rx_datagram_size);
+  IoHandle::RecvMsgOutput output(num_datagrams, packets_dropped);
+  ENVOY_LOG_MISC(trace, "starting {} with packets={} max={}",
+                 with_gro ? "gro recvmmsg" : "recvmmsg", num_datagrams, max_rx_datagram_size);
   Api::IoCallUint64Result result = handle.recvmmsg(slices, local_address.ip()->port(),
                                                    udp_packet_processor.saveCmsgConfig(), output);
   if (!result.ok()) {
@@ -673,7 +680,7 @@ Api::IoCallUint64Result readFromSocketRecvMmsg(IoHandle& handle,
   }
 
   uint64_t packets_read = result.return_value_;
-  ENVOY_LOG_MISC(trace, "recvmmsg read {} packets", packets_read);
+  ENVOY_LOG_MISC(trace, "{} read {} packets", with_gro ? "gro recvmmsg" : "recvmmsg", packets_read);
   const MonotonicTime receive_time = time_source.monotonicTime();
   for (uint64_t i = 0; i < packets_read; ++i) {
     if (output.msg_[i].truncated_and_dropped_) {
@@ -688,12 +695,33 @@ Api::IoCallUint64Result readFromSocketRecvMmsg(IoHandle& handle,
 
     buffers[i].reservation_.commit(std::min(max_rx_datagram_size, msg_len));
 
-    if (num_packets_read != nullptr) {
-      *num_packets_read += 1;
+    const uint64_t gso_size = with_gro ? output.msg_[i].gso_size_ : 0u;
+    if (gso_size == 0u) {
+      if (num_packets_read != nullptr) {
+        *num_packets_read += 1;
+      }
+      passPayloadToProcessor(msg_len, std::move(buffers[i].buffer_), output.msg_[i].peer_address_,
+                             output.msg_[i].local_address_, udp_packet_processor, receive_time,
+                             output.msg_[i].tos_, std::move(output.msg_[i].saved_cmsg_));
+      continue;
     }
-    passPayloadToProcessor(msg_len, std::move(buffers[i].buffer_), output.msg_[i].peer_address_,
-                           output.msg_[i].local_address_, udp_packet_processor, receive_time,
-                           output.msg_[i].tos_, std::move(output.msg_[i].saved_cmsg_));
+
+    // Segment the buffer read by the recvmmsg syscall into gso_sized sub buffers.
+    while (buffers[i].buffer_->length() > 0) {
+      const uint64_t bytes_to_copy = std::min(buffers[i].buffer_->length(), gso_size);
+      Buffer::InstancePtr sub_buffer = std::make_unique<Buffer::OwnedImpl>();
+      sub_buffer->move(*buffers[i].buffer_, bytes_to_copy);
+      if (num_packets_read != nullptr) {
+        *num_packets_read += 1;
+      }
+      Buffer::OwnedImpl saved_cmsg;
+      if (output.msg_[i].saved_cmsg_.length() > 0) {
+        saved_cmsg.add(output.msg_[i].saved_cmsg_);
+      }
+      passPayloadToProcessor(bytes_to_copy, std::move(sub_buffer), output.msg_[i].peer_address_,
+                             output.msg_[i].local_address_, udp_packet_processor, receive_time,
+                             output.msg_[i].tos_, std::move(saved_cmsg));
+    }
   }
   return result;
 }
@@ -737,7 +765,10 @@ Utility::readFromSocket(IoHandle& handle, const Address::Instance& local_address
                         UdpPacketProcessor& udp_packet_processor, TimeSource& time_source,
                         UdpRecvMsgMethod recv_msg_method, uint32_t* packets_dropped,
                         uint32_t* num_packets_read) {
-  if (recv_msg_method == UdpRecvMsgMethod::RecvMsgWithGro) {
+  if (recv_msg_method == UdpRecvMsgMethod::RecvMmsgWithGro) {
+    return readFromSocketRecvMmsg(handle, local_address, udp_packet_processor, time_source,
+                                  packets_dropped, num_packets_read, /*with_gro=*/true);
+  } else if (recv_msg_method == UdpRecvMsgMethod::RecvMsgWithGro) {
     return readFromSocketRecvGro(handle, local_address, udp_packet_processor, time_source,
                                  packets_dropped, num_packets_read);
   } else if (recv_msg_method == UdpRecvMsgMethod::RecvMmsg) {
@@ -755,7 +786,12 @@ Api::IoErrorPtr Utility::readPacketsFromSocket(IoHandle& handle,
                                                bool allow_mmsg, uint32_t& packets_dropped) {
   UdpRecvMsgMethod recv_msg_method = UdpRecvMsgMethod::RecvMsg;
   if (allow_gro && handle.supportsUdpGro()) {
-    recv_msg_method = UdpRecvMsgMethod::RecvMsgWithGro;
+    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.udp_gro_with_recvmmsg") &&
+        allow_mmsg && handle.supportsMmsg()) {
+      recv_msg_method = UdpRecvMsgMethod::RecvMmsgWithGro;
+    } else {
+      recv_msg_method = UdpRecvMsgMethod::RecvMsgWithGro;
+    }
   } else if (allow_mmsg && handle.supportsMmsg()) {
     recv_msg_method = UdpRecvMsgMethod::RecvMmsg;
   }

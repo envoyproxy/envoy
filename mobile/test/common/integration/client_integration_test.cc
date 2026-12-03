@@ -737,6 +737,44 @@ TEST_P(ClientIntegrationTest, Http3LargeResponseWithRecvMmsg) {
   TearDown();
 }
 
+TEST_P(ClientIntegrationTest, Http3LargeResponseWithGroRecvMmsg) {
+  if (getCodecType() != Http::CodecType::HTTP3) {
+    return;
+  }
+
+  class CountingRecvMmsgOsSysCalls : public Api::OsSysCallsImpl {
+  public:
+    Api::SysCallIntResult recvmmsg(os_fd_t sockfd, struct mmsghdr* msgvec, unsigned int vlen,
+                                   int flags, struct timespec* timeout) override {
+      recvmmsg_calls_.fetch_add(1, std::memory_order_relaxed);
+      return Api::OsSysCallsImpl::recvmmsg(sockfd, msgvec, vlen, flags, timeout);
+    }
+
+    std::atomic<int> recvmmsg_calls_{0};
+  };
+
+  CountingRecvMmsgOsSysCalls sys_calls;
+  const bool supports_gro = sys_calls.supportsUdpGro();
+  const bool supports_mmsg = sys_calls.supportsMmsg();
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
+
+  builder_.addRuntimeGuard("udp_gro_with_recvmmsg", true);
+
+  initialize();
+  std::string data(1024 * 64, 'a');
+  reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())->setResponseBody(data);
+  std::string received_body;
+  basicTest(&received_body);
+  EXPECT_EQ(received_body.size(), data.size());
+  EXPECT_EQ(received_body, data);
+  EXPECT_EQ(cc_.on_error_calls_, 0);
+  if (supports_gro && supports_mmsg) {
+    EXPECT_GT(sys_calls.recvmmsg_calls_.load(std::memory_order_relaxed), 0);
+  }
+  // Stop engine and fake upstream threads before `injector` goes out of scope.
+  TearDown();
+}
+
 void ClientIntegrationTest::trickleTest(bool final_chunk_has_data) {
   autonomous_upstream_ = false;
 

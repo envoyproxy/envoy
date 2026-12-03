@@ -135,7 +135,7 @@ EnvoyQuicClientConnection::EnvoyQuicClientConnection(
     quic::QuicAlarmFactory& alarm_factory, quic::QuicPacketWriter* writer, bool owns_writer,
     const quic::ParsedQuicVersionVector& supported_versions, Event::Dispatcher& dispatcher,
     Network::ConnectionSocketPtr&& connection_socket,
-    quic::ConnectionIdGeneratorInterface& generator, bool prefer_gro)
+    quic::ConnectionIdGeneratorInterface& generator, bool prefer_gro, uint64_t max_rx_datagram_size)
     : quic::QuicConnection(server_connection_id, quic::QuicSocketAddress(),
                            envoyIpAddressToQuicSocketAddress(
                                connection_socket->connectionInfoProvider().remoteAddress()->ip()),
@@ -144,7 +144,7 @@ EnvoyQuicClientConnection::EnvoyQuicClientConnection(
       QuicNetworkConnection(std::move(connection_socket)), dispatcher_(dispatcher),
       disallow_mmsg_(Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.disallow_quic_client_udp_mmsg")),
-      prefer_gro_(prefer_gro) {}
+      prefer_gro_(prefer_gro), max_rx_datagram_size_(max_rx_datagram_size) {}
 
 void EnvoyQuicClientConnection::processPacket(
     Network::Address::InstanceConstSharedPtr local_address,
@@ -186,10 +186,7 @@ void EnvoyQuicClientConnection::processPacket(
                    envoyIpAddressToQuicSocketAddress(peer_address->ip()), packet);
 }
 
-uint64_t EnvoyQuicClientConnection::maxDatagramSize() const {
-  // TODO(danzh) make this variable configurable to support jumbo frames.
-  return Network::DEFAULT_UDP_MAX_DATAGRAM_SIZE;
-}
+uint64_t EnvoyQuicClientConnection::maxDatagramSize() const { return max_rx_datagram_size_; }
 
 void EnvoyQuicClientConnection::setUpConnectionSocket(Network::ConnectionSocket& connection_socket,
                                                       OptRef<PacketsToReadDelegate> delegate) {
