@@ -163,11 +163,12 @@ void StatMerger::mergeGauges(const Protobuf::Map<std::string, uint64_t>& gauges,
       // On the first iteration through the loop, the gauge will not be loaded into the scope
       // cache even though it might exist in another scope. Thus, we need to check again for
       // the import status to see if we should skip this gauge.
-      //
-      // If the mode changes after this check, GaugeImpl::value() excludes the late parent write.
       continue;
     }
 
+    // Another thread can still create this gauge as NeverImport between the checks above and
+    // setParentValue() below. GaugeImpl::value() leaves the parent value out of a NeverImport
+    // gauge, so that late write does not change the gauge's value.
     const uint64_t new_parent_value = gauge.second;
     parent_gauges_.insert(gauge_ref.statName());
     gauge_ref.setParentValue(new_parent_value);
