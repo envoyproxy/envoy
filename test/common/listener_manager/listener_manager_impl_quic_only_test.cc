@@ -5,6 +5,7 @@
 #include "source/common/quic/quic_packet_writer_interface.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 
+#include "test/common/config/dummy_config.pb.h"
 #include "test/common/listener_manager/listener_manager_impl_test.h"
 #include "test/common/quic/mock_quic_connection_id_generator_factory.h"
 #include "test/integration/filters/test_listener_filter.h"
@@ -549,6 +550,175 @@ listener_filters:
   ASSERT_NE(nullptr, added_filter_state);
   EXPECT_EQ("xyz", added_filter_state->asString());
 }
+
+class ListenerManagerImplQuicStatefulRoutingTest : public ListenerManagerImplQuicOnlyTest {
+protected:
+  void SetUp() override {
+    ListenerManagerImplQuicOnlyTest::SetUp();
+    ON_CALL(config_factory_, createQuicConnectionIdGeneratorFactoryForReuseportGroup)
+        .WillByDefault(
+            testing::InvokeWithoutArgs([]() -> Quic::EnvoyQuicConnectionIdGeneratorFactoryPtr {
+              auto factory =
+                  std::make_unique<NiceMock<Quic::MockEnvoyQuicConnectionIdGeneratorFactory>>();
+              ON_CALL(*factory, createCompatibleLinuxBpfSocketOption)
+                  .WillByDefault(Return(std::make_shared<NiceMock<Network::MockSocketOption>>()));
+              return factory;
+            }));
+
+    EXPECT_CALL(*worker_, start);
+    EXPECT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+  }
+
+  envoy::config::listener::v3::Listener listenerWithMockCidGenerator() {
+    envoy::config::listener::v3::Listener listener = parseListenerFromV3Yaml(getBasicConfig());
+    auto* cid_generator_config = listener.mutable_udp_listener_config()
+                                     ->mutable_quic_options()
+                                     ->mutable_connection_id_generator_config();
+    cid_generator_config->set_name("envoy.quic.mock_connection_id_generator");
+    std::ignore =
+        cid_generator_config->mutable_typed_config()->PackFrom(test::common::config::DummyConfig());
+    return listener;
+  }
+
+  envoy::config::listener::v3::Listener updatedListenerConfig() {
+    envoy::config::listener::v3::Listener listener = listenerWithMockCidGenerator();
+    // Change per_connection_buffer_limit_bytes to force listener swap instead of an in place filter
+    // chain swap.
+    listener.mutable_per_connection_buffer_limit_bytes()->set_value(4096);
+    return listener;
+  }
+
+  void initActiveListener(bool stateful_packet_routing) {
+    config_factory_.is_stateful_ = stateful_packet_routing;
+    initial_listener_ = expectListenerCreate(true, true);
+    EXPECT_CALL(server_.api_.random_, uuid);
+    EXPECT_CALL(
+        listener_factory_,
+        createListenSocket(_, Network::Socket::Type::Datagram, _,
+                           ListenerComponentFactory::BindType::ReusePort,
+                           testing::Field(&Network::SocketCreationOptions::inherit_existing_socket_,
+                                          !stateful_packet_routing),
+                           0));
+    EXPECT_CALL(initial_listener_->target_, initialize);
+    EXPECT_TRUE(addOrUpdateListener(listenerWithMockCidGenerator(), "v1"));
+    EXPECT_CALL(*worker_, addListener);
+    initial_listener_->target_.ready();
+    worker_->callAddCompletion();
+    ASSERT_EQ(1u, manager_->listeners().size());
+    EXPECT_EQ(stateful_packet_routing, manager_->listeners()[0]
+                                           .get()
+                                           .udpListenerConfig()
+                                           ->listenerFactory()
+                                           .hasStatefulPacketRouting());
+  }
+
+  void TearDown() override {
+    if (initial_listener_ != nullptr) {
+      EXPECT_CALL(*initial_listener_, onDestroy);
+    }
+    if (updated_listener_ != nullptr) {
+      EXPECT_CALL(*updated_listener_, onDestroy);
+    }
+  }
+
+  NiceMock<Quic::MockEnvoyQuicConnectionIdGeneratorConfigFactory> config_factory_;
+  Registry::InjectFactory<Quic::EnvoyQuicConnectionIdGeneratorConfigFactory> registration_{
+      config_factory_};
+  ListenerHandle* initial_listener_{nullptr};
+  ListenerHandle* updated_listener_{nullptr};
+};
+
+TEST_P(ListenerManagerImplQuicStatefulRoutingTest,
+       UpdateWithStatefulPacketRoutingCreatesNewSockets) {
+  initActiveListener(/*stateful_packet_routing=*/true);
+
+  auto new_socket = std::make_shared<NiceMock<Network::MockListenSocket>>();
+  updated_listener_ = expectListenerCreate(true, true);
+  EXPECT_CALL(server_.api_.random_, uuid);
+  EXPECT_CALL(updated_listener_->target_, initialize);
+  EXPECT_CALL(*listener_factory_.socket_, duplicate).Times(0);
+  EXPECT_CALL(
+      listener_factory_,
+      createListenSocket(
+          _, Network::Socket::Type::Datagram, _, ListenerComponentFactory::BindType::ReusePort,
+          testing::Field(&Network::SocketCreationOptions::inherit_existing_socket_, false), 0))
+      .WillOnce(Return(new_socket));
+  EXPECT_TRUE(addOrUpdateListener(updatedListenerConfig(), "v2"));
+
+  ASSERT_EQ(1u, manager_->listeners(ListenerManager::WARMING).size());
+  EXPECT_EQ(new_socket, manager_->listeners(ListenerManager::WARMING)[0]
+                            .get()
+                            .listenSocketFactories()[0]
+                            ->getListenSocket(0));
+}
+
+TEST_P(ListenerManagerImplQuicStatefulRoutingTest,
+       InPlaceUpdateWithStatefulPacketRoutingDuplicatesSockets) {
+  initActiveListener(/*stateful_packet_routing=*/true);
+
+  envoy::config::listener::v3::Listener update_proto = listenerWithMockCidGenerator();
+  update_proto.mutable_filter_chains(0)
+      ->mutable_filter_chain_match()
+      ->mutable_destination_port()
+      ->set_value(1234);
+  updated_listener_ = expectListenerOverridden(true, initial_listener_);
+  EXPECT_CALL(server_.api_.random_, uuid);
+  EXPECT_CALL(updated_listener_->target_, initialize);
+  EXPECT_CALL(*listener_factory_.socket_, duplicate);
+  EXPECT_CALL(listener_factory_, createListenSocket).Times(0);
+  EXPECT_TRUE(addOrUpdateListener(update_proto, "v2"));
+
+  EXPECT_EQ(1UL,
+            server_.stats_store_.counter("listener_manager.listener_in_place_updated").value());
+}
+
+TEST_P(ListenerManagerImplQuicStatefulRoutingTest,
+       UpdateWithStatelessPacketRoutingDuplicatesSockets) {
+  initActiveListener(/*stateful_packet_routing=*/false);
+
+  updated_listener_ = expectListenerCreate(true, true);
+  EXPECT_CALL(server_.api_.random_, uuid);
+  EXPECT_CALL(updated_listener_->target_, initialize);
+  EXPECT_CALL(*listener_factory_.socket_, duplicate);
+  EXPECT_CALL(listener_factory_, createListenSocket).Times(0);
+  EXPECT_TRUE(addOrUpdateListener(updatedListenerConfig(), "v2"));
+
+  EXPECT_EQ(1u, manager_->listeners(ListenerManager::WARMING).size());
+}
+
+// An in place update keeps the active listener's sockets, also when it replaces a warming full
+// update that has new sockets.
+TEST_P(ListenerManagerImplQuicStatefulRoutingTest,
+       InPlaceUpdateOverWarmingUpdateDuplicatesActiveSockets) {
+  initActiveListener(/*stateful_packet_routing=*/true);
+
+  auto warming_socket = std::make_shared<NiceMock<Network::MockListenSocket>>();
+  ListenerHandle* warming_listener = expectListenerCreate(true, true);
+  EXPECT_CALL(server_.api_.random_, uuid);
+  EXPECT_CALL(warming_listener->target_, initialize);
+  EXPECT_CALL(listener_factory_, createListenSocket).WillOnce(Return(warming_socket));
+  EXPECT_TRUE(addOrUpdateListener(updatedListenerConfig(), "v2"));
+
+  envoy::config::listener::v3::Listener update_proto = listenerWithMockCidGenerator();
+  update_proto.mutable_filter_chains(0)
+      ->mutable_filter_chain_match()
+      ->mutable_destination_port()
+      ->set_value(1234);
+  updated_listener_ = expectListenerOverridden(true, initial_listener_);
+  EXPECT_CALL(server_.api_.random_, uuid);
+  EXPECT_CALL(updated_listener_->target_, initialize);
+  EXPECT_CALL(*warming_listener, onDestroy);
+  EXPECT_CALL(*warming_socket, duplicate).Times(0);
+  EXPECT_CALL(*listener_factory_.socket_, duplicate);
+  EXPECT_CALL(listener_factory_, createListenSocket).Times(0);
+  EXPECT_TRUE(addOrUpdateListener(update_proto, "v3"));
+
+  EXPECT_EQ(1UL,
+            server_.stats_store_.counter("listener_manager.listener_in_place_updated").value());
+}
+
+INSTANTIATE_TEST_SUITE_P(Matcher, ListenerManagerImplQuicStatefulRoutingTest,
+                         ::testing::Values(std::make_tuple(false, true)));
 
 #endif
 

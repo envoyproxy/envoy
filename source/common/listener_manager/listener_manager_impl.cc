@@ -322,7 +322,8 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
     // path may no longer open (e.g. it was removed after the parent bound the socket)
     // while the parent's socket is still valid; entering the namespace first would fail the
     // listener even though it could have been inherited.
-    if (bind_type != BindType::NoBind && address->type() == Network::Address::Type::Ip &&
+    if (creation_options.inherit_existing_socket_ && bind_type != BindType::NoBind &&
+        address->type() == Network::Address::Type::Ip &&
         &address->socketInterface() == &Network::SocketInterfaceSingleton::get()) {
       Network::SocketSharedPtr parent_socket =
           duplicateParentListenSocket(address, socket_type, options, bind_type, worker_index);
@@ -357,7 +358,7 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createLis
 #endif
 
   return createListenSocketInternal(address, socket_type, options, bind_type, creation_options,
-                                    worker_index, /*try_parent_socket=*/true);
+                                    worker_index, creation_options.inherit_existing_socket_);
 }
 
 namespace {
@@ -774,6 +775,8 @@ absl::Status ListenerManagerImpl::setupSocketFactoryForListener(
         createListenSocketFactory(new_listener, kept_socket_factories, cloned_socket_factories));
   } else if (!existing_listener.hasCompatibleAddress(new_listener)) {
     RETURN_IF_NOT_OK(setNewOrDrainingSocketFactory(new_listener.name(), new_listener));
+  } else if (!in_place_update && new_listener.udpHasStatefulPacketRouting()) {
+    RETURN_IF_NOT_OK(createListenSocketFactory(new_listener));
   } else {
     RETURN_IF_NOT_OK(new_listener.cloneSocketFactoryFrom(existing_listener));
   }
@@ -903,8 +906,11 @@ absl::StatusOr<bool> ListenerManagerImpl::addOrUpdateListenerInternal(
     // An in place update of the addresses keeps listening on the sockets of the active listener,
     // and so does an update that replaces it with the addresses and socket options of the active
     // listener.
+    // So does any in place update with a stateful packet router, whose warming listener may have
+    // new sockets.
     const bool keeps_active_sockets =
         new_listener->inPlaceAddressUpdate() ||
+        (in_place_update && new_listener->udpHasStatefulPacketRouting()) ||
         ((*existing_warming_listener)->inPlaceAddressUpdate() &&
          (*existing_active_listener)->hasCompatibleAddress(*new_listener));
     RETURN_IF_NOT_OK(setupSocketFactoryForListener(
@@ -1694,6 +1700,9 @@ absl::Status ListenerManagerImpl::validateNoDuplicatedAddress(const std::string&
 absl::Status ListenerManagerImpl::setNewOrDrainingSocketFactory(const std::string& name,
                                                                 ListenerImpl& listener) {
   RETURN_IF_NOT_OK(validateNoDuplicatedAddress(name, listener));
+  if (listener.udpHasStatefulPacketRouting()) {
+    return createListenSocketFactory(listener);
+  }
 
   // Search through draining listeners to see if there is a listener that has a socket factory for
   // the same address we are configured for. This is an edge case, but
@@ -1784,6 +1793,7 @@ absl::Status ListenerManagerImpl::createListenSocketFactory(
   TRY_ASSERT_MAIN_THREAD {
     Network::SocketCreationOptions creation_options;
     creation_options.mptcp_enabled_ = listener.mptcpEnabled();
+    creation_options.inherit_existing_socket_ = !listener.udpHasStatefulPacketRouting();
     for (std::vector<Network::Address::InstanceConstSharedPtr>::size_type i = 0;
          i < listener.addresses().size(); i++) {
       if (i < kept_socket_factories.size() && kept_socket_factories[i] != nullptr) {

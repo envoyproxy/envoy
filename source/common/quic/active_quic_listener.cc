@@ -403,6 +403,10 @@ ActiveQuicListenerFactory::ActiveQuicListenerFactory(
   } else {
     cid_generator_config_ = config.connection_id_generator_config();
   }
+  has_stateful_packet_routing_ =
+      Config::Utility::getAndCheckFactory<EnvoyQuicConnectionIdGeneratorConfigFactory>(
+          cid_generator_config_)
+          .isStateful();
 
   if (config.has_server_preferred_address_config()) {
     const envoy::config::core::v3::TypedExtensionConfig& server_preferred_address_config =
@@ -419,7 +423,12 @@ ActiveQuicListenerFactory::ActiveQuicListenerFactory(
   }
 
   if (!Runtime::runtimeFeatureEnabled("envoy.restart_features.defer_worker_routing_init")) {
-    creation_status = initializeCidGeneratorAndWorkerRouting();
+    creation_status = has_stateful_packet_routing_
+                          ? absl::InvalidArgumentError(fmt::format(
+                                "connection_id_generator {} requires "
+                                "envoy.restart_features.defer_worker_routing_init to be enabled",
+                                cid_generator_config_.name()))
+                          : initializeCidGeneratorAndWorkerRouting();
   }
 }
 

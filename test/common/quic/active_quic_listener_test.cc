@@ -1080,6 +1080,17 @@ TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
   EXPECT_THAT(creation_status, StatusHelpers::HasStatusMessage(testing::HasSubstr("test error")));
 }
 
+TEST_F(ActiveQuicListenerFactoryInitializeWorkerRoutingTest,
+       InitInCtorWhenFlagOffRejectsStatefulGenerator) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.defer_worker_routing_init", "false"}});
+  config_factory_.is_stateful_ = true;
+
+  auto creation_status = absl::OkStatus();
+  factory_ = makeFactory(concurrency_, creation_status);
+  EXPECT_THAT(creation_status, StatusHelpers::HasStatusCode(absl::StatusCode::kInvalidArgument));
+}
+
 namespace {
 
 class MockQuicPacketWriterFactory : public QuicPacketWriterFactory {
