@@ -198,10 +198,6 @@ Http::FilterHeadersStatus OnDemandRouteUpdate::decodeHeaders(Http::RequestHeader
                                                              bool end_stream) {
   downstream_end_stream_ = end_stream;
   request_headers_ = &headers;
-  if (!callbacks_->route().has_value()) {
-    callbacks_->downstreamCallbacks()->refreshRouteConfigSnapshot();
-    callbacks_->downstreamCallbacks()->clearRouteCache();
-  }
   auto config = getConfig();
 
   config->decodeHeadersBehavior().decodeHeaders(*this);

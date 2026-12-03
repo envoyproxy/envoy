@@ -133,23 +133,6 @@ TEST_F(OnDemandFilterTest, TestDecodeTrailers) {
   EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(headers));
 }
 
-TEST_F(OnDemandFilterTest, DecodeHeadersRefreshesStaleMissingRouteSnapshot) {
-  Http::TestRequestHeaderMapImpl headers;
-  bool refreshed = false;
-  ON_CALL(decoder_callbacks_, route()).WillByDefault([&]() -> OptRef<const Router::Route> {
-    return makeOptRefFromPtr<const Router::Route>(refreshed ? decoder_callbacks_.route_.get()
-                                                            : nullptr);
-  });
-  {
-    testing::InSequence s;
-    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, refreshRouteConfigSnapshot())
-        .WillOnce([&]() { refreshed = true; });
-    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
-  }
-  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_)).Times(0);
-  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, true));
-}
-
 TEST_F(OnDemandFilterTest, DecodeTrailersReturnsStopIterationWhilePaused) {
   Http::TestRequestHeaderMapImpl headers;
   Http::TestRequestTrailerMapImpl trailers;
