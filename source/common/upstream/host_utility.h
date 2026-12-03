@@ -79,7 +79,7 @@ public:
    * The per-host load report stats (rq_total_, rq_success_ and rq_error_) must only be updated
    * through these helpers, which increment the host stat first and mark
    * ClusterInfo::hostLoadUpdates() second, see the documentation of HostLoadUpdates in
-   * envoy/upstream/upstream.h. tools/code_format/check_format.py enforces this. The host load
+   * envoy/upstream/upstream.h. The host load
    * updates are only marked if envoy.restart_features.lrs_skip_idle_clusters is enabled.
    */
   static void chargeRequestIssued(const HostDescription& host);
