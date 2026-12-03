@@ -32,12 +32,16 @@ configure this behavior via :ref:`the Tag Specifier configuration <envoy_v3_api_
   :ref:`stats_tags <envoy_v3_api_field_config.metrics.v3.StatsConfig.stats_tags>` is empty and
   :ref:`use_all_default_tags
   <envoy_v3_api_field_config.metrics.v3.StatsConfig.use_all_default_tags>` is left at its default
-  of ``true``, Envoy takes the tags of a statistic from the code that creates it instead of
+  of ``true`` (stats tags with a ``fixed_value`` are allowed, as they are added at export time),
+  Envoy takes the tags of a statistic from the code that creates it instead of
   extracting them from the canonical string. The canonical strings are the same, and so are the
   tags in most cases, with these differences:
 
   * A tag value that contains dots is kept whole, e.g. the cluster name tag of a cluster named
-    ``backend.default.svc`` is ``backend.default.svc`` rather than ``backend``.
+    ``backend.default.svc`` is ``backend.default.svc`` rather than ``backend``, and the expiry
+    gauge of a certificate named ``example.com`` is
+    ``listener.ssl.certificate.expiration_unix_time_seconds`` with the tag ``example.com`` rather
+    than ``listener.ssl.certificate.com.expiration_unix_time_seconds`` with the tag ``example``.
   * The tags of a statistic are listed with the tags of its scope first, so Prometheus labels may
     come in a different order.
   * The default tag extraction rules are not applied to a statistic that already has tags from its
@@ -48,7 +52,9 @@ configure this behavior via :ref:`the Tag Specifier configuration <envoy_v3_api_
   which is read once at startup, before the runtime is loaded. It can **only** be overridden in a
   :ref:`static layer <envoy_v3_api_field_config.bootstrap.v3.RuntimeLayer.static_layer>` of the
   :ref:`layered runtime <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.layered_runtime>`; values
-  set in disk, admin or RTDS layers have no effect. For example, to fall back to extracting tags
+  set in disk, admin or RTDS layers have no effect, and an error is logged if they differ. After a
+  hot restart, the stats passed on by the parent keep the tags of the parent's mode, so a cold
+  restart is needed to switch the mode of every stat. For example, to fall back to extracting tags
   from the canonical string:
 
   .. code-block:: yaml

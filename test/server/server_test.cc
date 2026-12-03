@@ -562,7 +562,8 @@ TEST_P(ServerInstanceImplTest, WithCustomInlineHeaders) {
 // populate first.
 class ServerInstanceImplExplicitTagsTest : public ServerInstanceImplTest {
 protected:
-  bool bootServerAndGetExplicitTags(const std::string& bootstrap_path) {
+  bool bootServerAndGetExplicitTags(const std::string& bootstrap_path,
+                                    bool* guard_after_boot = nullptr) {
     Stats::SymbolTableImpl symbol_table;
     Stats::AllocatorImpl allocator(symbol_table);
     auto real_store = std::make_unique<Stats::ThreadLocalStoreImpl>(allocator);
@@ -577,6 +578,10 @@ protected:
     server_->initialize(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1"),
                         component_factory_);
     const bool explicit_tags = real_store->useExplicitTags();
+    if (guard_after_boot != nullptr) {
+      *guard_after_boot =
+          Runtime::runtimeFeatureEnabled("envoy.restart_features.enable_stats_explicit_tags");
+    }
     // The http context gets the matching CodeStats implementation.
     EXPECT_EQ(explicit_tags, dynamic_cast<Http::TaggedCodeStatsImpl*>(
                                  &server_->httpContext().codeStats()) != nullptr);
@@ -611,6 +616,12 @@ TEST_P(ServerInstanceImplExplicitTagsTest, DisabledByCustomStatsTags) {
       "test/server/test_data/server/stats_custom_tags_bootstrap.yaml"));
 }
 
+// Fixed value tags are added at export time, so they keep the explicit-tags logic.
+TEST_P(ServerInstanceImplExplicitTagsTest, EnabledWithFixedValueStatsTags) {
+  EXPECT_TRUE(
+      bootServerAndGetExplicitTags("test/server/test_data/server/stats_fixed_tags_bootstrap.yaml"));
+}
+
 TEST_P(ServerInstanceImplExplicitTagsTest, DisabledByNoDefaultTags) {
   EXPECT_FALSE(bootServerAndGetExplicitTags(
       "test/server/test_data/server/stats_no_default_tags_bootstrap.yaml"));
@@ -628,8 +639,16 @@ TEST_P(ServerInstanceImplExplicitTagsTest, DisabledByNestedStaticRuntimeLayer) {
 
 TEST_P(ServerInstanceImplExplicitTagsTest, DiskRuntimeLayerHasNoEffect) {
   // The disk layer sets the guard to false, but it is loaded after the mode is chosen.
-  EXPECT_TRUE(bootServerAndGetExplicitTags(
-      "test/server/test_data/server/stats_explicit_tags_disk_layer_bootstrap.yaml"));
+  bool explicit_tags = false;
+  bool guard_after_boot = true;
+  EXPECT_LOG_CONTAINS(
+      "error", "can only be set in a static layer",
+      explicit_tags = bootServerAndGetExplicitTags(
+          "test/server/test_data/server/stats_explicit_tags_disk_layer_bootstrap.yaml",
+          &guard_after_boot));
+  EXPECT_TRUE(explicit_tags);
+  // The disk layer is loaded.
+  EXPECT_FALSE(guard_after_boot);
 }
 
 TEST_P(ServerInstanceImplExplicitTagsTest, LaterStaticRuntimeLayerWins) {

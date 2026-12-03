@@ -1,5 +1,6 @@
 #include "source/server/server.h"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
@@ -522,13 +523,17 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // rules.
   // To keep the backwards compatibility, we only enable the explicit-tags logic if the user
   // has not specified any custom tags extraction rules and has not disabled the use of default
-  // tags.
+  // tags. Fixed value tags are added at export time and extract nothing, so they are allowed.
+  const bool stats_explicit_tags_guard = statsExplicitTagsEnabled(bootstrap_);
   {
     const auto& stats_config = bootstrap_.stats_config();
     const bool use_all_default_tags =
         !stats_config.has_use_all_default_tags() || stats_config.use_all_default_tags().value();
-    const bool explicit_tags = stats_config.stats_tags().empty() && use_all_default_tags &&
-                               statsExplicitTagsEnabled(bootstrap_);
+    const bool only_fixed_tags = std::ranges::all_of(
+        stats_config.stats_tags(), [](const envoy::config::metrics::v3::TagSpecifier& tag) {
+          return tag.tag_value_case() == envoy::config::metrics::v3::TagSpecifier::kFixedValue;
+        });
+    const bool explicit_tags = only_fixed_tags && use_all_default_tags && stats_explicit_tags_guard;
     if (explicit_tags) {
       stats_store_.setUseExplicitTags(true);
       http_context_.setUseExplicitTags(true);
@@ -728,6 +733,13 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // runtime keys (e.g. RuntimeUInt64).
   runtime_ = component_factory.createRuntime(*this, initial_config);
   validation_context_.setRuntime(runtime());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.enable_stats_explicit_tags") !=
+      stats_explicit_tags_guard) {
+    ENVOY_LOG(error,
+              "envoy.restart_features.enable_stats_explicit_tags can only be set in a static "
+              "layer of the bootstrap; the value set in other runtime layers is ignored and the "
+              "stats tags mode is chosen by the static layers");
+  }
 
   // Initialize the overload manager early so other modules can register for actions.
   auto overload_manager_or_error = createOverloadManager();
