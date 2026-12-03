@@ -9,6 +9,7 @@
 #include "source/common/common/macros.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/custom_tag_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/common/version/version.h"
@@ -181,11 +182,13 @@ void addCustomTagsToAttributes(const std::vector<Tracing::CustomTagConstSharedPt
     custom_tag->applyLog(temp_log, tag_context);
   }
 
-  // Copy custom tags to OTLP attributes.
+  const bool sanitize_utf8 =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.otel_access_log_sanitize_utf8");
   for (const auto& [key, value] : temp_log.custom_tags()) {
     auto* attr = log_entry.add_attributes();
     attr->set_key(key);
-    attr->mutable_value()->set_string_value(value);
+    attr->mutable_value()->set_string_value(sanitize_utf8 ? MessageUtil::sanitizeUtf8String(value)
+                                                          : value);
   }
 }
 

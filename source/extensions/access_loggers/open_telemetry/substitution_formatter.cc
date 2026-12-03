@@ -9,6 +9,8 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/formatter/substitution_formatter.h"
+#include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 #include "absl/strings/str_join.h"
 #include "opentelemetry/proto/common/v1/common.pb.h"
@@ -94,7 +96,12 @@ OpenTelemetryFormatter::FormatBuilder::toFormatStringValue(const std::string& st
                    return provider->format(context, info).value_or(DefaultUnspecifiedValueString);
                  });
 
-  output.set_string_value(absl::StrJoin(bits, ""));
+  std::string formatted = absl::StrJoin(bits, "");
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.otel_access_log_sanitize_utf8")) {
+    output.set_string_value(MessageUtil::sanitizeUtf8String(formatted));
+  } else {
+    output.set_string_value(std::move(formatted));
+  }
   return output;
 }
 
