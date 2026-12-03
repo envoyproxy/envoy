@@ -30,7 +30,6 @@
 #include "envoy/upstream/resource_manager.h"
 #include "envoy/upstream/types.h"
 
-#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
