@@ -35,6 +35,7 @@ static_resources:
                   path: "/v1/chat/completions"
                 route:
                   cluster: openai
+                  host_rewrite_literal: api.openai.com
                 typed_per_filter_config:
                   envoy.filters.http.ai_protocol_manager:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute
@@ -68,3 +69,11 @@ static_resources:
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
         sni: api.openai.com
+        common_tls_context:
+          validation_context:
+            trusted_ca:
+              filename: /etc/ssl/certs/ca-certificates.crt
+            match_typed_subject_alt_names:
+            - san_type: DNS
+              matcher:
+                exact: api.openai.com
