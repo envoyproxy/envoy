@@ -729,15 +729,35 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
   }
 }
 
+/// The initialization mode for [`EnvoyLbConfig::schedule_on_server_initialized`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InitMode {
+  /// Initialization finishes synchronously inline with on_server_initialized.
+  /// Dynamic clusters unblock warming immediately when the hook returns.
+  Inline,
+  /// Initialization is pending asynchronous completion. Dynamic clusters hold warming
+  /// (`warming_state = 1`) until [`EnvoyLbConfig::signal_init_complete`] is called.
+  AsyncPending,
+}
+
+impl From<InitMode> for abi::envoy_dynamic_module_type_lb_config_init_mode {
+  fn from(mode: InitMode) -> Self {
+    match mode {
+      InitMode::Inline => abi::envoy_dynamic_module_type_lb_config_init_mode::Inline,
+      InitMode::AsyncPending => abi::envoy_dynamic_module_type_lb_config_init_mode::AsyncPending,
+    }
+  }
+}
+
 /// Trait for defining and recording custom metrics for load balancer modules.
 ///
 /// An implementation of this trait is passed to the user's config creation function for defining
 /// metrics. It can also be stored by the user and used at runtime, such as during host
 /// selection, to record metric values from any thread, since the underlying C++
-/// `DynamicModuleLbConfig` is thread-safe for metric operations. The callout, timer and
-/// `schedule_on_server_initialized` methods must run on the main thread. Elsewhere a debug build
-/// aborts and other builds refuse the call. Load balancer configs do not provide a
-/// worker-to-main thread scheduler yet.
+/// `DynamicModuleLbConfig` is thread-safe for metric operations. The callout, timer,
+/// `schedule_on_server_initialized`, and `signal_init_complete` methods must run on the main
+/// thread. Elsewhere a debug build aborts and other builds refuse the call. Load balancer configs
+/// do not provide a worker-to-main thread scheduler yet.
 #[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)]
 pub trait EnvoyLbConfig: Send + Sync {
@@ -871,8 +891,10 @@ pub trait EnvoyLbConfig: Send + Sync {
   /// Setting `timeout_milliseconds: 0` sets no timeout of its own. Callouts in flight when the
   /// configuration is destroyed are cancelled without calling `on_http_callout_done`.
   /// A callout to a cluster that uses this load balancer can run its `choose_host` before
-  /// returning, so locks must not be held across this call that `choose_host` takes, and a callout
-  /// to its own cluster returns `CannotCreateRequest`.
+  /// returning, so locks must not be held across this call that `choose_host` takes. A callout
+  /// to a new cluster's own name before it is active returns `ClusterNotFound`, and on an
+  /// in-place update reaches the version it replaces, which can reset the callout when the update
+  /// lands.
   fn send_http_callout<'a>(
     &self,
     cluster_name: &'a str,
@@ -894,10 +916,34 @@ pub trait EnvoyLbConfig: Send + Sync {
   fn disable_timer(&self);
 
   /// Opts in to [`LoadBalancerConfig::on_server_initialized`]. Call from config creation.
-  /// Off the main thread a debug build aborts. Returns `true` if scheduled, or `false` if called
-  /// after config creation, off the main thread in release builds, or when the hook is not
-  /// implemented.
-  fn schedule_on_server_initialized(&self) -> bool;
+  ///
+  /// Only a cluster's own direct load balancing policy holds cluster warming. Configurations
+  /// built before the server init manager starts (including the initial CDS response) never hold
+  /// cluster warming, and nested policies (such as under subset) run inline without holding
+  /// warming.
+  ///
+  /// In [`InitMode::Inline`] mode, dynamic clusters unblock warming when the hook returns.
+  /// In [`InitMode::AsyncPending`] mode, dynamic clusters hold warming until
+  /// [`EnvoyLbConfig::signal_init_complete`] is called. Envoy does not time out the wait.
+  ///
+  /// Must be called on the main thread; off the main thread a debug build aborts. Returns
+  /// `true` if scheduled, or `false` if called after config creation, off the main thread in
+  /// release builds, for an unknown mode, or when the hook is not implemented.
+  fn schedule_on_server_initialized(&self, mode: InitMode) -> bool;
+
+  /// Signals that the module's initial routing state is ready.
+  ///
+  /// For dynamic clusters in [`InitMode::AsyncPending`], this unblocks cluster warming in a
+  /// posted event. Envoy never times the hold out, and under ADS it also pauses CDS; a module
+  /// should bound the wait with its own timer and decide whether to signal or keep warming.
+  ///
+  /// Calling this before the hook runs returns `true` and records the signal for when it runs,
+  /// even where warming is not held. Calling this on configurations built before the server init
+  /// manager starts, or when mode is Inline, returns `false`.
+  ///
+  /// Must be called on the main thread; off the main thread a debug build aborts, and other
+  /// builds return `false`.
+  fn signal_init_complete(&self) -> bool;
 }
 
 /// Implementation of [`EnvoyLbConfig`] that calls into the Envoy ABI.
@@ -1267,8 +1313,17 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
     }
   }
 
-  fn schedule_on_server_initialized(&self) -> bool {
-    unsafe { abi::envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(self.raw) }
+  fn schedule_on_server_initialized(&self, mode: InitMode) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+        self.raw,
+        mode.into(),
+      )
+    }
+  }
+
+  fn signal_init_complete(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_lb_config_signal_init_complete(self.raw) }
   }
 }
 
@@ -1301,12 +1356,16 @@ pub trait LoadBalancerConfig: Sync {
   fn on_timer(&self, _envoy_config: &dyn EnvoyLbConfig) {}
 
   /// Called at most once on the main thread, and only if
-  /// [`EnvoyLbConfig::schedule_on_server_initialized`] ran during config creation. At startup it
-  /// runs when the server's init manager starts, after every cluster's initial warm-up. For a
-  /// config built after that, it runs inline while Envoy builds the cluster, even if Envoy then
-  /// rejects it, so a callout to that cluster returns `ClusterNotFound` when the cluster is new,
-  /// or reaches the version it replaces, which can reset the callout when the update lands.
-  /// Default is a no-op.
+  /// [`EnvoyLbConfig::schedule_on_server_initialized`] ran during config creation.
+  ///
+  /// When configured directly as a cluster's own policy added after startup, this runs once the
+  /// cluster's init manager starts (for EDS, after the first endpoint assignment or fetch timeout).
+  /// In [`InitMode::AsyncPending`] mode, cluster warming is held until
+  /// [`EnvoyLbConfig::signal_init_complete`] is called.
+  ///
+  /// Warming is never held for configurations built before the server's init manager starts
+  /// (including initial CDS responses) or for nested policies (such as under subset), which run
+  /// inline during configuration. Default is a no-op.
   fn on_server_initialized(&self, _envoy_config: &dyn EnvoyLbConfig) {}
 }
 

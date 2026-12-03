@@ -44,3 +44,38 @@ envoy_cc_library(
         "@abseil-cpp//absl/time",
     ],
 )
+
+envoy_cc_library(
+    name = "thread_local_worker_context_lib",
+    srcs = ["thread_local_worker_context.cc"],
+    hdrs = ["thread_local_worker_context.h"],
+    deps = [
+        ":dynamic_token_bucket_lib",
+        ":refill_rate_controller_lib",
+        ":worker_utilization_tracker_lib",
+        "//envoy/common:time_interface",
+        "//envoy/server:resource_monitor_interface",
+        "//envoy/thread_local:thread_local_object",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/time",
+    ],
+)
+
+envoy_cc_library(
+    name = "adaptive_worker_capacity_monitor_lib",
+    srcs = ["adaptive_worker_capacity_monitor.cc"],
+    hdrs = ["adaptive_worker_capacity_monitor.h"],
+    deps = [
+        ":refill_rate_controller_lib",
+        ":thread_local_worker_context_lib",
+        ":worker_utilization_tracker_lib",
+        "//envoy/common:optref_lib",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/server:resource_monitor_interface",
+        "//envoy/thread_local:thread_local_interface",
+        "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
+    ],
+)

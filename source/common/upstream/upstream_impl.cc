@@ -38,6 +38,7 @@
 #include "envoy/upstream/health_checker.h"
 #include "envoy/upstream/upstream.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/common/dns_utils.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/enum_to_int.h"
@@ -1143,6 +1144,11 @@ void MainPrioritySetImpl::updateHosts(uint32_t priority, UpdateHostsParams&& upd
                                overprovisioning_factor);
 }
 
+void MainPrioritySetImpl::batchHostUpdate(BatchUpdateCb& callback) {
+  Cleanup cleanup([this]() { pending_cross_priority_hosts_added_.clear(); });
+  PrioritySetImpl::batchHostUpdate(callback);
+}
+
 HostLookupMapConstSharedPtr MainPrioritySetImpl::crossPriorityHostMap() const {
   // Check if the host set in the main thread PrioritySet has been updated. This is only pending
   // for the flat backing. The persistent backing publishes a snapshot on every update.
@@ -1179,11 +1185,21 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
       // from a higher priority value to a lower priority value.
       if (existing_host != nullptr && (*existing_host)->priority() == priority) {
         persistent_cross_priority_host_map_.erase(host_address);
+        if (!pending_cross_priority_hosts_added_.empty()) {
+          if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
+              pending != pending_cross_priority_hosts_added_.end()) {
+            persistent_cross_priority_host_map_.insert(host_address, std::move(pending->second));
+            pending_cross_priority_hosts_added_.erase(pending);
+          }
+        }
       }
     }
 
     for (const auto& host : hosts_added) {
-      persistent_cross_priority_host_map_.insert(addressToString(host->address()), host);
+      const auto host_address = addressToString(host->address());
+      if (!persistent_cross_priority_host_map_.insert(host_address, host) && batchUpdateActive()) {
+        pending_cross_priority_hosts_added_.try_emplace(host_address, host);
+      }
     }
 
     // Snapshots share structure with the map, so publishing one is O(1).
@@ -1207,13 +1223,24 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
       // the add operation was already executed and has already moved the metadata of the host
       // from a higher priority value to a lower priority value.
       if (existing_host->second->priority() == priority) {
-        mutable_cross_priority_host_map_->erase(host_address);
+        mutable_cross_priority_host_map_->erase(existing_host);
+        if (!pending_cross_priority_hosts_added_.empty()) {
+          if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
+              pending != pending_cross_priority_hosts_added_.end()) {
+            mutable_cross_priority_host_map_->emplace(host_address, std::move(pending->second));
+            pending_cross_priority_hosts_added_.erase(pending);
+          }
+        }
       }
     }
   }
 
   for (const auto& host : hosts_added) {
-    mutable_cross_priority_host_map_->insert({addressToString(host->address()), host});
+    const auto host_address = addressToString(host->address());
+    if (!mutable_cross_priority_host_map_->emplace(host_address, host).second &&
+        batchUpdateActive()) {
+      pending_cross_priority_hosts_added_.try_emplace(host_address, host);
+    }
   }
 }
 
@@ -1541,8 +1568,7 @@ ClusterInfoImpl::ClusterInfoImpl(
   if (config.has_load_balancing_policy() ||
       config.lb_policy() == envoy::config::cluster::v3::Cluster::LOAD_BALANCING_POLICY_CONFIG) {
     // If load_balancing_policy is set we will use it directly, ignoring lb_policy.
-
-    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, server_context), creation_status);
+    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, upstream_context_), creation_status);
   } else {
     // If load_balancing_policy is not set, we will try to convert legacy lb_policy
     // to load_balancing_policy and use it.
@@ -1690,7 +1716,7 @@ ClusterInfoImpl::ClusterInfoImpl(
 // Configures the load balancer based on config.load_balancing_policy
 absl::Status
 ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                     Server::Configuration::ServerFactoryContext& context) {
+                                     Server::Configuration::UpstreamFactoryContext& context) {
   // Check if load_balancing_policy is set first.
   if (!config.has_load_balancing_policy()) {
     return absl::InvalidArgumentError("cluster: field load_balancing_policy need to be set");
@@ -1721,11 +1747,11 @@ ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& 
       // Load and validate the configuration.
       auto proto_message = factory->createEmptyConfigProto();
       RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-          policy.typed_extension_config().typed_config(), context.messageValidationVisitor(),
-          *proto_message));
+          policy.typed_extension_config().typed_config(),
+          context.serverFactoryContext().messageValidationVisitor(), *proto_message));
 
       load_balancer_factory_ = factory;
-      auto lb_config_or_error = factory->loadConfig(context, *proto_message);
+      auto lb_config_or_error = factory->createLoadBalancerConfig(context, *proto_message);
       RETURN_IF_NOT_OK_REF(lb_config_or_error.status());
       load_balancer_config_ = std::move(lb_config_or_error.value());
       break;

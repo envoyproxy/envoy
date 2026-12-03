@@ -1168,6 +1168,10 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_disable_timer,
                envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized, false,
+          envoy_dynamic_module_type_lb_config_envoy_ptr,
+          envoy_dynamic_module_type_lb_config_init_mode)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_signal_init_complete, false,
           envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 // ---------------------- Matcher callbacks ------------------------

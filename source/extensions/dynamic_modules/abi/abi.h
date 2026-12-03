@@ -13916,11 +13916,15 @@ void envoy_dynamic_module_on_lb_config_timer(
 /**
  * envoy_dynamic_module_on_lb_config_server_initialized is called at most once on the main thread,
  * and only if on_lb_config_new called
- * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized. At startup it runs when
- * the server's init manager starts, after every cluster's initial warm-up. For a configuration
- * built after that, it runs inline while Envoy builds the cluster, even if Envoy then rejects it,
- * so a callout to that cluster returns ClusterNotFound when the cluster is new, or reaches the
- * version it replaces, which can reset the callout when the update lands.
+ * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized.
+ *
+ * When configured directly as a cluster's own policy added after startup, this runs once the
+ * cluster's init manager starts (for EDS, after the first endpoint assignment or fetch timeout).
+ * In AsyncPending mode, cluster warming is held until signal_init_complete is called.
+ *
+ * Warming is never held for configurations built before the server's init manager starts
+ * (including initial CDS responses) or for nested policies (such as under subset), which run
+ * inline during configuration.
  *
  * Runs on the main thread concurrently with workers; shared config state must be synchronized.
  *
@@ -14562,7 +14566,9 @@ envoy_dynamic_module_callback_lb_config_record_histogram_value(
  *
  * A callout to a cluster using this load balancer can call choose_host synchronously on the
  * main thread before returning, so the module must not hold locks across this call that
- * choose_host takes. A callout to its own cluster returns CannotCreateRequest.
+ * choose_host takes. A callout to a new cluster's own name before it is active returns
+ * ClusterNotFound, and on an in-place update reaches the version it replaces, which can reset the
+ * callout when the update lands.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param callout_id_out is a pointer to a variable where the callout ID will be stored. It is set
@@ -14612,16 +14618,68 @@ void envoy_dynamic_module_callback_lb_config_disable_timer(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 /**
+ * envoy_dynamic_module_type_lb_config_init_mode specifies how the server-initialized hook
+ * participates in cluster warming.
+ */
+typedef enum envoy_dynamic_module_type_lb_config_init_mode {
+  /**
+   * Synchronous initialization inline with on_server_initialized. Dynamic clusters unblock warming
+   * as soon as the hook returns.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_Inline = 0,
+  /**
+   * Asynchronous initialization. Dynamic clusters hold cluster warming until the module calls
+   * envoy_dynamic_module_callback_lb_config_signal_init_complete. Envoy does not time out the wait.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_AsyncPending = 1,
+  /**
+   * Not an init mode. Pins the type to a stable 32 bit size and widens its value range, so that a
+   * mode a newer ABI defines can be held and rejected by an Envoy that does not know it without
+   * undefined behavior.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_Sentinel = 0x7FFFFFFF,
+} envoy_dynamic_module_type_lb_config_init_mode;
+
+/**
  * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized is called by the module
  * from envoy_dynamic_module_on_lb_config_new to opt into
- * envoy_dynamic_module_on_lb_config_server_initialized. Must be called on the main thread. Off
- * the main thread a debug build aborts, and other builds return false.
+ * envoy_dynamic_module_on_lb_config_server_initialized. Must be called on the main thread; off the
+ * main thread a debug build aborts, and other builds return false.
+ *
+ * Only a cluster's own direct load balancing policy holds cluster warming. Configurations built
+ * before the server init manager starts never hold cluster warming, and nested policies (such as
+ * under subset) run inline without holding warming.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param mode specifies whether dynamic cluster warming completes Inline or is AsyncPending.
  * @return true if the hook was scheduled, or false if called after config creation, off the main
- * thread in release builds, or when the module does not implement it.
+ * thread in release builds, for an unknown mode, or when the hook is not implemented.
  */
 bool envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_init_mode mode);
+
+/**
+ * envoy_dynamic_module_callback_lb_config_signal_init_complete is called by the module to signal
+ * that initial routing state is ready.
+ *
+ * For dynamic clusters in AsyncPending mode, this marks the cluster's init target ready in a posted
+ * event, unblocking cluster warming. Envoy never times the hold out, and under ADS it also pauses
+ * CDS; a module should bound the wait with its own timer and decide whether to signal or keep
+ * warming.
+ *
+ * Calling this before the hook runs returns true and records the signal for when it runs, even
+ * where warming is not held. Calling this on configurations built before the server init manager
+ * starts, or when mode is Inline, returns false.
+ *
+ * Must be called on the main thread; off the main thread a debug build aborts, and other builds
+ * return false.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @return true if an armed init target transitioned to ready or a pending signal was recorded, or
+ * false otherwise.
+ */
+bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 // =============================================================================
@@ -18277,7 +18335,10 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_extracted_
 
 /**
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count returns the number of
- * tags on the counter at the given index.
+ * tags on the counter at the given index. The tags include the fixed tags (e.g. from the
+ * ``--stats-tag`` CLI option), reported before the counter's own tags. A fixed tag is omitted when
+ * the counter has its own tag with the same raw (unsanitized) name. The same applies to the tags of
+ * the other metric types.
  *
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @param index is the index of the counter (0-based).
