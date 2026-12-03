@@ -174,8 +174,11 @@ private:
     static constexpr uint32_t ChunkShift = 8;
     static constexpr uint32_t ChunkSize = 1u << ChunkShift;
     static constexpr uint32_t MaxChunks = MaxInternedTagExtractedNames / ChunkSize;
+    // Sentinel: tag-extracted name equals statName(); resolved via MetricImpl::statName().
     static constexpr uint16_t SameAsStatName = 0xFFFD;
+    // Sentinel: tag-extracted name is empty; resolved directly to StatName().
     static constexpr uint16_t EmptyTagExtractedName = 0xFFFE;
+    // Sentinel: intern table was full; stored in and resolved via MetricImpl.
     static constexpr uint16_t NotInterned = 0xFFFF;
     static_assert(MaxInternedTagExtractedNames == ChunkSize * MaxChunks);
     static_assert(MaxInternedTagExtractedNames <= SameAsStatName);
