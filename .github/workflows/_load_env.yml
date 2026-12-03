@@ -31,8 +31,6 @@ on:
     outputs:
       build-image:
         value: ${{ jobs.request.outputs.build-image }}
-      build-image-mobile:
-        value: ${{ jobs.request.outputs.build-image-mobile }}
       request:
         value: ${{ jobs.request.outputs.request }}
       trusted:
@@ -47,6 +45,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_1: &ts-env-summary envoyproxy/toolshed/actions/github/env/summary@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_2: &ts-envoy-ci-env envoyproxy/toolshed/actions/envoy/ci/env@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
   CI_DEBUG: ${{ vars.CI_DEBUG && true || false }}
 
 
@@ -55,22 +57,21 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-image: ${{ toJSON(fromJSON(steps.env.outputs.data).request.build-image) }}
-      build-image-mobile: ${{ fromJSON(steps.env.outputs.data).request.build-image-mobile }}
       request: ${{ steps.env.outputs.data }}
       trusted: true
     steps:
-    - uses: envoyproxy/toolshed/actions/jq@b8e8bab66621205ad9799e134ccf01199df6abb6  # actions-v0.4.32
+    - uses: *ts-jq
       id: started
       name: Create timestamp
       with:
         options: -r
         filter: |
           now
-    - uses: envoyproxy/toolshed/actions/github/checkout@b8e8bab66621205ad9799e134ccf01199df6abb6  # actions-v0.4.32
+    - uses: *ts-checkout
       id: checkout
       name: Checkout Envoy repository
     - name: Generate environment variables
-      uses: envoyproxy/toolshed/actions/envoy/ci/env@b8e8bab66621205ad9799e134ccf01199df6abb6  # actions-v0.4.32
+      uses: *ts-envoy-ci-env
       id: env
       with:
         branch-name: ${{ inputs.branch-name }}
@@ -82,7 +83,7 @@ jobs:
 
     - name: Request summary
       id: summary
-      uses: envoyproxy/toolshed/actions/github/env/summary@b8e8bab66621205ad9799e134ccf01199df6abb6  # actions-v0.4.32
+      uses: *ts-env-summary
       with:
         actor: ${{ toJSON(fromJSON(steps.env.outputs.data).request.actor) }}
         base-sha: ${{ fromJSON(steps.env.outputs.data).request.base-sha }}

@@ -18,6 +18,7 @@ package(default_visibility = [
     "//test/extensions/http/early_header_mutation/dynamic_modules:__pkg__",
     "//test/extensions/http/header_formatters/dynamic_modules:__pkg__",
     "//test/extensions/load_balancing_policies/dynamic_modules:__pkg__",
+    "//test/extensions/local_address_selectors/dynamic_modules:__pkg__",
     "//test/extensions/matching/http/dynamic_modules:__pkg__",
     "//test/extensions/matching/input_matchers/dynamic_modules:__pkg__",
     "//test/extensions/network/dns_resolver/hickory:__pkg__",
@@ -48,7 +49,11 @@ test_program(name = "no_program_init")
 
 test_program(name = "program_init_assert")
 
+test_program(name = "program_init_count")
+
 test_program(name = "program_init_fail")
+
+test_program(name = "program_init_fail_once")
 
 test_program(name = "abi_version_mismatch")
 
@@ -270,6 +275,14 @@ test_program(name = "lb_config_new_fail")
 
 test_program(name = "lb_callbacks_test")
 
+test_program(name = "lb_server_initialized_test")
+
+test_program(name = "lb_server_initialized_no_schedule")
+
+test_program(name = "lb_callout_timer")
+
+test_program(name = "lb_integration_test")
+
 test_program(name = "lb_new_fail")
 
 test_program(name = "lb_no_choose_host")
@@ -277,6 +290,14 @@ test_program(name = "lb_no_choose_host")
 test_program(name = "lb_invalid_host_index")
 
 test_program(name = "lb_invalid_priority")
+
+test_program(name = "local_address_selector")
+
+test_program(name = "local_address_selector_missing_config_destroy")
+
+test_program(name = "local_address_selector_missing_config_new")
+
+test_program(name = "local_address_selector_missing_select")
 
 test_program(name = "matcher_no_op")
 

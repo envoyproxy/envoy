@@ -73,7 +73,6 @@ public:
     upstream_request_.parent_.callbacks()->sendLocalReply(code, body, modify_headers, grpc_status,
                                                           details);
   }
-  void executeLocalReplyIfPrepared() override {}
   // Returns true if the decoder filter chain should stop (local reply sent or downstream reset).
   bool isAborted() {
     return state().decoder_filter_chain_aborted_ || state().saw_downstream_reset_;
@@ -385,6 +384,10 @@ void UpstreamRequest::dumpState(std::ostream& os, int indent_level) const {
 }
 
 const Route& UpstreamRequest::route() const { return *parent_.callbacks()->route(); }
+
+StreamInfo::StreamInfo& UpstreamRequest::downstreamStreamInfo() {
+  return parent_.callbacks()->streamInfo();
+}
 
 OptRef<Http::WebTransportSession> UpstreamRequest::downstreamWebTransportSession() {
   return parent_.callbacks()->webTransportSession();
