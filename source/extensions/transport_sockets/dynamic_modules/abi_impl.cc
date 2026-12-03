@@ -211,11 +211,10 @@ bool fillIpAddress(const Network::Address::InstanceConstSharedPtr& address,
   return true;
 }
 
-// Transport socket callbacks. These are the strong definitions that override the weak stubs in
-// source/extensions/dynamic_modules/abi_impl.cc when this extension is linked.
-
 } // namespace
 
+// Transport socket callbacks. These are the strong definitions that override the weak stubs in
+// source/extensions/dynamic_modules/abi_impl.cc when this extension is linked.
 extern "C" {
 
 envoy_dynamic_module_type_transport_socket_io_status
