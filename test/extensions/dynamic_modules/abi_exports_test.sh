@@ -30,6 +30,11 @@ trap 'rm -rf "$workdir"' EXIT
 
 awk 'NR > 1 {print $1}' "$CALLBACK_DEF" | sort -u > "$workdir/expected"
 
+if awk 'NF {exit 1}' "$workdir/expected"; then
+    echo "ERROR: no callbacks found in ${CALLBACK_DEF}" >&2
+    exit 1
+fi
+
 "$READELF" --dyn-syms -W "$ABI_EXPORTS_TEST_BIN" \
     | awk '$4 == "FUNC" && $7 != "UND" {print $8}' | sort -u > "$workdir/exported"
 
