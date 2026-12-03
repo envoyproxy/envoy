@@ -164,7 +164,7 @@ void AsyncStreamImpl::sendLocalReply(Code code, absl::string_view body,
     return;
   }
   Utility::sendLocalReply(
-      remote_closed_,
+      [this]() { return remote_closed_; },
       Utility::EncodeFunctions{
           [modify_headers](ResponseHeaderMap& headers) -> void {
             if (modify_headers != nullptr) {
