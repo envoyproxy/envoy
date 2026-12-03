@@ -646,13 +646,17 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
         hosts_per_locality = std::make_shared<HostsPerLocalityImpl>(std::move(non_empty_buckets),
                                                                     has_local_locality);
         locality_weights = std::move(non_empty_locality_weights);
-        if (priority < locality_weights_map_.size()) {
+        if (priority < locality_weights_map_.size() && !locality_weights_map_[priority].empty()) {
+          absl::flat_hash_set<envoy::config::core::v3::Locality, LocalityHash, LocalityEqualTo>
+              surviving_localities;
+          surviving_localities.reserve(hosts_per_locality->get().size());
+          for (const HostVector& bucket : hosts_per_locality->get()) {
+            if (!bucket.empty()) {
+              surviving_localities.insert(bucket.front()->locality());
+            }
+          }
           for (const HostSharedPtr& removed_host : hosts_removed) {
-            const bool locality_still_present =
-                std::any_of(hosts->begin(), hosts->end(), [&](const HostSharedPtr& remaining_host) {
-                  return LocalityEqualTo()(remaining_host->locality(), removed_host->locality());
-                });
-            if (!locality_still_present) {
+            if (!surviving_localities.contains(removed_host->locality())) {
               locality_weights_map_[priority].erase(removed_host->locality());
             }
           }
