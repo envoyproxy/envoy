@@ -1177,10 +1177,8 @@ using AddressSelectFn = std::function<const Network::Address::InstanceConstShare
  *
  * Updates are only marked if envoy.restart_features.lrs_skip_idle_clusters is enabled, so take()
  * can only be relied on in that case.
- * Aligned to a cache line so that writes to neighboring fields (such as ClusterLoadReportStats)
- * or to updated_ on take() do not cause false sharing with hot cluster metadata on worker threads.
  */
-class alignas(ABSL_CACHELINE_SIZE) HostLoadUpdates {
+class HostLoadUpdates {
 public:
   /**
    * Marks the per-host load report stats of the cluster as updated. This is called for every
