@@ -246,7 +246,7 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot);
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 
@@ -1010,6 +1010,9 @@ Runtime::LoaderPtr InstanceUtil::createRuntime(Instance& server,
       server.stats(), server.api().randomGenerator(),
       server.messageValidationContext().dynamicValidationVisitor(), server.api());
   THROW_IF_NOT_OK_REF(loader.status());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.freeze_restart_features")) {
+    (*loader)->freezeRestartFeatures();
+  }
   return std::move(loader.value());
 }
 
