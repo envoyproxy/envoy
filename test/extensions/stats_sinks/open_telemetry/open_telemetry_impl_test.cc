@@ -400,12 +400,20 @@ public:
                 metric.histogram().aggregation_temporality());
       EXPECT_EQ(delta_start_time_ns_, data_point.start_time_unix_nano());
       EXPECT_GE(data_point.sum(), 3559994.2);
+      // The bounds of the bins of the lowest (0.2) and the highest (3000000) values.
+      EXPECT_DOUBLE_EQ(0.2, data_point.min());
+      EXPECT_DOUBLE_EQ(3099999, data_point.max());
     } else {
       EXPECT_EQ(AggregationTemporality::AGGREGATION_TEMPORALITY_CUMULATIVE,
                 metric.histogram().aggregation_temporality());
       EXPECT_EQ(cumulative_start_time_ns_, data_point.start_time_unix_nano());
       EXPECT_GE(data_point.sum(), 5724992.7);
+      // The bounds of the bins of the lowest (0.7) and the highest (4000000) values.
+      EXPECT_DOUBLE_EQ(0.7, data_point.min());
+      EXPECT_DOUBLE_EQ(4099999, data_point.max());
     }
+    EXPECT_TRUE(data_point.has_min());
+    EXPECT_TRUE(data_point.has_max());
 
     for (int idx = 0; idx < data_point.bucket_counts().size(); idx++) {
       int expected_value = (is_delta) ? (1 - (idx % 2)) : (idx % 2);
@@ -2244,6 +2252,8 @@ public:
     uint64_t sampleCount() const override { return sample_count_; }
     uint64_t outOfBoundCount() const override { return 0; }
     double sampleSum() const override { return sample_sum_; }
+    double sampleMin() const override { return sample_min_; }
+    double sampleMax() const override { return sample_max_; }
 
     std::vector<double> supported_quantiles_;
     std::vector<double> computed_quantiles_;
@@ -2251,6 +2261,8 @@ public:
     std::vector<uint64_t> computed_buckets_;
     uint64_t sample_count_{0};
     double sample_sum_{0};
+    double sample_min_{0};
+    double sample_max_{0};
   };
 
   Protobuf::RepeatedPtrField<opentelemetry::proto::common::v1::KeyValue> attributes_;
@@ -2440,6 +2452,46 @@ TEST_F(MetricAggregatorTests, HistogramAggregationCumulative) {
       getHistogramPoint(metrics, "metric1", MetricAggregator::SortedAttributesVector{{"key2", ""}});
   ASSERT_NE(dp3, nullptr);
   EXPECT_EQ(dp3->count_, 6);
+}
+
+// The min and the max of an aggregated data point are the extremes of the aggregated histograms
+// that have values.
+TEST_F(MetricAggregatorTests, HistogramAggregationMinMax) {
+  setupAggregator(/*counter_temp=*/AggregationTemporality::AGGREGATION_TEMPORALITY_CUMULATIVE,
+                  /*hist_temp=*/AggregationTemporality::AGGREGATION_TEMPORALITY_CUMULATIVE);
+  MetricAggregator::SortedAttributesVector attr1 = {{"key1", ""}};
+  std::vector<double> supported_buckets = {10, 20, 30};
+
+  // A cumulative histogram without values does not take part in the min and the max.
+  mockHistogram(supported_buckets, {0, 0, 0}, 0, 0);
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  mockHistogram(supported_buckets, {1, 2, 3}, 6, 60);
+  custom_stats_.sample_min_ = 2;
+  custom_stats_.sample_max_ = 29;
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  mockHistogram(supported_buckets, {4, 5, 6}, 15, 150);
+  custom_stats_.sample_min_ = 1;
+  custom_stats_.sample_max_ = 21;
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  // An empty histogram reports 0 as its min, which must not lower the aggregated min.
+  mockHistogram(supported_buckets, {0, 0, 0}, 0, 0);
+  custom_stats_.sample_min_ = 0;
+  custom_stats_.sample_max_ = 0;
+  metric_aggregator_->addHistogram("metric1", custom_stats_,
+                                   MetricAggregator::SortedAttributesVector{{"key1", ""}});
+
+  auto metrics = releaseSinkResourceResult();
+  auto* dp1 = getHistogramPoint(metrics, "metric1", attr1);
+  ASSERT_NE(dp1, nullptr);
+  EXPECT_EQ(dp1->count_, 21);
+  EXPECT_EQ(dp1->min_, 1);
+  EXPECT_EQ(dp1->max_, 29);
 }
 
 TEST_F(MetricAggregatorTests, HistogramAggregationDelta) {

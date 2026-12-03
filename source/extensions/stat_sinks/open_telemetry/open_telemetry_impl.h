@@ -175,6 +175,10 @@ public:
     std::vector<uint64_t> bucket_counts_;
     // Vector of upper bounds for each bucket.
     std::vector<double> explicit_bounds_;
+    // Lower bound of the minimum data point value. Only meaningful if count_ > 0.
+    double min_{0};
+    // Upper bound of the maximum data point value. Only meaningful if count_ > 0.
+    double max_{0};
   };
 
   // Maps a unique combination of metric name and attributes to their data point.
