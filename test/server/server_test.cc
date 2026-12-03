@@ -24,6 +24,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/allocator_impl.h"
 #include "source/common/stats/symbol_table.h"
+#include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/common/thread_local/thread_local_impl.h"
 #include "source/common/tls/server_context_config_impl.h"
@@ -64,6 +65,7 @@
 
 using testing::_;
 using testing::Assign;
+using testing::ElementsAre;
 using testing::Eq;
 using testing::HasSubstr;
 using testing::InSequence;
@@ -95,7 +97,7 @@ TEST(ServerInstanceUtil, flushHelper) {
 
   Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
   sinks.emplace_back(sink);
-  EXPECT_CALL(*sink, flush(_)).WillOnce([](Stats::MetricSnapshot& snapshot) {
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
     ASSERT_EQ(snapshot.counters().size(), 1);
     EXPECT_EQ(snapshot.counters()[0].counter_.get().name(), "hello");
     EXPECT_EQ(snapshot.counters()[0].delta_, 1);
@@ -125,13 +127,33 @@ TEST(ServerInstanceUtil, flushHelper) {
           f_stat(*histogram);
         }
       });
-  EXPECT_CALL(*sink, flush(_)).WillOnce([](Stats::MetricSnapshot& snapshot) {
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
     EXPECT_TRUE(snapshot.counters().empty());
     EXPECT_TRUE(snapshot.gauges().empty());
     EXPECT_EQ(snapshot.histograms().size(), 1);
     EXPECT_TRUE(snapshot.textReadouts().empty());
   });
   InstanceUtil::flushMetricsToSinks(sinks, mock_store, cm, time_system);
+}
+
+TEST(ServerInstanceUtil, FlushPassesFixedTagsToSinks) {
+  NiceMock<Upstream::MockClusterManager> cm;
+  Stats::SymbolTableImpl symbol_table;
+  Stats::Allocator alloc(symbol_table);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  store.setTagProducer(Stats::TagProducerImpl::createTagProducer(
+                           envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
+                           .value());
+  Event::SimulatedTimeSystem time_system;
+
+  std::list<Stats::SinkPtr> sinks;
+  Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
+  sinks.emplace_back(sink);
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot&, Stats::TagSpan fixed_tags) {
+    EXPECT_THAT(fixed_tags, ElementsAre(Stats::Tag{"cli_tag", "cli_value"}));
+  });
+  InstanceUtil::flushMetricsToSinks(sinks, store, cm, time_system);
+  store.shutdownThreading();
 }
 
 TEST(ServerInstanceUtil, flushImportModeUninitializedGauges) {
@@ -153,7 +175,7 @@ TEST(ServerInstanceUtil, flushImportModeUninitializedGauges) {
 
   Stats::MockSink* sink = new StrictMock<Stats::MockSink>();
   sinks.emplace_back(sink);
-  EXPECT_CALL(*sink, flush(_)).WillOnce([](Stats::MetricSnapshot& snapshot) {
+  EXPECT_CALL(*sink, flush(_, _)).WillOnce([](Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
     ASSERT_EQ(snapshot.counters().size(), 1);
     EXPECT_EQ(snapshot.counters()[0].counter_.get().name(), "hello");
     EXPECT_EQ(snapshot.counters()[0].delta_, 1);
@@ -397,9 +419,9 @@ public:
   CustomStatsSink(Stats::Scope& scope) : stats_flushed_(scope.counterFromString("stats.flushed")) {}
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot&) override { stats_flushed_.inc(); }
+  void flush(Stats::MetricSnapshot&, Stats::TagSpan) override { stats_flushed_.inc(); }
 
-  void onHistogramComplete(const Stats::Histogram&, uint64_t) override {}
+  void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 
 private:
   Stats::Counter& stats_flushed_;
@@ -1892,8 +1914,8 @@ public:
             [this]() { cluster_removal_cb_handle_.reset(); })) {}
 
   // Stats::Sink
-  void flush(Stats::MetricSnapshot&) override {}
-  void onHistogramComplete(const Stats::Histogram&, uint64_t) override {}
+  void flush(Stats::MetricSnapshot&, Stats::TagSpan) override {}
+  void onHistogramComplete(const Stats::Histogram&, uint64_t, Stats::TagSpan) override {}
 
   // Upstream::ClusterUpdateCallbacks
   void onClusterAddOrUpdate(absl::string_view, Upstream::ThreadLocalClusterCommand&) override {}
