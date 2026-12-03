@@ -418,7 +418,7 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 
 // When enabled, UDP sockets that have both GRO and `recvmmsg()` enabled and supported use
 // `recvmmsg()` with GRO (`RecvMmsgWithGro`) instead of single-message `recvmsg()` with GRO.
-// Disabled by default while evaluating CPU and memory tradeoffs in production.
+// Disabled by default while evaluating CPU and memory trade-offs in production.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_udp_gro_with_recvmmsg);
 
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
