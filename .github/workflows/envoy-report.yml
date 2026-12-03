@@ -48,6 +48,7 @@ on:
 env:
   _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
   _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
   PERIOD: >-
@@ -138,6 +139,24 @@ jobs:
         name: ci-report-${{ steps.report.outputs.frame }}
         path: ci-report.json
         retention-days: 90
+    # A year which has months missing, eg as December's report was late or failed, is not one
+    # to keep. What there is of it is an artifact of this run, and its summary says which months
+    # are missing, but failing here means that it is neither uploaded nor posted.
+    - id: missing
+      if: env.PERIOD == 'year'
+      uses: *ts-jq
+      with:
+        input: ci-report.json
+        input-format: json-path
+        options: -r
+        filter: |
+          .missing // [] | join(", ")
+    - if: steps.missing.outputs.value
+      run: |
+        echo "::error::No monthly report for: ${MISSING}"
+        exit 1
+      env:
+        MISSING: ${{ steps.missing.outputs.value }}
 
   upload:
     # GitHub keeps neither artifacts nor checks for a year, so the data is kept in the
