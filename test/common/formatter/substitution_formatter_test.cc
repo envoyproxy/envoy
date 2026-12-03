@@ -56,7 +56,6 @@ using testing::AnyOf;
 using testing::Const;
 using testing::ContainsRegex;
 using testing::HasSubstr;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Not;
 using testing::Return;
@@ -306,17 +305,17 @@ TEST(SubstitutionFormatterTest, inFlightDuration) {
                                          StreamInfo::FilterState::LifeSpan::FilterChain};
 
   {
-    time_system.setMonotonicTime(MonotonicTime(std::chrono::milliseconds(100)));
+    time_system.advanceTimeWait(std::chrono::milliseconds(100));
     StreamInfoFormatter duration_format("DURATION");
     EXPECT_EQ("100", formatForTest(duration_format, {}, stream_info));
   }
 
   {
-    time_system.setMonotonicTime(MonotonicTime(std::chrono::milliseconds(200)));
+    time_system.advanceTimeWait(std::chrono::milliseconds(100));
     StreamInfoFormatter duration_format("DURATION");
     EXPECT_EQ("200", formatForTest(duration_format, {}, stream_info));
 
-    time_system.setMonotonicTime(MonotonicTime(std::chrono::milliseconds(300)));
+    time_system.advanceTimeWait(std::chrono::milliseconds(100));
     EXPECT_THAT(formatValueForTest(duration_format, {}, stream_info),
                 ProtoEq(ValueUtil::numberValue(300.0)));
   }
@@ -1274,8 +1273,7 @@ TEST(SubstitutionFormatterTest, streamInfoFormatter) {
     NiceMock<Api::MockOsSysCalls> os_sys_calls;
     TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
     EXPECT_CALL(os_sys_calls, gethostname(_, _))
-        .WillOnce(
-            Invoke([](char*, size_t) -> Api::SysCallIntResult { return {-1, ENAMETOOLONG}; }));
+        .WillOnce([](char*, size_t) -> Api::SysCallIntResult { return {-1, ENAMETOOLONG}; });
 
     StreamInfoFormatter upstream_format("HOSTNAME");
     EXPECT_EQ(std::nullopt, formatForTest(upstream_format, {}, stream_info));
@@ -1287,10 +1285,10 @@ TEST(SubstitutionFormatterTest, streamInfoFormatter) {
     NiceMock<Api::MockOsSysCalls> os_sys_calls;
     TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
     EXPECT_CALL(os_sys_calls, gethostname(_, _))
-        .WillOnce(Invoke([](char* name, size_t) -> Api::SysCallIntResult {
+        .WillOnce([](char* name, size_t) -> Api::SysCallIntResult {
           StringUtil::strlcpy(name, "myhostname", 11);
           return {0, 0};
-        }));
+        });
 
     StreamInfoFormatter upstream_format("HOSTNAME");
     EXPECT_EQ("myhostname", formatForTest(upstream_format, {}, stream_info));
@@ -3005,6 +3003,9 @@ TEST(SubstitutionFormatterTest, streamInfoFormatterWithSsl) {
     EXPECT_THAT(formatValueForTest(upstream_format, {}, stream_info),
                 ProtoEq(ValueUtil::nullValue()));
   }
+}
+
+TEST(SubstitutionFormatterTest, streamInfoFormatterWithUpstreamSsl) {
   {
     NiceMock<StreamInfo::MockStreamInfo> stream_info;
     StreamInfoFormatter upstream_format("UPSTREAM_TLS_SESSION_ID");
@@ -4393,7 +4394,7 @@ TEST(SubstitutionFormatterTest, SpanIDFormatter) {
   }
 
   {
-    // Span present but getSpanId() returns empty (e.g., Zipkin, Datadog, SkyWalking).
+    // Span present but getSpanId() returns empty (e.g., Zipkin, SkyWalking).
     Tracing::MockSpan active_span;
     EXPECT_CALL(active_span, getSpanId()).WillRepeatedly(Return(""));
 
@@ -6014,6 +6015,60 @@ TEST(SubstitutionFormatterTest, JsonFormatterWithOrderedPropertiesTest) {
   EXPECT_EQ(out_json, expected);
 }
 
+TEST(SubstitutionFormatterTest, JsonFormatterKeysNeedingEscapingTest) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  Http::TestRequestHeaderMapImpl request_header{{"key_1", "value_1"}};
+  Context formatter_context;
+  formatter_context.setRequestHeaders(request_header);
+
+  Protobuf::Struct present_fields;
+  auto& fields = *present_fields.mutable_fields();
+  fields[R"(quote"key)"].set_string_value("%REQ(key_1)%");
+  fields[R"(back\slash)"].set_string_value("%REQ(key_1)%");
+  fields["ctrl\x01\n\t"].set_string_value("%REQ(key_1)%");
+  fields["caf\xc3\xa9"].set_string_value("%REQ(key_1)%");
+  (*fields[R"(nested"map)"].mutable_struct_value()->mutable_fields())[R"(inner\key)"]
+      .set_string_value("%REQ(key_1)%");
+
+  const std::string expected = "{"
+                               R"("back\\slash":"value_1",)"
+                               "\"caf\xc3\xa9\":\"value_1\","
+                               R"("ctrl\u0001\n\t":"value_1",)"
+                               R"("nested\"map":{"inner\\key":"value_1"},)"
+                               R"("quote\"key":"value_1")"
+                               "}\n";
+
+  EXPECT_EQ(expected, JsonFormatterImpl::create(present_fields, false)
+                          .value()
+                          ->format(formatter_context, stream_info));
+  EXPECT_EQ(expected, OmitEmptyJsonFormatterImpl::create(present_fields)
+                          .value()
+                          ->format(formatter_context, stream_info));
+
+  // Omitted fields with escaped keys are rolled back without leaving any key bytes behind, at the
+  // start of the root object, inside a nested object and as a whole nested object.
+  Protobuf::Struct with_omitted_fields = present_fields;
+  auto& omitted = *with_omitted_fields.mutable_fields();
+  omitted[R"(absent"key)"].set_string_value("%REQ(missing)%");
+  (*omitted[R"(all\gone)"].mutable_struct_value()->mutable_fields())[R"(x"y)"].set_string_value(
+      "%REQ(missing)%");
+  (*omitted[R"(nested"map)"].mutable_struct_value()->mutable_fields())["\"first\x02"]
+      .set_string_value("%REQ(missing)%");
+  EXPECT_EQ(expected, OmitEmptyJsonFormatterImpl::create(with_omitted_fields)
+                          .value()
+                          ->format(formatter_context, stream_info));
+
+  // Keys that are not valid UTF-8 take the sanitizer's hex-escape path.
+  Protobuf::Struct invalid_utf8_key;
+  (*invalid_utf8_key.mutable_fields())["bad\xff"].set_string_value("%REQ(key_1)%");
+  EXPECT_EQ(JsonFormatterImpl::create(invalid_utf8_key, false)
+                .value()
+                ->format(formatter_context, stream_info),
+            OmitEmptyJsonFormatterImpl::create(invalid_utf8_key)
+                .value()
+                ->format(formatter_context, stream_info));
+}
+
 TEST(SubstitutionFormatterTest, CompositeFormatterSuccess) {
   Http::TestRequestHeaderMapImpl request_header{{"first", "GET"}, {":path", "/"}};
   Http::TestResponseHeaderMapImpl response_header{{"second", "PUT"}, {"test", "test"}};
@@ -6382,10 +6437,10 @@ TEST(SubstitutionFormatterTest, PercentEscapingEdgeCase) {
   NiceMock<Api::MockOsSysCalls> os_sys_calls;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
   EXPECT_CALL(os_sys_calls, gethostname(_, _))
-      .WillOnce(Invoke([](char* name, size_t) -> Api::SysCallIntResult {
+      .WillOnce([](char* name, size_t) -> Api::SysCallIntResult {
         StringUtil::strlcpy(name, "myhostname", 11);
         return {0, 0};
-      }));
+      });
   std::optional<Http::Protocol> protocol = Http::Protocol::Http11;
   EXPECT_CALL(stream_info, protocol()).WillRepeatedly(Return(protocol));
 

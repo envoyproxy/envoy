@@ -243,6 +243,11 @@ void AuthenticatorImpl::startVerify() {
     return;
   }
 
+  if (!jwks_data_->isAlgorithmAllowed(jwt_->alg_)) {
+    doneWithStatus(Status::JwtAlgorithmNotAllowed);
+    return;
+  }
+
   const bool sub_allowed = jwks_data_->isSubjectAllowed(jwt_->sub_);
 
   if (!sub_allowed) {
@@ -414,8 +419,7 @@ void AuthenticatorImpl::handleGoodJwt(bool cache_hit) {
   }
 
   if (!provider.forward()) {
-    // TODO(potatop) remove JWT from queries.
-    // Remove JWT from headers.
+    // Remove the JWT from the header or query parameter it was extracted from.
     curr_token_->removeJwt(*headers_);
   }
 

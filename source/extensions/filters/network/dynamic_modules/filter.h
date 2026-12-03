@@ -4,12 +4,15 @@
 #include <deque>
 #include <string>
 
+#include "envoy/access_log/access_log.h"
+#include "envoy/event/timer.h"
 #include "envoy/http/async_client.h"
 #include "envoy/network/connection.h"
 #include "envoy/network/filter.h"
 
 #include "source/common/common/logger.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 #include "source/extensions/filters/network/dynamic_modules/filter_config.h"
 
 namespace Envoy {
@@ -26,6 +29,7 @@ using DynamicModuleNetworkFilterWeakPtr = std::weak_ptr<DynamicModuleNetworkFilt
  */
 class DynamicModuleNetworkFilter : public Network::Filter,
                                    public Network::ConnectionCallbacks,
+                                   public AccessLog::Instance,
                                    public std::enable_shared_from_this<DynamicModuleNetworkFilter>,
                                    public Logger::Loggable<Logger::Id::dynamic_modules> {
 public:
@@ -45,6 +49,10 @@ public:
   void onEvent(Network::ConnectionEvent event) override;
   void onAboveWriteBufferHighWatermark() override;
   void onBelowWriteBufferLowWatermark() override;
+
+  // ---------- AccessLog::Instance ----------
+  void log(const Formatter::Context& log_context,
+           const StreamInfo::StreamInfo& stream_info) override;
 
   // Accessors for ABI callbacks.
   Network::ReadFilterCallbacks* readCallbacks() { return read_callbacks_; }
@@ -117,6 +125,17 @@ public:
   bool isDestroyed() const { return destroyed_; }
 
   /**
+   * Check if the filter has passed the new connection to the module.
+   */
+  bool newConnectionPassedToModule() const { return new_connection_passed_to_module_; }
+
+  /**
+   * Flush the configured access logs with the given type. A periodic flush also snapshots the
+   * bytes meters of the connection, as the TCP proxy does.
+   */
+  void flushAccessLog(AccessLog::AccessLogType access_log_type);
+
+  /**
    * Get the filter configuration.
    */
   const DynamicModuleNetworkFilterConfig& getFilterConfig() const { return *config_; }
@@ -183,6 +202,18 @@ public:
   Event::Dispatcher* dispatcher() { return cached_dispatcher_.load(std::memory_order_acquire); }
 
   /**
+   * Returns the target that the schedulers of this filter post through, creating it on first use.
+   * Must be called on the worker thread of the filter.
+   */
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleNetworkFilter>& ensureSchedulerTarget();
+
+  // Test-only accessor for the scheduler target, which is null until a scheduler is created.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleNetworkFilter>&
+  schedulerTargetForTest() const {
+    return scheduler_target_;
+  }
+
+  /**
    * Returns the worker index assigned to this filter.
    */
   uint32_t workerIndex() const { return worker_index_; }
@@ -192,6 +223,17 @@ private:
    * Initializes the in-module filter.
    */
   void initializeInModuleFilter();
+
+  /**
+   * Gives a new connection a stream ID if it has none, arms the flush timer and flushes the start
+   * record, as configured.
+   */
+  void startAccessLogs();
+
+  /**
+   * Flushes a periodic access log and rearms the flush timer.
+   */
+  void onAccessLogFlushInterval();
 
   /**
    * Helper to get the `this` pointer as a void pointer.
@@ -220,8 +262,20 @@ private:
 
   bool destroyed_ = false;
 
+  // The reports and access log flushes of the module have no effect until the filter passes the new
+  // connection to it. A TCP proxy later in the chain replaces the upstream info and sets its
+  // downstream bytes meter when its callbacks are set, and the stream info asserts that no other
+  // downstream bytes meter exists.
+  bool new_connection_passed_to_module_ = false;
+
+  Event::TimerPtr access_log_flush_timer_;
+
   // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
   std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};
+
+  // Shared with the schedulers of this filter. Created when the module creates the first scheduler,
+  // initialized once the read filter callbacks are set, and cleared when the filter is destroyed.
+  DynamicModuleSchedulerTargetSharedPtr<DynamicModuleNetworkFilter> scheduler_target_;
 
   uint32_t worker_index_ = 0;
 
@@ -277,35 +331,7 @@ private:
  * envoy_dynamic_module_callback_network_filter_scheduler_new and deleted via
  * envoy_dynamic_module_callback_network_filter_scheduler_delete.
  */
-class DynamicModuleNetworkFilterScheduler {
-public:
-  explicit DynamicModuleNetworkFilterScheduler(DynamicModuleNetworkFilterWeakPtr filter)
-      : filter_(std::move(filter)) {}
-
-  // Safe to call from any thread. Reads only the weak_ptr and the atomic dispatcher cache (see
-  // `DynamicModuleNetworkFilter::dispatcher()`); it never dereferences `read_callbacks_` from a
-  // foreign thread.
-  void commit(uint64_t event_id) {
-    DynamicModuleNetworkFilterSharedPtr filter_shared = filter_.lock();
-    if (!filter_shared) {
-      return;
-    }
-    Event::Dispatcher* dispatcher = filter_shared->dispatcher();
-    if (dispatcher == nullptr) {
-      return;
-    }
-    dispatcher->post([filter = filter_, event_id]() {
-      if (DynamicModuleNetworkFilterSharedPtr fs = filter.lock()) {
-        fs->onScheduled(event_id);
-      }
-    });
-  }
-
-private:
-  // The filter that this scheduler is associated with. Using a weak pointer to avoid unnecessarily
-  // extending the lifetime of the filter.
-  DynamicModuleNetworkFilterWeakPtr filter_;
-};
+using DynamicModuleNetworkFilterScheduler = DynamicModuleScheduler<DynamicModuleNetworkFilter>;
 
 } // namespace NetworkFilters
 } // namespace DynamicModules

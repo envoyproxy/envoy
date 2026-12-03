@@ -44,6 +44,7 @@
 #include "source/common/network/socket_interface.h"
 #include "source/common/network/socket_interface_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/breaking_changes.h"
 #include "source/common/runtime/runtime_impl.h"
 #include "source/common/runtime/runtime_keys.h"
 #include "source/common/signal/fatal_error_handler.h"
@@ -60,6 +61,8 @@
 #include "source/server/listener_manager_factory.h"
 #include "source/server/regex_engine.h"
 #include "source/server/utils.h"
+
+#include "absl/flags/flag.h"
 
 namespace Envoy {
 namespace Server {
@@ -243,7 +246,7 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot);
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 
@@ -287,13 +290,8 @@ void InstanceBase::updateServerStats() {
                                         parent_stats.parent_connections_);
   server_stats_->days_until_first_cert_expiring_.set(
       ssl_context_manager_->daysUntilFirstCertExpires().value_or(0));
-
-  auto secs_until_ocsp_response_expires =
-      ssl_context_manager_->secondsUntilFirstOcspResponseExpires();
-  if (secs_until_ocsp_response_expires) {
-    server_stats_->seconds_until_first_ocsp_response_expiring_.set(
-        secs_until_ocsp_response_expires.value());
-  }
+  server_stats_->seconds_until_first_ocsp_response_expiring_.set(
+      ssl_context_manager_->secondsUntilFirstOcspResponseExpires().value_or(0));
   server_stats_->state_.set(enumToInt(Utility::serverState(init_manager_.state(), !live_.load())));
   server_stats_->stats_recent_lookups_.set(
       stats_store_.symbolTable().getRecentLookups([](absl::string_view, uint64_t) {}));
@@ -420,6 +418,8 @@ absl::Status InstanceUtil::loadBootstrapConfig(
     bootstrap.MergeFrom(config_proto);
   }
   MessageUtil::validate(bootstrap, validation_visitor);
+  absl::SetFlag(&FLAGS_breaking_change_observability_enabled,
+                bootstrap.enable_breaking_changes_observability());
   return absl::OkStatus();
 }
 
@@ -717,8 +717,9 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     auto config = Config::Utility::translateAnyToFactoryConfig(
         bootstrap_extension.typed_config(), messageValidationContext().staticValidationVisitor(),
         factory);
-    bootstrap_extensions_.push_back(
-        factory.createBootstrapExtension(*config, serverFactoryContext()));
+    auto extension_or_error = factory.createBootstrapExtension(*config, serverFactoryContext());
+    RETURN_IF_NOT_OK_REF(extension_or_error.status());
+    bootstrap_extensions_.push_back(std::move(extension_or_error.value()));
   }
 
   // Register the fatal actions.
@@ -1009,6 +1010,9 @@ Runtime::LoaderPtr InstanceUtil::createRuntime(Instance& server,
       server.stats(), server.api().randomGenerator(),
       server.messageValidationContext().dynamicValidationVisitor(), server.api());
   THROW_IF_NOT_OK_REF(loader.status());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.freeze_restart_features")) {
+    (*loader)->freezeRestartFeatures();
+  }
   return std::move(loader.value());
 }
 
@@ -1247,6 +1251,10 @@ void InstanceBase::notifyCallbacksForStage(Stage stage, std::function<void()> co
 ProtobufTypes::MessagePtr InstanceBase::dumpBootstrapConfig() {
   auto config_dump = std::make_unique<envoy::admin::v3::BootstrapConfigDump>();
   config_dump->mutable_bootstrap()->MergeFrom(bootstrap_);
+  // Report the live node's dynamic context, which bootstrap extensions can set via the context
+  // provider and which otherwise only appears in xDS discovery requests.
+  *config_dump->mutable_bootstrap()->mutable_node()->mutable_dynamic_parameters() =
+      localInfo().node().dynamic_parameters();
   TimestampUtil::systemClockToTimestamp(bootstrap_config_update_time_,
                                         *(config_dump->mutable_last_updated()));
   return config_dump;

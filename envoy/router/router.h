@@ -24,6 +24,7 @@
 #include "envoy/router/path_matcher.h"
 #include "envoy/router/path_rewriter.h"
 #include "envoy/router/retry.h"
+#include "envoy/stats/stats_macros.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/tcp/conn_pool.h"
 #include "envoy/tracing/tracer.h"
@@ -38,9 +39,15 @@ namespace Envoy {
 namespace Formatter {
 class Formatter;
 }
+namespace Server {
+namespace Configuration {
+class ServerFactoryContext;
+} // namespace Configuration
+} // namespace Server
 namespace Upstream {
 class ClusterManager;
 class LoadBalancerContext;
+class ProtocolOptionsConfig;
 class ThreadLocalCluster;
 } // namespace Upstream
 
@@ -246,6 +253,26 @@ public:
 };
 
 /**
+ * All mirror policy stats. @see stats_macro.h
+ */
+#define ALL_SHADOW_POLICY_STATS(COUNTER)                                                           \
+  COUNTER(rq_cancelled)                                                                            \
+  COUNTER(rq_failure)                                                                              \
+  COUNTER(rq_no_cluster)                                                                           \
+  COUNTER(rq_sampled)                                                                              \
+  COUNTER(rq_started)                                                                              \
+  COUNTER(rq_success)
+
+/**
+ * Struct definition for all mirror policy stats. @see stats_macro.h
+ */
+struct ShadowPolicyStats {
+  ALL_SHADOW_POLICY_STATS(GENERATE_COUNTER_STRUCT)
+};
+
+using ShadowPolicyStatsSharedPtr = std::shared_ptr<const ShadowPolicyStats>;
+
+/**
  * Per route policy for request shadowing.
  */
 class ShadowPolicy {
@@ -299,6 +326,13 @@ public:
    * @return the literal value to rewrite the host header with, or empty if no rewrite.
    */
   virtual absl::string_view hostRewriteLiteral() const PURE;
+
+  /**
+   * @return the stats of this policy, or nullptr if the policy has no stat prefix. The returned
+   *         pointer keeps the stats alive, so it can be held by a mirror request that outlives
+   *         the route configuration.
+   */
+  virtual const ShadowPolicyStatsSharedPtr& stats() const PURE;
 };
 
 using ShadowPolicyPtr = std::shared_ptr<ShadowPolicy>;
@@ -1248,6 +1282,12 @@ public:
    * @return returns if the connection pool was initialized successfully.
    */
   virtual bool valid() const PURE;
+
+  /**
+   * @return true if the upstream can end the response before the request without the stream being
+   * reset, as with TCP upstreams.
+   */
+  virtual bool supportsIndependentHalfClose() const { return false; }
 };
 
 using GenericConnPoolPtr = std::unique_ptr<GenericConnPool>;
@@ -1401,6 +1441,21 @@ public:
       GenericConnPoolFactory::UpstreamProtocol upstream_protocol,
       Upstream::ResourcePriority priority, std::optional<Http::Protocol> downstream_protocol,
       Upstream::LoadBalancerContext* ctx, const Protobuf::Message& config) const PURE;
+
+  /**
+   * Creates the options that the connection pools of a cluster with this upstream config share. A
+   * cluster calls it on the main thread when it is created, and is rejected when it returns an
+   * error. The cluster exposes the options through extensionProtocolOptions() under the name of
+   * this factory.
+   * @param typed_config the typed config of the upstream config of the cluster.
+   * @param context the server factory context.
+   * @return the options, or nullptr when the factory keeps none.
+   */
+  virtual absl::StatusOr<std::shared_ptr<const Upstream::ProtocolOptionsConfig>>
+  createClusterOptions(const Protobuf::Any& /* typed_config */,
+                       Server::Configuration::ServerFactoryContext& /* context */) const {
+    return nullptr;
+  }
 };
 
 using GenericConnPoolFactoryPtr = std::unique_ptr<GenericConnPoolFactory>;

@@ -27,6 +27,7 @@
 #include "envoy/server/options.h"
 #include "envoy/server/overload/overload_manager.h"
 #include "envoy/server/process_context.h"
+#include "envoy/server/upstream_factory_context.h"
 #include "envoy/singleton/manager.h"
 #include "envoy/stats/scope.h"
 #include "envoy/thread_local/thread_local.h"
@@ -37,6 +38,8 @@
 #include "source/common/common/macros.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/singleton/threadsafe_singleton.h"
+
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 
@@ -369,34 +372,6 @@ public:
  * FactoryContext for ProtocolOptionsFactory.
  */
 using ProtocolOptionsFactoryContext = Server::Configuration::TransportSocketFactoryContext;
-
-/**
- * FactoryContext for upstream HTTP filters.
- */
-class UpstreamFactoryContext {
-public:
-  virtual ~UpstreamFactoryContext() = default;
-
-  /**
-   * @return ServerFactoryContext which lifetime is no shorter than the server.
-   */
-  virtual ServerFactoryContext& serverFactoryContext() PURE;
-
-  /**
-   * @return the init manager of the particular context. This can be used for extensions that need
-   *         to initialize after cluster manager init but before the server starts listening.
-   *         All extensions should register themselves during configuration load. initialize()
-   *         will be called on  each registered target after cluster manager init but before the
-   *         server starts listening. Once all targets have initialized and invoked their callbacks,
-   *         the server will start listening.
-   */
-  virtual Init::Manager& initManager() PURE;
-
-  /*
-   * @return the stats scope of the cluster. This will last as long as the cluster is valid
-   * */
-  virtual Stats::Scope& scope() PURE;
-};
 
 } // namespace Configuration
 } // namespace Server
