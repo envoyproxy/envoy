@@ -53,6 +53,14 @@ MockClientConnection::~MockClientConnection() = default;
 MockFilterChainFactory::MockFilterChainFactory() = default;
 MockFilterChainFactory::~MockFilterChainFactory() = default;
 
+MockUpstreamStreamFilterCallbacks::MockUpstreamStreamFilterCallbacks() {
+  ON_CALL(*this, upstreamStreamInfo()).WillByDefault(ReturnRef(upstream_stream_info_));
+  ON_CALL(*this, downstreamStreamInfo()).WillByDefault(ReturnRef(downstream_stream_info_));
+  ON_CALL(*this, upstreamStreamOptions()).WillByDefault(ReturnRef(stream_options_));
+}
+
+MockUpstreamStreamFilterCallbacks::~MockUpstreamStreamFilterCallbacks() = default;
+
 template <class T> static void initializeMockStreamFilterCallbacks(T& callbacks) {
   callbacks.cluster_info_.reset(new NiceMock<Upstream::MockClusterInfo>());
   callbacks.route_.reset(new NiceMock<Router::MockRoute>());
@@ -132,7 +140,7 @@ void MockStreamDecoderFilterCallbacks::sendLocalReply_(
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
   Utility::sendLocalReply(
-      stream_destroyed_,
+      [this]() { return stream_destroyed_; },
       Utility::EncodeFunctions{
           nullptr, nullptr,
           [this, modify_headers, details](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {

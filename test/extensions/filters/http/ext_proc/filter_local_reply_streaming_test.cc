@@ -532,12 +532,50 @@ TEST_F(StreamingLocalReplyTest, RequestWithBodyDuplexAndLocalHeadersOnlyResponse
               encodeHeaders_(HeaderMapEqualRef(&expected_response_headers), true));
   // Decoding should not be continued since ext_proc is the terminal filter for local responses.
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  // Nor should the request headers be sent on to the rest of the filter chain.
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
   processRequestHeadersAndStartLocalResponse(
       [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
         makeLocalResponseHeaders(header_resp, true);
       });
 
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
+  filter_->onDestroy();
+
+  EXPECT_EQ(1, config_->stats().streams_started_.value());
+  EXPECT_EQ(1, config_->stats().stream_msgs_sent_.value());
+  EXPECT_EQ(1, config_->stats().stream_msgs_received_.value());
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
+}
+
+// A local response that is only headers can be started in any body mode. In STREAMED mode, as in
+// FULL_DUPLEX_STREAMED, the request headers are sent on when the header response is handled: they
+// must not be once the local response has started.
+TEST_F(StreamingLocalReplyTest, RequestWithBodyStreamedAndLocalHeadersOnlyResponse) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+
+  Envoy::Http::TestResponseHeaderMapImpl expected_response_headers{{":status", "200"},
+                                                                   {"x-some-other-header", "no"}};
+  EXPECT_CALL(decoder_callbacks_,
+              encodeHeaders_(HeaderMapEqualRef(&expected_response_headers), true));
+  // Decoding should not be continued since ext_proc is the terminal filter for local responses.
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  // Nor should the request headers be sent on to the rest of the filter chain.
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
+  processRequestHeadersAndStartLocalResponse(
+      [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
+        makeLocalResponseHeaders(header_resp, true);
+      });
+
   filter_->onDestroy();
 
   EXPECT_EQ(1, config_->stats().streams_started_.value());
@@ -628,6 +666,8 @@ TEST_F(StreamingLocalReplyTest, RequestWithBodyDuplexAndLocalResponseWithBody) {
               encodeHeaders_(HeaderMapEqualRef(&expected_response_headers), false));
   // Decoding should not be continued since ext_proc is the terminal filter for local responses.
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  // Nor should the request headers be sent on to the rest of the filter chain.
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _)).Times(0);
   processRequestHeadersAndStartLocalResponse(
       [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
@@ -682,6 +722,8 @@ TEST_F(StreamingLocalReplyTest, RequestWithLargeBodyDuplexAndLocalResponseWithBo
               encodeHeaders_(HeaderMapEqualRef(&expected_response_headers), false));
   // Decoding should not be continued since ext_proc is the terminal filter for local responses.
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  // Nor should the request headers be sent on to the rest of the filter chain.
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _)).Times(0);
   processRequestHeadersAndStartLocalResponse(
       [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
@@ -806,6 +848,8 @@ TEST_F(StreamingLocalReplyTest,
               encodeHeaders_(HeaderMapEqualRef(&expected_response_headers), false));
   // Decoding should not be continued since ext_proc is the terminal filter for local responses.
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  // Nor should the request headers be sent on to the rest of the filter chain.
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _)).Times(0);
   processRequestHeadersAndStartLocalResponse(
       [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
@@ -860,6 +904,8 @@ TEST_F(StreamingLocalReplyTest,
               encodeHeaders_(HeaderMapEqualRef(&expected_response_headers), false));
   // Decoding should not be continued since ext_proc is the terminal filter for local responses.
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  // Nor should the request headers be sent on to the rest of the filter chain.
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
   EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _)).Times(0);
   processRequestHeadersAndStartLocalResponse(
       [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
@@ -1382,6 +1428,41 @@ TEST_F(StreamingLocalReplyTest, ProcessLocalTrailersInvalid) {
   h2->set_raw_value("value");
 
   stream_callbacks_->onReceiveMessage(std::move(response2));
+}
+
+// A streamed immediate response whose headers omit the mandatory `:status` pseudo-header is
+// rejected before the header map reaches encodeHeaders(), and the filter surfaces the configured
+// status_on_error to the client instead.
+TEST_F(StreamingLocalReplyTest, LocalResponseHeadersMissingStatus) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+
+  // The malformed local response headers must not be encoded.
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks_,
+              sendLocalReply(::Envoy::Http::Code::InternalServerError, "", _, Eq(std::nullopt),
+                             "streamed_immediate_response_headers_missing_status"));
+  processRequestHeadersAndStartLocalResponse(
+      [](const HttpHeaders&, ProcessingResponse&, HttpHeaders& header_resp) {
+        auto* header = header_resp.mutable_headers()->add_headers();
+        header->set_key("x-some-other-header");
+        header->set_raw_value("no");
+        header_resp.set_end_of_stream(true);
+      });
+
+  filter_->onDestroy();
+
+  EXPECT_EQ(1, config_->stats().streams_started_.value());
+  EXPECT_EQ(1, config_->stats().stream_msgs_sent_.value());
+  EXPECT_EQ(1, config_->stats().stream_msgs_received_.value());
+  EXPECT_EQ(1, config_->stats().rejected_header_mutations_.value());
+  EXPECT_EQ(1, config_->stats().streams_closed_.value());
 }
 
 } // namespace

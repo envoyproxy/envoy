@@ -8,7 +8,8 @@ debugging failures that involve) those areas:
 | Guide | Covers |
 |-------|--------|
 | `compat/openssl/AGENTS.md` | The OpenSSL compatibility layer (`bssl-compat`) and `--config=openssl` build failures |
-| `.github/copilot-instructions.md` | GitHub Copilot cloud agent environment setup |
+| `api/AGENTS.md` | Changing the xDS API protos, with links to the API style guide and review checklist |
+| `.github/instructions/cloud-agent.instructions.md` | GitHub Copilot cloud agent environment setup |
 
 ## Critical rules
 
@@ -62,7 +63,7 @@ See `bazel/README.md` for full build documentation. Common commands:
 # Docker-based (recommended — matches CI environment)
 ./ci/run_envoy_docker.sh bash                                   # interactive shell
 ./ci/do_ci.sh debug //test/common/http/...                      # build + test
-./ci/do_ci.sh debug.server_only                                 # build binary only
+./ci/do_ci.sh debug.server                                      # build binary only
 
 # Local (requires local dependencies)
 bazel test -c dbg //test/common/http/...                         # run tests

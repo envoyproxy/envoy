@@ -23,6 +23,15 @@ on:
       checkout-extra:
         type: string
         default:
+      checkout-pr:
+        type: string
+        description: Check out this pull request's merge ref instead of the request's sha.
+      checkout-ref:
+        type: string
+        description: Check out this ref (full sha, branch, tag or refs/pull/N/head) instead of the request's sha.
+      checkout-repository:
+        type: string
+        description: Repository (owner/name) to fetch checkout-ref from. Defaults to this repository, and is not used for checkout-pr.
       command:
         type: string
         default: bazel
@@ -154,6 +163,9 @@ jobs:
       # This always just caches the main build image, the mobile one is layered on top
       cache-build-image: ${{ fromJSON(inputs.request).request.build-image.default }}
       catch-errors: ${{ inputs.catch-errors }}
+      checkout-pr: ${{ inputs.checkout-pr }}
+      checkout-ref: ${{ inputs.checkout-ref }}
+      checkout-repository: ${{ inputs.checkout-repository }}
       container-command: ${{ inputs.container-command }} ${{ inputs.container || fromJSON(inputs.request).request.build-image.default }}
       container-output: ${{ inputs.container-output }}
       command: ${{ inputs.command }}
@@ -167,11 +179,14 @@ jobs:
       notice-match: ${{ inputs.notice-match }}
       output-path: ${{ inputs.output-path }}
       request: ${{ inputs.request }}
+      skip: ${{ inputs.skip }}
       source: ${{ inputs.source }}
       steps-pre: ${{ inputs.steps-pre }}
       steps-post: ${{ inputs.steps-post }}
       target: ${{ inputs.target }}
       timeout-minutes: ${{ inputs.timeout-minutes }}
-      trusted: ${{ fromJSON(inputs.request).request.trusted }}
+      # Code that is checked out with checkout-pr/checkout-ref is not this branch's, so the job is
+      # untrusted, as in PR CI.
+      trusted: ${{ fromJSON(inputs.request).request.trusted && !(inputs.checkout-pr || inputs.checkout-ref) }}
       uploads: ${{ inputs.uploads }}
       warning-match: ${{ inputs.warning-match }}

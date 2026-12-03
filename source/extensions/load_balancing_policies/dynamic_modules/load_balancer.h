@@ -3,6 +3,7 @@
 #include "envoy/common/callback.h"
 #include "envoy/upstream/load_balancer.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/lb_config.h"
 
@@ -42,6 +43,11 @@ public:
   const Upstream::HostVector* hostsAdded() const { return hosts_added_; }
   const Upstream::HostVector* hostsRemoved() const { return hosts_removed_; }
 
+  [[nodiscard]] Cleanup setInCallbackForTest() {
+    in_callback_ = true;
+    return Cleanup([this]() { in_callback_ = false; });
+  }
+
 private:
   DynamicModuleLbConfigSharedPtr config_;
   const Upstream::PrioritySet& priority_set_;
@@ -54,6 +60,9 @@ private:
   // Temporary pointers to host vectors, valid only during on_host_membership_update callback.
   const Upstream::HostVector* hosts_added_{};
   const Upstream::HostVector* hosts_removed_{};
+
+  // Guard against re-entrant calls into choose_host or membership update.
+  bool in_callback_{false};
 
   // Per-host data storage keyed by (priority, index). This is per-LB-instance (per-worker).
   absl::flat_hash_map<std::pair<uint32_t, size_t>, uintptr_t> per_host_data_;
