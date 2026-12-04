@@ -162,7 +162,7 @@ public:
 // A dynamic certificate whose OCSP stapling policy always fails.
 class MustStapleAsyncContext : public AsyncContext {
 public:
-  explicit MustStapleAsyncContext(Stats::Scope&) {}
+  MustStapleAsyncContext() {}
 
   Ssl::ServerContextConfig::OcspStaplePolicy ocspStaplePolicy() const override {
     return OcspStaplePolicy::MustStaple;
@@ -667,7 +667,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, WaitingHandshakeFailsOcspPolicy)
         EXPECT_FALSE(tls_context.has_value());
       });
   DynamicCertificateHandle handle(std::move(callback), true);
-  handle.notify(std::make_shared<MustStapleAsyncContext>(*store_.rootScope()));
+  handle.notify(std::make_shared<MustStapleAsyncContext>());
 }
 
 TEST_F(DynamicModuleTlsCertificateSelectorTest, DynamicCertificatesWaitForValidationContext) {

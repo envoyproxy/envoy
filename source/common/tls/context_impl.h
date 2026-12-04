@@ -180,16 +180,16 @@ protected:
   absl::Status setCompliancePolicy(
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy);
 
+  Stats::Scope& scope_;
+  // Child scope holding all certificate expiration gauges for this context. It is declared before
+  // every member it is passed to so those members are destroyed first on context teardown.
+  Stats::ScopeSharedPtr cert_scope_;
   // This is always non-empty, with the first context used for all new SSL
   // objects. For server contexts, once we have ClientHello, we
   // potentially switch to a different CertificateContext based on certificate
   // selection.
   std::vector<Ssl::TlsContext> tls_contexts_;
   CertValidatorPtr cert_validator_;
-  Stats::Scope& scope_;
-  // Child scope holding all certificate expiration gauges for this context. Its destruction on
-  // context teardown removes those gauges so they stop being exported for removed certificates.
-  Stats::ScopeSharedPtr cert_scope_;
   SslStats stats_;
   std::vector<uint8_t> parsed_alpn_protocols_;
   bssl::UniquePtr<X509> cert_chain_;
