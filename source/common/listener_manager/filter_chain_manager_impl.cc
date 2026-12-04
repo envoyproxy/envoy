@@ -1419,14 +1419,14 @@ ProtobufTypes::MessagePtr FcdsSharedFilterChainManager::dumpFilterChainConfigs(
     }
     const FcdsApiImpl& api = *state->api_;
     const auto& active_config = api.activeConfig();
-    const auto& warming_config = api.warmingConfig();
+    const FcdsApiImpl::ConfigInfo* warming_config = api.warmingConfig();
     const auto* error_state = api.errorState();
 
     if (active_config.has_value()) {
       populate_chain(*config_dump->add_dynamic_active_filter_chains(), name, *active_config,
                      error_state);
     }
-    if (warming_config.has_value()) {
+    if (warming_config != nullptr) {
       populate_chain(*config_dump->add_dynamic_warming_filter_chains(), name, *warming_config,
                      active_config.has_value() ? nullptr : error_state);
     } else if (!active_config.has_value() && error_state != nullptr) {

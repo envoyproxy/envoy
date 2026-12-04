@@ -65,8 +65,8 @@ void FcdsApiImpl::start() {
 
 void FcdsApiImpl::setFilterChain(Network::DrainableFilterChainSharedPtr&& filter_chain) {
   filter_chain_ = std::move(filter_chain);
-  if (warming_config_.has_value()) {
-    active_config_ = std::move(warming_config_);
+  if (warming_config_ != nullptr) {
+    active_config_ = std::move(*warming_config_);
     warming_config_.reset();
   }
   init_target_.ready();
@@ -157,9 +157,9 @@ absl::StatusOr<bool> FcdsApiImpl::update(const FilterChainProto& filter_chain,
   }
   // Store compact serialized bytes before invoking callbacks because onFilterChainUpdated() may
   // warm and commit synchronously via setFilterChain().
-  std::optional<ConfigInfo> previous_warming = std::move(warming_config_);
-  warming_config_.emplace(ConfigInfo{filter_chain.SerializeAsString(), std::string(version_info),
-                                     time_source_.systemTime()});
+  std::unique_ptr<ConfigInfo> previous_warming = std::move(warming_config_);
+  warming_config_ = std::make_unique<ConfigInfo>(ConfigInfo{
+      filter_chain.SerializeAsString(), std::string(version_info), time_source_.systemTime()});
   bool applied = false;
   Cleanup restore_warming([this, &applied, &previous_warming]() {
     if (!applied) {

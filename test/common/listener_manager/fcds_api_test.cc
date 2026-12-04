@@ -276,7 +276,7 @@ TEST_F(FcdsApiTest, ConfigSnapshotWarmingActiveErrorAndRemoval) {
   setup("chain-1");
 
   EXPECT_FALSE(fcds_api_->activeConfig().has_value());
-  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->warmingConfig(), nullptr);
   EXPECT_EQ(fcds_api_->errorState(), nullptr);
 
   envoy::config::listener::v3::FilterChain filter_chain;
@@ -290,7 +290,7 @@ TEST_F(FcdsApiTest, ConfigSnapshotWarmingActiveErrorAndRemoval) {
 
   // While warming, config is retained as serialized bytes in warmingConfig().
   EXPECT_FALSE(fcds_api_->activeConfig().has_value());
-  ASSERT_TRUE(fcds_api_->warmingConfig().has_value());
+  ASSERT_NE(fcds_api_->warmingConfig(), nullptr);
   EXPECT_EQ(fcds_api_->warmingConfig()->version_info_, "v1");
   EXPECT_EQ(fcds_api_->warmingConfig()->last_updated_, time_system_.systemTime());
   envoy::config::listener::v3::FilterChain round_tripped;
@@ -301,7 +301,7 @@ TEST_F(FcdsApiTest, ConfigSnapshotWarmingActiveErrorAndRemoval) {
   auto mock_chain = std::make_shared<NiceMock<Network::MockFilterChain>>();
   EXPECT_CALL(init_watcher_, ready());
   fcds_api_->setFilterChain(Network::DrainableFilterChainSharedPtr(mock_chain));
-  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->warmingConfig(), nullptr);
   ASSERT_TRUE(fcds_api_->activeConfig().has_value());
   EXPECT_EQ(fcds_api_->activeConfig()->version_info_, "v1");
 
@@ -315,7 +315,7 @@ TEST_F(FcdsApiTest, ConfigSnapshotWarmingActiveErrorAndRemoval) {
   const auto decoded_bad = TestUtility::decodeResources({bad_chain});
   EXPECT_THAT(fcds_callbacks_->onConfigUpdate(decoded_bad.refvec_, removed_resources, "v2"),
               HasStatus(absl::StatusCode::kInvalidArgument, "bad filter"));
-  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->warmingConfig(), nullptr);
   ASSERT_TRUE(fcds_api_->activeConfig().has_value());
   EXPECT_EQ(fcds_api_->activeConfig()->version_info_, "v1");
   ASSERT_NE(fcds_api_->errorState(), nullptr);
@@ -345,7 +345,7 @@ TEST_F(FcdsApiTest, ConfigSnapshotWarmingActiveErrorAndRemoval) {
   removed_resources.Add("chain-1");
   EXPECT_OK(fcds_callbacks_->onConfigUpdate({}, removed_resources, "v3"));
   EXPECT_FALSE(fcds_api_->activeConfig().has_value());
-  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->warmingConfig(), nullptr);
   EXPECT_EQ(fcds_api_->errorState(), nullptr);
 }
 

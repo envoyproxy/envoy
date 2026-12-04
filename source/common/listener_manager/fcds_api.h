@@ -140,7 +140,8 @@ public:
   bool hasSubscription() const { return subscription_ != nullptr; }
 
   const std::optional<ConfigInfo>& activeConfig() const { return active_config_; }
-  const std::optional<ConfigInfo>& warmingConfig() const { return warming_config_; }
+  // @return the warming config, or nullptr when no update is warming.
+  const ConfigInfo* warmingConfig() const { return warming_config_.get(); }
   const envoy::admin::v3::UpdateFailureState* errorState() const { return error_state_.get(); }
 
 private:
@@ -164,7 +165,8 @@ private:
   std::string system_version_info_;
   Network::DrainableFilterChainSharedPtr filter_chain_;
   std::optional<ConfigInfo> active_config_;
-  std::optional<ConfigInfo> warming_config_;
+  // Warming is rare and short-lived, so it is heap allocated to keep idle filter chains small.
+  std::unique_ptr<ConfigInfo> warming_config_;
   std::unique_ptr<envoy::admin::v3::UpdateFailureState> error_state_;
   bool started_ : 1 {false};
   bool recorded_update_failure_ : 1 {false};
