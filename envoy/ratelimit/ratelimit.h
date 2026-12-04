@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +15,7 @@
 #include "envoy/type/v3/ratelimit_unit.pb.h"
 
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 
 namespace Envoy {
 namespace RateLimit {
@@ -138,6 +141,46 @@ public:
                                   const std::string& local_service_cluster,
                                   const Http::RequestHeaderMap& headers,
                                   const StreamInfo::StreamInfo& info) const PURE;
+
+  /**
+   * Append one or more descriptor-entry tuples to ``entry_tuples`` to expand a single rate limit
+   * policy into multiple descriptors. Callers pass an empty ``entry_tuples`` vector; each appended
+   * tuple is combined with the entries produced by the other actions in the same policy.
+   *
+   * Implementations should emit distinct tuples containing entries with non-empty keys. Any
+   * entries with empty keys are dropped during combination, and duplicate resulting descriptors
+   * are deduplicated by the caller. Each policy enforces a per-policy cap on cartesian expansion
+   * (currently 64 descriptors), checked before empty-key collapsing and deduplication; exceeding
+   * the cap logs a warning and aborts descriptor generation for this policy. Returning ``false``
+   * or returning ``true`` without appending any tuple also aborts descriptor generation for this
+   * policy.
+   *
+   * The default implementation delegates to ``populateDescriptor()``: returning ``false`` aborts
+   * the policy; returning ``true`` with an empty key appends a single empty tuple (preserving
+   * ``skip_if_absent`` behavior); returning ``true`` with a non-empty key appends a single
+   * 1-entry tuple.
+   *
+   * @param entry_tuples output vector to append produced entry tuples to (empty on entry).
+   * @param local_service_cluster supplies the name of the local service cluster.
+   * @param headers supplies the header for the request.
+   * @param info stream info associated with the request.
+   * @return true if the producer succeeded (and appended at least one tuple), false to skip
+   *         generating descriptors for this policy.
+   */
+  virtual bool populateDescriptors(std::vector<DescriptorEntries>& entry_tuples,
+                                   const std::string& local_service_cluster,
+                                   const Http::RequestHeaderMap& headers,
+                                   const StreamInfo::StreamInfo& info) const {
+    DescriptorEntry entry;
+    if (!populateDescriptor(entry, local_service_cluster, headers, info)) {
+      return false;
+    }
+    entry_tuples.emplace_back();
+    if (!entry.key_.empty()) {
+      entry_tuples.back().push_back(std::move(entry));
+    }
+    return true;
+  }
 };
 
 using DescriptorProducerPtr = std::unique_ptr<DescriptorProducer>;
@@ -163,6 +206,136 @@ public:
                                     Server::Configuration::CommonFactoryContext& context) PURE;
 
   std::string category() const override { return "envoy.rate_limit_descriptors"; }
+};
+
+/**
+ * Transport-agnostic overall outcome of a rate limit evaluation, shared by global (RLS) and
+ * local rate limit filters without depending on ``rls.proto``.
+ */
+enum class OverallStatus {
+  // All evaluated descriptors were under limit.
+  Ok,
+  // One or more evaluated descriptors exceeded their limit.
+  OverLimit,
+  // The rate limit backend failed (e.g. RPC error or timeout).
+  Error,
+};
+
+/**
+ * Transport-agnostic status for a single rate limit descriptor evaluation, shared by global
+ * (RLS) and local rate limit filters.
+ */
+struct DescriptorStatus {
+  enum class Code {
+    // The backend reported an unknown status, or no limit matched the descriptor.
+    Unknown,
+    // The descriptor is under limit. A global RLS backend may also report Ok without
+    // ``current_limit`` when no limit matched the descriptor.
+    Ok,
+    // The descriptor exceeded its limit.
+    OverLimit,
+  };
+
+  Code code{Code::Unknown};
+  // True when a shadow-mode rule exceeded its limit (supported by both RLS and local_ratelimit).
+  bool shadow_over_limit{false};
+  // This field holds the limit configuration for this descriptor when the backend reports it.
+  // ``RateLimitOverride`` does not carry the optional RLS limit name.
+  std::optional<RateLimitOverride> current_limit;
+  std::optional<uint64_t> limit_remaining;
+  std::optional<std::chrono::milliseconds> duration_until_reset;
+};
+
+/**
+ * Enforcement decision returned by a ResponseConsumer.
+ *
+ * Filter implementations ignore ``Allow`` and ``Reject`` when ``overall_status`` is
+ * ``OverallStatus::Error``, and instead follow their configured failure-mode policy.
+ */
+enum class ResponseDecision {
+  // Keep the rate limit filter's default enforcement decision.
+  Default,
+  // Allow the request to continue even if one or more descriptors were over limit (suppresses the
+  // local rate-limit reply and rate-limited response headers; filter implementations record the
+  // request as allowed rather than over-limit and may emit a dedicated override counter).
+  Allow,
+  // Reject the request as rate limited (subject to filter-level enforcement configuration).
+  Reject,
+};
+
+/**
+ * Result returned by ResponseConsumer::consume().
+ */
+struct ResponseConsumerResult {
+  ResponseDecision decision{ResponseDecision::Default};
+  // When true, the filter clears the downstream route cache after consume() returns if the request
+  // continues (for example, after mutating request headers that affect routing).
+  bool clear_route_cache{false};
+};
+
+/**
+ * Base interface for pluggable rate limit response consumers invoked with per-descriptor
+ * evaluation statuses on the request path before enforcement.
+ *
+ * Applies to request-path rate limit evaluations in both global and local rate limit filters
+ * (whether descriptors originate from filter-level, route-level, or virtual-host ``rate_limits``).
+ * Never invoked on the ``apply_on_stream_done`` path or when no descriptors were generated.
+ * Invoked after the filter has applied any backend ``dynamic_metadata`` and
+ * ``request_headers_to_add``.
+ *
+ * Thread safety: ``consume()`` is ``const`` and called concurrently across worker threads on a
+ * shared filter configuration instance; implementations must be thread-safe.
+ */
+class ResponseConsumer {
+public:
+  virtual ~ResponseConsumer() = default;
+
+  /**
+   * Inspect per-descriptor rate limit statuses, optionally update stream metadata, filter state,
+   * or request headers, and return an enforcement override decision.
+   *
+   * Lifetimes & invariants:
+   * - ``descriptors`` and ``statuses`` spans are valid only for the duration of this call and
+   *   must not be retained.
+   * - Callers must guarantee ``statuses.empty() || statuses.size() == descriptors.size()``.
+   *
+   * @param overall_status overall evaluation status (Ok, OverLimit, or Error).
+   * @param descriptors the descriptors that were evaluated.
+   * @param statuses per-descriptor statuses parallel to ``descriptors``, or empty if the backend
+   *        did not return per-descriptor statuses (for example, on ``OverallStatus::Error``).
+   * @param request_headers mutable request headers for the stream.
+   * @param stream_info mutable stream info for the stream.
+   * @return ResponseConsumerResult controlling enforcement and optional route cache clearing.
+   */
+  virtual ResponseConsumerResult consume(OverallStatus overall_status,
+                                         absl::Span<const Descriptor> descriptors,
+                                         absl::Span<const DescriptorStatus> statuses,
+                                         Http::RequestHeaderMap& request_headers,
+                                         StreamInfo::StreamInfo& stream_info) const PURE;
+};
+
+using ResponseConsumerPtr = std::unique_ptr<ResponseConsumer>;
+
+/**
+ * Implemented by each custom rate limit response consumer extension and registered via
+ * REGISTER_FACTORY.
+ */
+class ResponseConsumerFactory : public Config::TypedFactory {
+public:
+  ~ResponseConsumerFactory() override = default;
+
+  /**
+   * Creates a particular ResponseConsumer implementation.
+   *
+   * @param config supplies the configuration for the response consumer extension.
+   * @param context supplies the factory context.
+   * @return ResponseConsumerPtr the rate limit response consumer.
+   */
+  virtual absl::StatusOr<ResponseConsumerPtr>
+  createResponseConsumerFromProto(const Protobuf::Message& config,
+                                  Server::Configuration::CommonFactoryContext& context) PURE;
+
+  std::string category() const override { return "envoy.rate_limit_response_consumers"; }
 };
 
 } // namespace RateLimit
