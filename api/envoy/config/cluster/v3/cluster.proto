@@ -23,6 +23,7 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/wrappers.proto";
 
+import "xds/annotations/v3/status.proto";
 import "xds/core/v3/collection_entry.proto";
 import "xds/type/matcher/v3/matcher.proto";
 
@@ -282,7 +283,7 @@ message Cluster {
     //     retained hosts when enforcing this cap.
     //   * This option cannot be combined with :ref:`close_connections_on_host_set_change
     //     <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.close_connections_on_host_set_change>`.
-    bool graceful_host_removal = 3;
+    bool graceful_host_removal = 3 [(xds.annotations.v3.field_status).work_in_progress = true];
   }
 
   // Optionally divide the endpoints in this cluster into subsets defined by
