@@ -101,17 +101,25 @@ TEST_P(OrcaReporterIntegrationTest, OverwritesUpstreamReport) {
   EXPECT_THAT(reportHeader(response->headers()), testing::StartsWith("TEXT mem_utilization=0.4"));
 }
 
-TEST_P(OrcaReporterIntegrationTest, AddsReportToGrpcHeadersAndTrailers) {
+TEST_P(OrcaReporterIntegrationTest, AddsBinaryReportToGrpcHeadersAndTrailers) {
   if (!trailersSupported()) {
     return;
   }
-  initializeFilter();
+  // gRPC clients only read the binary report.
+  initializeFilter("  format: BINARY");
   auto response = sendGrpcResponse({{"grpc-status", "0"}});
   ASSERT_TRUE(response->complete());
 
-  EXPECT_THAT(reportHeader(response->headers()), testing::StartsWith("TEXT mem_utilization=0.4"));
-  ASSERT_NE(nullptr, response->trailers());
-  EXPECT_THAT(reportHeader(*response->trailers()), testing::StartsWith("TEXT mem_utilization=0.4"));
+  for (const Http::HeaderMap* headers :
+       {static_cast<const Http::HeaderMap*>(&response->headers()),
+        static_cast<const Http::HeaderMap*>(response->trailers().get())}) {
+    ASSERT_NE(nullptr, headers);
+    EXPECT_FALSE(headers->get(Http::LowerCaseString("endpoint-load-metrics-bin")).empty());
+    const absl::StatusOr<xds::data::orca::v3::OrcaLoadReport> report =
+        Orca::parseOrcaLoadReportHeaders(*headers);
+    ASSERT_TRUE(report.ok()) << report.status();
+    EXPECT_DOUBLE_EQ(0.4, report->mem_utilization());
+  }
 }
 
 TEST_P(OrcaReporterIntegrationTest, KeepsUpstreamGrpcTrailerReport) {

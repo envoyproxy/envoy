@@ -122,6 +122,10 @@ public:
   // refresh.
   void onRequest() { requests_.fetch_add(1, std::memory_order_relaxed); }
 
+  // Called on the workers for every counted request that failed. The count is turned into eps on
+  // the next refresh.
+  void onError() { errors_.fetch_add(1, std::memory_order_relaxed); }
+
 private:
   struct Metric {
     std::string name;
@@ -140,7 +144,7 @@ private:
 
   // Samples all metrics and returns the encoded report.
   std::string sampleAndEncode();
-  void updateRequestRate(MonotonicTime now);
+  void updateRates(MonotonicTime now);
   // Publishes the report to all threads, including the ones registered later.
   void publish(std::string report);
   void onRefreshTimer();
@@ -153,10 +157,13 @@ private:
   // Only accessed on the main thread.
   std::string published_report_;
   std::atomic<uint64_t> requests_{0};
+  std::atomic<uint64_t> errors_{0};
   // Main thread only.
   std::optional<MonotonicTime> last_rate_time_;
   uint64_t last_requests_{0};
+  uint64_t last_errors_{0};
   double rps_{0};
+  double eps_{0};
   ThreadLocal::TypedSlotPtr<ThreadLocalReport> tls_;
   Event::TimerPtr refresh_timer_;
 };
@@ -212,10 +219,14 @@ public:
 
 private:
   // Adds the report to the response headers or trailers. Envoy clients use the first report they
-  // see and gRPC clients read the trailers, so the report is written to both.
+  // see and gRPC clients read the BINARY report in the trailers, so the report is written to both.
   void writeReport(Http::HeaderMap& headers) const;
+  // Counts the request as failed, at most once and only if it was counted as a request.
+  void onError();
 
   const OrcaReporterConfigSharedPtr config_;
+  bool request_counted_{false};
+  bool error_counted_{false};
 };
 
 } // namespace OrcaReporter

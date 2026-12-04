@@ -7,6 +7,9 @@
 #include "source/common/common/base64.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/thread.h"
+#include "source/common/grpc/common.h"
+#include "source/common/grpc/status.h"
+#include "source/common/http/utility.h"
 #include "source/common/orca/orca_parser.h"
 #include "source/common/protobuf/utility.h"
 
@@ -360,23 +363,26 @@ LoadReporter::LoadReporter(const ProtoConfig& proto_config, std::vector<Metric> 
   refresh_timer_->enableTimer(std::min(kFirstRefreshInterval, refresh_interval_));
 }
 
-void LoadReporter::updateRequestRate(MonotonicTime now) {
+void LoadReporter::updateRates(MonotonicTime now) {
   const uint64_t requests = requests_.load(std::memory_order_relaxed);
+  const uint64_t errors = errors_.load(std::memory_order_relaxed);
   if (last_rate_time_.has_value()) {
     const double elapsed = std::chrono::duration<double>(now - *last_rate_time_).count();
-    // Without elapsed time, keep the previous rate and baseline.
+    // Without elapsed time, keep the previous rates and baselines.
     if (elapsed <= 0) {
       return;
     }
     rps_ = (requests - last_requests_) / elapsed;
+    eps_ = (errors - last_errors_) / elapsed;
   }
   last_rate_time_ = now;
   last_requests_ = requests;
+  last_errors_ = errors;
 }
 
 std::string LoadReporter::sampleAndEncode() {
   const MonotonicTime now = time_source_.monotonicTime();
-  updateRequestRate(now);
+  updateRates(now);
   xds::data::orca::v3::OrcaLoadReport report;
   std::vector<std::string> text_entries;
   for (Metric& metric : metrics_) {
@@ -398,6 +404,12 @@ std::string LoadReporter::sampleAndEncode() {
   if (rps_ > 0) {
     report.set_rps_fractional(rps_);
     text_entries.push_back(absl::StrCat(Orca::kRpsFractionalField, "=", rps_));
+  }
+  // Weighted round robin raises the utilization by the error rate, so that an endpoint that fails
+  // fast at low CPU usage doesn't get a high weight.
+  if (eps_ > 0) {
+    report.set_eps(eps_);
+    text_entries.push_back(absl::StrCat(Orca::kEpsField, "=", eps_));
   }
 
   switch (format_) {
@@ -450,26 +462,49 @@ void removeReport(Http::HeaderMap& headers) {
   headers.remove(binaryHeader());
 }
 
+// A gRPC status that maps to a 5xx, such as UNAVAILABLE or INTERNAL, is a server error.
+bool isGrpcError(const Http::ResponseHeaderOrTrailerMap& headers) {
+  const std::optional<Grpc::Status::GrpcStatus> status = Grpc::Common::getGrpcStatus(headers);
+  return status.has_value() && Grpc::Utility::grpcToHttpStatus(status.value()) >= 500;
+}
+
 } // namespace
 
 Http::FilterHeadersStatus OrcaReporterFilter::decodeHeaders(Http::RequestHeaderMap&, bool) {
   config_->reporter().onRequest();
+  request_counted_ = true;
   return Http::FilterHeadersStatus::Continue;
 }
 
 // The report is deliberately written to both the headers and the trailers. Envoy clients use the
-// first report they see, which is the one in the headers, while gRPC clients only read the
-// trailers. Writing both avoids guessing where the client looks, and the headers still carry a
-// report if the response ends without trailers.
+// first report they see, which is the one in the headers, while gRPC clients only read the BINARY
+// report in the trailers. Writing both avoids guessing where the client looks, and the headers
+// still carry a report if the response ends without trailers.
 Http::FilterHeadersStatus OrcaReporterFilter::encodeHeaders(Http::ResponseHeaderMap& headers,
                                                             bool) {
+  // A 5xx, including local replies from the router, or a gRPC trailers-only error.
+  const std::optional<uint64_t> status = Http::Utility::getResponseStatusOrNullopt(headers);
+  if ((status.has_value() && status.value() >= 500) || isGrpcError(headers)) {
+    onError();
+  }
   writeReport(headers);
   return Http::FilterHeadersStatus::Continue;
 }
 
 Http::FilterTrailersStatus OrcaReporterFilter::encodeTrailers(Http::ResponseTrailerMap& trailers) {
+  if (isGrpcError(trailers)) {
+    onError();
+  }
   writeReport(trailers);
   return Http::FilterTrailersStatus::Continue;
+}
+
+void OrcaReporterFilter::onError() {
+  if (!request_counted_ || error_counted_) {
+    return;
+  }
+  error_counted_ = true;
+  config_->reporter().onError();
 }
 
 void OrcaReporterFilter::writeReport(Http::HeaderMap& headers) const {

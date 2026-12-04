@@ -5,8 +5,8 @@ ORCA Reporter
 
 The ORCA reporter filter adds an ORCA load report with the CPU and memory utilization of one or
 more Linux cgroups to every response, in the ``endpoint-load-metrics`` header. It is meant to run
-in a sidecar or front proxy next to the application, so that a client Envoy can balance load with
-a load aware policy such as :ref:`client side weighted round robin
+in a sidecar or front proxy next to the application, so that a client Envoy or a gRPC client can
+balance load with a load aware policy such as :ref:`client side weighted round robin
 <envoy_v3_api_msg_extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin>`.
 
 * This filter should be configured with the type URL ``type.googleapis.com/envoy.extensions.filters.http.orca_reporter.v3.OrcaReporter``.
@@ -15,6 +15,11 @@ a load aware policy such as :ref:`client side weighted round robin
 .. attention::
 
   The ORCA reporter filter is under active development. Only cgroup v2 is supported.
+
+.. attention::
+
+  The report exposes the CPU and memory utilization and the request rate of the host or pod to
+  every downstream client. Only enable the filter on listeners that serve trusted clients.
 
 How it works
 ------------
@@ -38,6 +43,19 @@ configuration reload that doesn't change the filter keeps the CPU baseline.
   refresh interval. Client side weighted round robin ignores a report without a positive request
   rate. A zero rate is left out, and the rate is only reported along with a utilization metric.
   Requests answered by an earlier filter, for example with a local reply, are not counted.
+* The report also carries ``eps``, the rate of failed requests over the last refresh interval. A
+  request fails if the response has a 5xx status, including local replies from later filters such
+  as the router, or a gRPC status that maps to a 5xx, such as ``UNAVAILABLE`` or ``INTERNAL``.
+  Client side weighted round robin adds ``eps`` divided by ``rps_fractional``, scaled by its
+  :ref:`error_utilization_penalty
+  <envoy_v3_api_field_extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin.error_utilization_penalty>`,
+  to the utilization, so that an endpoint whose application fails fast at low CPU usage doesn't
+  get a high weight. A zero rate is left out.
+* The request and error rates are counted per sampler: filters with a different configuration,
+  for example a different :ref:`format
+  <envoy_v3_api_field_extensions.filters.http.orca_reporter.v3.OrcaReporter.format>`, each count
+  only their own requests, even if they report the same cgroups. Use the same configuration on
+  all the listeners in front of the same application.
 
 .. note::
 
@@ -48,14 +66,17 @@ configuration reload that doesn't change the filter keeps the CPU baseline.
 
 The report is written to the response headers, and to the trailers if the response has trailers.
 A client Envoy uses the first report it sees, which is the one in the headers, while gRPC clients
-read the one in the trailers.
+read the one in the trailers. gRPC clients only read the ``endpoint-load-metrics-bin`` header, so
+set :ref:`format <envoy_v3_api_field_extensions.filters.http.orca_reporter.v3.OrcaReporter.format>`
+to ``BINARY`` when the clients are gRPC clients. A client Envoy reads every format.
 
 The headers and the trailers are handled separately. A load report that is already in one of them,
 for example one set by the application, is left untouched there unless
 :ref:`overwrite_existing_report
 <envoy_v3_api_field_extensions.filters.http.orca_reporter.v3.OrcaReporter.overwrite_existing_report>`
-is set. A report that the application sends only in the trailers is therefore not used by a client
-Envoy, which reads the filter's report in the headers first.
+is set. A report that the application sends only in the trailers, as gRPC servers that report ORCA
+do, is therefore not used by a client Envoy, which reads the filter's report in the headers first.
+Don't add this filter in front of an application that already reports ORCA.
 
 Cgroup paths
 ------------

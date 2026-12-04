@@ -759,6 +759,95 @@ TEST_F(OrcaReporterTest, LocalReplyNotCountedAsRequest) {
   EXPECT_EQ("TEXT mem_utilization=0.5,rps_fractional=1", reportHeader());
 }
 
+TEST_F(OrcaReporterTest, ReportsErrorRate) {
+  pod_.setMemory(500, 0);
+  pod_.setMemoryMax("1000");
+  initialize(cpuAndMemoryConfig(pod_.directory()));
+
+  for (const char* status : {"200", "404", "500", "503"}) {
+    OrcaReporterFilter filter(config_);
+    Http::TestRequestHeaderMapImpl request_headers;
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.decodeHeaders(request_headers, true));
+    Http::TestResponseHeaderMapImpl headers{{":status", status}};
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.encodeHeaders(headers, true));
+  }
+  refresh(std::chrono::seconds(2));
+  EXPECT_EQ("TEXT mem_utilization=0.5,rps_fractional=2,eps=1", reportHeader());
+  EXPECT_DOUBLE_EQ(1, parsedReport().eps());
+
+  // No errors in the next interval.
+  config_->reporter().onRequest();
+  refresh();
+  EXPECT_EQ("TEXT mem_utilization=0.5,rps_fractional=1", reportHeader());
+}
+
+TEST_F(OrcaReporterTest, GrpcErrorsCountedOncePerRequest) {
+  pod_.setMemory(500, 0);
+  pod_.setMemoryMax("1000");
+  initialize(cpuAndMemoryConfig(pod_.directory()));
+
+  const auto grpc_request = [this](Http::TestResponseHeaderMapImpl headers,
+                                   std::optional<Http::TestResponseTrailerMapImpl> trailers) {
+    OrcaReporterFilter filter(config_);
+    Http::TestRequestHeaderMapImpl request_headers;
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.decodeHeaders(request_headers, true));
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue,
+              filter.encodeHeaders(headers, !trailers.has_value()));
+    if (trailers.has_value()) {
+      EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter.encodeTrailers(*trailers));
+    }
+  };
+  // UNAVAILABLE in the trailers.
+  grpc_request({{":status", "200"}}, Http::TestResponseTrailerMapImpl{{"grpc-status", "14"}});
+  // Trailers-only INTERNAL, as sent for router local replies.
+  grpc_request({{":status", "200"}, {"grpc-status", "13"}}, std::nullopt);
+  // A 503 with INTERNAL in the trailers is one error.
+  grpc_request({{":status", "503"}}, Http::TestResponseTrailerMapImpl{{"grpc-status", "13"}});
+  // NOT_FOUND maps to a 4xx and OK is a success.
+  grpc_request({{":status", "200"}}, Http::TestResponseTrailerMapImpl{{"grpc-status", "5"}});
+  grpc_request({{":status", "200"}}, Http::TestResponseTrailerMapImpl{{"grpc-status", "0"}});
+
+  refresh();
+  EXPECT_EQ("TEXT mem_utilization=0.5,rps_fractional=5,eps=3", reportHeader());
+}
+
+TEST_F(OrcaReporterTest, ErrorReducesClientSideWeight) {
+  pod_.setCpuMax("200000 100000");
+  initialize(cpuAndMemoryConfig(pod_.directory()) + "format: BINARY\n");
+
+  for (int i = 0; i < 10; ++i) {
+    OrcaReporterFilter filter(config_);
+    Http::TestRequestHeaderMapImpl request_headers;
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.decodeHeaders(request_headers, true));
+    Http::TestResponseHeaderMapImpl headers{{":status", "503"}};
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.encodeHeaders(headers, true));
+  }
+  // The application fails fast, so CPU usage stays low.
+  pod_.setCpuUsage(20000);
+  refresh();
+  const xds::data::orca::v3::OrcaLoadReport report = parsedReport();
+  EXPECT_DOUBLE_EQ(0.01, report.cpu_utilization());
+  EXPECT_DOUBLE_EQ(10, report.eps());
+  // 10 rps at 0.01 + 1.0 * 10 / 10 utilization, instead of 1000 without eps.
+  const absl::StatusOr<uint32_t> weight =
+      LoadBalancingPolicies::Common::OrcaLoadReportHandler::calculateWeightFromOrcaReport(report,
+                                                                                          {}, 1.0);
+  ASSERT_TRUE(weight.ok()) << weight.status();
+  EXPECT_EQ(9, weight.value());
+}
+
+TEST_F(OrcaReporterTest, LocalReplyNotCountedAsError) {
+  pod_.setMemory(500, 0);
+  pod_.setMemoryMax("1000");
+  initialize(cpuAndMemoryConfig(pod_.directory()));
+
+  config_->reporter().onRequest();
+  // Local replies from earlier filters skip decodeHeaders(), so eps can't exceed rps.
+  encode({{":status", "503"}});
+  refresh();
+  EXPECT_EQ("TEXT mem_utilization=0.5,rps_fractional=1", reportHeader());
+}
+
 TEST_F(OrcaReporterTest, NonFiniteUtilizationOmitted) {
   initialize(absl::Substitute(R"EOF(
 metrics:
