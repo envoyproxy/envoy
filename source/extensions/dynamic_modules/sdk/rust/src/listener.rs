@@ -235,6 +235,11 @@ pub trait EnvoyListenerFilter {
   /// Continue the filter chain after returning
   /// [`abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration`].
   /// If `success` is false, the connection will be closed.
+  ///
+  /// A successful continue from a scheduled event or an HTTP callout completion takes effect at
+  /// once and may hand the socket over to the new connection, so the callbacks that read or change
+  /// the socket, the stream info, the filter state or the dynamic metadata return their failure
+  /// value after it.
   fn continue_filter_chain(&mut self, success: bool);
 
   /// Indicate to Envoy that the original destination address should be used.

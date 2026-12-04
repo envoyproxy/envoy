@@ -48,6 +48,10 @@ RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);
 // update.
 RUNTIME_GUARD(envoy_reloadable_features_cds_sotw_track_resources);
 RUNTIME_GUARD(envoy_reloadable_features_cel_message_serialize_text_format);
+// A TCP client connection whose pre-bind socket options or bind failed no longer connects to the
+// remote host before it closes, and a failed pre-bind socket option sets the failure reason.
+// Disable to connect anyway, from a source address the kernel picks.
+RUNTIME_GUARD(envoy_reloadable_features_client_connection_skip_connect_after_local_error);
 RUNTIME_GUARD(envoy_reloadable_features_coalesce_formatter_accept_empty_values);
 RUNTIME_GUARD(envoy_reloadable_features_coalesce_lb_rebuilds_on_batch_update);
 RUNTIME_GUARD(envoy_reloadable_features_composite_cluster_skip_clusters_without_hosts);
@@ -57,6 +61,7 @@ RUNTIME_GUARD(envoy_reloadable_features_conn_pool_grid_early_return_on_teardown)
 RUNTIME_GUARD(envoy_reloadable_features_connectivity_grid_prevent_double_h2_scheduled);
 RUNTIME_GUARD(envoy_reloadable_features_decouple_explicit_drain_pools_and_dns_refresh);
 RUNTIME_GUARD(envoy_reloadable_features_default_client_tls_max_version_is_1_3);
+RUNTIME_GUARD(envoy_reloadable_features_dfp_cluster_coalesce_host_updates);
 RUNTIME_GUARD(envoy_reloadable_features_direct_local_reply_flush_saved_response_metadata);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_quic_client_udp_mmsg);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_redirect_prefix_rewrite_with_path_match_policy);
@@ -92,6 +97,7 @@ RUNTIME_GUARD(envoy_reloadable_features_enable_send_rst_on_user_space_socket);
 // Ignore the automated "remove this flag" issue: never remove this before 2027/10. Confirm with
 // @yanjunxiang-google before removing.
 RUNTIME_GUARD(envoy_reloadable_features_ext_proc_fail_close_spurious_resp);
+RUNTIME_GUARD(envoy_reloadable_features_ext_proc_graceful_grpc_close);
 // Ignore the automated "remove this flag" issue: do not remove this before
 // envoy.reloadable_features.filter_manager_per_filter_buffer is removed, since it is
 // still used when that flag is disabled.
@@ -133,6 +139,7 @@ RUNTIME_GUARD(envoy_reloadable_features_hide_transport_failure_reason_in_respons
 RUNTIME_GUARD(envoy_reloadable_features_hot_restart_propagate_stat_tags);
 RUNTIME_GUARD(envoy_reloadable_features_http1_allow_query_method);
 RUNTIME_GUARD(envoy_reloadable_features_http1_skip_delayed_close_on_idle_drain);
+RUNTIME_GUARD(envoy_reloadable_features_http1_synthesize_websocket_key);
 RUNTIME_GUARD(envoy_reloadable_features_http2_discard_host_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_fix_goaway_loadshed_point);
 RUNTIME_GUARD(envoy_reloadable_features_http2_flood_protection_active_streams);
@@ -140,6 +147,7 @@ RUNTIME_GUARD(envoy_reloadable_features_http2_include_cookies_in_limits);
 RUNTIME_GUARD(envoy_reloadable_features_http2_mask_continuation_flags);
 RUNTIME_GUARD(envoy_reloadable_features_http2_oghttp2_cap_data_frame_payload);
 RUNTIME_GUARD(envoy_reloadable_features_http2_reject_frames_after_end_stream);
+RUNTIME_GUARD(envoy_reloadable_features_http2_reject_pseudo_header_after_regular_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_track_size_of_dropped_host_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_trailers_after_exhausted_window);
 RUNTIME_GUARD(envoy_reloadable_features_http3_fix_goaway_loadshed_point);
@@ -230,6 +238,7 @@ RUNTIME_GUARD(envoy_reloadable_features_tcp_upstream_no_error_reset_after_end_st
 RUNTIME_GUARD(envoy_reloadable_features_test_feature_true);
 RUNTIME_GUARD(envoy_reloadable_features_tls_ecdsa_selection_check_supported_versions);
 RUNTIME_GUARD(envoy_reloadable_features_tls_inspector_enforce_client_tls_version);
+RUNTIME_GUARD(envoy_reloadable_features_tls_sni_mapper_validate_hostname);
 RUNTIME_GUARD(envoy_reloadable_features_udp_hot_restart_session_handoff);
 RUNTIME_GUARD(envoy_reloadable_features_udp_send_zero_length_datagrams);
 RUNTIME_GUARD(envoy_reloadable_features_udp_set_do_not_fragment);
@@ -267,6 +276,12 @@ FALSE_RUNTIME_GUARD(envoy_restart_features_shared_cares_dns_resolver);
 RUNTIME_GUARD(envoy_reloadable_features_zipkin_preserve_b3_single_header_format);
 RUNTIME_GUARD(envoy_reloadable_features_zstd_compressor_flush);
 RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
+// When true (and the stats config carries no custom tags extraction rules), the stats store uses
+// the explicit-tags scope logic that propagates scope-level tags onto every stat instead of
+// re-parsing the flat stat name. Evaluated once at startup, before the runtime loader exists, so
+// it can ONLY be overridden by the static layers of the bootstrap `layered_runtime`; disk, admin
+// and RTDS layers have no effect on it.
+RUNTIME_GUARD(envoy_restart_features_enable_stats_explicit_tags);
 RUNTIME_GUARD(envoy_restart_features_freeze_restart_features);
 RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
 // Begin false flags. Most of them should come with a TODO to flip true.
@@ -279,10 +294,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_test_feature_false);
 // Test flag.
 FALSE_RUNTIME_GUARD(envoy_restart_features_test_feature);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_srds_partial_acceptance);
-// When true (and the stats config carries no custom tags), the stats store uses the explicit-tags
-// scope logic that propagates scope-level tags onto every stat. Evaluated once at startup.
-// TODO: flip to true after sufficient testing.
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_enable_stats_explicit_tags);
 // TODO: Flip to true after sufficient testing to enable formatter support for rate limit action
 // descriptor_value fields by default.
 FALSE_RUNTIME_GUARD(
@@ -362,8 +373,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_google_grpc_disable_tls_13);
 // TODO(jwendell): Flip to true to make gRPC timeout responses return DEADLINE_EXCEEDED
 // instead of UNAVAILABLE.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_grpc_timeout_returns_deadline_exceeded);
-
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_ext_proc_graceful_grpc_close);
 
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_getaddrinfo_no_ai_flags);
 

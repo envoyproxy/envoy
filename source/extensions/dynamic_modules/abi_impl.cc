@@ -559,6 +559,9 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_bootstrap_extension_config_snapshot
 WEAK_STUB(bool, envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle, false,
           envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle, false,
+          envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications, false,
           envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr, bool)
 
@@ -1165,6 +1168,10 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_disable_timer,
                envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized, false,
+          envoy_dynamic_module_type_lb_config_envoy_ptr,
+          envoy_dynamic_module_type_lb_config_init_mode)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_signal_init_complete, false,
           envoy_dynamic_module_type_lb_config_envoy_ptr)
 
 // ---------------------- Matcher callbacks ------------------------
@@ -1186,6 +1193,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_matcher_get_header_value, false,
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_matcher_set_error,
                envoy_dynamic_module_type_matcher_input_envoy_ptr)
+
+// ---------------------- Local address selector callbacks ------------------------
+// These are weak symbols that provide default stub implementations. The actual implementations
+// are provided in the local address selector extension abi_impl.cc when it is used.
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_local_address_selector_set_address, false,
+          envoy_dynamic_module_type_local_address_selector_envoy_ptr,
+          envoy_dynamic_module_type_module_buffer, uint32_t)
 
 // ---------------------- Matcher data input callbacks ------------------------
 // These are weak symbols that provide default stub implementations. The actual implementations

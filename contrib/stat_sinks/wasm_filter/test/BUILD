@@ -45,6 +45,7 @@ envoy_cc_test(
         "//source/extensions/common/wasm:wasm_lib",
         "//source/extensions/wasm_runtime/null:config",
         "//test/extensions/common/wasm:wasm_runtime",
+        "//test/mocks/server:server_factory_context_mocks",
         "//test/mocks/stats:stats_mocks",
         "//test/test_common:wasm_lib",
     ],

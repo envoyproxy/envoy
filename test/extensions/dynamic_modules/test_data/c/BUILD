@@ -18,6 +18,7 @@ package(default_visibility = [
     "//test/extensions/http/early_header_mutation/dynamic_modules:__pkg__",
     "//test/extensions/http/header_formatters/dynamic_modules:__pkg__",
     "//test/extensions/load_balancing_policies/dynamic_modules:__pkg__",
+    "//test/extensions/local_address_selectors/dynamic_modules:__pkg__",
     "//test/extensions/matching/http/dynamic_modules:__pkg__",
     "//test/extensions/matching/input_matchers/dynamic_modules:__pkg__",
     "//test/extensions/network/dns_resolver/hickory:__pkg__",
@@ -290,6 +291,14 @@ test_program(name = "lb_invalid_host_index")
 
 test_program(name = "lb_invalid_priority")
 
+test_program(name = "local_address_selector")
+
+test_program(name = "local_address_selector_missing_config_destroy")
+
+test_program(name = "local_address_selector_missing_config_new")
+
+test_program(name = "local_address_selector_missing_select")
+
 test_program(name = "matcher_no_op")
 
 test_program(name = "matcher_config_new_fail")
@@ -325,6 +334,8 @@ test_program(name = "cert_validator_config_new_fail")
 test_program(name = "cert_validator_no_client_cert")
 
 test_program(name = "cert_validator_not_validated")
+
+test_program(name = "cert_validator_verify_mode")
 
 test_program(name = "cert_validator_empty_digest")
 
@@ -389,6 +400,10 @@ test_program(name = "upstream_bridge_headers_end_stream")
 test_program(name = "upstream_bridge_headers_end_stream_no_body")
 
 test_program(name = "upstream_bridge_terminal_response")
+
+test_program(name = "upstream_bridge_retriable_response")
+
+test_program(name = "upstream_bridge_send_after_end")
 
 test_program(name = "tracer_no_op")
 
