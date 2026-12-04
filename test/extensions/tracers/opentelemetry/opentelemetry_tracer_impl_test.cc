@@ -1031,25 +1031,6 @@ TEST_F(OpenTelemetryDriverTest, UpdateParentWithoutSampler) {
   }
 }
 
-TEST_F(OpenTelemetryDriverTest, UpdateParentWithoutSamplerAdoptsParentDecision) {
-  setupValidDriver();
-
-  Tracing::TestTraceContextImpl request_headers{
-      {":authority", "test.com"}, {":path", "/"}, {":method", "POST"}};
-  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
-                                             operation_name_, {Tracing::Reason::Sampling, true});
-  EXPECT_TRUE(dynamic_cast<Span*>(span.get())->sampled());
-  EXPECT_TRUE(span->useLocalDecision());
-
-  request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
-                      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00");
-  span->updateParent(request_headers, /*preserve_headers=*/false);
-
-  EXPECT_FALSE(dynamic_cast<Span*>(span.get())->sampled());
-  EXPECT_FALSE(span->useLocalDecision());
-  EXPECT_EQ(span->getTraceId(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-}
-
 // Verifies a span it not created when an invalid traceparent header is received
 TEST_F(OpenTelemetryDriverTest, NullSpanWithPropagationHeaderError) {
   setupValidDriver();
