@@ -497,6 +497,7 @@ envoy_cc_library(
         "//envoy/network:drain_decision_interface",
         "//envoy/network:listener_interface",
         "//source/common/http:session_idle_list_lib",
+        "//source/common/runtime:extensible_runtime_lib",
         "@quiche//:quic_core_server_lib",
         "@quiche//:quic_core_utils_lib",
     ]),

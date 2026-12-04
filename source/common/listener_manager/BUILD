@@ -290,6 +290,7 @@ envoy_cc_library(
         "//source/common/formatter:substitution_formatter_lib",
         "//source/common/network:connection_lib",
         "//source/common/network:generic_listener_filter_impl_base_lib",
+        "//source/common/runtime:extensible_runtime_lib",
         "//source/common/stats:timespan_lib",
         "//source/server:active_listener_base",
     ],
@@ -356,6 +357,7 @@ envoy_cc_library(
         "//source/common/common:linked_object",
         "//source/common/network:connection_lib",
         "//source/common/network:listener_filter_buffer_lib",
+        "//source/common/runtime:extensible_runtime_lib",
         "//source/server:active_listener_base",
     ],
 )
