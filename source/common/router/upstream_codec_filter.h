@@ -101,6 +101,10 @@ public:
   };
   std::optional<DeferredReset> deferred_reset_;
   std::optional<bool> latched_end_stream_;
+  // High watermarks raised while there is no upstream stream (an upstream filter such as ext_proc
+  // can push back before the pool is ready or after the stream is cleared). Applied to the stream
+  // when the connection is established.
+  uint32_t deferred_read_disabling_count_ = 0;
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   bool calling_encode_ = false;
   // True once the codec delivered end of stream or reset; the stream must not be touched after.
