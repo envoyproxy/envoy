@@ -892,7 +892,6 @@ TEST_F(OpenTelemetryDriverTest, UpdateParentCallsSampler) {
       envoy_grpc:
         cluster_name: fake-cluster
       timeout: 0.250s
-    resample_on_update_parent: true
     sampler:
       name: envoy.tracers.opentelemetry.samplers.mock
       typed_config:
@@ -959,7 +958,6 @@ TEST_F(OpenTelemetryDriverTest, UpdateParentResamplesWithoutSampler) {
       envoy_grpc:
         cluster_name: fake-cluster
       timeout: 0.250s
-    resample_on_update_parent: true
   )EOF";
   envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
   TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
