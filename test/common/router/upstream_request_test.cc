@@ -247,6 +247,112 @@ TEST_F(UpstreamRequestTest, AcceptRouterHeaders) {
   filter->callbacks_->resetStream();
 }
 
+// An upstream filter can raise watermarks before the connection pool has a stream, e.g. ext_proc
+// when its side stream backs up while it holds the request headers. The codec filter applies the
+// outstanding ones once the stream is attached.
+TEST_F(UpstreamRequestTest, EncoderFilterWatermarkBeforePoolReady) {
+  auto filter = std::make_shared<NiceMock<Http::MockStreamFilter>>();
+
+  EXPECT_CALL(*router_filter_interface_.cluster_info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.setFilterConfigName("");
+        callbacks.addStreamFilter(filter);
+        callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+        return true;
+      });
+
+  initialize();
+  ASSERT_NE(filter->encoder_callbacks_, nullptr);
+
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  EXPECT_CALL(*conn_pool_, newStream(_)).WillOnce([&](GenericConnectionPoolCallbacks* callbacks) {
+    pool_callbacks = callbacks;
+  });
+  EXPECT_CALL(*filter, decodeHeaders(_, false))
+      .WillOnce(Return(Http::FilterHeadersStatus::StopIteration));
+  upstream_request_->acceptHeadersFromRouter(false);
+  ASSERT_NE(pool_callbacks, nullptr);
+
+  filter->encoder_callbacks_->onEncoderFilterAboveWriteBufferHighWatermark();
+  filter->encoder_callbacks_->onEncoderFilterAboveWriteBufferHighWatermark();
+  filter->encoder_callbacks_->onEncoderFilterBelowWriteBufferLowWatermark();
+
+  auto upstream = std::make_unique<NiceMock<MockGenericUpstream>>();
+  MockGenericUpstream* upstream_ptr = upstream.get();
+  EXPECT_CALL(*upstream_ptr, readDisable(true));
+  pool_callbacks->onPoolReady(std::move(upstream), host_, connection_info_provider_, stream_info_,
+                              Http::Protocol::Http2);
+  testing::Mock::VerifyAndClearExpectations(upstream_ptr);
+
+  EXPECT_CALL(*upstream_ptr, readDisable(false));
+  filter->encoder_callbacks_->onEncoderFilterBelowWriteBufferLowWatermark();
+  testing::Mock::VerifyAndClearExpectations(upstream_ptr);
+
+  EXPECT_CALL(router_filter_interface_.callbacks_, resetStream(_, _));
+  filter->decoder_callbacks_->resetStream();
+}
+
+// Lowers the filter's encoder watermark from onUpstreamConnectionEstablished().
+class LowerWatermarkOnConnect : public Http::UpstreamCallbacks {
+public:
+  explicit LowerWatermarkOnConnect(Http::MockStreamFilter& filter) : filter_(filter) {}
+
+  void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {}
+  void onUpstreamConnectionEstablished() override {
+    filter_.encoder_callbacks_->onEncoderFilterBelowWriteBufferLowWatermark();
+  }
+
+private:
+  Http::MockStreamFilter& filter_;
+};
+
+// Filters ahead of the codec filter get onUpstreamConnectionEstablished() first, when the stream is
+// already attached. A low watermark raised there cancels the deferred high instead of resuming a
+// stream that was never paused.
+TEST_F(UpstreamRequestTest, EncoderFilterWatermarkLoweredOnConnectionEstablished) {
+  auto filter = std::make_shared<NiceMock<Http::MockStreamFilter>>();
+  Http::MockStreamFilter* filter_ptr = filter.get();
+  LowerWatermarkOnConnect lowerer(*filter);
+  ON_CALL(*filter, setDecoderFilterCallbacks(_))
+      .WillByDefault([filter_ptr, &lowerer](Http::StreamDecoderFilterCallbacks& callbacks) {
+        filter_ptr->decoder_callbacks_ = &callbacks;
+        callbacks.upstreamCallbacks()->addUpstreamCallbacks(lowerer);
+      });
+
+  EXPECT_CALL(*router_filter_interface_.cluster_info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.setFilterConfigName("");
+        callbacks.addStreamFilter(filter);
+        callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+        return true;
+      });
+
+  initialize();
+  ASSERT_NE(filter->encoder_callbacks_, nullptr);
+
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  EXPECT_CALL(*conn_pool_, newStream(_)).WillOnce([&](GenericConnectionPoolCallbacks* callbacks) {
+    pool_callbacks = callbacks;
+  });
+  EXPECT_CALL(*filter, decodeHeaders(_, false))
+      .WillOnce(Return(Http::FilterHeadersStatus::StopIteration));
+  upstream_request_->acceptHeadersFromRouter(false);
+  ASSERT_NE(pool_callbacks, nullptr);
+
+  filter->encoder_callbacks_->onEncoderFilterAboveWriteBufferHighWatermark();
+
+  auto upstream = std::make_unique<NiceMock<MockGenericUpstream>>();
+  MockGenericUpstream* upstream_ptr = upstream.get();
+  EXPECT_CALL(*upstream_ptr, readDisable(_)).Times(0);
+  pool_callbacks->onPoolReady(std::move(upstream), host_, connection_info_provider_, stream_info_,
+                              Http::Protocol::Http2);
+  testing::Mock::VerifyAndClearExpectations(upstream_ptr);
+
+  EXPECT_CALL(router_filter_interface_.callbacks_, resetStream(_, _));
+  filter->decoder_callbacks_->resetStream();
+  upstream_request_.reset();
+}
+
 TEST_F(UpstreamRequestTest, ConnectionPoolLatencyTime) {
   initialize();
 
