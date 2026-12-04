@@ -46,9 +46,9 @@ on:
         default: '#envoy-ci'
 
 env:
-  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
   PERIOD: >-
