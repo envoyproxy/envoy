@@ -1267,6 +1267,11 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
   } else {
     if (!upstream_requests_.empty()) {
       upstream_requests_.front()->acceptDataFromRouter(data, end_stream);
+      // An upstream HTTP filter local reply can reset or complete the downstream stream and
+      // destroy this filter before acceptDataFromRouter() returns.
+      if (destroyed_) {
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
     } else if (!responseCompletedWithoutUpstreamRequest()) {
       // not buffering any data for retry, shadow, and internal redirect, and there will be
       // no more upstream request, abort the request and clean up.
@@ -1318,6 +1323,11 @@ Http::FilterTrailersStatus Filter::decodeTrailers(Http::RequestTrailerMap& trail
   downstream_trailers_ = &trailers;
   if (!upstream_requests_.empty()) {
     upstream_requests_.front()->acceptTrailersFromRouter(trailers);
+    // An upstream HTTP filter local reply can reset or complete the downstream stream and destroy
+    // this filter before acceptTrailersFromRouter() returns.
+    if (destroyed_) {
+      return Http::FilterTrailersStatus::StopIteration;
+    }
   }
 
   const size_t shadow_count = shadow_streams_.size();
@@ -1486,6 +1496,9 @@ void Filter::onDestroy() {
     shadow_stream->removeWatermarkCallbacks();
     shadow_stream->cancel();
   }
+  // The filter can be destroyed while decodeData() or decodeTrailers() is on the stack. Clear the
+  // list so that they do not touch the cancelled streams again.
+  shadow_streams_.clear();
 
   cleanup();
   retry_state_.reset();

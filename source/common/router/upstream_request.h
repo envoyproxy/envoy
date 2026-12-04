@@ -229,10 +229,6 @@ private:
   // access logging is configured.
   Http::ResponseHeaderMapPtr upstream_headers_;
   Http::ResponseTrailerMapPtr upstream_trailers_;
-  // Retains headers or trailers superseded by an upstream filter local reply until this
-  // UpstreamRequest is destroyed, avoiding use-after-free while an encoder filter callback is
-  // still on the stack.
-  std::vector<Http::HeaderMapPtr> overwritten_headers_;
   OptRef<UpstreamToDownstream> upstream_interface_;
   std::list<Http::UpstreamCallbacks*> upstream_callbacks_;
 
@@ -317,19 +313,19 @@ public:
   }
   void setInformationalHeaders(Http::ResponseHeaderMapPtr&& response_headers) override {
     if (informational_headers_ != nullptr) {
-      upstream_request_.overwritten_headers_.push_back(std::move(informational_headers_));
+      overwritten_headers_.push_back(std::move(informational_headers_));
     }
     informational_headers_ = std::move(response_headers);
   }
   void setResponseHeaders(Http::ResponseHeaderMapPtr&& response_headers) override {
     if (response_headers_ != nullptr) {
-      upstream_request_.overwritten_headers_.push_back(std::move(response_headers_));
+      overwritten_headers_.push_back(std::move(response_headers_));
     }
     response_headers_ = std::move(response_headers);
   }
   void setResponseTrailers(Http::ResponseTrailerMapPtr&& response_trailers) override {
     if (response_trailers_ != nullptr) {
-      upstream_request_.overwritten_headers_.push_back(std::move(response_trailers_));
+      overwritten_headers_.push_back(std::move(response_trailers_));
     }
     response_trailers_ = std::move(response_trailers);
   }
@@ -439,6 +435,10 @@ public:
   Http::ResponseHeaderMapPtr informational_headers_;
   Http::ResponseHeaderMapPtr response_headers_;
   Http::ResponseTrailerMapPtr response_trailers_;
+  // Retains headers or trailers superseded by an upstream filter local reply. An encoder filter
+  // callback may still reference them on the stack. They share the deferred deletion of the
+  // current headers and trailers above.
+  std::vector<Http::HeaderMapPtr> overwritten_headers_;
   UpstreamRequest& upstream_request_;
 };
 
