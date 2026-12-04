@@ -20,7 +20,7 @@ namespace AiProtocolManager {
 
 // Reference-counted read handle over a payload stored inline in memory or in an ExternalBuffer,
 // serializing ExternalBuffer::read() calls across coroutines via a single-flight semaphore.
-class PayloadReader : public std::enable_shared_from_this<PayloadReader> {
+class PayloadReader {
 public:
   // Adopts `data` (draining it) into an immediately readable in-memory PayloadReader.
   static std::shared_ptr<PayloadReader> fromInMemory(Buffer::Instance& data);
@@ -65,8 +65,6 @@ public:
   void failExternalHandoff();
 
 private:
-  class ReadExternalBuffer;
-
   PayloadReader() = default;
 
   uint64_t total_length_{0};
