@@ -610,11 +610,15 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
       hosts->push_back(host);
       max_host_weight = std::max<uint64_t>(max_host_weight, host->weight());
     }
+    if (hosts_removed.empty() && !reload_pending) {
+      continue;
+    }
     HostsPerLocalityConstSharedPtr hosts_per_locality = host_set->hostsPerLocalityPtr();
     LocalityWeightsConstSharedPtr locality_weights = host_set->localityWeights();
     if (!hosts_removed.empty()) {
       ENVOY_LOG(debug, "removing {} retained hosts from priority {} of cluster {}",
                 hosts_removed.size(), priority, info_->name());
+      const auto& original_buckets = host_set->hostsPerLocality().get();
       hosts_per_locality = hosts_per_locality->filter(
           {[&](const Host& host) { return !should_remove_host_in_priority(priority, host); }})[0];
       // Also remove the localities left without any host, along with their weights, so that the
@@ -633,6 +637,10 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
         bool has_local_locality = false;
         for (size_t i = 0; i < buckets.size(); ++i) {
           if (buckets[i].empty()) {
+            if (priority < locality_weights_map_.size() &&
+                !locality_weights_map_[priority].empty() && !original_buckets[i].empty()) {
+              locality_weights_map_[priority].erase(original_buckets[i].front()->locality());
+            }
             continue;
           }
           if (i == 0 && hosts_per_locality->hasLocalLocality()) {
@@ -646,21 +654,6 @@ void EdsClusterImpl::reloadHealthyHostsWithGracefulHostRemoval(const bool remove
         hosts_per_locality = std::make_shared<HostsPerLocalityImpl>(std::move(non_empty_buckets),
                                                                     has_local_locality);
         locality_weights = std::move(non_empty_locality_weights);
-        if (priority < locality_weights_map_.size() && !locality_weights_map_[priority].empty()) {
-          absl::flat_hash_set<envoy::config::core::v3::Locality, LocalityHash, LocalityEqualTo>
-              surviving_localities;
-          surviving_localities.reserve(hosts_per_locality->get().size());
-          for (const HostVector& bucket : hosts_per_locality->get()) {
-            if (!bucket.empty()) {
-              surviving_localities.insert(bucket.front()->locality());
-            }
-          }
-          for (const HostSharedPtr& removed_host : hosts_removed) {
-            if (!surviving_localities.contains(removed_host->locality())) {
-              locality_weights_map_[priority].erase(removed_host->locality());
-            }
-          }
-        }
       }
     }
     updates.push_back({priority, HostSetImpl::partitionHosts(std::move(hosts), hosts_per_locality),
@@ -772,6 +765,8 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
     bool hosts_updated{};
     // Whether the priority had hosts retained with PENDING_DYNAMIC_REMOVAL before the update.
     bool had_retained_hosts{};
+    // Number of removed hosts retained with PENDING_DYNAMIC_REMOVAL in this update.
+    size_t retained_count{};
     PriorityWarmupState warmup_state;
   };
   std::vector<PriorityUpdate> updates(priority_state.size());
@@ -833,13 +828,12 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
       }
       // Prefer freshly removed healthy hosts over previously retained hosts so stale hosts age out
       // when EDS churns repeatedly before warming completes.
-      size_t retained_count = 0;
       const auto retain_from = [&](const HostVector& candidates) {
         for (const HostSharedPtr& host : candidates) {
-          if (retained_count < max_retained) {
+          if (update.retained_count < max_retained) {
             host->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
             update.hosts->push_back(host);
-            ++retained_count;
+            ++update.retained_count;
           } else {
             hosts_removed.push_back(host);
           }
@@ -847,11 +841,11 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
       };
       retain_from(fresh_candidates);
       retain_from(previously_retained_candidates);
-      if (retained_count > 0) {
+      if (update.retained_count > 0) {
         ENVOY_LOG(
             debug,
             "EDS retaining {} removed hosts (cap {}) in priority {} of cluster {} during warmup",
-            retained_count, max_retained, priority, info_->name());
+            update.retained_count, max_retained, priority, info_->name());
       }
       update.hosts_removed = std::move(hosts_removed);
     }
@@ -875,7 +869,7 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
     // Preserve locality weights only for localities that are absent from the new assignment's
     // hosts (not localities whose load_balancing_weight was intentionally omitted) and still have
     // retained hosts, so locality-weighted load balancers keep routing to those retained hosts.
-    if (!locality_weights_map.empty()) {
+    if (update.retained_count > 0 && !locality_weights_map.empty()) {
       absl::flat_hash_set<envoy::config::core::v3::Locality, LocalityHash, LocalityEqualTo>
           new_assignment_localities;
       for (const HostSharedPtr& host : *update.hosts) {
