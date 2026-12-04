@@ -1,3 +1,5 @@
+#include <memory>
+
 #include "source/common/init/manager_impl.h"
 
 #include "test/mocks/init/mocks.h"
@@ -247,6 +249,50 @@ TEST(InitManagerImplTest, UpdateWatcherWhenInitializing) {
   m.updateWatcher(w2);
   t1.ready();
   expectInitialized(m);
+}
+
+// The watcher may destroy the manager from its ready callback while initialize() is still running,
+// e.g. when a warming listener is removed inside the callback of its own init manager.
+TEST(InitManagerImplTest, DestroyManagerSynchronouslyInWatcherReady) {
+  InSequence s;
+
+  auto m = std::make_unique<ManagerImpl>("test");
+  expectUninitialized(*m);
+
+  ExpectableTargetImpl t1("t1");
+  m->add(t1);
+
+  ExpectableWatcherImpl w;
+
+  // initialization should complete immediately, and the watcher destroys the manager
+  t1.expectInitializeWillCallReady();
+  w.expectReady().WillOnce([&m]() { m.reset(); });
+  m->initialize(w);
+  EXPECT_EQ(nullptr, m);
+}
+
+TEST(InitManagerImplTest, DumpUnreadyTargetsEmptyAfterReady) {
+  InSequence s;
+
+  ManagerImpl m("test");
+  expectUninitialized(m);
+
+  ExpectableTargetImpl t1("t1");
+  m.add(t1);
+
+  ExpectableWatcherImpl w;
+
+  // initialization should complete immediately
+  t1.expectInitializeWillCallReady();
+  w.expectReady();
+  m.initialize(w);
+  expectInitialized(m);
+
+  // an initialized manager is still dumped, without any target
+  envoy::admin::v3::UnreadyTargetsDumps dumps;
+  m.dumpUnreadyTargets(dumps);
+  ASSERT_EQ(1, dumps.unready_targets_dumps_size());
+  EXPECT_EQ(0, dumps.unready_targets_dumps(0).target_names_size());
 }
 
 } // namespace
