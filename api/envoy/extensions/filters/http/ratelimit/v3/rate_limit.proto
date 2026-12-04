@@ -3,6 +3,7 @@ syntax = "proto3";
 package envoy.extensions.filters.http.ratelimit.v3;
 
 import "envoy/config/core/v3/base.proto";
+import "envoy/config/core/v3/extension.proto";
 import "envoy/config/ratelimit/v3/rls.proto";
 import "envoy/config/route/v3/route_components.proto";
 import "envoy/extensions/common/ratelimit/v3/ratelimit.proto";
@@ -25,10 +26,38 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Rate limit :ref:`configuration overview <config_http_filters_rate_limit>`.
 // [#extension: envoy.filters.http.ratelimit]
 
-// [#next-free-field: 21]
+// [#next-free-field: 24]
 message RateLimit {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.http.rate_limit.v2.RateLimit";
+
+  // This enum controls the quota mode sent to the rate limit service on the request path.
+  enum RequestQuotaMode {
+    // The filter leaves ``RateLimitRequest.quota_mode`` unset (``DEFAULT``), so the server checks
+    // limits and consumes quota in one step.
+    REQUEST_QUOTA_MODE_DEFAULT = 0;
+
+    // The filter sends ``CHECK_AND_CONSUME`` in ``RateLimitRequest.quota_mode``. The server must
+    // echo ``CHECK_AND_CONSUME`` in ``RateLimitResponse.quota_mode``, or Envoy treats the
+    // response as an error.
+    CHECK_AND_CONSUME = 1;
+
+    // The filter sends ``CHECK`` in ``RateLimitRequest.quota_mode`` so the server evaluates limits
+    // without consuming quota. The server must echo ``CHECK`` in ``RateLimitResponse.quota_mode``,
+    // or Envoy treats the response as an error.
+    CHECK = 2;
+  }
+
+  // This enum controls the quota mode sent to the rate limit service for ``apply_on_stream_done``
+  // descriptors.
+  enum StreamDoneQuotaMode {
+    // The filter leaves ``RateLimitRequest.quota_mode`` unset (``DEFAULT``) on stream completion.
+    STREAM_DONE_QUOTA_MODE_DEFAULT = 0;
+
+    // The filter sends ``CONSUME`` in ``RateLimitRequest.quota_mode`` so the server
+    // unconditionally deducts quota on stream completion.
+    CONSUME = 1;
+  }
 
   // Defines the version of the standard to use for X-RateLimit headers.
   //
@@ -224,6 +253,61 @@ message RateLimit {
   // per-route configs leave the option ``RATE_LIMITS_OVERRIDE_OPTION_UNSPECIFIED``.
   common.ratelimit.v3.RateLimitsOverrideOption rate_limits_override_option = 20
       [(validate.rules).enum = {defined_only: true}];
+
+  // This field sets the quota mode sent to the rate limit service on the request path. It defaults
+  // to ``REQUEST_QUOTA_MODE_DEFAULT``, which checks limits and consumes quota in one step.
+  //
+  // Set this field to ``CHECK`` for two-step quota workflows. The filter inspects capacity on the
+  // request path and deducts usage at stream completion via :ref:`stream_done_quota_mode
+  // <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.stream_done_quota_mode>`.
+  //
+  // .. warning::
+  //
+  //   ``request_quota_mode`` applies to every route handled by this filter instance. If you set it
+  //   to ``CHECK``, routes without ``apply_on_stream_done`` rules never deduct quota. Use a
+  //   separate filter instance for routes that need single-step consumption.
+  RequestQuotaMode request_quota_mode = 21 [(validate.rules).enum = {defined_only: true}];
+
+  // This field sets the quota mode sent to the rate limit service for ``apply_on_stream_done``
+  // descriptors. It defaults to ``STREAM_DONE_QUOTA_MODE_DEFAULT``.
+  //
+  // Set this field to ``CONSUME`` to deduct actual usage unconditionally at stream completion. The
+  // filter skips ``CONSUME`` when this filter rejects the request locally. If a
+  // :ref:`response_consumer
+  // <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.response_consumer>` clears
+  // the route cache, the filter refreshes the route context before populating stream-done
+  // descriptors. Stream-done failures increment the ``stream_done_error`` counter.
+  StreamDoneQuotaMode stream_done_quota_mode = 22 [(validate.rules).enum = {defined_only: true}];
+
+  // This optional extension inspects per-descriptor statuses on the request path before
+  // enforcement. It requires a registered ``ResponseConsumerFactory`` extension and requires
+  // :ref:`request_quota_mode
+  // <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.request_quota_mode>` to be
+  // ``CHECK``. In ``DEFAULT`` or ``CHECK_AND_CONSUME`` mode, the server deducts quota for every
+  // eligible descriptor on the request path. That drains unused fallback candidates in fan-out
+  // setups and double-charges the winning target when paired with ``apply_on_stream_done``. Also,
+  // if a consumer turns an ``OK`` response into a rejection, ``CHECK_AND_CONSUME`` deducts quota
+  // without refunding it.
+  //
+  // The filter invokes the consumer only when ``filter_enforced`` is enabled and the filter
+  // generates at least one descriptor. It never invokes the consumer on the
+  // ``apply_on_stream_done`` path. The filter applies backend ``dynamic_metadata`` and
+  // ``request_headers_to_add`` before calling the consumer, even if the filter later rejects the
+  // request.
+  //
+  // On ``OK`` or ``OverLimit``, the consumer can keep the default decision, allow an over-limit
+  // request, or force rejection. Allowing an over-limit request increments ``ok`` and
+  // ``over_limit_overridden``, and suppresses ``over_limit``, ``x-envoy-ratelimited``,
+  // ``X-RateLimit-*``, and backend ``response_headers_to_add``. Forcing rejection on ``OK``
+  // suppresses ``X-RateLimit-*`` and ``Retry-After`` headers. On ``Error``, the filter always increments ``error`` and
+  // follows ``failure_mode_deny`` or ``failure_mode_deny_percent``, ignoring consumer allow or
+  // reject decisions.
+  //
+  // Requesting a route-cache clear applies only when the request continues. The filter does not
+  // re-evaluate the new route on the request path, but it refreshes the route context before
+  // ``apply_on_stream_done`` runs.
+  // [#comment: add extension-category envoy.rate_limit_response_consumers when there are built-in extensions]
+  config.core.v3.TypedExtensionConfig response_consumer = 23;
 }
 
 // [#next-free-field: 6]

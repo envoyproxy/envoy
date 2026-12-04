@@ -15,6 +15,7 @@
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/tracing/mocks.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -327,6 +328,169 @@ TEST_F(RateLimitGrpcClientTest, SendRequestAndDetach) {
 
     // Detach should be no-op since the request has already failed.
     client_.detach();
+  }
+}
+
+TEST_F(RateLimitGrpcClientTest, QuotaModeRequestAndResponseEchoValidation) {
+  using QuotaMode = envoy::service::ratelimit::v3::QuotaMode;
+
+  // 1) CHECK, CONSUME, and CHECK_AND_CONSUME are serialized into RateLimitRequest.quota_mode and
+  // succeed when the server echoes the exact requested mode.
+  for (QuotaMode mode : {QuotaMode::CHECK, QuotaMode::CONSUME, QuotaMode::CHECK_AND_CONSUME}) {
+    envoy::service::ratelimit::v3::RateLimitRequest request;
+    GrpcClientImpl::createRequest(request, "foo", {{{{"foo", "bar"}}}}, 0, mode);
+    EXPECT_EQ(request.quota_mode(), mode);
+
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
+        .WillOnce([this](absl::string_view service_full_name, absl::string_view method_name,
+                         Buffer::InstancePtr&&, Grpc::RawAsyncRequestCallbacks&, Tracing::Span&,
+                         const Http::AsyncClient::RequestOptions&) -> Grpc::AsyncRequest* {
+          EXPECT_EQ("envoy.service.ratelimit.v3.RateLimitService", service_full_name);
+          EXPECT_EQ("ShouldRateLimit", method_name);
+          return &async_request_;
+        });
+
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, mode);
+
+    auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    response->set_quota_mode(mode);
+    EXPECT_CALL(span_, setTag("ratelimit_status", "ok"));
+    EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OK, _, _, _, _, _));
+    client_.onSuccess(std::move(response), span_);
+  }
+
+  // 2) Mismatched quota_mode in response (e.g. older server returning DEFAULT for CHECK or
+  // CHECK_AND_CONSUME) is treated as LimitStatus::Error.
+  for (QuotaMode mode : {QuotaMode::CHECK, QuotaMode::CHECK_AND_CONSUME}) {
+    envoy::service::ratelimit::v3::RateLimitRequest request;
+    GrpcClientImpl::createRequest(request, "foo", {{{{"foo", "bar"}}}}, 0, mode);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, mode);
+
+    auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    // Leave response quota_mode unset (DEFAULT != requested mode).
+    EXPECT_CALL(request_callbacks_,
+                complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
+    client_.onSuccess(std::move(response), span_);
+  }
+
+  // 3) Unexpected CHECK_AND_CONSUME for a DEFAULT request is treated as Error when the runtime
+  // guard is enabled (default), and accepted when the guard is disabled.
+  {
+    envoy::service::ratelimit::v3::RateLimitRequest request;
+    GrpcClientImpl::createRequest(request, "foo", {{{{"foo", "bar"}}}}, 0);
+    EXPECT_EQ(request.quota_mode(), QuotaMode::DEFAULT);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(request), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0);
+
+    auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    response->set_quota_mode(QuotaMode::CHECK_AND_CONSUME);
+    EXPECT_CALL(request_callbacks_,
+                complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
+    client_.onSuccess(std::move(response), span_);
+  }
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.ratelimit_validate_default_quota_mode_echo", "false"}});
+
+    // DEFAULT request accepts CHECK_AND_CONSUME echo when the DEFAULT guard is disabled.
+    envoy::service::ratelimit::v3::RateLimitRequest default_req;
+    GrpcClientImpl::createRequest(default_req, "foo", {{{{"foo", "bar"}}}}, 0);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(default_req), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0);
+    auto default_resp = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    default_resp->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    default_resp->set_quota_mode(QuotaMode::CHECK_AND_CONSUME);
+    EXPECT_CALL(span_, setTag("ratelimit_status", "ok"));
+    EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OK, _, _, _, _, _));
+    client_.onSuccess(std::move(default_resp), span_);
+
+    // Explicit non-DEFAULT mode (CHECK) still enforces echo validation even when the DEFAULT guard
+    // is disabled.
+    envoy::service::ratelimit::v3::RateLimitRequest check_req;
+    GrpcClientImpl::createRequest(check_req, "foo", {{{{"foo", "bar"}}}}, 0, QuotaMode::CHECK);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(check_req), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, QuotaMode::CHECK);
+    auto check_resp = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    check_resp->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    EXPECT_CALL(request_callbacks_,
+                complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
+    client_.onSuccess(std::move(check_resp), span_);
+  }
+
+  // 4) cancel() aborts an in-flight non-DEFAULT request cleanly so the client can be reused.
+  {
+    envoy::service::ratelimit::v3::RateLimitRequest check_req;
+    GrpcClientImpl::createRequest(check_req, "foo", {{{{"foo", "bar"}}}}, 0, QuotaMode::CHECK);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(check_req), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+    EXPECT_CALL(async_request_, cancel());
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, QuotaMode::CHECK);
+    client_.cancel();
+
+    envoy::service::ratelimit::v3::RateLimitRequest default_req;
+    GrpcClientImpl::createRequest(default_req, "foo", {{{{"foo", "bar"}}}}, 0);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(default_req), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0);
+    auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    EXPECT_CALL(span_, setTag("ratelimit_status", "ok"));
+    EXPECT_CALL(request_callbacks_, complete_(LimitStatus::OK, _, _, _, _, _));
+    client_.onSuccess(std::move(response), span_);
+  }
+
+  // 5) Synchronous send failure with non-DEFAULT mode invokes Error and resets client state.
+  {
+    envoy::service::ratelimit::v3::RateLimitRequest check_req;
+    GrpcClientImpl::createRequest(check_req, "foo", {{{{"foo", "bar"}}}}, 0, QuotaMode::CHECK);
+    EXPECT_CALL(request_callbacks_,
+                complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(check_req), Ref(client_), _, _))
+        .WillOnce([this](absl::string_view, absl::string_view, Buffer::InstancePtr&&,
+                         Grpc::RawAsyncRequestCallbacks& cb, Tracing::Span&,
+                         const Http::AsyncClient::RequestOptions&) -> Grpc::AsyncRequest* {
+          cb.onFailure(Grpc::Status::Unavailable, "sync fail", span_);
+          return nullptr;
+        });
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, QuotaMode::CHECK);
+  }
+
+  // 6) detach() on a CONSUME call followed by a mismatched echo completes with LimitStatus::Error.
+  {
+    envoy::service::ratelimit::v3::RateLimitRequest consume_req;
+    GrpcClientImpl::createRequest(consume_req, "foo", {{{{"foo", "bar"}}}}, 0, QuotaMode::CONSUME);
+    EXPECT_CALL(*async_client_, sendRaw(_, _, Grpc::ProtoBufferEq(consume_req), Ref(client_), _, _))
+        .WillOnce(Return(&async_request_));
+    EXPECT_CALL(async_request_, detach());
+    client_.limit(request_callbacks_, "foo", {{{{"foo", "bar"}}}}, Tracing::NullSpan::instance(),
+                  stream_info_, 0, QuotaMode::CONSUME);
+    client_.detach();
+
+    auto response = std::make_unique<envoy::service::ratelimit::v3::RateLimitResponse>();
+    response->set_overall_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    // Unset quota_mode (DEFAULT != CONSUME).
+    EXPECT_CALL(request_callbacks_,
+                complete_(LimitStatus::Error, nullptr, nullptr, nullptr, "", nullptr));
+    client_.onSuccess(std::move(response), span_);
   }
 }
 

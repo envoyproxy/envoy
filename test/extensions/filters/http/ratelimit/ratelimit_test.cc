@@ -1,10 +1,13 @@
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/extensions/filters/http/ratelimit/v3/rate_limit.pb.h"
+#include "envoy/service/ratelimit/v3/rls.pb.h"
 #include "envoy/stream_info/stream_info.h"
+#include "envoy/type/v3/ratelimit_unit.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/empty_string.h"
@@ -19,6 +22,7 @@
 #include "test/mocks/ratelimit/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -3085,6 +3089,1260 @@ TEST_F(HttpRateLimitFilterTest, AllLevelsWithoutEmbeddedRateLimitsFallsBackToRou
                               _, _, 0));
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
             filter_->decodeHeaders(request_headers_, false));
+}
+
+struct RecordedConsumerCall {
+  Envoy::RateLimit::OverallStatus overall_status;
+  std::vector<Envoy::RateLimit::Descriptor> descriptors;
+  std::vector<Envoy::RateLimit::DescriptorStatus> statuses;
+  std::string observed_req_header;
+  bool had_backend_metadata{false};
+};
+
+class ConfigurableResponseConsumer : public Envoy::RateLimit::ResponseConsumer {
+public:
+  ConfigurableResponseConsumer(std::shared_ptr<std::vector<RecordedConsumerCall>> calls,
+                               Envoy::RateLimit::ResponseConsumerResult result)
+      : calls_(std::move(calls)), result_(result) {}
+
+  Envoy::RateLimit::ResponseConsumerResult
+  consume(Envoy::RateLimit::OverallStatus overall_status,
+          absl::Span<const Envoy::RateLimit::Descriptor> descriptors,
+          absl::Span<const Envoy::RateLimit::DescriptorStatus> statuses,
+          Http::RequestHeaderMap& request_headers,
+          StreamInfo::StreamInfo& stream_info) const override {
+    RecordedConsumerCall call;
+    call.overall_status = overall_status;
+    call.descriptors.assign(descriptors.begin(), descriptors.end());
+    call.statuses.assign(statuses.begin(), statuses.end());
+    const auto hdr = request_headers.get(Http::LowerCaseString("x-rls-req-header"));
+    if (!hdr.empty()) {
+      call.observed_req_header = std::string(hdr[0]->value().getStringView());
+    }
+    const auto& filter_md = stream_info.dynamicMetadata().filter_metadata();
+    call.had_backend_metadata = filter_md.contains("envoy.filters.http.ratelimit");
+    calls_->push_back(std::move(call));
+    return result_;
+  }
+
+private:
+  std::shared_ptr<std::vector<RecordedConsumerCall>> calls_;
+  const Envoy::RateLimit::ResponseConsumerResult result_;
+};
+
+class ConfigurableResponseConsumerFactory : public Envoy::RateLimit::ResponseConsumerFactory {
+public:
+  ConfigurableResponseConsumerFactory(std::string name,
+                                      std::shared_ptr<std::vector<RecordedConsumerCall>> calls,
+                                      Envoy::RateLimit::ResponseConsumerResult result,
+                                      absl::Status create_status = absl::OkStatus())
+      : name_(std::move(name)), calls_(std::move(calls)), result_(result),
+        create_status_(std::move(create_status)) {}
+
+  std::string name() const override { return name_; }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  absl::StatusOr<Envoy::RateLimit::ResponseConsumerPtr>
+  createResponseConsumerFromProto(const Protobuf::Message&,
+                                  Server::Configuration::CommonFactoryContext&) override {
+    if (!create_status_.ok()) {
+      return create_status_;
+    }
+    return std::make_unique<ConfigurableResponseConsumer>(calls_, result_);
+  }
+
+private:
+  const std::string name_;
+  std::shared_ptr<std::vector<RecordedConsumerCall>> calls_;
+  const Envoy::RateLimit::ResponseConsumerResult result_;
+  const absl::Status create_status_;
+};
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerConfigValidation) {
+  // 1) response_consumer without request_quota_mode: CHECK is rejected.
+  {
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config;
+    TestUtility::loadFromYaml(R"EOF(
+domain: foo
+response_consumer:
+  name: test.validation_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF",
+                              proto_config);
+    absl::Status status = absl::OkStatus();
+    FilterConfig config(proto_config, factory_context_.local_info_,
+                        *factory_context_.store_.rootScope(), factory_context_.runtime_loader_,
+                        factory_context_, status);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), testing::HasSubstr("CHECK"));
+  }
+
+  // 2) response_consumer with request_quota_mode: CHECK_AND_CONSUME is rejected.
+  {
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config;
+    TestUtility::loadFromYaml(R"EOF(
+domain: foo
+request_quota_mode: CHECK_AND_CONSUME
+response_consumer:
+  name: test.validation_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF",
+                              proto_config);
+    absl::Status status = absl::OkStatus();
+    FilterConfig config(proto_config, factory_context_.local_info_,
+                        *factory_context_.store_.rootScope(), factory_context_.runtime_loader_,
+                        factory_context_, status);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  }
+
+  // 3) Unregistered response_consumer factory is rejected.
+  {
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config;
+    TestUtility::loadFromYaml(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+response_consumer:
+  name: test.nonexistent_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF",
+                              proto_config);
+    absl::Status status = absl::OkStatus();
+    FilterConfig config(proto_config, factory_context_.local_info_,
+                        *factory_context_.store_.rootScope(), factory_context_.runtime_loader_,
+                        factory_context_, status);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), testing::HasSubstr("test.nonexistent_consumer"));
+    EXPECT_THAT(status.message(), testing::HasSubstr("google.protobuf.Struct"));
+  }
+
+  // 4) Registered response_consumer with request_quota_mode: CHECK succeeds.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory factory(
+        "test.validation_consumer", calls,
+        Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Default,
+                                                 false});
+    Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config;
+    TestUtility::loadFromYaml(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+response_consumer:
+  name: test.validation_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF",
+                              proto_config);
+    absl::Status status = absl::OkStatus();
+    FilterConfig config(proto_config, factory_context_.local_info_,
+                        *factory_context_.store_.rootScope(), factory_context_.runtime_loader_,
+                        factory_context_, status);
+    EXPECT_TRUE(status.ok());
+    EXPECT_NE(config.responseConsumer(), nullptr);
+  }
+
+  // 5) Factory returning an error status propagates it to creation_status.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory factory(
+        "test.failing_consumer", calls,
+        Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Default,
+                                                 false},
+        absl::InvalidArgumentError("bad consumer config"));
+    Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config;
+    TestUtility::loadFromYaml(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+response_consumer:
+  name: test.failing_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF",
+                              proto_config);
+    absl::Status status = absl::OkStatus();
+    FilterConfig config(proto_config, factory_context_.local_info_,
+                        *factory_context_.store_.rootScope(), factory_context_.runtime_loader_,
+                        factory_context_, status);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), testing::HasSubstr("bad consumer config"));
+  }
+
+  // 6) Malformed typed_config sets creation_status instead of throwing.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory factory(
+        "test.malformed_consumer", calls,
+        Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Default,
+                                                 false});
+    Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit proto_config;
+    proto_config.set_domain("foo");
+    proto_config.set_request_quota_mode(
+        envoy::extensions::filters::http::ratelimit::v3::RateLimit::CHECK);
+    proto_config.mutable_response_consumer()->set_name("test.malformed_consumer");
+    proto_config.mutable_response_consumer()->mutable_typed_config()->set_type_url(
+        "type.googleapis.com/google.protobuf.Struct");
+    // Invalid protobuf wire bytes for Struct.
+    proto_config.mutable_response_consumer()->mutable_typed_config()->set_value("\xff\xff\xff\xff");
+    absl::Status status = absl::OkStatus();
+    FilterConfig config(proto_config, factory_context_.local_info_,
+                        *factory_context_.store_.rootScope(), factory_context_.runtime_loader_,
+                        factory_context_, status);
+    EXPECT_FALSE(status.ok());
+  }
+}
+
+TEST_F(HttpRateLimitFilterTest, RequestAndStreamDoneQuotaModes) {
+  using QuotaMode = envoy::service::ratelimit::v3::QuotaMode;
+
+  // CHECK on request path and CONSUME on stream completion.
+  {
+    const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+stream_done_quota_mode: CONSUME
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: req-key
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_value: done-key
+)EOF";
+    setUpTest(yaml);
+
+    EXPECT_CALL(*client_, limit(_, "foo",
+                                testing::ContainerEq(std::vector<RateLimit::Descriptor>{
+                                    {{{"generic_key", "req-key"}}}}),
+                                _, _, 0, QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([this](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          request_callbacks_ = &cb;
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+
+    EXPECT_CALL(filter_callbacks_, continueDecoding());
+    request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, nullptr, nullptr,
+                                 nullptr, "", nullptr);
+
+    EXPECT_CALL(*client_, limit(_, "foo",
+                                testing::ContainerEq(std::vector<RateLimit::Descriptor>{
+                                    {{{"generic_key", "done-key"}}}}),
+                                _, _, 0, QuotaMode::CONSUME))
+        .WillOnce(WithArgs<0>([](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          cb.complete(Filters::Common::RateLimit::LimitStatus::OK, nullptr, nullptr, nullptr, "",
+                      nullptr);
+        }));
+    EXPECT_CALL(*client_, detach());
+    filter_->onDestroy();
+  }
+
+  // CHECK_AND_CONSUME on request path.
+  {
+    const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK_AND_CONSUME
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: req-key
+)EOF";
+    setUpTest(yaml);
+
+    EXPECT_CALL(*client_, limit(_, "foo", _, _, _, 0, QuotaMode::CHECK_AND_CONSUME));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+  }
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerAllowOverridesOverLimitAndSuppressesHeaders) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.allow_consumer", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Allow,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+enable_x_ratelimit_headers: DRAFT_VERSION_03
+enable_retry_after_header: true
+response_consumer:
+  name: test.allow_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_key: ai_target
+      descriptor_value: primary
+- actions:
+  - generic_key:
+      descriptor_key: ai_target
+      descriptor_value: fallback
+)EOF";
+  setUpTest(yaml);
+
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  auto statuses = std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(2);
+  (*statuses)[0].set_code(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT);
+  (*statuses)[0].mutable_current_limit()->set_requests_per_unit(60);
+  (*statuses)[0].mutable_current_limit()->set_unit(
+      envoy::service::ratelimit::v3::RateLimitResponse::RateLimit::MINUTE);
+  (*statuses)[0].mutable_current_limit()->mutable_unit_multiplier()->set_value(2);
+  (*statuses)[0].set_limit_remaining(0);
+  (*statuses)[0].mutable_duration_until_reset()->set_seconds(30);
+  (*statuses)[1].set_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+  (*statuses)[1].mutable_current_limit()->set_requests_per_unit(100);
+  (*statuses)[1].mutable_current_limit()->set_unit(
+      envoy::service::ratelimit::v3::RateLimitResponse::RateLimit::HOUR);
+  (*statuses)[1].set_limit_remaining(80);
+  (*statuses)[1].mutable_duration_until_reset()->set_seconds(120);
+
+  auto backend_resp_headers = std::make_unique<Http::TestResponseHeaderMapImpl>(
+      Http::TestResponseHeaderMapImpl{{"x-rls-overlimit", "1"}});
+  auto backend_req_headers = std::make_unique<Http::TestRequestHeaderMapImpl>(
+      Http::TestRequestHeaderMapImpl{{"x-rls-req-header", "from-rls"}});
+  auto backend_md = std::make_unique<Protobuf::Struct>();
+  (*backend_md->mutable_fields())["k"].set_string_value("v");
+
+  EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache());
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, _)).Times(0);
+
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OverLimit,
+                               std::move(statuses), std::move(backend_resp_headers),
+                               std::move(backend_req_headers), "over limit", std::move(backend_md));
+
+  // Verify consumer saw backend metadata, backend request headers, and converted
+  // DescriptorStatuses.
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_EQ((*calls)[0].overall_status, Envoy::RateLimit::OverallStatus::OverLimit);
+  EXPECT_EQ((*calls)[0].observed_req_header, "from-rls");
+  EXPECT_TRUE((*calls)[0].had_backend_metadata);
+  ASSERT_EQ((*calls)[0].statuses.size(), 2);
+  EXPECT_EQ((*calls)[0].statuses[0].code, Envoy::RateLimit::DescriptorStatus::Code::OverLimit);
+  ASSERT_TRUE((*calls)[0].statuses[0].current_limit.has_value());
+  EXPECT_EQ((*calls)[0].statuses[0].current_limit->requests_per_unit_, 60U);
+  EXPECT_EQ((*calls)[0].statuses[0].current_limit->unit_, envoy::type::v3::RateLimitUnit::MINUTE);
+  EXPECT_EQ((*calls)[0].statuses[0].current_limit->unit_multiplier_, 2U);
+  EXPECT_EQ((*calls)[0].statuses[0].limit_remaining, 0U);
+  EXPECT_EQ((*calls)[0].statuses[0].duration_until_reset, std::chrono::milliseconds(30000));
+  EXPECT_EQ((*calls)[0].statuses[1].code, Envoy::RateLimit::DescriptorStatus::Code::Ok);
+  EXPECT_EQ((*calls)[0].statuses[1].current_limit->unit_, envoy::type::v3::RateLimitUnit::HOUR);
+  EXPECT_EQ((*calls)[0].statuses[1].limit_remaining, 80U);
+
+  // Verify stats: ok + over_limit_overridden incremented, no over_limit or 429 HTTP code stats.
+  EXPECT_EQ(
+      1U, filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_ok_).value());
+  EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromString("ratelimit.over_limit_overridden")
+                    .value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+  EXPECT_EQ(
+      0U,
+      filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(upstream_rq_429_).value());
+
+  // Verify response headers contain no x-envoy-ratelimited, X-RateLimit-*, or RLS over-limit
+  // headers.
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
+  EXPECT_EQ("", resp_headers.get_("x-envoy-ratelimited"));
+  EXPECT_EQ("", resp_headers.get_("x-ratelimit-remaining"));
+  EXPECT_EQ("", resp_headers.get_("x-rls-overlimit"));
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerRejectForces429AndSkipsClearRouteCache) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.reject_consumer", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Reject,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+enable_x_ratelimit_headers: DRAFT_VERSION_03
+enable_retry_after_header: true
+response_consumer:
+  name: test.reject_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF";
+  setUpTest(yaml);
+
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  auto statuses = std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(1);
+  (*statuses)[0].set_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+  (*statuses)[0].set_shadow_over_limit(true);
+  (*statuses)[0].mutable_current_limit()->set_requests_per_unit(100);
+  (*statuses)[0].mutable_current_limit()->set_unit(
+      envoy::service::ratelimit::v3::RateLimitResponse::RateLimit::MINUTE);
+  (*statuses)[0].set_limit_remaining(10);
+  (*statuses)[0].mutable_duration_until_reset()->set_seconds(30);
+
+  EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
+  EXPECT_CALL(filter_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited));
+  // No X-RateLimit-* or Retry-After headers are emitted on OK -> Reject.
+  Http::TestResponseHeaderMapImpl expected_headers{
+      {":status", "429"},
+      {"x-envoy-ratelimited", Http::Headers::get().EnvoyRateLimitedValues.True}};
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_headers), true));
+
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, std::move(statuses),
+                               nullptr, nullptr, "", nullptr);
+
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_EQ((*calls)[0].overall_status, Envoy::RateLimit::OverallStatus::Ok);
+  ASSERT_EQ((*calls)[0].statuses.size(), 1);
+  EXPECT_TRUE((*calls)[0].statuses[0].shadow_over_limit);
+  EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+  EXPECT_EQ(
+      1U,
+      filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(upstream_rq_429_).value());
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerNotInvokedWhenNotEnforced) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.not_enforced_consumer", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Reject,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+filter_enforced:
+  runtime_key: test_enforced
+  default_value:
+    numerator: 50
+    denominator: HUNDRED
+response_consumer:
+  name: test.not_enforced_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF";
+  // Verify filter_enforced is rolled exactly once per request.
+  EXPECT_CALL(
+      factory_context_.runtime_loader_.snapshot_,
+      featureEnabled("test_enforced", testing::A<const envoy::type::v3::FractionalPercent&>()))
+      .Times(1)
+      .WillOnce(Return(false));
+  setUpTest(yaml);
+
+  // OverLimit when filter_enforced is false: consumer is NOT invoked, no 429, no clearRouteCache,
+  // over_limit=1, over_limit_overridden=0, and x-envoy-ratelimited is added to eventual response.
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OverLimit, nullptr, nullptr,
+                               nullptr, "", nullptr);
+  EXPECT_TRUE(calls->empty());
+  EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromString("ratelimit.over_limit_overridden")
+                    .value());
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
+  EXPECT_EQ("true", resp_headers.get_("x-envoy-ratelimited"));
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerFilterEnforcedSingleRollWhenTrue) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.enforced_single_roll", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Default,
+                                               /*clear_route_cache=*/false});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+filter_enforced:
+  runtime_key: test_enforced_true
+  default_value:
+    numerator: 50
+    denominator: HUNDRED
+response_consumer:
+  name: test.enforced_single_roll
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF";
+  // Must roll filter_enforced once across consumer gating and 429 enforcement.
+  EXPECT_CALL(
+      factory_context_.runtime_loader_.snapshot_,
+      featureEnabled("test_enforced_true", testing::A<const envoy::type::v3::FractionalPercent&>()))
+      .Times(1)
+      .WillOnce(Return(true));
+  setUpTest(yaml);
+
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  EXPECT_CALL(filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited));
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, true));
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OverLimit, nullptr, nullptr,
+                               nullptr, "", nullptr);
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromString("ratelimit.over_limit_overridden")
+                    .value());
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerErrorAllowFailClosedStillErrors) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.err_allow_deny", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Allow,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+failure_mode_deny: true
+response_consumer:
+  name: test.err_allow_deny
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  // Consumer Allow is ignored on Error: failure_mode_deny: true sends 500, error=1, ok=0.
+  EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
+  EXPECT_CALL(filter_callbacks_, continueDecoding()).Times(0);
+  EXPECT_CALL(filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::RateLimitServiceError));
+  Http::TestResponseHeaderMapImpl expected_500{{":status", "500"}};
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_500), true));
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::Error, nullptr, nullptr,
+                               nullptr, "", nullptr);
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_EQ((*calls)[0].overall_status, Envoy::RateLimit::OverallStatus::Error);
+  EXPECT_TRUE((*calls)[0].statuses.empty());
+  EXPECT_EQ(
+      1U,
+      filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_error_).value());
+  EXPECT_EQ(
+      0U, filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_ok_).value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_failure_mode_allowed_)
+                    .value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerErrorRejectFailOpenStillFailsOpen) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.err_reject_allow", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Reject,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+failure_mode_deny: false
+response_consumer:
+  name: test.err_reject_allow
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  // Consumer Reject is ignored on Error: failure_mode_deny: false fails open, error=1,
+  // failure_mode_allowed=1, over_limit=0, and honors clear_route_cache.
+  EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache());
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, _)).Times(0);
+  EXPECT_CALL(filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited))
+      .Times(0);
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::Error, nullptr, nullptr,
+                               nullptr, "", nullptr);
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_EQ((*calls)[0].overall_status, Envoy::RateLimit::OverallStatus::Error);
+  EXPECT_EQ(
+      1U,
+      filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_error_).value());
+  EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_failure_mode_allowed_)
+                    .value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerErrorRejectFailClosedUsesStatusOnError) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.err_reject_deny", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Reject,
+                                               /*clear_route_cache=*/false});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+failure_mode_deny: true
+status_on_error:
+  code: ServiceUnavailable
+response_consumer:
+  name: test.err_reject_deny
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  // Uses status_on_error (503) and RateLimitServiceError, NOT 429 or x-envoy-ratelimited.
+  EXPECT_CALL(filter_callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::RateLimitServiceError));
+  Http::TestResponseHeaderMapImpl expected_503{{":status", "503"}};
+  EXPECT_CALL(filter_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_503), true));
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::Error, nullptr, nullptr,
+                               nullptr, "", nullptr);
+  EXPECT_EQ(
+      1U,
+      filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_error_).value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromStatName(ratelimit_over_limit_)
+                    .value());
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerOverLimitReject) {
+  // OverLimit + Reject keeps 429 and populates Retry-After.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory factory(
+        "test.ol_reject", calls,
+        Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Reject,
+                                                 /*clear_route_cache=*/false});
+    Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+    setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+enable_retry_after_header: true
+response_consumer:
+  name: test.ol_reject
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([this](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          request_callbacks_ = &cb;
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+
+    auto statuses = std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(1);
+    (*statuses)[0].set_code(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT);
+    (*statuses)[0].mutable_duration_until_reset()->set_seconds(45);
+
+    EXPECT_CALL(filter_callbacks_.stream_info_,
+                setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited));
+    Http::TestResponseHeaderMapImpl expected_429{
+        {":status", "429"},
+        {"x-envoy-ratelimited", Http::Headers::get().EnvoyRateLimitedValues.True},
+        {"retry-after", "45"}};
+    EXPECT_CALL(filter_callbacks_, encodeHeaders_(HeaderMapEqualRef(&expected_429), true));
+    request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OverLimit,
+                                 std::move(statuses), nullptr, nullptr, "", nullptr);
+    EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                      ->statsScope()
+                      .counterFromStatName(ratelimit_over_limit_)
+                      .value());
+  }
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerOkAllowPreservesXRateLimitHeaders) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.ok_allow", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Allow,
+                                               /*clear_route_cache=*/false});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+enable_x_ratelimit_headers: DRAFT_VERSION_03
+response_consumer:
+  name: test.ok_allow
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  auto statuses = std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(1);
+  (*statuses)[0].set_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+  (*statuses)[0].mutable_current_limit()->set_requests_per_unit(100);
+  (*statuses)[0].mutable_current_limit()->set_unit(
+      envoy::service::ratelimit::v3::RateLimitResponse::RateLimit::SECOND);
+  (*statuses)[0].set_limit_remaining(99);
+  (*statuses)[0].mutable_duration_until_reset()->set_seconds(1);
+
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, std::move(statuses),
+                               nullptr, nullptr, "", nullptr);
+  EXPECT_EQ(
+      1U, filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_ok_).value());
+  EXPECT_EQ(0U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromString("ratelimit.over_limit_overridden")
+                    .value());
+  Http::TestResponseHeaderMapImpl resp_headers{{":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(resp_headers, false));
+  EXPECT_EQ("99", resp_headers.get_("x-ratelimit-remaining"));
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerSyncAllowAndSyncReject) {
+  // Synchronous OverLimit + Allow + clear_route_cache -> Continue.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory factory(
+        "test.sync_allow", calls,
+        Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Allow,
+                                                 /*clear_route_cache=*/true});
+    Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+    setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+response_consumer:
+  name: test.sync_allow
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+    EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache());
+    EXPECT_CALL(filter_callbacks_, continueDecoding()).Times(0);
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          cb.complete(Filters::Common::RateLimit::LimitStatus::OverLimit, nullptr, nullptr, nullptr,
+                      "", nullptr);
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+    EXPECT_EQ(
+        1U,
+        filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_ok_).value());
+    EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                      ->statsScope()
+                      .counterFromString("ratelimit.over_limit_overridden")
+                      .value());
+  }
+
+  // Synchronous OK + Reject -> StopIteration with 429.
+  {
+    auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+    ConfigurableResponseConsumerFactory factory(
+        "test.sync_reject", calls,
+        Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Reject,
+                                                 /*clear_route_cache=*/true});
+    Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+    setUpTest(R"EOF(
+domain: foo
+request_quota_mode: CHECK
+response_consumer:
+  name: test.sync_reject
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF");
+    EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
+    EXPECT_CALL(filter_callbacks_.stream_info_,
+                setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited));
+    EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, true));
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          cb.complete(Filters::Common::RateLimit::LimitStatus::OK, nullptr, nullptr, nullptr, "",
+                      nullptr);
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+  }
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerDescriptorStatusConversionAndLengthMismatch) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.convert_consumer", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Default, false});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+response_consumer:
+  name: test.convert_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: d0
+- actions:
+  - generic_key:
+      descriptor_value: d1
+- actions:
+  - generic_key:
+      descriptor_value: d2
+- actions:
+  - generic_key:
+      descriptor_value: d3
+- actions:
+  - generic_key:
+      descriptor_value: d4
+- actions:
+  - generic_key:
+      descriptor_value: d5
+- actions:
+  - generic_key:
+      descriptor_value: d6
+- actions:
+  - generic_key:
+      descriptor_value: d7
+)EOF";
+  setUpTest(yaml);
+
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  using RLUnit = envoy::service::ratelimit::v3::RateLimitResponse::RateLimit;
+  const RLUnit::Unit units[8] = {RLUnit::SECOND, RLUnit::MINUTE, RLUnit::HOUR, RLUnit::DAY,
+                                 RLUnit::WEEK,   RLUnit::MONTH,  RLUnit::YEAR, RLUnit::UNKNOWN};
+  const envoy::type::v3::RateLimitUnit expected_units[8] = {
+      envoy::type::v3::RateLimitUnit::SECOND, envoy::type::v3::RateLimitUnit::MINUTE,
+      envoy::type::v3::RateLimitUnit::HOUR,   envoy::type::v3::RateLimitUnit::DAY,
+      envoy::type::v3::RateLimitUnit::WEEK,   envoy::type::v3::RateLimitUnit::MONTH,
+      envoy::type::v3::RateLimitUnit::YEAR,   envoy::type::v3::RateLimitUnit::UNKNOWN};
+
+  auto statuses = std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(8);
+  for (int i = 0; i < 8; ++i) {
+    (*statuses)[i].set_code(i == 0 ? envoy::service::ratelimit::v3::RateLimitResponse::UNKNOWN
+                                   : envoy::service::ratelimit::v3::RateLimitResponse::OK);
+    (*statuses)[i].mutable_current_limit()->set_requests_per_unit(10 + i);
+    (*statuses)[i].mutable_current_limit()->set_unit(units[i]);
+    if (i == 0) {
+      // Zero unit_multiplier from unvalidated RLS response is clamped to 1.
+      (*statuses)[i].mutable_current_limit()->mutable_unit_multiplier()->set_value(0);
+      // Negative duration_until_reset maps to std::nullopt.
+      (*statuses)[i].mutable_duration_until_reset()->set_seconds(-5);
+    } else if (i == 1) {
+      // Out-of-range duration maps to std::nullopt.
+      (*statuses)[i].mutable_duration_until_reset()->set_seconds(
+          std::numeric_limits<int64_t>::max());
+    }
+    (*statuses)[i].set_limit_remaining(i);
+  }
+
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, std::move(statuses),
+                               nullptr, nullptr, "", nullptr);
+
+  ASSERT_EQ(calls->size(), 1);
+  ASSERT_EQ((*calls)[0].statuses.size(), 8);
+  EXPECT_EQ((*calls)[0].statuses[0].code, Envoy::RateLimit::DescriptorStatus::Code::Unknown);
+  EXPECT_EQ((*calls)[0].statuses[0].current_limit->unit_multiplier_, 1U);
+  EXPECT_FALSE((*calls)[0].statuses[0].duration_until_reset.has_value());
+  EXPECT_EQ((*calls)[0].statuses[1].current_limit->unit_multiplier_, 1U);
+  EXPECT_FALSE((*calls)[0].statuses[1].duration_until_reset.has_value());
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE((*calls)[0].statuses[i].current_limit.has_value());
+    EXPECT_EQ((*calls)[0].statuses[i].current_limit->unit_, expected_units[i]);
+  }
+
+  // Length mismatch: statuses.size() != descriptors_.size() passes empty statuses span.
+  calls->clear();
+  setUpTest(yaml);
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  auto short_statuses = std::make_unique<Filters::Common::RateLimit::DescriptorStatusList>(1);
+  (*short_statuses)[0].set_code(envoy::service::ratelimit::v3::RateLimitResponse::OK);
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK,
+                               std::move(short_statuses), nullptr, nullptr, "", nullptr);
+  ASSERT_EQ(calls->size(), 1);
+  EXPECT_TRUE((*calls)[0].statuses.empty());
+}
+
+TEST_F(HttpRateLimitFilterTest, ResponseConsumerNullDownstreamCallbacks) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.null_downstream_cb", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Allow,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+failure_mode_deny: false
+response_consumer:
+  name: test.null_downstream_cb
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: k
+)EOF";
+
+  // 1) OK path with nullopt downstreamCallbacks does not crash.
+  {
+    setUpTest(yaml);
+    ON_CALL(filter_callbacks_, downstreamCallbacks())
+        .WillByDefault(Return(OptRef<Http::DownstreamStreamFilterCallbacks>{}));
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([this](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          request_callbacks_ = &cb;
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+    EXPECT_CALL(filter_callbacks_, continueDecoding());
+    request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, nullptr, nullptr,
+                                 nullptr, "", nullptr);
+  }
+
+  // 2) Fail-open Error path with nullopt downstreamCallbacks does not crash.
+  {
+    setUpTest(yaml);
+    ON_CALL(filter_callbacks_, downstreamCallbacks())
+        .WillByDefault(Return(OptRef<Http::DownstreamStreamFilterCallbacks>{}));
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([this](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          request_callbacks_ = &cb;
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+    EXPECT_CALL(filter_callbacks_, continueDecoding());
+    request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::Error, nullptr, nullptr,
+                                 nullptr, "", nullptr);
+  }
+}
+
+TEST_F(HttpRateLimitFilterTest, StreamDoneConsumeSkippedOnLocal429And500) {
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+stream_done_quota_mode: CONSUME
+failure_mode_deny: true
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: req-key
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_value: done-key
+)EOF";
+
+  // 1) OverLimit local 429 skips CONSUME in onDestroy.
+  {
+    setUpTest(yaml);
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([this](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          request_callbacks_ = &cb;
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+
+    EXPECT_CALL(filter_callbacks_.stream_info_,
+                setResponseFlag(StreamInfo::CoreResponseFlag::RateLimited));
+    EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, true));
+    request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OverLimit, nullptr,
+                                 nullptr, nullptr, "", nullptr);
+
+    EXPECT_CALL(*client_, limit(_, _, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*client_, detach()).Times(0);
+    filter_->onDestroy();
+  }
+
+  // 2) Fail-closed Error 500 skips CONSUME in onDestroy.
+  {
+    setUpTest(yaml);
+    EXPECT_CALL(*client_,
+                limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+        .WillOnce(WithArgs<0>([this](Filters::Common::RateLimit::RequestCallbacks& cb) {
+          request_callbacks_ = &cb;
+        }));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers_, false));
+
+    EXPECT_CALL(filter_callbacks_.stream_info_,
+                setResponseFlag(StreamInfo::CoreResponseFlag::RateLimitServiceError));
+    EXPECT_CALL(filter_callbacks_, encodeHeaders_(_, true));
+    request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::Error, nullptr, nullptr,
+                                 nullptr, "", nullptr);
+
+    EXPECT_CALL(*client_, limit(_, _, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*client_, detach()).Times(0);
+    filter_->onDestroy();
+  }
+}
+
+TEST_F(HttpRateLimitFilterTest, StreamDoneErrorIncrementsStreamDoneErrorCounter) {
+  const std::string yaml = R"EOF(
+domain: foo
+request_quota_mode: CHECK
+stream_done_quota_mode: CONSUME
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: req-key
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_value: done-key
+)EOF";
+  setUpTest(yaml);
+
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OK, nullptr, nullptr,
+                               nullptr, "", nullptr);
+
+  EXPECT_CALL(*client_,
+              limit(_, "foo", _, _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CONSUME))
+      .WillOnce(WithArgs<0>([](Filters::Common::RateLimit::RequestCallbacks& cb) {
+        cb.complete(Filters::Common::RateLimit::LimitStatus::Error, nullptr, nullptr, nullptr, "",
+                    nullptr);
+      }));
+  EXPECT_CALL(*client_, detach());
+  filter_->onDestroy();
+
+  EXPECT_EQ(1U, filter_callbacks_.clusterInfo()
+                    ->statsScope()
+                    .counterFromString("ratelimit.stream_done_error")
+                    .value());
+  EXPECT_EQ(
+      0U,
+      filter_callbacks_.clusterInfo()->statsScope().counterFromStatName(ratelimit_error_).value());
+}
+
+TEST_F(HttpRateLimitFilterTest, StreamDoneConsumeRefreshesRouteAfterClearRouteCache) {
+  auto calls = std::make_shared<std::vector<RecordedConsumerCall>>();
+  ConfigurableResponseConsumerFactory factory(
+      "test.reroute_consumer", calls,
+      Envoy::RateLimit::ResponseConsumerResult{Envoy::RateLimit::ResponseDecision::Allow,
+                                               /*clear_route_cache=*/true});
+  Registry::InjectFactory<Envoy::RateLimit::ResponseConsumerFactory> reg(factory);
+
+  setUpTest(R"EOF(
+domain: filter-domain
+request_quota_mode: CHECK
+stream_done_quota_mode: CONSUME
+response_consumer:
+  name: test.reroute_consumer
+  typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+)EOF");
+
+  envoy::extensions::filters::http::ratelimit::v3::RateLimitPerRoute old_proto;
+  TestUtility::loadFromYaml(R"EOF(
+domain: old-domain
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: old-req
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_value: old-done
+)EOF",
+                            old_proto);
+  absl::Status status = absl::OkStatus();
+  FilterConfigPerRoute old_per_route(factory_context_, old_proto, status);
+  ASSERT_TRUE(status.ok());
+
+  envoy::extensions::filters::http::ratelimit::v3::RateLimitPerRoute new_proto;
+  TestUtility::loadFromYaml(R"EOF(
+domain: new-domain
+rate_limits:
+- actions:
+  - generic_key:
+      descriptor_value: new-req
+- apply_on_stream_done: true
+  actions:
+  - generic_key:
+      descriptor_value: new-done
+)EOF",
+                            new_proto);
+  FilterConfigPerRoute new_per_route(factory_context_, new_proto, status);
+  ASSERT_TRUE(status.ok());
+
+  const Router::RouteSpecificFilterConfig* active_per_route = &old_per_route;
+  ON_CALL(filter_callbacks_, perFilterConfigs())
+      .WillByDefault(testing::Invoke(
+          [&]() -> Router::RouteSpecificFilterConfigs { return {active_per_route}; }));
+
+  EXPECT_CALL(*client_, limit(_, "old-domain",
+                              testing::ContainerEq(std::vector<RateLimit::Descriptor>{
+                                  {{{"generic_key", "old-req"}}}}),
+                              _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CHECK))
+      .WillOnce(WithArgs<0>(
+          [this](Filters::Common::RateLimit::RequestCallbacks& cb) { request_callbacks_ = &cb; }));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  // Consumer returns Allow + clear_route_cache; simulate router picking the new route.
+  EXPECT_CALL(filter_callbacks_.downstream_callbacks_, clearRouteCache())
+      .WillOnce(testing::Invoke([&]() { active_per_route = &new_per_route; }));
+  EXPECT_CALL(filter_callbacks_, continueDecoding());
+  request_callbacks_->complete(Filters::Common::RateLimit::LimitStatus::OverLimit, nullptr, nullptr,
+                               nullptr, "", nullptr);
+
+  // onDestroy refreshes route context and sends CONSUME to new-domain with new-done.
+  EXPECT_CALL(*client_, limit(_, "new-domain",
+                              testing::ContainerEq(std::vector<RateLimit::Descriptor>{
+                                  {{{"generic_key", "new-done"}}}}),
+                              _, _, 0, envoy::service::ratelimit::v3::QuotaMode::CONSUME))
+      .WillOnce(WithArgs<0>([](Filters::Common::RateLimit::RequestCallbacks& cb) {
+        cb.complete(Filters::Common::RateLimit::LimitStatus::OK, nullptr, nullptr, nullptr, "",
+                    nullptr);
+      }));
+  EXPECT_CALL(*client_, detach());
+  filter_->onDestroy();
 }
 
 } // namespace

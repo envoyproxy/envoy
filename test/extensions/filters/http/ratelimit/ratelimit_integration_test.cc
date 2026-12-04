@@ -7,6 +7,7 @@
 #include "envoy/extensions/filters/http/ratelimit/v3/rate_limit.pb.h"
 #include "envoy/extensions/filters/http/ratelimit/v3/rate_limit.pb.validate.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+#include "envoy/ratelimit/ratelimit.h"
 #include "envoy/service/ratelimit/v3/rls.pb.h"
 
 #include "source/common/buffer/zero_copy_input_stream_impl.h"
@@ -19,6 +20,7 @@
 #include "test/extensions/filters/common/ratelimit/utils.h"
 #include "test/integration/autonomous_upstream.h"
 #include "test/integration/http_integration.h"
+#include "test/test_common/registry.h"
 
 #include "gtest/gtest.h"
 
@@ -147,10 +149,15 @@ public:
       envoy::service::ratelimit::v3::RateLimitResponse::Code code,
       const Extensions::Filters::Common::RateLimit::DescriptorStatusList& descriptor_statuses,
       const Http::ResponseHeaderMap& response_headers_to_add,
-      const Http::RequestHeaderMap& request_headers_to_add, int request_id) {
+      const Http::RequestHeaderMap& request_headers_to_add, int request_id,
+      envoy::service::ratelimit::v3::QuotaMode quota_mode =
+          envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
     ratelimit_requests_[request_id]->startGrpcStream();
     envoy::service::ratelimit::v3::RateLimitResponse response_msg;
     response_msg.set_overall_code(code);
+    if (quota_mode != envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
+      response_msg.set_quota_mode(quota_mode);
+    }
     *response_msg.mutable_statuses() = {descriptor_statuses.begin(), descriptor_statuses.end()};
 
     response_headers_to_add.iterate(
@@ -933,6 +940,330 @@ TEST_P(RatelimitIntegrationTest, ResponseHeaderHitsAddendMissingOnStreamDone) {
     PANIC("reached unexpected code");
   }
   EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+}
+
+TEST_P(RatelimitIntegrationTest, TwoStepCheckAndConsumeQuotaModes) {
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    request_quota_mode: CHECK
+    stream_done_quota_mode: CONSUME
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+    - actions:
+      - generic_key:
+          descriptor_value: on-stream-done
+      hits_addend:
+        format: "%RESP(x-actual-cost)%"
+      apply_on_stream_done: true
+  )EOF";
+
+  initialize();
+
+  autonomous_upstream_ = true;
+  reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())
+      ->setResponseHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+          Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-actual-cost", "7"}}));
+
+  initiateClientConnection();
+
+  // Request-path CHECK call.
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-request");
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0,
+                        envoy::service::ratelimit::v3::QuotaMode::CHECK);
+
+  FakeStreamPtr first_stream = std::move(ratelimit_requests_[0]);
+
+  // Stream-done CONSUME call with hits_addend from response header.
+  expected_request_msg.mutable_descriptors()->Clear();
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CONSUME);
+  auto* descriptor = expected_request_msg.add_descriptors();
+  entry = descriptor->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-stream-done");
+  descriptor->mutable_hits_addend()->set_value(7);
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0,
+                        envoy::service::ratelimit::v3::QuotaMode::CONSUME);
+
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.error"));
+}
+
+TEST_P(RatelimitIntegrationTest, QuotaModeMismatchFailsClosed) {
+  failure_mode_deny_ = true;
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    request_quota_mode: CHECK
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+  )EOF";
+
+  initialize();
+  initiateClientConnection();
+
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-request");
+  waitForRatelimitRequest(expected_request_msg);
+
+  // Older RLS server leaves quota_mode unset (DEFAULT != CHECK) -> treated as server error -> 500.
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+
+  waitForFailedUpstreamResponse(500, 0);
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.error")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.ok"));
+}
+
+TEST_P(RatelimitIntegrationTest, QuotaModeMismatchFailsOpen) {
+  failure_mode_deny_ = false;
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    request_quota_mode: CHECK
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+  )EOF";
+
+  initialize();
+  autonomous_upstream_ = true;
+  initiateClientConnection();
+
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-request");
+  waitForRatelimitRequest(expected_request_msg);
+
+  // Older RLS server leaves quota_mode unset (DEFAULT != CHECK) -> error, fail-open -> 200.
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0);
+
+  waitForSuccessfulUpstreamResponse(0);
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.error")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.failure_mode_allowed")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.ok"));
+}
+
+TEST_P(RatelimitIntegrationTest, StreamDoneConsumeSkippedAfter429) {
+  base_filter_config_ = R"EOF(
+    domain: some_domain
+    timeout: 0.5s
+    request_quota_mode: CHECK
+    stream_done_quota_mode: CONSUME
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: on-request
+    - actions:
+      - generic_key:
+          descriptor_value: on-stream-done
+      apply_on_stream_done: true
+  )EOF";
+
+  initialize();
+  initiateClientConnection();
+
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("some_domain");
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("on-request");
+  waitForRatelimitRequest(expected_request_msg);
+
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0,
+                        envoy::service::ratelimit::v3::QuotaMode::CHECK);
+
+  waitForFailedUpstreamResponse(429, 0);
+  cleanup();
+
+  // Only the request-path CHECK RPC was sent; stream-done CONSUME was skipped after the local 429.
+  switch (clientType()) {
+  case Grpc::ClientType::EnvoyGrpc:
+    EXPECT_EQ(1, test_server_->counter("cluster.ratelimit_cluster.upstream_rq_total")->value());
+    break;
+  case Grpc::ClientType::GoogleGrpc:
+    EXPECT_EQ(1, test_server_->counter("grpc.ratelimit_cluster.streams_total")->value());
+    break;
+  default:
+    PANIC("reached unexpected code");
+  }
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.over_limit")->value());
+}
+
+namespace {
+
+class ReroutingAllowConsumer : public RateLimit::ResponseConsumer {
+public:
+  RateLimit::ResponseConsumerResult consume(RateLimit::OverallStatus overall_status,
+                                            absl::Span<const RateLimit::Descriptor>,
+                                            absl::Span<const RateLimit::DescriptorStatus>,
+                                            Http::RequestHeaderMap& request_headers,
+                                            StreamInfo::StreamInfo&) const override {
+    if (overall_status == RateLimit::OverallStatus::OverLimit) {
+      request_headers.setCopy(Http::LowerCaseString("x-reroute"), "fallback");
+      return {RateLimit::ResponseDecision::Allow, /*clear_route_cache=*/true};
+    }
+    return {RateLimit::ResponseDecision::Default, false};
+  }
+};
+
+class ReroutingAllowConsumerFactory : public RateLimit::ResponseConsumerFactory {
+public:
+  std::string name() const override { return "test.integration_reroute_consumer"; }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  absl::StatusOr<RateLimit::ResponseConsumerPtr>
+  createResponseConsumerFromProto(const Protobuf::Message&,
+                                  Server::Configuration::CommonFactoryContext&) override {
+    return std::make_unique<ReroutingAllowConsumer>();
+  }
+};
+
+} // namespace
+
+TEST_P(RatelimitIntegrationTest, ResponseConsumerAllowReroutesAndConsumesOnSelectedRoute) {
+  ReroutingAllowConsumerFactory consumer_factory;
+  Registry::InjectFactory<RateLimit::ResponseConsumerFactory> reg(consumer_factory);
+
+  base_filter_config_ = R"EOF(
+    domain: filter_domain
+    timeout: 0.5s
+    request_quota_mode: CHECK
+    stream_done_quota_mode: CONSUME
+    response_consumer:
+      name: test.integration_reroute_consumer
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+    rate_limits:
+    - actions:
+      - generic_key:
+          descriptor_value: filter-fallback
+  )EOF";
+
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* vhost = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+        ASSERT_EQ(vhost->routes_size(), 1);
+
+        // Configure per-route rate limits on the initial default route (primary).
+        envoy::extensions::filters::http::ratelimit::v3::RateLimitPerRoute primary_cfg;
+        TestUtility::loadFromYaml(R"EOF(
+          domain: primary_domain
+          rate_limits:
+          - actions:
+            - generic_key:
+                descriptor_value: primary-req
+          - actions:
+            - generic_key:
+                descriptor_value: primary-done
+            apply_on_stream_done: true
+        )EOF",
+                                  primary_cfg);
+        ASSERT_TRUE((*vhost->mutable_routes(0)
+                          ->mutable_typed_per_filter_config())["envoy.filters.http.ratelimit"]
+                        .PackFrom(primary_cfg));
+
+        // Insert a higher-priority route matched only after consumer sets x-reroute: fallback.
+        envoy::config::route::v3::Route fallback_route = vhost->routes(0);
+        fallback_route.mutable_typed_per_filter_config()->clear();
+        auto* header_matcher = fallback_route.mutable_match()->add_headers();
+        header_matcher->set_name("x-reroute");
+        header_matcher->mutable_string_match()->set_exact("fallback");
+
+        envoy::extensions::filters::http::ratelimit::v3::RateLimitPerRoute fallback_cfg;
+        TestUtility::loadFromYaml(R"EOF(
+          domain: fallback_domain
+          rate_limits:
+          - actions:
+            - generic_key:
+                descriptor_value: fallback-done
+            apply_on_stream_done: true
+        )EOF",
+                                  fallback_cfg);
+        ASSERT_TRUE(
+            (*fallback_route.mutable_typed_per_filter_config())["envoy.filters.http.ratelimit"]
+                .PackFrom(fallback_cfg));
+
+        // Move fallback route ahead of the catch-all primary route.
+        envoy::config::route::v3::Route primary_route = vhost->routes(0);
+        vhost->clear_routes();
+        *vhost->add_routes() = fallback_route;
+        *vhost->add_routes() = primary_route;
+      });
+
+  initialize();
+  autonomous_upstream_ = true;
+  initiateClientConnection();
+
+  // 1) Request-path CHECK uses primary_domain / primary-req; RLS responds OVER_LIMIT.
+  envoy::service::ratelimit::v3::RateLimitRequest expected_request_msg;
+  expected_request_msg.set_domain("primary_domain");
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CHECK);
+  auto* entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("primary-req");
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT, {},
+                        Http::TestResponseHeaderMapImpl{{"x-rls-overlimit", "1"}},
+                        Http::TestRequestHeaderMapImpl{}, 0,
+                        envoy::service::ratelimit::v3::QuotaMode::CHECK);
+
+  FakeStreamPtr first_stream = std::move(ratelimit_requests_[0]);
+
+  // 2) Consumer overrides OverLimit -> Allow + sets x-reroute: fallback + clears route cache.
+  // Stream-done CONSUME uses the re-selected fallback_domain / fallback-done!
+  expected_request_msg.set_domain("fallback_domain");
+  expected_request_msg.set_quota_mode(envoy::service::ratelimit::v3::QuotaMode::CONSUME);
+  expected_request_msg.mutable_descriptors()->Clear();
+  entry = expected_request_msg.add_descriptors()->add_entries();
+  entry->set_key("generic_key");
+  entry->set_value("fallback-done");
+  waitForRatelimitRequest(expected_request_msg);
+  sendRateLimitResponse(envoy::service::ratelimit::v3::RateLimitResponse::OK, {},
+                        Http::TestResponseHeaderMapImpl{}, Http::TestRequestHeaderMapImpl{}, 0,
+                        envoy::service::ratelimit::v3::QuotaMode::CONSUME);
+
+  waitForSuccessfulUpstreamResponse(0);
+  EXPECT_TRUE(responses_[0]->headers().get(Http::LowerCaseString("x-envoy-ratelimited")).empty());
+  EXPECT_TRUE(responses_[0]->headers().get(Http::LowerCaseString("x-rls-overlimit")).empty());
+  cleanup();
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.ok")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.ratelimit.over_limit_overridden")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("cluster.cluster_0.ratelimit.over_limit"));
 }
 
 } // namespace

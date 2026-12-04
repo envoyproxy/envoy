@@ -7,12 +7,15 @@
 #include "envoy/extensions/common/ratelimit/v3/ratelimit.pb.h"
 #include "envoy/http/codes.h"
 #include "envoy/stream_info/stream_info.h"
+#include "envoy/type/v3/ratelimit_unit.pb.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/fmt.h"
+#include "source/common/config/utility.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/header_utility.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/stream_info/uint32_accessor_impl.h"
 #include "source/extensions/filters/http/ratelimit/ratelimit_headers.h"
@@ -24,6 +27,94 @@ namespace RateLimitFilter {
 
 namespace {
 constexpr absl::string_view HitsAddendFilterStateKey = "envoy.ratelimit.hits_addend";
+
+envoy::service::ratelimit::v3::QuotaMode toRequestQuotaMode(
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit::RequestQuotaMode mode) {
+  using RequestQuotaMode =
+      envoy::extensions::filters::http::ratelimit::v3::RateLimit::RequestQuotaMode;
+  switch (mode) {
+  case RequestQuotaMode::RateLimit_RequestQuotaMode_CHECK_AND_CONSUME:
+    return envoy::service::ratelimit::v3::QuotaMode::CHECK_AND_CONSUME;
+  case RequestQuotaMode::RateLimit_RequestQuotaMode_CHECK:
+    return envoy::service::ratelimit::v3::QuotaMode::CHECK;
+  case RequestQuotaMode::RateLimit_RequestQuotaMode_REQUEST_QUOTA_MODE_DEFAULT:
+  default:
+    return envoy::service::ratelimit::v3::QuotaMode::DEFAULT;
+  }
+}
+
+envoy::service::ratelimit::v3::QuotaMode toStreamDoneQuotaMode(
+    envoy::extensions::filters::http::ratelimit::v3::RateLimit::StreamDoneQuotaMode mode) {
+  using StreamDoneQuotaMode =
+      envoy::extensions::filters::http::ratelimit::v3::RateLimit::StreamDoneQuotaMode;
+  switch (mode) {
+  case StreamDoneQuotaMode::RateLimit_StreamDoneQuotaMode_CONSUME:
+    return envoy::service::ratelimit::v3::QuotaMode::CONSUME;
+  case StreamDoneQuotaMode::RateLimit_StreamDoneQuotaMode_STREAM_DONE_QUOTA_MODE_DEFAULT:
+  default:
+    return envoy::service::ratelimit::v3::QuotaMode::DEFAULT;
+  }
+}
+
+envoy::type::v3::RateLimitUnit
+convertRateLimitUnit(envoy::service::ratelimit::v3::RateLimitResponse::RateLimit::Unit unit) {
+  using ResponseUnit = envoy::service::ratelimit::v3::RateLimitResponse::RateLimit;
+  switch (unit) {
+  case ResponseUnit::SECOND:
+    return envoy::type::v3::RateLimitUnit::SECOND;
+  case ResponseUnit::MINUTE:
+    return envoy::type::v3::RateLimitUnit::MINUTE;
+  case ResponseUnit::HOUR:
+    return envoy::type::v3::RateLimitUnit::HOUR;
+  case ResponseUnit::DAY:
+    return envoy::type::v3::RateLimitUnit::DAY;
+  case ResponseUnit::WEEK:
+    return envoy::type::v3::RateLimitUnit::WEEK;
+  case ResponseUnit::MONTH:
+    return envoy::type::v3::RateLimitUnit::MONTH;
+  case ResponseUnit::YEAR:
+    return envoy::type::v3::RateLimitUnit::YEAR;
+  case ResponseUnit::UNKNOWN:
+  default:
+    return envoy::type::v3::RateLimitUnit::UNKNOWN;
+  }
+}
+
+Envoy::RateLimit::DescriptorStatus convertDescriptorStatus(
+    const envoy::service::ratelimit::v3::RateLimitResponse::DescriptorStatus& proto_status) {
+  Envoy::RateLimit::DescriptorStatus result;
+  switch (proto_status.code()) {
+  case envoy::service::ratelimit::v3::RateLimitResponse::OK:
+    result.code = Envoy::RateLimit::DescriptorStatus::Code::Ok;
+    break;
+  case envoy::service::ratelimit::v3::RateLimitResponse::OVER_LIMIT:
+    result.code = Envoy::RateLimit::DescriptorStatus::Code::OverLimit;
+    break;
+  case envoy::service::ratelimit::v3::RateLimitResponse::UNKNOWN:
+  default:
+    result.code = Envoy::RateLimit::DescriptorStatus::Code::Unknown;
+    break;
+  }
+  result.shadow_over_limit = proto_status.shadow_over_limit();
+  if (proto_status.has_current_limit()) {
+    const auto& limit = proto_status.current_limit();
+    Envoy::RateLimit::RateLimitOverride override_limit;
+    override_limit.requests_per_unit_ = limit.requests_per_unit();
+    override_limit.unit_ = convertRateLimitUnit(limit.unit());
+    override_limit.unit_multiplier_ =
+        limit.has_unit_multiplier() ? std::max<uint32_t>(limit.unit_multiplier().value(), 1U) : 1;
+    result.current_limit = override_limit;
+    result.limit_remaining = proto_status.limit_remaining();
+  }
+  if (proto_status.has_duration_until_reset()) {
+    const auto ms_or =
+        DurationUtil::durationToMillisecondsNoThrow(proto_status.duration_until_reset());
+    if (ms_or.ok()) {
+      result.duration_until_reset = std::chrono::milliseconds(ms_or.value());
+    }
+  }
+  return result;
+}
 
 class HitsAddendObjectFactory : public StreamInfo::FilterState::ObjectFactory {
 public:
@@ -50,6 +141,93 @@ struct RcDetailsValues {
 };
 using RcDetails = ConstSingleton<RcDetailsValues>;
 
+FilterConfig::FilterConfig(const envoy::extensions::filters::http::ratelimit::v3::RateLimit& config,
+                           const LocalInfo::LocalInfo& local_info, Stats::Scope& scope,
+                           Runtime::Loader& runtime,
+                           Server::Configuration::ServerFactoryContext& context,
+                           absl::Status& creation_status)
+    : domain_(config.domain()), stage_(static_cast<uint64_t>(config.stage())),
+      request_type_(config.request_type().empty() ? stringToType("both")
+                                                  : stringToType(config.request_type())),
+      local_info_(local_info), scope_(scope), runtime_(runtime),
+      failure_mode_deny_(config.failure_mode_deny()),
+      enable_x_ratelimit_headers_(
+          config.enable_x_ratelimit_headers() ==
+          envoy::extensions::filters::http::ratelimit::v3::RateLimit::DRAFT_VERSION_03),
+      rate_limited_status_(toErrorCode(config.rate_limited_status().code())),
+      enable_retry_after_header_(config.enable_retry_after_header() &&
+                                 rate_limited_status_ == Http::Code::TooManyRequests),
+      disable_x_envoy_ratelimited_header_(config.disable_x_envoy_ratelimited_header()),
+      rate_limited_grpc_status_(
+          config.rate_limited_as_resource_exhausted()
+              ? std::make_optional(Grpc::Status::WellKnownGrpcStatus::ResourceExhausted)
+              : std::nullopt),
+      http_context_(context.httpContext()), stat_names_(scope.symbolTable(), config.stat_prefix()),
+      status_on_error_(toRatelimitServerErrorCode(config.status_on_error().code())),
+      filter_enabled_(
+          config.has_filter_enabled()
+              ? std::optional<Envoy::Runtime::FractionalPercent>(
+                    Envoy::Runtime::FractionalPercent(config.filter_enabled(), runtime_))
+              : std::nullopt),
+      filter_enforced_(
+          config.has_filter_enforced()
+              ? std::optional<Envoy::Runtime::FractionalPercent>(
+                    Envoy::Runtime::FractionalPercent(config.filter_enforced(), runtime_))
+              : std::nullopt),
+      failure_mode_deny_percent_(
+          config.has_failure_mode_deny_percent()
+              ? std::optional<Envoy::Runtime::FractionalPercent>(
+                    Envoy::Runtime::FractionalPercent(config.failure_mode_deny_percent(), runtime_))
+              : std::nullopt),
+      metadata_namespace_(config.metadata_namespace().empty() ? "envoy.filters.http.ratelimit"
+                                                              : config.metadata_namespace()),
+      rate_limits_override_option_(config.rate_limits_override_option()),
+      request_quota_mode_(toRequestQuotaMode(config.request_quota_mode())),
+      stream_done_quota_mode_(toStreamDoneQuotaMode(config.stream_done_quota_mode())) {
+  absl::StatusOr<Router::HeaderParserPtr> response_headers_parser_or_ =
+      Envoy::Router::HeaderParser::configure(config.response_headers_to_add());
+  SET_AND_RETURN_IF_NOT_OK(response_headers_parser_or_.status(), creation_status);
+  response_headers_parser_ = std::move(response_headers_parser_or_.value());
+  rate_limit_config_ = std::make_unique<Filters::Common::RateLimit::RateLimitConfig>(
+      config.rate_limits(), context, creation_status, /*no_limit=*/false);
+  if (!creation_status.ok()) {
+    return;
+  }
+
+  if (config.has_response_consumer()) {
+    // Restrict response_consumer to request_quota_mode: CHECK:
+    // 1) In DEFAULT/CHECK_AND_CONSUME mode, RLS deducts quota for every eligible descriptor on
+    //    the request path, draining unused fallback candidates in fan-out setups (and
+    //    double-charging the winning target when paired with apply_on_stream_done).
+    // 2) If a consumer turns an OK response into Reject, CHECK_AND_CONSUME has already deducted
+    //    quota for a request that Envoy rejects locally without refunding it.
+    if (request_quota_mode_ != envoy::service::ratelimit::v3::QuotaMode::CHECK) {
+      creation_status =
+          absl::InvalidArgumentError("response_consumer requires request_quota_mode to be CHECK");
+      return;
+    }
+    auto* factory = Config::Utility::getFactory<Envoy::RateLimit::ResponseConsumerFactory>(
+        config.response_consumer());
+    if (factory == nullptr) {
+      creation_status = absl::InvalidArgumentError(fmt::format(
+          "Didn't find a registered response consumer factory for name: '{}', "
+          "type_url: '{}'",
+          config.response_consumer().name(), config.response_consumer().typed_config().type_url()));
+      return;
+    }
+    ProtobufTypes::MessagePtr message = factory->createEmptyConfigProto();
+    RELEASE_ASSERT(message != nullptr, "");
+    RELEASE_ASSERT(message->GetTypeName() != "google.protobuf.Empty", "");
+    SET_AND_RETURN_IF_NOT_OK(
+        Config::Utility::translateOpaqueConfig(config.response_consumer().typed_config(),
+                                               context.messageValidationVisitor(), *message),
+        creation_status);
+    auto consumer_or = factory->createResponseConsumerFromProto(*message, context);
+    SET_AND_RETURN_IF_NOT_OK(consumer_or.status(), creation_status);
+    response_consumer_ = std::move(consumer_or.value());
+  }
+}
+
 void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   const bool is_internal_request = Http::HeaderUtility::isEnvoyInternalRequest(headers);
   if ((is_internal_request && config_->requestType() == FilterRequestType::External) ||
@@ -65,8 +243,13 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   if (!descriptors_.empty()) {
     state_ = State::Calling;
     initiating_call_ = true;
-    client_->limit(*this, getDomain(), descriptors_, callbacks_->activeSpan(),
-                   callbacks_->streamInfo(), getHitAddend());
+    if (config_->requestQuotaMode() == envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
+      client_->limit(*this, getDomain(), descriptors_, callbacks_->activeSpan(),
+                     callbacks_->streamInfo(), getHitAddend());
+    } else {
+      client_->limit(*this, getDomain(), descriptors_, callbacks_->activeSpan(),
+                     callbacks_->streamInfo(), getHitAddend(), config_->requestQuotaMode());
+    }
     initiating_call_ = false;
   }
 }
@@ -75,9 +258,12 @@ void Filter::populateRateLimitDescriptors(std::vector<Envoy::RateLimit::Descript
                                           const Http::RequestHeaderMap& headers,
                                           const Http::ResponseHeaderMap* response_headers,
                                           bool on_stream_done) {
-  if (!on_stream_done) {
+  const bool refresh_route_context = !on_stream_done || route_cache_cleared_;
+  if (refresh_route_context) {
     // To use the exact same context for both request and on_stream_done rate limiting descriptors,
-    // we save the route and per-route configuration here and use them later.
+    // we save the route and per-route configuration here and use them later. If a
+    // response_consumer cleared the route cache, refresh on stream-done so the selected route is
+    // charged instead of the original route.
     route_ = callbacks_->routeSharedPtr();
     cluster_ = callbacks_->clusterInfoSharedPtr();
   }
@@ -88,7 +274,7 @@ void Filter::populateRateLimitDescriptors(std::vector<Envoy::RateLimit::Descript
   if (!route_entry) {
     return;
   }
-  if (!on_stream_done) {
+  if (refresh_route_context) {
     initializeRouteConfigs();
     initializeVirtualHostRateLimitOption(route_entry);
   }
@@ -210,6 +396,11 @@ void Filter::onDestroy() {
     state_ = State::Complete;
     client_->cancel();
   } else if (client_ != nullptr && request_headers_ != nullptr) {
+    // Skip unconditional CONSUME when this filter itself rejected the request locally.
+    if (state_ == State::Responded &&
+        config_->streamDoneQuotaMode() == envoy::service::ratelimit::v3::QuotaMode::CONSUME) {
+      return;
+    }
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
     populateRateLimitDescriptors(descriptors, *request_headers_, response_headers_, true);
     if (!descriptors.empty()) {
@@ -221,10 +412,16 @@ void Filter::onDestroy() {
       // Since this filter is being destroyed, we need to keep the client alive until the request
       // is complete by leaking the client with OnStreamDoneCallBack.
       std::shared_ptr<OnStreamDoneCallBack> callback =
-          std::make_shared<OnStreamDoneCallBack>(shared_client);
+          std::make_shared<OnStreamDoneCallBack>(shared_client, cluster_, config_);
       callback->keepAlive();
-      callback->client().limit(*callback, getDomain(), descriptors, Tracing::NullSpan::instance(),
-                               callbacks_->streamInfo(), getHitAddend());
+      if (config_->streamDoneQuotaMode() == envoy::service::ratelimit::v3::QuotaMode::DEFAULT) {
+        callback->client().limit(*callback, getDomain(), descriptors, Tracing::NullSpan::instance(),
+                                 callbacks_->streamInfo(), getHitAddend());
+      } else {
+        callback->client().limit(*callback, getDomain(), descriptors, Tracing::NullSpan::instance(),
+                                 callbacks_->streamInfo(), getHitAddend(),
+                                 config_->streamDoneQuotaMode());
+      }
       // If the limit() call fails directly then the detach() will be no-op.
       shared_client->detach();
     }
@@ -245,6 +442,81 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
 
   if (dynamic_metadata != nullptr && !dynamic_metadata->fields().empty()) {
     callbacks_->streamInfo().setDynamicMetadata(config_->metadataNamespace(), *dynamic_metadata);
+  }
+
+  // Sample filter_enforced at most once per request so consumer gating and 429 enforcement always
+  // see the same decision when filter_enforced is fractional.
+  std::optional<bool> enforced_decision;
+  auto is_enforced = [&]() {
+    if (!enforced_decision.has_value()) {
+      enforced_decision = config_->enforced();
+    }
+    return *enforced_decision;
+  };
+
+  bool clear_route_cache = false;
+  bool skip_x_ratelimit_headers = false;
+  const Envoy::RateLimit::ResponseConsumer* response_consumer = config_->responseConsumer();
+  if (response_consumer != nullptr && request_headers_ != nullptr && !descriptors_.empty() &&
+      is_enforced()) {
+    // Apply backend request headers before invoking the consumer (matching the ResponseConsumer
+    // contract).
+    appendRequestHeaders(req_headers_to_add);
+
+    Envoy::RateLimit::OverallStatus overall_status = Envoy::RateLimit::OverallStatus::Ok;
+    if (status == Filters::Common::RateLimit::LimitStatus::OverLimit) {
+      overall_status = Envoy::RateLimit::OverallStatus::OverLimit;
+    } else if (status == Filters::Common::RateLimit::LimitStatus::Error) {
+      overall_status = Envoy::RateLimit::OverallStatus::Error;
+    }
+
+    absl::InlinedVector<Envoy::RateLimit::DescriptorStatus, 8> converted_statuses;
+    if (status != Filters::Common::RateLimit::LimitStatus::Error &&
+        descriptor_statuses != nullptr) {
+      if (descriptor_statuses->size() == descriptors_.size()) {
+        converted_statuses.reserve(descriptor_statuses->size());
+        for (const auto& proto_status : *descriptor_statuses) {
+          converted_statuses.push_back(convertDescriptorStatus(proto_status));
+        }
+      } else {
+        ENVOY_LOG(debug,
+                  "rate limit response descriptor status count ({}) does not match descriptor "
+                  "count ({}); passing empty statuses to response_consumer",
+                  descriptor_statuses->size(), descriptors_.size());
+      }
+    }
+
+    const Envoy::RateLimit::ResponseConsumerResult consumer_result =
+        response_consumer->consume(overall_status, descriptors_, converted_statuses,
+                                   *request_headers_, callbacks_->streamInfo());
+    clear_route_cache = consumer_result.clear_route_cache;
+
+    // On Error, always record error and obey failure_mode_deny / failure_mode_deny_percent so a
+    // consumer cannot hide an RLS outage or bypass quota_mode echo validation.
+    if (status != Filters::Common::RateLimit::LimitStatus::Error) {
+      switch (consumer_result.decision) {
+      case Envoy::RateLimit::ResponseDecision::Default:
+        break;
+      case Envoy::RateLimit::ResponseDecision::Allow:
+        if (status == Filters::Common::RateLimit::LimitStatus::OverLimit) {
+          cluster_->statsScope().counterFromStatName(stat_names.over_limit_overridden_).inc();
+          // Suppress X-RateLimit-* headers (which reflect the minimum remaining candidate, e.g. 0
+          // from a skipped target) and any RLS over-limit response headers.
+          skip_x_ratelimit_headers = true;
+          response_headers_to_add_.reset();
+          status = Filters::Common::RateLimit::LimitStatus::OK;
+        }
+        break;
+      case Envoy::RateLimit::ResponseDecision::Reject:
+        if (status == Filters::Common::RateLimit::LimitStatus::OK) {
+          // Raw evaluation was under limit, so no descriptor is exhausted to report in
+          // X-RateLimit-* headers.
+          skip_x_ratelimit_headers = true;
+        }
+        status = Filters::Common::RateLimit::LimitStatus::OverLimit;
+        break;
+      }
+    }
   }
 
   if (descriptor_statuses != nullptr &&
@@ -286,7 +558,8 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
     break;
   }
 
-  if (descriptor_statuses != nullptr && !descriptor_statuses->empty()) {
+  if (!skip_x_ratelimit_headers && descriptor_statuses != nullptr &&
+      !descriptor_statuses->empty()) {
     if (response_headers_to_add_ == nullptr) {
       response_headers_to_add_ = Http::ResponseHeaderMapImpl::create();
     }
@@ -294,7 +567,7 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
                                            *descriptor_statuses, *response_headers_to_add_);
   }
 
-  if (status == Filters::Common::RateLimit::LimitStatus::OverLimit && config_->enforced()) {
+  if (status == Filters::Common::RateLimit::LimitStatus::OverLimit && is_enforced()) {
     if (descriptor_statuses != nullptr && !descriptor_statuses->empty()) {
       if (response_headers_to_add_ == nullptr) {
         response_headers_to_add_ = Http::ResponseHeaderMapImpl::create();
@@ -316,6 +589,12 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
   } else if (status == Filters::Common::RateLimit::LimitStatus::Error) {
     if (config_->failureModeAllow()) {
       cluster_->statsScope().counterFromStatName(stat_names.failure_mode_allowed_).inc();
+      if (clear_route_cache) {
+        if (auto downstream_cb = callbacks_->downstreamCallbacks(); downstream_cb.has_value()) {
+          downstream_cb->clearRouteCache();
+          route_cache_cleared_ = true;
+        }
+      }
       if (!initiating_call_) {
         appendRequestHeaders(req_headers_to_add);
         callbacks_->continueDecoding();
@@ -326,9 +605,17 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
       callbacks_->sendLocalReply(config_->statusOnError(), response_body, nullptr, std::nullopt,
                                  RcDetails::get().RateLimitError);
     }
-  } else if (!initiating_call_) {
-    appendRequestHeaders(req_headers_to_add);
-    callbacks_->continueDecoding();
+  } else {
+    if (clear_route_cache) {
+      if (auto downstream_cb = callbacks_->downstreamCallbacks(); downstream_cb.has_value()) {
+        downstream_cb->clearRouteCache();
+        route_cache_cleared_ = true;
+      }
+    }
+    if (!initiating_call_) {
+      appendRequestHeaders(req_headers_to_add);
+      callbacks_->continueDecoding();
+    }
   }
 }
 
@@ -424,11 +711,14 @@ std::string Filter::getDomain() {
   return config_->domain();
 }
 
-void OnStreamDoneCallBack::complete(Filters::Common::RateLimit::LimitStatus,
+void OnStreamDoneCallBack::complete(Filters::Common::RateLimit::LimitStatus status,
                                     Filters::Common::RateLimit::DescriptorStatusListPtr&&,
                                     Http::ResponseHeaderMapPtr&&, Http::RequestHeaderMapPtr&&,
                                     const std::string&,
                                     Filters::Common::RateLimit::DynamicMetadataPtr&&) {
+  if (status == Filters::Common::RateLimit::LimitStatus::Error && cluster_ != nullptr) {
+    cluster_->statsScope().counterFromStatName(config_->statNames().stream_done_error_).inc();
+  }
   self_.reset();
 }
 
