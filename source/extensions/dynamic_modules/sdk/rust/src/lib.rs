@@ -30,6 +30,7 @@ pub mod health_checker;
 pub mod http;
 pub mod listener;
 pub mod load_balancer;
+pub mod local_address_selector;
 pub mod matcher;
 pub mod matcher_data_input;
 pub mod memory;
@@ -637,8 +638,53 @@ pub static NEW_HTTP_FILTER_CONFIG_FUNCTION: OnceLock<
 /// filter configuration to be rejected.
 /// This config can be later retried by the filter via
 /// [`EnvoyHttpFilter::get_most_specific_route_config`] method.
+///
+/// Envoy shares the one object across every worker thread, so it must be `Send + Sync`. Envoy drops
+/// its own reference on the main thread, but a clone that a filter keeps can be the last one and
+/// drop on a worker. State that changes per request, such as a counter, belongs behind a lock or an
+/// atomic.
+///
+/// ```
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::sync::atomic::AtomicU64;
+///
+/// struct PerRouteConfig {
+///   hits: AtomicU64,
+/// }
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction = |_name, _config| {
+///   Some(Box::new(PerRouteConfig {
+///     hits: AtomicU64::new(0),
+///   }))
+/// };
+/// assert!(new_config("name", b"").is_some());
+/// ```
+///
+/// A configuration that is not `Sync`, such as one holding a `Cell`, does not compile, since two
+/// workers would race on it.
+///
+/// ```compile_fail,E0277
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::cell::Cell;
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction =
+///   |_name, _config| Some(Box::new(Cell::new(0u64)));
+/// ```
+///
+/// A configuration that is not `Send`, such as a held lock guard, does not compile either, since
+/// a worker can drop the last clone.
+///
+/// ```compile_fail,E0277
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::sync::Mutex;
+///
+/// static LOCK: Mutex<()> = Mutex::new(());
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction =
+///   |_name, _config| Some(Box::new(LOCK.lock().unwrap()));
+/// ```
 pub type NewHttpFilterPerRouteConfigFunction =
-  fn(name: &str, config: &[u8]) -> Option<Box<dyn Any>>;
+  fn(name: &str, config: &[u8]) -> Option<Box<dyn Any + Send + Sync>>;
 
 /// The global init function for HTTP filter per-route configurations. This is set via the
 /// `declare_init_functions` macro, and is not intended to be set directly.
@@ -935,6 +981,8 @@ macro_rules! declare_network_filter_init_functions {
 /// - `header_formatter:` — [`NewHeaderFormatterConfigFunction`] for HTTP/1 header formatters
 /// - `tls_certificate_selector:` — [`NewTlsCertificateSelectorConfigFunction`] for TLS certificate
 ///   selectors
+/// - `local_address_selector:` — [`NewLocalAddressSelectorConfigFunction`] for upstream local
+///   address selectors
 /// - `resource_monitor:` — [`NewResourceMonitorConfigFunction`] for resource monitors
 /// - `synchronous_feedback_resource_monitor:` —
 ///   [`NewSynchronousFeedbackResourceMonitorConfigFunction`] for resource monitors with synchronous
@@ -1199,6 +1247,13 @@ macro_rules! declare_all_init_functions {
       envoy_proxy_dynamic_modules_rust_sdk::NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION,
       $fn,
       "NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION"
+    );
+  };
+  (@register local_address_selector : $fn:expr) => {
+    envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
+      envoy_proxy_dynamic_modules_rust_sdk::NEW_LOCAL_ADDRESS_SELECTOR_CONFIG_FUNCTION,
+      $fn,
+      "NEW_LOCAL_ADDRESS_SELECTOR_CONFIG_FUNCTION"
     );
   };
   (@register resource_monitor : $fn:expr) => {
@@ -2151,6 +2206,31 @@ pub type NewTlsCertificateSelectorConfigFunction =
 /// Global function for creating TLS certificate selector configurations.
 pub static NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION: OnceLock<
   NewTlsCertificateSelectorConfigFunction,
+> = OnceLock::new();
+
+// =================================================================================================
+// Local Address Selector Dynamic Module
+// =================================================================================================
+
+/// The function signature for creating a new local address selector configuration.
+///
+/// The `name` is the value of `selector_name` from the `dynamic_modules` local address selector
+/// configuration, allowing a single module to dispatch to different implementations. The `config`
+/// is the raw bytes from the `selector_config` field. `cluster_name` is the name of the cluster
+/// that the selector is created for. A selector set in the bootstrap bind config is created for
+/// every cluster without its own bind config, including the xDS clusters, each with its own name.
+/// Envoy calls this once per cluster on the main thread. Returning `None` causes Envoy to reject
+/// the cluster.
+pub type NewLocalAddressSelectorConfigFunction =
+  fn(
+    name: &str,
+    config: &[u8],
+    cluster_name: &str,
+  ) -> Option<Box<dyn local_address_selector::LocalAddressSelectorConfig>>;
+
+/// Global function for creating local address selector configurations.
+pub static NEW_LOCAL_ADDRESS_SELECTOR_CONFIG_FUNCTION: OnceLock<
+  NewLocalAddressSelectorConfigFunction,
 > = OnceLock::new();
 
 // =================================================================================================

@@ -4,6 +4,7 @@
 #include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/ssl_socket.h"
 
@@ -16,6 +17,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
+
+#include "absl/synchronization/notification.h"
 
 using testing::Eq;
 using testing::Ge;
@@ -855,6 +858,49 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterAndAttachToCache) {
   checkSimpleRequestSuccess(512, 512, response.get());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.dns_query_attempt")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
+}
+
+// Verify that a cluster reload that is ready by the time the main thread finishes the event loop
+// pass in which it handled a DNS result still drains the connection pool that a request opened to
+// the new host.
+TEST_P(ProxyFilterIntegrationTest, ReloadClusterReadyInDnsResultPass) {
+  Network::OverrideAddrInfoDnsResolverFactory factory;
+  Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
+  Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
+
+  initializeWithArgs();
+  // Hold the main thread in the event loop pass in which it handles the DNS result. The worker
+  // serves the request meanwhile, through the cluster's host map.
+  // Shared, so that the main thread can still be leaving the wait when the test body returns.
+  auto release_main_thread = std::make_shared<absl::Notification>();
+  Network::TestResolver::setAfterResolveCallback(
+      [release_main_thread]() { release_main_thread->WaitForNotification(); });
+  Cleanup release_on_exit([release_main_thread]() {
+    Network::TestResolver::setAfterResolveCallback(nullptr);
+    if (!release_main_thread->HasBeenNotified()) {
+      release_main_thread->Notify();
+    }
+  });
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
+  Network::TestResolver::unblockResolve();
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // Write the cluster update before the main thread polls for events again.
+  cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
+  cds_helper_.setCds({cluster_});
+  release_main_thread->Notify();
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  // The reload drains the pool of the old cluster's host, which closes the idle connection.
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
 }
 
 // Verify that we expire hosts.
