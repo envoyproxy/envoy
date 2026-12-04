@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package envoy.extensions.filters.network.fault.v3;
+
+import "envoy/type/v3/percent.proto";
+
+import "google/protobuf/struct.proto";
+
+import "xds/annotations/v3/status.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.filters.network.fault.v3";
+option java_outer_classname = "FaultProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/fault/v3;faultv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+option (xds.annotations.v3.file_status).work_in_progress = true;
+
+// [#protodoc-title: Network Fault Injection]
+// Network Fault Injection :ref:`configuration overview <config_network_filters_fault_injection>`.
+// [#extension: envoy.filters.network.fault]
+
+// Describes the connection abort fault configuration.
+message FaultAbort {
+  // The percentage of connections that will be aborted. Defaults to 0% if not specified.
+  type.v3.FractionalPercent percentage = 1;
+
+  // If set to ``true``, connections matching the abort fault will not be closed and the ``FI``
+  // (``FaultInjected``) response flag will not be set. Instead, the ``aborts_dry_run`` stat is
+  // incremented and ``{"dry_run_abort": true}`` is merged into the ``envoy.filters.network.fault``
+  // dynamic metadata namespace. User-configured :ref:`filter_metadata
+  // <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.filter_metadata>` is not
+  // written for dry-run abort matches (any existing keys already stored under
+  // ``envoy.filters.network.fault`` are preserved). Defaults to ``false``.
+  bool dry_run = 2;
+}
+
+// Configuration for the network fault injection filter.
+message NetworkFault {
+  // If specified, the filter will abort incoming connections based on the values in the object.
+  // If not specified, no faults are injected and connections pass through unchanged.
+  FaultAbort abort = 1;
+
+  // The prefix to use when emitting :ref:`statistics
+  // <config_network_filters_fault_injection_stats>`. Statistics are emitted with the prefix
+  // ``fault.<stat_prefix>.``.
+  string stat_prefix = 2 [(validate.rules).string = {min_len: 1}];
+
+  // The runtime key to override the abort percentage. If unset or empty, falls back to
+  // ``fault.network.abort.abort_percent``. Envoy only evaluates this key when :ref:`abort
+  // <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.abort>` is set; if
+  // ``abort`` is unset, this runtime key has no effect.
+  string abort_percent_runtime = 3;
+
+  // When an enforced abort fault is executed and ``filter_metadata`` is non-empty, its fields are
+  // merged into the connection's dynamic metadata under the ``envoy.filters.network.fault``
+  // namespace (preserving unrelated keys and overwriting matching ones). If unset or empty, no
+  // dynamic metadata is written. This metadata is not written for :ref:`dry_run
+  // <envoy_v3_api_field_extensions.filters.network.fault.v3.FaultAbort.dry_run>` abort matches,
+  // which instead merge ``{"dry_run_abort": true}`` into the ``envoy.filters.network.fault``
+  // dynamic metadata namespace (``dry_run_abort`` is reserved for that marker). This data can be
+  // logged as part of Access Logs using the :ref:`command operator
+  // <config_access_log_command_operators>` ``%DYNAMIC_METADATA(envoy.filters.network.fault)%``.
+  google.protobuf.Struct filter_metadata = 4;
+}

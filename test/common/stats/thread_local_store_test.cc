@@ -35,6 +35,7 @@
 #include "gtest/gtest.h"
 
 using testing::_;
+using testing::ElementsAre;
 using testing::HasSubstr;
 using testing::InSequence;
 using testing::NiceMock;
@@ -222,7 +223,7 @@ public:
   }
 
   void expectCallAndAccumulate(Histogram& histogram, uint64_t record_value) {
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), record_value));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), record_value, _));
     histogram.recordValue(record_value);
 
     if (histogram.name() == "h1") {
@@ -307,9 +308,9 @@ TEST_F(StatsThreadLocalStoreTest, NoTls) {
   auto found_text_readout = scope_.findTextReadout(t1.statName());
   ASSERT_TRUE(found_text_readout.has_value());
   EXPECT_EQ(&t1, &found_text_readout.ref());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   store_->deliverHistogramToSinks(h1, 100);
 
   EXPECT_EQ(1UL, store_->counters().size());
@@ -468,9 +469,9 @@ TEST_F(StatsThreadLocalStoreTest, BasicScope) {
   Histogram& h2 = scope1->histogramFromString("h2", Histogram::Unit::Unspecified);
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("scope1.h2", h2.name());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 200, _));
   h2.recordValue(200);
   StatNameManagedStorage h1_name("h1", symbol_table_);
   auto found_histogram = scope_.findHistogram(h1_name.statName());
@@ -551,14 +552,14 @@ TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
 
   // The histogram was created in scope1, which can now be destroyed. But the
   // histogram is kept alive by scope2.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 100, _));
   histogram.recordValue(100);
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ(1, numTlsHistograms());
   scope1.reset();
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ(1, numTlsHistograms());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 200, _));
   histogram.recordValue(200);
   EXPECT_EQ(&histogram, &scope2->histogramFromString("histogram", Histogram::Unit::Unspecified));
   scope2.reset();
@@ -604,7 +605,7 @@ TEST_F(StatsThreadLocalStoreTest, StatsNumLimitsWithEviction) {
     // c1, g1, h1 are used.
     c1.inc();
     g1.set(1);
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
     h1.recordValue(1);
     store_->mergeHistograms([]() -> void {});
 
@@ -791,7 +792,7 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     EXPECT_TRUE(t1.used());
 
     Histogram& h1 = scope->histogramFromString("h1", Histogram::Unit::Unspecified);
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
     h1.recordValue(1);
     store_->mergeHistograms([]() -> void {});
 
@@ -841,7 +842,7 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     scope->textReadoutFromString("t1").set("hello");
     scope1->textReadoutFromString("t1").set("hello");
     Histogram& h1 = scope->histogramFromString("h1", Histogram::Unit::Unspecified);
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
     h1.recordValue(1);
     Histogram& h2 = scope1->histogramFromString("h1", Histogram::Unit::Unspecified);
     EXPECT_EQ(&h1, &h2);
@@ -1318,7 +1319,7 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramFirstRecordReusesParentT
   Histogram& histogram =
       scope_.histogramFromString("vhost.foo.vcluster.bar.h", Histogram::Unit::Milliseconds);
   ASSERT_EQ(1, producer_->calls_);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42, _));
   histogram.recordValue(42);
   EXPECT_EQ(1, producer_->calls_);
   if (GetParam()) {
@@ -1328,7 +1329,7 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramFirstRecordReusesParentT
     EXPECT_EQ(histogram.tags(), local->tags());
     EXPECT_EQ(histogram.unit(), local->unit());
   }
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 43));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 43, _));
   histogram.recordValue(43);
   EXPECT_EQ(1, producer_->calls_);
 }
@@ -1346,8 +1347,8 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, ExplicitHistogramTagsReusedOnFirs
               &second->histogramFromStatNameWithTags(pool.add("h"), tags, Histogram::Unit::Bytes));
     EXPECT_THAT(histogram.tags(), UnorderedElementsAre(Tag{"source", "service"}));
     const auto name = histogram.tagExtractedStatName();
-    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42))
-        .WillOnce([&](const Histogram& delivered, uint64_t) {
+    EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42, _))
+        .WillOnce([&](const Histogram& delivered, uint64_t, TagSpan) {
           EXPECT_EQ(name, delivered.tagExtractedStatName());
           EXPECT_THAT(delivered.tags(), UnorderedElementsAre(Tag{"source", "service"}));
         });
@@ -1549,12 +1550,53 @@ TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsFixedValue) {
   StatNameTagVector tags{{pool.add("a"), pool.add("b")}};
   store_->extractAndAppendTags(pool.add("c1"), pool, tags);
 
-  ASSERT_EQ(2, tags.size());
+  // Fixed values are fixed tags of the store, not extracted into each stat.
+  ASSERT_EQ(1, tags.size());
   EXPECT_EQ("a", symbol_table_.toString(tags[0].first));
   EXPECT_EQ("b", symbol_table_.toString(tags[0].second));
-  EXPECT_EQ("foo", symbol_table_.toString(tags[1].first));
-  EXPECT_EQ("bar", symbol_table_.toString(tags[1].second));
-  EXPECT_THAT(store_->fixedTags(), UnorderedElementsAre(Tag{"foo", "bar"}));
+  EXPECT_THAT(store_->fixedTags(), ElementsAre(Tag{"foo", "bar"}));
+}
+
+TEST_F(StatsThreadLocalStoreTest, FixedTagsAreNotStoredInStats) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  store_->setTagProducer(TagProducerImpl::createTagProducer(
+                             envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
+                             .value());
+
+  Counter& legacy = scope_.counterFromString("cluster.foo.c1");
+  EXPECT_THAT(legacy.tags(), ElementsAre(Tag{"envoy.cluster_name", "foo"}));
+
+  StatNamePool pool(symbol_table_);
+  const StatNameTagVector explicit_tags{{pool.add("k"), pool.add("v")}};
+  Counter& with_tags = scope_.counterFromStatNameWithTags(pool.add("c2"), explicit_tags);
+  EXPECT_THAT(with_tags.tags(), ElementsAre(Tag{"k", "v"}));
+
+  EXPECT_THAT(store_->fixedTags(), ElementsAre(Tag{"cli_tag", "cli_value"}));
+}
+
+TEST_F(StatsThreadLocalStoreTest, FixedTagsDeliveredWithHistogramSample) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  store_->setTagProducer(TagProducerImpl::createTagProducer(
+                             envoy::config::metrics::v3::StatsConfig(), {{"cli_tag", "cli_value"}})
+                             .value());
+
+  Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 7, _))
+      .WillOnce([](const Histogram&, uint64_t, TagSpan fixed_tags) {
+        EXPECT_THAT(fixed_tags, ElementsAre(Tag{"cli_tag", "cli_value"}));
+      });
+  h1.recordValue(7);
+}
+
+TEST_F(StatsThreadLocalStoreTest, FixedTagsReplacedWithTagProducer) {
+  store_->setTagProducer(TagProducerImpl::createTagProducer(
+                             envoy::config::metrics::v3::StatsConfig(), {{"a", "1"}, {"b", "2"}})
+                             .value());
+  EXPECT_EQ(2, store_->fixedTags().size());
+
+  store_->setTagProducer(
+      TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(), {}).value());
+  EXPECT_TRUE(store_->fixedTags().empty());
 }
 
 TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsRegexValueNoMatch) {
@@ -2330,7 +2372,7 @@ TEST_F(StatsThreadLocalStoreTest, RemoveRejectedStats) {
   // However, referencing the previously allocated stats will not crash.
   counter.inc();
   gauge.inc();
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 42, _));
   histogram.recordValue(42);
   textReadout.set("fortytwo");
   tls_.shutdownGlobalThreading();
@@ -2494,7 +2536,7 @@ TEST_F(StatsThreadLocalStoreTest, MergeDuringShutDown) {
   Histogram& h1 = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   EXPECT_EQ("h1", h1.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
   tls_.shutdownGlobalThreading();
@@ -2698,7 +2740,7 @@ TEST_F(HistogramTest, BasicHistogramUsed) {
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("scope1.h2", h2.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
   NameHistogramMap name_histogram_map = makeHistogramMap(store_->histograms());
@@ -2709,7 +2751,7 @@ TEST_F(HistogramTest, BasicHistogramUsed) {
   store_->mergeHistograms([]() -> void {});
   EXPECT_TRUE(name_histogram_map["h1"]->used());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 2, _));
   h2.recordValue(2);
   EXPECT_FALSE(name_histogram_map["h2"]->used());
 
@@ -2729,7 +2771,7 @@ TEST_F(HistogramTest, ParentHistogramBucketSummaryAndDetail) {
   ParentHistogramSharedPtr parent_histogram = store_->histograms()[0];
   EXPECT_EQ("No recorded values", parent_histogram->bucketSummary());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 10));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 10, _));
   histogram.recordValue(10);
   store_->mergeHistograms([]() -> void {});
   EXPECT_EQ("B0.5(0,0) B1(0,0) B5(0,0) B10(1,1) B25(1,1) B50(1,1) B100(1,1) "
@@ -2861,8 +2903,8 @@ TEST_F(HistogramTest, UnsinkedHistogramsAreMerged) {
 
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("h2", h2.name());
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 5));
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 5));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 5, _));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 5, _));
 
   h1.recordValue(5);
   h2.recordValue(5);

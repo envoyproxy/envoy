@@ -582,6 +582,7 @@ TTLs
 TX
 TXT
 UA
+UB
 UAF
 UBSAN
 UDP
@@ -1625,6 +1626,7 @@ tos
 traceid
 traceparent
 tracestate
+tracestates
 transcode
 transcoded
 transcoder
@@ -1819,6 +1821,7 @@ kbps
 dataset
 datasets
 smartptr
+JA
 JA3
 JA4
 AiProtocolManager

@@ -158,11 +158,19 @@ TEST_P(StatsIntegrationTest, WithTagSpecifierWithFixedValue) {
   });
   initialize();
 
+  // Fixed values are fixed tags that are added on export rather than stored in each stat.
   auto live = test_server_->gauge("server.live");
   EXPECT_EQ(live->value(), 1);
-  EXPECT_EQ(live->tags().size(), 1);
-  EXPECT_EQ(live->tags()[0].name_, "test.x");
-  EXPECT_EQ(live->tags()[0].value_, "xxx");
+  EXPECT_TRUE(live->tags().empty());
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats?format=prometheus&filter=^server.live$", "",
+      Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr("envoy_server_live{test_x=\"xxx\"} 1\n"));
+#endif
 }
 
 TEST_P(StatsIntegrationTest, WithoutCert) {
