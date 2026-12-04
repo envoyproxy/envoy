@@ -2963,6 +2963,76 @@ TEST_P(IntegrationTest, SetRouteToDelegatingRouteWithClusterOverride) {
   EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("cluster_override"));
 }
 
+TEST_P(IntegrationTest, SetRouteToDelegatingRouteWithClusterOverrideWorkerLocalCache) {
+  useAccessLog("%UPSTREAM_CLUSTER%");
+  // The cluster has no endpoint to assign the second fake upstream port to.
+  config_helper_.skipPortUsageValidation();
+
+  config_helper_.prependFilter(R"EOF(
+    name: set-route-filter
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.SetRouteFilterConfig
+      cluster_override: cluster_override
+    )EOF");
+
+  setUpstreamCount(2);
+
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    std::string cluster_yaml = R"EOF(
+            name: cluster_override
+            connect_timeout: 1.250s
+            lb_policy: CLUSTER_PROVIDED
+            cluster_type:
+              name: envoy.cluster.original_dst
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.clusters.original_dst.v3.OriginalDstCluster
+                use_http_header: true
+                worker_local_host_cache: {}
+          )EOF";
+    envoy::config::cluster::v3::Cluster cluster_config;
+    TestUtility::loadFromYaml(cluster_yaml, cluster_config);
+    auto* orig_dst_cluster = bootstrap.mutable_static_resources()->add_clusters();
+    orig_dst_cluster->MergeFrom(cluster_config);
+  });
+
+  auto co_vhost =
+      config_helper_.createVirtualHost("cluster_override vhost", "/some/path", "cluster_override");
+  config_helper_.addVirtualHost(co_vhost);
+
+  initialize();
+
+  const std::string ip_port_pair =
+      absl::StrCat(Network::Test::getLoopbackAddressUrlString(version_), ":",
+                   fake_upstreams_[1]->localAddress()->ip()->port());
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "GET"},
+      {":path", "/some/path"},
+      {":scheme", "http"},
+      {":authority", "cluster_0"},
+      {"x-envoy-original-dst-host", ip_port_pair},
+  };
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response =
+      sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0, 1);
+
+  EXPECT_TRUE(upstream_request_->complete());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_cx_total")->value(), 0);
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.upstream_rq_total")->value(), 0);
+
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_override.upstream_cx_total")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_override.upstream_rq_200")->value());
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("cluster_override"));
+
+  // The worker created the host itself, without a host set update from the main thread.
+  EXPECT_GE(test_server_->counter("cluster.cluster_override.membership_change")->value(), 1);
+  EXPECT_EQ(0, test_server_->counter("cluster_manager.cluster_updated")->value());
+}
+
 ConfigHelper::HttpModifierFunction setAppendXForwardedPort(bool append_x_forwarded_port,
                                                            bool use_remote_address = false,
                                                            uint32_t xff_num_trusted_hops = 0) {

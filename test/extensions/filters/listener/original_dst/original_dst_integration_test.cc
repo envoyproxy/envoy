@@ -115,6 +115,46 @@ TEST_P(OriginalDstIntegrationTest, ScopedIpv6OriginalDstCrash) {
   EXPECT_TRUE(absl::StartsWith(tcp->data(), "HTTP/1.1 503"));
 }
 
+TEST_P(OriginalDstIntegrationTest, ScopedIpv6OriginalDstCrashWorkerLocalCache) {
+  // The cluster has no endpoint to assign the fake upstream port to.
+  config_helper_.skipPortUsageValidation();
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    RELEASE_ASSERT(bootstrap.mutable_static_resources()->clusters_size() == 1, "");
+    auto& cluster = *bootstrap.mutable_static_resources()->mutable_clusters(0);
+    const std::string cluster_yaml = R"EOF(
+      name: cluster_0
+      connect_timeout: 5s
+      lb_policy: CLUSTER_PROVIDED
+      cluster_type:
+        name: envoy.cluster.original_dst
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.original_dst.v3.OriginalDstCluster
+          use_http_header: true
+          worker_local_host_cache: {}
+    )EOF";
+    TestUtility::loadFromYaml(cluster_yaml, cluster);
+  });
+
+  initialize();
+
+  auto tcp = makeTcpConnection(lookupPort("http"));
+  ASSERT_TRUE(tcp->write("GET / HTTP/1.1\r\n"
+                         "Host: h\r\n"
+                         "x-envoy-original-dst-host: [fe80::1%1]:80\r\n"
+                         "\r\n",
+                         false));
+
+  tcp->waitForData("HTTP/1.1 503");
+  EXPECT_TRUE(absl::StartsWith(tcp->data(), "HTTP/1.1 503"));
+
+  // The worker created the host itself, unless IPv6 is not supported here and the address was
+  // rejected. Either way there was no host set update from the main thread.
+  if (test_server_->counter("cluster.cluster_0.original_dst_host_invalid")->value() == 0) {
+    EXPECT_GE(test_server_->counter("cluster.cluster_0.membership_change")->value(), 1);
+  }
+  EXPECT_EQ(0, test_server_->counter("cluster_manager.cluster_updated")->value());
+}
+
 class OriginalDstTcpProxyIntegrationTest
     : public testing::TestWithParam<Network::Address::IpVersion>,
       public BaseIntegrationTest {
