@@ -249,7 +249,7 @@ void EnvoyQuicServerSession::setHttp3Options(
         http3_options_->quic_protocol_options().connection_keepalive(), initial_interval, 0);
     const uint64_t max_interval =
         PROTOBUF_GET_MS_OR_DEFAULT(http3_options_->quic_protocol_options().connection_keepalive(),
-                                   max_interval, quic::kPingTimeoutSecs);
+                                   max_interval, quic::kPingTimeoutSecs * 1000);
     if (max_interval != 0) {
       if (initial_interval > 0) {
         connection()->set_keep_alive_ping_timeout(
