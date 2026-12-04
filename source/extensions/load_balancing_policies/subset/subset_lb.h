@@ -211,7 +211,8 @@ public:
 private:
   struct SubsetSelectorFallbackParams {
     envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::
-        LbSubsetSelectorFallbackPolicy fallback_policy_;
+        LbSubsetSelectorFallbackPolicy fallback_policy_ =
+            envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::NOT_DEFINED;
     const std::set<std::string>* fallback_keys_subset_ = nullptr;
   };
 

@@ -147,18 +147,20 @@ void SubsetLoadBalancer::initSubsetSelectorMap() {
       const auto& selector_it = selectors->subset_keys_.find(key);
       pos++;
       if (selector_it == selectors->subset_keys_.end()) {
-        selectors->subset_keys_.emplace(std::make_pair(key, std::make_shared<SubsetSelectorMap>()));
-        const auto& child_selector = selectors->subset_keys_.find(key);
-        // if this is last key for given selector, check if it has fallback specified
-        if (pos == selector_keys.size()) {
-          child_selector->second->fallback_params_.fallback_policy_ = selector_fallback_policy;
-          child_selector->second->fallback_params_.fallback_keys_subset_ =
-              &selector_fallback_keys_subset;
-          initSelectorFallbackSubset(selector_fallback_policy);
-        }
-        selectors = child_selector->second;
+        auto [inserted_it, _] =
+            selectors->subset_keys_.emplace(key, std::make_shared<SubsetSelectorMap>());
+        selectors = inserted_it->second;
       } else {
         selectors = selector_it->second;
+      }
+      // Record fallback params even when this node was already created as a prefix of a longer
+      // selector (e.g. when allow_redundant_keys sorts selectors by descending key count).
+      if (pos == selector_keys.size() &&
+          selectors->fallback_params_.fallback_policy_ ==
+              envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetSelector::NOT_DEFINED) {
+        selectors->fallback_params_.fallback_policy_ = selector_fallback_policy;
+        selectors->fallback_params_.fallback_keys_subset_ = &selector_fallback_keys_subset;
+        initSelectorFallbackSubset(selector_fallback_policy);
       }
     }
     selectors = selectors_;
