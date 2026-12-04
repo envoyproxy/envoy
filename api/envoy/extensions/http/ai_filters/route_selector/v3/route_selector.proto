@@ -19,5 +19,16 @@ option (xds.annotations.v3.file_status).work_in_progress = true;
 // [#extension: envoy.http.ai_filters.route_selector]
 
 message RouteSelector {
-  // No configurable parameters
+  // Typed dynamic metadata namespace containing :ref:`RouteQuotaStatus
+  // <envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` verdicts (for example, written by a downstream
+  // rate limit response consumer or ``ext_proc``). Defaults to ``envoy.ai.route_quota``. Must be
+  // distinct from :ref:`selected_route_metadata_namespace
+  // <envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.selected_route_metadata_namespace>`.
+  string quota_metadata_namespace = 1;
+
+  // Typed dynamic metadata namespace where the :ref:`SelectedRoute
+  // <envoy_v3_api_msg_data.ai.v3.SelectedRoute>` chosen for the attempt is published. Defaults to
+  // ``envoy.ai.selected_route``. Must be distinct from :ref:`quota_metadata_namespace
+  // <envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.quota_metadata_namespace>`.
+  string selected_route_metadata_namespace = 2;
 }
