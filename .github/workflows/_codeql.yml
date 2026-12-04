@@ -14,8 +14,8 @@ on:
         type: string
 
 env:
-  _TS_0: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
-  _TS_1: &ts-diskspace envoyproxy/toolshed/actions/diskspace@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_0: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_1: &ts-diskspace envoyproxy/toolshed/actions/diskspace@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
 
 jobs:
   CodeQL-Build:

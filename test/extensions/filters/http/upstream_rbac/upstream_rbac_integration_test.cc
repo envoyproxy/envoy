@@ -248,13 +248,11 @@ public:
         });
   }
 
-  // The legacy tag extraction mode in IPv4 and the explicit tags mode in IPv6. The mode is read
-  // during server initialization, so it must be set directly rather than with
-  // addRuntimeOverride().
+  // The legacy tag extraction mode in IPv4 and the explicit tags mode in IPv6.
   bool useExplicitTags() {
     const bool explicit_tags = version_ == Network::Address::IpVersion::v6;
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                  explicit_tags);
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      explicit_tags ? "true" : "false");
     return explicit_tags;
   }
 

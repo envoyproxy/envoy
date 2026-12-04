@@ -528,10 +528,11 @@ void ActiveStreamFilterBase::sendLocalReply(
   if (!parent_.streamDestroyedOrReset() && parent_.prepared_local_reply_ == nullptr &&
       !parent_.localReplyStreamInfo().filterState()->hasIndexedData(
           StreamInfo::FilterStateIndex::LocalReplyOwner)) {
-    parent_.localReplyStreamInfo().filterState()->setIndexedData(
-        StreamInfo::FilterStateIndex::LocalReplyOwner,
-        std::make_shared<LocalReplyOwnerObject>(filter_context_.config_name),
-        StreamInfo::FilterState::LifeSpan::FilterChain);
+    parent_.localReplyStreamInfo()
+        .filterState()
+        ->setIndexedData<StreamInfo::FilterStateIndex::LocalReplyOwner>(
+            std::make_shared<LocalReplyOwnerObject>(filter_context_.config_name),
+            StreamInfo::FilterState::LifeSpan::FilterChain);
   }
 
   parent_.sendLocalReply(code, body, modify_headers, grpc_status, details);

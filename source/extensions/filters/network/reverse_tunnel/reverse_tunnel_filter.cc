@@ -9,6 +9,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/macros.h"
+#include "source/common/config/utility.h"
 #include "source/common/formatter/substitution_format_string.h"
 #include "source/common/formatter/substitution_formatter.h"
 #include "source/common/http/codes.h"
@@ -122,16 +123,57 @@ absl::StatusOr<std::shared_ptr<ReverseTunnelFilterConfig>> ReverseTunnelFilterCo
     jwt_validator = std::move(validator_or_error.value());
   }
 
+  // Select the responder handshake. The top-level framing fields configure the built-in HTTP/1
+  // handshake and may not be mixed with a custom handshake.
+  Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorConstSharedPtr handshake_configurator;
+  if (proto_config.has_custom_handshake()) {
+    if (!proto_config.request_path().empty() ||
+        proto_config.request_method() != envoy::config::core::v3::METHOD_UNSPECIFIED ||
+        proto_config.use_http_upgrade()) {
+      return absl::InvalidArgumentError(
+          "reverse_tunnel: custom_handshake cannot be set together with request_path, "
+          "request_method, or use_http_upgrade");
+    }
+    auto* factory = Config::Utility::getFactory<
+        Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorFactory>(
+        proto_config.custom_handshake());
+    if (factory == nullptr) {
+      return absl::InvalidArgumentError(
+          fmt::format("reverse_tunnel: no responder handshake is registered for the type '{}'",
+                      proto_config.custom_handshake().typed_config().type_url()));
+    }
+    auto typed_config =
+        Config::Utility::translateAnyToFactoryConfig(proto_config.custom_handshake().typed_config(),
+                                                     context.messageValidationVisitor(), *factory);
+    auto custom_configurator = factory->createConfigurator(*typed_config, context);
+    if (!custom_configurator.ok()) {
+      return custom_configurator.status();
+    }
+    if (custom_configurator.value() == nullptr) {
+      return absl::InvalidArgumentError(
+          "reverse_tunnel: the custom responder handshake returned no configurator");
+    }
+    handshake_configurator = std::move(custom_configurator.value());
+  } else {
+    handshake_configurator =
+        std::make_shared<Bootstrap::ReverseConnection::Http1HandshakeResponderConfigurator>(
+            Bootstrap::ReverseConnection::makeHandshakeRequestSpec(
+                proto_config.request_path(), proto_config.request_method(),
+                proto_config.use_http_upgrade()));
+  }
+
   return std::shared_ptr<ReverseTunnelFilterConfig>(new ReverseTunnelFilterConfig(
       proto_config, std::move(node_id_formatter), std::move(cluster_id_formatter),
-      std::move(tenant_id_formatter), std::move(jwt_validator)));
+      std::move(tenant_id_formatter), std::move(jwt_validator), std::move(handshake_configurator)));
 }
 
 ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
     const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
     Formatter::FormatterConstSharedPtr node_id_formatter,
     Formatter::FormatterConstSharedPtr cluster_id_formatter,
-    Formatter::FormatterConstSharedPtr tenant_id_formatter, JwtHandshakeValidatorPtr jwt_validator)
+    Formatter::FormatterConstSharedPtr tenant_id_formatter, JwtHandshakeValidatorPtr jwt_validator,
+    Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorConstSharedPtr
+        handshake_configurator)
     : ping_interval_(proto_config.has_ping_interval()
                          ? std::chrono::milliseconds(
                                DurationUtil::durationToMilliseconds(proto_config.ping_interval()))
@@ -140,18 +182,6 @@ ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
                              ? std::chrono::milliseconds(DurationUtil::durationToMilliseconds(
                                    proto_config.handshake_timeout()))
                              : std::chrono::milliseconds(10000)),
-      request_path_(
-          proto_config.request_path().empty()
-              ? std::string(::Envoy::Extensions::Bootstrap::ReverseConnection::
-                                ReverseConnectionUtility::DEFAULT_REVERSE_TUNNEL_REQUEST_PATH)
-              : proto_config.request_path()),
-      request_method_string_([&proto_config]() -> std::string {
-        envoy::config::core::v3::RequestMethod method = proto_config.request_method();
-        if (method == envoy::config::core::v3::METHOD_UNSPECIFIED) {
-          method = envoy::config::core::v3::GET;
-        }
-        return envoy::config::core::v3::RequestMethod_Name(method);
-      }()),
       node_id_formatter_(std::move(node_id_formatter)),
       cluster_id_formatter_(std::move(cluster_id_formatter)),
       tenant_id_formatter_(std::move(tenant_id_formatter)),
@@ -163,14 +193,10 @@ ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
               ? proto_config.validation().dynamic_metadata_namespace()
               : "envoy.filters.network.reverse_tunnel"),
       required_cluster_name_(proto_config.required_cluster_name()),
-      use_http_upgrade_(proto_config.use_http_upgrade()),
       skip_rebalancing_(proto_config.skip_rebalancing()),
       enable_connection_limit_(proto_config.enable_connection_limit()),
       jwt_validator_(std::move(jwt_validator)),
-      handshake_configurator_(
-          std::make_shared<Bootstrap::ReverseConnection::Http1HandshakeResponderConfigurator>(
-              Bootstrap::ReverseConnection::HandshakeRequestSpec{
-                  request_method_string_, request_path_, use_http_upgrade_})) {}
+      handshake_configurator_(std::move(handshake_configurator)) {}
 
 ReverseTunnelFilterConfig::~ReverseTunnelFilterConfig() = default;
 

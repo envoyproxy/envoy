@@ -37,9 +37,9 @@ on:
 
 
 env:
-  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
-  _TS_1: &ts-gcs-sync envoyproxy/toolshed/actions/gcs/artefact/sync@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
-  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_1: &ts-gcs-sync envoyproxy/toolshed/actions/gcs/artefact/sync@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
 
 jobs:
   upload:

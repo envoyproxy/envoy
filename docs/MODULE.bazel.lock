@@ -1063,7 +1063,7 @@
     },
     "@@aspect_rules_js+//npm:extensions.bzl%pnpm": {
       "general": {
-        "bzlTransitiveDigest": "U8JfWOqqRq1EaAiox9vM9HvHqAQpHBJOHJ+ySd3wOZ8=",
+        "bzlTransitiveDigest": "pZegZr1yVMF5/r7cIIpGzbgEZ2nMqZXCFTkEvVWD590=",
         "usagesDigest": "kbjSw2REjlSC0HtTZDf2p+l/dmiMt3NHLoiWEXYAoQI=",
         "recordedInputs": [
           "REPO_MAPPING:aspect_bazel_lib+,bazel_lib bazel_lib+",
@@ -1194,7 +1194,7 @@
     },
     "@@emsdk+//:emscripten_deps.bzl%emscripten_deps": {
       "general": {
-        "bzlTransitiveDigest": "vZMVxSpECUv3ZbbszoKJ89ASX7yMeuM4hzYVrJ2qkHY=",
+        "bzlTransitiveDigest": "pMHSlPp2XZGV+cBwK7MZ17i9ryLQv61B4LeJNUUhYvs=",
         "usagesDigest": "UkYjyEB96a8Qjbl+R4LBgwf+MLOeeletlxBF22hcn1c=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
@@ -2625,7 +2625,7 @@
     },
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "general": {
-        "bzlTransitiveDigest": "xytXbS2QCixdBVzZsb3zQscP2zQOol5z5SvIhGqGD1A=",
+        "bzlTransitiveDigest": "WZ2uvRsYujhZKJ9EgmmHecPoB9+UuBN6mNABJulIQAs=",
         "usagesDigest": "X4C+/g94ikrtHveNeb6JctpDqsyuuSyhQ7H0mLsl3Bg=",
         "recordedInputs": [
           "ENV:CARGO_BAZEL_DEBUG \\0",
@@ -6864,7 +6864,7 @@
     },
     "@@rules_rust+//crate_universe/private:internal_extensions.bzl%cu_nr": {
       "general": {
-        "bzlTransitiveDigest": "i475NKvArbYcGIcq4rbPkhcBVx/ZNMs2/PgW9x62RyQ=",
+        "bzlTransitiveDigest": "3BsyxM9POjQxURuSy3fYMI+1aUQF4ZeMvgvZaK1/07E=",
         "usagesDigest": "gPzbCKgzyeBCRrzMjhv2cAe139IR1vfEaSyXWN7MHJM=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
