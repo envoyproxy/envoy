@@ -921,67 +921,79 @@ TEST_F(OpenTelemetryDriverTest, UpdateParentCallsSampler) {
   TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
   setup(opentelemetry_config);
 
-  Tracing::TestTraceContextImpl request_headers{
-      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
-  request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
-                      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01");
-  request_headers.set(OpenTelemetryConstants::get().TRACE_STATE.key(), "foobar=123");
+  struct TestCase {
+    Decision initial_decision;
+    Tracing::Reason trace_reason;
+    Decision resample_decision;
+    bool expected_sampled;
+  };
+  const std::vector<TestCase> test_cases = {
+      {Decision::RecordAndSample, Tracing::Reason::Sampling, Decision::Drop, false},
+      {Decision::Drop, Tracing::Reason::Sampling, Decision::RecordAndSample, true},
+      {Decision::RecordAndSample, Tracing::Reason::NotTraceable, Decision::RecordAndSample, false},
+  };
 
-  EXPECT_CALL(*mock_sampler,
-              shouldSample(_, _, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", operation_name_, _, _, _))
-      .WillOnce(
-          Invoke([](const StreamInfo::StreamInfo&, const std::optional<SpanContext> parent_context,
-                    const std::string&, const std::string&, OTelSpanKind,
-                    OptRef<const Tracing::TraceContext>, const std::vector<SpanContext>&) {
-            EXPECT_TRUE(parent_context.has_value());
-            EXPECT_EQ(parent_context->spanId(), "bbbbbbbbbbbbbbbb");
-            EXPECT_EQ(parent_context->tracestate(), "foobar=123");
-            return SamplingResult{Decision::RecordAndSample, nullptr,
-                                  std::string(parent_context->tracestate())};
-          }));
-  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
-                                             operation_name_, {Tracing::Reason::Sampling, true});
-  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_sampler.get()));
+  for (const auto& tc : test_cases) {
+    SCOPED_TRACE(testing::Message()
+                 << "initial_decision: " << static_cast<int>(tc.initial_decision)
+                 << ", trace_reason: " << static_cast<int>(tc.trace_reason)
+                 << ", resample_decision: " << static_cast<int>(tc.resample_decision));
 
-  EXPECT_TRUE(dynamic_cast<Span*>(span.get())->sampled());
-  EXPECT_FALSE(span->useLocalDecision());
-  EXPECT_EQ(span->getTracestate(), "foobar=123");
+    Tracing::TestTraceContextImpl request_headers{
+        {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+    request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
+                        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01");
+    request_headers.set(OpenTelemetryConstants::get().TRACE_STATE.key(), "foobar=123");
 
-  request_headers.remove(OpenTelemetryConstants::get().TRACE_STATE.key());
-  request_headers.set(OpenTelemetryConstants::get().TRACE_STATE.key(), "baz=456");
+    EXPECT_CALL(*mock_sampler,
+                shouldSample(_, _, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", operation_name_, _, _, _))
+        .WillOnce(Invoke(
+            [&tc](const StreamInfo::StreamInfo&, const std::optional<SpanContext> parent_context,
+                  const std::string&, const std::string&, OTelSpanKind,
+                  OptRef<const Tracing::TraceContext>, const std::vector<SpanContext>&) {
+              EXPECT_TRUE(parent_context.has_value());
+              EXPECT_EQ(parent_context->spanId(), "bbbbbbbbbbbbbbbb");
+              EXPECT_EQ(parent_context->tracestate(), "foobar=123");
+              return SamplingResult{tc.initial_decision, nullptr,
+                                    std::string(parent_context->tracestate())};
+            }));
+    Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
+                                               operation_name_, {Tracing::Reason::Sampling, true});
+    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_sampler.get()));
 
-  request_headers.remove(OpenTelemetryConstants::get().TRACE_PARENT.key());
-  request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
-                      "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01");
+    EXPECT_EQ(dynamic_cast<Span*>(span.get())->sampled(),
+              tc.initial_decision == Decision::RecordAndSample);
+    EXPECT_FALSE(span->useLocalDecision());
+    EXPECT_EQ(span->getTracestate(), "foobar=123");
 
-  EXPECT_CALL(*mock_sampler,
-              shouldSample(_, _, "cccccccccccccccccccccccccccccccc", operation_name_, _, _, _))
-      .WillOnce(Invoke([](const StreamInfo::StreamInfo&,
-                          const std::optional<SpanContext> parent_context, const std::string&,
-                          const std::string&, OTelSpanKind, OptRef<const Tracing::TraceContext>,
-                          const std::vector<SpanContext>&) {
-        EXPECT_TRUE(parent_context.has_value());
-        EXPECT_EQ(parent_context->spanId(), "dddddddddddddddd");
-        EXPECT_EQ(parent_context->tracestate(), "baz=456");
-        return SamplingResult{Decision::Drop, nullptr, std::string(parent_context->tracestate())};
-      }));
-  span->updateParent(request_headers, /*preserve_headers=*/false);
+    request_headers.set(OpenTelemetryConstants::get().TRACE_STATE.key(), "baz=456");
+    request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
+                        "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01");
 
-  EXPECT_FALSE(dynamic_cast<Span*>(span.get())->sampled());
-  EXPECT_FALSE(span->useLocalDecision());
-  EXPECT_EQ(span->getTracestate(), "baz=456");
+    EXPECT_CALL(stream_info_, traceReason).WillOnce(Return(tc.trace_reason));
+    EXPECT_CALL(*mock_sampler,
+                shouldSample(_, _, "cccccccccccccccccccccccccccccccc", operation_name_, _, _, _))
+        .WillOnce(Invoke(
+            [&tc](const StreamInfo::StreamInfo&, const std::optional<SpanContext> parent_context,
+                  const std::string&, const std::string&, OTelSpanKind,
+                  OptRef<const Tracing::TraceContext>, const std::vector<SpanContext>&) {
+              EXPECT_TRUE(parent_context.has_value());
+              EXPECT_EQ(parent_context->spanId(), "dddddddddddddddd");
+              EXPECT_EQ(parent_context->tracestate(), "baz=456");
+              return SamplingResult{tc.resample_decision, nullptr,
+                                    std::string(parent_context->tracestate())};
+            }));
+    span->updateParent(request_headers, /*preserve_headers=*/false);
+    ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_sampler.get()));
+
+    EXPECT_EQ(dynamic_cast<Span*>(span.get())->sampled(), tc.expected_sampled);
+    EXPECT_FALSE(span->useLocalDecision());
+    EXPECT_EQ(span->getTracestate(), "baz=456");
+  }
 }
 
 TEST_F(OpenTelemetryDriverTest, UpdateParentWithoutSampler) {
-  const std::string yaml_string = R"EOF(
-    grpc_service:
-      envoy_grpc:
-        cluster_name: fake-cluster
-      timeout: 0.250s
-  )EOF";
-  envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
-  TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
-  setup(opentelemetry_config);
+  setupValidDriver();
 
   ON_CALL(stream_info_, traceReason).WillByDefault(Return(Tracing::Reason::Sampling));
 
