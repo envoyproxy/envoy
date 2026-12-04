@@ -45,9 +45,6 @@ public:
       THROW_IF_NOT_OK(update());
       return;
     }
-    if (failed_watches_.contains(&watch)) {
-      return;
-    }
     bool failed = false;
     std::string error;
     TRY_ASSERT_MAIN_THREAD {
@@ -65,7 +62,6 @@ public:
     if (!failed) {
       return;
     }
-    failed_watches_.insert(&watch);
     for (const auto& resource : resources) {
       rejected_resources_.insert(resource.get().name());
     }
@@ -97,7 +93,6 @@ public:
 
 private:
   const bool continue_on_error_;
-  absl::flat_hash_set<Watch*> failed_watches_;
   absl::flat_hash_set<std::string> rejected_resources_;
   std::vector<std::pair<Watch*, std::string>> failures_;
 };

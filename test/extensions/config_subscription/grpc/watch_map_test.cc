@@ -1365,6 +1365,48 @@ TEST_F(WatchMapDeltaReplayTest, NoReplayForWatchNotifiedByDeltaUpdate) {
   drain(watch2);
 }
 
+TEST_F(WatchMapReplayTest, RejectedSotwResourceIsNotCached) {
+  Watch* watch1 = watch_map_.addWatch(callbacks1_, resource_decoder_);
+  Watch* watch2 = watch_map_.addWatch(callbacks2_, resource_decoder_);
+  watch_map_.updateWatchInterest(watch1, {"alice"});
+  watch_map_.updateWatchInterest(watch2, {"bob"});
+  envoy::extensions::transport_sockets::tls::v3::Secret bob;
+  bob.set_name("bob");
+  std::ignore = resources_.Add()->PackFrom(bob);
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, "v1"))
+      .WillOnce(Return(absl::InvalidArgumentError("bob is bad")));
+  EXPECT_CALL(callbacks1_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks2_, onConfigUpdateFailed(ConfigUpdateFailureReason::UpdateRejected, _));
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
+                            "bob is bad");
+  EXPECT_TRUE(watch_map_.hasCachedResourceForTest("alice"));
+  EXPECT_FALSE(watch_map_.hasCachedResourceForTest("bob"));
+  drain(watch1);
+  drain(watch2);
+}
+
+TEST_F(WatchMapDeltaReplayTest, RejectedDeltaResourceIsNotCached) {
+  Watch* watch1 = watch_map_.addWatch(callbacks1_, resource_decoder_);
+  Watch* watch2 = watch_map_.addWatch(callbacks2_, resource_decoder_);
+  watch_map_.updateWatchInterest(watch1, {"alice"});
+  watch_map_.updateWatchInterest(watch2, {"bob"});
+  envoy::extensions::transport_sockets::tls::v3::Secret bob;
+  bob.set_name("bob");
+  std::ignore = resources_.Add()->PackFrom(bob);
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, _, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, _, "v1"))
+      .WillOnce(Return(absl::InvalidArgumentError("bob is bad")));
+  EXPECT_CALL(callbacks1_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks2_, onConfigUpdateFailed(ConfigUpdateFailureReason::UpdateRejected, _));
+  EXPECT_THROW_WITH_MESSAGE(doSecretDeltaUpdate(resources_, {}, "v1"), WatchUpdateException,
+                            "bob is bad");
+  EXPECT_TRUE(watch_map_.hasCachedResourceForTest("alice"));
+  EXPECT_FALSE(watch_map_.hasCachedResourceForTest("bob"));
+  drain(watch1);
+  drain(watch2);
+}
+
 class WatchUpdateErrorTest : public testing::Test {
 public:
   WatchUpdateErrorTest()
@@ -1392,6 +1434,21 @@ public:
         }));
   }
 
+  // Watches are delivered in hash order: the first watch updated fails, and the second one
+  // removes it.
+  absl::Status failFirstThenRemoveIt(Watch* watch) {
+    if (failing_watch_ == nullptr) {
+      failing_watch_ = watch;
+      return absl::InvalidArgumentError("first is bad");
+    }
+    if (!failing_watch_removed_) {
+      failing_watch_removed_ = true;
+      watch_map_.updateWatchInterest(failing_watch_, {});
+      watch_map_.removeWatch(failing_watch_);
+    }
+    return absl::OkStatus();
+  }
+
   const std::string eds_type_url_{
       Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>()};
   TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
@@ -1407,6 +1464,8 @@ public:
   Watch* watch_b_;
   Watch* watch_c_;
   Protobuf::RepeatedPtrField<Protobuf::Any> resources_;
+  Watch* failing_watch_{};
+  bool failing_watch_removed_{};
 };
 
 TEST_F(WatchUpdateErrorTest, SotwStatusErrorDoesNotBlockOtherWatches) {
@@ -1563,6 +1622,43 @@ TEST_F(WatchUpdateErrorTest, FailureNotificationsRunAfterAllWatchUpdates) {
   EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
                             "a is bad");
   EXPECT_EQ(3, failed_at_update_count);
+}
+
+TEST_F(WatchUpdateErrorTest, SotwFailedWatchRemovedByLaterWatchIsNotNotified) {
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1")).WillOnce([this] {
+    return failFirstThenRemoveIt(watch_a_);
+  });
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1")).WillOnce([this] {
+    return failFirstThenRemoveIt(watch_b_);
+  });
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).WillOnce([this] {
+    return failFirstThenRemoveIt(watch_c_);
+  });
+  EXPECT_CALL(callbacks_a_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  // The removed watch's error still NACKs the response.
+  EXPECT_THROW_WITH_MESSAGE(watch_map_.onConfigUpdate(resources_, "v1"), WatchUpdateException,
+                            "first is bad");
+  EXPECT_TRUE(failing_watch_removed_);
+}
+
+TEST_F(WatchUpdateErrorTest, DeltaFailedWatchRemovedByLaterWatchIsNotNotified) {
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, _, "v1")).WillOnce([this] {
+    return failFirstThenRemoveIt(watch_a_);
+  });
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, _, "v1")).WillOnce([this] {
+    return failFirstThenRemoveIt(watch_b_);
+  });
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, _, "v1")).WillOnce([this] {
+    return failFirstThenRemoveIt(watch_c_);
+  });
+  EXPECT_CALL(callbacks_a_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_b_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(doDeltaUpdate(watch_map_, resources_, {}, "v1"), WatchUpdateException,
+                            "first is bad");
+  EXPECT_TRUE(failing_watch_removed_);
 }
 
 } // namespace

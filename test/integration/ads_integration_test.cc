@@ -696,7 +696,8 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                      testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
                      testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedSotw,
-                                     Grpc::SotwOrDelta::UnifiedDelta)));
+                                     Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsRdsPartialRejectionIntegrationTest::protocolTestParamsToString);
 
 TEST_P(AdsRdsPartialRejectionIntegrationTest, InvalidRouteConfigDoesNotBlockValidOne) {
   initialize();
