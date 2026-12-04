@@ -183,12 +183,15 @@ protected:
       EXPECT_EQ(metadata[0]->value().getStringView(), expected_metadata_value.value());
     }
 
-    processor_stream->startGrpcStream();
+    startGrpcStream(*processor_stream);
     ProcessingResponse processor_response;
     processor_response.mutable_request_headers();
-    processor_stream->sendGrpcMessage(processor_response);
+    sendGrpcResponse(*processor_stream, processor_response);
     verifyDownstreamResponse(*response, 200);
-    ASSERT_TRUE(processor_stream->waitForReset(*dispatcher_));
+    // Complete graceful close directly; waiting for a reset would require advancing the
+    // remote-close timer, which is unrelated to the session-affinity behavior under test.
+    ASSERT_TRUE(processor_stream->waitForEndStream(*dispatcher_));
+    finishGrpcStream(*processor_stream, Grpc::Status::Ok);
   }
 };
 
@@ -634,12 +637,9 @@ TEST_P(ExtProcIntegrationTest, OnlyRequestHeadersServerHalfClosesFirst) {
         return true;
       });
 
-  // Envoy closes the side stream in this case.
-  EXPECT_TRUE(processor_stream_->waitForReset());
-
   // ext_proc server indicates that it is not expecting any more messages
-  // from ext_proc filter and half-closes the stream.
-  processor_stream_->finishGrpcStream(Grpc::Status::Ok);
+  // from ext_proc filter and half-closes the stream before the upstream responds.
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
 
   ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
   ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
@@ -1796,9 +1796,10 @@ TEST_P(ExtProcIntegrationTest, GetAndRespondImmediately) {
     hdr2->mutable_header()->set_raw_value("application/json");
   });
 
-  // ext_proc will immediately close side stream in this case, which causes it to be reset,
-  // since side stream codec had not yet observed server trailers.
-  EXPECT_TRUE(processor_stream_->waitForReset());
+  // The immediate response makes Envoy half-close the side stream. Complete the server side
+  // directly instead of waiting for the remote-close timer to reset it.
+  ASSERT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
 
   verifyDownstreamResponse(*response, 401);
   EXPECT_THAT(response->headers(), ContainsHeader("x-failure-reason", "testing"));
@@ -1951,9 +1952,10 @@ TEST_P(ExtProcIntegrationTestUpstream, GetAndRespondImmediately_Upstream) {
     hdr2->mutable_header()->set_raw_value("application/json");
   });
 
-  // ext_proc will immediately close side stream in this case, which causes it to be reset,
-  // since side stream codec had not yet observed server trailers.
-  EXPECT_TRUE(processor_stream_->waitForReset());
+  // The immediate response makes Envoy half-close the side stream. Complete the server side
+  // directly instead of waiting for the remote-close timer to reset it.
+  ASSERT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
 
   verifyDownstreamResponse(*response, 500);
   EXPECT_THAT(response->headers(), ContainsHeader("x-failure-reason", "testing"));
@@ -2707,9 +2709,9 @@ TEST_P(ExtProcIntegrationTest, ResponseMessageTimeoutDownstreamDisconnect) {
   processResponseHeadersMessage(*grpc_upstreams_[0], false,
                                 [this](const HttpHeaders&, HeadersResponse&) {
                                   codec_client_->close();
-                                  // The reset proves teardown has started. Drain its worker so
-                                  // cleanup has finished before advancing the former deadline.
-                                  EXPECT_TRUE(processor_stream_->waitForReset());
+                                  // The half-close proves teardown has started. Drain its worker
+                                  // so cleanup finishes before advancing the former deadline.
+                                  EXPECT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
                                   test_server_->waitForWorkerThreads();
                                   // 400ms passes the former 200ms message deadline to exercise
                                   // cleanup after disconnect.
@@ -2718,6 +2720,7 @@ TEST_P(ExtProcIntegrationTest, ResponseMessageTimeoutDownstreamDisconnect) {
                                 });
 
   ASSERT_TRUE(response->waitForReset());
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
 }
 
 // Test how the filter responds when asked to buffer a request body for a POST

@@ -20,9 +20,9 @@ namespace ExternalProcessing {
 // for Envoy to finish handling each response, without advancing simulated time. A successful write
 // to the fake server's stream does not guarantee that Envoy has applied the response yet.
 //
-// Construction installs a test filter factory that observes the real gRPC client's callbacks. This
-// helper must be constructed before initializing Envoy; destruction restores the original factory
-// registrations. The time source must be the simulated clock used by the test.
+// Construction installs a test filter factory that observes the real gRPC client's callbacks and
+// stream lifetime. Construct it before initializing Envoy; destruction restores the original
+// factory registrations. The time source must be the simulated clock used by the test.
 class ExtProcTestServer {
 public:
   explicit ExtProcTestServer(TimeSource& time_source);
@@ -32,6 +32,8 @@ public:
   sendResponse(FakeStream& stream,
                const envoy::service::ext_proc::v3::ProcessingResponse& response);
   testing::AssertionResult startStream(FakeStream& stream, bool send_headers = true);
+  // Send trailers and wait for the underlying client stream to be deleted. This also works after
+  // Envoy has half-closed and detached its processing callbacks for graceful shutdown.
   testing::AssertionResult finishStream(FakeStream& stream, Grpc::Status::GrpcStatus status);
 
 private:

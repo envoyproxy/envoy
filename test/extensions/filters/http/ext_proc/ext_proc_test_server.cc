@@ -31,10 +31,10 @@ namespace {
 using envoy::service::ext_proc::v3::ProcessingRequest;
 using envoy::service::ext_proc::v3::ProcessingResponse;
 
-enum class ProcessingEvent { InitialMetadata, Message, RemoteClose };
+enum class ProcessingEvent { InitialMetadata, Message, StreamDeleted };
 
-// Records callbacks after the production handler returns. Waiting on the event log leaves simulated
-// time fixed while the Envoy worker or Google gRPC completion thread processes real network I/O.
+// Records completed processing callbacks and gRPC stream deletion. Waits leave simulated time fixed
+// while the Envoy worker or Google gRPC completion thread handles real network I/O.
 class ProcessingEventObserver {
 public:
   void complete(const std::string& stream_id, ProcessingEvent event,
@@ -106,12 +106,10 @@ public:
     callbacks_.onReceiveTrailingMetadata(std::move(metadata));
   }
   void onRemoteClose(Grpc::Status::GrpcStatus status, const std::string& message) override {
-    // The forwarded callback can delete this stream and its callback adapter.
-    auto observer = observer_;
-    const auto stream_id = stream_id_;
     callbacks_.onRemoteClose(status, message);
-    observer->complete(stream_id, ProcessingEvent::RemoteClose);
   }
+
+  const std::string& streamId() const { return stream_id_; }
 
 private:
   Grpc::RawAsyncStreamCallbacks& callbacks_;
@@ -135,7 +133,19 @@ public:
                                  Grpc::RawAsyncStreamCallbacks& callbacks,
                                  const Http::AsyncClient::StreamOptions& options) override {
     callbacks_.push_back(std::make_unique<ObservedGrpcCallbacks>(callbacks, observer_));
-    return client_->startRaw(service, method, *callbacks_.back(), options);
+    auto observed_options = options;
+    // Graceful half-close detaches the processing callbacks, so onRemoteClose is not delivered
+    // when the peer finishes that stream. Both real gRPC clients still invoke this deletion hook,
+    // letting the test wait for transport cleanup before advancing time or releasing FakeStream.
+    observed_options.setOnDeleteCallbacksForTestOnly(
+        [observer = observer_, stream_id = callbacks_.back()->streamId(),
+         original_callback = options.on_delete_callback_for_test_only] {
+          if (original_callback) {
+            original_callback();
+          }
+          observer->complete(stream_id, ProcessingEvent::StreamDeleted);
+        });
+    return client_->startRaw(service, method, *callbacks_.back(), observed_options);
   }
   absl::string_view destination() override { return client_->destination(); }
 
@@ -181,7 +191,7 @@ private:
 // timeout overrides, so sending bytes from FakeStream alone cannot provide that synchronization.
 //
 // FilterConfig, Filter, ProcessorStreamImpl, and the configured Envoy or Google gRPC client remain
-// production implementations. Only the raw gRPC callbacks are wrapped to record their completion.
+// production implementations. The test only records callback completion and stream deletion.
 // Inherit the production factory's per-route configuration handling as well.
 class ObservedFilterFactory : public ExternalProcessingFilterConfig {
 public:
@@ -273,7 +283,10 @@ public:
     const auto before = time_source_.monotonicTime();
     action();
     if (!events_->waitFor(id, event, response)) {
-      return testing::AssertionFailure() << "Timed out waiting for ext_proc callback completion";
+      return testing::AssertionFailure()
+             << "Timed out waiting for ext_proc "
+             << (event == ProcessingEvent::StreamDeleted ? "stream deletion"
+                                                         : "callback completion");
     }
     if (before != time_source_.monotonicTime()) {
       return testing::AssertionFailure()
@@ -310,7 +323,7 @@ testing::AssertionResult ExtProcTestServer::startStream(FakeStream& stream, bool
 
 testing::AssertionResult ExtProcTestServer::finishStream(FakeStream& stream,
                                                          Grpc::Status::GrpcStatus status) {
-  return impl_->waitForEvent(stream, ProcessingEvent::RemoteClose,
+  return impl_->waitForEvent(stream, ProcessingEvent::StreamDeleted,
                              [&] { stream.finishGrpcStream(status); });
 }
 
