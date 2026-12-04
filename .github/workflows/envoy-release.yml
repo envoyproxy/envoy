@@ -54,8 +54,8 @@ on:
           (closes any open bot PR and deletes the bot branch before recreating it)
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_1: &ts-checkout envoyproxy/toolshed/actions/github/checkout@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_1: &ts-checkout envoyproxy/toolshed/actions/github/checkout@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
   COMMITTER_NAME: publish-envoy[bot]
   COMMITTER_EMAIL: 140627008+publish-envoy[bot]@users.noreply.github.com
 
