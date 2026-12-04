@@ -148,6 +148,17 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "verify_jwk_akp_test",
+    srcs = ["verify_jwk_akp_test.cc"],
+    deps = [
+        ":test_common_lib",
+        "//source/common/jwt:jwt_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_test(
     name = "verify_pem_rsa_test",
     srcs = ["verify_pem_rsa_test.cc"],
     deps = [

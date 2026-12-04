@@ -99,6 +99,18 @@ message JwtProvider {
 
     // EdDSA using Ed25519. Matches ``EdDSA`` in the JWT header.
     EDDSA = 12;
+
+    // ML-DSA-44, as defined for JOSE by `RFC 9964 <https://datatracker.ietf.org/doc/rfc9964/>`_.
+    // Matches ``ML-DSA-44`` in the JWT header.
+    ML_DSA_44 = 13;
+
+    // ML-DSA-65, as defined for JOSE by `RFC 9964 <https://datatracker.ietf.org/doc/rfc9964/>`_.
+    // Matches ``ML-DSA-65`` in the JWT header.
+    ML_DSA_65 = 14;
+
+    // ML-DSA-87, as defined for JOSE by `RFC 9964 <https://datatracker.ietf.org/doc/rfc9964/>`_.
+    // Matches ``ML-DSA-87`` in the JWT header.
+    ML_DSA_87 = 15;
   }
 
   // Alters the payload representation in the request dynamic metadata to facilitate its use in matching.

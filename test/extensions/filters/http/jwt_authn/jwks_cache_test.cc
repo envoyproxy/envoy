@@ -278,6 +278,7 @@ providers:
     - RS256
     - ES256
     - EDDSA
+    - ML_DSA_65
   provider2:
     issuer: issuer2
 )");
@@ -286,6 +287,9 @@ providers:
   EXPECT_TRUE(data1->isAlgorithmAllowed("RS256"));
   EXPECT_TRUE(data1->isAlgorithmAllowed("ES256"));
   EXPECT_TRUE(data1->isAlgorithmAllowed("EdDSA"));
+  EXPECT_TRUE(data1->isAlgorithmAllowed("ML-DSA-65"));
+  EXPECT_FALSE(data1->isAlgorithmAllowed("ML-DSA-44"));
+  EXPECT_FALSE(data1->isAlgorithmAllowed("ML_DSA_65"));
   EXPECT_FALSE(data1->isAlgorithmAllowed("HS256"));
 
   // Without allowed_algorithms, any algorithm is allowed.

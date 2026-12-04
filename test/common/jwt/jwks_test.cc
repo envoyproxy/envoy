@@ -1346,6 +1346,64 @@ bad-pub-key
   EXPECT_EQ(jwks->keys().size(), 1);
 }
 
+// "AKP" keys (ML-DSA) are defined in RFC 9964. Keys that parse are tested in
+// verify_jwk_akp_test.cc.
+TEST(JwksParseTest, JwksAKPKeyMissingAlg) {
+  // alg is required for an AKP key
+  const std::string jwks_text = R"({"keys": [{"kty": "AKP", "pub": "AAAA"}]})";
+  auto jwks = Jwks::createFrom(jwks_text, Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyMissingAlg);
+}
+
+TEST(JwksParseTest, JwksAKPKeyBadAlg) {
+  // alg is not an ML-DSA algorithm
+  auto jwks =
+      Jwks::createFrom(R"({"keys": [{"kty": "AKP", "alg": "EdDSA", "pub": "AAAA"}]})", Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyBadAlg);
+
+  jwks =
+      Jwks::createFrom(R"({"keys": [{"kty": "AKP", "alg": "ML-DSA", "pub": "AAAA"}]})", Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyBadAlg);
+
+  // alg is not a string
+  jwks = Jwks::createFrom(R"({"keys": [{"kty": "AKP", "alg": 65, "pub": "AAAA"}]})", Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyBadAlg);
+}
+
+TEST(JwksParseTest, JwksAKPKeyMissingPub) {
+  auto jwks = Jwks::createFrom(R"({"keys": [{"kty": "AKP", "alg": "ML-DSA-65"}]})", Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyMissingPub);
+}
+
+TEST(JwksParseTest, JwksAKPKeyBadPub) {
+  auto jwks =
+      Jwks::createFrom(R"({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "pub": 1}]})", Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyBadPub);
+}
+
+#ifndef ENVOY_SSL_OPENSSL
+TEST(JwksParseTest, JwksAKPPubBadBase64) {
+  auto jwks = Jwks::createFrom(
+      R"({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "pub": "not+base64url!"}]})", Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPPubBadBase64);
+}
+
+TEST(JwksParseTest, JwksAKPPubWrongLength) {
+  // pub must be exactly the public key size of its alg
+  for (const std::string alg : {"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}) {
+    auto jwks = Jwks::createFrom(
+        R"({"keys": [{"kty": "AKP", "alg": ")" + alg + R"(", "pub": "AAAA"}]})", Jwks::JWKS);
+    EXPECT_EQ(jwks->getStatus(), Status::JwksAKPPubWrongLength);
+  }
+}
+#else
+TEST(JwksParseTest, JwksAKPKeyNotSupported) {
+  auto jwks = Jwks::createFrom(R"({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"}]})",
+                               Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyNotSupported);
+}
+#endif
+
 } // namespace
 } // namespace JwtVerify
 } // namespace Envoy
