@@ -30,6 +30,7 @@ using testing::_;
 using testing::AnyNumber;
 using testing::EndsWith;
 using testing::Return;
+using testing::ReturnRef;
 
 namespace Envoy {
 namespace TcpProxy {
@@ -1207,6 +1208,71 @@ public:
                Upstream::HostDescriptionConstSharedPtr host));
 };
 
+class MockRouterGenericUpstream : public Router::GenericUpstream {
+public:
+  MockRouterGenericUpstream() {
+    ON_CALL(*this, bytesMeter()).WillByDefault(ReturnRef(bytes_meter_));
+  }
+  MOCK_METHOD(void, encodeData, (Buffer::Instance&, bool), (override));
+  MOCK_METHOD(void, encodeMetadata, (const Http::MetadataMapVector&), (override));
+  MOCK_METHOD(Http::Status, encodeHeaders, (const Http::RequestHeaderMap&, bool), (override));
+  MOCK_METHOD(void, encodeTrailers, (const Http::RequestTrailerMap&), (override));
+  MOCK_METHOD(void, enableTcpTunneling, (), (override));
+  MOCK_METHOD(void, readDisable, (bool), (override));
+  MOCK_METHOD(void, resetStream, (), (override));
+  MOCK_METHOD(void, setAccount, (Buffer::BufferMemoryAccountSharedPtr), (override));
+  MOCK_METHOD(const StreamInfo::BytesMeterSharedPtr&, bytesMeter, (), (override));
+
+  StreamInfo::BytesMeterSharedPtr bytes_meter_{std::make_shared<StreamInfo::BytesMeter>()};
+};
+
+// An upstream HTTP filter that sends a local reply when a host is selected, or when it decodes
+// data.
+class LocalReplyUpstreamFilter : public Http::StreamDecoderFilter, public Http::UpstreamCallbacks {
+public:
+  enum class Phase { OnHostSelected, DecodeData };
+
+  LocalReplyUpstreamFilter(Phase phase, Http::Code code) : phase_(phase), code_(code) {}
+
+  // Http::StreamDecoderFilter
+  void onDestroy() override {}
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+    return Http::FilterHeadersStatus::Continue;
+  }
+  Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
+    if (phase_ == Phase::DecodeData) {
+      sendLocalReply();
+      return Http::FilterDataStatus::StopIterationNoBuffer;
+    }
+    return Http::FilterDataStatus::Continue;
+  }
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+    return Http::FilterTrailersStatus::Continue;
+  }
+  void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
+    callbacks_ = &callbacks;
+    callbacks_->upstreamCallbacks()->addUpstreamCallbacks(*this);
+  }
+
+  // Http::UpstreamCallbacks
+  void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {
+    if (phase_ == Phase::OnHostSelected) {
+      sendLocalReply();
+    }
+  }
+  void onUpstreamConnectionEstablished() override {}
+
+private:
+  void sendLocalReply() {
+    callbacks_->sendLocalReply(code_, "rejected", nullptr, std::nullopt,
+                               "upstream_filter_rejected");
+  }
+
+  const Phase phase_;
+  const Http::Code code_;
+  Http::StreamDecoderFilterCallbacks* callbacks_{};
+};
+
 TEST_F(CombinedUpstreamTest, HttpConnPoolDeleteIsPendingForwardsToCombinedUpstream) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
@@ -1249,32 +1315,8 @@ TEST_F(CombinedUpstreamTest, HttpConnPoolOnUpstreamHostSelectedWithPoolFailureIn
   TestHttpGenericConnPoolFactory factory;
   Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
 
-  class HostRejectingFilter : public Http::StreamDecoderFilter, public Http::UpstreamCallbacks {
-  public:
-    void onDestroy() override {}
-    Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
-      return Http::FilterHeadersStatus::Continue;
-    }
-    Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
-      return Http::FilterDataStatus::Continue;
-    }
-    Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
-      return Http::FilterTrailersStatus::Continue;
-    }
-    void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
-      callbacks_ = &callbacks;
-      callbacks_->upstreamCallbacks()->addUpstreamCallbacks(*this);
-    }
-    void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {
-      callbacks_->sendLocalReply(Http::Code::Forbidden, "rejected", nullptr, std::nullopt,
-                                 "host_rejected");
-    }
-    void onUpstreamConnectionEstablished() override {}
-
-    Http::StreamDecoderFilterCallbacks* callbacks_{};
-  };
-
-  auto rejecting_filter = std::make_shared<HostRejectingFilter>();
+  auto rejecting_filter = std::make_shared<LocalReplyUpstreamFilter>(
+      LocalReplyUpstreamFilter::Phase::OnHostSelected, Http::Code::Forbidden);
   EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
       .WillOnce([rejecting_filter](Http::FilterChainFactoryCallbacks& callbacks) {
         callbacks.setFilterConfigName("rejecting_filter");
@@ -1294,6 +1336,123 @@ TEST_F(CombinedUpstreamTest, HttpConnPoolOnUpstreamHostSelectedWithPoolFailureIn
                                    absl::string_view("tunnel_response:403"), _));
   EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
   pool->newStream(tcp_pool_callbacks);
+}
+
+// A local reply from an upstream HTTP filter does not come from the upstream host. It must fail
+// the tunnel even if it has a success status and a body.
+TEST_F(CombinedUpstreamTest, SuccessStatusLocalReplyFailsTunnel) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.restart_features.upstream_http_filters_with_tcp_proxy", "true"}});
+  TestHttpGenericConnPoolFactory factory;
+  Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
+
+  auto filter = std::make_shared<LocalReplyUpstreamFilter>(
+      LocalReplyUpstreamFilter::Phase::OnHostSelected, Http::Code::OK);
+  EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
+      .WillOnce([filter](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.setFilterConfigName("local_reply_filter");
+        callbacks.addStreamDecoderFilter(filter);
+        return false;
+      });
+
+  tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
+  auto pool = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
+                                             callbacks_, decoder_callbacks_, Http::CodecType::HTTP2,
+                                             downstream_stream_info_);
+  ASSERT_NE(nullptr, factory.last_pool_);
+
+  NiceMock<MockTcpGenericConnectionPoolCallbacks> tcp_pool_callbacks;
+  // Keep the upstream alive if the tunnel is established by mistake, so that the test fails
+  // without touching freed memory.
+  std::unique_ptr<GenericUpstream> established_upstream;
+  ON_CALL(tcp_pool_callbacks, onGenericPoolReady(_, _, _, _, _))
+      .WillByDefault(
+          [&established_upstream](
+              StreamInfo::StreamInfo*, std::unique_ptr<GenericUpstream>&& upstream,
+              Upstream::HostDescriptionConstSharedPtr&, const Network::ConnectionInfoProvider&,
+              Ssl::ConnectionInfoConstSharedPtr) { established_upstream = std::move(upstream); });
+  EXPECT_CALL(tcp_pool_callbacks, onGenericPoolReady(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(tcp_pool_callbacks,
+              onGenericPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                   absl::string_view("tunnel_response:200"), _));
+  EXPECT_CALL(callbacks_, onUpstreamData(_, _)).Times(0);
+  EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
+  pool->newStream(tcp_pool_callbacks);
+}
+
+// A local reply from an upstream HTTP filter in decodeData() resets an established tunnel. The TCP
+// proxy filter then schedules the upstream for deletion while encodeData() is on the stack.
+// encodeData() must consume the data and must not raise further events.
+TEST_F(CombinedUpstreamTest, LocalReplyInDecodeDataAfterTunnelEstablishedConsumesData) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.restart_features.upstream_http_filters_with_tcp_proxy", "true"}});
+  TestHttpGenericConnPoolFactory factory;
+  Registry::InjectFactory<Router::GenericConnPoolFactory> registered_factory(factory);
+
+  auto filter = std::make_shared<LocalReplyUpstreamFilter>(
+      LocalReplyUpstreamFilter::Phase::DecodeData, Http::Code::Forbidden);
+  EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
+      .WillOnce([filter](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.setFilterConfigName("local_reply_filter");
+        callbacks.addStreamDecoderFilter(filter);
+        return false;
+      });
+
+  tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
+  auto pool = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
+                                             callbacks_, decoder_callbacks_, Http::CodecType::HTTP2,
+                                             downstream_stream_info_);
+  ASSERT_NE(nullptr, factory.last_pool_);
+
+  NiceMock<MockTcpGenericConnectionPoolCallbacks> tcp_pool_callbacks;
+  std::unique_ptr<GenericUpstream> upstream;
+  EXPECT_CALL(tcp_pool_callbacks, onGenericPoolReady(_, _, _, _, _))
+      .WillOnce(
+          [&upstream](StreamInfo::StreamInfo*, std::unique_ptr<GenericUpstream>&& established,
+                      Upstream::HostDescriptionConstSharedPtr&,
+                      const Network::ConnectionInfoProvider&,
+                      Ssl::ConnectionInfoConstSharedPtr) { upstream = std::move(established); });
+
+  Router::GenericConnectionPoolCallbacks* router_pool_callbacks = nullptr;
+  EXPECT_CALL(*factory.last_pool_, newStream(_))
+      .WillOnce([&router_pool_callbacks](Router::GenericConnectionPoolCallbacks* callbacks) {
+        router_pool_callbacks = callbacks;
+      });
+  pool->newStream(tcp_pool_callbacks);
+  ASSERT_NE(nullptr, router_pool_callbacks);
+
+  // Establish the tunnel.
+  Network::Address::InstanceConstSharedPtr address =
+      Network::Utility::parseInternetAddressAndPortNoThrow("1.2.3.4:5678");
+  NiceMock<Network::MockConnectionInfoProvider> address_provider;
+  ON_CALL(address_provider, localAddress()).WillByDefault(ReturnRef(address));
+  ON_CALL(address_provider, remoteAddress()).WillByDefault(ReturnRef(address));
+  NiceMock<StreamInfo::MockStreamInfo> upstream_stream_info;
+  router_pool_callbacks->onPoolReady(std::make_unique<NiceMock<MockRouterGenericUpstream>>(),
+                                     factory.last_pool_->host_, address_provider,
+                                     upstream_stream_info, std::nullopt);
+  router_pool_callbacks->upstreamToDownstream().decodeHeaders(
+      std::make_unique<Http::TestResponseHeaderMapImpl>(
+          Http::TestResponseHeaderMapImpl{{":status", "200"}}),
+      false);
+  ASSERT_NE(nullptr, upstream);
+
+  // The upstream half-closes the tunnel, so completing the write side would close it.
+  EXPECT_CALL(callbacks_, onUpstreamData(_, true));
+  Buffer::OwnedImpl response_end;
+  router_pool_callbacks->upstreamToDownstream().decodeData(response_end, true);
+
+  // The TCP proxy filter handles the stream reset by scheduling the upstream for deletion.
+  EXPECT_CALL(decoder_callbacks_, resetStream(_, _))
+      .WillOnce(
+          [&upstream](Http::StreamResetReason, absl::string_view) { upstream->deleteIsPending(); });
+  EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
+
+  Buffer::OwnedImpl data("payload");
+  upstream->encodeData(data, true);
+  EXPECT_EQ(0, data.length());
 }
 
 } // namespace
