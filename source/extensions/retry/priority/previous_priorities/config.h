@@ -14,8 +14,8 @@ namespace Priority {
 class PreviousPrioritiesRetryPriorityFactory : public Upstream::RetryPriorityFactory {
 public:
   absl::StatusOr<Upstream::RetryPriorityFactoryCb>
-  createRetryPriorityFactory(const Protobuf::Message& config,
-                             ProtobufMessage::ValidationVisitor& validation_visitor) override;
+  createRetryPriorityFactoryCb(const Protobuf::Message& config,
+                               ProtobufMessage::ValidationVisitor& validation_visitor) override;
 
   std::string name() const override { return "envoy.retry_priorities.previous_priorities"; }
 

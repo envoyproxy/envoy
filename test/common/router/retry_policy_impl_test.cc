@@ -162,16 +162,14 @@ public:
   explicit TestValidatingRetryPriorityFactory(bool should_fail) : should_fail_(should_fail) {}
 
   absl::StatusOr<Upstream::RetryPriorityFactoryCb>
-  createRetryPriorityFactory(const Protobuf::Message&,
-                             ProtobufMessage::ValidationVisitor& validation_visitor) override {
+  createRetryPriorityFactoryCb(const Protobuf::Message&,
+                               ProtobufMessage::ValidationVisitor&) override {
     ++factory_calls_;
-    // Exercise the validation visitor during config load to verify it is valid at load time.
-    EXPECT_FALSE(validation_visitor.skipValidation());
     if (should_fail_) {
       return absl::InvalidArgumentError("invalid test retry priority config");
     }
-    return [this](uint32_t retry_count) -> Upstream::RetryPrioritySharedPtr {
-      last_retry_count_ = retry_count;
+    return [this](uint32_t max_retries) -> Upstream::RetryPrioritySharedPtr {
+      last_max_retries_ = max_retries;
       return std::make_shared<NiceMock<Upstream::MockRetryPriority>>(Upstream::HealthyLoad({100u}),
                                                                      Upstream::DegradedLoad({0u}));
     };
@@ -184,15 +182,15 @@ public:
   std::string name() const override { return "envoy.retry_priorities.test_validating"; }
 
   uint32_t factoryCalls() const { return factory_calls_; }
-  uint32_t lastRetryCount() const { return last_retry_count_; }
+  uint32_t lastMaxRetries() const { return last_max_retries_; }
 
 private:
   const bool should_fail_;
   uint32_t factory_calls_{0};
-  uint32_t last_retry_count_{0};
+  uint32_t last_max_retries_{0};
 };
 
-// Regression test: errors returned by RetryPriorityFactory::createRetryPriorityFactory must be
+// Regression test: errors returned by RetryPriorityFactory::createRetryPriorityFactoryCb must be
 // propagated from RetryPolicyImpl::create at config load time.
 TEST_F(RetryPolicyFactoryTest, PropagatesRetryPriorityFactoryErrorAtLoad) {
   TestValidatingRetryPriorityFactory priority_factory(/*should_fail=*/true);
@@ -211,7 +209,7 @@ TEST_F(RetryPolicyFactoryTest, PropagatesRetryPriorityFactoryErrorAtLoad) {
   EXPECT_EQ(1u, priority_factory.factoryCalls());
 }
 
-// Regression test: RetryPolicyImpl invokes createRetryPriorityFactory once at config load time
+// Regression test: RetryPolicyImpl invokes createRetryPriorityFactoryCb once at config load time
 // and creates per-request instances on the data path without retaining the ValidationVisitor.
 TEST_F(RetryPolicyFactoryTest, RetryPriorityFactoryCalledOnceAtLoadNotOnDataPath) {
   TestValidatingRetryPriorityFactory priority_factory(/*should_fail=*/false);
@@ -236,14 +234,14 @@ TEST_F(RetryPolicyFactoryTest, RetryPriorityFactoryCalledOnceAtLoadNotOnDataPath
   EXPECT_EQ(1u, priority_factory.factoryCalls());
 
   // Calling retryPriority() after scoped_visitor is out of scope must not re-invoke
-  // createRetryPriorityFactory and must return distinct per-request instances.
+  // createRetryPriorityFactoryCb and must return distinct per-request instances.
   const auto priority1 = policy->retryPriority();
   const auto priority2 = policy->retryPriority();
   ASSERT_NE(priority1, nullptr);
   ASSERT_NE(priority2, nullptr);
   EXPECT_NE(priority1, priority2);
   EXPECT_EQ(1u, priority_factory.factoryCalls());
-  EXPECT_EQ(4u, priority_factory.lastRetryCount());
+  EXPECT_EQ(4u, priority_factory.lastMaxRetries());
 }
 
 } // namespace

@@ -103,9 +103,9 @@ RetryPolicyImpl::RetryPolicyImpl(const envoy::config::route::v3::RetryPolicy& re
         Envoy::Config::Utility::getAndCheckFactory<Upstream::RetryPriorityFactory>(retry_priority);
     auto config = Envoy::Config::Utility::translateToFactoryConfig(retry_priority,
                                                                    validation_visitor, factory);
-    auto factory_cb_or_error = factory.createRetryPriorityFactory(*config, validation_visitor);
+    auto factory_cb_or_error = factory.createRetryPriorityFactoryCb(*config, validation_visitor);
     SET_AND_RETURN_IF_NOT_OK(factory_cb_or_error.status(), creation_status);
-    retry_priority_factory_ = std::move(*factory_cb_or_error);
+    retry_priority_factory_cb_ = std::move(*factory_cb_or_error);
   }
 
   Upstream::RetryExtensionFactoryContextImpl factory_context(common_context.singletonManager());
@@ -177,11 +177,11 @@ std::vector<Upstream::RetryHostPredicateSharedPtr> RetryPolicyImpl::retryHostPre
 }
 
 Upstream::RetryPrioritySharedPtr RetryPolicyImpl::retryPriority() const {
-  if (retry_priority_factory_ == nullptr) {
+  if (retry_priority_factory_cb_ == nullptr) {
     return nullptr;
   }
 
-  return retry_priority_factory_(num_retries_);
+  return retry_priority_factory_cb_(num_retries_);
 }
 
 RetryStatePtr RetryPolicyImpl::createRetryState(

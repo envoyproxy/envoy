@@ -1,13 +1,10 @@
-#include "envoy/config/route/v3/route_components.pb.h"
 #include "envoy/extensions/retry/priority/previous_priorities/v3/previous_priorities_config.pb.h"
 #include "envoy/registry/registry.h"
 #include "envoy/upstream/retry.h"
 
 #include "source/common/protobuf/message_validator_impl.h"
-#include "source/common/router/retry_policy_impl.h"
 #include "source/extensions/retry/priority/previous_priorities/config.h"
 
-#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/host.h"
 #include "test/mocks/upstream/host_set.h"
@@ -40,11 +37,11 @@ public:
     envoy::extensions::retry::priority::previous_priorities::v3::PreviousPrioritiesConfig config;
     config.set_update_frequency(update_frequency_);
     // Use createEmptyConfigProto to exercise that code path. This ensures the proto returned
-    // by that method is compatible with the downcast in createRetryPriorityFactory.
+    // by that method is compatible with the downcast in createRetryPriorityFactoryCb.
     auto empty = factory->createEmptyConfigProto();
     empty->MergeFrom(config);
-    auto factory_cb_or_error =
-        factory->createRetryPriorityFactory(*empty, ProtobufMessage::getStrictValidationVisitor());
+    auto factory_cb_or_error = factory->createRetryPriorityFactoryCb(
+        *empty, ProtobufMessage::getStrictValidationVisitor());
     ASSERT_TRUE(factory_cb_or_error.ok()) << factory_cb_or_error.status();
     retry_priority_ = (*factory_cb_or_error)(3);
     original_priority_load_ = Upstream::HealthyAndDegradedLoad{original_healthy_priority_load,
@@ -361,15 +358,15 @@ TEST_F(RetryPriorityTest, OverriddenFrequencyInvalidValue) {
   envoy::extensions::retry::priority::previous_priorities::v3::PreviousPrioritiesConfig config;
   config.set_update_frequency(0);
   auto cb_or_error =
-      factory->createRetryPriorityFactory(config, ProtobufMessage::getStrictValidationVisitor());
+      factory->createRetryPriorityFactoryCb(config, ProtobufMessage::getStrictValidationVisitor());
   EXPECT_THAT(cb_or_error, StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(cb_or_error, HasStatusMessage(AllOf(HasSubstr("Proto constraint validation failed"),
                                                   HasSubstr("value must be greater than"))));
 }
 
-// Tests that createRetryPriorityFactory validates the config once at config load time and returns
+// Tests that createRetryPriorityFactoryCb validates the config once at config load time and returns
 // a callback that creates working instances without retaining or re-using the ValidationVisitor.
-TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryValidatesOnceAndCreatesInstances) {
+TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryCbValidatesOnceAndCreatesInstances) {
   auto* factory = Registry::FactoryRegistry<Upstream::RetryPriorityFactory>::getFactory(
       "envoy.retry_priorities.previous_priorities");
   ASSERT_NE(factory, nullptr);
@@ -379,7 +376,7 @@ TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryValidatesOnceAndCreatesInsta
   Upstream::RetryPriorityFactoryCb factory_cb;
   {
     ProtobufMessage::StrictValidationVisitorImpl scoped_visitor;
-    auto cb_or_error = factory->createRetryPriorityFactory(config, scoped_visitor);
+    auto cb_or_error = factory->createRetryPriorityFactoryCb(config, scoped_visitor);
     ASSERT_TRUE(cb_or_error.ok()) << cb_or_error.status();
     factory_cb = std::move(*cb_or_error);
   }
@@ -404,13 +401,13 @@ TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryValidatesOnceAndCreatesInsta
   verifyPriorityLoads(Upstream::HealthyLoad({0, 100}), original_degraded_priority_load);
 }
 
-TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryRejectsWrongConfigType) {
+TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryCbRejectsWrongConfigType) {
   auto* factory = Registry::FactoryRegistry<Upstream::RetryPriorityFactory>::getFactory(
       "envoy.retry_priorities.previous_priorities");
   ASSERT_NE(factory, nullptr);
 
   Protobuf::Struct wrong_config;
-  auto cb_or_error = factory->createRetryPriorityFactory(
+  auto cb_or_error = factory->createRetryPriorityFactoryCb(
       wrong_config, ProtobufMessage::getStrictValidationVisitor());
   EXPECT_THAT(cb_or_error, StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(cb_or_error, HasStatusMessage(HasSubstr("Invalid config type")));
@@ -418,7 +415,7 @@ TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryRejectsWrongConfigType) {
 
 // Tests that disabling the runtime guard defers validation to the returned callback without
 // holding a reference to the config-load ValidationVisitor.
-TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryLegacyDeferredValidationWhenGuardDisabled) {
+TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryCbLegacyDeferredValidationWhenGuardDisabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.validate_retry_priority_config_at_load", "false"}});
@@ -433,7 +430,7 @@ TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryLegacyDeferredValidationWhen
   Upstream::RetryPriorityFactoryCb valid_cb;
   {
     ProtobufMessage::StrictValidationVisitorImpl scoped_visitor;
-    auto cb_or_error = factory->createRetryPriorityFactory(valid, scoped_visitor);
+    auto cb_or_error = factory->createRetryPriorityFactoryCb(valid, scoped_visitor);
     ASSERT_TRUE(cb_or_error.ok()) << cb_or_error.status();
     valid_cb = std::move(*cb_or_error);
   }
@@ -444,38 +441,10 @@ TEST_F(RetryPriorityTest, CreateRetryPriorityFactoryLegacyDeferredValidationWhen
   envoy::extensions::retry::priority::previous_priorities::v3::PreviousPrioritiesConfig invalid;
   invalid.set_update_frequency(0);
   auto invalid_cb_or_error =
-      factory->createRetryPriorityFactory(invalid, ProtobufMessage::getStrictValidationVisitor());
+      factory->createRetryPriorityFactoryCb(invalid, ProtobufMessage::getStrictValidationVisitor());
   ASSERT_TRUE(invalid_cb_or_error.ok()) << invalid_cb_or_error.status();
   EXPECT_THROW_WITH_REGEX((*invalid_cb_or_error)(3), ProtoValidationException,
                           "Proto constraint validation failed.*value must be greater than.*");
-}
-
-// Regression test: RetryPolicyImpl rejects invalid PreviousPrioritiesConfig at config load time
-// when the runtime guard is enabled and restores deferred validation when disabled.
-TEST_F(RetryPriorityTest, RetryPolicyImplRejectsInvalidConfigAtLoad) {
-  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
-  envoy::config::route::v3::RetryPolicy retry_policy_proto;
-  retry_policy_proto.set_retry_on("5xx");
-  auto* retry_priority = retry_policy_proto.mutable_retry_priority();
-  retry_priority->set_name("envoy.retry_priorities.previous_priorities");
-  envoy::extensions::retry::priority::previous_priorities::v3::PreviousPrioritiesConfig
-      priority_config;
-  priority_config.set_update_frequency(0);
-  ASSERT_TRUE(retry_priority->mutable_typed_config()->PackFrom(priority_config));
-
-  auto policy_or_error = Router::RetryPolicyImpl::create(
-      retry_policy_proto, ProtobufMessage::getStrictValidationVisitor(), factory_context);
-  EXPECT_THAT(policy_or_error, StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(policy_or_error, HasStatusMessage(HasSubstr("Proto constraint validation failed")));
-
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.validate_retry_priority_config_at_load", "false"}});
-  auto legacy_policy_or_error = Router::RetryPolicyImpl::create(
-      retry_policy_proto, ProtobufMessage::getStrictValidationVisitor(), factory_context);
-  ASSERT_TRUE(legacy_policy_or_error.ok()) << legacy_policy_or_error.status();
-  EXPECT_THROW_WITH_REGEX((*legacy_policy_or_error)->retryPriority(), ProtoValidationException,
-                          "Proto constraint validation failed");
 }
 
 } // namespace

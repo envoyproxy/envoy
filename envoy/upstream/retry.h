@@ -146,8 +146,10 @@ public:
 
 /**
  * Callback that instantiates a per-request RetryPriority from an already-validated config.
+ * Invoked concurrently from worker threads on the data path; implementations must be thread-safe
+ * and must not throw.
  */
-using RetryPriorityFactoryCb = std::function<RetryPrioritySharedPtr(uint32_t retry_count)>;
+using RetryPriorityFactoryCb = std::function<RetryPrioritySharedPtr(uint32_t max_retries)>;
 
 /**
  * Factory for RetryPriority.
@@ -157,10 +159,16 @@ public:
   /**
    * Validates `config` at config-load time and returns a factory callback that creates
    * per-request RetryPriority instances on the data path.
+   *
+   * @param config proto configuration for this retry priority extension.
+   * @param validation_visitor visitor used to validate `config`; only valid for the duration of
+   *        this call and must not be retained by the returned callback.
+   * @return a thread-safe, non-throwing factory callback for creating per-request RetryPriority
+   *         instances on worker threads, or an error status if `config` is invalid.
    */
   virtual absl::StatusOr<RetryPriorityFactoryCb>
-  createRetryPriorityFactory(const Protobuf::Message& config,
-                             ProtobufMessage::ValidationVisitor& validation_visitor) PURE;
+  createRetryPriorityFactoryCb(const Protobuf::Message& config,
+                               ProtobufMessage::ValidationVisitor& validation_visitor) PURE;
 
   std::string category() const override { return "envoy.retry_priorities"; }
 };

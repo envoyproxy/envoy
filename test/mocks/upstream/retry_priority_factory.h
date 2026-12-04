@@ -16,8 +16,8 @@ public:
   MockRetryPriorityFactory(const MockRetryPriority& retry_priority)
       : retry_priority_(retry_priority) {}
   absl::StatusOr<RetryPriorityFactoryCb>
-  createRetryPriorityFactory(const Protobuf::Message&,
-                             ProtobufMessage::ValidationVisitor&) override {
+  createRetryPriorityFactoryCb(const Protobuf::Message&,
+                               ProtobufMessage::ValidationVisitor&) override {
     return [this](uint32_t) -> RetryPrioritySharedPtr {
       return std::make_shared<NiceMock<MockRetryPriority>>(retry_priority_);
     };

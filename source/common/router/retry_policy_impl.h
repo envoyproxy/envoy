@@ -88,7 +88,7 @@ private:
       retry_host_predicate_configs_;
   // Factory callback used to create a per-request RetryPriority from an already-validated config.
   // Empty when no RetryPriority is configured.
-  Upstream::RetryPriorityFactoryCb retry_priority_factory_;
+  Upstream::RetryPriorityFactoryCb retry_priority_factory_cb_;
   uint32_t host_selection_attempts_{1};
   std::vector<uint32_t> retriable_status_codes_;
   std::vector<Http::HeaderMatcherSharedPtr> retriable_headers_;
