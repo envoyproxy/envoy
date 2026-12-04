@@ -15,6 +15,7 @@
 #include "source/common/quic/envoy_quic_server_connection.h"
 #include "source/common/quic/envoy_quic_server_session.h"
 #include "source/common/quic/envoy_quic_utils.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_features.h"
 
 #include "quiche/quic/core/crypto/quic_crypto_server_config.h"
@@ -107,6 +108,9 @@ std::unique_ptr<quic::QuicSession> EnvoyQuicDispatcher::CreateQuicSession(
   auto stream_info = std::make_unique<StreamInfo::StreamInfoImpl>(
       dispatcher_.timeSource(), connection_socket->connectionInfoProviderSharedPtr(),
       StreamInfo::FilterState::LifeSpan::Connection);
+  // Let the extensible runtime provider, if any, set up its connection-level state before the
+  // listener filters run.
+  ExtensibleRuntime::onConnectionAccepted(*connection_socket, *stream_info);
 
   auto listener_filter_manager = std::make_unique<QuicListenerFilterManagerImpl>(
       dispatcher_, *connection_socket, *stream_info);

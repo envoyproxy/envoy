@@ -18,6 +18,8 @@
 #include "source/common/quic/envoy_quic_server_session.h"
 #include "source/common/quic/envoy_quic_utils.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
+#include "source/common/runtime/extensible_runtime.h"
+#include "source/common/singleton/threadsafe_singleton.h"
 #include "source/extensions/quic/crypto_stream/envoy_quic_crypto_server_stream.h"
 #include "source/server/configuration_impl.h"
 
@@ -25,6 +27,7 @@
 #include "test/common/quic/test_utils.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/network/mocks.h"
+#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
@@ -399,6 +402,42 @@ TEST_P(EnvoyQuicDispatcherTest, CloseConnectionDuringListenerFilterInstallation)
   EXPECT_CALL(listener_config_.filter_chain_factory_, createQuicListenerFilterChain(_))
       .WillRepeatedly(Return(false));
   EXPECT_CALL(listener_config_.filter_chain_factory_, createNetworkFilterChain(_, _)).Times(0u);
+
+  // Set QuicDispatcher::new_sessions_allowed_per_event_loop_ to
+  // |kNumSessionsToCreatePerLoopForTests| so that received CHLOs can be
+  // processed immediately.
+  envoy_quic_dispatcher_.ProcessBufferedChlos(kNumSessionsToCreatePerLoopForTests);
+  quic::QuicSocketAddress peer_addr(version_ == Network::Address::IpVersion::v4
+                                        ? quic::QuicIpAddress::Loopback4()
+                                        : quic::QuicIpAddress::Loopback6(),
+                                    54321);
+
+  processValidChloPacket(peer_addr);
+  EXPECT_EQ(0u, envoy_quic_dispatcher_.NumSessions());
+}
+
+TEST_P(EnvoyQuicDispatcherTest, ExtensibleRuntimeProviderNotifiedBeforeListenerFilters) {
+  auto provider = std::make_unique<testing::NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  bool provider_notified = false;
+  EXPECT_CALL(*provider_ptr, onConnectionAccepted(_, _))
+      .WillOnce([&provider_notified](const Network::ConnectionSocket& socket,
+                                     StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ("h3", socket.requestedApplicationProtocols()[0]);
+        EXPECT_EQ(&socket.connectionInfoProvider(), &stream_info.downstreamAddressProvider());
+        provider_notified = true;
+      });
+
+  EXPECT_CALL(listener_config_, filterChainFactory());
+  // The provider should be notified before the listener filter chain is created. Fail the listener
+  // filter chain so that no session is created.
+  EXPECT_CALL(listener_config_.filter_chain_factory_, createQuicListenerFilterChain(_))
+      .WillOnce([&provider_notified](Network::QuicListenerFilterManager&) {
+        EXPECT_TRUE(provider_notified);
+        return false;
+      });
 
   // Set QuicDispatcher::new_sessions_allowed_per_event_loop_ to
   // |kNumSessionsToCreatePerLoopForTests| so that received CHLOs can be
