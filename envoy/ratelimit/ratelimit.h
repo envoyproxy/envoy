@@ -227,9 +227,10 @@ enum class OverallStatus {
  */
 struct DescriptorStatus {
   enum class Code {
-    // No limit matched this descriptor or it was not evaluated.
+    // The backend reported an unknown status, or no limit matched the descriptor.
     Unknown,
-    // The descriptor was evaluated and is under limit.
+    // The descriptor is under limit. A global RLS backend may also report Ok without
+    // ``current_limit`` when no limit matched the descriptor.
     Ok,
     // The descriptor exceeded its limit.
     OverLimit,
@@ -238,6 +239,8 @@ struct DescriptorStatus {
   Code code{Code::Unknown};
   // True when a shadow-mode rule exceeded its limit (supported by both RLS and local_ratelimit).
   bool shadow_over_limit{false};
+  // This field holds the limit configuration for this descriptor when the backend reports it.
+  // ``RateLimitOverride`` does not carry the optional RLS limit name.
   std::optional<RateLimitOverride> current_limit;
   std::optional<uint64_t> limit_remaining;
   std::optional<std::chrono::milliseconds> duration_until_reset;
@@ -245,6 +248,9 @@ struct DescriptorStatus {
 
 /**
  * Enforcement decision returned by a ResponseConsumer.
+ *
+ * Filter implementations ignore ``Allow`` and ``Reject`` when ``overall_status`` is
+ * ``OverallStatus::Error``, and instead follow their configured failure-mode policy.
  */
 enum class ResponseDecision {
   // Keep the rate limit filter's default enforcement decision.
@@ -262,8 +268,8 @@ enum class ResponseDecision {
  */
 struct ResponseConsumerResult {
   ResponseDecision decision{ResponseDecision::Default};
-  // When true, the filter clears the downstream route cache after consume() returns (for example,
-  // after mutating request headers that affect routing).
+  // When true, the filter clears the downstream route cache after consume() returns if the request
+  // continues (for example, after mutating request headers that affect routing).
   bool clear_route_cache{false};
 };
 
