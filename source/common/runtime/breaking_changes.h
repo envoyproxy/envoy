@@ -7,6 +7,7 @@
 #include "envoy/stream_info/filter_state.h"
 
 #include "source/common/runtime/breaking_changes_flags.h"
+#include "source/common/runtime/extensible_runtime.h"
 
 #include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
@@ -30,7 +31,14 @@ ABSL_DECLARE_FLAG(bool, breaking_change_observability_enabled);
 // Declare all breaking changes flags, so they can be accessed directly for efficiency.
 ALL_BREAKING_CHANGES(DECLARE_BREAKING_CHANGE, DECLARE_BREAKING_CHANGE)
 
-#define BREAKING_CHANGE_ENABLED(name) absl::GetFlag(FLAGS_envoy_reloadable_features_##name)
+// The macros below call the ExtensibleRuntime functions to evaluate a breaking change.
+#define BREAKING_CHANGE_ENABLED(name)                                                              \
+  ::Envoy::ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_##name,        \
+                                                    "envoy.reloadable_features." #name)
+
+#define REQUEST_BREAKING_CHANGE_ENABLED(name, stream_info)                                         \
+  ::Envoy::ExtensibleRuntime::requestRuntimeFeatureEnabled(                                        \
+      FLAGS_envoy_reloadable_features_##name, "envoy.reloadable_features." #name, stream_info)
 
 namespace Envoy {
 namespace Runtime {

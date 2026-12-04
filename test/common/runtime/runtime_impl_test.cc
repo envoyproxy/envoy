@@ -41,6 +41,9 @@
 #include "quiche/common/platform/api/quiche_flags.h"
 #endif
 
+ABSL_DECLARE_FLAG(bool, envoy_reloadable_features_test_feature_false);
+ABSL_DECLARE_FLAG(bool, envoy_reloadable_features_test_feature_true);
+
 using testing::_;
 using testing::ElementsAre;
 using testing::MockFunction;
@@ -1070,6 +1073,27 @@ TEST(ExtensibleRuntimeTest, DefaultFallbackWithoutProvider) {
       "envoy.reloadable_features.test_feature_false", stream_info));
   EXPECT_TRUE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
       "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_FALSE(
+      ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_test_feature_false,
+                                               "envoy.reloadable_features.test_feature_false"));
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_test_feature_true,
+                                               "envoy.reloadable_features.test_feature_true"));
+
+  EXPECT_FALSE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_false,
+      "envoy.reloadable_features.test_feature_false", stream_info));
+  EXPECT_TRUE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_true,
+      "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_false,
+      "envoy.reloadable_features.test_feature_false", stream_info));
+  EXPECT_TRUE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_true,
+      "envoy.reloadable_features.test_feature_true", stream_info));
 }
 
 TEST(ExtensibleRuntimeTest, EvaluatesWithRegisteredProvider) {
@@ -1093,6 +1117,26 @@ TEST(ExtensibleRuntimeTest, EvaluatesWithRegisteredProvider) {
                                  "envoy.reloadable_features.test_feature_true", Ref(stream_info)))
       .WillOnce(Return(false));
   EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      "envoy.reloadable_features.test_feature_true", stream_info));
+
+  EXPECT_CALL(*provider_ptr, runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled(FLAGS_envoy_reloadable_features_test_feature_false,
+                                               "envoy.reloadable_features.test_feature_false"));
+
+  EXPECT_CALL(*provider_ptr, connectionRuntimeFeatureEnabled(
+                                 "envoy.reloadable_features.test_feature_false", Ref(stream_info)))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(ExtensibleRuntime::connectionRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_false,
+      "envoy.reloadable_features.test_feature_false", stream_info));
+
+  EXPECT_CALL(*provider_ptr, requestRuntimeFeatureEnabled(
+                                 "envoy.reloadable_features.test_feature_true", Ref(stream_info)))
+      .WillOnce(Return(false));
+  EXPECT_FALSE(ExtensibleRuntime::requestRuntimeFeatureEnabled(
+      FLAGS_envoy_reloadable_features_test_feature_true,
       "envoy.reloadable_features.test_feature_true", stream_info));
 }
 
