@@ -1093,6 +1093,12 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
         HostsSource(priority, HostsSource::SourceType::LocalityDegradedHosts, locality_index),
         host_set->degradedHostsPerLocality().get()[locality_index]);
   }
+
+  if (noHostsAreInSlowStart()) {
+    priorities_pending_slow_start_refresh_.erase(priority);
+  } else {
+    priorities_pending_slow_start_refresh_.insert(priority);
+  }
 }
 
 bool EdfLoadBalancerBase::isSlowStartEnabled() const {
@@ -1111,6 +1117,17 @@ bool EdfLoadBalancerBase::noHostsAreInSlowStart() const {
   return true;
 }
 
+void EdfLoadBalancerBase::refreshIfSlowStartWindowEnded(uint32_t priority) {
+  if (!priorities_pending_slow_start_refresh_.contains(priority) || !noHostsAreInSlowStart()) {
+    return;
+  }
+
+  // Slow start can end without a host set update. Rebuild once lazily so equal-weight hosts return
+  // to unweighted selection instead of continuing to use the scheduler built during slow start.
+  priorities_pending_slow_start_refresh_.erase(priority);
+  refresh(priority);
+}
+
 HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* context) {
   if (tooManyPreconnects(stashed_random_.size(), total_healthy_hosts_)) {
     return nullptr;
@@ -1121,6 +1138,7 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
     return nullptr;
   }
 
+  refreshIfSlowStartWindowEnded(hosts_source->priority_);
   auto scheduler_it = scheduler_.find(*hosts_source);
   // We should always have a scheduler for any return value from
   // hostSourceToUse() via the construction in refresh();
@@ -1147,6 +1165,8 @@ HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* cont
   if (!hosts_source) {
     return nullptr;
   }
+
+  refreshIfSlowStartWindowEnded(hosts_source->priority_);
   auto scheduler_it = scheduler_.find(*hosts_source);
   // We should always have a scheduler for any return value from
   // hostSourceToUse() via the construction in refresh();
