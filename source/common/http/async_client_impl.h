@@ -146,7 +146,9 @@ public:
     auto watermark_callbacks = watermark_callbacks_;
     watermark_callbacks_.reset();
     if (downstream_watermark_callbacks_ != nullptr) {
-      // Clear after removal so FilterManager's unwind forwards to the live UpstreamRequest.
+      // Clear after removal: the side-stream's UpstreamRequest is still alive (e.g., during
+      // graceful or deferred close when the stream outlives the filter), so FilterManager's
+      // unwind must be forwarded to re-enable reads.
       watermark_callbacks->removeDownstreamWatermarkCallbacks(*this);
       downstream_watermark_callbacks_ = nullptr;
     }
@@ -256,8 +258,8 @@ private:
   void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) override {
     if (downstream_watermark_callbacks_ != nullptr) {
       ASSERT(downstream_watermark_callbacks_ == &callbacks);
-      // Clear before removal so FilterManager's unwind is swallowed during UpstreamRequest
-      // teardown.
+      // Clear before removal: UpstreamRequest is being torn down, so FilterManager's unwind
+      // must be swallowed to avoid use-after-free issues.
       downstream_watermark_callbacks_ = nullptr;
       if (watermark_callbacks_.has_value()) {
         watermark_callbacks_->removeDownstreamWatermarkCallbacks(*this);
