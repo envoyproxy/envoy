@@ -9,6 +9,10 @@
 #include "source/common/coroutine/dispatcher_executor.h"
 #include "source/common/coroutine/launch.h"
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
+#include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
+#include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
+#include "source/extensions/filters/http/ai_protocol_manager/stream_payload.h"
 
 #include "test/extensions/filters/http/ai_protocol_manager/fake_bridge.h"
 #include "test/mocks/event/mocks.h"
@@ -26,6 +30,7 @@ namespace HttpFilters {
 namespace AiProtocolManager {
 namespace {
 
+using ::Envoy::StatusHelpers::HasStatusCode;
 using ::Envoy::StatusHelpers::IsOk;
 
 class ChainWriterTest : public testing::Test {
@@ -38,6 +43,19 @@ protected:
   // Runs until no posted, current-iteration, or next-iteration callbacks remain queued (returning
   // immediately once work completes or parks on a watermark).
   void drain() { dispatcher_->run(Event::Dispatcher::RunType::Block); }
+
+  PayloadReaderSharedPtr store(absl::string_view bytes) {
+    InMemoryExternalBufferFactory factory;
+    std::shared_ptr<ExternalBuffer> ext = factory.createBuffer(*dispatcher_);
+    ext->write(std::make_unique<Buffer::OwnedImpl>(bytes), /*end_stream=*/true,
+               [](ExternalBufferStatus) {});
+    drain();
+    return PayloadReader::fromExternalBuffer(std::move(ext));
+  }
+
+  Coroutine::Task<absl::Status> stream(PayloadReader& reader, uint64_t offset, uint64_t length) {
+    co_return co_await streamPayload(reader, offset, length, writer_);
+  }
 
   Coroutine::Task<absl::Status> inject(Buffer::Instance& data) {
     co_return co_await writer_.inject(data);
@@ -59,6 +77,155 @@ protected:
   std::shared_ptr<Coroutine::DispatcherExecutor> executor_;
   absl::Status result_ = absl::UnknownError("never completed");
 };
+
+TEST_F(ChainWriterTest, StreamsARangeOfTheReader) {
+  PayloadReaderSharedPtr reader = store("0123456789");
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 2, 4));
+  drain();
+
+  EXPECT_THAT(result_, IsOk());
+  EXPECT_EQ(injected(), "2345");
+}
+
+// Streaming a payload spanning > ChainWriter::WriteChunkSize and exceeding the 8-chunk
+// per-iteration injection budget yields across event-loop iterations and delivers every byte.
+TEST_F(ChainWriterTest, StreamsMultiChunkPayloadExceedingInjectionBudget) {
+  std::string payload;
+  payload.reserve(10 * ChainWriter::WriteChunkSize + 123);
+  for (size_t i = 0; i < 10; ++i) {
+    payload.append(ChainWriter::WriteChunkSize, static_cast<char>('a' + i));
+  }
+  payload.append(123, 'z');
+
+  PayloadReaderSharedPtr reader = store(payload);
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, payload.size()));
+  drain();
+
+  EXPECT_THAT(result_, IsOk());
+  EXPECT_EQ(injected(), payload);
+  EXPECT_EQ(bridge_.inject_calls_, 11);
+}
+
+// Raising the write high watermark mid-stream pauses streamPayload() until the watermark drops,
+// then resumes and injects the remaining chunks in order.
+TEST_F(ChainWriterTest, StreamsWithWatermarkPauseAndResumeMidStream) {
+  const std::string payload = std::string(ChainWriter::WriteChunkSize, 'a') +
+                              std::string(ChainWriter::WriteChunkSize, 'b') +
+                              std::string(ChainWriter::WriteChunkSize, 'c');
+  PayloadReaderSharedPtr reader = store(payload);
+
+  bridge_.on_inject_ = [this]() {
+    if (bridge_.inject_calls_ == 1) {
+      bridge_.raiseWriteWatermark();
+    }
+  };
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, payload.size()));
+  drain();
+
+  EXPECT_EQ(bridge_.inject_calls_, 1);
+  EXPECT_EQ(injected(), std::string(ChainWriter::WriteChunkSize, 'a'));
+  EXPECT_EQ(result_.code(), absl::StatusCode::kUnknown);
+
+  bridge_.lowerWriteWatermark();
+  drain();
+
+  EXPECT_THAT(result_, IsOk());
+  EXPECT_EQ(bridge_.inject_calls_, 3);
+  EXPECT_EQ(injected(), payload);
+}
+
+// Per ExternalBuffer's exact-length contract, a short chunk returned by an ExternalBuffer is
+// rejected by PayloadReader and propagated as DataLossError by streamPayload().
+TEST_F(ChainWriterTest, ShortExternalChunkReturnsDataLoss) {
+  class ShortChunkExternalBuffer : public ExternalBuffer {
+  public:
+    void write(Buffer::InstancePtr, bool, WriteCallback done) override {
+      done(ExternalBufferStatus::Ok);
+    }
+    void read(uint64_t, uint64_t, ReadCallback done) override {
+      done(ExternalBufferStatus::Ok, std::make_unique<Buffer::OwnedImpl>("01"));
+    }
+    uint64_t length() const override { return 4; }
+  };
+
+  PayloadReaderSharedPtr reader =
+      PayloadReader::fromExternalBuffer(std::make_shared<ShortChunkExternalBuffer>());
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 4));
+  drain();
+
+  EXPECT_THAT(result_, HasStatusCode(absl::StatusCode::kDataLoss));
+  EXPECT_TRUE(reader->hasFailed());
+  EXPECT_EQ(injected(), "");
+}
+
+// Streaming from a pending external reader suspends until completeExternalHandoff() makes the
+// backing ExternalBuffer available, then injects the requested range.
+TEST_F(ChainWriterTest, StreamsFromPendingExternalReaderAfterHandoff) {
+  PayloadReaderSharedPtr reader = PayloadReader::createPendingExternal(10);
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 2, 6));
+  drain();
+
+  EXPECT_EQ(result_.code(), absl::StatusCode::kUnknown);
+  EXPECT_EQ(injected(), "");
+
+  InMemoryExternalBufferFactory factory;
+  std::shared_ptr<ExternalBuffer> ext = factory.createBuffer(*dispatcher_);
+  ext->write(std::make_unique<Buffer::OwnedImpl>("0123456789"), /*end_stream=*/true,
+             [](ExternalBufferStatus) {});
+  drain();
+
+  reader->completeExternalHandoff(std::move(ext));
+  drain();
+
+  EXPECT_THAT(result_, IsOk());
+  EXPECT_EQ(injected(), "234567");
+}
+
+TEST_F(ChainWriterTest, EmptyRangeCompletesWithoutSuspending) {
+  Buffer::OwnedImpl empty;
+  PayloadReaderSharedPtr reader = PayloadReader::fromInMemory(empty);
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 0));
+
+  EXPECT_THAT(result_, IsOk());
+  EXPECT_EQ(injected(), "");
+}
+
+TEST_F(ChainWriterTest, OutOfBoundsStreamReturnsInvalidArgument) {
+  PayloadReaderSharedPtr reader = store("hello");
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 3, 5));
+  drain();
+
+  EXPECT_THAT(result_, HasStatusCode(absl::StatusCode::kInvalidArgument));
+  EXPECT_EQ(injected(), "");
+}
+
+TEST_F(ChainWriterTest, PendingExternalHandoffFailureReturnsDataLoss) {
+  PayloadReaderSharedPtr reader = PayloadReader::createPendingExternal(4);
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 4));
+  reader->failExternalHandoff();
+  drain();
+
+  EXPECT_THAT(result_, HasStatusCode(absl::StatusCode::kDataLoss));
+  EXPECT_EQ(injected(), "");
+}
+
+TEST_F(ChainWriterTest, FailedZeroLengthReaderReturnsDataLoss) {
+  PayloadReaderSharedPtr reader = PayloadReader::createFailed(0);
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 0));
+
+  EXPECT_THAT(result_, HasStatusCode(absl::StatusCode::kDataLoss));
+  EXPECT_EQ(injected(), "");
+}
+
+TEST_F(ChainWriterTest, CancelStopsAPendingRangeStream) {
+  PayloadReaderSharedPtr reader = store("0123456789");
+  Coroutine::DetachedHandle handle = launch(stream(*reader, 0, 10));
+  handle.cancel();
+  drain();
+
+  EXPECT_EQ(result_.code(), absl::StatusCode::kCancelled);
+  EXPECT_EQ(injected(), "");
+}
 
 TEST_F(ChainWriterTest, InjectsTheCallersBytesAndDrainsThem) {
   Buffer::OwnedImpl data;
