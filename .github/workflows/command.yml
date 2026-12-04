@@ -11,9 +11,9 @@ on:
     - created
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
-  _TS_1: &ts-command envoyproxy/toolshed/actions/github/command@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
-  _TS_2: &ts-envoy-retest envoyproxy/toolshed/actions/envoy/retest@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_1: &ts-command envoyproxy/toolshed/actions/github/command@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_2: &ts-envoy-retest envoyproxy/toolshed/actions/envoy/retest@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
   CI_DEBUG: ${{ vars.CI_DEBUG }}
 
 
