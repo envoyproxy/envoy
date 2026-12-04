@@ -11,13 +11,17 @@ namespace Envoy {
 namespace Quic {
 
 // Shared SSL_CTX callback bridge for QUIC connections, used when Envoy-managed session ticket
-// processing, the QUIC key log feature, or downstream client certificate validation is enabled.
+// processing, the QUIC key log feature, downstream client certificate validation, or ClientHello
+// fingerprinting is enabled.
 class EnvoyTlsServerHandshaker : public quic::TlsServerHandshaker {
 public:
+  // If ``scope_resumption`` is true, resumption is bound to the session context id of the pinned
+  // server context, and refused when that id is empty. If it is false, resumption is left as the
+  // default QUICHE handshaker leaves it, apart from ``disable_resumption``.
   EnvoyTlsServerHandshaker(quic::QuicSession* session,
                            const quic::QuicCryptoServerConfig* crypto_config,
                            Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption,
-                           bool enable_ja3_fingerprinting = false,
+                           bool scope_resumption = true, bool enable_ja3_fingerprinting = false,
                            bool enable_ja4_fingerprinting = false);
 
   // Session ticket key callback installed on the QUICHE ssl context.

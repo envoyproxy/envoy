@@ -15,28 +15,30 @@ namespace Quic {
 
 EnvoyTlsServerHandshaker::EnvoyTlsServerHandshaker(
     quic::QuicSession* session, const quic::QuicCryptoServerConfig* crypto_config,
-    Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption,
+    Ssl::ServerContextSharedPtr pinned_ssl_ctx, bool disable_resumption, bool scope_resumption,
     bool enable_ja3_fingerprinting, bool enable_ja4_fingerprinting)
     : TlsServerHandshaker(session, crypto_config), pinned_ssl_ctx_(std::move(pinned_ssl_ctx)),
       enable_ja3_fingerprinting_(enable_ja3_fingerprinting),
       enable_ja4_fingerprinting_(enable_ja4_fingerprinting) {
   SSL_set_ex_data(ssl(), handshakerExDataIndex(), this);
   bool refuse_resumption = disable_resumption;
-  // The pinned server context is null until the downstream secrets are loaded, and its session
-  // context id is empty for a dynamic certificate selector. Resumption cannot be scoped in either
-  // case, so refuse it and force a full handshake that re-validates the client certificate.
-  auto* context = pinnedServerContext();
-  const absl::Span<const uint8_t> session_context_id =
-      context != nullptr ? context->sessionContextId() : absl::Span<const uint8_t>();
-  if (session_context_id.empty()) {
-    refuse_resumption = true;
-  } else {
-    // Bind resumption to the matched configuration so a resumed session cannot reuse the client
-    // certificate verdict from a different configuration. This mirrors the TCP TLS session id
-    // context, set per connection because QUIC shares one `SSL_CTX` per listener.
-    const int rc =
-        SSL_set_session_id_context(ssl(), session_context_id.data(), session_context_id.size());
-    RELEASE_ASSERT(rc == 1, "Failed to set the QUIC session id context.");
+  if (scope_resumption) {
+    // The pinned server context is null until the downstream secrets are loaded, and its session
+    // context id is empty for a dynamic certificate selector. Resumption cannot be scoped in either
+    // case, so refuse it and force a full handshake that re-validates the client certificate.
+    auto* context = pinnedServerContext();
+    const absl::Span<const uint8_t> session_context_id =
+        context != nullptr ? context->sessionContextId() : absl::Span<const uint8_t>();
+    if (session_context_id.empty()) {
+      refuse_resumption = true;
+    } else {
+      // Bind resumption to the matched configuration so a resumed session cannot reuse the client
+      // certificate verdict from a different configuration. This mirrors the TCP TLS session id
+      // context, set per connection because QUIC shares one `SSL_CTX` per listener.
+      const int rc =
+          SSL_set_session_id_context(ssl(), session_context_id.data(), session_context_id.size());
+      RELEASE_ASSERT(rc == 1, "Failed to set the QUIC session id context.");
+    }
   }
   if (refuse_resumption) {
     DisableResumption();

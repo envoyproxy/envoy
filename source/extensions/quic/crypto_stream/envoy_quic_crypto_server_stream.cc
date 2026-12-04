@@ -54,8 +54,11 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
                          !server_ctx->hasSessionTicketKeys();
   }
 
+  // Fingerprinting only reads the ClientHello, so when it is the only reason to use the Envoy
+  // handshaker, resumption is left as the default handshaker leaves it.
+  const bool scope_resumption = ticket_support || keylog_support || validates_client_cert;
   return std::make_unique<EnvoyTlsServerHandshaker>(
-      session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption,
+      session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption, scope_resumption,
       factory.ja3FingerprintingEnabled(), factory.ja4FingerprintingEnabled());
 }
 

@@ -32,6 +32,36 @@ namespace Quic {
 
 namespace {
 
+// Enables JA3 and JA4 fingerprinting on the QUIC transport socket of the first filter chain.
+void enableClientHelloFingerprinting(ConfigHelper& config_helper) {
+  config_helper.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* ts = bootstrap.mutable_static_resources()
+                   ->mutable_listeners(0)
+                   ->mutable_filter_chains(0)
+                   ->mutable_transport_socket();
+    auto quic_transport_socket_config = MessageUtil::anyConvert<
+        envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+        *ts->mutable_typed_config());
+    quic_transport_socket_config.mutable_enable_ja3_fingerprinting()->set_value(true);
+    quic_transport_socket_config.mutable_enable_ja4_fingerprinting()->set_value(true);
+    std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+  });
+}
+
+// The JA3 hash is an MD5 digest. The JA4 fingerprint starts with `q` for QUIC, followed by the TLS
+// version, SNI presence, cipher and extension counts and the first and last ALPN characters.
+constexpr absl::string_view JA3Regex = "[0-9a-f]{32}";
+constexpr absl::string_view JA4Regex = "q13[di][0-9]{4}h3_[0-9a-f]{12}_[0-9a-f]{12}";
+
+void expectFingerprintHeaders(const Http::RequestHeaderMap& headers) {
+  ASSERT_EQ(1, headers.get(Http::LowerCaseString("x-ja3")).size());
+  ASSERT_EQ(1, headers.get(Http::LowerCaseString("x-ja4")).size());
+  EXPECT_THAT(headers.get(Http::LowerCaseString("x-ja3"))[0]->value().getStringView(),
+              testing::MatchesRegex(std::string(JA3Regex)));
+  EXPECT_THAT(headers.get(Http::LowerCaseString("x-ja4"))[0]->value().getStringView(),
+              testing::MatchesRegex(std::string(JA4Regex)));
+}
+
 bool dualStackUdpIsBindable() {
   const auto address = Network::Test::getAnyAddress(Network::Address::IpVersion::v6, true);
   auto& syscalls = Api::OsSysCallsSingleton::get();
@@ -120,24 +150,59 @@ TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprintsAreNotComputedByDefault) 
 }
 
 TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprints) {
-  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-    auto* ts = bootstrap.mutable_static_resources()
-                   ->mutable_listeners(0)
-                   ->mutable_filter_chains(0)
-                   ->mutable_transport_socket();
-    auto quic_transport_socket_config = MessageUtil::anyConvert<
-        envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
-        *ts->mutable_typed_config());
-    quic_transport_socket_config.mutable_enable_ja3_fingerprinting()->set_value(true);
-    quic_transport_socket_config.mutable_enable_ja4_fingerprinting()->set_value(true);
-    std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
-  });
+  enableClientHelloFingerprinting(config_helper_);
   useAccessLog("%TLS_JA3_FINGERPRINT% %TLS_JA4_FINGERPRINT%");
   testRouterHeaderOnlyRequestAndResponse();
-  // The JA3 hash is an MD5 digest. The JA4 fingerprint starts with `q` for QUIC, followed by the
-  // TLS version, SNI presence, cipher and extension counts and the first and last ALPN characters.
   EXPECT_THAT(waitForAccessLog(access_log_name_),
-              testing::MatchesRegex("[0-9a-f]{32} q13[di][0-9]{4}h3_[0-9a-f]{12}_[0-9a-f]{12}"));
+              testing::MatchesRegex(absl::StrCat(JA3Regex, " ", JA4Regex)));
+}
+
+// A resumed connection sends its ClientHello again, so its fingerprints are available to filters
+// decoding a 0-RTT request, and enabling fingerprinting does not prevent resumption.
+TEST_P(QuicHttpIntegrationTest, ClientHelloFingerprintsOnZeroRttRequest) {
+  // Make sure all connections use the same PersistentQuicInfoImpl.
+  concurrency_ = 1;
+  enableClientHelloFingerprinting(config_helper_);
+  // The request headers are added from the connection's fingerprints while the request is decoded.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* vhost = hcm.mutable_route_config()->mutable_virtual_hosts(0);
+        auto* ja3 = vhost->add_request_headers_to_add()->mutable_header();
+        ja3->set_key("x-ja3");
+        ja3->set_value("%TLS_JA3_FINGERPRINT%");
+        auto* ja4 = vhost->add_request_headers_to_add()->mutable_header();
+        ja4->set_key("x-ja4");
+        ja4->set_value("%TLS_JA4_FINGERPRINT%");
+      });
+  initialize();
+
+  // The first connection does a full handshake and receives a session ticket.
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  expectFingerprintHeaders(upstream_request_->headers());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response1->waitForEndStream());
+  codec_client_->close();
+
+  // The second connection resumes and sends its request as early data.
+  codec_client_ = makeRawHttp3Connection(makeClientConnection(lookupPort("http")), std::nullopt,
+                                         /*wait_for_1rtt_key*/ false);
+  auto response2 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  EXPECT_THAT(upstream_request_->headers(), ContainsHeader(Http::Headers::get().EarlyData, "1"));
+  // The resumed ClientHello offers a pre-shared key and early data, so its fingerprints differ from
+  // those of the first connection.
+  expectFingerprintHeaders(upstream_request_->headers());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EnvoyQuicClientSession* quic_session =
+      static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
+  EXPECT_TRUE(static_cast<quic::QuicCryptoClientStream*>(
+                  quic::test::QuicSessionPeer::GetMutableCryptoStream(quic_session))
+                  ->EarlyDataAccepted());
+  codec_client_->close();
 }
 
 TEST_P(QuicHttpIntegrationTest, DualStackListenerServesIpv4ClientUsingDefaultWriter) {
