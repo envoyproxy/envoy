@@ -429,6 +429,20 @@ public:
   /**
    * Instructs the connection to start using secure transport.
    * Note: Not all underlying transport sockets support such operation.
+   *
+   * Bytes written before this call belong to the clear-text phase. Before the first switch the
+   * connection writes any of them that are still buffered, so this call can write to the socket,
+   * run connection callbacks such as bytes-sent and write buffer watermark callbacks, and close
+   * the connection before it returns.
+   *
+   * The call returns false and the connection stays in clear-text when:
+   * - the connection is not open, including when it was closed during the call. This is final.
+   * - the clear-text bytes could not all be written: the socket is not ready to take them, the
+   *   connection is still connecting, or the call came from one of this connection's own write
+   *   callbacks. The bytes stay queued, and the caller may try again once they are written.
+   * - the switch is requested again from a callback that runs during the call.
+   * - the underlying transport socket does not support the switch.
+   *
    * @return boolean telling if underlying transport socket was able to
              start secure transport.
    */

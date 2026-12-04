@@ -225,6 +225,10 @@ public:
    * This is done when upstream connection's transport socket is of startTLS type. At the moment
    * it is the only transport socket type which can be programmatically converted from non-secure
    * mode to secure mode.
+   *
+   * The upstream connection first writes the clear-text bytes it still buffers, which can run its
+   * callbacks and close it, and returns false when it cannot switch. See
+   * Network::Connection::startSecureTransport() for when that happens.
    */
   virtual bool startUpstreamSecureTransport() PURE;
 
@@ -297,6 +301,11 @@ public:
    * Method is called by the filter manager to convert upstream's connection transport socket
    * from non-secure mode to secure mode. Only terminal filters are aware of upstream connection and
    * non-terminal filters should not implement startUpstreamSecureTransport.
+   *
+   * A filter that switches an upstream connection returns the result of its
+   * Network::Connection::startSecureTransport(), which first writes the clear-text bytes still
+   * buffered, can run connection callbacks and close the connection, and returns false when the
+   * connection cannot switch.
    */
   virtual bool startUpstreamSecureTransport() { return false; }
 };

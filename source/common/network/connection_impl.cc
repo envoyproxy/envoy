@@ -25,6 +25,8 @@
 #include "source/common/network/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/cleanup/cleanup.h"
+
 namespace Envoy {
 namespace Network {
 namespace {
@@ -891,6 +893,13 @@ void ConnectionImpl::onWriteReady() {
     }
   }
 
+  // A nested call, for example through flushWriteBuffer(), must not clear the outer call's flag.
+  const bool outer_in_write_ready = in_write_ready_;
+  in_write_ready_ = true;
+  absl::Cleanup restore_in_write_ready = [this, outer_in_write_ready] {
+    in_write_ready_ = outer_in_write_ready;
+  };
+
   IoResult result = transport_socket_->doWrite(*write_buffer_, write_end_stream_);
   ASSERT(!result.end_stream_read_); // The interface guarantees that only read operations set this.
   uint64_t new_buffer_size = write_buffer_->length();
@@ -1027,6 +1036,76 @@ void ConnectionImpl::flushWriteBuffer() {
   if (state() == State::Open && write_buffer_->length() > 0) {
     onWriteReady();
   }
+}
+
+bool ConnectionImpl::startSecureTransport() {
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
+    return transport_socket_->startSecureTransport();
+  }
+
+  if (state() != State::Open) {
+    ENVOY_CONN_LOG(debug, "secure transport not started: the connection is not open", *this);
+    return false;
+  }
+
+  // Bytes written before the switch belong to the clear-text phase. The connection only buffers a
+  // write and sends it on a later event loop iteration, so bytes still buffered here would be
+  // encrypted and sent after the handshake. Write them first, through the clear-text socket.
+  if (!secure_transport_started_) {
+    if (flushing_before_secure_transport_) {
+      ENVOY_CONN_LOG(debug,
+                     "secure transport not started: requested again by a callback run while the "
+                     "clear-text bytes were being written",
+                     *this);
+      return false;
+    }
+
+    if (write_buffer_->length() > 0) {
+      if (connecting_) {
+        // Nothing can be written before the connect completes.
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are buffered while the "
+                       "connection is still connecting",
+                       *this, write_buffer_->length());
+        return false;
+      }
+      if (in_write_ready_) {
+        // Writing here would re-enter onWriteReady() while a write on this connection is still in
+        // progress.
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are buffered and the "
+                       "request came from a callback run by a write on this connection",
+                       *this, write_buffer_->length());
+        return false;
+      }
+
+      flushing_before_secure_transport_ = true;
+      flushWriteBuffer();
+      flushing_before_secure_transport_ = false;
+
+      if (state() != State::Open) {
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: the connection closed while its clear-text "
+                       "bytes were written",
+                       *this);
+        return false;
+      }
+      if (write_buffer_->length() > 0) {
+        ENVOY_CONN_LOG(debug,
+                       "secure transport not started: {} clear-text bytes are still buffered",
+                       *this, write_buffer_->length());
+        return false;
+      }
+    }
+  }
+
+  if (!transport_socket_->startSecureTransport()) {
+    ENVOY_CONN_LOG(debug, "secure transport not started by the transport socket", *this);
+    return false;
+  }
+  secure_transport_started_ = true;
+  return true;
 }
 
 void ConnectionImpl::dumpState(std::ostream& os, int indent_level) const {

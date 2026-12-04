@@ -121,6 +121,7 @@ envoy_cc_library(
         "//source/common/network:socket_option_factory_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stream_info:stream_info_lib",
+        "@abseil-cpp//absl/cleanup",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
