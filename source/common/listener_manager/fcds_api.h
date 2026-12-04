@@ -7,7 +7,6 @@
 #include <string>
 #include <vector>
 
-#include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/common/optref.h"
 #include "envoy/common/time.h"
 #include "envoy/config/core/v3/config_source.pb.h"
@@ -130,11 +129,6 @@ public:
   void remove();
 
   /**
-   * Records a failed update attempt for /config_dump diagnostics.
-   */
-  void recordUpdateFailure(absl::string_view details, absl::string_view version_info);
-
-  /**
    * @return whether the filter chain comes from an FCDS subscription.
    */
   bool hasSubscription() const { return subscription_ != nullptr; }
@@ -142,7 +136,6 @@ public:
   const std::optional<ConfigInfo>& activeConfig() const { return active_config_; }
   // @return the warming config, or nullptr when no update is warming.
   const ConfigInfo* warmingConfig() const { return warming_config_.get(); }
-  const envoy::admin::v3::UpdateFailureState* errorState() const { return error_state_.get(); }
 
 private:
   // Config::SubscriptionCallbacks
@@ -167,9 +160,7 @@ private:
   std::optional<ConfigInfo> active_config_;
   // Warming is rare and short-lived, so it is heap allocated to keep idle filter chains small.
   std::unique_ptr<ConfigInfo> warming_config_;
-  std::unique_ptr<envoy::admin::v3::UpdateFailureState> error_state_;
   bool started_ : 1 {false};
-  bool recorded_update_failure_ : 1 {false};
 };
 
 class FcdsFilterChainFactoryContextImpl : public Configuration::FilterChainFactoryContext,

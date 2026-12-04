@@ -443,6 +443,7 @@ message FcdsConfigDump {
     // The ``error_state`` field contains the rejected version of this particular
     // resource along with the reason and timestamp. For successfully updated or
     // acknowledged resource, this field should be empty.
+    // [#not-implemented-hide:]
     UpdateFailureState error_state = 5;
 
     // The client status of this resource.

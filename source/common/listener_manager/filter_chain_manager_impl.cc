@@ -1257,7 +1257,12 @@ FcdsSharedFilterChainManager::updateLocalFilterChain(const FilterChainProto& fil
   // The listeners that the update warms can go away inside it, while the subscription of the local
   // caller keeps the state.
   FcdsApiImpl& api = *subscriptions_.find(filter_chain.name())->second->api_;
-  return api.update(filter_chain);
+  absl::StatusOr<bool> updated;
+  // Building a filter chain can throw.
+  TRY_ASSERT_MAIN_THREAD { updated = api.update(filter_chain); }
+  END_TRY
+  CATCH(const EnvoyException& e, { updated = absl::InvalidArgumentError(e.what()); });
+  return updated;
 }
 
 void FcdsSharedFilterChainManager::removeLocalFilterChain(absl::string_view filter_chain_name) {
@@ -1400,17 +1405,13 @@ ProtobufTypes::MessagePtr FcdsSharedFilterChainManager::dumpFilterChainConfigs(
 
   auto populate_chain =
       [&filter_chain_type_url](envoy::admin::v3::FcdsConfigDump::DynamicFilterChain& entry,
-                               const std::string& name, const FcdsApiImpl::ConfigInfo& config,
-                               const envoy::admin::v3::UpdateFailureState* error_state) {
+                               const std::string& name, const FcdsApiImpl::ConfigInfo& config) {
         entry.set_name(name);
         entry.set_version_info(config.version_info_);
         auto* any = entry.mutable_filter_chain();
         any->set_type_url(filter_chain_type_url);
         any->set_value(config.serialized_config_);
         TimestampUtil::systemClockToTimestamp(config.last_updated_, *entry.mutable_last_updated());
-        if (error_state != nullptr) {
-          entry.mutable_error_state()->CopyFrom(*error_state);
-        }
       };
 
   for (const auto& [name, state] : subscriptions_) {
@@ -1420,19 +1421,12 @@ ProtobufTypes::MessagePtr FcdsSharedFilterChainManager::dumpFilterChainConfigs(
     const FcdsApiImpl& api = *state->api_;
     const auto& active_config = api.activeConfig();
     const FcdsApiImpl::ConfigInfo* warming_config = api.warmingConfig();
-    const auto* error_state = api.errorState();
 
     if (active_config.has_value()) {
-      populate_chain(*config_dump->add_dynamic_active_filter_chains(), name, *active_config,
-                     error_state);
+      populate_chain(*config_dump->add_dynamic_active_filter_chains(), name, *active_config);
     }
     if (warming_config != nullptr) {
-      populate_chain(*config_dump->add_dynamic_warming_filter_chains(), name, *warming_config,
-                     active_config.has_value() ? nullptr : error_state);
-    } else if (!active_config.has_value() && error_state != nullptr) {
-      auto& entry = *config_dump->add_dynamic_warming_filter_chains();
-      entry.set_name(name);
-      entry.mutable_error_state()->CopyFrom(*error_state);
+      populate_chain(*config_dump->add_dynamic_warming_filter_chains(), name, *warming_config);
     }
   }
   return config_dump;

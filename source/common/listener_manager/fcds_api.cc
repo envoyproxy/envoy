@@ -4,29 +4,12 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/cleanup.h"
-#include "source/common/common/thread.h"
 #include "source/common/config/utility.h"
 #include "source/common/grpc/common.h"
 #include "source/common/protobuf/utility.h"
 
 namespace Envoy {
 namespace Server {
-
-namespace {
-
-absl::string_view failureReasonDetails(Envoy::Config::ConfigUpdateFailureReason reason) {
-  switch (reason) {
-  case Envoy::Config::ConfigUpdateFailureReason::ConnectionFailure:
-    return "connection failure";
-  case Envoy::Config::ConfigUpdateFailureReason::FetchTimedout:
-    return "fetch timed out";
-  case Envoy::Config::ConfigUpdateFailureReason::UpdateRejected:
-    return "update rejected";
-  }
-  return "unknown failure";
-}
-
-} // namespace
 
 FcdsApiImpl::FcdsApiImpl(const envoy::config::core::v3::ConfigSource& fcds_config,
                          const std::string& filter_chain_name,
@@ -72,23 +55,10 @@ void FcdsApiImpl::setFilterChain(Network::DrainableFilterChainSharedPtr&& filter
   init_target_.ready();
 }
 
-void FcdsApiImpl::recordUpdateFailure(absl::string_view details, absl::string_view version_info) {
-  // Intentionally omit failed_configuration: besides saving memory, a rejected FilterChain may
-  // contain an unknown @type URL that would break /config_dump JSON serialization.
-  error_state_ = std::make_unique<envoy::admin::v3::UpdateFailureState>();
-  TimestampUtil::systemClockToTimestamp(time_source_.systemTime(),
-                                        *error_state_->mutable_last_update_attempt());
-  error_state_->set_details(std::string(details));
-  if (!version_info.empty()) {
-    error_state_->set_version_info(std::string(version_info));
-  }
-}
-
 absl::Status
 FcdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added_resources,
                             const Protobuf::RepeatedPtrField<std::string>& removed_resources,
                             const std::string& system_version_info) {
-  recorded_update_failure_ = false;
   const size_t added = added_resources.size();
   const size_t removed = removed_resources.size();
   ENVOY_LOG(info, "fcds: config update received for name {}: added/updated: {}, removed: {}",
@@ -107,34 +77,21 @@ FcdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added
     updated_or_removed = makeOptRef(
         Protobuf::DynamicCastMessage<FilterChainProto>(added_resources[0].get().resource()));
     if (updated_or_removed->name() != filter_chain_name_) {
-      constexpr absl::string_view error_msg = "Invalid FCDS update: invalid filter chain name";
-      recordUpdateFailure(error_msg, resource_version);
-      recorded_update_failure_ = true;
-      return absl::InvalidArgumentError(error_msg);
+      return absl::InvalidArgumentError("Invalid FCDS update: invalid filter chain name");
     }
   } else if (added == 0 && removed == 1) {
     // Removed: updated_or_removed is set to nil.
     if (removed_resources[0] != filter_chain_name_) {
-      constexpr absl::string_view error_msg =
-          "Invalid FCDS update: invalid removed filter chain name";
-      recordUpdateFailure(error_msg, system_version_info);
-      recorded_update_failure_ = true;
-      return absl::InvalidArgumentError(error_msg);
+      return absl::InvalidArgumentError("Invalid FCDS update: invalid removed filter chain name");
     }
   } else {
     // Invalid: both added and removed.
-    constexpr absl::string_view error_msg =
-        "Invalid FCDS update: cannot add and remove in the same update";
-    recordUpdateFailure(error_msg, system_version_info);
-    recorded_update_failure_ = true;
-    return absl::InvalidArgumentError(error_msg);
+    return absl::InvalidArgumentError(
+        "Invalid FCDS update: cannot add and remove in the same update");
   }
   if (updated_or_removed) {
     absl::StatusOr<bool> updated = update(*updated_or_removed, resource_version);
-    if (!updated.ok()) {
-      recorded_update_failure_ = true;
-      return updated.status();
-    }
+    RETURN_IF_NOT_OK(updated.status());
     if (!*updated) {
       return absl::OkStatus();
     }
@@ -152,7 +109,6 @@ absl::StatusOr<bool> FcdsApiImpl::update(const FilterChainProto& filter_chain,
   const uint64_t new_hash = MessageUtil::hash(filter_chain);
   if (config_hash_ == new_hash) {
     ENVOY_LOG(debug, "fcds: skip update for name {}", filter_chain_name_);
-    error_state_.reset();
     return false;
   }
   // Store compact serialized bytes before invoking callbacks because onFilterChainUpdated() may
@@ -166,19 +122,10 @@ absl::StatusOr<bool> FcdsApiImpl::update(const FilterChainProto& filter_chain,
       warming_config_ = std::move(previous_warming);
     }
   });
-  absl::Status status;
-  // Building a filter chain can throw.
-  TRY_ASSERT_MAIN_THREAD { status = callbacks_.onFilterChainUpdated(filter_chain); }
-  END_TRY
-  CATCH(const EnvoyException& e, { status = absl::InvalidArgumentError(e.what()); });
-  if (!status.ok()) {
-    recordUpdateFailure(status.message(), version_info);
-    return status;
-  }
+  RETURN_IF_NOT_OK(callbacks_.onFilterChainUpdated(filter_chain));
   applied = true;
   // Delay readiness until the filter chain runtime instance is constructed.
   config_hash_ = new_hash;
-  error_state_.reset();
   return true;
 }
 
@@ -190,7 +137,6 @@ void FcdsApiImpl::remove() {
   config_hash_.reset();
   active_config_.reset();
   warming_config_.reset();
-  error_state_.reset();
   init_target_.ready();
 }
 
@@ -211,13 +157,6 @@ void FcdsApiImpl::onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason 
   ENVOY_LOG(warn, "fcds: update failed due to reason: {}", static_cast<int>(reason));
   if (e != nullptr) {
     ENVOY_LOG(warn, "fcds: failure details: {}", e->what());
-  }
-  const bool already_recorded =
-      reason == Envoy::Config::ConfigUpdateFailureReason::UpdateRejected &&
-      recorded_update_failure_;
-  recorded_update_failure_ = false;
-  if (!already_recorded) {
-    recordUpdateFailure(e != nullptr ? e->what() : failureReasonDetails(reason), "");
   }
   init_target_.ready();
 }

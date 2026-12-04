@@ -1542,7 +1542,7 @@ TEST_P(FilterChainManagerImplTest, FcdsReplacedFilterChainIsDeletedOnTheMainThre
 
 // FcdsSharedFilterChainManager registers a "fcds" ConfigTracker entry that dumps active, warming,
 // error, and local filter chain states and respects name_matcher filtering.
-TEST_P(FilterChainManagerImplTest, FcdsConfigDumpTracksActiveWarmingAndErrorStates) {
+TEST_P(FilterChainManagerImplTest, FcdsConfigDumpTracksActiveAndWarmingStates) {
   InitTargetTransportSocketConfigFactory transport_socket_config_factory;
   Registry::InjectFactory<Configuration::DownstreamTransportSocketConfigFactory>
       registered_transport_socket_config_factory(transport_socket_config_factory);
@@ -1618,7 +1618,7 @@ TEST_P(FilterChainManagerImplTest, FcdsConfigDumpTracksActiveWarmingAndErrorStat
     EXPECT_EQ(dump.dynamic_warming_filter_chains(0).version_info(), "v2");
   }
 
-  // A failed update records error_state on the active entry without dropping the warming entry.
+  // A failed update keeps the active entry and does not drop the warming entry.
   envoy::config::listener::v3::FilterChain bad_v3 = warming_chain;
   bad_v3.mutable_transport_socket_connect_timeout()->set_seconds(10);
   EXPECT_CALL(listener_component_factory, createNetworkFilterFactoryList(_, _))
@@ -1631,11 +1631,9 @@ TEST_P(FilterChainManagerImplTest, FcdsConfigDumpTracksActiveWarmingAndErrorStat
   {
     const auto dump = dump_fcds(match_all);
     ASSERT_EQ(dump.dynamic_active_filter_chains_size(), 1);
-    EXPECT_TRUE(dump.dynamic_active_filter_chains(0).has_error_state());
-    EXPECT_EQ(dump.dynamic_active_filter_chains(0).error_state().details(), "bad network filter");
-    EXPECT_EQ(dump.dynamic_active_filter_chains(0).error_state().version_info(), "v3");
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).version_info(), "v1");
     ASSERT_EQ(dump.dynamic_warming_filter_chains_size(), 1);
-    EXPECT_FALSE(dump.dynamic_warming_filter_chains(0).has_error_state());
+    EXPECT_EQ(dump.dynamic_warming_filter_chains(0).version_info(), "v2");
   }
 
   // Add a local filter chain and verify name_matcher filters both FCDS and local entries.

@@ -1557,7 +1557,7 @@ TEST_P(ListenerFcdsIntegrationTest, FcdsConfigDump) {
     EXPECT_EQ(unpacked_chain.filters_size(), 0);
   }
 
-  // A rejected FCDS update preserves the active chain and exposes error_state in /config_dump.
+  // A rejected FCDS update preserves the active chain in /config_dump.
   sendFcdsResponse({buildInvalidFilterChain("dynamic_filter_chain_1"),
                     buildFilterChain("dynamic_filter_chain_2", 201)},
                    "2");
@@ -1571,11 +1571,6 @@ TEST_P(ListenerFcdsIntegrationTest, FcdsConfigDump) {
     ASSERT_TRUE(config_dump.configs(0).UnpackTo(&entry));
     EXPECT_EQ(entry.name(), "dynamic_filter_chain_1");
     EXPECT_EQ(entry.version_info(), "1");
-    ASSERT_TRUE(entry.has_error_state());
-    EXPECT_EQ(entry.error_state().version_info(), "2");
-    EXPECT_FALSE(entry.error_state().details().empty());
-    EXPECT_TRUE(entry.error_state().has_last_update_attempt());
-    EXPECT_FALSE(entry.error_state().has_failed_configuration());
   }
 }
 
