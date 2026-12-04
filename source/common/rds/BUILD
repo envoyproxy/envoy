@@ -42,6 +42,7 @@ envoy_cc_library(
         "//source/common/config:resource_type_helper_lib",
         "//source/common/config:subscription_factory_lib",
         "//source/common/config:utility_lib",
+        "//source/common/config:worker_config_update_tracker_lib",
         "//source/common/init:manager_lib",
         "//source/common/init:target_lib",
         "//source/common/init:watcher_lib",
