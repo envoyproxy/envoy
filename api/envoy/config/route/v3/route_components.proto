@@ -2833,9 +2833,7 @@ message RateLimit {
 
   // If true, the rate limit request will be applied when the stream completes. The default value is false.
   // This is useful when the rate limit budget needs to reflect the response context that is not available
-  // on the request path. Stream-done descriptors see the request headers as they were when the rate
-  // limit filter processed the request, plus headers added by the rate limit service. Later changes
-  // to the request headers by other filters are not reflected.
+  // on the request path.
   //
   // For example, let's say the upstream service calculates the usage statistics and returns them in the response body
   // and we want to utilize these numbers to apply the rate limit action for the subsequent requests.
@@ -2847,7 +2845,11 @@ message RateLimit {
   // requests based on the action with this field set to true. Users should ensure that the rate limit is enforced by the actions
   // applied on the request path, i.e. the ones with this field set to false.
   //
-  // Supported by HTTP global rate limiting. HTTP local rate limiting supports this only for the
+  // Supported by HTTP global rate limiting. For global rate limiting, stream-done descriptor
+  // actions and ``hits_addend`` format substitutions (such as ``%REQ()%``) see the request
+  // headers as they were when the rate limit filter processed the request, plus headers added
+  // by the rate limit service; later changes to the request headers by other filters are not
+  // reflected. HTTP local rate limiting supports this only for the
   // filter's embedded ``rate_limits``, including per-route ``typed_per_filter_config``, and ignores it
   // for route and virtual-host ``rate_limits``. Local completion charges matching descriptor buckets
   // in full, overdrawing them by up to one bucket of tokens when the usage exceeds the remaining
