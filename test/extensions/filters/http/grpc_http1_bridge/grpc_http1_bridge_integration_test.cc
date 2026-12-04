@@ -45,6 +45,33 @@ TEST_P(GrpcIntegrationTest, HittingGrpcFilterLimitBufferingHeaders) {
               ContainsHeader(Http::Headers::get().GrpcStatus, "2")); // Unknown gRPC error
 }
 
+// Verifies that the bridge filter sets the te: trailers header on bridged HTTP/1.1 gRPC requests.
+TEST_P(GrpcIntegrationTest, SetsTeTrailersHeader) {
+  config_helper_.prependFilter(
+      "{ name: grpc_http1_bridge, typed_config: { \"@type\": "
+      "type.googleapis.com/envoy.extensions.filters.http.grpc_http1_bridge.v3.Config } }");
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/grpc"}});
+  waitForNextUpstreamRequest();
+  EXPECT_EQ("trailers", upstream_request_->headers().getTEValue());
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"grpc-status", "0"}});
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), Http::HttpStatusIs("200"));
+  EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().GrpcStatus, "0"));
+}
+
 INSTANTIATE_TEST_SUITE_P(IpVersions, GrpcIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
