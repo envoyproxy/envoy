@@ -120,6 +120,14 @@ public:
 
   /**
    * Called when populating the headers to send with initial metadata.
+   * When runtime guard
+   * ``envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map`` is enabled
+   * (disabled by default during migration), values for binary metadata headers (keys ending in
+   * ``-bin``) must be Base64-encoded (padded or unpadded), matching ``Http::HeaderMap`` across
+   * Envoy. Note: on invalid Base64 values under the guard, ``EnvoyGrpc`` forwards the value
+   * verbatim on the HTTP/2 wire without validation, whereas ``GoogleGrpc`` logs a rate-limited
+   * warning and falls back to passing the raw value to libgrpc (which Base64-encodes it on the
+   * wire).
    * @param metadata initial metadata reference.
    */
   virtual void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) PURE;
@@ -154,6 +162,14 @@ public:
 
   /**
    * Called when populating the headers to send with initial metadata.
+   * When runtime guard
+   * ``envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map`` is enabled
+   * (disabled by default during migration), values for binary metadata headers (keys ending in
+   * ``-bin``) must be Base64-encoded (padded or unpadded), matching ``Http::HeaderMap`` across
+   * Envoy. Note: on invalid Base64 values under the guard, ``EnvoyGrpc`` forwards the value
+   * verbatim on the HTTP/2 wire without validation, whereas ``GoogleGrpc`` logs a rate-limited
+   * warning and falls back to passing the raw value to libgrpc (which Base64-encodes it on the
+   * wire).
    * @param metadata initial metadata reference.
    */
   virtual void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) PURE;

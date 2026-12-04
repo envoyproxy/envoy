@@ -24,6 +24,9 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/http:header_map_interface",
+        "//envoy/tracing:trace_context_interface",
+        "//envoy/tracing:trace_driver_interface",
         "//source/common/event:dispatcher_lib",
         "//source/common/formatter:formatter_extension_lib",
         "//source/common/grpc:async_client_lib",
@@ -32,6 +35,7 @@ envoy_cc_test(
         "//test/mocks/tracing:tracing_mocks",
         "//test/proto:helloworld_proto_cc_proto",
         "//test/test_common:test_runtime_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
@@ -147,6 +151,8 @@ envoy_cc_test(
         },
     },
     deps = [
+        "//envoy/tracing:trace_context_interface",
+        "//envoy/tracing:trace_driver_interface",
         "//source/common/api:api_lib",
         "//source/common/event:dispatcher_lib",
         "//source/common/formatter:formatter_extension_lib",
@@ -159,6 +165,7 @@ envoy_cc_test(
         "//test/test_common:test_runtime_lib",
         "//test/test_common:test_time_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ] + envoy_select_google_grpc(["//source/common/grpc:google_async_client_lib"]),
 )
 
@@ -243,9 +250,13 @@ envoy_cc_test(
     },
     deps = [
         ":grpc_client_integration_test_harness_lib",
+        "//envoy/http:header_map_interface",
+        "//envoy/tracing:trace_context_interface",
+        "//envoy/tracing:trace_driver_interface",
         "//source/common/grpc:async_client_lib",
         "//source/extensions/grpc_credentials/example:config",
         "//test/test_common:test_runtime_lib",
+        "@abseil-cpp//absl/strings",
     ] + envoy_select_google_grpc(["//source/common/grpc:google_async_client_lib"]),
 )
 

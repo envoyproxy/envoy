@@ -2,6 +2,8 @@
 
 #include <memory>
 #include <queue>
+#include <string>
+#include <utility>
 
 #include "envoy/api/api.h"
 #include "envoy/common/platform.h"
@@ -244,6 +246,20 @@ public:
   void removeWatermarkCallbacks() override {}
 
 protected:
+  // Returns the active tracing span for injectContext() in initialize(). GoogleAsyncRequestImpl
+  // owns a separate current_span_ shadowing GoogleAsyncStreamImpl::current_span_, so this hook
+  // ensures unary requests inject their request span once in initialize() instead of duplicating
+  // injectContext() in onCreateInitialMetadata(). Note: notifyRemoteClose() and closeStream()
+  // intentionally continue using GoogleAsyncStreamImpl::current_span_ (a NullSpan for
+  // GoogleAsyncRequestImpl) because GoogleAsyncRequestImpl::onRemoteClose() and cancel() tag and
+  // finish its own current_span_ directly.
+  virtual Tracing::Span& activeSpan() { return *current_span_; }
+  // Adds an outgoing initial metadata entry to the underlying libgrpc ClientContext.
+  // Virtual for testing so unit tests can inspect outgoing metadata without depending on
+  // grpc++_test.
+  virtual void addClientContextMetadata(std::string key, std::string value) {
+    ctxt_.AddMetadata(std::move(key), std::move(value));
+  }
   bool callFailed() const { return call_failed_; }
 
 private:
@@ -357,6 +373,9 @@ public:
 
 private:
   using GoogleAsyncStreamImpl::streamInfo;
+  // Overrides GoogleAsyncStreamImpl::activeSpan() to return GoogleAsyncRequestImpl's shadowing
+  // current_span_.
+  Tracing::Span& activeSpan() override { return *current_span_; }
   // Grpc::RawAsyncStreamCallbacks
   void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) override;
   void onReceiveInitialMetadata(Http::ResponseHeaderMapPtr&&) override;

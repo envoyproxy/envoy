@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include "envoy/config/core/v3/base.pb.h"
@@ -483,15 +484,20 @@ public:
     for (const auto& value : initial_metadata) {
       EXPECT_EQ(value.second, stream_headers_->get_(value.first));
     }
-    for (const auto& value : service_wide_initial_metadata_) {
+    for (const auto& value : expected_service_wide_initial_metadata_.has_value()
+                                 ? *expected_service_wide_initial_metadata_
+                                 : service_wide_initial_metadata_) {
       EXPECT_EQ(value.second, stream_headers_->get_(value.first));
     }
   }
 
   virtual void expectExtraHeaders(FakeStream&) {}
 
-  HelloworldRequestPtr createRequest(const TestMetadata& initial_metadata,
-                                     bool expect_upstream_request = true) {
+  HelloworldRequestPtr createRequest(
+      const TestMetadata& initial_metadata, bool expect_upstream_request = true,
+      std::optional<TestMetadata> encoded_metadata = std::nullopt,
+      std::function<void(Tracing::TraceContext&, const Tracing::UpstreamContext&)> inject_context =
+          nullptr) {
     auto request = std::make_unique<HelloworldRequest>(dispatcher_helper_);
     EXPECT_CALL(*request, onCreateInitialMetadata(_))
         .WillOnce([&initial_metadata](Http::HeaderMap& headers) {
@@ -512,7 +518,11 @@ public:
         .Times(AtMost(1));
     EXPECT_CALL(*request->child_span_,
                 setTag(Eq(Tracing::Tags::get().Component), Eq(Tracing::Tags::get().Proxy)));
-    EXPECT_CALL(*request->child_span_, injectContext(_, _));
+    if (inject_context) {
+      EXPECT_CALL(*request->child_span_, injectContext(_, _)).WillOnce(inject_context);
+    } else {
+      EXPECT_CALL(*request->child_span_, injectContext(_, _));
+    }
 
     request->grpc_request_ = grpc_client_->send(*method_descriptor_, request_msg, *request,
                                                 active_span, Http::AsyncClient::RequestOptions());
@@ -533,7 +543,7 @@ public:
     auto& fake_stream = *fake_streams_.back();
     request->fake_stream_ = &fake_stream;
 
-    expectInitialHeaders(fake_stream, initial_metadata);
+    expectInitialHeaders(fake_stream, encoded_metadata ? *encoded_metadata : initial_metadata);
     expectExtraHeaders(fake_stream);
 
     helloworld::HelloRequest received_msg;
@@ -545,7 +555,8 @@ public:
   }
 
   HelloworldStreamPtr createStream(const TestMetadata& initial_metadata,
-                                   std::optional<TestMetadata> encoded_metadata = std::nullopt) {
+                                   std::optional<TestMetadata> encoded_metadata = std::nullopt,
+                                   Tracing::Span* parent_span = nullptr) {
     auto stream = std::make_unique<HelloworldStream>(dispatcher_helper_);
     EXPECT_CALL(*stream, onCreateInitialMetadata(_))
         .WillOnce([&initial_metadata](Http::HeaderMap& headers) {
@@ -566,6 +577,9 @@ public:
     }
     if (on_stream_delete_callback_) {
       options.setOnDeleteCallbacksForTestOnly(on_stream_delete_callback_);
+    }
+    if (parent_span != nullptr) {
+      options.setParentSpan(*parent_span);
     }
     options.setRemoteCloseTimeout(remote_close_timeout_);
     stream->grpc_stream_ = grpc_client_->start(*method_descriptor_, *stream, options);
@@ -618,6 +632,7 @@ public:
   Stats::ScopeSharedPtr stats_scope_{stats_store_.rootScope()};
   Grpc::StatNames google_grpc_stat_names_{stats_store_.symbolTable()};
   TestMetadata service_wide_initial_metadata_;
+  std::optional<TestMetadata> expected_service_wide_initial_metadata_;
   std::unique_ptr<Http::TestRequestHeaderMapImpl> stream_headers_;
   std::vector<std::pair<std::string, std::string>> channel_args_;
 #ifdef ENVOY_GOOGLE_GRPC

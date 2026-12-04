@@ -1,4 +1,7 @@
 #include "envoy/config/core/v3/grpc_service.pb.h"
+#include "envoy/http/header_map.h"
+#include "envoy/tracing/trace_context.h"
+#include "envoy/tracing/trace_driver.h"
 
 #include "source/common/grpc/async_client_impl.h"
 #include "source/common/network/address_impl.h"
@@ -10,6 +13,7 @@
 #include "test/proto/helloworld.pb.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -307,19 +311,26 @@ TEST_F(EnvoyAsyncClientImplTest, HostIsOverrideByConfig) {
   EXPECT_EQ(grpc_stream, nullptr);
 }
 
-// Validates that "*-bin" client init metadata are based64 encoded.
-TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Escaped) {
+// Validates that with the runtime guard enabled, "-bin" client initial metadata
+// (from GrpcService.initial_metadata, tracer injectContext, and onCreateInitialMetadata) is
+// treated as already Base64-encoded and sent as wire-ready HTTP/2 headers without re-encoding,
+// injectContext() runs before onCreateInitialMetadata(), and appendCopy/multi addCopy are preserved.
+TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsNotDoubleEncodedOnStream) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "true"}});
+
   envoy::config::core::v3::GrpcService config;
   config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
   config.mutable_envoy_grpc()->set_authority("demo.com");
 
-  auto initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  auto* initial_metadata_entry = config.mutable_initial_metadata()->Add();
   initial_metadata_entry->set_key("static-binary-metadata-bin");
-  initial_metadata_entry->set_value("你好，世界。");
+  initial_metadata_entry->set_value("5L2g5aW977yM5LiW55WM44CC");
 
   initial_metadata_entry = config.mutable_initial_metadata()->Add();
-  initial_metadata_entry->set_key("hello-world-in-japanese-bin");
-  initial_metadata_entry->set_value("こんにちは 世界");
+  initial_metadata_entry->set_key("plain-header");
+  initial_metadata_entry->set_value("AAABAgM=");
 
   grpc_client_ = *AsyncClientImpl::create(config, context_);
   EXPECT_CALL(cm_.thread_local_cluster_, httpAsyncClient()).WillRepeatedly(ReturnRef(http_client_));
@@ -337,10 +348,258 @@ TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Es
         http_callbacks = &callbacks;
         return &http_stream;
       });
-  // Encoding is done after all initial-metadata insertion.
+
+  // Unpadded Base64 of 29 bytes starting with \x00\x00, and padded Base64 of \x00\x00\x01\x02\x03.
+  constexpr absl::string_view kUnpaddedTraceBin = "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE";
+  constexpr absl::string_view kPaddedRefKeyBin = "AAABAgM=";
+
+  Tracing::MockSpan parent_span;
+  auto* child_span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(parent_span, spawnChild_(_, _, _)).WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, injectContext(_, _))
+      .WillOnce([kUnpaddedTraceBin, kPaddedRefKeyBin](Tracing::TraceContext& trace_context,
+                                                      const Tracing::UpstreamContext&) {
+        trace_context.set("grpc-trace-bin", kUnpaddedTraceBin);
+        trace_context.set("traceparent", "tracer-traceparent");
+        static const Tracing::TraceContextHandler kRefKeyBinHandler("x-trace-refkey-bin");
+        kRefKeyBinHandler.setRefKey(trace_context, kPaddedRefKeyBin);
+      });
+
+  EXPECT_CALL(
+      grpc_callbacks,
+      onCreateInitialMetadata(testing::Truly([kUnpaddedTraceBin](Http::RequestHeaderMap& headers) {
+        // injectContext() must run before onCreateInitialMetadata().
+        const auto trace_bin = headers.get(Http::LowerCaseString("grpc-trace-bin"));
+        EXPECT_FALSE(trace_bin.empty());
+        if (!trace_bin.empty()) {
+          EXPECT_EQ(trace_bin[0]->value().getStringView(), kUnpaddedTraceBin);
+        }
+        headers.setCopy(Http::LowerCaseString("traceparent"), "callback-traceparent");
+        headers.addCopy(Http::LowerCaseString("somemore-bin"), "5pu05aSaYmlu");
+        headers.addCopy(Http::LowerCaseString("invalid-base64-bin"), "not!base64");
+        headers.appendCopy(Http::LowerCaseString("comma-joined-bin"), "AAAB");
+        headers.appendCopy(Http::LowerCaseString("comma-joined-bin"), "AAABAgM=");
+        headers.addCopy(Http::LowerCaseString("multi-bin"), "AAAB");
+        headers.addCopy(Http::LowerCaseString("multi-bin"), "AAABAgM=");
+        return true;
+      })));
+  EXPECT_CALL(
+      http_stream,
+      sendHeaders(
+          testing::Truly([kUnpaddedTraceBin, kPaddedRefKeyBin](Http::HeaderMap& headers) {
+            EXPECT_EQ(headers.get(Http::LowerCaseString("static-binary-metadata-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "5L2g5aW977yM5LiW55WM44CC");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("somemore-bin"))[0]->value().getStringView(),
+                "5pu05aSaYmlu");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("grpc-trace-bin"))[0]->value().getStringView(),
+                kUnpaddedTraceBin);
+            EXPECT_EQ(headers.get(Http::LowerCaseString("x-trace-refkey-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      kPaddedRefKeyBin);
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("traceparent"))[0]->value().getStringView(),
+                "callback-traceparent");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("invalid-base64-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "not!base64");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("comma-joined-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "AAAB,AAABAgM=");
+            const auto multi_bin = headers.get(Http::LowerCaseString("multi-bin"));
+            EXPECT_EQ(multi_bin.size(), 2);
+            if (multi_bin.size() == 2) {
+              EXPECT_EQ(multi_bin[0]->value().getStringView(), "AAAB");
+              EXPECT_EQ(multi_bin[1]->value().getStringView(), "AAABAgM=");
+            }
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("plain-header"))[0]->value().getStringView(),
+                "AAABAgM=");
+            return true;
+          }),
+          _))
+      .WillOnce([&http_callbacks](Http::HeaderMap&, bool) { http_callbacks->onReset(); });
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks,
+                          Http::AsyncClient::StreamOptions().setParentSpan(parent_span));
+  EXPECT_EQ(grpc_stream, nullptr);
+}
+
+// Validates that unary requests inject trace context once via activeSpan() before
+// onCreateInitialMetadata() and keep "-bin" metadata single-encoded when the guard is enabled.
+TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsNotDoubleEncodedOnRequest) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "true"}});
+
+  envoy::config::core::v3::GrpcService config;
+  config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
+  config.mutable_envoy_grpc()->set_authority("demo.com");
+
+  auto* initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  initial_metadata_entry->set_key("static-binary-metadata-bin");
+  initial_metadata_entry->set_value("5L2g5aW977yM5LiW55WM44CC");
+
+  initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  initial_metadata_entry->set_key("plain-header");
+  initial_metadata_entry->set_value("AAABAgM=");
+
+  grpc_client_ = *AsyncClientImpl::create(config, context_);
+  EXPECT_CALL(cm_.thread_local_cluster_, httpAsyncClient()).WillRepeatedly(ReturnRef(http_client_));
+
+  NiceMock<MockAsyncRequestCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  Http::AsyncClient::StreamCallbacks* http_callbacks;
+
+  StreamInfo::StreamInfoImpl stream_info{context_.time_system_, nullptr,
+                                         StreamInfo::FilterState::LifeSpan::FilterChain};
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  ON_CALL(Const(http_stream), streamInfo()).WillByDefault(ReturnRef(stream_info));
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([&http_callbacks, &http_stream](Http::AsyncClient::StreamCallbacks& callbacks,
+                                                const Http::AsyncClient::StreamOptions&) {
+        http_callbacks = &callbacks;
+        return &http_stream;
+      });
+
+  constexpr absl::string_view kUnpaddedTraceBin = "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE";
+  constexpr absl::string_view kPaddedRefKeyBin = "AAABAgM=";
+
+  Tracing::MockSpan parent_span;
+  auto* child_span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(parent_span, spawnChild_(_, _, _)).WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, injectContext(_, _))
+      .WillOnce([kUnpaddedTraceBin, kPaddedRefKeyBin](Tracing::TraceContext& trace_context,
+                                                      const Tracing::UpstreamContext&) {
+        trace_context.set("grpc-trace-bin", kUnpaddedTraceBin);
+        trace_context.set("traceparent", "tracer-traceparent");
+        static const Tracing::TraceContextHandler kRefKeyBinHandler("x-trace-refkey-bin");
+        kRefKeyBinHandler.setRefKey(trace_context, kPaddedRefKeyBin);
+      });
+
+  EXPECT_CALL(
+      grpc_callbacks,
+      onCreateInitialMetadata(testing::Truly([kUnpaddedTraceBin](Http::RequestHeaderMap& headers) {
+        const auto trace_bin = headers.get(Http::LowerCaseString("grpc-trace-bin"));
+        EXPECT_FALSE(trace_bin.empty());
+        if (!trace_bin.empty()) {
+          EXPECT_EQ(trace_bin[0]->value().getStringView(), kUnpaddedTraceBin);
+        }
+        headers.setCopy(Http::LowerCaseString("traceparent"), "callback-traceparent");
+        headers.addCopy(Http::LowerCaseString("somemore-bin"), "5pu05aSaYmlu");
+        headers.addCopy(Http::LowerCaseString("invalid-base64-bin"), "not!base64");
+        return true;
+      })));
+  EXPECT_CALL(
+      http_stream,
+      sendHeaders(
+          testing::Truly([kUnpaddedTraceBin, kPaddedRefKeyBin](Http::HeaderMap& headers) {
+            EXPECT_EQ(headers.get(Http::LowerCaseString("static-binary-metadata-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "5L2g5aW977yM5LiW55WM44CC");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("somemore-bin"))[0]->value().getStringView(),
+                "5pu05aSaYmlu");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("grpc-trace-bin"))[0]->value().getStringView(),
+                kUnpaddedTraceBin);
+            EXPECT_EQ(headers.get(Http::LowerCaseString("x-trace-refkey-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      kPaddedRefKeyBin);
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("traceparent"))[0]->value().getStringView(),
+                "callback-traceparent");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("invalid-base64-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "not!base64");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("plain-header"))[0]->value().getStringView(),
+                "AAABAgM=");
+            return true;
+          }),
+          _))
+      .WillOnce([&http_callbacks](Http::HeaderMap&, bool) { http_callbacks->onReset(); });
+
+  helloworld::HelloRequest request_msg;
+  auto* grpc_request = grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks,
+                                          parent_span, Http::AsyncClient::RequestOptions());
+  EXPECT_EQ(grpc_request, nullptr);
+}
+
+// Validates legacy behavior when the runtime guard is disabled (default): "*-bin" client initial
+// metadata values from initial_metadata and onCreateInitialMetadata (including multiple addCopy()
+// entries and callback overrides of tracer-injected "-bin" headers) are Base64-encoded on send,
+// while untouched tracer-injected "-bin" headers remain single-encoded and injectContext() runs
+// before onCreateInitialMetadata().
+TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64EscapedWhenDisabled) {
+  envoy::config::core::v3::GrpcService config;
+  config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
+  config.mutable_envoy_grpc()->set_authority("demo.com");
+
+  auto initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  initial_metadata_entry->set_key("static-binary-metadata-bin");
+  initial_metadata_entry->set_value("你好，世界。");
+
+  initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  initial_metadata_entry->set_key("hello-world-in-japanese-bin");
+  initial_metadata_entry->set_value("こんにちは 世界");
+
+  initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  initial_metadata_entry->set_key("plain-header");
+  initial_metadata_entry->set_value("AAABAgM=");
+
+  grpc_client_ = *AsyncClientImpl::create(config, context_);
+  EXPECT_CALL(cm_.thread_local_cluster_, httpAsyncClient()).WillRepeatedly(ReturnRef(http_client_));
+
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  Http::AsyncClient::StreamCallbacks* http_callbacks;
+
+  StreamInfo::StreamInfoImpl stream_info{context_.time_system_, nullptr,
+                                         StreamInfo::FilterState::LifeSpan::FilterChain};
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  ON_CALL(Const(http_stream), streamInfo()).WillByDefault(ReturnRef(stream_info));
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([&http_callbacks, &http_stream](Http::AsyncClient::StreamCallbacks& callbacks,
+                                                const Http::AsyncClient::StreamOptions&) {
+        http_callbacks = &callbacks;
+        return &http_stream;
+      });
+  Tracing::MockSpan parent_span;
+  auto* child_span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(parent_span, spawnChild_(_, _, _)).WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, injectContext(_, _))
+      .WillOnce([](Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+        trace_context.set("grpc-trace-bin", "AAABAgM=");
+        trace_context.set("overridden-trace-bin", "AAABAgM=");
+        trace_context.set("traceparent", "tracer-traceparent");
+        static const Tracing::TraceContextHandler kRefKeyBinHandler("x-trace-refkey-bin");
+        kRefKeyBinHandler.setRefKey(trace_context, "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE");
+      });
+
+  // injectContext() runs before onCreateInitialMetadata(); base64EscapeBinHeaders() runs after
+  // onCreateInitialMetadata() while skipping unmodified tracer-injected "-bin" entries.
   EXPECT_CALL(grpc_callbacks,
               onCreateInitialMetadata(testing::Truly([](Http::RequestHeaderMap& headers) {
+                const auto trace_bin = headers.get(Http::LowerCaseString("grpc-trace-bin"));
+                EXPECT_FALSE(trace_bin.empty());
+                if (!trace_bin.empty()) {
+                  EXPECT_EQ(trace_bin[0]->value().getStringView(), "AAABAgM=");
+                }
+                headers.setCopy(Http::LowerCaseString("traceparent"), "callback-traceparent");
+                headers.setCopy(Http::LowerCaseString("overridden-trace-bin"), "raw-override");
                 headers.addCopy(Http::LowerCaseString("somemore-bin"), "更多bin");
+                headers.addCopy(Http::LowerCaseString("dup-bin"), "first");
+                headers.addCopy(Http::LowerCaseString("dup-bin"), "second");
+                headers.appendCopy(Http::LowerCaseString("appended-bin"), "a");
+                headers.appendCopy(Http::LowerCaseString("appended-bin"), "b");
                 return true;
               })));
   EXPECT_CALL(
@@ -358,13 +617,131 @@ TEST_F(EnvoyAsyncClientImplTest, BinaryMetadataInClientInitialMetadataIsBase64Es
             EXPECT_EQ(
                 headers.get(Http::LowerCaseString("somemore-bin"))[0]->value().getStringView(),
                 "5pu05aSaYmlu");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("overridden-trace-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "cmF3LW92ZXJyaWRl");
+            const auto dup_bin = headers.get(Http::LowerCaseString("dup-bin"));
+            EXPECT_EQ(dup_bin.size(), 2);
+            if (dup_bin.size() == 2) {
+              EXPECT_EQ(dup_bin[0]->value().getStringView(), "Zmlyc3Q=");
+              EXPECT_EQ(dup_bin[1]->value().getStringView(), "c2Vjb25k");
+            }
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("appended-bin"))[0]->value().getStringView(),
+                "YSxi");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("grpc-trace-bin"))[0]->value().getStringView(),
+                "AAABAgM=");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("x-trace-refkey-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("traceparent"))[0]->value().getStringView(),
+                "callback-traceparent");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("plain-header"))[0]->value().getStringView(),
+                "AAABAgM=");
             return true;
           }),
           _))
       .WillOnce([&http_callbacks](Http::HeaderMap&, bool) { http_callbacks->onReset(); });
   auto grpc_stream =
-      grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
+      grpc_client_->start(*method_descriptor_, grpc_callbacks,
+                          Http::AsyncClient::StreamOptions().setParentSpan(parent_span));
   EXPECT_EQ(grpc_stream, nullptr);
+}
+
+// Validates legacy unary request behavior when the runtime guard is disabled (default).
+TEST_F(EnvoyAsyncClientImplTest,
+       BinaryMetadataInClientInitialMetadataIsBase64EscapedWhenDisabledOnRequest) {
+  envoy::config::core::v3::GrpcService config;
+  config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
+  config.mutable_envoy_grpc()->set_authority("demo.com");
+
+  auto* initial_metadata_entry = config.mutable_initial_metadata()->Add();
+  initial_metadata_entry->set_key("static-binary-metadata-bin");
+  initial_metadata_entry->set_value("你好，世界。");
+
+  grpc_client_ = *AsyncClientImpl::create(config, context_);
+  EXPECT_CALL(cm_.thread_local_cluster_, httpAsyncClient()).WillRepeatedly(ReturnRef(http_client_));
+
+  NiceMock<MockAsyncRequestCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  Http::AsyncClient::StreamCallbacks* http_callbacks;
+
+  StreamInfo::StreamInfoImpl stream_info{context_.time_system_, nullptr,
+                                         StreamInfo::FilterState::LifeSpan::FilterChain};
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  ON_CALL(Const(http_stream), streamInfo()).WillByDefault(ReturnRef(stream_info));
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([&http_callbacks, &http_stream](Http::AsyncClient::StreamCallbacks& callbacks,
+                                                const Http::AsyncClient::StreamOptions&) {
+        http_callbacks = &callbacks;
+        return &http_stream;
+      });
+  Tracing::MockSpan parent_span;
+  auto* child_span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(parent_span, spawnChild_(_, _, _)).WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, injectContext(_, _))
+      .WillOnce([](Tracing::TraceContext& trace_context, const Tracing::UpstreamContext&) {
+        trace_context.set("grpc-trace-bin", "AAABAgM=");
+        trace_context.set("overridden-trace-bin", "AAABAgM=");
+        trace_context.set("traceparent", "tracer-traceparent");
+        static const Tracing::TraceContextHandler kRefKeyBinHandler("x-trace-refkey-bin");
+        kRefKeyBinHandler.setRefKey(trace_context, "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE");
+      });
+
+  EXPECT_CALL(grpc_callbacks,
+              onCreateInitialMetadata(testing::Truly([](Http::RequestHeaderMap& headers) {
+                const auto trace_bin = headers.get(Http::LowerCaseString("grpc-trace-bin"));
+                EXPECT_FALSE(trace_bin.empty());
+                if (!trace_bin.empty()) {
+                  EXPECT_EQ(trace_bin[0]->value().getStringView(), "AAABAgM=");
+                }
+                headers.setCopy(Http::LowerCaseString("traceparent"), "callback-traceparent");
+                headers.setCopy(Http::LowerCaseString("overridden-trace-bin"), "raw-override");
+                headers.addCopy(Http::LowerCaseString("dup-bin"), "first");
+                headers.addCopy(Http::LowerCaseString("dup-bin"), "second");
+                return true;
+              })));
+  EXPECT_CALL(
+      http_stream,
+      sendHeaders(
+          testing::Truly([](Http::HeaderMap& headers) {
+            EXPECT_EQ(headers.get(Http::LowerCaseString("static-binary-metadata-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "5L2g5aW977yM5LiW55WM44CC");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("overridden-trace-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "cmF3LW92ZXJyaWRl");
+            const auto dup_bin = headers.get(Http::LowerCaseString("dup-bin"));
+            EXPECT_EQ(dup_bin.size(), 2);
+            if (dup_bin.size() == 2) {
+              EXPECT_EQ(dup_bin[0]->value().getStringView(), "Zmlyc3Q=");
+              EXPECT_EQ(dup_bin[1]->value().getStringView(), "c2Vjb25k");
+            }
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("grpc-trace-bin"))[0]->value().getStringView(),
+                "AAABAgM=");
+            EXPECT_EQ(headers.get(Http::LowerCaseString("x-trace-refkey-bin"))[0]
+                          ->value()
+                          .getStringView(),
+                      "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE");
+            EXPECT_EQ(
+                headers.get(Http::LowerCaseString("traceparent"))[0]->value().getStringView(),
+                "callback-traceparent");
+            return true;
+          }),
+          _))
+      .WillOnce([&http_callbacks](Http::HeaderMap&, bool) { http_callbacks->onReset(); });
+
+  helloworld::HelloRequest request_msg;
+  auto* grpc_request = grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks,
+                                          parent_span, Http::AsyncClient::RequestOptions());
+  EXPECT_EQ(grpc_request, nullptr);
 }
 
 // Validates that "*-bin" server init metadata are NOT based64 decoded.
