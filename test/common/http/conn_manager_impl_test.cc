@@ -818,30 +818,6 @@ TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRejectedIfGRPCConten
   EXPECT_EQ(1U, stats_.named_.downstream_rq_failed_path_normalization_.value());
 }
 
-// The grpc_local_reply_requires_post runtime guard is latched when the connection manager is
-// created: flipping it afterwards does not change the behavior of an existing connection manager.
-TEST_F(HttpConnectionManagerImplTest, GrpcLocalReplyRequiresPostLatchedAtConstruction) {
-  TestScopedRuntime scoped_runtime;
-  setup();
-  setupFilterChain(1, 0);
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.grpc_local_reply_requires_post", "false"}});
-
-  // Still the behavior latched at construction: a GET with a gRPC content type gets a plain 503.
-  sendGetWithGrpcContentTypeAndExpectLocalReply("503", /*expect_grpc_status=*/false);
-}
-
-// A connection manager created after the guard was disabled uses the legacy classification.
-TEST_F(HttpConnectionManagerImplTest, GrpcLocalReplyRequiresPostDisabledAtConstruction) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.grpc_local_reply_requires_post", "false"}});
-  setup();
-  setupFilterChain(1, 0);
-
-  sendGetWithGrpcContentTypeAndExpectLocalReply("200", /*expect_grpc_status=*/true);
-}
-
 // Test that requests with escaped slashes are redirected when configured. Redirection
 // occurs after Chromium URL normalization or merge slashes operations.
 TEST_F(HttpConnectionManagerImplTest, EscapedSlashesRedirectedAfterOtherNormalizations) {

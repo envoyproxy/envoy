@@ -705,13 +705,14 @@ public:
   FilterManager(FilterManagerCallbacks& filter_manager_callbacks, Event::Dispatcher& dispatcher,
                 OptRef<const Network::Connection> connection, uint64_t stream_id,
                 Buffer::BufferMemoryAccountSharedPtr account, bool proxy_100_continue,
-                uint64_t buffer_limit, bool grpc_local_reply_requires_post = true)
+                uint64_t buffer_limit)
       : filter_manager_callbacks_(filter_manager_callbacks), dispatcher_(dispatcher),
         connection_(connection), stream_id_(stream_id), account_(std::move(account)),
         proxy_100_continue_(proxy_100_continue),
         forward_held_trailers_(Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.filter_manager_forward_held_trailers")),
-        grpc_local_reply_requires_post_(grpc_local_reply_requires_post),
+        grpc_local_reply_requires_post_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.grpc_local_reply_requires_post")),
         buffer_limit_(buffer_limit) {}
 
   ~FilterManager() override {
@@ -1200,10 +1201,8 @@ private:
   // Runtime flag latched when the filter manager is created, so the trailers handling stays
   // consistent for the lifetime of the stream.
   const bool forward_held_trailers_;
-  // Whether a request must use the POST method to be treated as gRPC when formatting local
-  // replies. Latched once per HTTP connection manager and passed in by the
-  // DownstreamFilterManager; the upstream filter manager forwards local replies downstream and
-  // never consults it.
+  // Runtime flag latched when the filter manager is created: whether a request must use the POST
+  // method to be treated as gRPC when formatting local replies.
   const bool grpc_local_reply_requires_post_;
 
   StreamDecoderFilters decoder_filters_;
@@ -1293,10 +1292,9 @@ public:
                           const LocalReply::LocalReply& local_reply, Http::Protocol protocol,
                           TimeSource& time_source,
                           StreamInfo::FilterStateSharedPtr parent_filter_state,
-                          Server::OverloadManager& overload_manager,
-                          bool grpc_local_reply_requires_post = true)
+                          Server::OverloadManager& overload_manager)
       : FilterManager(filter_manager_callbacks, dispatcher, connection, stream_id, account,
-                      proxy_100_continue, buffer_limit, grpc_local_reply_requires_post),
+                      proxy_100_continue, buffer_limit),
         stream_info_(protocol, time_source, connection.connectionInfoProviderSharedPtr(),
                      StreamInfo::FilterState::LifeSpan::FilterChain,
                      std::move(parent_filter_state)),

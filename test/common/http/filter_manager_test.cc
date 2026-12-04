@@ -44,11 +44,10 @@ using Protobuf::util::MessageDifferencer;
 
 class FilterManagerTest : public testing::Test {
 public:
-  void initialize(bool grpc_local_reply_requires_post = true) {
+  void initialize() {
     filter_manager_ = std::make_unique<DownstreamFilterManager>(
         filter_manager_callbacks_, dispatcher_, connection_, 0, nullptr, true, 10000,
-        filter_factory_, local_reply_, protocol_, time_source_, filter_state_, overload_manager_,
-        grpc_local_reply_requires_post);
+        filter_factory_, local_reply_, protocol_, time_source_, filter_state_, overload_manager_);
   }
 
   // Simple helper to wrapper filter to the factory function.
@@ -89,7 +88,10 @@ public:
   void runGrpcContentTypeLocalReplyTest(const std::string& method,
                                         bool grpc_local_reply_requires_post,
                                         bool expect_grpc_reply) {
-    initialize(grpc_local_reply_requires_post);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.grpc_local_reply_requires_post",
+                                 grpc_local_reply_requires_post ? "true" : "false"}});
+    initialize();
 
     std::shared_ptr<MockStreamDecoderFilter> filter(new NiceMock<MockStreamDecoderFilter>());
     EXPECT_CALL(*filter, decodeHeaders(_, true))
@@ -344,8 +346,7 @@ TEST_F(FilterManagerTest, SendLocalReplyToHeadWithGrpcContentTypeIsNotGrpc) {
                                    /*expect_grpc_reply=*/false);
 }
 
-// The connection manager latches the runtime guard and passes it to the filter manager; with the
-// guard disabled the legacy gRPC-style reply is produced for any method.
+// With the runtime guard disabled the legacy gRPC-style reply is produced for any method.
 TEST_F(FilterManagerTest, SendLocalReplyToGetWithGrpcContentTypeIsGrpcWhenPostNotRequired) {
   runGrpcContentTypeLocalReplyTest("GET", /*grpc_local_reply_requires_post=*/false,
                                    /*expect_grpc_reply=*/true);

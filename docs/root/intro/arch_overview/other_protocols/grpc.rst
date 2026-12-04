@@ -18,8 +18,7 @@ application layer:
   request with a gRPC content type and another method gets an ordinary HTTP local reply (for
   ``HEAD``, its headers without a body). The previous behavior, which treated any request with a
   gRPC content type as gRPC, can be restored by setting the runtime guard
-  ``envoy.reloadable_features.grpc_local_reply_requires_post`` to ``false``; the value is read when
-  a connection manager is created, so a change applies to new connections.
+  ``envoy.reloadable_features.grpc_local_reply_requires_post`` to ``false``.
 * The gRPC runtime for some languages is relatively immature. See :ref:`below <arch_overview_grpc_bridging>`
   for an overview of filters that can help bring gRPC to more languages.
 * gRPC-Web is supported by a :ref:`filter <config_http_filters_grpc_web>` that allows a gRPC-Web
