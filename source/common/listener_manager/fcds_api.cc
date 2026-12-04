@@ -114,16 +114,16 @@ absl::StatusOr<bool> FcdsApiImpl::update(const FilterChainProto& filter_chain,
   // Store compact serialized bytes before invoking callbacks because onFilterChainUpdated() may
   // warm and commit synchronously via setFilterChain().
   std::unique_ptr<ConfigInfo> previous_warming = std::move(warming_config_);
-  warming_config_ = std::make_unique<ConfigInfo>(ConfigInfo{
-      filter_chain.SerializeAsString(), std::string(version_info), time_source_.systemTime()});
-  bool applied = false;
-  Cleanup restore_warming([this, &applied, &previous_warming]() {
-    if (!applied) {
+  warming_config_ = std::make_unique<ConfigInfo>(
+      ConfigInfo{MessageUtil::serializeDeterministically(filter_chain), std::string(version_info),
+                 time_source_.systemTime()});
+  // config_hash_ only matches new_hash once the update has been applied.
+  Cleanup restore_warming([this, new_hash, &previous_warming]() {
+    if (config_hash_ != new_hash) {
       warming_config_ = std::move(previous_warming);
     }
   });
   RETURN_IF_NOT_OK(callbacks_.onFilterChainUpdated(filter_chain));
-  applied = true;
   // Delay readiness until the filter chain runtime instance is constructed.
   config_hash_ = new_hash;
   return true;
