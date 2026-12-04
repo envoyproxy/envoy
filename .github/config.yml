@@ -4,12 +4,12 @@ build-image:
   repo: docker.io/envoyproxy/envoy-build
   repo-gcr: gcr.io/envoy-ci/envoy-build
   # default ci caching (ci)
-  sha: 8fdf16ea0d40cb0e4726b13f97df8b73e80e331b206b62b224ceb2498149a1d5
-  sha-ci: 8fdf16ea0d40cb0e4726b13f97df8b73e80e331b206b62b224ceb2498149a1d5
-  sha-devtools: 5914ff8694b377cbd137317acb4a0f91c9496e08a17e867743f942e15f4deb83
-  sha-docker: 75bc814bc49ea2c4fe8807bd487fdb513b4b1ce9b6cce19bb1781ae9d28f80cf
-  sha-worker: 58abaea3f29aae5340f32dc99fc66c97a6c2fec0902345d03cf6d47684606a1d
-  tag: v0.2.5
+  sha: fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+  sha-ci: fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+  sha-devtools: afd930a5a3dd5a600ccd114723d690a8d5ec4accb861bef1eae0d2fc2500a3c0
+  sha-docker: 079f671f8ce0fe32cc915971193dce38f5a4b12d3d89423fd04bb9e5f09f231d
+  sha-worker: cdc9388c68eb9d38360949a608a4d8e3baf4fa2e9ca2ab7cd2123aeb6127bfd2
+  tag: v0.2.8
 
 config:
   envoy:
@@ -58,61 +58,28 @@ checks:
     required: true
     on-run:
     - mobile-android
-  mobile-android-tests:
-    name: Mobile/Android tests
-    required: true
-    on-run:
     - mobile-android-tests
-  mobile-asan:
-    name: Mobile/ASAN
+  mobile-checks:
+    name: Mobile/Checks
     required: true
     on-run:
     - mobile-asan
-  mobile-cc:
-    name: Mobile/CC
-    required: true
-    on-run:
     - mobile-cc
-  mobile-coverage:
-    name: Mobile/Coverage
-    required: true
-    on-run:
     - mobile-coverage
+    - mobile-format
+    - mobile-python
+    - mobile-tsan
   mobile-docs:
     name: Mobile/Docs
     on-run:
     - mobile-docs
-  mobile-format:
-    name: Mobile/Format
-    required: true
-    on-run:
-    - mobile-format
   mobile-ios:
     name: Mobile/iOS
     required: true
     cache:
     on-run:
     - mobile-ios
-  mobile-ios-tests:
-    name: Mobile/iOS tests
-    required: true
-    on-run:
     - mobile-ios-tests
-  mobile-python:
-    name: Mobile/Python
-    required: true
-    on-run:
-    - mobile-python
-  mobile-release-validation:
-    name: Mobile/Release validation
-    required: true
-    on-run:
-    - mobile-release-validation
-  mobile-tsan:
-    name: Mobile/TSAN
-    required: true
-    on-run:
-    - mobile-tsan
   prechecks:
     name: Envoy/Prechecks
     on-run:
@@ -622,16 +589,7 @@ run:
     - .bazelrc
     - .bazelversion
     - .github/config.yml
-    - .github/workflows/mobile-python.yml
-    - bazel/external/quiche.BUILD
-    - mobile/.bazelrc
-    - mobile/**/*
-    - tools/code_format/check_format.py
-  mobile-release-validation:
-    paths:
-    - .bazelrc
-    - .bazelversion
-    - .github/config.yml
+    - .github/workflows/mobile-checks.yml
     - bazel/external/quiche.BUILD
     - mobile/.bazelrc
     - mobile/**/*

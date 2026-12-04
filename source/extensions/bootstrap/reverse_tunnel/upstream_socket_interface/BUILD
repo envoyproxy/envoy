@@ -80,6 +80,7 @@ envoy_cc_extension(
         "reverse_tunnel_acceptor_includes",
         "//envoy/common:base_includes",
         "//envoy/event:dispatcher_interface",
+        "//envoy/event:file_event_interface",
         "//envoy/event:timer_interface",
         "//envoy/network:io_handle_interface",
         "//envoy/thread_local:thread_local_object",
