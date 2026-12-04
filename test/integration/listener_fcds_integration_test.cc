@@ -1,3 +1,5 @@
+#include "envoy/admin/v3/config_dump.pb.h"
+#include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/route/v3/route.pb.h"
@@ -1456,6 +1458,125 @@ TEST_P(ListenerFcdsIntegrationTest, InPlaceAddressUpdateReplacesWarmingUpdate) {
   sendRequest(*codec_client);
   EXPECT_FALSE(codec_client->sawGoAway());
   codec_client->close();
+}
+
+// Verifies that /config_dump exposes FCDS filter chains (including resource, name_regex, mask
+// filtering, redaction of sensitive fields, and update failure diagnostics).
+TEST_P(ListenerFcdsIntegrationTest, FcdsConfigDump) {
+  DISABLE_IF_ADMIN_DISABLED;
+  matcher_yaml_ = matcherYaml("dynamic_filter_chain_2", "dynamic_filter_chain_1");
+
+  // Build dynamic_filter_chain_1 with an inline TLS private key to verify secret redaction.
+  envoy::config::listener::v3::FilterChain tls_chain =
+      buildFilterChain("dynamic_filter_chain_1", 200);
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  auto* tls_cert = tls_context.mutable_common_tls_context()->add_tls_certificates();
+  tls_cert->mutable_certificate_chain()->set_inline_string(TestEnvironment::readFileToStringForTest(
+      TestEnvironment::runfilesPath("test/config/integration/certs/servercert.pem")));
+  tls_cert->mutable_private_key()->set_inline_string(TestEnvironment::readFileToStringForTest(
+      TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem")));
+  auto* transport_socket = tls_chain.mutable_transport_socket();
+  transport_socket->set_name("envoy.transport_sockets.tls");
+  std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
+
+  on_server_init_function_ = [&]() {
+    waitXdsStream();
+    sendFcdsResponse({tls_chain, buildFilterChain("dynamic_filter_chain_2", 201)}, "1");
+  };
+  initialize();
+
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
+  ASSERT_TRUE(waitForFcdsUpdate("1"));
+
+  auto fetch_config_dump = [this](const std::string& path) {
+    auto response = IntegrationUtil::makeSingleRequest(test_server_->adminAddress(), "GET", path,
+                                                       "", Http::CodecType::HTTP1);
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    envoy::admin::v3::ConfigDump config_dump;
+    TestUtility::loadFromJson(response->body(), config_dump);
+    return config_dump;
+  };
+
+  // Full /config_dump includes FcdsConfigDump with both active filter chains and redacts secrets.
+  {
+    const auto config_dump = fetch_config_dump("/config_dump");
+    bool found_fcds = false;
+    for (const auto& cfg : config_dump.configs()) {
+      if (cfg.Is<envoy::admin::v3::FcdsConfigDump>()) {
+        found_fcds = true;
+        envoy::admin::v3::FcdsConfigDump fcds_dump;
+        ASSERT_TRUE(cfg.UnpackTo(&fcds_dump));
+        EXPECT_EQ(fcds_dump.dynamic_active_filter_chains_size(), 2);
+        EXPECT_EQ(fcds_dump.dynamic_warming_filter_chains_size(), 0);
+        for (const auto& entry : fcds_dump.dynamic_active_filter_chains()) {
+          EXPECT_EQ(entry.version_info(), "1");
+          EXPECT_TRUE(entry.has_last_updated());
+          envoy::config::listener::v3::FilterChain unpacked_chain;
+          ASSERT_TRUE(entry.filter_chain().UnpackTo(&unpacked_chain));
+          EXPECT_EQ(unpacked_chain.name(), entry.name());
+          if (entry.name() == "dynamic_filter_chain_1") {
+            envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext dumped_tls;
+            ASSERT_TRUE(unpacked_chain.transport_socket().typed_config().UnpackTo(&dumped_tls));
+            ASSERT_EQ(dumped_tls.common_tls_context().tls_certificates_size(), 1);
+            EXPECT_EQ(
+                dumped_tls.common_tls_context().tls_certificates(0).private_key().inline_string(),
+                "[redacted]");
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(found_fcds);
+  }
+
+  // Filtering by ?resource=dynamic_active_filter_chains&name_regex=.*_2 returns only chain 2.
+  {
+    const auto config_dump =
+        fetch_config_dump("/config_dump?resource=dynamic_active_filter_chains&name_regex=.*_2");
+    ASSERT_EQ(config_dump.configs_size(), 1);
+    envoy::admin::v3::FcdsConfigDump::DynamicFilterChain entry;
+    ASSERT_TRUE(config_dump.configs(0).UnpackTo(&entry));
+    EXPECT_EQ(entry.name(), "dynamic_filter_chain_2");
+    EXPECT_EQ(entry.version_info(), "1");
+  }
+
+  // Filtering with ?mask trims both outer DynamicFilterChain and inner FilterChain Any fields.
+  {
+    const auto config_dump =
+        fetch_config_dump("/config_dump?resource=dynamic_active_filter_chains&name_regex=.*_2"
+                          "&mask=name,version_info,filter_chain.name");
+    ASSERT_EQ(config_dump.configs_size(), 1);
+    envoy::admin::v3::FcdsConfigDump::DynamicFilterChain entry;
+    ASSERT_TRUE(config_dump.configs(0).UnpackTo(&entry));
+    EXPECT_EQ(entry.name(), "dynamic_filter_chain_2");
+    EXPECT_EQ(entry.version_info(), "1");
+    EXPECT_FALSE(entry.has_last_updated());
+    envoy::config::listener::v3::FilterChain unpacked_chain;
+    ASSERT_TRUE(entry.filter_chain().UnpackTo(&unpacked_chain));
+    EXPECT_EQ(unpacked_chain.name(), "dynamic_filter_chain_2");
+    EXPECT_EQ(unpacked_chain.filters_size(), 0);
+  }
+
+  // A rejected FCDS update preserves the active chain and exposes error_state in /config_dump.
+  sendFcdsResponse({buildInvalidFilterChain("dynamic_filter_chain_1"),
+                    buildFilterChain("dynamic_filter_chain_2", 201)},
+                   "2");
+  test_server_->waitForCounter("filter_chain_manager.dynamic_filter_chain_1.update_rejected",
+                               Ge(1));
+  {
+    const auto config_dump =
+        fetch_config_dump("/config_dump?resource=dynamic_active_filter_chains&name_regex=.*_1");
+    ASSERT_EQ(config_dump.configs_size(), 1);
+    envoy::admin::v3::FcdsConfigDump::DynamicFilterChain entry;
+    ASSERT_TRUE(config_dump.configs(0).UnpackTo(&entry));
+    EXPECT_EQ(entry.name(), "dynamic_filter_chain_1");
+    EXPECT_EQ(entry.version_info(), "1");
+    ASSERT_TRUE(entry.has_error_state());
+    EXPECT_EQ(entry.error_state().version_info(), "2");
+    EXPECT_FALSE(entry.error_state().details().empty());
+    EXPECT_TRUE(entry.error_state().has_last_update_attempt());
+    EXPECT_FALSE(entry.error_state().has_failed_configuration());
+  }
 }
 
 class ListenerFcdsRdsIntegrationTest : public ListenerFcdsIntegrationTest {

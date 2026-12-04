@@ -418,3 +418,43 @@ message EcdsConfigDump {
   // The ECDS filter configs.
   repeated EcdsFilterConfig ecds_filters = 1;
 }
+
+// Envoy's FCDS implementation fills this message with all currently loaded filter chains managed
+// by the shared filter chain manager (discovered via FCDS or added locally).
+message FcdsConfigDump {
+  // DynamicFilterChain contains filter chain configuration fetched via FCDS or added locally.
+  // [#next-free-field: 7]
+  message DynamicFilterChain {
+    // The name assigned to the filter chain.
+    string name = 1;
+
+    // This is the per-resource version information. This version is currently taken from the
+    // :ref:`version_info <envoy_v3_api_field_service.discovery.v3.DiscoveryResponse.version_info>`
+    // field at the time that the filter chain was loaded.
+    string version_info = 2;
+
+    // The filter chain config.
+    google.protobuf.Any filter_chain = 3;
+
+    // The timestamp when the filter chain was last updated.
+    google.protobuf.Timestamp last_updated = 4;
+
+    // Set if the last update failed, cleared after the next successful update.
+    // The ``error_state`` field contains the rejected version of this particular
+    // resource along with the reason and timestamp. For successfully updated or
+    // acknowledged resource, this field should be empty.
+    UpdateFailureState error_state = 5;
+
+    // The client status of this resource.
+    // [#not-implemented-hide:]
+    ClientResourceStatus client_status = 6;
+  }
+
+  // The dynamically loaded active filter chains. These are filter chains that are available to
+  // service data plane traffic.
+  repeated DynamicFilterChain dynamic_active_filter_chains = 1;
+
+  // The dynamically loaded warming filter chains. These are filter chains that are currently
+  // undergoing warming in preparation to service data plane traffic.
+  repeated DynamicFilterChain dynamic_warming_filter_chains = 2;
+}

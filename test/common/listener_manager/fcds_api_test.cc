@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 
+#include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
@@ -17,6 +18,7 @@
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -76,12 +78,13 @@ public:
     absl::Status creation_status;
     fcds_api_ = std::make_unique<FcdsApiImpl>(fcds_config.config_source(), filter_chain_name,
                                               callbacks_, cluster_manager_, scope_,
-                                              resource_type_helper_, creation_status);
+                                              resource_type_helper_, time_system_, creation_status);
     EXPECT_OK(creation_status);
     init_manager_.add(fcds_api_->initTarget());
     init_manager_.initialize(init_watcher_);
   }
 
+  Event::SimulatedTimeSystem time_system_;
   Stats::IsolatedStoreImpl stats_store_;
   Stats::Scope& scope_{*stats_store_.rootScope()};
   NiceMock<Upstream::MockClusterManager> cluster_manager_;
@@ -266,6 +269,84 @@ TEST_F(FcdsApiTest, HeartBeat) {
 
   // Destruction triggers readiness.
   EXPECT_CALL(init_watcher_, ready());
+}
+
+TEST_F(FcdsApiTest, ConfigSnapshotWarmingActiveErrorAndRemoval) {
+  time_system_.setSystemTime(std::chrono::milliseconds(1000));
+  setup("chain-1");
+
+  EXPECT_FALSE(fcds_api_->activeConfig().has_value());
+  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->errorState(), nullptr);
+
+  envoy::config::listener::v3::FilterChain filter_chain;
+  filter_chain.set_name("chain-1");
+  filter_chain.add_filters()->set_name("http");
+
+  EXPECT_CALL(callbacks_, onFilterChainUpdated(_)).WillOnce(Return(absl::OkStatus()));
+  const auto decoded_v1 = TestUtility::decodeResources({filter_chain});
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(fcds_callbacks_->onConfigUpdate(decoded_v1.refvec_, removed_resources, "v1"));
+
+  // While warming, config is retained as serialized bytes in warmingConfig().
+  EXPECT_FALSE(fcds_api_->activeConfig().has_value());
+  ASSERT_TRUE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->warmingConfig()->version_info_, "v1");
+  EXPECT_EQ(fcds_api_->warmingConfig()->last_updated_, time_system_.systemTime());
+  envoy::config::listener::v3::FilterChain round_tripped;
+  ASSERT_TRUE(round_tripped.ParseFromString(fcds_api_->warmingConfig()->serialized_config_));
+  EXPECT_TRUE(TestUtility::protoEqual(filter_chain, round_tripped));
+
+  // Committing promotes warmingConfig() to activeConfig().
+  auto mock_chain = std::make_shared<NiceMock<Network::MockFilterChain>>();
+  EXPECT_CALL(init_watcher_, ready());
+  fcds_api_->setFilterChain(Network::DrainableFilterChainSharedPtr(mock_chain));
+  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  ASSERT_TRUE(fcds_api_->activeConfig().has_value());
+  EXPECT_EQ(fcds_api_->activeConfig()->version_info_, "v1");
+
+  // A failed update preserves activeConfig() and records UpdateFailureState.
+  time_system_.setSystemTime(std::chrono::milliseconds(2000));
+  envoy::config::listener::v3::FilterChain bad_chain;
+  bad_chain.set_name("chain-1");
+  bad_chain.add_filters()->set_name("bad_filter");
+  EXPECT_CALL(callbacks_, onFilterChainUpdated(_))
+      .WillOnce(Return(absl::InvalidArgumentError("bad filter")));
+  const auto decoded_bad = TestUtility::decodeResources({bad_chain});
+  EXPECT_THAT(fcds_callbacks_->onConfigUpdate(decoded_bad.refvec_, removed_resources, "v2"),
+              HasStatus(absl::StatusCode::kInvalidArgument, "bad filter"));
+  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  ASSERT_TRUE(fcds_api_->activeConfig().has_value());
+  EXPECT_EQ(fcds_api_->activeConfig()->version_info_, "v1");
+  ASSERT_NE(fcds_api_->errorState(), nullptr);
+  EXPECT_EQ(fcds_api_->errorState()->details(), "bad filter");
+  EXPECT_EQ(fcds_api_->errorState()->version_info(), "v2");
+  EXPECT_EQ(fcds_api_->errorState()->last_update_attempt().seconds(), 2);
+  EXPECT_FALSE(fcds_api_->errorState()->has_failed_configuration());
+
+  // Follow-up UpdateRejected from the subscription mux preserves the richer error state.
+  EnvoyException mux_ex("bad filter");
+  fcds_callbacks_->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected,
+                                        &mux_ex);
+  ASSERT_NE(fcds_api_->errorState(), nullptr);
+  EXPECT_EQ(fcds_api_->errorState()->version_info(), "v2");
+  EXPECT_EQ(fcds_api_->errorState()->details(), "bad filter");
+
+  // A subsequent fetch timeout updates error_state_.
+  time_system_.setSystemTime(std::chrono::milliseconds(3000));
+  fcds_callbacks_->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
+                                        nullptr);
+  ASSERT_NE(fcds_api_->errorState(), nullptr);
+  EXPECT_EQ(fcds_api_->errorState()->details(), "fetch timed out");
+  EXPECT_EQ(fcds_api_->errorState()->last_update_attempt().seconds(), 3);
+
+  // Removing clears active, warming, and error state.
+  EXPECT_CALL(callbacks_, onFilterChainRemoved(testing::Eq(mock_chain)));
+  removed_resources.Add("chain-1");
+  EXPECT_OK(fcds_callbacks_->onConfigUpdate({}, removed_resources, "v3"));
+  EXPECT_FALSE(fcds_api_->activeConfig().has_value());
+  EXPECT_FALSE(fcds_api_->warmingConfig().has_value());
+  EXPECT_EQ(fcds_api_->errorState(), nullptr);
 }
 
 } // namespace

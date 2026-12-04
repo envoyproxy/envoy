@@ -6,13 +6,16 @@
 #include <utility>
 #include <vector>
 
+#include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/registry/registry.h"
 #include "envoy/server/filter_config.h"
+#include "envoy/type/matcher/v3/string.pb.h"
 
 #include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/common/base64.h"
 #include "source/common/common/cleanup.h"
+#include "source/common/common/matchers.h"
 #include "source/common/config/metadata.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/init/target_impl.h"
@@ -1535,6 +1538,132 @@ TEST_P(FilterChainManagerImplTest, FcdsReplacedFilterChainIsDeletedOnTheMainThre
   EXPECT_FALSE(first_version.expired());
   deletable.reset();
   EXPECT_TRUE(first_version.expired());
+}
+
+// FcdsSharedFilterChainManager registers a "fcds" ConfigTracker entry that dumps active, warming,
+// error, and local filter chain states and respects name_matcher filtering.
+TEST_P(FilterChainManagerImplTest, FcdsConfigDumpTracksActiveWarmingAndErrorStates) {
+  InitTargetTransportSocketConfigFactory transport_socket_config_factory;
+  Registry::InjectFactory<Configuration::DownstreamTransportSocketConfigFactory>
+      registered_transport_socket_config_factory(transport_socket_config_factory);
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+
+  auto& callbacks_map =
+      parent_context_.server_factory_context_.admin_.config_tracker_.config_tracker_callbacks_;
+  ASSERT_TRUE(callbacks_map.contains("fcds"));
+
+  auto dump_fcds = [&](const Matchers::StringMatcher& matcher) {
+    ProtobufTypes::MessagePtr msg = callbacks_map.at("fcds")(matcher);
+    return Protobuf::DynamicCastMessage<envoy::admin::v3::FcdsConfigDump>(*msg);
+  };
+  const Matchers::UniversalStringMatcher match_all;
+
+  // Subscribe to an FCDS chain and deliver a warming config backed by an init target.
+  auto handle_or_status = fcds_shared_manager->subscribe(fcds_config_source_, "fcds_chain",
+                                                         dummy_fcds_callbacks_, init_manager_);
+  ASSERT_TRUE(handle_or_status.ok());
+  auto handle = std::move(handle_or_status).value();
+  ASSERT_EQ(fcds_subscription_callbacks_.size(), 1);
+  Init::ExpectableWatcherImpl init_watcher;
+  EXPECT_CALL(init_watcher, ready());
+  init_manager_.initialize(init_watcher);
+
+  envoy::config::listener::v3::FilterChain warming_chain;
+  warming_chain.set_name("fcds_chain");
+  auto* transport_socket = warming_chain.mutable_transport_socket();
+  transport_socket->set_name(transport_socket_config_factory.name());
+  ASSERT_TRUE(transport_socket->mutable_typed_config()->PackFrom(Protobuf::BoolValue()));
+  const auto decoded_v1 = TestUtility::decodeResources({warming_chain});
+  Protobuf::RepeatedPtrField<std::string> removed_resources;
+  EXPECT_OK(
+      fcds_subscription_callbacks_[0]->onConfigUpdate(decoded_v1.refvec_, removed_resources, "v1"));
+
+  {
+    const auto dump = dump_fcds(match_all);
+    EXPECT_EQ(dump.dynamic_active_filter_chains_size(), 0);
+    ASSERT_EQ(dump.dynamic_warming_filter_chains_size(), 1);
+    const auto& entry = dump.dynamic_warming_filter_chains(0);
+    EXPECT_EQ(entry.name(), "fcds_chain");
+    EXPECT_EQ(entry.version_info(), "v1");
+    EXPECT_TRUE(entry.has_last_updated());
+    envoy::config::listener::v3::FilterChain unpacked;
+    ASSERT_TRUE(entry.filter_chain().UnpackTo(&unpacked));
+    EXPECT_TRUE(TestUtility::protoEqual(warming_chain, unpacked));
+  }
+
+  // Completing warming promotes the entry to dynamic_active_filter_chains.
+  transport_socket_config_factory.init_target_.ready();
+  flushFcdsTlsUpdate();
+  {
+    const auto dump = dump_fcds(match_all);
+    EXPECT_EQ(dump.dynamic_warming_filter_chains_size(), 0);
+    ASSERT_EQ(dump.dynamic_active_filter_chains_size(), 1);
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).name(), "fcds_chain");
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).version_info(), "v1");
+  }
+
+  // Pushing a second warming update keeps v1 active while v2 warms.
+  envoy::config::listener::v3::FilterChain warming_v2 = warming_chain;
+  warming_v2.mutable_transport_socket_connect_timeout()->set_seconds(5);
+  const auto decoded_v2 = TestUtility::decodeResources({warming_v2});
+  EXPECT_OK(
+      fcds_subscription_callbacks_[0]->onConfigUpdate(decoded_v2.refvec_, removed_resources, "v2"));
+  {
+    const auto dump = dump_fcds(match_all);
+    ASSERT_EQ(dump.dynamic_active_filter_chains_size(), 1);
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).version_info(), "v1");
+    ASSERT_EQ(dump.dynamic_warming_filter_chains_size(), 1);
+    EXPECT_EQ(dump.dynamic_warming_filter_chains(0).version_info(), "v2");
+  }
+
+  // A failed update records error_state on the active entry without dropping the warming entry.
+  envoy::config::listener::v3::FilterChain bad_v3 = warming_chain;
+  bad_v3.mutable_transport_socket_connect_timeout()->set_seconds(10);
+  EXPECT_CALL(listener_component_factory, createNetworkFilterFactoryList(_, _))
+      .WillOnce(Return(absl::InvalidArgumentError("bad network filter")))
+      .WillRepeatedly(testing::DoDefault());
+  const auto decoded_v3 = TestUtility::decodeResources({bad_v3});
+  EXPECT_THAT(
+      fcds_subscription_callbacks_[0]->onConfigUpdate(decoded_v3.refvec_, removed_resources, "v3"),
+      HasStatus(absl::StatusCode::kInvalidArgument, "bad network filter"));
+  {
+    const auto dump = dump_fcds(match_all);
+    ASSERT_EQ(dump.dynamic_active_filter_chains_size(), 1);
+    EXPECT_TRUE(dump.dynamic_active_filter_chains(0).has_error_state());
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).error_state().details(), "bad network filter");
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).error_state().version_info(), "v3");
+    ASSERT_EQ(dump.dynamic_warming_filter_chains_size(), 1);
+    EXPECT_FALSE(dump.dynamic_warming_filter_chains(0).has_error_state());
+  }
+
+  // Add a local filter chain and verify name_matcher filters both FCDS and local entries.
+  envoy::config::listener::v3::FilterChain local_chain;
+  local_chain.set_name("local_chain");
+  const FcdsLocalSubscriptionHandleSharedPtr local =
+      addLocalFilterChain(*fcds_shared_manager, local_chain);
+  {
+    const auto dump = dump_fcds(match_all);
+    EXPECT_EQ(dump.dynamic_active_filter_chains_size(), 2);
+  }
+  {
+    envoy::type::matcher::v3::StringMatcher exact_local;
+    exact_local.set_exact("local_chain");
+    const Matchers::StringMatcherImpl matcher(exact_local, parent_context_.server_factory_context_);
+    const auto dump = dump_fcds(matcher);
+    ASSERT_EQ(dump.dynamic_active_filter_chains_size(), 1);
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).name(), "local_chain");
+    EXPECT_EQ(dump.dynamic_warming_filter_chains_size(), 0);
+  }
+
+  // Removing the local filter chain removes it from config_dump.
+  local->remove();
+  {
+    const auto dump = dump_fcds(match_all);
+    ASSERT_EQ(dump.dynamic_active_filter_chains_size(), 1);
+    EXPECT_EQ(dump.dynamic_active_filter_chains(0).name(), "fcds_chain");
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Matcher, FilterChainManagerImplTest, ::testing::Values(true, false));
