@@ -3,6 +3,7 @@ syntax = "proto3";
 package envoy.extensions.access_loggers.filters.process_ratelimit.v3;
 
 import "envoy/config/core/v3/config_source.proto";
+import "envoy/type/v3/token_bucket.proto";
 
 import "udpa/annotations/status.proto";
 import "validate/validate.proto";
@@ -16,10 +17,17 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // [#protodoc-title: ProcessRateLimiter]
 // [#extension: envoy.access_loggers.extension_filters.process_ratelimit]
 
-// Filters for rate limiting the access log emission using global token buckets per process and shared across all listeners.
+// Filters for rate limiting the access log emission using token buckets.
 message ProcessRateLimitFilter {
-  // The dynamic config for the token bucket.
+  // The dynamic config for the token bucket. The token bucket is global per process and shared
+  // across all listeners.
+  // Only one of ``dynamic_config`` or ``token_bucket`` can be set.
   DynamicTokenBucket dynamic_config = 1;
+
+  // The inline token bucket configuration. The token bucket is not shared across listeners.
+  // Each access log has its own rate limit.
+  // Only one of ``dynamic_config`` or ``token_bucket`` can be set.
+  type.v3.TokenBucket token_bucket = 2;
 }
 
 message DynamicTokenBucket {
