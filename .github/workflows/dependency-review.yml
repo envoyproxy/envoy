@@ -21,3 +21,60 @@ jobs:
     # No checkout: this action reads the dependency graph via the GitHub API.
     - name: Dependency Review
       uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48  # v4.9.0
+
+  # TEMPORARY: not for merging. Times pulling the same build image from Docker Hub and from ghcr.
+  pull-timing:
+    name: Pull timing (${{ matrix.image.name }}, ${{ matrix.first }} first, run ${{ matrix.run }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [docker.io, ghcr.io]
+        run: [1, 2]
+        image:
+        # All at v0.2.8: 78MiB, 248MiB and 509MiB compressed.
+        - name: ci
+          digest: sha256:fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+        - name: docker
+          digest: sha256:079f671f8ce0fe32cc915971193dce38f5a4b12d3d89423fd04bb9e5f09f231d
+        - name: devtools
+          digest: sha256:afd930a5a3dd5a600ccd114723d690a8d5ec4accb861bef1eae0d2fc2500a3c0
+    env:
+      IMAGE: envoyproxy/envoy-build
+      VARIANT: ${{ matrix.image.name }}
+      DIGEST: ${{ matrix.image.digest }}
+      FIRST: ${{ matrix.first }}
+    steps:
+    - name: Time the pulls
+      shell: bash
+      run: |
+        set -euo pipefail
+        now () { date +%s.%N; }
+        took () { echo "$1 $2" | awk '{printf "%.1f", $2 - $1}'; }
+        measure () {
+            local registry=$1 ref start download pull
+            ref="${registry}/${IMAGE}@${DIGEST}"
+            # The download alone: the blobs are fetched, and nothing is unpacked.
+            start=$(now)
+            skopeo copy --quiet "docker://${ref}" "dir:${RUNNER_TEMP}/image"
+            download=$(took "$start" "$(now)")
+            rm -rf "${RUNNER_TEMP}/image"
+            # What a job does: download and unpack.
+            start=$(now)
+            docker pull --quiet "$ref" > /dev/null
+            pull=$(took "$start" "$(now)")
+            docker rmi "$ref" > /dev/null
+            echo "RESULT image=${VARIANT} first=${FIRST} registry=${registry} download=${download}s pull=${pull}s"
+            echo "| ${registry} | ${download} | ${pull} |" >> "$GITHUB_STEP_SUMMARY"
+        }
+        {
+            echo "| registry | download (s) | docker pull (s) |"
+            echo "| --- | --- | --- |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [[ "$FIRST" == "docker.io" ]]; then
+            measure docker.io
+            measure ghcr.io
+        else
+            measure ghcr.io
+            measure docker.io
+        fi
