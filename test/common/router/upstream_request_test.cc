@@ -674,8 +674,9 @@ TEST_F(UpstreamRequestTest, CodecFilterWatermarksAfterUpstreamResetAreNoops) {
 }
 
 // When an upstream encoder filter triggers sendLocalReply() inside encodeHeaders(),
-// setResponseHeaders() must retain the superseded header map until UpstreamRequest teardown rather
-// than freeing it while encodeHeaders() still holds a reference on the stack.
+// setResponseHeaders() must retain the superseded header map rather than freeing it while
+// encodeHeaders() still holds a reference on the stack. The superseded map shares the deferred
+// deletion of the current response headers, so it outlives the UpstreamRequest.
 TEST_F(UpstreamRequestTest, EncoderFilterLocalReplyDuringEncodeHeadersKeepsOriginalHeadersAlive) {
   class DestructionTrackingResponseHeaderMap : public Http::TestResponseHeaderMapImpl {
   public:
@@ -713,6 +714,8 @@ TEST_F(UpstreamRequestTest, EncoderFilterLocalReplyDuringEncodeHeadersKeepsOrigi
 
   EXPECT_FALSE(destroyed_while_on_stack);
   upstream_request_.reset();
+  EXPECT_FALSE(original_headers_destroyed);
+  router_filter_interface_.callbacks_.dispatcher_.clearDeferredDeleteList();
   EXPECT_TRUE(original_headers_destroyed);
 }
 

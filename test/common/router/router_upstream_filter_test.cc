@@ -1566,6 +1566,56 @@ TEST_F(RouterUpstreamFilterTest, ContinueAndResetStreamInDecodeHeadersDestroying
             router_->decodeHeaders(default_headers_, false));
 }
 
+// An upstream filter local reply in decodeTrailers() can destroy the router synchronously.
+// Router::Filter::onDestroy() cancels the shadow streams, so decodeTrailers() must not touch them
+// again or complete the request.
+TEST_F(RouterUpstreamFilterTest, LocalReplyInDecodeTrailersDestroyingRouterSkipsShadowStreams) {
+  auto decoder_filter = std::make_shared<UpstreamLocalReplyDecoderFilter>(
+      UpstreamLocalReplyDecoderFilter::TriggerPhase::DecodeTrailers);
+  decoder_filter->reset_on_local_reply_ = true;
+
+  initWithCodecFilter();
+  addShadowPolicy();
+  EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(nullptr, decoder_filter));
+  NiceMock<Http::MockRequestEncoder> encoder;
+  EXPECT_CALL(connPool(), newStream(_, _, _)).WillOnce(poolReadyWith(encoder));
+
+  NiceMock<Http::MockAsyncClient> shadow_client;
+  NiceMock<Http::MockAsyncClientOngoingRequest> shadow_request(&shadow_client);
+  EXPECT_CALL(*shadow_writer_, streamingShadow_("shadow_cluster", _, _))
+      .WillOnce(Return(&shadow_request));
+  EXPECT_CALL(shadow_request, removeWatermarkCallbacks());
+  EXPECT_CALL(shadow_request, cancel());
+  EXPECT_CALL(shadow_request, captureAndSendTrailers_(_)).Times(0);
+  EXPECT_CALL(callbacks_, resetStream(_, _))
+      .WillOnce([this](Http::StreamResetReason, absl::string_view) { router_->onDestroy(); });
+
+  sendDefaultRequest(false);
+  Http::TestRequestTrailerMapImpl trailers{{"x-trailer", "value"}};
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, router_->decodeTrailers(trailers));
+  EXPECT_FALSE(router_->downstreamEndStream());
+}
+
+// An upstream filter local reply on the last data frame can destroy the router synchronously. The
+// router must not complete the request after onDestroy() when it does not buffer the body.
+TEST_F(RouterUpstreamFilterTest, LocalReplyInDecodeDataDestroyingRouterSkipsRequestComplete) {
+  auto decoder_filter = std::make_shared<UpstreamLocalReplyDecoderFilter>(
+      UpstreamLocalReplyDecoderFilter::TriggerPhase::DecodeData);
+  decoder_filter->reset_on_local_reply_ = true;
+
+  initWithCodecFilter();
+  EXPECT_CALL(*cluster_info_, createFilterChain(_)).WillOnce(addFilters(nullptr, decoder_filter));
+  NiceMock<Http::MockRequestEncoder> encoder;
+  EXPECT_CALL(connPool(), newStream(_, _, _)).WillOnce(poolReadyWith(encoder));
+  EXPECT_CALL(callbacks_, resetStream(_, _))
+      .WillOnce([this](Http::StreamResetReason, absl::string_view) { router_->onDestroy(); });
+
+  sendDefaultRequest(false);
+  Buffer::OwnedImpl body("request body");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, router_->decodeData(body, true));
+  EXPECT_FALSE(router_->downstreamEndStream());
+}
+
 // UpstreamCodecFilter::decodeHeaders() protocol errors must stay isolated on the per-attempt
 // upstream StreamInfo when retried and be copied downstream when forwarded.
 TEST_F(RouterUpstreamFilterTest,
