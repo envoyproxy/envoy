@@ -58,6 +58,18 @@ jobs:
             && true
             || false }}
       target: release.multiarch
+      # The build of both arches needs ~39G. The hosted runner of a private repo has a 72G disk
+      # (a public repo's has 145G), with only 33G free once the default paths have been removed,
+      # so more is removed here (~13G).
+      diskspace-hack-paths: >-
+        /opt/hostedtoolcache
+        /usr/local/lib/android
+        /usr/local/.ghcup
+        /usr/share/dotnet
+        /usr/share/swift
+        /usr/lib/jvm
+        /usr/share/miniconda
+        /usr/local/julia*
       cache-build-image: ${{ fromJSON(inputs.request).request.build-image.default }}
       concurrency-suffix: -x64
       rbe: true
