@@ -38,23 +38,33 @@ UpstreamCodecFilter::ScopedEncodingTracker::~ScopedEncodingTracker() {
   filter_->calling_encode_ = false;
 }
 
-// Upstream HTTP filter local replies reset the upstream stream before the local reply is encoded
-// back through the upstream filter chain, so the watermark callbacks below may fire after the
-// upstream has been cleared.
+// The watermark callbacks below can fire while there is no upstream stream: before the connection
+// pool has attached one, or after an upstream filter local reply has reset it. A high watermark
+// raised without a stream is counted and applied once the stream is attached; a low watermark
+// cancels a pending high before it touches the stream.
 void UpstreamCodecFilter::onBelowWriteBufferLowWatermark() {
-  if (!callbacks_->upstreamCallbacks()->upstream()) {
+  // The stream can already be attached here: filters ahead of this one get
+  // onUpstreamConnectionEstablished() first and may lower their watermark there.
+  if (deferred_read_disabling_count_ > 0) {
+    --deferred_read_disabling_count_;
+    return;
+  }
+  OptRef<GenericUpstream> upstream = callbacks_->upstreamCallbacks()->upstream();
+  if (!upstream.has_value()) {
     return;
   }
   callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
-  callbacks_->upstreamCallbacks()->upstream()->readDisable(false);
+  upstream->readDisable(false);
 }
 
 void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
-  if (!callbacks_->upstreamCallbacks()->upstream()) {
+  OptRef<GenericUpstream> upstream = callbacks_->upstreamCallbacks()->upstream();
+  if (!upstream.has_value()) {
+    ++deferred_read_disabling_count_;
     return;
   }
   callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
-  callbacks_->upstreamCallbacks()->upstream()->readDisable(true);
+  upstream->readDisable(true);
 }
 
 void UpstreamCodecFilter::onDestroy() {
@@ -72,6 +82,10 @@ void UpstreamCodecFilter::onDestroy() {
 }
 
 void UpstreamCodecFilter::onUpstreamConnectionEstablished() {
+  for (; deferred_read_disabling_count_ > 0; --deferred_read_disabling_count_) {
+    callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
+    callbacks_->upstreamCallbacks()->upstream()->readDisable(true);
+  }
   if (latched_end_stream_.has_value()) {
     const bool end_stream = *latched_end_stream_;
     latched_end_stream_.reset();
