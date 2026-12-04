@@ -169,8 +169,9 @@ public:
   bool maybePreconnect(float preconnect_ratio) override {
     return maybePreconnectImpl(preconnect_ratio);
   }
-  ConnectionPool::Cancellable* newPendingStream(Envoy::ConnectionPool::AttachContext& context,
-                                                bool can_send_early_data) override;
+  ConnectionPool::Cancellable*
+  newPendingStream(Envoy::ConnectionPool::AttachContext& context, bool can_send_early_data,
+                   OptRef<const StreamInfo::StreamInfo> stream_info = {}) override;
   Upstream::HostDescriptionConstSharedPtr host() const override {
     return Envoy::ConnectionPool::ConnPoolImplBase::host();
   }
