@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/hex.h"
 #include "source/common/crypto/crypto_impl.h"
@@ -829,8 +831,14 @@ TEST_P(RsaEncryptionTest, Errors) {
       UtilitySingleton::get().encryptAsymmetric(algorithm, *public_key, toBytes("data"));
   ASSERT_OK(ciphertext);
   (*ciphertext)[10] ^= 0x01;
-  EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric(algorithm, *private_key, *ciphertext),
-              HasStatusMessage("Failed to decrypt."));
+  auto decrypted = UtilitySingleton::get().decryptAsymmetric(algorithm, *private_key, *ciphertext);
+  if (algorithm == "RSA1_5" && decrypted.ok()) {
+    // OpenSSL 3.2 and later use implicit rejection for PKCS#1 v1.5: invalid padding gives a random
+    // plaintext instead of an error. BoringSSL returns an error.
+    EXPECT_NE(toBytes("data"), *decrypted);
+  } else {
+    EXPECT_THAT(decrypted, HasStatusMessage("Failed to decrypt."));
+  }
 }
 
 TEST(UtilityTest, RsaUnsupportedAlgorithm) {
@@ -1071,6 +1079,17 @@ TEST(UtilityTest, SymmetricInvalidAlgorithmAndKeyLength) {
     EXPECT_THAT(UtilitySingleton::get().decryptSymmetric(algorithm, short_key, {}, {}, {}, {}),
                 HasStatusMessage(message));
   }
+}
+
+TEST(UtilityTest, SymmetricInputTooLarge) {
+  // The length is checked before the input is read, so the span doesn't need to point to real data.
+  const uint8_t byte = 0;
+  const absl::Span<const uint8_t> too_large(&byte, std::numeric_limits<int>::max());
+  const std::vector<uint8_t> key(16);
+  EXPECT_THAT(UtilitySingleton::get().encryptSymmetric("A128GCM", key, too_large, {}, {}),
+              HasStatusMessage("Input is too large."));
+  EXPECT_THAT(UtilitySingleton::get().decryptSymmetric("A128GCM", key, {}, {}, too_large, {}),
+              HasStatusMessage("Input is too large."));
 }
 
 } // namespace

@@ -186,26 +186,25 @@ absl::StatusOr<std::vector<uint8_t>> rsaCrypt(bool encrypt, absl::string_view al
         absl::StrCat("Invalid key: ", algorithm, " requires an RSA key."));
   }
 
+  // The context setup only fails on allocation failure or invalid parameters, and the parameters
+  // are fixed by the algorithm.
   bssl::UniquePtr<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new(pkey, nullptr));
-  if (ctx == nullptr) {
-    return sslError("Failed to create key context.");
+  RELEASE_ASSERT(ctx != nullptr, "Failed to create key context");
+  int rc = encrypt ? EVP_PKEY_encrypt_init(ctx.get()) : EVP_PKEY_decrypt_init(ctx.get());
+  RELEASE_ASSERT(rc == 1, "Failed to initialize RSA context");
+  rc = EVP_PKEY_CTX_set_rsa_padding(ctx.get(), alg->padding);
+  RELEASE_ASSERT(rc == 1, "Failed to set RSA padding");
+  if (alg->md != nullptr) {
+    rc = EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), alg->md);
+    RELEASE_ASSERT(rc == 1, "Failed to set OAEP digest");
+    rc = EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), alg->md);
+    RELEASE_ASSERT(rc == 1, "Failed to set MGF1 digest");
   }
 
-  const int init_ok = encrypt ? EVP_PKEY_encrypt_init(ctx.get()) : EVP_PKEY_decrypt_init(ctx.get());
-  if (init_ok != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx.get(), alg->padding) != 1) {
-    return sslError("Failed to initialize RSA context.");
-  }
-  if (alg->md != nullptr && (EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), alg->md) != 1 ||
-                             EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), alg->md) != 1)) {
-    return sslError("Failed to set the OAEP digest.");
-  }
-
+  // The output is at most the size of the modulus.
   auto* const operation = encrypt ? EVP_PKEY_encrypt : EVP_PKEY_decrypt;
-  size_t out_len = 0;
-  if (operation(ctx.get(), nullptr, &out_len, input.data(), input.size()) != 1) {
-    return sslError("Failed to get the output length.");
-  }
-  std::vector<uint8_t> out(out_len);
+  std::vector<uint8_t> out(EVP_PKEY_size(pkey));
+  size_t out_len = out.size();
   if (operation(ctx.get(), out.data(), &out_len, input.data(), input.size()) != 1) {
     return sslError(encrypt ? "Failed to encrypt." : "Failed to decrypt.");
   }
@@ -294,36 +293,34 @@ absl::StatusOr<SymmetricEncryptionResult> aesGcmEncrypt(const EVP_CIPHER* cipher
   }
   result.iv = std::move(*iv_or);
 
+  // With the key and IV lengths checked and the input lengths fitting in an int, AES-GCM encryption
+  // only fails on allocation failure.
   bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
-  if (ctx == nullptr ||
-      EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, key.data(), result.iv.data()) != 1) {
-    return sslError("Failed to initialize cipher.");
-  }
+  RELEASE_ASSERT(ctx != nullptr, "Failed to create cipher context");
+  int rc = EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, key.data(), result.iv.data());
+  RELEASE_ASSERT(rc == 1, "Failed to initialize cipher");
 
   int len = 0;
   // A null output buffer passes the input as additional authenticated data.
-  if (!aad.empty() &&
-      EVP_EncryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size())) != 1) {
-    return sslError("Failed to process additional authenticated data.");
+  if (!aad.empty()) {
+    rc = EVP_EncryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size()));
+    RELEASE_ASSERT(rc == 1, "Failed to process additional authenticated data");
   }
   result.ciphertext.resize(plaintext.size());
   int out_len = 0;
   if (!plaintext.empty()) {
-    if (EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len, plaintext.data(),
-                          static_cast<int>(plaintext.size())) != 1) {
-      return sslError("Failed to encrypt.");
-    }
+    rc = EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len, plaintext.data(),
+                           static_cast<int>(plaintext.size()));
+    RELEASE_ASSERT(rc == 1, "Failed to encrypt");
     out_len = len;
   }
-  if (EVP_EncryptFinal_ex(ctx.get(), result.ciphertext.data() + out_len, &len) != 1) {
-    return sslError("Failed to encrypt.");
-  }
+  rc = EVP_EncryptFinal_ex(ctx.get(), result.ciphertext.data() + out_len, &len);
+  RELEASE_ASSERT(rc == 1, "Failed to finalize encryption");
   result.ciphertext.resize(out_len + len);
 
   result.tag.resize(kGcmTagLength);
-  if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, kGcmTagLength, result.tag.data()) != 1) {
-    return sslError("Failed to get the authentication tag.");
-  }
+  rc = EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, kGcmTagLength, result.tag.data());
+  RELEASE_ASSERT(rc == 1, "Failed to get the authentication tag");
   return result;
 }
 
@@ -338,30 +335,29 @@ aesGcmDecrypt(const EVP_CIPHER* cipher, absl::Span<const uint8_t> key,
     return status;
   }
 
+  // Only the final authentication check depends on the input. The other calls only fail on
+  // allocation failure.
   bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
-  if (ctx == nullptr ||
-      EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, key.data(), iv.data()) != 1) {
-    return sslError("Failed to initialize cipher.");
-  }
+  RELEASE_ASSERT(ctx != nullptr, "Failed to create cipher context");
+  int rc = EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, key.data(), iv.data());
+  RELEASE_ASSERT(rc == 1, "Failed to initialize cipher");
 
   int len = 0;
-  if (!aad.empty() &&
-      EVP_DecryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size())) != 1) {
-    return sslError("Failed to process additional authenticated data.");
+  if (!aad.empty()) {
+    rc = EVP_DecryptUpdate(ctx.get(), nullptr, &len, aad.data(), static_cast<int>(aad.size()));
+    RELEASE_ASSERT(rc == 1, "Failed to process additional authenticated data");
   }
   std::vector<uint8_t> plaintext(ciphertext.size());
   int out_len = 0;
   if (!ciphertext.empty()) {
-    if (EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, ciphertext.data(),
-                          static_cast<int>(ciphertext.size())) != 1) {
-      return sslError("Failed to decrypt.");
-    }
+    rc = EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, ciphertext.data(),
+                           static_cast<int>(ciphertext.size()));
+    RELEASE_ASSERT(rc == 1, "Failed to decrypt");
     out_len = len;
   }
-  if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, kGcmTagLength,
-                          const_cast<uint8_t*>(tag.data())) != 1) {
-    return sslError("Failed to set the authentication tag.");
-  }
+  rc = EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, kGcmTagLength,
+                           const_cast<uint8_t*>(tag.data()));
+  RELEASE_ASSERT(rc == 1, "Failed to set the authentication tag");
   if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + out_len, &len) != 1) {
     return sslError("Failed to decrypt: authentication failed.");
   }
@@ -411,26 +407,25 @@ absl::StatusOr<SymmetricEncryptionResult> aesCbcHmacEncrypt(const SymmetricAlgor
   }
   result.iv = std::move(*iv_or);
 
+  // With the key and IV lengths checked and the input length fitting in an int, AES-CBC encryption
+  // with padding only fails on allocation failure.
   bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
-  if (ctx == nullptr ||
-      EVP_EncryptInit_ex(ctx.get(), alg.cipher, nullptr, enc_key.data(), result.iv.data()) != 1) {
-    return sslError("Failed to initialize cipher.");
-  }
+  RELEASE_ASSERT(ctx != nullptr, "Failed to create cipher context");
+  int rc = EVP_EncryptInit_ex(ctx.get(), alg.cipher, nullptr, enc_key.data(), result.iv.data());
+  RELEASE_ASSERT(rc == 1, "Failed to initialize cipher");
 
   // PKCS#7 padding adds up to one block.
   result.ciphertext.resize(plaintext.size() + kCbcIvLength);
   int len = 0;
   int out_len = 0;
   if (!plaintext.empty()) {
-    if (EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len, plaintext.data(),
-                          static_cast<int>(plaintext.size())) != 1) {
-      return sslError("Failed to encrypt.");
-    }
+    rc = EVP_EncryptUpdate(ctx.get(), result.ciphertext.data(), &len, plaintext.data(),
+                           static_cast<int>(plaintext.size()));
+    RELEASE_ASSERT(rc == 1, "Failed to encrypt");
     out_len = len;
   }
-  if (EVP_EncryptFinal_ex(ctx.get(), result.ciphertext.data() + out_len, &len) != 1) {
-    return sslError("Failed to encrypt.");
-  }
+  rc = EVP_EncryptFinal_ex(ctx.get(), result.ciphertext.data() + out_len, &len);
+  RELEASE_ASSERT(rc == 1, "Failed to finalize encryption");
   result.ciphertext.resize(out_len + len);
 
   result.tag = cbcHmacTag(alg.md, mac_key, aad, result.iv, result.ciphertext);
@@ -458,20 +453,20 @@ aesCbcHmacDecrypt(const SymmetricAlgorithm& alg, absl::Span<const uint8_t> key,
     return absl::InvalidArgumentError("Failed to decrypt: authentication failed.");
   }
 
+  // Only the final padding check depends on the input. The other calls only fail on allocation
+  // failure.
   bssl::UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
-  if (ctx == nullptr ||
-      EVP_DecryptInit_ex(ctx.get(), alg.cipher, nullptr, enc_key.data(), iv.data()) != 1) {
-    return sslError("Failed to initialize cipher.");
-  }
+  RELEASE_ASSERT(ctx != nullptr, "Failed to create cipher context");
+  int rc = EVP_DecryptInit_ex(ctx.get(), alg.cipher, nullptr, enc_key.data(), iv.data());
+  RELEASE_ASSERT(rc == 1, "Failed to initialize cipher");
 
   std::vector<uint8_t> plaintext(ciphertext.size() + kCbcIvLength);
   int len = 0;
   int out_len = 0;
   if (!ciphertext.empty()) {
-    if (EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, ciphertext.data(),
-                          static_cast<int>(ciphertext.size())) != 1) {
-      return sslError("Failed to decrypt.");
-    }
+    rc = EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, ciphertext.data(),
+                           static_cast<int>(ciphertext.size()));
+    RELEASE_ASSERT(rc == 1, "Failed to decrypt");
     out_len = len;
   }
   if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + out_len, &len) != 1) {
@@ -521,13 +516,10 @@ UtilityImpl::encryptSymmetric(absl::string_view algorithm, absl::Span<const uint
     return absl::InvalidArgumentError("Input is too large.");
   }
 
-  switch (alg->mode) {
-  case SymmetricMode::Gcm:
+  if (alg->mode == SymmetricMode::Gcm) {
     return aesGcmEncrypt(alg->cipher, key, plaintext, iv, aad);
-  case SymmetricMode::CbcHmac:
-    return aesCbcHmacEncrypt(*alg, key, plaintext, iv, aad);
   }
-  PANIC_DUE_TO_CORRUPT_ENUM;
+  return aesCbcHmacEncrypt(*alg, key, plaintext, iv, aad);
 }
 
 absl::StatusOr<std::vector<uint8_t>>
@@ -542,13 +534,10 @@ UtilityImpl::decryptSymmetric(absl::string_view algorithm, absl::Span<const uint
     return absl::InvalidArgumentError("Input is too large.");
   }
 
-  switch (alg->mode) {
-  case SymmetricMode::Gcm:
+  if (alg->mode == SymmetricMode::Gcm) {
     return aesGcmDecrypt(alg->cipher, key, ciphertext, iv, aad, tag);
-  case SymmetricMode::CbcHmac:
-    return aesCbcHmacDecrypt(*alg, key, ciphertext, iv, aad, tag);
   }
-  PANIC_DUE_TO_CORRUPT_ENUM;
+  return aesCbcHmacDecrypt(*alg, key, ciphertext, iv, aad, tag);
 }
 
 PKeyObjectPtr UtilityImpl::importPublicKeyPEM(absl::string_view key) {
