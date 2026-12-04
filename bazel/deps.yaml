@@ -269,7 +269,7 @@ envoy_toolshed:
   project_name: "envoy_toolshed"
   project_desc: "Tooling, libraries, runners and checkers for Envoy proxy's CI"
   project_url: "https://github.com/envoyproxy/toolshed"
-  release_date: "2026-11-30"
+  release_date: "2026-12-01"
   use_category:
   - build
   - controlplane
@@ -880,7 +880,7 @@ protobuf:
   project_desc: "Language-neutral, platform-neutral extensible mechanism for serializing structured data"
   project_url: "https://developers.google.com/protocol-buffers"
   apparent_name: com_google_protobuf
-  release_date: "2026-06-11"
+  release_date: "2026-11-12"
   use_category:
   - dataplane_core
   - controlplane
@@ -983,7 +983,7 @@ quiche:
   project_name: "QUICHE"
   project_desc: "QUICHE (QUIC, HTTP/2, Etc) is Google‘s implementation of QUIC and related protocols"
   project_url: "https://github.com/google/quiche"
-  release_date: "2026-11-17"
+  release_date: "2026-11-24"
   use_category:
   - controlplane
   - dataplane_core
@@ -1062,7 +1062,7 @@ rules_fuzzing:
   project_name: "Fuzzing Rules for Bazel"
   project_desc: "Bazel rules for fuzz tests"
   project_url: "https://github.com/bazelbuild/rules_fuzzing"
-  release_date: "2025-07-18"
+  release_date: "2026-04-16"
   use_category:
   - test_only
   implied_untracked_deps:

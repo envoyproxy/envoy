@@ -986,14 +986,32 @@ void envoy_dynamic_module_callback_lb_config_disable_timer(
 }
 
 bool envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
-    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr) {
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_init_mode mode) {
   if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
     IS_ENVOY_BUG("envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized must be "
                  "called on the main thread");
     return false;
   }
+  if (!lb_config_envoy_ptr) {
+    return false;
+  }
   auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
-  return config->scheduleOnServerInitialized();
+  return config->scheduleOnServerInitialized(mode);
+}
+
+bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_lb_config_signal_init_complete must be "
+                 "called on the main thread");
+    return false;
+  }
+  if (!lb_config_envoy_ptr) {
+    return false;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  return config->signalInitComplete();
 }
 
 } // extern "C"

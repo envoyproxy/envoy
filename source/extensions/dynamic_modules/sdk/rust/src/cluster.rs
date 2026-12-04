@@ -189,11 +189,26 @@ pub trait AsyncHostSelectionHandle: Send {
 /// This is passed to [`ClusterLb::choose_host`] and must be stored by the module when returning
 /// [`HostSelectionResult::AsyncPending`]. The module calls
 /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the async result.
+///
+/// The completion gives no access to the request's context. Envoy owns that context and frees it
+/// when the request ends, and it reports that end to the module only through
+/// [`AsyncHostSelectionHandle::cancel`], which can run while Envoy is already tearing the request
+/// down, so a module cannot order a read of the context against that teardown. A module that
+/// needs request data to finish the selection, such as a header or the hash key, copies it from
+/// the `context` passed to [`ClusterLb::choose_host`] before it returns
+/// [`HostSelectionResult::AsyncPending`].
+///
+/// ```compile_fail,E0599
+/// use envoy_proxy_dynamic_modules_rust_sdk::EnvoyAsyncHostSelectionComplete;
+///
+/// fn read_request_context(completion: Box<dyn EnvoyAsyncHostSelectionComplete>) {
+///   let _ = completion.request_context();
+/// }
+/// ```
 #[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyAsyncHostSelectionComplete: Send {
   /// Passes the async host selection result to Envoy and consumes the completion. `host` is the
-  /// selected host, or `None` on failure; `details` describes the outcome. Taking `self` by value
-  /// means the context borrowed via `request_context` cannot be read after the result is passed.
+  /// selected host, or `None` on failure; `details` describes the outcome.
   ///
   /// The module may call this from any thread, inside [`ClusterLb::choose_host`] included. Envoy
   /// delivers the result later on the thread that called `choose_host`, never inside this call.
@@ -211,14 +226,6 @@ pub trait EnvoyAsyncHostSelectionComplete: Send {
     host: Option<abi::envoy_dynamic_module_type_cluster_host_envoy_ptr>,
     details: &str,
   );
-
-  /// The request context `choose_host` received, or `None` when there was none (e.g. health-check
-  /// selections). The view's lifetime is tied to the completion, so it cannot outlive it or
-  /// survive `complete`. Envoy reports a cancellation only through
-  /// [`AsyncHostSelectionHandle::cancel`], so a read from another thread can race the request's
-  /// teardown, and a module that completes from another thread copies what it needs inside
-  /// [`ClusterLb::choose_host`].
-  fn request_context<'a>(&'a self) -> Option<ClusterLbContextRef<'a>>;
 }
 
 /// The module-side load balancer instance.
@@ -237,6 +244,9 @@ pub trait ClusterLb: Send {
   /// [`HostSelectionResult::AsyncPending`]. The module stores it and later calls
   /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the result.
   /// For synchronous results, `async_completion` can be ignored.
+  ///
+  /// The `context` is valid only during this call. A module that returns
+  /// [`HostSelectionResult::AsyncPending`] copies what it needs from it before returning.
   fn choose_host(
     &mut self,
     context: Option<&dyn ClusterLbContext>,
@@ -2617,14 +2627,6 @@ impl EnvoyAsyncHostSelectionComplete for EnvoyAsyncHostSelectionCompleteImpl {
       );
     }
   }
-
-  fn request_context(&self) -> Option<ClusterLbContextRef<'_>> {
-    // A null context pointer mirrors choose_host's `None` (e.g. health-check selections).
-    if self.raw_context.is_null() {
-      return None;
-    }
-    Some(ClusterLbContextRef::new(self.raw_context, self.raw_lb))
-  }
 }
 
 /// A view over a request's load-balancing context, valid only while the source it was obtained
@@ -3619,28 +3621,10 @@ mod tests {
 
   // The per-request accessor callbacks are satisfied by the link-time stubs in lib_test.rs.
   #[test]
-  fn request_context_present_when_context_retained() {
-    let completion = EnvoyAsyncHostSelectionCompleteImpl {
-      raw_lb: std::ptr::null_mut(),
-      // A non-null sentinel: the per-request callback stubs ignore the pointer value.
-      raw_context: 0x1 as *mut _,
-    };
-
-    // Reads route through the per-request callbacks; the stubs report no hash / zero headers.
-    let ctx = completion
-      .request_context()
-      .expect("a retained context must be re-presented");
+  fn cluster_lb_context_ref_reads_through_the_per_request_callbacks() {
+    // A non-null sentinel: the stubs ignore the pointer value, and report no hash and zero headers.
+    let ctx = ClusterLbContextRef::new(0x1 as _, std::ptr::null_mut());
     assert_eq!(ctx.compute_hash_key(), None);
     assert_eq!(ctx.get_downstream_headers_size(), 0);
-  }
-
-  // A null context pointer yields None, matching choose_host (e.g. health-check selections).
-  #[test]
-  fn request_context_absent_when_no_context() {
-    let completion = EnvoyAsyncHostSelectionCompleteImpl {
-      raw_lb: std::ptr::null_mut(),
-      raw_context: std::ptr::null_mut(),
-    };
-    assert!(completion.request_context().is_none());
   }
 }
