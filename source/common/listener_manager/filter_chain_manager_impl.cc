@@ -1,5 +1,6 @@
 #include "source/common/listener_manager/filter_chain_manager_impl.h"
 
+#include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.validate.h"
 #include "envoy/config/xds_manager.h"
@@ -1117,6 +1118,12 @@ FcdsSharedFilterChainManager::FcdsSharedFilterChainManager(
       tls_update_cb_(server_context.mainThreadDispatcher().createSchedulableCallback(
           [this]() { updateTlsState(); })) {
   tls_slot_->set([](Event::Dispatcher&) { return std::make_shared<ThreadLocalState>(); });
+  if (server_context_.admin().has_value()) {
+    config_tracker_entry_ = server_context_.admin()->getConfigTracker().add(
+        "fcds", [this](const Matchers::StringMatcher& name_matcher) {
+          return dumpFilterChainConfigs(name_matcher);
+        });
+  }
 }
 
 class FcdsSubscriptionHandleImpl : public FcdsSubscriptionHandle {
@@ -1167,12 +1174,12 @@ FcdsSharedFilterChainManager::subscribe(const envoy::config::core::v3::ConfigSou
     std::unique_ptr<FcdsApiImpl> api;
     if (!has_config_source) {
       // Without a config source, a local caller provides the filter chain.
-      api = std::make_unique<FcdsApiImpl>(filter_chain_name, *this);
+      api = std::make_unique<FcdsApiImpl>(filter_chain_name, *this, server_context_.timeSource());
     } else {
       absl::Status creation_status;
-      api = std::make_unique<FcdsApiImpl>(config_source, filter_chain_name, *this,
-                                          server_context_.clusterManager(), *scope_,
-                                          resource_type_helper_, creation_status);
+      api = std::make_unique<FcdsApiImpl>(
+          config_source, filter_chain_name, *this, server_context_.clusterManager(), *scope_,
+          resource_type_helper_, server_context_.timeSource(), creation_status);
       RETURN_IF_NOT_OK(creation_status);
     }
     auto state = std::make_unique<SubscriptionState>();
@@ -1266,7 +1273,8 @@ void FcdsSharedFilterChainManager::removeLocalFilterChain(absl::string_view filt
   state.warming_filter_chain_ = nullptr;
   state.api_->remove();
   // The removal readied the listeners that waited, and the later ones wait for the next update.
-  state.api_ = std::make_unique<FcdsApiImpl>(std::string(filter_chain_name), *this);
+  state.api_ = std::make_unique<FcdsApiImpl>(std::string(filter_chain_name), *this,
+                                             server_context_.timeSource());
 }
 
 absl::Status FcdsSharedFilterChainManager::onFilterChainUpdated(const FilterChainProto& proto) {
@@ -1388,6 +1396,40 @@ Network::DrainableFilterChainSharedPtr
 FcdsSharedFilterChainManager::activeFilterChain(const std::string& filter_chain_name) const {
   auto it = subscriptions_.find(filter_chain_name);
   return it != subscriptions_.end() ? it->second->api_->filterChain() : nullptr;
+}
+
+ProtobufTypes::MessagePtr FcdsSharedFilterChainManager::dumpFilterChainConfigs(
+    const Matchers::StringMatcher& name_matcher) const {
+  auto config_dump = std::make_unique<envoy::admin::v3::FcdsConfigDump>();
+  const std::string filter_chain_type_url = Config::getTypeUrl<FilterChainProto>();
+
+  auto populate_chain =
+      [&filter_chain_type_url](envoy::admin::v3::FcdsConfigDump::DynamicFilterChain& entry,
+                               const std::string& name, const FcdsApiImpl::ConfigInfo& config) {
+        entry.set_name(name);
+        entry.set_version_info(config.version_info_);
+        auto* any = entry.mutable_filter_chain();
+        any->set_type_url(filter_chain_type_url);
+        any->set_value(config.serialized_config_);
+        TimestampUtil::systemClockToTimestamp(config.last_updated_, *entry.mutable_last_updated());
+      };
+
+  for (const auto& [name, state] : subscriptions_) {
+    if (!name_matcher.match(name)) {
+      continue;
+    }
+    const FcdsApiImpl& api = *state->api_;
+    const auto& active_config = api.activeConfig();
+    const FcdsApiImpl::ConfigInfo* warming_config = api.warmingConfig();
+
+    if (active_config.has_value()) {
+      populate_chain(*config_dump->add_dynamic_active_filter_chains(), name, *active_config);
+    }
+    if (warming_config != nullptr) {
+      populate_chain(*config_dump->add_dynamic_warming_filter_chains(), name, *warming_config);
+    }
+  }
+  return config_dump;
 }
 
 } // namespace Server

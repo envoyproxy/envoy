@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "envoy/common/optref.h"
+#include "envoy/common/time.h"
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
@@ -89,12 +91,20 @@ using FcdsApiPtr = std::unique_ptr<FcdsApi>;
  */
 class FcdsApiImpl : public FcdsApi, Logger::Loggable<Logger::Id::upstream> {
 public:
+  // Compact config snapshot retained for /config_dump without holding a decoded proto tree.
+  struct ConfigInfo {
+    std::string serialized_config_;
+    std::string version_info_;
+    SystemTime last_updated_;
+  };
+
   FcdsApiImpl(const envoy::config::core::v3::ConfigSource& fcds_config,
               const std::string& filter_chain_name, FilterChainUpdateCallbacks& callbacks,
               Upstream::ClusterManager& cm, Stats::Scope& scope,
               const Config::ResourceTypeHelper<FilterChainProto>& resource_type_helper,
-              absl::Status& creation_status);
-  FcdsApiImpl(const std::string& filter_chain_name, FilterChainUpdateCallbacks& callbacks);
+              TimeSource& time_source, absl::Status& creation_status);
+  FcdsApiImpl(const std::string& filter_chain_name, FilterChainUpdateCallbacks& callbacks,
+              TimeSource& time_source);
   ~FcdsApiImpl() override;
 
   // FcdsApi
@@ -110,7 +120,8 @@ public:
    * Updates the filter chain as an FCDS update does.
    * @return false when the filter chain is unchanged, or an error when it cannot be built.
    */
-  absl::StatusOr<bool> update(const FilterChainProto& filter_chain);
+  absl::StatusOr<bool> update(const FilterChainProto& filter_chain,
+                              absl::string_view version_info = "");
 
   /**
    * Removes the filter chain as an FCDS update does.
@@ -121,6 +132,10 @@ public:
    * @return whether the filter chain comes from an FCDS subscription.
    */
   bool hasSubscription() const { return subscription_ != nullptr; }
+
+  const std::optional<ConfigInfo>& activeConfig() const { return active_config_; }
+  // @return the warming config, or nullptr when no update is warming.
+  const ConfigInfo* warmingConfig() const { return warming_config_.get(); }
 
 private:
   // Config::SubscriptionCallbacks
@@ -134,6 +149,7 @@ private:
 
   const std::string filter_chain_name_;
   FilterChainUpdateCallbacks& callbacks_;
+  TimeSource& time_source_;
   Stats::ScopeSharedPtr scope_;
   Init::SharedTargetImpl init_target_;
   Config::SubscriptionPtr subscription_;
@@ -141,6 +157,9 @@ private:
   std::optional<uint64_t> config_hash_;
   std::string system_version_info_;
   Network::DrainableFilterChainSharedPtr filter_chain_;
+  std::optional<ConfigInfo> active_config_;
+  // Warming is rare and short-lived, so it is heap allocated to keep idle filter chains small.
+  std::unique_ptr<ConfigInfo> warming_config_;
   bool started_ : 1 {false};
 };
 
