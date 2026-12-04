@@ -638,8 +638,53 @@ pub static NEW_HTTP_FILTER_CONFIG_FUNCTION: OnceLock<
 /// filter configuration to be rejected.
 /// This config can be later retried by the filter via
 /// [`EnvoyHttpFilter::get_most_specific_route_config`] method.
+///
+/// Envoy shares the one object across every worker thread, so it must be `Send + Sync`. Envoy drops
+/// its own reference on the main thread, but a clone that a filter keeps can be the last one and
+/// drop on a worker. State that changes per request, such as a counter, belongs behind a lock or an
+/// atomic.
+///
+/// ```
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::sync::atomic::AtomicU64;
+///
+/// struct PerRouteConfig {
+///   hits: AtomicU64,
+/// }
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction = |_name, _config| {
+///   Some(Box::new(PerRouteConfig {
+///     hits: AtomicU64::new(0),
+///   }))
+/// };
+/// assert!(new_config("name", b"").is_some());
+/// ```
+///
+/// A configuration that is not `Sync`, such as one holding a `Cell`, does not compile, since two
+/// workers would race on it.
+///
+/// ```compile_fail,E0277
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::cell::Cell;
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction =
+///   |_name, _config| Some(Box::new(Cell::new(0u64)));
+/// ```
+///
+/// A configuration that is not `Send`, such as a held lock guard, does not compile either, since
+/// a worker can drop the last clone.
+///
+/// ```compile_fail,E0277
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::sync::Mutex;
+///
+/// static LOCK: Mutex<()> = Mutex::new(());
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction =
+///   |_name, _config| Some(Box::new(LOCK.lock().unwrap()));
+/// ```
 pub type NewHttpFilterPerRouteConfigFunction =
-  fn(name: &str, config: &[u8]) -> Option<Box<dyn Any>>;
+  fn(name: &str, config: &[u8]) -> Option<Box<dyn Any + Send + Sync>>;
 
 /// The global init function for HTTP filter per-route configurations. This is set via the
 /// `declare_init_functions` macro, and is not intended to be set directly.
