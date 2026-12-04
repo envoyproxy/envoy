@@ -68,13 +68,17 @@ toAddress(const envoy_dynamic_module_type_socket_interface_address& address, int
       (ip->ip()->version() == Network::Address::IpVersion::v6) != (domain == AF_INET6)) {
     return absl::InvalidArgumentError(absl::StrCat("invalid address ", value));
   }
-  // Match the kernel path, which turns a v4-mapped address on a dual-stack socket into IPv4.
-  if (domain == AF_INET6 && !socket_v6only) {
-    if (auto v4 = ip->ip()->ipv6()->v4CompatibleAddress(); v4 != nullptr) {
-      return v4;
-    }
-  }
   return ip;
+}
+
+// Returns the IPv4 form of a v4-mapped IPv6 address, or nullptr for any other address.
+Network::Address::InstanceConstSharedPtr
+v4MappedAddress(const Network::Address::InstanceConstSharedPtr& address) {
+  if (address == nullptr || address->ip() == nullptr ||
+      address->ip()->version() != Network::Address::IpVersion::v6) {
+    return nullptr;
+  }
+  return address->ip()->ipv6()->v4CompatibleAddress();
 }
 
 /**
@@ -210,6 +214,11 @@ uint32_t SocketSharedState::pending() const {
   return pending_;
 }
 
+uint64_t SocketSharedState::generation() const {
+  absl::MutexLock lock(&mutex_);
+  return generation_;
+}
+
 uint64_t SocketSharedState::reportSequence() const {
   absl::MutexLock lock(&mutex_);
   return report_sequence_;
@@ -279,11 +288,8 @@ void DynamicModuleIoHandle::deliverPending() {
   if (events == 0) {
     return;
   }
-  // A delivered Write is consumed, since Envoy writes only when it has data; a Read stays pending
-  // until a hook drains it.
-  if (events & Event::FileReadyType::Write) {
-    shared_state_->clearPending(Event::FileReadyType::Write, shared_state_->reportSequence());
-  }
+  // The events stay pending until dispatched, since an events update before then cancels the
+  // injection.
   Network::IoSocketHandleImpl::activateFileEvents(events);
 }
 
@@ -409,7 +415,6 @@ Api::IoCallUint64Result DynamicModuleIoHandle::close() {
   }
   shared_state_->markClosed();
   registered_ = false;
-  ++registration_generation_;
   auto result = Network::IoSocketHandleImpl::close();
   releaseSocketModulePtr();
   return result;
@@ -447,6 +452,10 @@ Api::SysCallIntResult DynamicModuleIoHandle::listen(int backlog) {
 
 Api::SysCallIntResult
 DynamicModuleIoHandle::connect(Network::Address::InstanceConstSharedPtr address) {
+  if (handsOverConnections()) {
+    // Its connections come from the module, and a Read it reports would reach a connecting socket.
+    return {-1, SOCKET_ERROR_NOT_SUP};
+  }
   if (already_connected_) {
     // Connecting an already connected socket fails with "already connected". Envoy still waits
     // for the socket to become writable, which completes a connect the module left in flight.
@@ -498,6 +507,15 @@ Network::IoHandlePtr DynamicModuleIoHandle::accept(struct sockaddr* addr, sockle
   const int domain = domain_.value_or(AF_INET);
   const os_fd_t accepted_fd = toOsFd(fd);
   auto& os_sys_calls = Api::OsSysCallsSingleton::get();
+  const bool own_fd = accepted_fd == fd_;
+  const bool own_state =
+      accepted_module_ptr != nullptr && accepted_module_ptr == socket_module_ptr_;
+  if (own_fd || own_state) {
+    // The listen socket keeps using its own file descriptor and state, so neither is released.
+    rejectAccepted(own_fd ? INVALID_SOCKET : accepted_fd, own_state ? nullptr : accepted_module_ptr,
+                   "the listen socket's own file descriptor or state");
+    return nullptr;
+  }
   if (flags & ~envoy_dynamic_module_type_socket_interface_socket_flag_DelegateIo) {
     rejectAccepted(accepted_fd, accepted_module_ptr, "a connection with an invalid flag");
     return nullptr;
@@ -549,22 +567,65 @@ Network::IoHandlePtr DynamicModuleIoHandle::accept(struct sockaddr* addr, sockle
     return nullptr;
   }
 
-  if (*peer_or != nullptr) {
-    peer_addr_len = (*peer_or)->sockAddrLen();
-    memcpy(&peer_addr, (*peer_or)->sockAddr(), peer_addr_len); // NOLINT(safe-memcpy)
+  Network::Address::InstanceConstSharedPtr local_address = std::move(*local_or);
+  Network::Address::InstanceConstSharedPtr peer_address = std::move(*peer_or);
+  // The listener converts a v4-mapped peer only beside an IPv4 local address, as on the kernel
+  // path, so it gets the peer as reported, and the pair converts together.
+  if (peer_address != nullptr) {
+    peer_addr_len = peer_address->sockAddrLen();
+    memcpy(&peer_addr, peer_address->sockAddr(), peer_addr_len); // NOLINT(safe-memcpy)
   }
   memcpy(addr, &peer_addr, std::min(peer_addr_len, *addrlen)); // NOLINT(safe-memcpy)
   *addrlen = peer_addr_len;
+  if (domain == AF_INET6 && !socket_v6only_) {
+    auto local_v4 = v4MappedAddress(local_address);
+    auto peer_v4 = v4MappedAddress(peer_address);
+    if (local_v4 != nullptr && peer_v4 != nullptr) {
+      local_address = std::move(local_v4);
+      peer_address = std::move(peer_v4);
+    }
+  }
 
   auto handle = std::make_unique<DynamicModuleIoHandle>(
       config_, accepted_fd, socket_v6only_, domain,
       Network::SocketCreationOptions{false, max_addresses_cache_size_}, accepted_module_ptr, flags,
       /*already_connected=*/true, /*connecting=*/false);
-  handle->setAddresses(std::move(*local_or), std::move(*peer_or));
+  handle->setAddresses(std::move(local_address), std::move(peer_address));
   if (flags != 0) {
     handle->attachReadyHandle();
   }
   return handle;
+}
+
+absl::string_view DynamicModuleIoHandle::copyRejection(
+    envoy_dynamic_module_type_socket_interface_io_status status, os_fd_t fd,
+    envoy_dynamic_module_type_socket_interface_socket_module_ptr module_ptr, int domain) const {
+  if (status != envoy_dynamic_module_type_socket_interface_io_status_Success) {
+    return "the duplicate hook failed";
+  }
+  if (module_ptr == nullptr || module_ptr == socket_module_ptr_) {
+    return "no per-socket state of its own";
+  }
+  // The copy must be a separate fd of the same kind, or two handles would close one fd.
+  if (!SOCKET_VALID(fd) || fd == fd_) {
+    return "no file descriptor of its own";
+  }
+  auto& os_sys_calls = Api::OsSysCallsSingleton::get();
+  sockaddr_storage own_addr = {};
+  socklen_t own_addr_len = sizeof(own_addr);
+  if (os_sys_calls.getsockname(fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
+              .return_value_ != 0 ||
+      own_addr.ss_family != domain) {
+    return "a file descriptor of another family";
+  }
+  int socket_type = 0;
+  socklen_t socket_type_len = sizeof(socket_type);
+  if (os_sys_calls.getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_len)
+              .return_value_ != 0 ||
+      socket_type != SOCK_STREAM) {
+    return "a file descriptor that is not a stream socket";
+  }
+  return {};
 }
 
 Network::IoHandlePtr DynamicModuleIoHandle::duplicate() {
@@ -576,21 +637,10 @@ Network::IoHandlePtr DynamicModuleIoHandle::duplicate() {
   envoy_dynamic_module_type_socket_interface_socket_module_ptr duplicate_module_ptr = nullptr;
   const auto status = config_->on_socket_duplicate_(config_->in_module_config_, socket_module_ptr_,
                                                     &fd, &duplicate_module_ptr);
-  sockaddr_storage own_addr = {};
-  socklen_t own_addr_len = sizeof(own_addr);
   const os_fd_t duplicate_fd = toOsFd(fd);
-  int socket_type = 0;
-  socklen_t socket_type_len = sizeof(socket_type);
-  auto& os_sys_calls = Api::OsSysCallsSingleton::get();
-  // The copy must be a separate fd of the same kind, or two handles would close one fd.
-  if (status == envoy_dynamic_module_type_socket_interface_io_status_Success &&
-      duplicate_module_ptr != nullptr && SOCKET_VALID(duplicate_fd) && duplicate_fd != fd_ &&
-      os_sys_calls.getsockname(duplicate_fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
-              .return_value_ == 0 &&
-      own_addr.ss_family == domain &&
-      os_sys_calls.getsockopt(duplicate_fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_len)
-              .return_value_ == 0 &&
-      socket_type == SOCK_STREAM) {
+  const absl::string_view rejection =
+      copyRejection(status, duplicate_fd, duplicate_module_ptr, domain);
+  if (rejection.empty()) {
     auto handle = std::make_unique<DynamicModuleIoHandle>(
         config_, duplicate_fd, socket_v6only_, domain,
         Network::SocketCreationOptions{false, max_addresses_cache_size_}, duplicate_module_ptr,
@@ -599,16 +649,17 @@ Network::IoHandlePtr DynamicModuleIoHandle::duplicate() {
     return handle;
   }
   if (status == envoy_dynamic_module_type_socket_interface_io_status_Success) {
+    // The original keeps using its own file descriptor and state, so neither is released.
     if (SOCKET_VALID(duplicate_fd) && duplicate_fd != fd_) {
       Api::OsSysCallsSingleton::get().close(duplicate_fd);
     }
-    if (duplicate_module_ptr != nullptr) {
+    if (duplicate_module_ptr != nullptr && duplicate_module_ptr != socket_module_ptr_) {
       config_->on_socket_close_(config_->in_module_config_, duplicate_module_ptr);
     }
   }
   config_->stats().duplicate_failed_.inc();
-  DM_SOCKET_LOG_PERIODIC(error, "Dynamic module socket interface '{}' failed to copy a socket",
-                         config_->socketInterfaceName());
+  DM_SOCKET_LOG_PERIODIC(error, "Dynamic module socket interface '{}' failed to copy a socket: {}",
+                         config_->socketInterfaceName(), rejection);
   return makeFailedIoHandle(domain, Network::Socket::Type::Stream, socket_v6only_);
 }
 
@@ -622,19 +673,25 @@ void DynamicModuleIoHandle::initializeFileEvent(Event::Dispatcher& dispatcher,
   Network::IoSocketHandleImpl::initializeFileEvent(
       dispatcher,
       [this, cb = std::move(cb)](uint32_t file_events) -> absl::Status {
-        // `cb` can close the socket or reset its events, which frees this closure, so only locals
-        // are used after it runs.
+        // `cb` can close or destroy this handle, or reset its events, which frees this closure, so
+        // only locals are used after it runs, and the generation is read through a local reference
+        // to the shared state.
         DynamicModuleIoHandle* self = this;
-        const uint64_t generation = self->registration_generation_;
+        const SocketSharedStateSharedPtr state = self->shared_state_;
+        const uint64_t generation = state->generation();
         bool connected_now = false;
         if (self->connecting_ && (file_events & Event::FileReadyType::Write)) {
           // While connecting, Envoy injects nothing, so this Write is the kernel's.
           self->connecting_ = false;
           connected_now = true;
         }
+        if (file_events & Event::FileReadyType::Write) {
+          // Envoy writes only when it has data, so a dispatched Write consumes the module's.
+          state->clearPending(Event::FileReadyType::Write, state->reportSequence());
+        }
         self->progress_ = false;
         absl::Status status = cb(file_events);
-        if (self->registration_generation_ != generation) {
+        if (state->generation() != generation) {
           return status;
         }
         if (connected_now || self->progress_) {
@@ -644,7 +701,6 @@ void DynamicModuleIoHandle::initializeFileEvent(Event::Dispatcher& dispatcher,
       },
       trigger, handsOverConnections() ? 0 : events);
   registered_ = true;
-  ++registration_generation_;
   enabled_events_ = events;
   shared_state_->setRegistration(*this, dispatcher);
   deliverPending();
@@ -664,7 +720,6 @@ void DynamicModuleIoHandle::enableFileEvents(uint32_t events) {
 void DynamicModuleIoHandle::resetFileEvents() {
   if (flags_ != 0) {
     registered_ = false;
-    ++registration_generation_;
     shared_state_->clearRegistration();
   }
   Network::IoSocketHandleImpl::resetFileEvents();

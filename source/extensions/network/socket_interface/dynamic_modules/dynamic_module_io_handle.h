@@ -30,7 +30,7 @@ class DynamicModuleIoHandle;
  * it only through the weak reference in SocketReadyHandle.
  *
  * Reported readiness stays pending until it is consumed: Read until a read or accept hook returns
- * Again, and Write once it is delivered. It is delivered on the worker the handle is registered
+ * Again, and Write once it is dispatched. It is delivered on the worker the handle is registered
  * with, and survives the handle not being registered, so readiness reported before registration
  * or while the events are disabled is delivered later.
  */
@@ -44,6 +44,8 @@ public:
   void clearRegistration();
   void markClosed();
   uint32_t pending() const;
+  // Changes whenever the registration changes or the socket closes.
+  uint64_t generation() const;
   uint64_t reportSequence() const;
   // Clears the events unless a report arrived after the sequence was read, so a report racing
   // with the hook that consumed the earlier readiness is not lost.
@@ -167,6 +169,11 @@ private:
                       absl::string_view reason);
   // Calls socket_close at most once, from close() or from a destructor that runs without close().
   void releaseSocketModulePtr();
+  // Returns why a copy the module made is unusable, or an empty string when it is usable.
+  absl::string_view
+  copyRejection(envoy_dynamic_module_type_socket_interface_io_status status, os_fd_t fd,
+                envoy_dynamic_module_type_socket_interface_socket_module_ptr module_ptr,
+                int domain) const;
 
   const DynamicModuleSocketInterfaceConfigSharedPtr config_;
   const SocketSharedStateSharedPtr shared_state_;
@@ -180,8 +187,6 @@ private:
   // Worker thread state of the current registration.
   uint32_t enabled_events_{0};
   bool registered_{false};
-  // Changes on every registration and reset, so a callback can tell it was replaced.
-  uint64_t registration_generation_{0};
   // A delegated client socket holds the module's readiness until the kernel reports its connect
   // done, since Envoy treats the first Write event as the connect completing.
   bool connecting_;

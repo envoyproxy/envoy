@@ -69,6 +69,7 @@ impl SocketIo for TestIo {
     match self.panic_on {
       "io_write" => panic!("io_write panic"),
       "write_again" => SocketIoStatus::Again,
+      "write_over" => SocketIoStatus::Bytes(100),
       _ => SocketIoStatus::Bytes(buffers.iter().map(|b| b.len()).sum()),
     }
   }
@@ -556,6 +557,10 @@ fn test_io_hooks_map_to_the_abi() {
   let over = io_state(new_io(&calls, "read_over"));
   let (_, transferred, _) = read_one(over, false);
   assert_eq!(transferred, 4);
+  close_state(over);
+  let over = io_state(new_io(&calls, "write_over"));
+  let (_, transferred) = write_abc(over);
+  assert_eq!(transferred, 3);
   close_state(over);
 
   // Empty buffers are passed through, and the byte count covers the others.

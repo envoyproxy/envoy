@@ -26,7 +26,8 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // so the module is asked for every socket of every listener and cluster except the admin
 // listener's, including health checks, Envoy gRPC xDS and the statsd and X-Ray sockets. For each
 // socket the module creates the socket itself or leaves it to the standard socket interface, and
-// io_uring options do not apply to the sockets it creates. Exactly one bootstrap extension of this
+// io_uring options apply to no socket, including those the module leaves to the standard socket
+// interface. Exactly one bootstrap extension of this
 // type can be configured, and the interface is supported on POSIX platforms only. A socket whose
 // I/O the module performs, or whose connections it hands over, requires Envoy to run with
 // ``--disable-hot-restart``, even on a build without hot restart support. Module failures are

@@ -173,13 +173,16 @@ pub trait SocketIo: Send {
   /// Called when Envoy reads from the socket. The implementation fills the slices in order and
   /// stops at the first slice it does not fill completely, since Envoy commits the byte count as
   /// one prefix across the slices. With `peek`, as listener filters use, it copies the bytes
-  /// without consuming them. The slices are only valid during this call.
+  /// without consuming them, and a consuming read after a peek returns the peeked bytes at once.
+  /// The slices are only valid during this call.
   fn io_read(&mut self, slices: &mut [&mut [MaybeUninit<u8>]], peek: bool) -> SocketIoStatus;
 
   /// Called when Envoy writes to the socket. The implementation takes a prefix of the bytes, in
   /// order across the buffers, and stops at the first buffer it does not take completely. After
   /// [`SocketIoStatus::Again`], it reports [`SocketIoEvents::WRITE`] once it can take more bytes,
-  /// unless the kernel signals it. The buffers are only valid during this call.
+  /// unless the kernel signals it. Bytes it takes count as sent, so Envoy's write buffer limits no
+  /// longer bound them; the implementation bounds what it buffers and returns
+  /// [`SocketIoStatus::Again`] once full. The buffers are only valid during this call.
   fn io_write(&mut self, buffers: &[&[u8]]) -> SocketIoStatus;
 
   /// Called when Envoy shuts down one side of the socket. `how` is the shutdown operation, such
@@ -219,8 +222,10 @@ pub enum SocketAcceptResult {
     /// [`SocketHandling::DelegatedIo`].
     handling: SocketHandling,
     /// The local address of the connection, for example the destination of a connection the
-    /// module received over its own transport, which Envoy uses for filter chain matching. Envoy
-    /// reads it from the file descriptor when this is `None`.
+    /// module received over its own transport. Envoy uses it for filter chain matching only when
+    /// the listener's address is a wildcard IP address or has port 0, since such a listen socket is
+    /// never bound and reads its address back as the wildcard; otherwise the connection keeps the
+    /// listener's address. Envoy reads it from the file descriptor when this is `None`.
     local_address: Option<SocketAddress>,
     /// The peer address of the connection. Envoy reads it from the file descriptor when this is
     /// `None`.
@@ -248,9 +253,11 @@ pub trait SocketAcceptor: Send {
 
   /// Called when Envoy copies the listen socket: for each worker when the listener does not use
   /// `reuse_port`, and on the main thread for every listener update that keeps the address, while
-  /// workers still accept on this socket. Returns the copy's file descriptor and per-socket object,
-  /// each of which hands over its own share of the connections. Returning `None` makes the copy a
-  /// socket whose operations fail, which fails the listener using it.
+  /// workers still accept on this socket. Returns the copy's file descriptor and per-socket object.
+  /// An update that changes only the listener's filter chains keeps the workers accepting on the
+  /// original socket and never accepts on the copy, so all copies hand over connections from one
+  /// shared source. Returning `None` makes the copy a socket whose operations fail, which fails the
+  /// listener using it, and on a listener update also removes the listener it replaces.
   fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketAcceptor>)>;
 }
 
@@ -305,7 +312,8 @@ pub enum SocketCreationResult {
 pub trait SocketInterfaceConfig: Send + Sync {
   /// Returns whether the interface supports the address family, such as `libc::AF_INET`,
   /// `libc::AF_INET6` or `libc::AF_UNIX`. Envoy treats a family the host supports as supported
-  /// either way, and leaves the sockets the module declines to its standard socket interface.
+  /// either way. It still calls [`SocketInterfaceConfig::socket`] for a family this declines, which
+  /// returns [`SocketCreationResult::UseDefault`] for it.
   fn ip_family_supported(&self, domain: i32) -> bool;
 
   /// Creates a socket for the request, or leaves it to Envoy with
@@ -673,7 +681,13 @@ ffi_export! {
         }
       })
       .collect();
-    to_io_status(io.io_write(&rust_buffers), bytes_transferred)
+    let offered: usize = rust_buffers.iter().map(|buffer| buffer.len()).sum();
+    // A count above what Envoy offered would drain bytes the module never took.
+    let status = match io.io_write(&rust_buffers) {
+      SocketIoStatus::Bytes(bytes) => SocketIoStatus::Bytes(bytes.min(offered)),
+      other => other,
+    };
+    to_io_status(status, bytes_transferred)
   }
   on_panic = abi::envoy_dynamic_module_type_socket_interface_io_status::Error
 }

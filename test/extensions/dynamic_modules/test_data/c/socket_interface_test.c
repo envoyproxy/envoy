@@ -27,6 +27,8 @@ typedef struct {
   int domain;
   // The module's end of the connected pair, or -1 for a listen socket or a copy.
   int peer_fd;
+  // Whether the module closes fd on release, for an fd Envoy never took.
+  int close_fd;
   envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr ready_handle;
   char greeting[64];
   size_t greeting_length;
@@ -39,6 +41,8 @@ static int close_count = 0;
 static int accept_count = 0;
 static int duplicate_count = 0;
 static int pending_accepts = 0;
+// Whether the last released state's file descriptor was still open at socket_close.
+static int fd_open_at_close = 0;
 
 static int force_bad_fd = 0;
 static int fail_io = 0;
@@ -50,8 +54,9 @@ static int byte_report = 0;
 // Hands back a client socket with 1 both flags, 2 HandsOverConnections or 3 no per-socket state.
 static int create_flags_mode = 0;
 // Hands over a connection with 1 no flags, 2 an invalid flag, 3 DelegateIo but no per-socket
-// state, 4 an unconnected socket, 5 an invalid port, 6 an IPv6 address or 7 v4-mapped IPv6
-// addresses.
+// state, 4 an unconnected socket, 5 an invalid port, 6 an IPv6 address, 7 v4-mapped IPv6
+// addresses, 8 a v4-mapped peer beside no local address, 9 a file descriptor above the int range,
+// or 10 the listen socket's own file descriptor and state.
 static int accept_mode = 0;
 static char greeting[64];
 static size_t greeting_length = 0;
@@ -264,6 +269,12 @@ void envoy_dynamic_module_on_socket_interface_socket_close(
     envoy_dynamic_module_type_socket_interface_socket_module_ptr socket_module_ptr) {
   (void)config_module_ptr;
   test_socket_state* state = (test_socket_state*)socket_module_ptr;
+  if (state->close_fd) {
+    close(state->fd);
+  } else if (state->fd >= 0) {
+    // Envoy closes the file descriptor before releasing the state.
+    fd_open_at_close = fcntl(state->fd, F_GETFD) != -1;
+  }
   if (state->ready_handle != NULL) {
     envoy_dynamic_module_callback_socket_interface_io_ready_delete(state->ready_handle);
   }
@@ -290,11 +301,18 @@ envoy_dynamic_module_on_socket_interface_socket_duplicate(
     return envoy_dynamic_module_type_socket_interface_io_status_Error;
   }
   const test_socket_state* state = (const test_socket_state*)socket_module_ptr;
-  // With force_bad_fd 1, the copy is a socket of another family, and with 2 it is the original
-  // file descriptor, both of which Envoy rejects.
+  // With force_bad_fd 1, the copy is a socket of another family, with 2 the original file
+  // descriptor, with 3 a datagram socket and with 4 the original's state, all of which Envoy
+  // rejects.
   int fd = force_bad_fd == 1   ? socket(AF_UNIX, SOCK_STREAM, 0)
            : force_bad_fd == 2 ? state->fd
+           : force_bad_fd == 3 ? socket(state->domain, SOCK_DGRAM, 0)
                                : dup(state->fd);
+  if (force_bad_fd == 4 && fd >= 0) {
+    *fd_out = fd;
+    *duplicate_socket_module_ptr_out = socket_module_ptr;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
+  }
   test_socket_state* copy = fd < 0 ? NULL : new_state(fd, -1);
   if (copy == NULL) {
     if (fd >= 0) {
@@ -458,6 +476,11 @@ envoy_dynamic_module_on_socket_interface_accept(
     return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
   const test_socket_state* listen_state = (const test_socket_state*)socket_module_ptr;
+  if (accept_mode == 10) {
+    *fd_out = listen_state->fd;
+    *accepted_socket_module_ptr_out = socket_module_ptr;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
+  }
   const bool unix_domain = listen_state->domain == AF_UNIX;
   test_socket_state* state =
       unix_domain ? create_unix_pair() : create_connected_pair(listen_state->domain);
@@ -473,11 +496,24 @@ envoy_dynamic_module_on_socket_interface_accept(
     *accepted_socket_module_ptr_out = NULL;
     return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
+  if (accept_mode == 9) {
+    // Truncated to an int, this would name the connection's own file descriptor.
+    *fd_out = ((int64_t)1 << 32) + state->fd;
+    state->close_fd = 1;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
+  }
   last_state = state;
   if (accept_mode == 1) {
     *flags_out = 0;
   } else if (accept_mode == 2) {
     *flags_out = envoy_dynamic_module_type_socket_interface_socket_flag_HandsOverConnections;
+  }
+  if (accept_mode == 8) {
+    static const char mapped_peer[] = "::ffff:10.9.8.7";
+    peer_address_out->address.ptr = mapped_peer;
+    peer_address_out->address.length = strlen(mapped_peer);
+    peer_address_out->port = 1234;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
   if (report_accept_addresses || accept_mode >= 5) {
     const char* local = unix_domain ? accept_local_pipe : accept_local_address;
@@ -545,6 +581,8 @@ int getSocketInterfaceTestAcceptCount(void) { return accept_count; }
 int getSocketInterfaceTestDuplicateCount(void) { return duplicate_count; }
 
 int getSocketInterfaceTestCloseCount(void) { return close_count; }
+
+int getSocketInterfaceTestFdOpenAtClose(void) { return fd_open_at_close; }
 
 int getSocketInterfaceTestPeerFd(void) { return last_state == NULL ? -1 : last_state->peer_fd; }
 

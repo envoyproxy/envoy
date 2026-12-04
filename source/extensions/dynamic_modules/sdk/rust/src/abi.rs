@@ -22273,7 +22273,8 @@ unsafe extern "C" {
     /** envoy_dynamic_module_on_socket_interface_ip_family_supported is called on any thread to ask
  whether the module supports the given address family. Envoy treats the interface as supporting
  a family the module or the host supports, so a module that declines a family the host supports
- leaves that family to the standard socket interface rather than disabling it.
+ leaves that family to the standard socket interface rather than disabling it. Envoy still asks
+ the module for the sockets of a family it declines, and the module returns UseDefault for them.
 
  @param config_module_ptr is the pointer to the in-module socket interface configuration.
  @param domain is the address family, such as AF_INET, AF_INET6 or AF_UNIX.
@@ -22294,11 +22295,11 @@ unsafe extern "C" {
  socket type; Envoy rejects one that does not, as it does a flag the socket cannot use, closing
  the file descriptor and treating the creation as failed. It must also be non-blocking, which
  Envoy does not check: a blocking one stalls its thread. Envoy does not tell the hook whether the
- socket becomes a listen or a client socket, so HandsOverConnections on a client socket leaves its
- connect waiting until the connect timeout. With socket_v6only, the module sets IPV6_V6ONLY on an
- IPv6 socket itself, before binding it. A module that declines a family in
- envoy_dynamic_module_on_socket_interface_ip_family_supported is still asked for that family's
- sockets and returns UseDefault for them.
+ socket becomes a listen or a client socket, and a client socket that sets HandsOverConnections
+ fails its connect at once. On an IPv6 socket, the module sets IPV6_V6ONLY to socket_v6only
+ itself, before binding it, as the standard socket interface does for both values. A module that
+ declines a family in envoy_dynamic_module_on_socket_interface_ip_family_supported is still asked
+ for that family's sockets and returns UseDefault for them.
 
  @param config_module_ptr is the pointer to the in-module socket interface configuration.
  @param socket_type is the type of the socket.
@@ -22358,7 +22359,9 @@ unsafe extern "C" {
 
  Envoy copies a listen socket on the main thread during a listener update while the socket's
  worker may be calling envoy_dynamic_module_on_socket_interface_accept on it, so the module
- synchronizes the listen socket's state between the two hooks.
+ synchronizes the listen socket's state between the two hooks. An update that changes only the
+ listener's filter chains keeps the workers accepting on the original socket and never accepts on
+ the copy, so all copies of a listen socket hand over connections from one shared source.
 
  @param config_module_ptr is the pointer to the in-module socket interface configuration.
  @param socket_module_ptr is the per-socket state of the socket being copied.
@@ -22367,7 +22370,8 @@ unsafe extern "C" {
  @param duplicate_socket_module_ptr_out is where the module writes the per-socket state of the
  copy before it returns Success.
  @return Success when the copy is created, or Error, in which case the copy is a socket whose
- operations fail.*/
+ operations fail. A failed copy of a listen socket fails the listener that needed it, and on a
+ listener update also removes the listener it replaces.*/
     pub fn envoy_dynamic_module_on_socket_interface_socket_duplicate(
         config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
         socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
@@ -22494,8 +22498,9 @@ unsafe extern "C" {
  accepted connection, which follows the same rules as the state of a created socket.
  @param local_address_out is where the module writes the local address of the connection, for
  example the destination of a connection it received over its own transport. Envoy uses it for
- filter chain matching only when the listener's address is a wildcard IP address; otherwise the
- connection keeps the listener's address. Envoy initializes it to empty.
+ filter chain matching only when the listener's address is a wildcard IP address or has port 0,
+ since such a listen socket is never bound and reads its address back as the wildcard; otherwise
+ the connection keeps the listener's address. Envoy initializes it to empty.
  @param peer_address_out is where the module writes the peer address of the connection, which
  filters such as RBAC and x-forwarded-for handling trust as the client's. Envoy initializes it to
  empty. The memory of both addresses must stay valid until the module's next accept call for the

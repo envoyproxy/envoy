@@ -13,14 +13,19 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/network/address_impl.h"
+#include "source/common/network/listen_socket_impl.h"
 #include "source/common/network/socket_interface_impl.h"
+#include "source/common/network/tcp_listener_impl.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/network/socket_interface/dynamic_modules/dynamic_module_io_handle.h"
 #include "source/extensions/network/socket_interface/dynamic_modules/dynamic_module_socket_interface.h"
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/api/mocks.h"
+#include "test/mocks/network/mocks.h"
+#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/environment.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
@@ -77,7 +82,8 @@ public:
   // Loads the module and installs it as the extension of the interface under test. The module is
   // loaded once more with do_not_close so the test helpers it exports stay callable through the
   // same dlopen handle the extension uses.
-  void installInterface(const std::string& module_name, const std::string& config = "") {
+  void installInterface(const std::string& module_name, const std::string& config = "",
+                        const std::string& interface_name = "socket_interface_test") {
     const std::string path = Extensions::DynamicModules::testSharedObjectPath(module_name, "c");
     module_ = Extensions::DynamicModules::newDynamicModule(path, /*do_not_close=*/true);
     ASSERT_TRUE(module_.ok()) << module_.status().message();
@@ -86,7 +92,7 @@ public:
     proto_config.mutable_dynamic_module_config()->mutable_module()->mutable_local()->set_filename(
         path);
     proto_config.mutable_dynamic_module_config()->set_do_not_close(true);
-    proto_config.set_socket_interface_name("socket_interface_test");
+    proto_config.set_socket_interface_name(interface_name);
     if (!config.empty()) {
       Protobuf::StringValue config_value;
       config_value.set_value(config);
@@ -258,8 +264,10 @@ TEST_F(DynamicModuleSocketInterfaceTest, DestructorReleasesModuleState) {
   {
     ASSERT_NE(nullptr, makeSocket(1000));
   }
-  // Destroying the handle without closing it still releases the module state.
+  // Destroying the handle without closing it still releases the module state, after closing the
+  // file descriptor.
   EXPECT_EQ(initial_close_count + 1, moduleCounter("getSocketInterfaceTestCloseCount"));
+  EXPECT_EQ(0, moduleCounter("getSocketInterfaceTestFdOpenAtClose"));
 }
 
 TEST_F(DynamicModuleSocketInterfaceTest, ShutdownDelegatesToModule) {
@@ -462,6 +470,45 @@ TEST_F(DynamicModuleSocketInterfaceTest, StaleDeliveryIsDroppedAndReplayedOnTheN
   EXPECT_TRUE(handle->close().ok());
 }
 
+// As when a listener frees a connection that a network filter closed in onNewConnection.
+TEST_F(DynamicModuleSocketInterfaceTest, CallbackThatDestroysTheHandle) {
+  installInterface("socket_interface_test");
+  auto handle = makeSocket(1000);
+  ASSERT_NE(nullptr, handle);
+  handle->initializeFileEvent(
+      *dispatcher_,
+      [&handle](uint32_t) -> absl::Status {
+        handle.reset();
+        return absl::OkStatus();
+      },
+      Event::FileTriggerType::Edge, Event::FileReadyType::Write);
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(nullptr, handle);
+}
+
+TEST_F(DynamicModuleSocketInterfaceTest, ModuleWriteSurvivesAnEventsUpdateBeforeDispatch) {
+  installInterface("socket_interface_test");
+  auto handle = makeSocket(1000);
+  ASSERT_NE(nullptr, handle);
+  completeConnect(*handle);
+  // With the send buffer full, the kernel no longer signals Write.
+  const int fd = handle->fdDoNotUse();
+  int send_buffer = 4096;
+  ASSERT_EQ(0, ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)));
+  char chunk[4096] = {};
+  while (::send(fd, chunk, sizeof(chunk), MSG_DONTWAIT) > 0) {
+  }
+
+  // The module's Write is injected, and an events update cancels the injection before it runs.
+  moduleFunction<void (*)(uint32_t)>("triggerSocketInterfaceTestReady")(ModuleWrite);
+  dynamic_cast<DynamicModuleIoHandle&>(*handle).deliverPending();
+  handle->enableFileEvents(Event::FileReadyType::Read | Event::FileReadyType::Write);
+  EXPECT_EQ(Event::FileReadyType::Write, runAndTakeEvents());
+  // The dispatched Write consumed the module's.
+  EXPECT_EQ(0, runAndTakeEvents());
+  EXPECT_TRUE(handle->close().ok());
+}
+
 // =============================================================================
 // Socket creation
 // =============================================================================
@@ -517,6 +564,15 @@ TEST_F(DynamicModuleSocketInterfaceTest, ErrorResultIsAFailingSocket) {
   ASSERT_NE(nullptr, handle);
   expectFailedSocket(*handle);
   EXPECT_EQ(3, counter("socket_failed"));
+}
+
+TEST_F(DynamicModuleSocketInterfaceTest, StatNamesAreSanitized) {
+  installInterface("socket_interface_creation_only", "error", "tenant:a");
+  ASSERT_NE(nullptr, makeSocket(1000));
+  auto found = TestUtility::findCounter(context_.store_,
+                                        "dynamic_modules.socket_interface.tenant_a.socket_failed");
+  ASSERT_NE(nullptr, found);
+  EXPECT_EQ(1, found->value());
 }
 
 TEST_F(DynamicModuleSocketInterfaceTest, FlagWithoutHooksIsRejected) {
@@ -639,6 +695,9 @@ TEST_F(DynamicModuleSocketInterfaceTest, HandsOverConnectionsOnReportedReadiness
   EXPECT_EQ(0, listen_handle->bind(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 0))
                    .return_value_);
   EXPECT_EQ(0, listen_handle->listen(128).return_value_);
+  EXPECT_EQ(SOCKET_ERROR_NOT_SUP,
+            listen_handle->connect(std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 1))
+                .errno_);
 
   // Kernel interest stays off, so nothing fires until the module reports a connection, which it
   // does from another thread.
@@ -699,6 +758,9 @@ TEST_F(DynamicModuleSocketInterfaceTest, AcceptReportsTheModuleAddresses) {
 // On a dual-stack listener, a v4-mapped address becomes IPv4 as the kernel path makes it, so
 // IPv4 matchers such as RBAC see the connection.
 TEST_F(DynamicModuleSocketInterfaceTest, AcceptConvertsV4MappedAddresses) {
+  if (!TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v6)) {
+    GTEST_SKIP() << "The module connects over IPv6 loopback.";
+  }
   installInterface("socket_interface_test");
   setSwitch("setSocketInterfaceTestListenMode", 1);
   setSwitch("setSocketInterfaceTestAcceptMode", 7);
@@ -717,6 +779,46 @@ TEST_F(DynamicModuleSocketInterfaceTest, AcceptConvertsV4MappedAddresses) {
   EXPECT_EQ("10.9.8.7:1234", (*accepted->peerAddress())->asString());
   EXPECT_TRUE(accepted->close().ok());
   EXPECT_TRUE(listen_handle->close().ok());
+  setSwitch("setSocketInterfaceTestAcceptMode", 0);
+}
+
+// The listener keeps a connection's local and peer addresses in one family: a v4-mapped peer stays
+// IPv6 beside a fixed IPv6 listener address, and becomes IPv4 with a v4-mapped local address on a
+// wildcard listener.
+TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
+  if (!TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v6)) {
+    GTEST_SKIP() << "The module connects over IPv6 loopback.";
+  }
+  installInterface("socket_interface_test");
+  setSwitch("setSocketInterfaceTestListenMode", 1);
+  testing::NiceMock<Runtime::MockLoader> runtime;
+  for (const auto& [listener_address, accept_mode, version] :
+       {std::make_tuple("::1", 8, Network::Address::IpVersion::v6),
+        std::make_tuple("::1", 7, Network::Address::IpVersion::v6),
+        std::make_tuple("::", 7, Network::Address::IpVersion::v4)}) {
+    setSwitch("setSocketInterfaceTestAcceptMode", accept_mode);
+    auto address = std::make_shared<Network::Address::Ipv6Instance>(listener_address, 443, nullptr,
+                                                                    /*v6only=*/false);
+    auto socket = std::make_shared<Network::TcpListenSocket>(
+        interface_.socket(Network::Socket::Type::Stream, address, Network::SocketCreationOptions{}),
+        address, nullptr);
+    testing::NiceMock<Network::MockTcpListenerCallbacks> callbacks;
+    Network::TcpListenerImpl listener(
+        *dispatcher_, api_->randomGenerator(), runtime, socket, callbacks, /*bind_to_port=*/true,
+        /*ignore_global_conn_limit=*/false,
+        /*bypass_overload_manager=*/false,
+        /*max_connections_to_accept_per_socket_event=*/1, Server::ThreadLocalOverloadStateOptRef{});
+    Network::ConnectionSocketPtr accepted;
+    EXPECT_CALL(callbacks, onAccept_(testing::_))
+        .WillOnce(
+            [&accepted](Network::ConnectionSocketPtr& socket) { accepted = std::move(socket); });
+    moduleFunction<void (*)(int)>("queueSocketInterfaceTestConnections")(1);
+    runAndTakeEvents();
+    ASSERT_NE(nullptr, accepted) << listener_address << " " << accept_mode;
+    EXPECT_EQ(version, accepted->connectionInfoProvider().localAddress()->ip()->version());
+    EXPECT_EQ(version, accepted->connectionInfoProvider().remoteAddress()->ip()->version());
+    accepted->close();
+  }
   setSwitch("setSocketInterfaceTestAcceptMode", 0);
 }
 
@@ -751,8 +853,8 @@ TEST_F(DynamicModuleSocketInterfaceTest, InvalidHandedOverConnectionsAreRejected
   sockaddr_storage remote_addr = {};
   socklen_t remote_len = sizeof(remote_addr);
   // An invalid flag, DelegateIo without a per-socket state, an unconnected socket, an invalid
-  // port, and an address of another family.
-  for (int mode : {2, 3, 4, 5, 6}) {
+  // port, an address of another family, and a file descriptor above the int range.
+  for (int mode : {2, 3, 4, 5, 6, 9}) {
     setSwitch("setSocketInterfaceTestAcceptMode", mode);
     moduleFunction<void (*)(int)>("queueSocketInterfaceTestConnections")(1);
     EXPECT_EQ(nullptr,
@@ -767,10 +869,30 @@ TEST_F(DynamicModuleSocketInterfaceTest, InvalidHandedOverConnectionsAreRejected
   setSwitch("setSocketInterfaceTestFailIo", 1);
   EXPECT_EQ(nullptr, listen_handle->accept(reinterpret_cast<sockaddr*>(&remote_addr), &remote_len));
   setSwitch("setSocketInterfaceTestFailIo", 0);
-  EXPECT_EQ(7, counter("accept_failed"));
-  // The per-socket states handed over with modes 2, 5 and 6 are released.
-  EXPECT_EQ(initial_close_count + 3, moduleCounter("getSocketInterfaceTestCloseCount"));
+  EXPECT_EQ(8, counter("accept_failed"));
+  // The per-socket states handed over with modes 2, 5, 6 and 9 are released.
+  EXPECT_EQ(initial_close_count + 4, moduleCounter("getSocketInterfaceTestCloseCount"));
   EXPECT_TRUE(listen_handle->close().ok());
+}
+
+TEST_F(DynamicModuleSocketInterfaceTest, AcceptRefusesTheListenSocketsOwnFdAndState) {
+  installInterface("socket_interface_test");
+  setSwitch("setSocketInterfaceTestListenMode", 1);
+  auto listen_handle = makeSocket(0);
+  ASSERT_NE(nullptr, listen_handle);
+  const int initial_close_count = moduleCounter("getSocketInterfaceTestCloseCount");
+  setSwitch("setSocketInterfaceTestAcceptMode", 10);
+  moduleFunction<void (*)(int)>("queueSocketInterfaceTestConnections")(1);
+  sockaddr_storage remote_addr = {};
+  socklen_t remote_len = sizeof(remote_addr);
+  EXPECT_EQ(nullptr, listen_handle->accept(reinterpret_cast<sockaddr*>(&remote_addr), &remote_len));
+  setSwitch("setSocketInterfaceTestAcceptMode", 0);
+  EXPECT_EQ(1, counter("accept_failed"));
+  // The listen socket keeps its file descriptor and state, which close releases once.
+  EXPECT_NE(-1, ::fcntl(listen_handle->fdDoNotUse(), F_GETFD));
+  EXPECT_EQ(initial_close_count, moduleCounter("getSocketInterfaceTestCloseCount"));
+  EXPECT_TRUE(listen_handle->close().ok());
+  EXPECT_EQ(initial_close_count + 1, moduleCounter("getSocketInterfaceTestCloseCount"));
 }
 
 TEST_F(DynamicModuleSocketInterfaceTest, HandedOverConnectionWithoutFlagsUsesTheKernel) {
@@ -899,8 +1021,22 @@ TEST_F(DynamicModuleSocketInterfaceTest, DuplicateCopiesTheModuleState) {
   ASSERT_NE(nullptr, same_fd_copy);
   expectFailedSocket(*same_fd_copy);
   EXPECT_NE(-1, ::fcntl(listen_handle->fdDoNotUse(), F_GETFD));
+  // So is a datagram copy, whose state is released.
+  setSwitch("setSocketInterfaceTestForceBadFd", 3);
+  const int datagram_close_count = moduleCounter("getSocketInterfaceTestCloseCount");
+  auto datagram_copy = listen_handle->duplicate();
+  ASSERT_NE(nullptr, datagram_copy);
+  expectFailedSocket(*datagram_copy);
+  EXPECT_EQ(datagram_close_count + 1, moduleCounter("getSocketInterfaceTestCloseCount"));
+  // A copy that hands back the original's state is rejected without releasing it.
+  setSwitch("setSocketInterfaceTestForceBadFd", 4);
+  const int same_state_close_count = moduleCounter("getSocketInterfaceTestCloseCount");
+  auto same_state_copy = listen_handle->duplicate();
+  ASSERT_NE(nullptr, same_state_copy);
+  expectFailedSocket(*same_state_copy);
+  EXPECT_EQ(same_state_close_count, moduleCounter("getSocketInterfaceTestCloseCount"));
   setSwitch("setSocketInterfaceTestForceBadFd", 0);
-  EXPECT_EQ(3, counter("duplicate_failed"));
+  EXPECT_EQ(5, counter("duplicate_failed"));
   EXPECT_TRUE(copy->close().ok());
   EXPECT_TRUE(listen_handle->close().ok());
 }
