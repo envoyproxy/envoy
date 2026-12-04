@@ -250,6 +250,7 @@ public:
 
   MOCK_METHOD(StreamInfo::StreamInfo&, upstreamStreamInfo, ());
   MOCK_METHOD(StreamInfo::StreamInfo&, downstreamStreamInfo, ());
+  MOCK_METHOD(StreamInfo::StreamInfo&, localReplyStreamInfo, ());
   MOCK_METHOD(OptRef<WebTransportSession>, downstreamWebTransportSession, ());
   MOCK_METHOD(OptRef<Router::GenericUpstream>, upstream, ());
   MOCK_METHOD(void, dumpState, (std::ostream & os, int indent_level), (const));

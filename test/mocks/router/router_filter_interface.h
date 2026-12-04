@@ -48,6 +48,7 @@ public:
   MOCK_METHOD(bool, downstreamResponseStarted, (), (const));
   MOCK_METHOD(bool, downstreamEndStream, (), (const));
   MOCK_METHOD(uint32_t, attemptCount, (), (const));
+  MOCK_METHOD(bool, routeUpstreamLocalReplyThroughFilterChain, (), (const));
 
   NiceMock<Envoy::Http::MockStreamDecoderFilterCallbacks> callbacks_;
   NiceMock<Network::MockClientConnection> client_connection_;

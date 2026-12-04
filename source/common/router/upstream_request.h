@@ -181,6 +181,15 @@ public:
   // the router does not count it toward host health, outlier detection, or upstream stats, and
   // keeps the filter's response code details. It can still be retried.
   bool sentLocalReply() const { return sent_local_reply_; }
+  // Returns true if a local reply from an upstream HTTP filter goes through the upstream HTTP
+  // filter chain and then to the router. This needs both the
+  // `envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain` runtime guard
+  // and RouterFilterInterface::routeUpstreamLocalReplyThroughFilterChain().
+  bool routeLocalReplyThroughFilterChain() const;
+  // Returns the stream info that records the response flags and details of an upstream HTTP filter
+  // local reply. This is the upstream stream info if routeLocalReplyThroughFilterChain() is true,
+  // and the downstream stream info otherwise.
+  StreamInfo::StreamInfo& localReplyStreamInfo();
   // Copies local-reply metadata recorded on the upstream StreamInfo (LocalReplyOwner and
   // DownstreamProtocolError) to the downstream StreamInfo when the local reply is forwarded or
   // resets the downstream stream.
@@ -393,6 +402,9 @@ public:
   StreamInfo::StreamInfo& upstreamStreamInfo() override { return upstream_request_.streamInfo(); }
   StreamInfo::StreamInfo& downstreamStreamInfo() override {
     return upstream_request_.downstreamStreamInfo();
+  }
+  StreamInfo::StreamInfo& localReplyStreamInfo() override {
+    return upstream_request_.localReplyStreamInfo();
   }
   OptRef<Http::WebTransportSession> downstreamWebTransportSession() override;
   OptRef<GenericUpstream> upstream() override {

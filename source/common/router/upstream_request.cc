@@ -62,9 +62,8 @@ public:
   }
   // Route local replies through the upstream HTTP encoder filter chain and then to the router,
   // which handles them like an upstream response (retries included, see sentLocalReply()).
-  // When the `envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain`
-  // runtime guard is disabled, local replies are sent via the downstream HTTP filter manager
-  // instead and are not seen by upstream HTTP filters.
+  // Otherwise, local replies are sent via the downstream HTTP filter manager and are not seen by
+  // upstream HTTP filters. See UpstreamRequest::routeLocalReplyThroughFilterChain().
   void sendLocalReply(Http::Code code, absl::string_view body,
                       const std::function<void(Http::ResponseHeaderMap& headers)>& modify_headers,
                       const std::optional<Grpc::Status::GrpcStatus> grpc_status,
@@ -76,8 +75,7 @@ public:
       return;
     }
     state().decoder_filter_chain_aborted_ = true;
-    if (!Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain")) {
+    if (!upstream_request_.routeLocalReplyThroughFilterChain()) {
       state().encoder_filter_chain_aborted_ = true;
       state().encoder_filter_chain_complete_ = true;
       state().observed_encode_end_stream_ = true;
@@ -154,11 +152,7 @@ protected:
   // UpstreamRequestFilterManagerCallbacks::resetStream() when the reply resets the stream instead.
   // That way a local reply that is retried does not leave stale state on the downstream stream.
   StreamInfo::StreamInfo& localReplyStreamInfo() override {
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain")) {
-      return upstream_request_.streamInfo();
-    }
-    return streamInfo();
+    return upstream_request_.localReplyStreamInfo();
   }
 };
 
@@ -467,6 +461,16 @@ const Route& UpstreamRequest::route() const { return *parent_.callbacks()->route
 
 StreamInfo::StreamInfo& UpstreamRequest::downstreamStreamInfo() {
   return parent_.callbacks()->streamInfo();
+}
+
+bool UpstreamRequest::routeLocalReplyThroughFilterChain() const {
+  return Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain") &&
+         parent_.routeUpstreamLocalReplyThroughFilterChain();
+}
+
+StreamInfo::StreamInfo& UpstreamRequest::localReplyStreamInfo() {
+  return routeLocalReplyThroughFilterChain() ? stream_info_ : downstreamStreamInfo();
 }
 
 OptRef<Http::WebTransportSession> UpstreamRequest::downstreamWebTransportSession() {

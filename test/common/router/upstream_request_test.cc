@@ -424,6 +424,8 @@ TEST_F(UpstreamRequestTest, OnHostSelectedRejectionViaSendLocalReply) {
 
   EXPECT_TRUE(filter->on_host_selected_called_);
   EXPECT_TRUE(upstream_request_->sentLocalReply());
+  EXPECT_TRUE(upstream_request_->routeLocalReplyThroughFilterChain());
+  EXPECT_EQ(&upstream_request_->localReplyStreamInfo(), &upstream_request_->streamInfo());
   EXPECT_EQ(upstream_request_->streamInfo().responseCodeDetails(), "upstream_filter_rejection");
   EXPECT_EQ(upstream_request_->upstreamHost().ptr(), host_.get());
 }
@@ -450,6 +452,66 @@ TEST_F(UpstreamRequestTest, OnHostSelectedRejectionWithRuntimeGuardDisabled) {
 
   EXPECT_TRUE(filter->on_host_selected_called_);
   EXPECT_FALSE(upstream_request_->sentLocalReply());
+  EXPECT_FALSE(upstream_request_->routeLocalReplyThroughFilterChain());
+  EXPECT_EQ(&upstream_request_->localReplyStreamInfo(),
+            &router_filter_interface_.callbacks_.streamInfo());
+}
+
+// A router filter interface can opt out of routing upstream filter local replies through the
+// upstream filter chain. The local reply then goes straight to the downstream filter manager, even
+// with the runtime guard enabled.
+TEST_F(UpstreamRequestTest, OnHostSelectedRejectionWithInterfaceOptOut) {
+  EXPECT_CALL(router_filter_interface_, routeUpstreamLocalReplyThroughFilterChain())
+      .WillRepeatedly(Return(false));
+  auto filter = std::make_shared<TestUpstreamFilter>();
+  filter->reject_connection_ = true;
+
+  expectFilterChain(nullptr, filter);
+  initialize();
+
+  EXPECT_CALL(*conn_pool_, newStream(_)).Times(0);
+  EXPECT_CALL(router_filter_interface_.callbacks_,
+              sendLocalReply(Http::Code::Forbidden, _, _, _, "upstream_filter_rejection"));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(_, _, _, _)).Times(0);
+  upstream_request_->acceptHeadersFromRouter(false);
+
+  EXPECT_TRUE(filter->on_host_selected_called_);
+  EXPECT_FALSE(upstream_request_->sentLocalReply());
+  EXPECT_FALSE(upstream_request_->routeLocalReplyThroughFilterChain());
+  EXPECT_EQ(&upstream_request_->localReplyStreamInfo(),
+            &router_filter_interface_.callbacks_.streamInfo());
+}
+
+// With the opt-out, the codec filter records a protocol error on the downstream stream info and
+// its local reply goes to the downstream filter manager.
+TEST_F(UpstreamRequestTest, CodecFilterProtocolErrorWithInterfaceOptOut) {
+  EXPECT_CALL(router_filter_interface_, routeUpstreamLocalReplyThroughFilterChain())
+      .WillRepeatedly(Return(false));
+  expectFilterChain(nullptr, nullptr);
+  initialize();
+
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  EXPECT_CALL(*conn_pool_, newStream(_))
+      .WillOnce([&pool_callbacks](GenericConnectionPoolCallbacks* callbacks) {
+        pool_callbacks = callbacks;
+      });
+  upstream_request_->acceptHeadersFromRouter(true);
+  ASSERT_NE(pool_callbacks, nullptr);
+
+  auto mock_upstream = std::make_unique<NiceMock<MockGenericUpstream>>();
+  EXPECT_CALL(*mock_upstream, encodeHeaders(_, true))
+      .WillOnce(Return(Http::codecClientError("missing required header")));
+  EXPECT_CALL(router_filter_interface_.callbacks_,
+              sendLocalReply(Http::Code::ServiceUnavailable, _, _, _, _));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(_, _, _, _)).Times(0);
+  pool_callbacks->onPoolReady(std::move(mock_upstream), host_, connection_info_provider_,
+                              stream_info_, std::nullopt);
+
+  EXPECT_FALSE(upstream_request_->sentLocalReply());
+  EXPECT_TRUE(router_filter_interface_.callbacks_.streamInfo().hasResponseFlag(
+      StreamInfo::CoreResponseFlag::DownstreamProtocolError));
+  EXPECT_FALSE(upstream_request_->streamInfo().hasResponseFlag(
+      StreamInfo::CoreResponseFlag::DownstreamProtocolError));
 }
 
 TEST_F(UpstreamRequestTest, OnHostSelectedMultipleCallbacksStopsAfterSendLocalReply) {
