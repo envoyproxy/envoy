@@ -198,7 +198,7 @@ FilterState::ObjectsPtr FilterStateImpl::objectsSharedWithUpstreamConnection() c
 }
 
 void FilterStateImpl::mergeInto(FilterState& target, FilterState::LifeSpan max_life_span) const {
-  if (life_span_ > max_life_span) {
+  if (&target == this || life_span_ > max_life_span) {
     return;
   }
   if (const auto* parent_impl = dynamic_cast<const FilterStateImpl*>(parent_.get());
@@ -208,20 +208,38 @@ void FilterStateImpl::mergeInto(FilterState& target, FilterState::LifeSpan max_l
   for (const auto& [name, obj] : data_storage_) {
     target.setData(name, obj.data_, life_span_, obj.stream_sharing_);
   }
-  for (size_t i = 0; i < FilterStateIndexCount; ++i) {
-    if (const auto& obj = indexed_data_storage_[i]; obj != nullptr) {
-      target.setIndexedData(static_cast<FilterStateIndex>(i), obj->data_, life_span_,
-                            obj->stream_sharing_);
+  if (indexed_count_ > 0) {
+    for (size_t i = 0; i < FilterStateIndexCount; ++i) {
+      if (const auto& obj = indexed_data_storage_[i]; obj != nullptr) {
+        target.setIndexedData(static_cast<FilterStateIndex>(i), obj->data_, life_span_,
+                              obj->stream_sharing_);
+      }
     }
   }
 }
 
-bool FilterStateImpl::hasDataWithNameAtOwnLifeSpan(absl::string_view data_name) const {
-  if (auto index = FilterState::nameToIndex(data_name); index.has_value()) {
-    const size_t idx = static_cast<size_t>(index.value());
-    return idx < FilterStateIndexCount && indexed_data_storage_[idx] != nullptr;
+void FilterStateImpl::eraseKeysPresentIn(const FilterState& other) {
+  if (&other == this) {
+    data_storage_.clear();
+    if (indexed_count_ > 0) {
+      for (auto& obj : indexed_data_storage_) {
+        obj.reset();
+      }
+      indexed_count_ = 0;
+    }
+    return;
   }
-  return hasDataWithNameInternally(data_name);
+  absl::erase_if(data_storage_,
+                 [&other](const auto& entry) { return other.hasDataWithName(entry.first); });
+  if (indexed_count_ > 0) {
+    for (size_t i = 0; i < FilterStateIndexCount; ++i) {
+      if (indexed_data_storage_[i] != nullptr &&
+          other.hasIndexedData(static_cast<FilterStateIndex>(i))) {
+        indexed_data_storage_[i].reset();
+        --indexed_count_;
+      }
+    }
+  }
 }
 
 bool FilterStateImpl::hasDataWithNameInternally(absl::string_view data_name) const {

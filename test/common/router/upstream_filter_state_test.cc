@@ -1,6 +1,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "envoy/router/string_accessor.h"
 #include "envoy/stream_info/filter_state.h"
@@ -12,6 +13,7 @@
 
 #include "test/test_common/utility.h"
 
+#include "absl/strings/string_view.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -579,7 +581,9 @@ TEST_F(UpstreamFilterStateTest, UpstreamOnlyFilterStateDoesNotFallbackToDownstre
   // downstream-only keys while staged FilterChain writes merge into downstream_fs_ alongside the
   // earlier immediate Request writes.
   ufs->bindUpstreamConnectionFilterState(upstream_conn_fs_);
-  EXPECT_EQ(upstream_conn_fs_.get(), upstream_only->parent().get());
+  ASSERT_NE(nullptr, upstream_only->parent());
+  EXPECT_EQ(FilterState::LifeSpan::Request, upstream_only->parent()->lifeSpan());
+  EXPECT_EQ(upstream_conn_fs_.get(), upstream_only->parent()->parent().get());
   ufs->commitToDownstream();
 
   upstream_only->setData("post_commit_up", std::make_unique<StringAccessorImpl>("post_commit_val"),
@@ -791,6 +795,250 @@ TEST_F(UpstreamFilterStateTest,
                    "FilterStateAccessViolation");
   EXPECT_FALSE(upstream_conn_fs_->hasDataWithName("local_req_key"));
   EXPECT_EQ(10, upstream_only->getDataReadOnly<SimpleIntObject>("local_req_key")->value());
+
+  // Reverse direction: backend Connection entry followed by FilterChain or Request write on
+  // upstream_only must also trigger FilterStateAccessViolation without shadowing the key.
+  upstream_only->setData("conn_first_key", std::make_shared<SimpleIntObject>(100),
+                         FilterState::LifeSpan::Connection);
+  Assert::resetEnvoyBugCountersForTest();
+  EXPECT_ENVOY_BUG(upstream_only->setData("conn_first_key", std::make_shared<SimpleIntObject>(101),
+                                          FilterState::LifeSpan::FilterChain),
+                   "FilterStateAccessViolation");
+  Assert::resetEnvoyBugCountersForTest();
+  EXPECT_ENVOY_BUG(upstream_only->setData("conn_first_key", std::make_shared<SimpleIntObject>(102),
+                                          FilterState::LifeSpan::Request),
+                   "FilterStateAccessViolation");
+  EXPECT_EQ(100, upstream_only->getDataReadOnly<SimpleIntObject>("conn_first_key")->value());
+  EXPECT_FALSE(downstream_fs_->hasDataWithName("conn_first_key"));
+}
+
+// Guards against Request writes failing to mirror into shared_request_filter_state_ when
+// downstream_fs_ has LifeSpan::Connection (TcpProxy tunneling).
+TEST_F(UpstreamFilterStateTest, RequestWriteMirrorsWhenDownstreamHasConnectionLifeSpan) {
+  auto tcp_downstream_fs = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Connection);
+  auto shared_req_fs = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  auto attempt1 = std::make_shared<UpstreamFilterState>(tcp_downstream_fs, shared_req_fs);
+  auto attempt1_up_only = attempt1->upstreamOnlyFilterState();
+
+  attempt1->setData("req_key", std::make_shared<StringAccessorImpl>("req_val"),
+                    FilterState::LifeSpan::Request);
+  attempt1->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleIntObject>(42),
+                           FilterState::LifeSpan::Request);
+
+  EXPECT_TRUE(tcp_downstream_fs->hasDataWithName("req_key"));
+  EXPECT_TRUE(shared_req_fs->hasDataWithName("req_key"));
+  EXPECT_TRUE(attempt1_up_only->hasDataWithName("req_key"));
+  EXPECT_TRUE(shared_req_fs->hasIndexedData(FilterStateIndex::LocalReplyOwner));
+  EXPECT_TRUE(attempt1_up_only->hasIndexedData(FilterStateIndex::LocalReplyOwner));
+
+  auto attempt2 = std::make_shared<UpstreamFilterState>(tcp_downstream_fs, shared_req_fs);
+  auto attempt2_up_only = attempt2->upstreamOnlyFilterState();
+  EXPECT_TRUE(attempt2_up_only->hasDataWithName("req_key"));
+
+  EXPECT_ENVOY_BUG(attempt1->setData("req_key", std::make_shared<StringAccessorImpl>("fc_shadow"),
+                                     FilterState::LifeSpan::FilterChain),
+                   "FilterStateAccessViolation");
+}
+
+// Guards against pre-commit FilterChain collisions leaving rejected entries in
+// local_filter_chain_state_ after commitToDownstream() in NDEBUG (-c opt) builds.
+TEST_F(UpstreamFilterStateTest, PreCommitFilterChainCollisionOnCommitDoesNotDivergeLocalState) {
+  downstream_fs_->setData("ds_req_key", std::make_shared<SimpleIntObject>(1),
+                          FilterState::LifeSpan::Request);
+  downstream_fs_->setIndexedData(FilterStateIndex::LocalReplyOwner,
+                                 std::make_shared<SimpleIntObject>(10),
+                                 FilterState::LifeSpan::Request);
+
+  auto ufs = std::make_shared<UpstreamFilterState>(downstream_fs_);
+  auto upstream_only = ufs->upstreamOnlyFilterState();
+  ufs->setData("ds_req_key", std::make_shared<SimpleIntObject>(2),
+               FilterState::LifeSpan::FilterChain);
+  ufs->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleIntObject>(20),
+                      FilterState::LifeSpan::FilterChain);
+
+  EXPECT_ENVOY_BUG(ufs->commitToDownstream(), "FilterStateAccessViolation");
+#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
+  // In non-coverage debug builds EXPECT_ENVOY_BUG forks a child process, so commitToDownstream()
+  // does not execute in the parent process; verify post-commit convergence when IS_ENVOY_BUG
+  // continues in-process.
+  EXPECT_TRUE(ufs->committedToDownstream());
+  EXPECT_EQ(1, downstream_fs_->getDataReadOnly<SimpleIntObject>("ds_req_key")->value());
+  EXPECT_EQ(1, ufs->getDataReadOnly<SimpleIntObject>("ds_req_key")->value());
+  EXPECT_FALSE(upstream_only->hasDataWithName("ds_req_key"));
+  EXPECT_EQ(
+      10, downstream_fs_->getIndexedDataReadOnly<SimpleIntObject>(FilterStateIndex::LocalReplyOwner)
+              ->value());
+  EXPECT_EQ(
+      10, ufs->getIndexedDataReadOnly<SimpleIntObject>(FilterStateIndex::LocalReplyOwner)->value());
+  EXPECT_FALSE(upstream_only->hasIndexedData(FilterStateIndex::LocalReplyOwner));
+  EXPECT_FALSE(upstream_only->hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+#endif
+}
+
+// Guards against mirrored Request entries and post-commit FilterChain entries shadowing
+// subsequent direct setData() overwrites on downstream_fs_.
+TEST_F(UpstreamFilterStateTest, DirectDownstreamOverwriteIsNotShadowedByMirroredLocalState) {
+  auto shared_req_fs = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  auto attempt1 = std::make_shared<UpstreamFilterState>(downstream_fs_, shared_req_fs);
+
+  // Request-scoped overwrite directly on downstream_fs_.
+  attempt1->setData("req_key", std::make_shared<SimpleIntObject>(1),
+                    FilterState::LifeSpan::Request);
+  downstream_fs_->setData("req_key", std::make_shared<SimpleIntObject>(2),
+                          FilterState::LifeSpan::Request);
+  EXPECT_EQ(2, attempt1->getDataReadOnly<SimpleIntObject>("req_key")->value());
+  EXPECT_EQ(2, attempt1->getDataMutable<SimpleIntObject>("req_key")->value());
+
+  auto attempt2 = std::make_shared<UpstreamFilterState>(downstream_fs_, shared_req_fs);
+  EXPECT_EQ(2, attempt2->getDataReadOnly<SimpleIntObject>("req_key")->value());
+
+  // Post-commit FilterChain overwrite directly on downstream_fs_.
+  attempt1->setData("fc_key", std::make_shared<SimpleIntObject>(10),
+                    FilterState::LifeSpan::FilterChain);
+  attempt1->commitToDownstream();
+  downstream_fs_->setData("fc_key", std::make_shared<SimpleIntObject>(20),
+                          FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(20, attempt1->getDataReadOnly<SimpleIntObject>("fc_key")->value());
+
+  // Indexed Request-scoped overwrite directly on downstream_fs_.
+  attempt1->setIndexedData(FilterStateIndex::LocalReplyOwner,
+                           std::make_shared<SimpleIntObject>(100), FilterState::LifeSpan::Request);
+  downstream_fs_->setIndexedData(FilterStateIndex::LocalReplyOwner,
+                                 std::make_shared<SimpleIntObject>(200),
+                                 FilterState::LifeSpan::Request);
+  EXPECT_EQ(200,
+            attempt1->getIndexedDataReadOnly<SimpleIntObject>(FilterStateIndex::LocalReplyOwner)
+                ->value());
+}
+
+// Guards against non-Request shared_request_lifespan_filter_state silently bypassing the
+// constructor ASSERT.
+TEST_F(UpstreamFilterStateTest, NonRequestSharedFilterStateViolatesConstructorPrecondition) {
+  auto fc_shared = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::FilterChain);
+  auto conn_shared = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Connection);
+
+  EXPECT_DEBUG_DEATH(UpstreamFilterState(downstream_fs_, fc_shared), "");
+  EXPECT_DEBUG_DEATH(UpstreamFilterState(downstream_fs_, conn_shared), "");
+}
+
+// Guards against parent() skipping the Request tier on UpstreamOnlyFilterStateView or returning
+// nullptr when downstream_fs_ has LifeSpan::Connection.
+TEST_F(UpstreamFilterStateTest,
+       ParentChainPreservesRequestTierOnUpstreamOnlyAndConnectionDownstream) {
+  auto ufs = std::make_shared<UpstreamFilterState>(downstream_fs_);
+  auto upstream_only = ufs->upstreamOnlyFilterState();
+  ufs->setData("up_req", std::make_shared<SimpleIntObject>(1), FilterState::LifeSpan::Request);
+
+  ASSERT_TRUE(upstream_only->hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::Request));
+  EXPECT_NE(nullptr, upstream_only->parent());
+
+  ufs->bindUpstreamConnectionFilterState(upstream_conn_fs_);
+  FilterStateSharedPtr target = upstream_only;
+  while (target != nullptr && target->lifeSpan() < FilterState::LifeSpan::Request) {
+    target = target->parent();
+  }
+  ASSERT_NE(nullptr, target);
+  EXPECT_EQ(FilterState::LifeSpan::Request, target->lifeSpan());
+  EXPECT_TRUE(target->hasDataWithName("up_req"));
+
+  auto tcp_downstream_fs = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Connection);
+  auto tcp_ufs = std::make_shared<UpstreamFilterState>(tcp_downstream_fs);
+  tcp_ufs->setData("tcp_req", std::make_shared<SimpleIntObject>(2), FilterState::LifeSpan::Request);
+  ASSERT_TRUE(tcp_ufs->hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::Request));
+  FilterStateSharedPtr tcp_target = tcp_ufs;
+  while (tcp_target != nullptr && tcp_target->lifeSpan() < FilterState::LifeSpan::Request) {
+    tcp_target = tcp_target->parent();
+  }
+  ASSERT_NE(nullptr, tcp_target);
+  EXPECT_EQ(FilterState::LifeSpan::Connection, tcp_target->lifeSpan());
+  EXPECT_TRUE(tcp_target->hasDataWithName("tcp_req"));
+  // Delegating lifeSpan() and parent() directly to tcp_downstream_fs avoids false parent
+  // collisions after commitToDownstream() for callers walking parent().
+  tcp_ufs->setData("tcp_fc", std::make_shared<SimpleIntObject>(3),
+                   FilterState::LifeSpan::FilterChain);
+  tcp_ufs->commitToDownstream();
+  EXPECT_EQ(nullptr, tcp_ufs->parent());
+}
+
+class RecordingFilterState : public FilterState {
+public:
+  explicit RecordingFilterState(LifeSpan life_span) : inner_(life_span) {}
+
+  void setData(absl::string_view data_name, std::shared_ptr<Object> data, LifeSpan life_span,
+               StreamInfo::StreamSharingMayImpactPooling stream_sharing) override {
+    ++set_data_calls_;
+    inner_.setData(data_name, std::move(data), life_span, stream_sharing);
+  }
+  const Object* getDataReadOnlyGeneric(absl::string_view data_name) const override {
+    return inner_.getDataReadOnlyGeneric(data_name);
+  }
+  Object* getDataMutableGeneric(absl::string_view data_name) override {
+    return inner_.getDataMutableGeneric(data_name);
+  }
+  std::shared_ptr<Object> getDataSharedMutableGeneric(absl::string_view data_name) override {
+    return inner_.getDataSharedMutableGeneric(data_name);
+  }
+  bool hasDataWithName(absl::string_view data_name) const override {
+    return inner_.hasDataWithName(data_name);
+  }
+  bool hasDataAtOrAboveLifeSpan(LifeSpan life_span) const override {
+    return inner_.hasDataAtOrAboveLifeSpan(life_span);
+  }
+  LifeSpan lifeSpan() const override { return inner_.lifeSpan(); }
+  FilterStateSharedPtr parent() const override { return inner_.parent(); }
+  ObjectsPtr objectsSharedWithUpstreamConnection() const override {
+    return inner_.objectsSharedWithUpstreamConnection();
+  }
+  void setIndexedData(FilterStateIndex index, std::shared_ptr<Object> data, LifeSpan life_span,
+                      StreamInfo::StreamSharingMayImpactPooling stream_sharing) override {
+    ++set_indexed_data_calls_;
+    inner_.setIndexedData(index, std::move(data), life_span, stream_sharing);
+  }
+  const Object* getIndexedDataReadOnlyGeneric(FilterStateIndex index) const override {
+    return inner_.getIndexedDataReadOnlyGeneric(index);
+  }
+  Object* getIndexedDataMutableGeneric(FilterStateIndex index) override {
+    return inner_.getIndexedDataMutableGeneric(index);
+  }
+  std::shared_ptr<Object> getIndexedDataSharedMutableGeneric(FilterStateIndex index) override {
+    return inner_.getIndexedDataSharedMutableGeneric(index);
+  }
+  bool hasIndexedData(FilterStateIndex index) const override {
+    return inner_.hasIndexedData(index);
+  }
+
+  int set_data_calls_{0};
+  int set_indexed_data_calls_{0};
+
+private:
+  FilterStateImpl inner_;
+};
+
+// Guards against setIndexedData() converting FilterStateIndex back to a string and dispatching
+// setData() instead of setIndexedData() on underlying FilterState instances.
+TEST_F(UpstreamFilterStateTest, SetIndexedDataDispatchesSetIndexedDataOnUnderlyingFilterState) {
+  auto recording_ds = std::make_shared<RecordingFilterState>(FilterState::LifeSpan::FilterChain);
+  auto recording_conn = std::make_shared<RecordingFilterState>(FilterState::LifeSpan::Connection);
+  auto ufs = std::make_shared<UpstreamFilterState>(recording_ds);
+  auto upstream_only = ufs->upstreamOnlyFilterState();
+  ufs->bindUpstreamConnectionFilterState(recording_conn);
+  ufs->commitToDownstream();
+
+  ufs->setIndexedData(FilterStateIndex::UpstreamServerName,
+                      std::make_shared<StringAccessorImpl>("a.example.com"),
+                      FilterState::LifeSpan::FilterChain);
+  ufs->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleIntObject>(1),
+                      FilterState::LifeSpan::Request);
+  ufs->setIndexedData(FilterStateIndex::OriginalConnectPort, std::make_shared<SimpleIntObject>(443),
+                      FilterState::LifeSpan::Connection);
+  upstream_only->setIndexedData(FilterStateIndex::OriginalConnectPort,
+                                std::make_shared<SimpleIntObject>(8443),
+                                FilterState::LifeSpan::Connection);
+
+  EXPECT_EQ(3, recording_ds->set_indexed_data_calls_);
+  EXPECT_EQ(0, recording_ds->set_data_calls_);
+  EXPECT_EQ(1, recording_conn->set_indexed_data_calls_);
+  EXPECT_EQ(0, recording_conn->set_data_calls_);
 }
 
 } // namespace

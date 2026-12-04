@@ -790,6 +790,7 @@ envoy_cc_test(
         "//source/common/router:upstream_filter_state_lib",
         "//source/common/stream_info:filter_state_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

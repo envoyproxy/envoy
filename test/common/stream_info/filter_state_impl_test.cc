@@ -615,26 +615,49 @@ TEST_F(FilterStateImplTest, MergeIntoCopiesUpToMaxLifeSpanAndEnforcesLifespanCon
                    "FilterStateAccessViolation");
 }
 
-TEST_F(FilterStateImplTest, HasDataWithNameAtOwnLifeSpan) {
+TEST_F(FilterStateImplTest, EraseKeysPresentIn) {
   auto parent = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
   parent->setData("parent_only", std::make_shared<SimpleType>(1), FilterState::LifeSpan::Request);
-  parent->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleType>(2),
-                         FilterState::LifeSpan::Request);
 
   FilterStateImpl child(parent, FilterState::LifeSpan::FilterChain);
-  child.setData("child_only", std::make_shared<SimpleType>(3), FilterState::LifeSpan::FilterChain);
+  child.setData("erase_me", std::make_shared<SimpleType>(2), FilterState::LifeSpan::FilterChain);
+  child.setData("keep_me", std::make_shared<SimpleType>(3), FilterState::LifeSpan::FilterChain);
   child.setIndexedData(FilterStateIndex::UpstreamServerName, std::make_shared<SimpleType>(4),
                        FilterState::LifeSpan::FilterChain);
+  child.setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleType>(5),
+                       FilterState::LifeSpan::FilterChain);
 
-  EXPECT_TRUE(child.hasDataWithNameAtOwnLifeSpan("child_only"));
-  EXPECT_TRUE(child.hasDataWithNameAtOwnLifeSpan(
-      FilterState::indexToName(FilterStateIndex::UpstreamServerName)));
-  EXPECT_FALSE(child.hasDataWithNameAtOwnLifeSpan("parent_only"));
-  EXPECT_FALSE(child.hasDataWithNameAtOwnLifeSpan(
-      FilterState::indexToName(FilterStateIndex::LocalReplyOwner)));
-  EXPECT_TRUE(parent->hasDataWithNameAtOwnLifeSpan("parent_only"));
-  EXPECT_TRUE(parent->hasDataWithNameAtOwnLifeSpan(
-      FilterState::indexToName(FilterStateIndex::LocalReplyOwner)));
+  FilterStateImpl other(FilterState::LifeSpan::Request);
+  other.setData("erase_me", std::make_shared<SimpleType>(10), FilterState::LifeSpan::Request);
+  other.setData("parent_only", std::make_shared<SimpleType>(11), FilterState::LifeSpan::Request);
+  other.setIndexedData(FilterStateIndex::UpstreamServerName, std::make_shared<SimpleType>(12),
+                       FilterState::LifeSpan::Request);
+
+  child.eraseKeysPresentIn(other);
+
+  EXPECT_FALSE(child.hasDataWithName("erase_me"));
+  EXPECT_TRUE(child.hasDataWithName("keep_me"));
+  EXPECT_FALSE(child.hasIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_TRUE(child.hasIndexedData(FilterStateIndex::LocalReplyOwner));
+  // Parent entries are untouched.
+  EXPECT_TRUE(parent->hasDataWithName("parent_only"));
+  EXPECT_TRUE(child.hasDataWithName("parent_only"));
+
+  // Erasing the remaining own-tier entries clears hasDataAtOrAboveLifeSpan when no parent exists.
+  FilterStateImpl standalone(FilterState::LifeSpan::FilterChain);
+  standalone.setIndexedData(FilterStateIndex::UpstreamServerName, std::make_shared<SimpleType>(6),
+                            FilterState::LifeSpan::FilterChain);
+  EXPECT_TRUE(standalone.hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+  standalone.eraseKeysPresentIn(other);
+  EXPECT_FALSE(standalone.hasDataAtOrAboveLifeSpan(FilterState::LifeSpan::FilterChain));
+
+  // Self-calls on mergeInto and eraseKeysPresentIn are safe.
+  child.mergeInto(child, FilterState::LifeSpan::Request);
+  EXPECT_TRUE(child.hasDataWithName("keep_me"));
+  child.eraseKeysPresentIn(child);
+  EXPECT_FALSE(child.hasDataWithName("keep_me"));
+  EXPECT_FALSE(child.hasIndexedData(FilterStateIndex::LocalReplyOwner));
+  EXPECT_TRUE(parent->hasDataWithName("parent_only"));
 }
 
 } // namespace StreamInfo
