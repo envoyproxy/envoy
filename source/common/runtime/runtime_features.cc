@@ -265,6 +265,7 @@ RUNTIME_GUARD(envoy_reloadable_features_use_stats_prefix_scope_for_http_filter);
 // route configuration instead of sending another VHDS request and waiting for the response.
 RUNTIME_GUARD(envoy_reloadable_features_vhds_answered_alias_cache);
 RUNTIME_GUARD(envoy_reloadable_features_vhds_overrides_rds_virtual_hosts_with_same_name);
+RUNTIME_GUARD(envoy_reloadable_features_xds_continue_on_watch_update_error);
 RUNTIME_GUARD(envoy_reloadable_features_xds_failover_to_primary_enabled);
 // When a never-notified SDS watch is added for a secret name that another watch on the same mux
 // already subscribes to, replay the last delivered secret to the new watch instead of waiting for

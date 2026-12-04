@@ -52,6 +52,7 @@ envoy_cc_library(
         "//source/common/config:ttl_lib",
         "//source/common/config:utility_lib",
         "//source/extensions/config_subscription/grpc:update_ack_lib",
+        "//source/extensions/config_subscription/grpc:watch_map_lib",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],
 )
