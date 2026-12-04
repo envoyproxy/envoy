@@ -569,6 +569,13 @@ void CombinedUpstream::encodeData(Buffer::Instance& data, bool end_stream) {
     return;
   }
   upstream_request_->acceptDataFromRouter(data, end_stream);
+  if (delete_is_pending_) {
+    // An upstream HTTP filter local reply reset the tunnel, and the TCP proxy filter scheduled
+    // this upstream for deletion. No filter consumed the data, so drain it here. Do not complete
+    // the write side, because that could raise another close event.
+    data.drain(data.length());
+    return;
+  }
   if (end_stream) {
     doneWriting();
   }

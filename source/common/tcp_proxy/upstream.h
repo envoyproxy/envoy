@@ -388,6 +388,13 @@ protected:
   HttpConnPool& parent_;
 
 private:
+  // Returns true if an upstream HTTP filter sent a local reply on the tunnel request. The tunnel
+  // response always comes through the tunnel request, so the request exists.
+  bool sentLocalReply() const {
+    ASSERT(upstream_request_ != nullptr);
+    return upstream_request_->sentLocalReply();
+  }
+
   Http::StreamDecoderFilterCallbacks& decoder_filter_callbacks_;
   class DecoderShim : public Http::ResponseDecoderImplBase {
   public:
@@ -395,7 +402,9 @@ private:
     // Http::ResponseDecoder
     void decode1xxHeaders(Http::ResponseHeaderMapPtr&&) override {}
     void decodeHeaders(Http::ResponseHeaderMapPtr&& headers, bool end_stream) override {
-      bool is_valid_response = parent_.isValidResponse(*headers);
+      // A local reply from an upstream HTTP filter does not come from the upstream host. It never
+      // establishes the tunnel, whatever its status.
+      const bool is_valid_response = !parent_.sentLocalReply() && parent_.isValidResponse(*headers);
       const uint64_t response_code = Http::Utility::getResponseStatus(*headers);
       parent_.config_.propagateResponseHeaders(std::move(headers),
                                                parent_.downstream_info_.filterState(),
