@@ -7,7 +7,6 @@
 #include "source/common/common/thread.h"
 
 #include "absl/strings/ascii.h"
-#include "absl/strings/str_split.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -60,10 +59,9 @@ FileServerConfig::pathMapping(absl::string_view path) const {
 }
 
 std::optional<std::filesystem::path>
-FileServerConfig::applyPathMapping(absl::string_view path_with_query,
+FileServerConfig::applyPathMapping(absl::string_view path,
                                    const ProtoFileServerConfig::PathMapping& mapping) {
-  std::pair<absl::string_view, absl::string_view> split = absl::StrSplit(path_with_query, '?');
-  absl::string_view kept_path = split.first.substr(mapping.request_path_prefix().length());
+  absl::string_view kept_path = path.substr(mapping.request_path_prefix().length());
   if (kept_path.starts_with('/')) {
     if (mapping.request_path_prefix().ends_with('/')) {
       // Avoid accepting a value that parses away a double-slash at the join-point.

@@ -31,6 +31,71 @@ use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
+/// A literal struct key or zero-based list index in a metadata path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataPathComponent<'a> {
+  /// Select a struct field, including an empty key.
+  Key(&'a str),
+  /// Select a list element.
+  Index(usize),
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for MetadataPathComponent<'a> {
+  fn from(key: &'a T) -> Self {
+    Self::Key(key.as_ref())
+  }
+}
+
+impl From<usize> for MetadataPathComponent<'_> {
+  fn from(index: usize) -> Self {
+    Self::Index(index)
+  }
+}
+
+/// Builds an array of metadata path components from borrowed strings and `usize` indices.
+///
+/// ```
+/// use envoy_proxy_dynamic_modules_rust_sdk::{metadata_path, MetadataPathComponent};
+///
+/// let path = metadata_path!["claims", "roles", 0];
+/// assert_eq!(path[2], MetadataPathComponent::Index(0));
+/// ```
+#[macro_export]
+macro_rules! metadata_path {
+  ($($component:expr),* $(,)?) => {
+    [$(<$crate::MetadataPathComponent<'_> as ::core::convert::From<_>>::from($component)),*]
+  };
+}
+
+/// Converts a path to ABI components, storing up to eight components inline.
+///
+/// Take `as_ptr` on the bound result and keep it in place for the ABI call. Moving an inline
+/// `SmallVec` after taking its pointer invalidates the pointer.
+fn metadata_path_to_abi(
+  path: &[MetadataPathComponent<'_>],
+) -> smallvec::SmallVec<[abi::envoy_dynamic_module_type_module_metadata_path_component; 8]> {
+  use abi::envoy_dynamic_module_type_metadata_path_component_kind::{Index, Key};
+  use abi::envoy_dynamic_module_type_module_metadata_path_component as AbiPathComponent;
+  path
+    .iter()
+    .map(|component| match component {
+      MetadataPathComponent::Key(key) => AbiPathComponent {
+        kind: Key,
+        key: str_to_module_buffer(key),
+        index: 0,
+      },
+      MetadataPathComponent::Index(index) => AbiPathComponent {
+        kind: Index,
+        key: abi::envoy_dynamic_module_type_module_buffer {
+          ptr: std::ptr::null(),
+          length: 0,
+        },
+        index: *index,
+      },
+    })
+    .collect()
+}
+
 /// The trait that represents the configuration for an Envoy Http filter configuration.
 /// This has one to one mapping with the [`EnvoyHttpFilterConfig`] object.
 ///
@@ -258,6 +323,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
   ///
   /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
+  ///
+  /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
+  /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
+  /// made from here on.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
@@ -374,6 +443,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// Returns the action to take after the local reply hook completes:
   /// - Continue: Send the local reply as normal.
   /// - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+  ///
+  /// A local reply is already in progress, so Envoy drops a call to send a response, reset or
+  /// recreate the stream, send an immediate go away, continue the filter chain or append to a
+  /// buffered body made from here. Return `ContinueAndResetStream` to reset the stream.
   fn on_local_reply(
     &self,
     _envoy_filter: &mut EHF,
@@ -387,6 +460,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
 
 /// An opaque object that represents the underlying Envoy Http filter config. This has one to one
 /// mapping with the Envoy Http filter config object as well as [`HttpFilterConfig`] object.
+///
+/// Envoy does not check the header and trailer names and values given to callouts and streams.
+/// Check any that come from request data or other untrusted input with
+/// [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
 pub trait EnvoyHttpFilterConfig {
   /// Define a new counter scoped to this filter config with the given name.
   fn define_counter(
@@ -547,6 +624,9 @@ pub trait EnvoyHttpFilterConfig {
   /// Create a new implementation of the [`EnvoyHttpFilterConfigScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the filter config is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyHttpFilterConfigScheduler>;
 
   /// Perform an HTTP callout from the config context. The result will be delivered to
@@ -1084,6 +1164,10 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
 ///
 /// The Envoy filter object is inherently not thread-safe, and it is always recommended to
 /// access it from the same thread as the one that [`HttpFilter`] event hooks are called.
+///
+/// Envoy does not check the header and trailer names and values given to the setters, local
+/// replies, callouts and streams. Check any that come from request data or other untrusted input
+/// with [`crate::is_valid_header_name`] and [`crate::is_valid_header_value`] first.
 #[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)] // Explicit lifetime specifiers are needed for mockall.
 pub trait EnvoyHttpFilter {
@@ -1438,6 +1522,55 @@ pub trait EnvoyHttpFilter {
     key: &str,
     index: usize,
   ) -> Option<bool>;
+
+  /// Get the nested string metadata value.
+  ///
+  /// Path components select literal struct keys or zero-based list indices.
+  /// The first component must be a key; dots and numeric strings in keys are not interpreted.
+  /// For JWT claims, use namespace `envoy.filters.http.jwt_authn` and a path such as
+  /// `&metadata_path!["claims", "sub"]` (see [`metadata_path!`](crate::metadata_path)),
+  /// where `claims` is the configured `payload_in_metadata` key.
+  /// Returns `None` for an empty path, unavailable metadata, missing keys, out-of-range indices,
+  /// incompatible intermediate types, or a result of the wrong type.
+  /// The source selects dynamic, route, cluster, host, or
+  /// host locality metadata.
+  /// The returned buffer is valid until the end of the current event hook unless metadata changes.
+  fn get_metadata_nested_string<'a, 'b>(
+    &'a self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<EnvoyBuffer<'a>>;
+
+  /// Get the nested number metadata value.
+  /// Path and source semantics are the same as [`Self::get_metadata_nested_string`].
+  /// Returns `None` for an empty or unresolved path or a result of the wrong type.
+  fn get_metadata_nested_number<'b>(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<f64>;
+
+  /// Get the nested bool metadata value.
+  /// Path and source semantics are the same as [`Self::get_metadata_nested_string`].
+  /// Returns `None` for an empty or unresolved path or a result of the wrong type.
+  fn get_metadata_nested_bool<'b>(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<bool>;
+
+  /// Get the number of elements in a nested metadata list.
+  /// Path and source semantics are the same as [`Self::get_metadata_nested_string`].
+  /// Returns `None` for an empty or unresolved path or a result of the wrong type.
+  fn get_metadata_nested_list_size<'b>(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'b>],
+  ) -> Option<usize>;
 
   /// Get the bytes-typed filter state value with the given key.
   /// If the filter state is not found or is the wrong type, this returns `None`.
@@ -1881,7 +2014,9 @@ pub trait EnvoyHttpFilter {
   /// Returns None if no per-route configuration is present on this route. Otherwise,
   /// returns the most specific per-route configuration (i.e. the one most up along the config
   /// hierarchy) created by the filter.
-  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any>>;
+  ///
+  /// Envoy shares one per-route configuration across every worker thread, so it is `Send + Sync`.
+  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any + Send + Sync>>;
 
   /// This can be called to continue the decoding of the HTTP request when the processing is
   /// stopped.
@@ -1896,6 +2031,9 @@ pub trait EnvoyHttpFilter {
   fn continue_encoding(&mut self);
 
   /// Create a new implementation of the [`EnvoyHttpFilterScheduler`] trait.
+  ///
+  /// This must only be called on the worker thread that processes the request, i.e. from within
+  /// the HTTP filter callbacks. Only the returned scheduler can be used from any thread.
   ///
   /// ## Example Usage
   ///
@@ -3338,6 +3476,109 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
+  fn get_metadata_nested_string(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<EnvoyBuffer<'_>> {
+    let path = metadata_path_to_abi(path);
+    let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_string(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(unsafe { EnvoyBuffer::new_from_raw(result.ptr as *const _, result.length) })
+    } else {
+      None
+    }
+  }
+
+  fn get_metadata_nested_number(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<f64> {
+    let path = metadata_path_to_abi(path);
+    let mut result: f64 = 0.0;
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_number(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
+  fn get_metadata_nested_bool(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<bool> {
+    let path = metadata_path_to_abi(path);
+    let mut result: bool = false;
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_bool(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
+  fn get_metadata_nested_list_size(
+    &self,
+    source: abi::envoy_dynamic_module_type_metadata_source,
+    namespace: &str,
+    path: &[MetadataPathComponent<'_>],
+  ) -> Option<usize> {
+    let path = metadata_path_to_abi(path);
+    let mut result: usize = 0;
+    let success = unsafe {
+      abi::envoy_dynamic_module_callback_http_get_metadata_nested_list_size(
+        self.raw_ptr,
+        source,
+        str_to_module_buffer(namespace),
+        path.as_ptr(),
+        path.len(),
+        &mut result,
+      )
+    };
+    if success {
+      Some(result)
+    } else {
+      None
+    }
+  }
+
   fn get_filter_state_bytes(&self, key: &[u8]) -> Option<EnvoyBuffer<'_>> {
     let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
       ptr: std::ptr::null(),
@@ -3924,11 +4165,11 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
-  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any>> {
+  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any + Send + Sync>> {
     unsafe {
       let filter_config_ptr =
         abi::envoy_dynamic_module_callback_get_most_specific_route_config(self.raw_ptr)
-          as *mut std::sync::Arc<dyn Any>;
+          as *mut StoredPerRouteConfig;
 
       filter_config_ptr.as_ref().cloned()
     }
@@ -4864,10 +5105,14 @@ ffi_export! {
   unsafe fn envoy_dynamic_module_on_http_filter_per_route_config_destroy(
     config_ptr: abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr,
   ) {
-    let ptr = config_ptr as *mut std::sync::Arc<dyn Any>;
+    let ptr = config_ptr as *mut StoredPerRouteConfig;
     std::mem::drop(Box::from_raw(ptr));
   }
 }
+
+/// What the module pointer of a per-route config holds, behind a `Box`. Envoy shares it across
+/// every worker, so it is `Send + Sync`.
+type StoredPerRouteConfig = std::sync::Arc<dyn Any + Send + Sync>;
 
 pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
   name: &str,
@@ -4875,7 +5120,7 @@ pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
   new_fn: &NewHttpFilterPerRouteConfigFunction,
 ) -> abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr {
   if let Some(config) = new_fn(name, config) {
-    let arc: std::sync::Arc<dyn Any> = std::sync::Arc::from(config);
+    let arc: StoredPerRouteConfig = std::sync::Arc::from(config);
     let ptr = Box::into_raw(Box::new(arc));
     ptr as abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr
   } else {

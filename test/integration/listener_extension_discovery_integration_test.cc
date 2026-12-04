@@ -30,11 +30,7 @@ public:
                                                 const std::string& listener_filter_name)
       : HttpIntegrationTest(downstream_type, ipVersion(), config),
         filter_name_(listener_filter_name), port_name_("http") {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'extension_config_discovery.tcp_listener_filter.foo.grpc.ecds_cluster.streams_closed_7' and
-    // stat_prefix 'ecds_cluster'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   void addDynamicFilterWithType(const std::string& filter_name,
@@ -451,6 +447,12 @@ TEST_P(ListenerExtensionDiscoveryIntegrationTest, BasicFailWithoutDefault) {
   sendXdsResponse(filter_name_, "1", 1);
   test_server_->waitForCounter(
       "extension_config_discovery.tcp_listener_filter." + filter_name_ + ".config_fail", Ge(1));
+  // The config failure completes warming, but the listener only starts listening once the
+  // workers add it, so wait for that before connecting. The listener comes from LDS, and
+  // `waitUntilListenersReady()` only counts the listeners the server had when it was created, so
+  // it can return before this one exists.
+  test_server_->waitUntilListenersReady();
+  test_server_->waitForGauge("listener_manager.workers_started", Ge(1));
   // The missing config filter will be installed and close the connection when a correction is
   // created.
   IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort(port_name_));
