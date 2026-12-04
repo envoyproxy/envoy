@@ -30,7 +30,9 @@ type WorkerSlotPayload = Box<dyn Any + Send + Sync>;
 ///
 /// This trait must be implemented by the module to handle cluster configuration.
 /// The object is created when the corresponding Envoy cluster configuration is loaded, and
-/// it is dropped when the corresponding Envoy cluster configuration is destroyed.
+/// it is dropped when the corresponding Envoy cluster configuration is destroyed. Envoy drops it
+/// on the main thread, once nothing that uses the configuration remains, which can be after the
+/// [`Cluster`] when a worker slot payload or a pending async host selection outlives it.
 ///
 /// Implementations must be `Send + Sync` since they may be accessed from multiple threads.
 pub trait ClusterConfig: Send + Sync {
@@ -160,14 +162,25 @@ pub enum PackedAddress {
   V6([u8; 16], u16),
 }
 
-/// A handle for canceling an in-progress asynchronous host selection.
+/// A handle that Envoy releases once it is done with an asynchronous host selection.
 ///
-/// When the stream is destroyed before async host selection completes (e.g., due to a timeout),
-/// Envoy calls [`AsyncHostSelectionHandle::cancel`]. After cancellation, the module must not
-/// call the async completion callback for this operation.
+/// Envoy calls [`AsyncHostSelectionHandle::cancel`] once it is done with the selection. That
+/// happens when the request gives the selection up first, such as on a stream timeout, and also
+/// after Envoy delivered the result the module passed to
+/// [`EnvoyAsyncHostSelectionComplete::complete`]. The handle is dropped right after the call. A
+/// module that must know whether it already completed the selection records whether it called
+/// `complete`, and after a cancellation it must not call the async completion callback for this
+/// operation.
+///
+/// Envoy calls `cancel` on the thread that called [`ClusterLb::choose_host`], and a module thread
+/// can be inside `complete` for the same selection at that moment. A request can hold the
+/// selection after its cluster was removed or replaced, so `cancel` and the drop can run after the
+/// [`ClusterLb`] and the [`Cluster`] are dropped, though always before the [`ClusterConfig`] is.
+/// The handle therefore must not reach load balancer or cluster state it does not own.
 pub trait AsyncHostSelectionHandle: Send {
-  /// Cancel the async host selection. After this call, the module must not deliver a result
-  /// for this operation.
+  /// Called once when Envoy is done with the selection, after a delivered result as well as on a
+  /// cancellation. After this call, the module must not deliver a result for this operation. The
+  /// selection's request context may already be gone, so this must not read it.
   fn cancel(&mut self);
 }
 
@@ -176,21 +189,43 @@ pub trait AsyncHostSelectionHandle: Send {
 /// This is passed to [`ClusterLb::choose_host`] and must be stored by the module when returning
 /// [`HostSelectionResult::AsyncPending`]. The module calls
 /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the async result.
+///
+/// The completion gives no access to the request's context. Envoy owns that context and frees it
+/// when the request ends, and it reports that end to the module only through
+/// [`AsyncHostSelectionHandle::cancel`], which can run while Envoy is already tearing the request
+/// down, so a module cannot order a read of the context against that teardown. A module that
+/// needs request data to finish the selection, such as a header or the hash key, copies it from
+/// the `context` passed to [`ClusterLb::choose_host`] before it returns
+/// [`HostSelectionResult::AsyncPending`].
+///
+/// ```compile_fail,E0599
+/// use envoy_proxy_dynamic_modules_rust_sdk::EnvoyAsyncHostSelectionComplete;
+///
+/// fn read_request_context(completion: Box<dyn EnvoyAsyncHostSelectionComplete>) {
+///   let _ = completion.request_context();
+/// }
+/// ```
 #[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyAsyncHostSelectionComplete: Send {
-  /// Delivers the async host selection result and consumes the completion. `host` is the selected
-  /// host, or `None` on failure; `details` describes the outcome. Taking `self` by value means the
-  /// context borrowed via `request_context` cannot be read after the result is delivered.
+  /// Passes the async host selection result to Envoy and consumes the completion. `host` is the
+  /// selected host, or `None` on failure; `details` describes the outcome.
+  ///
+  /// The module may call this from any thread, inside [`ClusterLb::choose_host`] included. Envoy
+  /// delivers the result later on the thread that called `choose_host`, never inside this call.
+  /// Envoy drops the result when `choose_host` answered synchronously and when the selection was
+  /// cancelled first. It also drops a result for a load balancer that is already gone, so the
+  /// request then waits for its own timeout, which is a known limitation. Envoy tells selections
+  /// apart by their request context, which every attempt of the same request shares and which a
+  /// later request can reuse once the earlier one is gone, so a result that arrives after another
+  /// selection with the same context has started on this load balancer counts as the result of
+  /// that selection. A module that holds one lock across `complete` and
+  /// [`AsyncHostSelectionHandle::cancel`] for a selection, and skips `complete` once `cancel` has
+  /// run, never hands Envoy such a result.
   fn complete(
     self: Box<Self>,
     host: Option<abi::envoy_dynamic_module_type_cluster_host_envoy_ptr>,
     details: &str,
   );
-
-  /// The request context `choose_host` received, or `None` when there was none (e.g. health-check
-  /// selections). The view's lifetime is tied to the completion, so it cannot outlive it or
-  /// survive `complete`.
-  fn request_context<'a>(&'a self) -> Option<ClusterLbContextRef<'a>>;
 }
 
 /// The module-side load balancer instance.
@@ -209,6 +244,9 @@ pub trait ClusterLb: Send {
   /// [`HostSelectionResult::AsyncPending`]. The module stores it and later calls
   /// [`EnvoyAsyncHostSelectionComplete::complete`] to deliver the result.
   /// For synchronous results, `async_completion` can be ignored.
+  ///
+  /// The `context` is valid only during this call. A module that returns
+  /// [`HostSelectionResult::AsyncPending`] copies what it needs from it before returning.
   fn choose_host(
     &mut self,
     context: Option<&dyn ClusterLbContext>,
@@ -391,9 +429,11 @@ pub trait ClusterLbContext {
 
   /// Creates a per-worker timer on this request's worker dispatcher.
   ///
-  /// The worker dispatcher is captured on this load balancer for the duration of host selection,
-  /// so this is callable during [`ClusterLb::choose_host`]. The timer is not armed on creation;
-  /// call [`EnvoyClusterWorkerTimer::enable`] to arm it. When it fires,
+  /// The worker dispatcher is captured on this load balancer during host selection for a request
+  /// with a downstream connection, so this is callable during [`ClusterLb::choose_host`] once such
+  /// a request has run on this worker. A worker whose load balancer has only served async client
+  /// streams gets `None`. The timer is not armed on creation. Call
+  /// [`EnvoyClusterWorkerTimer::enable`] to arm it. When it fires,
   /// [`ClusterLb::on_worker_timer_fired`] is invoked on this same worker thread.
   ///
   /// Returns `None` if no worker dispatcher is available. The returned handle owns the underlying
@@ -565,6 +605,9 @@ pub trait EnvoyCluster: Send + Sync {
   /// Create a new implementation of the [`EnvoyClusterScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the cluster is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the cluster creation or from the
+  /// main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyClusterScheduler>;
 
   /// Posts the module's worker-event hook to every worker thread registered with the server's
@@ -2584,14 +2627,6 @@ impl EnvoyAsyncHostSelectionComplete for EnvoyAsyncHostSelectionCompleteImpl {
       );
     }
   }
-
-  fn request_context(&self) -> Option<ClusterLbContextRef<'_>> {
-    // A null context pointer mirrors choose_host's `None` (e.g. health-check selections).
-    if self.raw_context.is_null() {
-      return None;
-    }
-    Some(ClusterLbContextRef::new(self.raw_context, self.raw_lb))
-  }
 }
 
 /// A view over a request's load-balancing context, valid only while the source it was obtained
@@ -3586,28 +3621,10 @@ mod tests {
 
   // The per-request accessor callbacks are satisfied by the link-time stubs in lib_test.rs.
   #[test]
-  fn request_context_present_when_context_retained() {
-    let completion = EnvoyAsyncHostSelectionCompleteImpl {
-      raw_lb: std::ptr::null_mut(),
-      // A non-null sentinel: the per-request callback stubs ignore the pointer value.
-      raw_context: 0x1 as *mut _,
-    };
-
-    // Reads route through the per-request callbacks; the stubs report no hash / zero headers.
-    let ctx = completion
-      .request_context()
-      .expect("a retained context must be re-presented");
+  fn cluster_lb_context_ref_reads_through_the_per_request_callbacks() {
+    // A non-null sentinel: the stubs ignore the pointer value, and report no hash and zero headers.
+    let ctx = ClusterLbContextRef::new(0x1 as _, std::ptr::null_mut());
     assert_eq!(ctx.compute_hash_key(), None);
     assert_eq!(ctx.get_downstream_headers_size(), 0);
-  }
-
-  // A null context pointer yields None, matching choose_host (e.g. health-check selections).
-  #[test]
-  fn request_context_absent_when_no_context() {
-    let completion = EnvoyAsyncHostSelectionCompleteImpl {
-      raw_lb: std::ptr::null_mut(),
-      raw_context: std::ptr::null_mut(),
-    };
-    assert!(completion.request_context().is_none());
   }
 }

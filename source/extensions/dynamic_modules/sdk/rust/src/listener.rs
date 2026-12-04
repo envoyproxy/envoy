@@ -79,6 +79,9 @@ pub trait EnvoyListenerFilterConfig {
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
 
   /// Create a new implementation of the [`EnvoyListenerFilterConfigScheduler`] trait.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_config_scheduler(&self) -> impl EnvoyListenerFilterConfigScheduler + 'static;
 
   /// Get a load shed point of the overload manager by name, to shed load at the module's own point
@@ -232,6 +235,11 @@ pub trait EnvoyListenerFilter {
   /// Continue the filter chain after returning
   /// [`abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration`].
   /// If `success` is false, the connection will be closed.
+  ///
+  /// A successful continue from a scheduled event or an HTTP callout completion takes effect at
+  /// once and may hand the socket over to the new connection, so the callbacks that read or change
+  /// the socket, the stream info, the filter state or the dynamic metadata return their failure
+  /// value after it.
   fn continue_filter_chain(&mut self, success: bool);
 
   /// Indicate to Envoy that the original destination address should be used.
@@ -481,6 +489,9 @@ pub trait EnvoyListenerFilter {
   );
 
   /// Create a new implementation of the [`EnvoyListenerFilterScheduler`] trait.
+  ///
+  /// This must only be called on the worker thread that processes the connection, i.e. from within
+  /// the listener filter callbacks. Only the returned scheduler can be used from any thread.
   ///
   /// ## Example Usage
   ///

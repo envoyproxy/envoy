@@ -310,6 +310,24 @@ void envoy_dynamic_module_on_bootstrap_extension_listener_removal(
   (void)listener_name;
 }
 
+void envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer secret_name) {
+  (void)extension_config_envoy_ptr;
+  (void)extension_config_module_ptr;
+  (void)secret_name;
+}
+
+void envoy_dynamic_module_on_bootstrap_extension_secret_removal(
+    envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer secret_name) {
+  (void)extension_config_envoy_ptr;
+  (void)extension_config_module_ptr;
+  (void)secret_name;
+}
+
 void envoy_dynamic_module_on_bootstrap_extension_worker_event(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
@@ -425,6 +443,17 @@ void envoy_dynamic_module_on_bootstrap_extension_runtime_number_update(
   (void)extension_module_ptr;
   char typed_value[64];
   snprintf(typed_value, sizeof(typed_value), "n:%g", value);
+  appendRuntimeUpdateValue(extension_envoy_ptr, key, removed, typed_value);
+}
+
+void envoy_dynamic_module_on_bootstrap_extension_runtime_string_update(
+    envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
+    envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
+    envoy_dynamic_module_type_envoy_buffer key, envoy_dynamic_module_type_envoy_buffer value,
+    bool removed) {
+  (void)extension_module_ptr;
+  char typed_value[128];
+  snprintf(typed_value, sizeof(typed_value), "s:%.*s", (int)value.length, value.ptr);
   appendRuntimeUpdateValue(extension_envoy_ptr, key, removed, typed_value);
 }
 

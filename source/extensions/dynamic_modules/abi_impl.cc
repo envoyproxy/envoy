@@ -166,6 +166,21 @@ double envoy_dynamic_module_callback_get_runtime_number(envoy_dynamic_module_typ
   return snapshot->getDouble(absl::string_view(key.ptr, key.length), default_value);
 }
 
+bool envoy_dynamic_module_callback_get_runtime_string(
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result) {
+  const auto snapshot = currentRuntimeSnapshot();
+  if (!snapshot.has_value()) {
+    return false;
+  }
+  const auto value = snapshot->get(absl::string_view(key.ptr, key.length));
+  if (!value.has_value()) {
+    return false;
+  }
+  result->ptr = value->data();
+  result->length = value->size();
+  return true;
+}
+
 // ---------------------- Function registry callbacks --------------------------------
 
 bool envoy_dynamic_module_callback_register_function(envoy_dynamic_module_type_module_buffer key,
@@ -542,6 +557,9 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_bootstrap_extension_config_snapshot
                envoy_dynamic_module_type_bootstrap_extension_config_snapshot_module_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle, false,
+          envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle, false,
           envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr)
 
 WEAK_STUB(bool, envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications, false,
@@ -1136,6 +1154,26 @@ WEAK_STUB(envoy_dynamic_module_type_metrics_result,
           envoy_dynamic_module_type_lb_config_envoy_ptr, size_t,
           envoy_dynamic_module_type_module_buffer*, size_t, uint64_t)
 
+WEAK_STUB(envoy_dynamic_module_type_http_callout_init_result,
+          envoy_dynamic_module_callback_lb_config_http_callout,
+          envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest,
+          envoy_dynamic_module_type_lb_config_envoy_ptr, uint64_t*,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_module_http_header*,
+          size_t, envoy_dynamic_module_type_module_buffer, uint64_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_enable_timer,
+               envoy_dynamic_module_type_lb_config_envoy_ptr, uint64_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_lb_config_disable_timer,
+               envoy_dynamic_module_type_lb_config_envoy_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized, false,
+          envoy_dynamic_module_type_lb_config_envoy_ptr,
+          envoy_dynamic_module_type_lb_config_init_mode)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_signal_init_complete, false,
+          envoy_dynamic_module_type_lb_config_envoy_ptr)
+
 // ---------------------- Matcher callbacks ------------------------
 // These are weak symbols that provide default stub implementations. The actual implementations
 // are provided in the matcher extension abi_impl.cc when the matcher extension is used.
@@ -1155,6 +1193,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_matcher_get_header_value, false,
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_matcher_set_error,
                envoy_dynamic_module_type_matcher_input_envoy_ptr)
+
+// ---------------------- Local address selector callbacks ------------------------
+// These are weak symbols that provide default stub implementations. The actual implementations
+// are provided in the local address selector extension abi_impl.cc when it is used.
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_local_address_selector_set_address, false,
+          envoy_dynamic_module_type_local_address_selector_envoy_ptr,
+          envoy_dynamic_module_type_module_buffer, uint32_t)
 
 // ---------------------- Matcher data input callbacks ------------------------
 // These are weak symbols that provide default stub implementations. The actual implementations
@@ -2897,6 +2943,10 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_respo
 WEAK_STUB_VOID(envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_trailers,
                envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr,
                envoy_dynamic_module_type_module_http_header*, size_t)
+
+WEAK_STUB_VOID(
+    envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse,
+    envoy_dynamic_module_type_upstream_http_tcp_bridge_envoy_ptr)
 
 // ---------------------- Tracer callbacks ------------------------
 // These are weak symbols that provide default stub implementations. The actual implementations

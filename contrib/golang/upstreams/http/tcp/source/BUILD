@@ -25,6 +25,22 @@ envoy_cc_contrib_extension(
 )
 
 envoy_cc_library(
+    name = "upstream_connection_drainer_lib",
+    srcs = ["upstream_connection_drainer.cc"],
+    hdrs = ["upstream_connection_drainer.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//envoy/event:deferred_deletable",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:timer_interface",
+        "//envoy/network:connection_interface",
+        "//envoy/tcp:conn_pool_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:minimal_logger_lib",
+    ],
+)
+
+envoy_cc_library(
     name = "upstream_request_lib",
     srcs = [
         "processor_state.cc",
@@ -37,6 +53,7 @@ envoy_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":cgo",
+        ":upstream_connection_drainer_lib",
         "//contrib/golang/common/dso:dso_lib",
         "//envoy/http:codes_interface",
         "//envoy/http:filter_interface",

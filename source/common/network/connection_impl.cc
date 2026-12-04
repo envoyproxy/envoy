@@ -1141,6 +1141,11 @@ ClientConnectionImpl::ClientConnectionImpl(
   }
   if (!Network::Socket::applyOptions(options, *socket_,
                                      envoy::config::core::v3::SocketOption::STATE_PREBIND)) {
+    if (Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.client_connection_skip_connect_after_local_error")) {
+      setFailureReason("failed to apply pre-bind socket options");
+      ENVOY_LOG_MISC(debug, failureReason());
+    }
     // Set a special error state to ensure asynchronous close to give the owner of the
     // ConnectionImpl a chance to add callbacks and detect the "disconnect".
     immediate_error_event_ = ConnectionEvent::LocalClose;
@@ -1181,6 +1186,25 @@ ClientConnectionImpl::~ClientConnectionImpl() {
 }
 
 void ClientConnectionImpl::connect() {
+  // A failed pre-bind socket option or bind has already scheduled the close. Connecting anyway
+  // would reach the remote host from a source address the kernel picks.
+  if (immediate_error_event_ == ConnectionEvent::LocalClose &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.client_connection_skip_connect_after_local_error")) {
+    ENVOY_CONN_LOG_EVENT(debug, "client_connection_skip_connect",
+                         "not connecting to {} after a local error", *this,
+                         socket_->connectionInfoProvider().remoteAddress()->asString());
+    // Connecting is what records the local address, and callers read it before the close, for
+    // example to write a PROXY protocol header. The socket is not bound, so it has the any address.
+    if (socket_->connectionInfoProvider().localAddress() == nullptr) {
+      socket_->connectionInfoProvider().setLocalAddress(
+          socket_->connectionInfoProvider().remoteAddress()->ip()->version() ==
+                  Address::IpVersion::v4
+              ? Utility::getIpv4AnyAddress()
+              : Utility::getIpv6AnyAddress());
+    }
+    return;
+  }
   ENVOY_CONN_LOG_EVENT(debug, "client_connection", "connecting to {}", *this,
                        socket_->connectionInfoProvider().remoteAddress()->asString());
   const Api::SysCallIntResult result = transport_socket_->connect(*socket_);

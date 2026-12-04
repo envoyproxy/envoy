@@ -22,6 +22,7 @@
 
 #include "absl/strings/str_split.h"
 
+using testing::_;
 using testing::Combine;
 using testing::HasSubstr;
 using testing::InSequence;
@@ -193,10 +194,10 @@ TEST_F(AdminStatsTest, HandlerStatsPlainText) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100, _));
   h2.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -269,7 +270,7 @@ TEST_F(AdminStatsTest, HandlerStatsHtmlSanitizesNames) {
   endpoints_helper_.makeCluster(absl::StrCat("cluster", payload), 1);
   Stats::Histogram& h = store_->histogramFromString(absl::StrCat("histogram", payload),
                                                     Stats::Histogram::Unit::Unspecified);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200, _));
   h.recordValue(200);
   store_->mergeHistograms([]() -> void {});
 
@@ -298,7 +299,7 @@ TEST_F(AdminStatsTest, HandlerStatsPlainTextHistogramBucketsCumulative) {
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -321,15 +322,15 @@ TEST_F(AdminStatsFilterTest, HandlerStatsPlainTextHistogramBucketsDisjoint) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -348,7 +349,7 @@ TEST_F(AdminStatsFilterTest, HandlerStatsPlainTextHistogramBucketsDisjoint) {
             "B300000(0,0) B600000(0,0) B1.8e+06(0,0) B3.6e+06(0,0)\n",
             code_response.second);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 300, _));
   h2.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -426,15 +427,15 @@ TEST_F(AdminStatsFilterTest, HandlerStatsJsonHistogramBucketsCumulative) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
@@ -582,15 +583,15 @@ TEST_F(AdminStatsFilterTest, HandlerStatsJsonHistogramBucketsDisjoint) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 2, _));
   h1.recordValue(2);
 
   store_->mergeHistograms([]() -> void {});
@@ -686,7 +687,7 @@ TEST_F(AdminStatsTest, HandlerStatsJson) {
 
   Stats::Histogram& h = store_->histogramFromString("h", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h), 200, _));
   h.recordValue(200);
 
   store_->mergeHistograms([]() -> void {});
@@ -803,17 +804,17 @@ TEST_F(AdminStatsTest, StatsAsJson) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100, _));
   h2.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 so that it has both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -944,14 +945,14 @@ TEST_F(AdminStatsTest, UsedOnlyStatsAsJson) {
   EXPECT_EQ("h1", h1.name());
   EXPECT_EQ("h2", h2.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 so that it has both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -1035,17 +1036,17 @@ TEST_F(AdminStatsFilterTest, StatsAsJsonFilterString) {
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
   Stats::Histogram& h2 = store_->histogramFromString("h2", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h2), 100, _));
   h2.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 so that it has both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -1138,18 +1139,18 @@ TEST_F(AdminStatsFilterTest, UsedOnlyStatsAsJsonFilterString) {
   EXPECT_EQ("h2_matches", h2.name());
   EXPECT_EQ("h3_not", h3.name());
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 200, _));
   h1.recordValue(200);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 200));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 200, _));
   h3.recordValue(200);
 
   store_->mergeHistograms([]() -> void {});
 
   // Again record a new value in h1 and h3 so that they have both interval and cumulative values.
   // h2 should only have cumulative values.
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   h1.recordValue(100);
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 100));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h3), 100, _));
   h3.recordValue(100);
 
   store_->mergeHistograms([]() -> void {});
@@ -1514,6 +1515,27 @@ envoy_cluster_upstream_cx_active{cluster="c2"} 12
   EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
 }
 
+TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusWithFixedTags) {
+  store_->setTagProducer(
+      Stats::TagProducerImpl::createTagProducer(envoy::config::metrics::v3::StatsConfig(),
+                                                {{"cluster", "fixed"}, {"zone", "a"}})
+          .value());
+  createTestStats();
+
+  // The metric's own cluster tag wins over the fixed tag with the same name.
+  const std::string expected_response = R"EOF(# TYPE envoy_cluster_upstream_cx_total counter
+envoy_cluster_upstream_cx_total{zone="a",cluster="c1"} 10
+envoy_cluster_upstream_cx_total{zone="a",cluster="c2"} 20
+# TYPE envoy_cluster_upstream_cx_active gauge
+envoy_cluster_upstream_cx_active{zone="a",cluster="c1"} 11
+envoy_cluster_upstream_cx_active{zone="a",cluster="c2"} 12
+)EOF";
+
+  const CodeResponse code_response = handlerStats("/stats?format=prometheus");
+  EXPECT_EQ(Http::Code::OK, code_response.first);
+  EXPECT_EQ(sortedLines(expected_response), sortedLines(code_response.second));
+}
+
 TEST_F(StatsHandlerPrometheusDefaultTest, StatsHandlerPrometheusInvalidRegex) {
   const std::string url = "/stats?format=prometheus&filter=(+invalid)";
 
@@ -1529,7 +1551,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusDefaultHistogram
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1569,7 +1591,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusExplicitHistogra
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1609,7 +1631,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusSummaryEmission)
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1639,7 +1661,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, HandlerStatsPrometheusUnsupportedBucke
 
   Stats::Histogram& h1 = store_->histogramFromString("h1", Stats::Histogram::Unit::Unspecified);
 
-  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300));
+  EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 300, _));
   h1.recordValue(300);
 
   store_->mergeHistograms([]() -> void {});
@@ -1763,7 +1785,7 @@ TEST_F(StatsHandlerPrometheusDefaultTest, FamiliesFromManyScopesAreNotSplitAcros
   const std::vector<Stats::TextReadoutSharedPtr> text_readouts;
   PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
                                                      endpoints_helper_.cm_, params,
-                                                     custom_namespaces_, *output_format);
+                                                     custom_namespaces_, *output_format, {});
 
   std::vector<std::string> chunks;
   bool more_data;

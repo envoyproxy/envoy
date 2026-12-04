@@ -52,7 +52,7 @@ public:
         PrometheusStatsFormatter::makeOutputFormat(params_, request_headers, response_headers);
     renderer_ = std::make_unique<PrometheusStatsFormatter::ChunkedRenderer>(
         counters_, gauges_, histograms_, text_readouts_, server_.clusterManager(), params_,
-        server_.api().customStatNamespaces(), *output_format_);
+        server_.api().customStatNamespaces(), *output_format_, stats.fixedTags());
     return Http::Code::OK;
   }
 
