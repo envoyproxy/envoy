@@ -68,6 +68,8 @@ public:
                              OptRef<const Tracing::TraceContext> trace_context,
                              OTelSpanKind span_kind, bool preserve_headers = false);
 
+  const SamplerSharedPtr& sampler() const { return sampler_; }
+
 private:
   /**
    * Enables the span-flushing timer.
