@@ -37,6 +37,10 @@ startup lets restart features change at runtime again. Ignored values are counte
 ``runtime.restart_feature_ignored``. A disk layer that fails to load drops its values, so the
 restart features it set are reported as removed.
 
+``envoy.restart_features.enable_stats_explicit_tags`` is an exception: it is read before the runtime
+is loaded, so it can only be set in static layers, and a value set in a disk layer is ignored and
+logged as an error. See :ref:`statistics <arch_overview_statistics>`.
+
 .. _arch_overview_runtime_breaking_changes:
 
 Introducing a breaking change
