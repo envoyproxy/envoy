@@ -2100,8 +2100,7 @@ bool FilterManager::handleDataIfStopAll(ActiveStreamFilterBase& filter, Buffer::
 
 void FilterManager::callHighWatermarkCallbacks() {
   ++high_watermark_count_;
-  watermark_callbacks_.forEach(
-      [](DownstreamWatermarkCallbacks& callbacks) { callbacks.onAboveWriteBufferHighWatermark(); });
+  watermark_callbacks_.sync(high_watermark_count_);
 }
 
 void FilterManager::callLowWatermarkCallbacks() {
@@ -2111,21 +2110,18 @@ void FilterManager::callLowWatermarkCallbacks() {
     return;
   }
   --high_watermark_count_;
-  watermark_callbacks_.forEach(
-      [](DownstreamWatermarkCallbacks& callbacks) { callbacks.onBelowWriteBufferLowWatermark(); });
+  watermark_callbacks_.sync(high_watermark_count_);
 }
 
 void FilterManager::callUpstreamHighWatermarkCallbacks() {
   ++upstream_high_watermark_count_;
-  upstream_watermark_callbacks_.forEach(
-      [](UpstreamWatermarkCallbacks& callbacks) { callbacks.onAboveWriteBufferHighWatermark(); });
+  upstream_watermark_callbacks_.sync(upstream_high_watermark_count_);
 }
 
 void FilterManager::callUpstreamLowWatermarkCallbacks() {
   ASSERT(upstream_high_watermark_count_ > 0);
   --upstream_high_watermark_count_;
-  upstream_watermark_callbacks_.forEach(
-      [](UpstreamWatermarkCallbacks& callbacks) { callbacks.onBelowWriteBufferLowWatermark(); });
+  upstream_watermark_callbacks_.sync(upstream_high_watermark_count_);
 }
 
 void FilterManager::setBufferLimit(uint64_t new_limit) {

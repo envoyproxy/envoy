@@ -790,7 +790,12 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest, BidirectionalWatermarkPropag
 
   // Resume downstream client reads, send terminal frame, and verify response completes.
   request_encoder_->getStream().readDisable(false);
-  ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_low, 1));
+  ASSERT_TRUE(response->waitForWithDispatcherRun(
+      [&]() {
+        absl::MutexLock lock(counts->mutex);
+        return counts->downstream_low >= 1;
+      },
+      "downstream low watermark", TestUtility::DefaultTimeout));
   upstream_request_->encodeData("end", true);
   ASSERT_TRUE(response->waitForEndStream());
   ASSERT_TRUE(response->complete());
@@ -839,8 +844,12 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
 
   upstream_request_->readDisable(false);
   request_encoder_->getStream().readDisable(false);
-  ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::upstream_low, 1));
-  ASSERT_TRUE(counts->waitForCount(&BidirectionalWatermarkCounts::downstream_low, 1));
+  ASSERT_TRUE(response->waitForWithDispatcherRun(
+      [&]() {
+        absl::MutexLock lock(counts->mutex);
+        return counts->upstream_low >= 1 && counts->downstream_low >= 1;
+      },
+      "upstream and downstream low watermarks", TestUtility::DefaultTimeout));
 
   codec_client_->sendData(*request_encoder_, "req-end", true);
   ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));

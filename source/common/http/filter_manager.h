@@ -1462,49 +1462,81 @@ private:
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
   // Reentrancy-safe watermark callback list: removals during fanout tombstone the slot instead of
-  // invalidating iteration, and compaction runs once the outermost fanout finishes.
+  // invalidating iteration, and per-subscriber delivered depth prevents nested high/low updates
+  // from inverting callback order (e.g. delivering a low before a high to a later subscriber).
   template <typename Callback> struct WatermarkCallbackList {
-    void add(Callback& cb, uint32_t current_high_count) {
-      ASSERT(std::find(callbacks_.begin(), callbacks_.end(), &cb) == callbacks_.end());
-      callbacks_.push_back(&cb);
-      for (uint32_t i = 0; i < current_high_count; ++i) {
-        if (i > 0 && std::find(callbacks_.begin(), callbacks_.end(), &cb) == callbacks_.end()) {
-          break;
-        }
-        cb.onAboveWriteBufferHighWatermark();
-      }
+    struct Entry {
+      Callback* cb{nullptr};
+      uint32_t delivered_depth{0};
+    };
+
+    void add(Callback& cb, const uint32_t& target_depth) {
+      ASSERT(find(cb) == callbacks_.end());
+      callbacks_.push_back(Entry{&cb, 0});
+      sync(target_depth);
     }
 
     void remove(Callback& cb, bool allow_empty) {
-      auto it = std::find(callbacks_.begin(), callbacks_.end(), &cb);
+      auto it = find(cb);
       if (it != callbacks_.end()) {
-        if (iterating_depth_ > 0) {
-          *it = nullptr;
+        if (syncing_) {
+          it->cb = nullptr;
+          has_tombstones_ = true;
         } else {
           callbacks_.erase(it);
         }
       } else {
         ASSERT(allow_empty && std::all_of(callbacks_.begin(), callbacks_.end(),
-                                          [](const Callback* p) { return p == nullptr; }));
+                                          [](const Entry& e) { return e.cb == nullptr; }));
       }
     }
 
-    template <typename Fn> void forEach(Fn&& fn) {
-      ++iterating_depth_;
-      const size_t size = callbacks_.size();
-      for (size_t i = 0; i < size; ++i) {
-        if (Callback* cb = callbacks_[i]; cb != nullptr) {
-          fn(*cb);
+    void sync(const uint32_t& target_depth) {
+      if (syncing_) {
+        dirty_ = true;
+        return;
+      }
+      syncing_ = true;
+      do {
+        dirty_ = false;
+        for (size_t i = 0; i < callbacks_.size(); ++i) {
+          Callback* cb = callbacks_[i].cb;
+          if (cb == nullptr) {
+            continue;
+          }
+          if (callbacks_[i].delivered_depth < target_depth) {
+            ++callbacks_[i].delivered_depth;
+            cb->onAboveWriteBufferHighWatermark();
+            if (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != target_depth) {
+              dirty_ = true;
+            }
+          } else if (callbacks_[i].delivered_depth > target_depth) {
+            --callbacks_[i].delivered_depth;
+            cb->onBelowWriteBufferLowWatermark();
+            if (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != target_depth) {
+              dirty_ = true;
+            }
+          }
         }
-      }
-      if (--iterating_depth_ == 0) {
-        callbacks_.erase(std::remove(callbacks_.begin(), callbacks_.end(), nullptr),
+      } while (dirty_);
+      if (has_tombstones_) {
+        callbacks_.erase(std::remove_if(callbacks_.begin(), callbacks_.end(),
+                                        [](const Entry& e) { return e.cb == nullptr; }),
                          callbacks_.end());
+        has_tombstones_ = false;
       }
+      syncing_ = false;
     }
 
-    absl::InlinedVector<Callback*, 4> callbacks_;
-    uint32_t iterating_depth_{0};
+    auto find(Callback& cb) {
+      return std::find_if(callbacks_.begin(), callbacks_.end(),
+                          [&cb](const Entry& e) { return e.cb == &cb; });
+    }
+
+    absl::InlinedVector<Entry, 4> callbacks_;
+    bool syncing_{false};
+    bool dirty_{false};
+    bool has_tombstones_{false};
   };
 
   uint32_t high_watermark_count_{0};

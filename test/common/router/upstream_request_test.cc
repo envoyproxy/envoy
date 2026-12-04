@@ -522,6 +522,9 @@ public:
   }
   void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
     decoder_callbacks_ = &callbacks;
+    if (early_downstream_wm_cb_ != nullptr) {
+      subscribeDownstreamWatermark(*early_downstream_wm_cb_);
+    }
   }
 
   // Http::StreamEncoderFilter
@@ -571,15 +574,19 @@ public:
   Http::StreamEncoderFilterCallbacks* encoder_callbacks_{nullptr};
   Http::UpstreamWatermarkCallbacks* upstream_wm_cb_{nullptr};
   Http::DownstreamWatermarkCallbacks* downstream_wm_cb_{nullptr};
+  Http::DownstreamWatermarkCallbacks* early_downstream_wm_cb_{nullptr};
   bool raise_decoder_watermark_on_headers_{false};
   bool lower_decoder_watermark_on_destroy_{false};
 };
 
 class UpstreamRequestWatermarkTest : public UpstreamRequestTest {
 public:
-  void initializeWithWatermarkFilter(bool add_second_filter = false) {
+  void initializeWithWatermarkFilter(
+      bool add_second_filter = false,
+      Http::DownstreamWatermarkCallbacks* early_downstream_wm_cb = nullptr) {
     router_filter_interface_.callbacks_.cluster_info_ = router_filter_interface_.cluster_info_;
     filter_ = std::make_shared<WatermarkTestUpstreamFilter>();
+    filter_->early_downstream_wm_cb_ = early_downstream_wm_cb;
     if (add_second_filter) {
       second_filter_ = std::make_shared<WatermarkTestUpstreamFilter>();
     }
@@ -1037,6 +1044,92 @@ TEST_F(UpstreamRequestWatermarkTest, PrePoolHighWatermarkNotStolenByDownstreamLo
   // 4. Downstream drains -> upstream resumes cleanly.
   router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
   EXPECT_EQ(0, read_disable_depth);
+
+  upstream_request_.reset();
+}
+
+// If a downstream watermark subscriber registered before UpstreamCodecFilter synchronously lowers
+// the watermark from its high callback, per-subscriber delivered depth must prevent delivering a
+// low before a high to UpstreamCodecFilter and leaving upstream reads permanently paused.
+TEST_F(UpstreamRequestWatermarkTest,
+       ReentrantLowWatermarkFromSubscriberBeforeCodecDoesNotLeaveUpstreamPaused) {
+  testing::StrictMock<Http::MockDownstreamWatermarkCallbacks> draining_cb;
+  initializeWithWatermarkFilter(/*add_second_filter=*/false, &draining_cb);
+  startAndEstablishPool();
+  ASSERT_NE(router_ds_wm_cb_, nullptr);
+
+  int read_disable_depth = 0;
+  ON_CALL(*mock_upstream_, readDisable(_)).WillByDefault([&](bool disable) {
+    read_disable_depth += disable ? 1 : -1;
+  });
+
+  ON_CALL(router_filter_interface_, downstreamResponseStarted()).WillByDefault(Return(true));
+  auto response_headers = std::make_unique<Http::TestResponseHeaderMapImpl>(
+      Http::TestResponseHeaderMapImpl({{":status", "200"}}));
+  bridge_->decodeHeaders(std::move(response_headers), false);
+
+  // Depth 0 -> 1 -> 0: draining_cb sees high then low; codec sees neither and stays unpaused.
+  {
+    testing::InSequence s;
+    EXPECT_CALL(draining_cb, onAboveWriteBufferHighWatermark()).WillOnce([&] {
+      router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+    });
+    EXPECT_CALL(draining_cb, onBelowWriteBufferLowWatermark());
+  }
+  EXPECT_CALL(*mock_upstream_, readDisable(_)).Times(0);
+  router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
+  EXPECT_EQ(0, read_disable_depth);
+  EXPECT_EQ(0U, clusterCounter("upstream_flow_control_paused_reading_total"));
+
+  // Subsequent normal high/low cycle still pauses and resumes upstream reads cleanly.
+  {
+    testing::InSequence s;
+    EXPECT_CALL(draining_cb, onAboveWriteBufferHighWatermark());
+    EXPECT_CALL(*mock_upstream_, readDisable(true));
+    EXPECT_CALL(draining_cb, onBelowWriteBufferLowWatermark());
+    EXPECT_CALL(*mock_upstream_, readDisable(false));
+  }
+  router_ds_wm_cb_->onAboveWriteBufferHighWatermark();
+  EXPECT_EQ(1, read_disable_depth);
+  router_ds_wm_cb_->onBelowWriteBufferLowWatermark();
+  EXPECT_EQ(0, read_disable_depth);
+
+  upstream_request_.reset();
+}
+
+// Same reentrant high->low ordering guarantee for UpstreamWatermarkCallbacks: an earlier
+// subscriber draining synchronously inside its high callback must not deliver a low before a high
+// to a later subscriber.
+TEST_F(UpstreamRequestWatermarkTest, ReentrantLowWatermarkInUpstreamCallbacksPreservesOrder) {
+  initializeWithWatermarkFilter(/*add_second_filter=*/true);
+  startAndEstablishPool();
+
+  testing::StrictMock<Http::MockUpstreamWatermarkCallbacks> first_cb;
+  testing::StrictMock<Http::MockUpstreamWatermarkCallbacks> second_cb;
+  filter_->subscribeUpstreamWatermark(first_cb);
+  second_filter_->subscribeUpstreamWatermark(second_cb);
+
+  {
+    testing::InSequence s;
+    EXPECT_CALL(first_cb, onAboveWriteBufferHighWatermark()).WillOnce([&] {
+      bridge_->onBelowWriteBufferLowWatermark();
+    });
+    EXPECT_CALL(first_cb, onBelowWriteBufferLowWatermark());
+  }
+  EXPECT_CALL(second_cb, onAboveWriteBufferHighWatermark()).Times(0);
+  EXPECT_CALL(second_cb, onBelowWriteBufferLowWatermark()).Times(0);
+  bridge_->onAboveWriteBufferHighWatermark();
+
+  // Subsequent high/low cycle delivers in order to both subscribers.
+  {
+    testing::InSequence s;
+    EXPECT_CALL(first_cb, onAboveWriteBufferHighWatermark());
+    EXPECT_CALL(second_cb, onAboveWriteBufferHighWatermark());
+    EXPECT_CALL(first_cb, onBelowWriteBufferLowWatermark());
+    EXPECT_CALL(second_cb, onBelowWriteBufferLowWatermark());
+  }
+  bridge_->onAboveWriteBufferHighWatermark();
+  bridge_->onBelowWriteBufferLowWatermark();
 
   upstream_request_.reset();
 }
