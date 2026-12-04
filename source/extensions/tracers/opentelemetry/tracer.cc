@@ -11,6 +11,7 @@
 #include "source/common/common/hex.h"
 #include "source/common/tracing/common_values.h"
 #include "source/common/tracing/trace_context_impl.h"
+#include "source/common/tracing/tracer_impl.h"
 #include "source/common/version/version.h"
 #include "source/extensions/tracers/opentelemetry/b3_span_context.h"
 #include "source/extensions/tracers/opentelemetry/otlp_utils.h"
@@ -108,17 +109,23 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
     setTracestate(context->tracestate());
   }
 
+  const Tracing::Decision tracing_decision =
+      Tracing::TracerUtility::shouldTraceRequest(stream_info_);
+
   // Resample now that we have the correct trace context.
   if (parent_tracer_.sampler() != nullptr) {
     ENVOY_LOG(debug, "Resampling in updateParent");
     callSampler(parent_tracer_.sampler(), stream_info_,
                 /*span_context=*/*context,
                 /*new_span=*/*this, std::string(name()), trace_context);
+    if (!tracing_decision.traced) {
+      setSampled(false);
+    }
     return;
   }
 
-  ENVOY_LOG(debug, "Not resampling in updateParent");
-  setSampled(context->sampled());
+  setSampled(tracing_decision.traced && context->sampled());
+
   // Don't let a route refresh reset the sampled flag. See
   // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
   disableLocalDecision();
