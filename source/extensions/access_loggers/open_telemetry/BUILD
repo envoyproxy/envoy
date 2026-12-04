@@ -158,6 +158,7 @@ envoy_cc_library(
         "//envoy/stream_info:stream_info_interface",
         "//source/common/common:assert_lib",
         "//source/common/formatter:substitution_formatter_lib",
+        "//source/common/protobuf:utility_lib",
         "@abseil-cpp//absl/strings:str_format",
         "@opentelemetry-proto//:common_proto_cc",
     ],
