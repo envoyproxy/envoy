@@ -102,9 +102,10 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
   setParentContextIsRemote(context->isRemote());
   setTraceId(context->traceId());
   setParentId(context->spanId());
-  if (!context->tracestate().empty()) {
-    setTracestate(context->tracestate());
-  }
+
+  // Don't let a route refresh reset the sampled flag. See
+  // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
+  disableLocalDecision();
 
   const Tracing::Decision tracing_decision =
       Tracing::TracerUtility::shouldTraceRequest(stream_info_);
@@ -112,6 +113,7 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
   // Resample now that we have the correct trace context.
   if (parent_tracer_.sampler() != nullptr) {
     ENVOY_LOG(debug, "Resampling in updateParent");
+    setTracestate("");
     callSampler(parent_tracer_.sampler(), stream_info_,
                 /*span_context=*/*context,
                 /*new_span=*/*this, std::string(name()), trace_context);
@@ -121,11 +123,11 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
     return;
   }
 
+  if (!context->tracestate().empty()) {
+    setTracestate(context->tracestate());
+  }
   setSampled(tracing_decision.traced && context->sampled());
 
-  // Don't let a route refresh reset the sampled flag. See
-  // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
-  disableLocalDecision();
 }
 
 void Span::finishSpan() {
