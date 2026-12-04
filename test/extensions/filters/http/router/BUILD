@@ -74,6 +74,8 @@ envoy_extension_cc_test(
         "//source/common/config:metadata_lib",
         "//source/common/protobuf",
         "//source/common/router:retry_policy_lib",
+        "//source/common/tls:server_context_config_lib",
+        "//source/common/tls:server_ssl_socket_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
         "//source/extensions/filters/http/router:config",
         "//source/extensions/load_balancing_policies/subset:config",
