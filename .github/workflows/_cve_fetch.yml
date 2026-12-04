@@ -18,7 +18,7 @@ on:
 
 
 env:
-  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
 
 jobs:
   cve-data:
