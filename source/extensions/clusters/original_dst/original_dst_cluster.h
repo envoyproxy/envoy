@@ -17,6 +17,9 @@
 #include "source/common/config/metadata.h"
 #include "source/common/upstream/cluster_factory_impl.h"
 #include "source/common/upstream/upstream_impl.h"
+#include "source/extensions/clusters/original_dst/original_dst_host_cache.h"
+
+#include "absl/base/attributes.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -69,9 +72,16 @@ using OriginalDstClusterHandleSharedPtr = std::shared_ptr<OriginalDstClusterHand
  */
 class OriginalDstCluster : public ClusterImplBase {
 public:
+  // Worker-local host cache: the number of hosts a sweep timer tick inspects before the ticks are
+  // made more frequent, and the shortest tick period.
+  static constexpr uint64_t kWorkerLocalSweepBudget = 64;
+  static constexpr uint64_t kWorkerLocalMinSweepTickMs = 10;
+
   ~OriginalDstCluster() override {
     ASSERT_IS_MAIN_OR_TEST_THREAD();
-    cleanup_timer_->disableTimer();
+    if (cleanup_timer_ != nullptr) {
+      cleanup_timer_->disableTimer();
+    }
   }
 
   // Upstream::Cluster
@@ -118,8 +128,14 @@ public:
     }
 
     Network::Address::InstanceConstSharedPtr filterStateOverrideHost(LoadBalancerContext* context);
-    Network::Address::InstanceConstSharedPtr requestOverrideHost(LoadBalancerContext* context);
-    Network::Address::InstanceConstSharedPtr metadataOverrideHost(LoadBalancerContext* context);
+    Network::Address::InstanceConstSharedPtr requestOverrideHost(LoadBalancerContext* context) {
+      return OriginalDstCluster::requestOverrideHost(context, http_header_name_,
+                                                     *parent_->cluster_->info());
+    }
+    Network::Address::InstanceConstSharedPtr metadataOverrideHost(LoadBalancerContext* context) {
+      return OriginalDstCluster::metadataOverrideHost(context, metadata_key_,
+                                                      *parent_->cluster_->info());
+    }
 
   private:
     const OriginalDstClusterHandleSharedPtr parent_;
@@ -131,9 +147,71 @@ public:
     Common::CallbackHandlePtr member_update_cb_;
   };
 
+  /**
+   * Load balancer used when `worker_local_host_cache` is configured. Each worker owns the hosts
+   * it routes to in a `WorkerLocalHostCache` and removes idle ones from its own timer. Nothing is
+   * posted to the main thread and the cluster's PrioritySet stays empty.
+   */
+  class WorkerLocalLoadBalancer : public Upstream::LoadBalancer {
+  public:
+    explicit WorkerLocalLoadBalancer(const OriginalDstClusterHandleSharedPtr& parent);
+    ~WorkerLocalLoadBalancer() override;
+
+    // Upstream::LoadBalancer
+    HostSelectionResponse chooseHost(LoadBalancerContext* context) override;
+    HostConstSharedPtr peekAnotherHost(LoadBalancerContext*) override { return nullptr; }
+    std::optional<Upstream::SelectedPoolAndConnection>
+    selectExistingConnection(Upstream::LoadBalancerContext* /*context*/,
+                             const Upstream::Host& /*host*/,
+                             std::vector<uint8_t>& /*hash_key*/) override {
+      return std::nullopt;
+    }
+    OptRef<Envoy::Http::ConnectionPool::ConnectionLifetimeCallbacks> lifetimeCallbacks() override {
+      return {};
+    }
+    void
+    forEachLocalHost(const std::function<void(const HostSharedPtr&)>& callback) const override {
+      local_cache_.forEachHost(callback);
+    }
+
+    size_t cachedHostCount() const { return local_cache_.size(); }
+    size_t runIncrementalCleanup(size_t budget);
+
+  private:
+    ABSL_ATTRIBUTE_NOINLINE HostSelectionResponse chooseHostFallback(LoadBalancerContext* context);
+    ABSL_ATTRIBUTE_NOINLINE HostSelectionResponse createAndInsertHost(
+        const OriginalDstIpPortKey& key, Network::Address::InstanceConstSharedPtr dst_host);
+    ABSL_ATTRIBUTE_NOINLINE HostSelectionResponse
+    logInvalidAddress(const Network::Address::Instance& addr);
+    ABSL_ATTRIBUTE_NOINLINE HostSelectionResponse logMissingDestination();
+    void onSweepTimer();
+    void scheduleSweepTimer();
+
+    const OriginalDstClusterHandleSharedPtr parent_;
+    const ClusterInfoConstSharedPtr cluster_info_;
+    Network::UpstreamTransportSocketFactory& default_socket_factory_;
+    TransportSocketMatchStats& default_socket_match_stats_;
+    const std::optional<Http::LowerCaseString>& http_header_name_;
+    const std::optional<Config::MetadataKey>& metadata_key_;
+    const std::optional<uint32_t> port_override_;
+    const std::chrono::milliseconds cleanup_interval_ms_;
+    WorkerLocalHostCache local_cache_;
+    Event::TimerPtr sweep_timer_;
+    uint64_t sweep_budget_{kWorkerLocalSweepBudget};
+  };
+
   const std::optional<Http::LowerCaseString>& httpHeaderName() { return http_header_name_; }
   const std::optional<Config::MetadataKey>& metadataKey() { return metadata_key_; }
   const std::optional<uint32_t> portOverride() { return port_override_; }
+  bool workerLocalHostCache() const { return worker_local_host_cache_; }
+  std::chrono::milliseconds cleanupIntervalMs() const { return cleanup_interval_ms_; }
+  Network::UpstreamTransportSocketFactory& defaultSocketFactory() const {
+    return *default_socket_factory_;
+  }
+  TransportSocketMatchStats& defaultSocketMatchStats() const {
+    return *default_socket_match_stats_;
+  }
+  Event::Dispatcher* workerDispatcher() const;
 
 protected:
   OriginalDstCluster(
@@ -150,6 +228,9 @@ private:
 
     // Upstream::LoadBalancerFactory
     Upstream::LoadBalancerPtr create(Upstream::LoadBalancerParams params) override {
+      if (cluster_->cluster_->workerLocalHostCache()) {
+        return std::make_unique<WorkerLocalLoadBalancer>(cluster_);
+      }
       return std::make_unique<LoadBalancer>(cluster_, params.priority_set);
     }
     bool recreateOnHostChangeDeprecated() const override { return false; }
@@ -182,8 +263,24 @@ private:
   void addHost(HostSharedPtr&);
   void cleanup();
 
+  // The destination that a request names in the HTTP header or in the dynamic metadata, if the
+  // cluster is configured to use it.
+  static Network::Address::InstanceConstSharedPtr
+  requestOverrideHost(LoadBalancerContext* context,
+                      const std::optional<Http::LowerCaseString>& http_header_name,
+                      const ClusterInfo& cluster_info);
+  static Network::Address::InstanceConstSharedPtr
+  metadataOverrideHost(LoadBalancerContext* context,
+                       const std::optional<Config::MetadataKey>& metadata_key,
+                       const ClusterInfo& cluster_info);
+
   // ClusterImplBase
   void startPreInit() override { onPreInitComplete(); }
+
+  struct WorkerDispatcherSlot : public ThreadLocal::ThreadLocalObject {
+    explicit WorkerDispatcherSlot(Event::Dispatcher& dispatcher) : dispatcher_(dispatcher) {}
+    Event::Dispatcher& dispatcher_;
+  };
 
   Event::Dispatcher& dispatcher_;
   const std::chrono::milliseconds cleanup_interval_ms_;
@@ -194,6 +291,10 @@ private:
   std::optional<Http::LowerCaseString> http_header_name_;
   std::optional<Config::MetadataKey> metadata_key_;
   std::optional<uint32_t> port_override_;
+  bool worker_local_host_cache_{false};
+  Network::UpstreamTransportSocketFactory* default_socket_factory_{nullptr};
+  TransportSocketMatchStats* default_socket_match_stats_{nullptr};
+  ThreadLocal::TypedSlotPtr<WorkerDispatcherSlot> worker_dispatcher_slot_;
   friend class OriginalDstClusterFactory;
   friend class OriginalDstClusterHandle;
 };
