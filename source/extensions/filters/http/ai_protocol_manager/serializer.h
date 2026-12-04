@@ -7,7 +7,6 @@
 #include "source/common/coroutine/task.h"
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
-#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -47,10 +46,10 @@ public:
 
   // Streaming serialization: replays JSON tokens and offloaded payload slices directly through
   // `out` into the HTTP filter chain with watermark flow control, reading any `ExternalRef` slices
-  // from `ref_source`, and returns a new JsonWithExtBuf with updated byte offsets reflecting the
-  // emitted serialization.
-  static Coroutine::Task<absl::StatusOr<JsonWithExtBuf>>
-  serialize(const JsonWithExtBuf& doc, ChainWriter* out, PayloadReader* ref_source);
+  // from `doc.payloadReader()`, and returns a new JsonWithExtBuf with updated byte offsets
+  // reflecting the emitted serialization.
+  static Coroutine::Task<absl::StatusOr<JsonWithExtBuf>> serialize(const JsonWithExtBuf& doc,
+                                                                   ChainWriter* out);
 };
 
 } // namespace AiProtocolManager

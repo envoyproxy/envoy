@@ -13,7 +13,6 @@
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
-#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 #include "source/extensions/filters/http/ai_protocol_manager/request_filter_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/response_filter_manager.h"
 
@@ -44,9 +43,8 @@ public:
   // the received body is forwarded instead of the re-serialized document. `request_protocol`
   // seeds AiRequest::protocol().
   void startRequest(JsonWithExtBuf payload_index, ChainWriter* writer,
-                    PayloadReader* payload_reader, Event::Dispatcher& dispatcher,
-                    StreamInfo::StreamInfo& stream_info, OnCompleteFn on_complete,
-                    Http::RequestHeaderMap* request_headers = nullptr,
+                    Event::Dispatcher& dispatcher, StreamInfo::StreamInfo& stream_info,
+                    OnCompleteFn on_complete, Http::RequestHeaderMap* request_headers = nullptr,
                     LocalReplyFn local_reply_fn = nullptr, bool always_serialize = true,
                     LLMProtocol request_protocol = LLMProtocol::Unspecified);
 

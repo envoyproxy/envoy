@@ -42,6 +42,7 @@ envoy_cc_library(
     srcs = ["json_with_ext_buf.cc"],
     hdrs = ["json_with_ext_buf.h"],
     deps = [
+        ":payload_reader_lib",
         "//source/common/common:safe_memcpy_lib",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -513,7 +514,6 @@ envoy_cc_library(
         ":external_buffer_interface",
         ":filter_chain_bridge_lib",
         ":json_with_ext_buf_lib",
-        ":payload_reader_lib",
         ":request_filter_manager_lib",
         ":response_filter_manager_lib",
         "//envoy/event:dispatcher_interface",

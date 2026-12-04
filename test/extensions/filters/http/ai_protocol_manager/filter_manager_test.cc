@@ -37,13 +37,8 @@ class FilterManagerTest : public testing::Test {
 public:
   FilterManagerTest()
       : api_(Api::createApiForTest()), dispatcher_(api_->allocateDispatcher("test")), factory_(),
-        bridge_(*dispatcher_), payload_reader_(makeEmptyPayloadReader()), writer_(bridge_),
+        bridge_(*dispatcher_), writer_(bridge_),
         stream_info_(api_->timeSource(), nullptr, StreamInfo::FilterState::LifeSpan::FilterChain) {}
-
-  static PayloadReaderSharedPtr makeEmptyPayloadReader() {
-    Buffer::OwnedImpl empty;
-    return PayloadReader::fromInMemory(empty);
-  }
 
   void drain() {
     for (int i = 0; i < 20; ++i) {
@@ -56,7 +51,6 @@ public:
   InMemoryExternalBufferFactory factory_;
   // Declared before writer_ so it outlives it.
   FakeBridge bridge_;
-  PayloadReaderSharedPtr payload_reader_;
   ChainWriter writer_;
   StreamInfo::StreamInfoImpl stream_info_;
 };
@@ -72,7 +66,7 @@ TEST_F(FilterManagerTest, ZeroFilterPassThrough) {
   absl::Status status;
   bool completed = false;
 
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -118,7 +112,7 @@ TEST_F(FilterManagerTest, SingleFilterMutation) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -167,7 +161,7 @@ TEST_F(FilterManagerTest, MultiFilterPipeline) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -202,7 +196,7 @@ TEST_F(FilterManagerTest, FilterErrorPropagation) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -236,7 +230,7 @@ TEST_F(FilterManagerTest, FilterBypassEarlyReturnPassesThrough) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -271,7 +265,7 @@ TEST_F(FilterManagerTest, FilterConsumedWithoutPropagationFails) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -307,7 +301,7 @@ TEST_F(FilterManagerTest, FilterLocalReply) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -340,7 +334,7 @@ TEST_F(FilterManagerTest, FilterErrorTriggersLocalReply) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -370,7 +364,7 @@ TEST_F(FilterManagerTest, FilterLocalReplyWithoutLocalReplyFnInvokesCompletionWi
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -428,7 +422,7 @@ TEST_F(FilterManagerTest, SynchronousFilterErrorStopsSubsequentFilterLaunches) {
 
   absl::Status status;
   bool completed = false;
-  manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                        [&status, &completed](absl::Status s) {
                          status = std::move(s);
                          completed = true;
@@ -457,7 +451,7 @@ TEST_F(FilterManagerTest, SynchronousFilterLocalReplyStopsSubsequentFilterLaunch
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -483,8 +477,7 @@ TEST_F(FilterManagerTest, CancelCancelsCoroutines) {
   filters.push_back(std::make_unique<TestFieldAdderFilter>());
 
   auto manager = std::make_unique<FilterManager>(std::move(filters));
-  manager->startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
-                        [](absl::Status) {});
+  manager->startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_, [](absl::Status) {});
 
   manager->cancel();
   manager.reset();
@@ -532,7 +525,7 @@ TEST_F(FilterManagerTest, DestructWhileSuspendedIsSafe) {
   auto manager = std::make_unique<FilterManager>(std::move(filters));
 
   bool completed = false;
-  manager->startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager->startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                         [&completed](absl::Status) { completed = true; });
   drain();
 
@@ -636,8 +629,8 @@ TEST_F(FilterManagerTest, FilterNullPropagationFails) {
       {
         absl::Status status;
         bool completed = false;
-        manager.startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_,
-                             stream_info_, [&status, &completed](absl::Status s) {
+        manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
+                             [&status, &completed](absl::Status s) {
                                status = std::move(s);
                                completed = true;
                              });
@@ -661,7 +654,7 @@ TEST_F(FilterManagerTest, SetsContentLengthOnRequestHeaders) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -691,7 +684,7 @@ TEST_F(FilterManagerTest, SetsContentLengthOnRequestHeadersAfterMutation) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -731,9 +724,9 @@ public:
     Buffer::OwnedImpl data(kReceived);
     buffer_manager->onData(data);
     buffer_manager->endStream();
-    payload_reader_ = BufferManager::exportPayloadReader(std::move(buffer_manager));
     JsonWithExtBuf doc;
     doc.setJson(nlohmann::json::parse(kReceived));
+    doc.setPayloadReader(BufferManager::exportPayloadReader(std::move(buffer_manager)));
     return doc;
   }
 
@@ -744,7 +737,7 @@ public:
     absl::Status status = absl::UnknownError("request did not complete");
     JsonWithExtBuf doc = receive();
     manager.startRequest(
-        std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+        std::move(doc), &writer_, *dispatcher_, stream_info_,
         [&status](absl::Status s) { status = std::move(s); }, &headers_,
         /*local_reply_fn=*/nullptr, always_serialize);
     drain();
@@ -774,12 +767,33 @@ TEST_F(FilterManagerReserializationTest, DisabledForwardsTheReceivedBody) {
       APMRequestPayloadIndex::kFilterStateKey);
   ASSERT_NE(fs, nullptr);
   EXPECT_EQ(fs->index().json()["model"], "gpt-4");
+  EXPECT_EQ(fs->index().payloadReader(), nullptr);
 }
 
 TEST_F(FilterManagerReserializationTest, DisabledDoesNotSendFilterEdits) {
   ASSERT_OK(run(std::make_unique<TestMutationFilter>("gpt-4-turbo"), /*always_serialize=*/false));
 
   EXPECT_EQ(bridge_.injected_.toString(), kReceived);
+}
+
+TEST_F(FilterManagerReserializationTest, DisabledWithoutPayloadReaderFails) {
+  JsonWithExtBuf doc;
+  doc.setJson(nlohmann::json::parse(kReceived));
+
+  std::vector<AiFilterSharedPtr> filters;
+  FilterManager manager(std::move(filters));
+  absl::Status status = absl::OkStatus();
+  bool completed = false;
+  manager.startRequest(
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
+      [&status, &completed](absl::Status s) {
+        status = std::move(s);
+        completed = true;
+      },
+      &headers_, /*local_reply_fn=*/nullptr, /*always_serialize=*/false);
+  drain();
+  EXPECT_TRUE(completed);
+  EXPECT_THAT(status, HasStatusCode(absl::StatusCode::kInternal));
 }
 
 TEST_F(FilterManagerTest, DoesNotSetContentLengthWhenNotPreviouslyPresent) {
@@ -794,7 +808,7 @@ TEST_F(FilterManagerTest, DoesNotSetContentLengthWhenNotPreviouslyPresent) {
   absl::Status status;
   bool completed = false;
   manager.startRequest(
-      std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+      std::move(doc), &writer_, *dispatcher_, stream_info_,
       [&status, &completed](absl::Status s) {
         status = std::move(s);
         completed = true;
@@ -842,7 +856,7 @@ TEST_F(FilterManagerTest, FilterOutlivesManagerUntilItsCoroutineCompletes) {
   filters.push_back(std::make_shared<OutlivingFilter>(queue, seen, destroyed));
   auto manager = std::make_unique<FilterManager>(std::move(filters));
   bool completed = false;
-  manager->startRequest(std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+  manager->startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
                         [&completed](absl::Status s) { completed = s.ok(); });
   drain();
   ASSERT_TRUE(completed);
@@ -902,8 +916,8 @@ TEST_F(FilterManagerTest, RequestAndResponseShareFilterInstancesInReverseOrder) 
   JsonWithExtBuf req_doc;
   req_doc.setJson(nlohmann::json{{"model", "gpt-4"}});
   bool req_completed = false;
-  manager.startRequest(std::move(req_doc), &writer_, payload_reader_.get(), *dispatcher_,
-                       stream_info_, [&req_completed](absl::Status s) { req_completed = s.ok(); });
+  manager.startRequest(std::move(req_doc), &writer_, *dispatcher_, stream_info_,
+                       [&req_completed](absl::Status s) { req_completed = s.ok(); });
   drain();
   ASSERT_TRUE(req_completed);
   EXPECT_EQ(trace, (std::vector<std::string>{"decode:A", "decode:B"}));
@@ -926,6 +940,100 @@ TEST_F(FilterManagerTest, RequestAndResponseShareFilterInstancesInReverseOrder) 
       nlohmann::json::parse(resp_output.substr(6, resp_output.size() - 8));
   EXPECT_EQ(parsed_resp["A_saw_model"], "gpt-4");
   EXPECT_EQ(parsed_resp["B_saw_model"], "gpt-4");
+}
+
+TEST_F(FilterManagerTest, ExternalRefRequestSerializesAfterIngestBufferManagerDestroyed) {
+  const std::string prompt = "Long offloaded prompt body that outlives the BufferManager.";
+  PayloadReaderSharedPtr reader;
+  {
+    auto ingest_bm = std::make_unique<BufferManager>(BufferManager::Config{}, factory_, bridge_);
+    Buffer::OwnedImpl prompt_buf(prompt);
+    ingest_bm->onData(prompt_buf);
+    ingest_bm->endStream();
+    drain();
+    reader = BufferManager::exportPayloadReader(std::move(ingest_bm));
+  }
+
+  JsonWithExtBuf doc;
+  doc.setJson(nlohmann::json{
+      {"model", "gpt-3.5"},
+      {"prompt", JsonWithExtBuf::makeExternalRef({0, prompt.size()})},
+  });
+  doc.setPayloadReader(reader);
+
+  std::vector<AiFilterSharedPtr> filters;
+  filters.push_back(std::make_unique<TestMutationFilter>("gpt-4o"));
+  FilterManager manager(std::move(filters));
+
+  absl::Status status;
+  bool completed = false;
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
+                       [&status, &completed](absl::Status s) {
+                         status = std::move(s);
+                         completed = true;
+                       });
+  drain();
+  EXPECT_TRUE(completed);
+  ASSERT_OK(status);
+
+  // Neither FilterManager nor `APMRequestPayloadIndex` retains a reference to PayloadReader once
+  // request serialization finishes.
+  EXPECT_EQ(reader.use_count(), 1);
+
+  const auto parsed = nlohmann::json::parse(bridge_.injected_.toString());
+  EXPECT_EQ(parsed["model"], "gpt-4o");
+  EXPECT_EQ(parsed["prompt"], prompt);
+}
+
+TEST_F(FilterManagerTest, ReplacementAiRequestInheritsOriginalPayloadReader) {
+  class ReplacingFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                         AiRequestPropagator propagate_request,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr req, co_await std::move(receive_request)());
+      // Build a brand-new JsonWithExtBuf carrying the ExternalRef node without setting
+      // payloadReader(); RequestFilterManager should inherit the original request's reader.
+      JsonWithExtBuf replacement;
+      replacement.setJson(nlohmann::json{
+          {"model", "gpt-4o"},
+          {"prompt", req->json()["prompt"]},
+      });
+      co_return co_await std::move(propagate_request)(
+          std::make_unique<AiRequest>(std::move(replacement), req->protocol()));
+    }
+  };
+
+  const std::string prompt = "offloaded prompt preserved across AiRequest replacement";
+  Buffer::OwnedImpl prompt_buf(prompt);
+  PayloadReaderSharedPtr reader = PayloadReader::fromInMemory(prompt_buf);
+
+  JsonWithExtBuf doc;
+  doc.setJson(nlohmann::json{
+      {"model", "gpt-3.5"},
+      {"prompt", JsonWithExtBuf::makeExternalRef({0, prompt.size()})},
+  });
+  doc.setPayloadReader(reader);
+
+  std::vector<AiFilterSharedPtr> filters;
+  filters.push_back(std::make_unique<ReplacingFilter>());
+  FilterManager manager(std::move(filters));
+
+  absl::Status status;
+  bool completed = false;
+  manager.startRequest(std::move(doc), &writer_, *dispatcher_, stream_info_,
+                       [&status, &completed](absl::Status s) {
+                         status = std::move(s);
+                         completed = true;
+                       });
+  drain();
+  EXPECT_TRUE(completed);
+  ASSERT_OK(status);
+  EXPECT_EQ(reader.use_count(), 1);
+
+  const auto parsed = nlohmann::json::parse(bridge_.injected_.toString());
+  EXPECT_EQ(parsed["model"], "gpt-4o");
+  EXPECT_EQ(parsed["prompt"], prompt);
 }
 
 } // namespace

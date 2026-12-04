@@ -42,6 +42,13 @@ JsonWithExtBuf::externalRef(const nlohmann::json& value) {
   return ref;
 }
 
+JsonWithExtBuf JsonWithExtBuf::clone() const {
+  JsonWithExtBuf copy;
+  copy.json_ = json_;
+  copy.payload_reader_ = payload_reader_;
+  return copy;
+}
+
 } // namespace AiProtocolManager
 } // namespace HttpFilters
 } // namespace Extensions

@@ -77,7 +77,7 @@ public:
     FilterManager manager(std::move(filters));
 
     manager.startRequest(
-        std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
+        std::move(doc), &writer_, *dispatcher_, stream_info_,
         [this](absl::Status status) { status_ = std::move(status); }, &request_headers_,
         [this](Http::Code code, std::string details) {
           reply_code_ = code;

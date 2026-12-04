@@ -1025,6 +1025,28 @@ TEST_F(SseEventDecoderTest, SynchronousWriteFailureDuringOnDataExportsFailedRead
   EXPECT_TRUE(events_[1]->payload_reader()->hasFailed());
 }
 
+TEST_F(SseCodecBufferTest, SseEventBindsPayloadReaderOntoJsonInEitherOrder) {
+  Buffer::OwnedImpl raw("hello-world");
+  PayloadReaderSharedPtr reader = PayloadReader::fromInMemory(raw);
+
+  // 1) set_payload_reader() before set_json() binds reader onto the replacement JsonWithExtBuf.
+  SseEvent event;
+  event.set_payload_reader(reader);
+  JsonWithExtBuf doc;
+  doc.setJson(nlohmann::json{{"k", JsonWithExtBuf::makeExternalRef({0, 5})}});
+  event.set_json(std::move(doc));
+  EXPECT_EQ(event.json().payloadReader(), reader);
+
+  // 2) set_json() before set_payload_reader() updates json()'s bound reader too.
+  SseEvent event2;
+  JsonWithExtBuf doc2;
+  doc2.setJson(nlohmann::json{{"k", JsonWithExtBuf::makeExternalRef({6, 5})}});
+  event2.set_json(std::move(doc2));
+  EXPECT_EQ(event2.json().payloadReader(), nullptr);
+  event2.set_payload_reader(reader);
+  EXPECT_EQ(event2.json().payloadReader(), reader);
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters

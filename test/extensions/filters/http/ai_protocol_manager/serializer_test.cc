@@ -41,24 +41,25 @@ public:
     }
   }
 
-  absl::StatusOr<JsonWithExtBuf> runSerialize(const JsonWithExtBuf& doc,
+  absl::StatusOr<JsonWithExtBuf> runSerialize(JsonWithExtBuf& doc,
                                               BufferManagerPtr buffer_manager) {
     if (buffer_manager == nullptr) {
-      return runSerialize(doc, nullptr, nullptr);
+      return runSerialize(doc, static_cast<ChainWriter*>(nullptr));
     }
-    buffer_manager->endStream();
-    PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(buffer_manager));
-    return runSerialize(doc, &writer_, reader.get());
+    if (doc.payloadReader() == nullptr) {
+      buffer_manager->endStream();
+      doc.setPayloadReader(BufferManager::exportPayloadReader(std::move(buffer_manager)));
+    }
+    return runSerialize(doc, &writer_);
   }
 
-  absl::StatusOr<JsonWithExtBuf> runSerialize(const JsonWithExtBuf& doc, ChainWriter* out,
-                                              PayloadReader* ref_source) {
+  absl::StatusOr<JsonWithExtBuf> runSerialize(const JsonWithExtBuf& doc, ChainWriter* out) {
     auto executor = std::make_shared<Coroutine::DispatcherExecutor>(*dispatcher_);
     absl::StatusOr<JsonWithExtBuf> final_result;
     bool completed = false;
 
     auto handle = Coroutine::launch(
-        Serializer::serialize(doc, out, ref_source), executor,
+        Serializer::serialize(doc, out), executor,
         [&completed, &final_result](absl::StatusOr<JsonWithExtBuf> result) {
           final_result = std::move(result);
           completed = true;
@@ -163,19 +164,19 @@ TEST_F(SerializerTest, ExternalRefNullBufferFails) {
       {"prompt", JsonWithExtBuf::makeExternalRef({0, 10})},
   });
 
-  auto result_or = runSerialize(doc, nullptr);
+  auto result_or = runSerialize(doc, static_cast<ChainWriter*>(nullptr));
   EXPECT_THAT(result_or.status(), HasStatusCode(absl::StatusCode::kInvalidArgument));
 }
 
-// A reference names bytes in some BufferManager; without one to read them from there is nothing
-// to emit, so the serialization fails rather than putting a truncated payload on the wire.
+// A reference names bytes in some PayloadReader; without one bound on the document there is
+// nothing to emit, so the serialization fails rather than putting a truncated payload on the wire.
 TEST_F(SerializerTest, ExternalRefWithNoRefSourceFails) {
   JsonWithExtBuf doc;
   doc.setJson(nlohmann::json{
       {"prompt", JsonWithExtBuf::makeExternalRef({0, 10})},
   });
 
-  auto result_or = runSerialize(doc, &writer_, nullptr);
+  auto result_or = runSerialize(doc, &writer_);
   EXPECT_THAT(result_or.status(), HasStatusCode(absl::StatusCode::kInternal));
 }
 
@@ -320,6 +321,33 @@ TEST_F(SerializerTest, InvalidUtf8KeyReturnsError) {
   EXPECT_FALSE(result_or.ok());
   EXPECT_THAT(result_or.status(), HasStatusCode(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(result_or.status().message(), testing::HasSubstr("JSON serialization error"));
+}
+
+TEST_F(SerializerTest, ExternalRefSurvivesIngestBufferManagerDestruction) {
+  const std::string secret = "Offloaded prompt payload that outlives the BufferManager.";
+  PayloadReaderSharedPtr reader;
+  {
+    auto ingest_bm = std::make_unique<BufferManager>(BufferManager::Config{}, factory_, bridge_);
+    Buffer::OwnedImpl secret_buf(secret);
+    ingest_bm->onData(secret_buf);
+    ingest_bm->endStream();
+    drain();
+    reader = BufferManager::exportPayloadReader(std::move(ingest_bm));
+  }
+
+  JsonWithExtBuf doc;
+  doc.setJson(nlohmann::json{
+      {"model", "claude-3"},
+      {"prompt", JsonWithExtBuf::makeExternalRef({0, secret.size()})},
+  });
+  doc.setPayloadReader(reader);
+
+  auto result_or = runSerialize(doc, &writer_);
+  ASSERT_OK(result_or);
+
+  const auto parsed = nlohmann::json::parse(bridge_.injected_.toString());
+  EXPECT_EQ(parsed["model"], "claude-3");
+  EXPECT_EQ(parsed["prompt"], secret);
 }
 
 } // namespace

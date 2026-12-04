@@ -186,7 +186,7 @@ public:
     doc.setJson(nlohmann::json::parse(payload));
 
     manager.startRequest(
-        std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
+        std::move(doc), &writer_, *dispatcher_, stream_info_,
         [this](absl::Status s) {
           status_ = std::move(s);
           completed_ = true;
