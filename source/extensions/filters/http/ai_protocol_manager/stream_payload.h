@@ -15,7 +15,7 @@ namespace AiProtocolManager {
 
 // Helper coroutine that reads `[offset, offset + length)` from `source` in bounded chunks and
 // injects them into `writer`. Both `source` and `writer` must outlive the returned Task until it
-// completes or is cancelled.
+// completes (including after cancellation) or is destroyed unstarted.
 //
 // Each iteration reads up to `ChainWriter::WriteChunkSize` bytes before passing them to `writer`,
 // so one extra read chunk may be held in memory if the filter chain is already above its write

@@ -49,13 +49,14 @@ public:
   bool hasFailed() const { return failed_; }
 
   // Reads `length` bytes from `[offset, offset + length)` as a coroutine. The caller must keep this
-  // PayloadReader alive until the returned Task completes or is cancelled. Zero-length and inline
-  // reads complete synchronously without suspending; non-zero reads require the backing store to
-  // return exactly `length` bytes per ExternalBuffer's contract (short reads are not expected; a
-  // null or wrong-sized chunk marks the reader failed with DataLossError). ExternalBuffer reads
-  // serialize single-flight access (and suspend while a pending flush is in flight) via a 1-permit
-  // semaphore so cancelling one attempt mid-read via CoroutineContext cannot overlap a second
-  // ExternalBuffer::read() until the underlying callback returns.
+  // PayloadReader alive until the returned Task completes (including after cancellation) or is
+  // destroyed unstarted. Zero-length and inline reads complete synchronously without suspending;
+  // non-zero reads require the backing store to return exactly `length` bytes per ExternalBuffer's
+  // contract (short reads are not expected; a null or wrong-sized chunk marks the reader failed
+  // with DataLossError). ExternalBuffer reads serialize single-flight access (and suspend while a
+  // pending flush is in flight) via a 1-permit semaphore so cancelling one attempt mid-read via
+  // CoroutineContext cannot overlap a second ExternalBuffer::read() until the underlying callback
+  // returns.
   Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> readChunk(uint64_t offset, uint64_t length);
 
   // Handoff hooks invoked once a pending ExternalBuffer flush finishes. If `buffer` is null or its
