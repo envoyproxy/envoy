@@ -73,7 +73,8 @@ message NetworkExternalProcessor {
 }
 
 // Options for controlling processing behavior.
-// Filter will reject the config if both read and write are SKIP mode.
+// The filter will reject the config if ``process_read`` and ``process_write`` are ``SKIP`` and
+// ``process_new_connection`` is ``NONE``.
 message ProcessingMode {
   // Defines how traffic should be handled by the external processor.
   enum DataSendMode {
@@ -84,6 +85,31 @@ message ProcessingMode {
     SKIP = 1;
   }
 
+  // Controls how new connection events are handled.
+  enum ConnectionSendMode {
+    // Skip sending the new connection event to the external processor. This is the default.
+    NONE = 0;
+
+    // Send the new connection event to the external processor upon connection establishment.
+    // When enabled, the data plane pauses connection processing and holds payload forwarding
+    // until the external processor responds, fails, or times out according to
+    // :ref:`message_timeout <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.message_timeout>`
+    // and :ref:`failure_mode_allow <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.failure_mode_allow>`.
+    //
+    // Unlike data frames, closing the gRPC stream before replying to the
+    // :ref:`new_connection <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingRequest.new_connection>`
+    // request, even with gRPC status ``OK``, is treated as a failure and closes the downstream
+    // connection unless ``failure_mode_allow`` is ``true``. To allow the connection to proceed
+    // and stop further external processing (for example, in a connection-only processor), send a
+    // :ref:`ProcessingResponse <envoy_v3_api_msg_service.network_ext_proc.v3.ProcessingResponse>`
+    // with
+    // :ref:`connection_status <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingResponse.connection_status>`
+    // set to ``CONTINUE`` and
+    // :ref:`close_stream_to_ext_proc_server <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingResponse.close_stream_to_ext_proc_server>`
+    // set to ``true``.
+    SEND = 1;
+  }
+
   // Controls whether inbound (read) data from the client is sent to the external processor.
   // Default: STREAMED
   DataSendMode process_read = 1;
@@ -91,6 +117,18 @@ message ProcessingMode {
   // Controls whether outbound (write) data to the client is sent to the external processor.
   // Default: STREAMED
   DataSendMode process_write = 2;
+
+  // Controls whether new connection events are sent to the external processor before payload
+  // processing begins. Defaults to ``NONE``.
+  //
+  // When set to ``SEND``, the data plane sends a
+  // :ref:`ProcessingRequest <envoy_v3_api_msg_service.network_ext_proc.v3.ProcessingRequest>`
+  // with
+  // :ref:`new_connection <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingRequest.new_connection>`
+  // populated (along with any configured forwarded metadata and connection attributes) upon
+  // connection establishment and pauses further filter chain iteration until a response is
+  // received. Enabling this adds an external processing round-trip to connection establishment.
+  ConnectionSendMode process_new_connection = 3 [(validate.rules).enum = {defined_only: true}];
 }
 
 // The MetadataOptions structure defines options for sending dynamic metadata. Specifically,
