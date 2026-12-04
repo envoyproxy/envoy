@@ -36,8 +36,8 @@ concurrency:
 
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_1: &ts-dispatch envoyproxy/toolshed/actions/dispatch@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_1: &ts-dispatch envoyproxy/toolshed/actions/dispatch@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
 
 jobs:
   docs-archive:

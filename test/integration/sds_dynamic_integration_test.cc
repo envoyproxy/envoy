@@ -751,8 +751,8 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, RotatedCertificateReleasedByLastConn
 // The first ssl request should be OK.
 TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
   // The mode is selected at startup. Exercise both paths using the existing IP-version matrix.
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                useExplicitStatsTags());
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   on_server_init_function_ = [this]() {
     createSdsStream(*sdsUpstream());
     sendSdsResponse(getServerSecretRsa());

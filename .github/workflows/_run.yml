@@ -159,7 +159,7 @@ on:
       summary-post:
         type: string
         default: |
-          - uses: envoyproxy/toolshed/actions/envoy/run/summary@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+          - uses: envoyproxy/toolshed/actions/envoy/run/summary@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
             with:
               context: %{{ inputs.context }}
       steps-pre:
@@ -212,15 +212,15 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_5: &ts-gpg-write envoyproxy/toolshed/actions/gpg/write@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_6: &ts-jq envoyproxy/toolshed/actions/jq@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_7: &ts-remnt envoyproxy/toolshed/actions/github/remnt@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
-  _TS_8: &ts-run envoyproxy/toolshed/actions/github/run@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_5: &ts-gpg-write envoyproxy/toolshed/actions/gpg/write@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_6: &ts-jq envoyproxy/toolshed/actions/jq@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_7: &ts-remnt envoyproxy/toolshed/actions/github/remnt@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_8: &ts-run envoyproxy/toolshed/actions/github/run@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
   CI_DEBUG: ${{ vars.CI_DEBUG }}
 
 

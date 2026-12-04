@@ -1458,6 +1458,10 @@ unsafe extern "C" {
  Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  same filter is on the stack, because a hook that ends the stream completes it inline.
 
+ The stream is already complete, so Envoy drops every call the module makes from here on to send a
+ response, reset the stream, recreate the stream, send an immediate go away, continue the filter
+ chain or append to a buffered body.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
  @param filter_module_ptr is the pointer to the in-module HTTP filter created by
@@ -1846,6 +1850,11 @@ unsafe extern "C" {
  The return value controls what happens after all filters have been informed:
  - Continue: Send the local reply as normal.
  - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+
+ A local reply is already in progress while this hook runs, so Envoy drops every call the module
+ makes from inside it to send a response, reset the stream, recreate the stream, send an
+ immediate go away, continue the filter chain or append to a buffered body. Return
+ ContinueAndResetStream to reset the stream.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -7119,6 +7128,15 @@ unsafe extern "C" {
 unsafe extern "C" {
     /** envoy_dynamic_module_callback_listener_filter_continue_filter_chain is called by the module to
  continue the filter chain after returning StopIteration.
+
+ A continue from inside envoy_dynamic_module_on_listener_filter_on_accept or _on_data takes effect
+ after that hook returns, and the other callbacks keep working until then, while the runtime
+ guard envoy.reloadable_features.listener_filter_reentrant_continue_guard is on. A continue from
+ inside _on_close has no effect. A continue with success from any other hook, such as
+ envoy_dynamic_module_on_listener_filter_scheduled or
+ envoy_dynamic_module_on_listener_filter_http_callout_done, takes effect at once and may hand the
+ socket over to the new connection, so from then on the callbacks that read or change the socket,
+ the stream info, the filter state or the dynamic metadata return their failure value.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  @param success is true if the filter execution was successful, false if the connection should
@@ -15610,6 +15628,14 @@ unsafe extern "C" {
 
  The return value should be a combination of SSL_VERIFY_* flags (e.g. SSL_VERIFY_PEER,
  SSL_VERIFY_FAIL_IF_NO_PEER_CERT). Returning 0 means SSL_VERIFY_NONE.
+
+ On a downstream TLS context Envoy applies the returned mode, and the listener's
+ require_client_certificate setting can only add SSL_VERIFY_PEER and
+ SSL_VERIFY_FAIL_IF_NO_PEER_CERT to it, never remove a flag. A module that returns both flags
+ rejects a client that sends no certificate whether or not require_client_certificate is set. A
+ module that returns 0 gets no client certificate request, and with require_client_certificate set
+ Envoy requires a certificate but does not call do_verify_cert_chain, so every client is rejected.
+ A module that validates client certificates must therefore return at least SSL_VERIFY_PEER.
 
  @param config_module_ptr is the pointer to the in-module cert validator configuration.
  @param handshaker_provides_certificates is true if the handshaker provides certificates itself.

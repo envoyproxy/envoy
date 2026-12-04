@@ -335,6 +335,8 @@ test_program(name = "cert_validator_no_client_cert")
 
 test_program(name = "cert_validator_not_validated")
 
+test_program(name = "cert_validator_verify_mode")
+
 test_program(name = "cert_validator_empty_digest")
 
 test_program(name = "cert_validator_filter_state")
@@ -398,6 +400,10 @@ test_program(name = "upstream_bridge_headers_end_stream")
 test_program(name = "upstream_bridge_headers_end_stream_no_body")
 
 test_program(name = "upstream_bridge_terminal_response")
+
+test_program(name = "upstream_bridge_retriable_response")
+
+test_program(name = "upstream_bridge_send_after_end")
 
 test_program(name = "tracer_no_op")
 

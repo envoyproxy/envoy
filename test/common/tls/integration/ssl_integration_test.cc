@@ -92,11 +92,10 @@ BORINGSSL_TEST_P(SslIntegrationTest, UnknownSslAlert) {
 // supplied explicitly (IPv6).
 TEST_P(SslIntegrationTest, StatsTagExtraction) {
   // Exercise both stats modes without doubling the test matrix: the two IP versions run the
-  // server in different modes. The mode is read during server initialization, before the runtime
-  // loader exists, so it has to be set directly rather than with addRuntimeOverride().
+  // server in different modes.
   const bool explicit_tags = version_ == Network::Address::IpVersion::v6;
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicit_tags);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicit_tags ? "true" : "false");
 
   // Configure TLS to use specific parameters so the exact metrics the test expects are created.
   // TLSv1.3 doesn't allow specifying the cipher suites, so use TLSv1.2 to force a specific cipher
