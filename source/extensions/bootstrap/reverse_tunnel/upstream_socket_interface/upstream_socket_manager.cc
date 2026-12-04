@@ -315,7 +315,7 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
   fd_to_event_map_.erase(fd);
   fd_to_timer_map_.erase(fd);
   fd_to_ping_send_timer_map_.erase(fd);
-  fd_to_miss_count_.erase(fd);
+  fd_to_ping_misses_.erase(fd);
   fd_to_socket_it_map_.erase(fd);
 
   auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -515,7 +515,7 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
   draining_fds_.erase(fd);
   fd_to_node_map_.erase(fd);
   fd_to_cluster_map_.erase(fd);
-  fd_to_miss_count_.erase(fd);
+  fd_to_ping_misses_.erase(fd);
 
   // Decrement the active FD counter for the node.
   auto count_it = node_to_active_fd_count_.find(node_id);
@@ -661,6 +661,9 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   if (!result.ok()) {
     ENVOY_LOG(debug, "reverse_tunnel: Read error on FD: {}: error - {}", fd,
               result.err_->getErrorDetails());
+    if (auto* ext = getUpstreamExtension()) {
+      ext->idleCloseStats().idle_read_error_.inc();
+    }
     setCloseReason(fd, kLifecycleCloseReasonIdleReadError);
     markSocketDead(fd);
     return;
@@ -670,6 +673,9 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   // peer in a graceful manner, unlike a connection refused, or a reset.
   if (result.return_value_ == 0) {
     ENVOY_LOG(debug, "reverse_tunnel: FD: {}: reverse connection closed", fd);
+    if (auto* ext = getUpstreamExtension()) {
+      ext->idleCloseStats().idle_peer_close_.inc();
+    }
     setCloseReason(fd, kLifecycleCloseReasonIdlePeerClose);
     markSocketDead(fd);
     return;
@@ -687,14 +693,14 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
           view)) {
     ENVOY_LOG(debug, "reverse_tunnel: response is not RPING. fd: {}.", fd);
     // Treat as a miss; do not immediately kill unless threshold crossed.
-    onPingTimeout(fd);
+    onPingMiss(fd, true /* unexpected_data */);
     rearm_read_event();
     return;
   }
   ENVOY_LOG(trace, "reverse_tunnel: received ping response. fd: {}.", fd);
   fd_to_timer_map_[fd]->disableTimer();
   // Reset miss counter on success.
-  fd_to_miss_count_.erase(fd);
+  fd_to_ping_misses_.erase(fd);
 
   if (auto* ext = getUpstreamExtension()) {
     auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -741,6 +747,9 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
                 result.return_value_, result.err_->getErrorDetails());
       if (result.err_->getErrorCode() != Api::IoError::IoErrorCode::Again) {
         ENVOY_LOG(error, "reverse_tunnel: node:{} FD:{}: failed to send ping", node_id, fd);
+        if (auto* ext = getUpstreamExtension()) {
+          ext->idleCloseStats().idle_ping_write_failure_.inc();
+        }
         setCloseReason(fd, kLifecycleCloseReasonIdlePingWriteFailure);
         markSocketDead(fd);
         return;
@@ -759,14 +768,23 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
 }
 
 void UpstreamSocketManager::onPingTimeout(const int fd) {
+  onPingMiss(fd, false /* unexpected_data */);
+}
+
+void UpstreamSocketManager::onPingMiss(const int fd, const bool unexpected_data) {
   ENVOY_LOG(debug, "reverse_tunnel: ping timeout or invalid ping. fd: {}.", fd);
   // Increment miss count and evaluate threshold.
-  const uint32_t misses = ++fd_to_miss_count_[fd];
+  PingMisses& ping_misses = fd_to_ping_misses_[fd];
+  const uint32_t misses = ++ping_misses.count;
+  ping_misses.unexpected_data |= unexpected_data;
   ENVOY_LOG(trace, "reverse_tunnel: miss count {}. fd: {}.", misses, fd);
   if (misses >= miss_threshold_) {
     ENVOY_LOG(debug, "reverse_tunnel: fd {} exceeded miss threshold {}; marking dead.", fd,
               miss_threshold_);
+    const bool closed_for_unexpected_data = ping_misses.unexpected_data;
     if (auto* ext = getUpstreamExtension()) {
+      auto& stats = ext->idleCloseStats();
+      (closed_for_unexpected_data ? stats.idle_unexpected_data_ : stats.idle_ping_timeout_).inc();
       auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
       if (lifecycle_it != fd_to_lifecycle_info_.end()) {
         ext->emitSyntheticLifecycleLog(kLifecycleEventIdlePingTimeout, lifecycle_it->second,
@@ -775,8 +793,9 @@ void UpstreamSocketManager::onPingTimeout(const int fd) {
                                        {{"miss_count", std::to_string(misses)}});
       }
     }
-    fd_to_miss_count_.erase(fd);
-    setCloseReason(fd, kLifecycleCloseReasonIdlePingTimeout);
+    fd_to_ping_misses_.erase(fd);
+    setCloseReason(fd, closed_for_unexpected_data ? kLifecycleCloseReasonIdleUnexpectedData
+                                                  : kLifecycleCloseReasonIdlePingTimeout);
     markSocketDead(fd);
   } else {
     // Below threshold: re-arm send timer for the next ping cycle.
