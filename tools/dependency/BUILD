@@ -4,6 +4,7 @@ load("@envoy_repo//:path.bzl", "PATH")
 load("@envoy_toolshed//:utils.bzl", "json_merge")
 load("@envoy_toolshed//dependency:macros.bzl", "release_date_updater")
 load("@envoy_toolshed//dependency:reachability.bzl", "dependency_reachability")
+load("@envoy_toolshed//dependency:sbom.bzl", "cyclonedx_sbom")
 load("@envoy_toolshed//dependency/cve:macros.bzl", "cve_scan")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_python//python/entry_points:py_console_script_binary.bzl", "py_console_script_binary")
@@ -170,6 +171,85 @@ envoy_dependency_reachability(
         "v8_python_*",
     ],
     roots = ["//source/exe:main_common_with_all_extensions_lib"],
+)
+
+# What is reached by the release binary: all of the extensions, with the wasm runtime that it
+# is built with. `:dep-reachability` merges every wasm runtime, which is right for validating
+# the metadata, and not for saying what is in a binary.
+envoy_dependency_reachability(
+    name = "dep-reachability-release",
+    configs = {
+        "v8": {WASM_RUNTIME_FLAG: "v8"},
+    },
+    excluded_patterns = [
+        "base_pip3_*",
+        "bazel_tools",
+        "cu__*",
+        "envoy_api",
+        "sysroot_linux_*",
+        "v8_python_*",
+    ],
+    roots = ["//source/exe:main_common_with_all_extensions_lib"],
+)
+
+# The dependencies that an SBOM can be made of: those with metadata (`deps.yaml`, and the module
+# graph), and the Rust crates, which have none there. A crate is as the crate lockfile has it
+# (version, hash, license), under the name of its repository
+# (`envoy_rust_crate_index__<name>-<version>`).
+json_merge(
+    name = "sbom-dependencies",
+    srcs = [
+        "//:Cargo.Bazel.envoy.lock",
+        "//bazel:all_repository_locations",
+    ],
+    filter = """
+    .[1]
+    + (.[0].crates
+       | map(
+           select(.repository.Http?)
+           | {
+               key: "envoy_rust_crate_index__\\(.name)-\\(.version)",
+               value: (
+                 {
+                   project_name: .name,
+                   version: .version,
+                   sha256: .repository.Http.sha256,
+                   urls: [.repository.Http.url],
+                 }
+                 + (if .license then {license: (.license | gsub(" */ *"; " OR "))} else {} end)),
+             })
+       | from_entries)
+    """,
+)
+
+# A CycloneDX SBOM of the dependencies that are built into the release binary: those that
+# `:dep-reachability-release` reaches in production, with what `deps.yaml`, the module graph and
+# the crate lockfile say of them.
+#
+# The Rust crates that are reached include those that are only used to build others (eg proc
+# macros), as nothing says which they are.
+#
+# It does not have what comes from the toolchain (eg libc++, the Rust standard library), or the
+# dependencies of the contrib extensions.
+cyclonedx_sbom(
+    name = "sbom",
+    # Rule sets and tools are used to build Envoy, and are not part of it.
+    build_categories = [
+        "build",
+        "test_only",
+    ],
+    dependencies = ":sbom-dependencies",
+    description = "Cloud-native high-performance edge/middle/service proxy",
+    purl = "pkg:github/envoyproxy/envoy@v{version}",
+    reachability = ":dep-reachability-release",
+    subject = "envoy",
+    version_file = "//:VERSION.txt",
+    visibility = ["//visibility:public"],
+)
+
+build_test(
+    name = "sbom_test",
+    targets = [":sbom"],
 )
 
 py_test(
