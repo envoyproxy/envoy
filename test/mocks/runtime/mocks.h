@@ -3,13 +3,17 @@
 #include <cstdint>
 #include <string>
 
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/runtime/runtime.h"
 #include "envoy/type/v3/percent.pb.h"
 #include "envoy/upstream/cluster_manager.h"
 
+#include "source/common/common/callback_impl.h"
+
 #include "test/mocks/stats/mocks.h"
 
 #include "absl/container/node_hash_map.h"
+#include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
 
 namespace Envoy {
@@ -69,11 +73,14 @@ public:
   MOCK_METHOD(void, startRtdsSubscriptions, (ReadyCallback));
   MOCK_METHOD(Stats::Scope&, getRootScope, ());
   MOCK_METHOD(void, countDeprecatedFeatureUse, (), (const));
+  MOCK_METHOD(Common::CallbackHandlePtr, addUpdateCallback, (UpdateCallback));
 
   SnapshotConstSharedPtr threadsafe_snapshot_{
       std::make_shared<const testing::NiceMock<MockSnapshot>>()};
   testing::NiceMock<MockSnapshot> snapshot_;
   testing::NiceMock<Stats::MockStore> store_;
+  // Backs the default addUpdateCallback() action. Run its callbacks to simulate a new snapshot.
+  Common::CallbackManager<void> update_callbacks_;
 };
 
 class MockOverrideLayer : public Snapshot::OverrideLayer {
@@ -86,4 +93,32 @@ public:
 };
 
 } // namespace Runtime
+
+namespace ExtensibleRuntime {
+
+class MockProvider : public Provider {
+public:
+  MockProvider();
+  ~MockProvider() override;
+
+  MOCK_METHOD(bool, runtimeFeatureEnabled, (absl::string_view feature), (const, override));
+  MOCK_METHOD(bool, connectionRuntimeFeatureEnabled,
+              (absl::string_view feature, const StreamInfo::StreamInfo& stream_info),
+              (const, override));
+  MOCK_METHOD(bool, requestRuntimeFeatureEnabled,
+              (absl::string_view feature, const StreamInfo::StreamInfo& stream_info),
+              (const, override));
+};
+
+class MockProviderFactory : public ProviderFactory {
+public:
+  MockProviderFactory();
+  ~MockProviderFactory() override;
+
+  MOCK_METHOD(ProviderPtr, createProvider, (const Protobuf::Message& config), (override));
+  MOCK_METHOD(ProtobufTypes::MessagePtr, createEmptyConfigProto, (), (override));
+  MOCK_METHOD(std::string, name, (), (const, override));
+};
+
+} // namespace ExtensibleRuntime
 } // namespace Envoy

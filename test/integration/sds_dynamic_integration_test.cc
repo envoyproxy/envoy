@@ -14,6 +14,8 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/connection_impl.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/thread_local_store.h"
 
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/client_connection_factory_impl.h"
@@ -96,22 +98,14 @@ public:
   SdsDynamicIntegrationBaseTest()
       : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam().ip_version),
         test_quic_(GetParam().test_quic) {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'sds.client_cert.grpc.sds_cluster.lyft.com.streams_closed_12' and stat_prefix
-    // 'sds_cluster.lyft.com'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   SdsDynamicIntegrationBaseTest(Http::CodecType downstream_protocol,
                                 Network::Address::IpVersion version, const std::string& config)
       : HttpIntegrationTest(downstream_protocol, version, config),
         test_quic_(GetParam().test_quic) {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'sds.client_cert.grpc.sds_cluster.lyft.com.streams_closed_12' and stat_prefix
-    // 'sds_cluster.lyft.com'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   Network::Address::IpVersion ipVersion() const override { return GetParam().ip_version; }
@@ -756,6 +750,9 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, RotatedCertificateReleasedByLastConn
 // A test that SDS server send a good server secret for a static listener.
 // The first ssl request should be OK.
 TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
+  // The mode is selected at startup. Exercise both paths using the existing IP-version matrix.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   on_server_init_function_ = [this]() {
     createSdsStream(*sdsUpstream());
     sendSdsResponse(getServerSecretRsa());
@@ -766,6 +763,19 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
     return makeSslClientConnection();
   };
   testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
+
+  if (clientType() == Grpc::ClientType::GoogleGrpc) {
+    auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+    ASSERT_NE(nullptr, store);
+    EXPECT_EQ(useExplicitStatsTags(), store->useExplicitTags());
+    for (const auto* counter :
+         {"google_grpc_client_creation", "streams_total", "streams_closed_12"}) {
+      expectStatTags(fmt::format("sds.server_cert_rsa.grpc.sds_cluster.lyft.com.{}", counter),
+                     fmt::format("sds.grpc.{}", counter),
+                     {{"envoy.xds_resource_name", server_cert_rsa_},
+                      {"envoy.google_grpc_client_prefix", "sds_cluster.lyft.com"}});
+    }
+  }
 
   // Success
   EXPECT_EQ(1, test_server_->counter("sds.server_cert_rsa.update_success")->value());
@@ -1570,6 +1580,10 @@ public:
       auto* secret_config =
           tls_context.mutable_common_tls_context()->add_tls_certificate_sds_secret_configs();
       setUpSdsConfig(secret_config, "client_cert", sds_cluster_name_);
+      if (sds_initial_fetch_timeout_.has_value()) {
+        secret_config->mutable_sds_config()->mutable_initial_fetch_timeout()->MergeFrom(
+            ProtobufUtil::TimeUtil::MillisecondsToDuration(sds_initial_fetch_timeout_->count()));
+      }
 
       transport_socket->set_name("envoy.transport_sockets.tls");
       std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
@@ -1644,6 +1658,9 @@ public:
   envoy::config::cluster::v3::Cluster sds_cluster_;
   bool valid_sds_cluster_{true};
   bool use_bootstrap_eds_{false};
+  // Tests where the secret can never be fetched warm the dynamic cluster on this timeout (15s by
+  // default) rather than on a secret.
+  std::optional<std::chrono::milliseconds> sds_initial_fetch_timeout_;
   std::string sds_cluster_name_;
   FakeHttpConnectionPtr sds_connection_;
   FakeStreamPtr sds_stream_;
@@ -1667,6 +1684,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, BasicSuccess) {
     }
   };
   sds_cluster_name_ = "sds_dynamic_cluster.lyft.com";
+  // The dynamic cluster warms on the secret served below, so initialize() must not wait for the
+  // server to finish initializing (it would only return once the SDS initial_fetch_timeout fired).
+  defer_listener_finalization_ = true;
   initialize();
 
   {
@@ -1679,6 +1699,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, BasicSuccess) {
     sds_stream_->startGrpcStream();
     sendSdsResponse2(getClientSecret(), *sds_stream_);
   }
+
+  // The cluster warms on that secret and the listeners come up: the wait initialize() skipped.
+  test_server_->waitUntilListenersReady();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
@@ -1711,6 +1734,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, EdsBootStrapCluster) {
   };
   sds_cluster_name_ = "sds_bootstrap_cluster";
   use_bootstrap_eds_ = true;
+  // The dynamic cluster warms on the secret served below, so initialize() must not wait for the
+  // server to finish initializing (it would only return once the SDS initial_fetch_timeout fired).
+  defer_listener_finalization_ = true;
   initialize();
 
   {
@@ -1723,6 +1749,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, EdsBootStrapCluster) {
     sds_stream_->startGrpcStream();
     sendSdsResponse2(getClientSecret(), *sds_stream_);
   }
+
+  // The cluster warms on that secret and the listeners come up: the wait initialize() skipped.
+  test_server_->waitUntilListenersReady();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
@@ -1755,14 +1784,23 @@ TEST_P(SdsDynamicClusterIntegrationTest, ClusterRefersNonExistentSdsCluster) {
   };
   sds_cluster_name_ = "non_existent_sds_cluster.lyft.com";
   valid_sds_cluster_ = false;
+  // The secret can never be fetched: the dynamic cluster warms once the SDS initial fetch times
+  // out, which is what lets the server start. Keep that short.
+  sds_initial_fetch_timeout_ = std::chrono::milliseconds(100);
   initialize();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
   test_server_->waitForGauge("server.live", Ge(1));
 
-  // Validate that the secret update failed because SDS cluster is not found.
-  test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  // The secret is never fetched, so the cluster warms on the fetch timeout. With Envoy gRPC the
+  // SDS stream goes to the non-existent cluster and fails. Google gRPC has no cluster to look up:
+  // it targets the fake upstream directly, which never answers, so there is no stream failure.
+  test_server_->waitForCounter("sds.client_cert.init_fetch_timeout", Ge(1));
+  if (clientType() == Grpc::ClientType::EnvoyGrpc) {
+    // Validate that the secret update failed because SDS cluster is not found.
+    test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  }
 
   // The 3 clusters are CDS, static and dynamic cluster.
   test_server_->waitForGauge("cluster_manager.active_clusters", Ge(3));
@@ -1776,6 +1814,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, ClusterRefersNonExistentSdsCluster) {
 // Validate that Envoy starts fine with a cyclic dependency between CDS and SDS clusters
 // i.e. CDS cluster refers to dynamic SDS cluster and SDS cluster refers to the same CDS cluster.
 TEST_P(SdsDynamicClusterIntegrationTest, CdsSdsCyclicDependency) {
+  // Google gRPC also uses this name as a stat prefix. Distinguish it from
+  // server.dynamic_unknown_fields.
+  sds_cluster_name_ = "cyclic_sds_cluster";
   on_server_init_function_ = [this]() {
     {
       // CDS.
@@ -1784,17 +1825,26 @@ TEST_P(SdsDynamicClusterIntegrationTest, CdsSdsCyclicDependency) {
       result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
       RELEASE_ASSERT(result, result.message());
       xds_stream_->startGrpcStream();
+      dynamic_cluster_.set_name(sds_cluster_name_);
       sendCdsResponse(true);
     }
   };
-  sds_cluster_name_ = "dynamic";
   valid_sds_cluster_ = false;
+  // The secret can never be fetched: the dynamic cluster warms once the SDS initial fetch times
+  // out, which is what lets the server start. Keep that short.
+  sds_initial_fetch_timeout_ = std::chrono::milliseconds(100);
   initialize();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
   test_server_->waitForGauge("server.live", Ge(1));
-  test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  // The secret is never fetched, so the cluster warms on the fetch timeout. With Envoy gRPC the
+  // SDS stream goes to the dynamic cluster, which is not up yet, and fails. Google gRPC targets
+  // the fake upstream directly, which never answers, so there is no stream failure.
+  test_server_->waitForCounter("sds.client_cert.init_fetch_timeout", Ge(1));
+  if (clientType() == Grpc::ClientType::EnvoyGrpc) {
+    test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  }
 
   // The 3 clusters are CDS, static and dynamic cluster.
   test_server_->waitForGauge("cluster_manager.active_clusters", Ge(3));

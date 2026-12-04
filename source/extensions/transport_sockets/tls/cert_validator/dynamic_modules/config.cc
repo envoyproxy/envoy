@@ -152,12 +152,21 @@ DynamicModuleCertValidator::DynamicModuleCertValidator(
 
 absl::Status DynamicModuleCertValidator::addClientValidationContext(SSL_CTX* context,
                                                                     bool require_client_cert) {
-  // Set the verify mode on the SSL context based on the module's configuration.
+  // ContextImpl has already installed the module's verify mode on the context together with
+  // Envoy's custom verify callback. SSL_CTX_set_verify replaces only the mode and keeps that
+  // callback, so start from the mode on the context, which a listener without
+  // require_client_certificate must not weaken, and let require_client_certificate add the flags
+  // that make a client certificate mandatory.
+  int verify_mode = SSL_CTX_get_verify_mode(context);
   if (require_client_cert) {
-    SSL_CTX_set_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
-  } else {
-    SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nullptr);
+    verify_mode |= SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
   }
+  // BoringSSL ignores SSL_VERIFY_FAIL_IF_NO_PEER_CERT on a server unless SSL_VERIFY_PEER requests a
+  // certificate, so a module that asks for a mandatory certificate gets the request too.
+  if ((verify_mode & SSL_VERIFY_FAIL_IF_NO_PEER_CERT) != 0) {
+    verify_mode |= SSL_VERIFY_PEER;
+  }
+  SSL_CTX_set_verify(context, verify_mode, nullptr);
   return absl::OkStatus();
 }
 
