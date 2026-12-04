@@ -73,8 +73,8 @@ absl::Span<const uint8_t> toSpan(const std::string& data) {
   return absl::MakeSpan(reinterpret_cast<const uint8_t*>(data.data()), data.size());
 }
 
-// The RSA key encryption algorithms (RSA1_5, RSA-OAEP, ...) use a public/private key pair. All
-// other algorithms use a raw symmetric key.
+// The RSA key encryption algorithms (RSA-OAEP, RSA-OAEP-256, ...) use a public/private key pair.
+// All other algorithms use a raw symmetric key.
 bool isAsymmetricEncryptionAlgorithm(absl::string_view algorithm) {
   return absl::StartsWith(algorithm, "RSA");
 }

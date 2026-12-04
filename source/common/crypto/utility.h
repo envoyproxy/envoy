@@ -85,8 +85,9 @@ public:
 
   /**
    * Encrypt data with an RSA public key.
-   * @param algorithm JWA key encryption algorithm name (RFC 7518): RSA1_5, RSA-OAEP,
-   * RSA-OAEP-256, RSA-OAEP-384 or RSA-OAEP-512
+   * @param algorithm JWA key encryption algorithm name (RFC 7518): RSA-OAEP, RSA-OAEP-256,
+   * RSA-OAEP-384 or RSA-OAEP-512. RSA1_5 is not supported because its decryption errors can be
+   * used as a padding oracle
    * @param key PKeyObject containing an RSA public key (imported via importPublicKey*())
    * @param plaintext data to encrypt
    * @return the ciphertext on success, or error status on failure

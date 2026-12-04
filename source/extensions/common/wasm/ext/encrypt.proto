@@ -6,8 +6,9 @@ package envoy.source.extensions.common.wasm;
 //
 // The ``algorithm`` uses the case-sensitive JWA names from RFC 7518:
 //
-// * Key encryption with an RSA public key: ``RSA1_5``, ``RSA-OAEP``, ``RSA-OAEP-256``,
-//   ``RSA-OAEP-384``, ``RSA-OAEP-512``. The key goes in ``key`` (DER) or ``key_pem`` (PEM).
+// * Key encryption with an RSA public key: ``RSA-OAEP``, ``RSA-OAEP-256``, ``RSA-OAEP-384``,
+//   ``RSA-OAEP-512``. The key goes in ``key`` (DER) or ``key_pem`` (PEM). ``RSA1_5`` is not
+//   supported.
 // * AES-GCM: ``A128GCM``, ``A192GCM``, ``A256GCM`` (also accepted as ``A128GCMKW``,
 //   ``A192GCMKW``, ``A256GCMKW``). ``key`` is the raw AES key.
 // * AES-CBC with HMAC-SHA2: ``A128CBC-HS256``, ``A192CBC-HS384``, ``A256CBC-HS512``. ``key`` is

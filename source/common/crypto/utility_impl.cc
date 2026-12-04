@@ -151,32 +151,26 @@ absl::Status unsupportedAlgorithm(absl::string_view algorithm) {
   return absl::InvalidArgumentError(absl::StrCat(algorithm, " is not supported."));
 }
 
-// RSA key encryption algorithms (RFC 7518 section 4.2 and 4.3).
-struct RsaAlgorithm {
-  int padding;
-  // OAEP and MGF1 digest. nullptr for PKCS#1 v1.5.
-  const EVP_MD* md;
-};
-
-std::optional<RsaAlgorithm> getRsaAlgorithm(absl::string_view name) {
-  if (name == "RSA1_5") {
-    return RsaAlgorithm{RSA_PKCS1_PADDING, nullptr};
-  } else if (name == "RSA-OAEP") {
-    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha1()};
+// Returns the OAEP and MGF1 digest of an RSA-OAEP key encryption algorithm (RFC 7518 section 4.3),
+// or nullptr if the algorithm is not supported. RSA1_5 (RSA PKCS#1 v1.5) is not supported: its
+// decryption errors can be used as a padding oracle.
+const EVP_MD* getRsaOaepDigest(absl::string_view name) {
+  if (name == "RSA-OAEP") {
+    return EVP_sha1();
   } else if (name == "RSA-OAEP-256") {
-    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha256()};
+    return EVP_sha256();
   } else if (name == "RSA-OAEP-384") {
-    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha384()};
+    return EVP_sha384();
   } else if (name == "RSA-OAEP-512") {
-    return RsaAlgorithm{RSA_PKCS1_OAEP_PADDING, EVP_sha512()};
+    return EVP_sha512();
   }
-  return std::nullopt;
+  return nullptr;
 }
 
 absl::StatusOr<std::vector<uint8_t>> rsaCrypt(bool encrypt, absl::string_view algorithm,
                                               PKeyObject& key, absl::Span<const uint8_t> input) {
-  const auto alg = getRsaAlgorithm(algorithm);
-  if (!alg.has_value()) {
+  const EVP_MD* md = getRsaOaepDigest(algorithm);
+  if (md == nullptr) {
     return unsupportedAlgorithm(algorithm);
   }
 
@@ -192,14 +186,12 @@ absl::StatusOr<std::vector<uint8_t>> rsaCrypt(bool encrypt, absl::string_view al
   RELEASE_ASSERT(ctx != nullptr, "Failed to create key context");
   int rc = encrypt ? EVP_PKEY_encrypt_init(ctx.get()) : EVP_PKEY_decrypt_init(ctx.get());
   RELEASE_ASSERT(rc == 1, "Failed to initialize RSA context");
-  rc = EVP_PKEY_CTX_set_rsa_padding(ctx.get(), alg->padding);
+  rc = EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING);
   RELEASE_ASSERT(rc == 1, "Failed to set RSA padding");
-  if (alg->md != nullptr) {
-    rc = EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), alg->md);
-    RELEASE_ASSERT(rc == 1, "Failed to set OAEP digest");
-    rc = EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), alg->md);
-    RELEASE_ASSERT(rc == 1, "Failed to set MGF1 digest");
-  }
+  rc = EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), md);
+  RELEASE_ASSERT(rc == 1, "Failed to set OAEP digest");
+  rc = EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), md);
+  RELEASE_ASSERT(rc == 1, "Failed to set MGF1 digest");
 
   // The output is at most the size of the modulus.
   auto* const operation = encrypt ? EVP_PKEY_encrypt : EVP_PKEY_decrypt;

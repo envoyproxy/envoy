@@ -765,13 +765,13 @@ PKeyObjectPtr rsaPublicKey() {
   return std::make_unique<PKeyObject>(X509_get_pubkey(cert.get()));
 }
 
-// RSA algorithm name and the OAEP digest it must use (nullptr for PKCS#1 v1.5).
+// RSA-OAEP algorithm name and the OAEP digest it must use.
 using RsaCase = std::pair<std::string, const EVP_MD* (*)()>;
 
 class RsaEncryptionTest : public testing::TestWithParam<RsaCase> {};
 
 INSTANTIATE_TEST_SUITE_P(Algorithms, RsaEncryptionTest,
-                         testing::Values(RsaCase{"RSA1_5", nullptr}, RsaCase{"RSA-OAEP", EVP_sha1},
+                         testing::Values(RsaCase{"RSA-OAEP", EVP_sha1},
                                          RsaCase{"RSA-OAEP-256", EVP_sha256},
                                          RsaCase{"RSA-OAEP-384", EVP_sha384},
                                          RsaCase{"RSA-OAEP-512", EVP_sha512}));
@@ -789,17 +789,13 @@ TEST_P(RsaEncryptionTest, RoundTrip) {
   ASSERT_OK(decrypted);
   EXPECT_EQ(plaintext, *decrypted);
 
-  // The ciphertext uses the padding and digest the algorithm name requires: decrypt it with
-  // BoringSSL configured directly.
+  // The ciphertext uses the OAEP digest the algorithm name requires: decrypt it with BoringSSL
+  // configured directly.
   bssl::UniquePtr<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new(private_key->getEVP_PKEY(), nullptr));
   ASSERT_EQ(1, EVP_PKEY_decrypt_init(ctx.get()));
-  if (md == nullptr) {
-    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING));
-  } else {
-    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING));
-    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), md()));
-    ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), md()));
-  }
+  ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING));
+  ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), md()));
+  ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), md()));
   std::vector<uint8_t> reference(256);
   size_t reference_len = reference.size();
   ASSERT_EQ(1, EVP_PKEY_decrypt(ctx.get(), reference.data(), &reference_len, ciphertext->data(),
@@ -831,14 +827,8 @@ TEST_P(RsaEncryptionTest, Errors) {
       UtilitySingleton::get().encryptAsymmetric(algorithm, *public_key, toBytes("data"));
   ASSERT_OK(ciphertext);
   (*ciphertext)[10] ^= 0x01;
-  auto decrypted = UtilitySingleton::get().decryptAsymmetric(algorithm, *private_key, *ciphertext);
-  if (algorithm == "RSA1_5" && decrypted.ok()) {
-    // OpenSSL 3.2 and later use implicit rejection for PKCS#1 v1.5: invalid padding gives a random
-    // plaintext instead of an error. BoringSSL returns an error.
-    EXPECT_NE(toBytes("data"), *decrypted);
-  } else {
-    EXPECT_THAT(decrypted, HasStatusMessage("Failed to decrypt."));
-  }
+  EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric(algorithm, *private_key, *ciphertext),
+              HasStatusMessage("Failed to decrypt."));
 }
 
 TEST(UtilityTest, RsaUnsupportedAlgorithm) {
@@ -846,6 +836,11 @@ TEST(UtilityTest, RsaUnsupportedAlgorithm) {
   EXPECT_THAT(
       UtilitySingleton::get().encryptAsymmetric("RSA-OAEP-1024", *public_key, toBytes("data")),
       HasStatusMessage("RSA-OAEP-1024 is not supported."));
+  // RSA PKCS#1 v1.5 is deliberately not supported.
+  EXPECT_THAT(UtilitySingleton::get().encryptAsymmetric("RSA1_5", *public_key, toBytes("data")),
+              HasStatusMessage("RSA1_5 is not supported."));
+  EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric("RSA1_5", *public_key, toBytes("data")),
+              HasStatusMessage("RSA1_5 is not supported."));
   EXPECT_THAT(UtilitySingleton::get().decryptAsymmetric("A128GCM", *public_key, toBytes("data")),
               HasStatusMessage("A128GCM is not supported."));
   // Algorithm names are case-sensitive.
