@@ -206,6 +206,13 @@ public:
   }
 
 private:
+  // Resolves the ``custom_handshake`` extension into a configurator. Throws on an unknown
+  // extension; returns an error when ``http_handshake`` is also set or the extension rejects its
+  // config.
+  absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr> createCustomHandshakeConfigurator(
+      const envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+          DownstreamReverseConnectionSocketInterface& config);
+
   Server::Configuration::ServerFactoryContext& context_;
   // Captured in onServerInitialized() to reach hotRestart(); not owned. Null until then.
   Server::Instance* server_{nullptr};
@@ -249,7 +256,9 @@ public:
  * Thread local storage for ReverseTunnelInitiator.
  * Stores the thread-local dispatcher and stats scope for each worker thread.
  */
-class DownstreamSocketThreadLocal : public ThreadLocal::ThreadLocalObject {
+class DownstreamSocketThreadLocal
+    : public ThreadLocal::ThreadLocalObject,
+      public std::enable_shared_from_this<DownstreamSocketThreadLocal> {
 public:
   DownstreamSocketThreadLocal(Event::Dispatcher& dispatcher, Stats::Scope& scope)
       : dispatcher_(dispatcher), scope_(scope) {}

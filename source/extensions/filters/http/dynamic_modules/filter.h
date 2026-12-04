@@ -50,7 +50,9 @@ public:
   void setDecoderFilterCallbacks(StreamDecoderFilterCallbacks& callbacks) override {
     decoder_callbacks_ = &callbacks;
     cached_dispatcher_.store(&callbacks.dispatcher(), std::memory_order_release);
-    scheduler_target_->initialize(callbacks.dispatcher(), weak_from_this());
+    if (scheduler_target_ != nullptr && !destroyed_) {
+      scheduler_target_->initialize(callbacks.dispatcher(), weak_from_this());
+    }
     // Registration is deferred until the in-module filter exists: the factory wires callbacks
     // before initializeInModuleFilter(), and addDownstreamWatermarkCallbacks() synchronously
     // replays any pending onAboveWriteBufferHighWatermark() into the newly registered callback.
@@ -70,6 +72,17 @@ public:
   void encodeComplete() override;
 
   bool isDestroyed() const { return destroyed_; }
+
+  /**
+   * Returns true when the module may not send a response, reset or recreate the stream, send an
+   * immediate go away, continue the filter chain or add buffered data now, and logs the dropped
+   * operation. The local reply hook
+   * runs with a local reply already in progress, where the filter manager asserts that none starts
+   * and where these operations would re-enter it, and the stream has already completed afterwards.
+   * The module's call is dropped, as one after destroy is.
+   * @param operation names the dropped operation for the log.
+   */
+  bool streamControlBlocked(absl::string_view operation);
 
   // RAII guard placed at each event hook that can invoke a module filter-state or metadata getter.
   // Nested hooks share the outermost scope, so the returned views stay valid until the outermost
@@ -101,9 +114,14 @@ public:
   Event::Dispatcher* dispatcher() { return cached_dispatcher_.load(std::memory_order_acquire); }
 
   /**
-   * Returns the target that the schedulers of this filter post through.
+   * Returns the target that the schedulers of this filter post through, creating it on first use.
+   * Must be called on the worker thread of the filter.
    */
-  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>& schedulerTarget() const {
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>& ensureSchedulerTarget();
+
+  // Test-only accessor for the scheduler target, which is null until a scheduler is created.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>&
+  schedulerTargetForTest() const {
     return scheduler_target_;
   }
 
@@ -331,6 +349,11 @@ private:
   // streaming-response ABI (sendResponseHeaders and friends) sets it for the same reason.
   bool sent_local_reply_ = false;
 
+  // True while the module's local reply hook runs, and after its stream complete hook has been
+  // called. See streamControlBlocked().
+  bool in_local_reply_hook_ = false;
+  bool stream_completed_ = false;
+
   const DynamicModuleHttpFilterConfigSharedPtr config_ = nullptr;
   envoy_dynamic_module_type_http_filter_module_ptr in_module_filter_ = nullptr;
   Stats::StatNameDynamicPool stat_name_pool_;
@@ -343,10 +366,9 @@ private:
   // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
   std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};
 
-  // Shared with the schedulers of this filter. Initialized when the decoder callbacks are set and
-  // cleared at the start of the teardown.
-  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter> scheduler_target_{
-      std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleHttpFilter>>()};
+  // Shared with the schedulers of this filter. Created when the module creates the first scheduler,
+  // initialized once the decoder callbacks are set, and cleared at the start of the teardown.
+  DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter> scheduler_target_;
 
   /**
    * This implementation of the AsyncClient::Callbacks is used to handle the response from the HTTP

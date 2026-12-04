@@ -68,6 +68,7 @@ envoy_extension_cc_test(
     deps = [
         ":test_util_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules/abi",
         "//source/extensions/stat_sinks/dynamic_modules:sink_config_lib",
         "//source/extensions/stat_sinks/dynamic_modules:sink_lib",
         "//test/extensions/dynamic_modules:util",

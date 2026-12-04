@@ -96,6 +96,7 @@ envoy_cc_library(
     deps = [
         ":upstream_interface",
         "//envoy/router:router_interface",
+        "//envoy/server:upstream_factory_context_interface",
         "//envoy/upstream:types_interface",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
     ],

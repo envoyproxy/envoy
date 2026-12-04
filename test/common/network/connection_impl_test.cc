@@ -1985,6 +1985,76 @@ TEST_P(ConnectionImplTest, BindFailureTest) {
   EXPECT_THAT(client_connection_->transportFailureReason(), StartsWith("failed to bind to"));
 }
 
+// A client connection whose pre-bind socket option failed closes without connecting.
+TEST_P(ConnectionImplTest, PreBindFailureSkipsConnect) {
+  for (const bool skip_connect : {true, false}) {
+    SCOPED_TRACE(skip_connect);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.client_connection_skip_connect_after_local_error",
+          skip_connect ? "true" : "false"}});
+    dispatcher_ = api_->allocateDispatcher("test_thread");
+
+    auto option = std::make_shared<NiceMock<MockSocketOption>>();
+    EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    auto options = std::make_shared<Socket::Options>();
+    options->push_back(option);
+    auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+    if (skip_connect) {
+      EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+    } else {
+      EXPECT_CALL(*transport_socket, connect(_)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+    }
+
+    ClientConnectionPtr client_connection =
+        dispatcher_->createClientConnection(Network::Test::getCanonicalLoopbackAddress(GetParam()),
+                                            nullptr, std::move(transport_socket), options, nullptr);
+    StrictMock<MockConnectionCallbacks> callbacks;
+    client_connection->addConnectionCallbacks(callbacks);
+    client_connection->connect();
+    if (skip_connect) {
+      // Callers such as the TCP health checker read the local address before the close.
+      const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+      ASSERT_NE(nullptr, local_address);
+      ASSERT_NE(nullptr, local_address->ip());
+      EXPECT_EQ(GetParam(), local_address->ip()->version());
+      EXPECT_EQ(0, local_address->ip()->port());
+      EXPECT_EQ("failed to apply pre-bind socket options",
+                client_connection->transportFailureReason());
+    }
+    EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+}
+
+// A client connection whose bind failed closes without connecting, and still has a local address.
+TEST_P(ConnectionImplTest, BindFailureSkipsConnect) {
+  // Bind to an address of the other family, which fails.
+  const Address::InstanceConstSharedPtr source_address =
+      GetParam() == Network::Address::IpVersion::v6
+          ? Address::InstanceConstSharedPtr{new Address::Ipv4Instance(
+                TestUtility::getIpv4Loopback(), 0, nullptr)}
+          : Address::InstanceConstSharedPtr{new Address::Ipv6Instance("::1", 0, nullptr)};
+  dispatcher_ = api_->allocateDispatcher("test_thread");
+  auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+
+  ClientConnectionPtr client_connection = dispatcher_->createClientConnection(
+      Network::Test::getCanonicalLoopbackAddress(GetParam()), source_address,
+      std::move(transport_socket), nullptr, nullptr);
+  StrictMock<MockConnectionCallbacks> callbacks;
+  client_connection->addConnectionCallbacks(callbacks);
+  client_connection->connect();
+  const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+  ASSERT_NE(nullptr, local_address);
+  ASSERT_NE(nullptr, local_address->ip());
+  EXPECT_EQ(GetParam(), local_address->ip()->version());
+  EXPECT_THAT(client_connection->transportFailureReason(), StartsWith("failed to bind to"));
+  EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
 // ReadOnCloseTest verifies that the read filter's onData function is invoked with available data
 // when the connection is closed.
 TEST_P(ConnectionImplTest, ReadOnCloseTest) {
