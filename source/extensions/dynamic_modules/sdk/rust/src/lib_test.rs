@@ -12218,20 +12218,16 @@ fn test_envoy_dynamic_module_on_transport_socket_hooks() {
     }
   }
   impl TransportSocket<EnvoyTransportSocketImpl> for TestSocket {
-    fn on_set_callbacks(&mut self, _envoy: &mut EnvoyTransportSocketImpl) {}
-    fn on_connected(&mut self, _envoy: &mut EnvoyTransportSocketImpl) {}
-    fn on_do_read(&mut self, _envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
+    fn on_set_callbacks(&self, _envoy: &mut EnvoyTransportSocketImpl) {}
+    fn on_connected(&self, _envoy: &mut EnvoyTransportSocketImpl) {}
+    fn on_do_read(&self, _envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
       IoResult::keep_open(0, true)
     }
-    fn on_do_write(
-      &mut self,
-      _envoy: &mut EnvoyTransportSocketImpl,
-      _end_stream: bool,
-    ) -> IoResult {
+    fn on_do_write(&self, _envoy: &mut EnvoyTransportSocketImpl, _end_stream: bool) -> IoResult {
       IoResult::close(0, false)
     }
     fn on_close(
-      &mut self,
+      &self,
       _envoy: &mut EnvoyTransportSocketImpl,
       _event: ConnectionEvent,
       _abort_reset: bool,
@@ -12246,7 +12242,7 @@ fn test_envoy_dynamic_module_on_transport_socket_hooks() {
     fn can_flush_close(&self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
       true
     }
-    fn start_secure_transport(&mut self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
+    fn start_secure_transport(&self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
       true
     }
   }
@@ -12340,6 +12336,126 @@ fn test_envoy_dynamic_module_on_transport_socket_hooks() {
   assert!(DROPPED.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+#[test]
+// Envoy calls `on_do_write` on a socket from inside its `on_connected` hook, which is what
+// `flush_write_buffer` makes it do for a socket that has bytes queued when the connection
+// completes, and `raise_event` can reach `on_close` the same way. Both trampolines then hold a
+// reference to the same module socket at once, so the hooks take a shared reference and the socket
+// keeps what they change in cells. The trait signature is what keeps this sound. Miri reports
+// undefined behavior for the same nesting on the original `&mut self` signature, and none here.
+fn test_transport_socket_hook_reentered_from_another_hook() {
+  thread_local! {
+    static SOCKET_PTR: std::cell::Cell<abi::envoy_dynamic_module_type_transport_socket_module_ptr> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+
+  struct NestedConfig;
+  impl TransportSocketFactoryConfig<EnvoyTransportSocketImpl> for NestedConfig {
+    fn new_transport_socket(
+      &self,
+      _envoy: &mut EnvoyTransportSocketImpl,
+    ) -> Box<dyn TransportSocket<EnvoyTransportSocketImpl>> {
+      Box::new(NestedSocket {
+        state: std::cell::Cell::new(0),
+      })
+    }
+  }
+
+  // The hooks below pass a null Envoy pointer, so the socket must never call back into Envoy.
+  struct NestedSocket {
+    state: std::cell::Cell<u32>,
+  }
+  impl TransportSocket<EnvoyTransportSocketImpl> for NestedSocket {
+    fn on_set_callbacks(&self, _envoy: &mut EnvoyTransportSocketImpl) {}
+    fn on_connected(&self, _envoy: &mut EnvoyTransportSocketImpl) {
+      self.state.set(1);
+      // Envoy's re-entry, as `flush_write_buffer` triggers it.
+      let io = unsafe {
+        transport_socket::envoy_dynamic_module_on_transport_socket_do_write(
+          std::ptr::null_mut(),
+          SOCKET_PTR.with(std::cell::Cell::get),
+          false,
+        )
+      };
+      assert_eq!(IoResult::from(io), IoResult::keep_open(5, false));
+      // The nested hook's change is visible here.
+      assert_eq!(self.state.get(), 2);
+      // And the close that `raise_event` can reach.
+      unsafe {
+        transport_socket::envoy_dynamic_module_on_transport_socket_close(
+          std::ptr::null_mut(),
+          SOCKET_PTR.with(std::cell::Cell::get),
+          abi::envoy_dynamic_module_type_network_connection_event::LocalClose,
+          false,
+        )
+      };
+      assert_eq!(self.state.get(), 3);
+      self.state.set(4);
+    }
+    fn on_do_read(&self, _envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
+      IoResult::keep_open(0, false)
+    }
+    fn on_do_write(&self, _envoy: &mut EnvoyTransportSocketImpl, _end_stream: bool) -> IoResult {
+      assert_eq!(self.state.get(), 1);
+      self.state.set(2);
+      IoResult::keep_open(5, false)
+    }
+    fn on_close(
+      &self,
+      _envoy: &mut EnvoyTransportSocketImpl,
+      _event: ConnectionEvent,
+      _abort_reset: bool,
+    ) {
+      assert_eq!(self.state.get(), 2);
+      self.state.set(3);
+    }
+    fn get_protocol(&self, _envoy: &mut EnvoyTransportSocketImpl) -> String {
+      self.state.get().to_string()
+    }
+    fn get_failure_reason(&self, _envoy: &mut EnvoyTransportSocketImpl) -> String {
+      String::new()
+    }
+    fn can_flush_close(&self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
+      true
+    }
+    fn start_secure_transport(&self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
+      false
+    }
+  }
+
+  let config: Box<dyn TransportSocketFactoryConfig<EnvoyTransportSocketImpl>> =
+    Box::new(NestedConfig);
+  let config_ptr = wrap_into_c_void_ptr!(config);
+  let socket_ptr = unsafe {
+    transport_socket::envoy_dynamic_module_on_transport_socket_new(config_ptr, std::ptr::null_mut())
+  };
+  assert!(!socket_ptr.is_null());
+  SOCKET_PTR.with(|ptr| ptr.set(socket_ptr));
+
+  unsafe {
+    transport_socket::envoy_dynamic_module_on_transport_socket_on_connected(
+      std::ptr::null_mut(),
+      socket_ptr,
+    );
+    // The outer hook ran to the end after the nested one, so the socket holds the last write.
+    let mut protocol = abi::envoy_dynamic_module_type_module_buffer {
+      ptr: std::ptr::null_mut(),
+      length: 0,
+    };
+    transport_socket::envoy_dynamic_module_on_transport_socket_get_protocol(
+      std::ptr::null_mut(),
+      socket_ptr,
+      &mut protocol,
+    );
+    assert_eq!(
+      std::slice::from_raw_parts(protocol.ptr as *const u8, protocol.length),
+      b"4"
+    );
+    transport_socket::envoy_dynamic_module_on_transport_socket_destroy(socket_ptr);
+    transport_socket::envoy_dynamic_module_on_transport_socket_factory_config_destroy(config_ptr);
+  }
+}
+
 // =============================================================================
 // MockEnvoyTransportSocket Tests
 // =============================================================================
@@ -12348,9 +12464,9 @@ fn test_envoy_dynamic_module_on_transport_socket_hooks() {
 fn test_mock_envoy_transport_socket_do_read() {
   struct EchoTransportSocket;
   impl TransportSocket<transport_socket::MockEnvoyTransportSocket> for EchoTransportSocket {
-    fn on_set_callbacks(&mut self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) {}
-    fn on_connected(&mut self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) {}
-    fn on_do_read(&mut self, envoy: &mut transport_socket::MockEnvoyTransportSocket) -> IoResult {
+    fn on_set_callbacks(&self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) {}
+    fn on_connected(&self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) {}
+    fn on_do_read(&self, envoy: &mut transport_socket::MockEnvoyTransportSocket) -> IoResult {
       let mut buffer = [0u8; 8];
       let (status, n) = envoy.io_read(&mut buffer);
       assert_eq!(status, IoStatus::Success);
@@ -12358,14 +12474,14 @@ fn test_mock_envoy_transport_socket_do_read() {
       IoResult::keep_open(n, false)
     }
     fn on_do_write(
-      &mut self,
+      &self,
       _envoy: &mut transport_socket::MockEnvoyTransportSocket,
       _end_stream: bool,
     ) -> IoResult {
       IoResult::keep_open(0, false)
     }
     fn on_close(
-      &mut self,
+      &self,
       _envoy: &mut transport_socket::MockEnvoyTransportSocket,
       _event: ConnectionEvent,
       _abort_reset: bool,
@@ -12384,7 +12500,7 @@ fn test_mock_envoy_transport_socket_do_read() {
       true
     }
     fn start_secure_transport(
-      &mut self,
+      &self,
       _envoy: &mut transport_socket::MockEnvoyTransportSocket,
     ) -> bool {
       false
@@ -12402,7 +12518,7 @@ fn test_mock_envoy_transport_socket_do_read() {
     .times(1)
     .returning(|_| ());
 
-  let mut socket = EchoTransportSocket;
+  let socket = EchoTransportSocket;
   assert_eq!(socket.on_do_read(&mut mock), IoResult::keep_open(5, false));
 }
 
@@ -12662,18 +12778,18 @@ fn test_mock_envoy_transport_socket_fd_and_write_rearm() {
   // on connect and, when it defers buffered bytes for its own reasons, re-arms the writable
   // notification so the write is retried later.
   struct ProbeTransportSocket {
-    fd: Option<i32>,
+    fd: std::cell::Cell<Option<i32>>,
   }
   impl TransportSocket<transport_socket::MockEnvoyTransportSocket> for ProbeTransportSocket {
-    fn on_set_callbacks(&mut self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) {}
-    fn on_connected(&mut self, envoy: &mut transport_socket::MockEnvoyTransportSocket) {
-      self.fd = envoy.get_fd();
+    fn on_set_callbacks(&self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) {}
+    fn on_connected(&self, envoy: &mut transport_socket::MockEnvoyTransportSocket) {
+      self.fd.set(envoy.get_fd());
     }
-    fn on_do_read(&mut self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) -> IoResult {
+    fn on_do_read(&self, _envoy: &mut transport_socket::MockEnvoyTransportSocket) -> IoResult {
       IoResult::keep_open(0, false)
     }
     fn on_do_write(
-      &mut self,
+      &self,
       envoy: &mut transport_socket::MockEnvoyTransportSocket,
       _end_stream: bool,
     ) -> IoResult {
@@ -12685,7 +12801,7 @@ fn test_mock_envoy_transport_socket_fd_and_write_rearm() {
       IoResult::keep_open(0, false)
     }
     fn on_close(
-      &mut self,
+      &self,
       _envoy: &mut transport_socket::MockEnvoyTransportSocket,
       _event: ConnectionEvent,
       _abort_reset: bool,
@@ -12704,7 +12820,7 @@ fn test_mock_envoy_transport_socket_fd_and_write_rearm() {
       true
     }
     fn start_secure_transport(
-      &mut self,
+      &self,
       _envoy: &mut transport_socket::MockEnvoyTransportSocket,
     ) -> bool {
       false
@@ -12716,9 +12832,11 @@ fn test_mock_envoy_transport_socket_fd_and_write_rearm() {
   mock.expect_write_buffer_length().times(1).returning(|| 3);
   mock.expect_set_is_writable().times(1).returning(|| ());
 
-  let mut socket = ProbeTransportSocket { fd: None };
+  let socket = ProbeTransportSocket {
+    fd: std::cell::Cell::new(None),
+  };
   socket.on_connected(&mut mock);
-  assert_eq!(socket.fd, Some(7));
+  assert_eq!(socket.fd.get(), Some(7));
   assert_eq!(
     socket.on_do_write(&mut mock, false),
     IoResult::keep_open(0, false)
