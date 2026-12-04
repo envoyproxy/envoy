@@ -61,7 +61,7 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     permissions:
       contents: read
-      packages: read
+      packages: write
     steps:
     - uses: *ts-diskspace
     - name: Generate manifest configuration (dev)
@@ -70,8 +70,9 @@ jobs:
       uses: *ts-jq
       with:
         input-format: yaml
+        # Every image is also published to ghcr, after it is published to Docker Hub.
         filter: >-
-          {manifests: .}
+          {manifests: (. + map(.registry = "ghcr.io/envoyproxy"))}
         input: |
           - name: ${{ inputs.dockerhub-repo }}
             tag: dev
@@ -147,11 +148,11 @@ jobs:
         input-format: yaml
         filter: >-
           .version as $v
-          | {manifests:
-              [.manifests[]
-               | select(
-                   (.tag | test("contrib-distroless") | not)
-                   or ($v.major > 1 or ($v.major == 1 and $v.minor >= 37)))]}
+          | [.manifests[]
+             | select(
+                 (.tag | test("contrib-distroless") | not)
+                 or ($v.major > 1 or ($v.major == 1 and $v.minor >= 37)))]
+          | {manifests: (. + map(.registry = "ghcr.io/envoyproxy"))}
         input: |
           version:
             major: ${{ inputs.version-major }}
@@ -231,3 +232,5 @@ jobs:
         dry-run: ${{ ! inputs.trusted || (inputs.target-branch != 'main' && inputs.dev) }}
         dockerhub-username: ${{ inputs.trusted && inputs.dockerhub-username || '' }}
         dockerhub-password: ${{ inputs.trusted && secrets.dockerhub-write-token || '' }}
+        ghcr-username: ${{ inputs.trusted && github.actor || '' }}
+        ghcr-token: ${{ inputs.trusted && github.token || '' }}
