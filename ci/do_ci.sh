@@ -368,7 +368,7 @@ function bazel_envoy_api_go_build() {
         | tr '\n' ' ')"
     echo "${GO_PROTOS[@]}" | grep -q envoy_api || echo "No go proto targets found"
     bazel build "${BAZEL_BUILD_OPTIONS[@]}" \
-            --experimental_proto_descriptor_sets_include_source_info \
+            --@protobuf//bazel/flags:experimental_proto_descriptor_sets_include_source_info=true \
             --remote_download_outputs=all \
             "${GO_PROTOS[@]}"
     rm -rf build_go
@@ -641,6 +641,7 @@ case $CI_TARGET in
             "${BAZEL_BUILD_OPTIONS[@]}"
             --test_arg=--gtest_filter="$ENVOY_DEFLAKE_TEST"
             --runs_per_test="${ENVOY_DEFLAKE_RUNS}"
+            --test_arg=--
             --test_arg="-l trace"
             --cache_test_results=no)
         if [[ -n "$ENVOY_DEFLAKE_JOBS" ]]; then
@@ -1087,9 +1088,9 @@ case $CI_TARGET in
         # Compress the debug sections of the released binaries (lld, with the link's cores): the
         # debug binaries, and the debug images built from them, are several times smaller, and
         # quicker to package, upload and push. Only the release links change (not the tests', above).
-        # With zlib, which the debug images' gdb (12, Ubuntu 22.04) reads; it reads zstd only from 13.
-        # TODO(phlax): zstd (smaller, and ~3x faster to compress) once the images are based on
-        # Ubuntu 24.04 (gdb 15), along with the `.dwp`s (distribution/BUILD); see #49222.
+        # With zlib.
+        # TODO(phlax): zstd (smaller, and ~3x faster to compress), which the debug images' gdb
+        # (15, Ubuntu 24.04) reads, along with the `.dwp`s (distribution/BUILD).
         BAZEL_RELEASE_OPTIONS+=("--linkopt=-Wl,--compress-debug-sections=zlib")
 
         RELEASE_IMAGES=(
@@ -1317,14 +1318,79 @@ case $CI_TARGET in
         docker run --rm distroless-contrib-testing
         ;;
 
+    verify-ubuntu)
+        # The entrypoint of the ubuntu images (`distribution/docker/docker-entrypoint.sh`): the user
+        # that it runs commands as, and that Envoy can start as it.
+        UBUNTU_TEST_TARGET="${UBUNTU_TEST_TARGET:-dev}"
+        UBUNTU_TEST_IMAGE="envoyproxy/envoy:${UBUNTU_TEST_TARGET}"
+        UBUNTU_TEST_FAILED=()
+
+        verify_ubuntu () {
+            # verify_ubuntu <expected output> <docker run args>...
+            # The container must both exit successfully and print the expected output.
+            local expected="$1" output status=0
+            shift
+            output="$(docker run --rm "$@" 2>&1)" || status="$?"
+            if [[ "$status" -eq 0 && "$output" == *"$expected"* ]]; then
+                echo "OK: docker run $*"
+            else
+                echo "FAIL: docker run $*" >&2
+                echo "  expected: ${expected}" >&2
+                echo "  exit status: ${status}" >&2
+                echo "  output: ${output}" >&2
+                UBUNTU_TEST_FAILED+=("$*")
+            fi
+        }
+
+        # The `envoy` user, by default.
+        verify_ubuntu "uid=101(envoy) gid=101(envoy) groups=101(envoy)" \
+                      "$UBUNTU_TEST_IMAGE" id
+        # With the ids of a host user (eg `-e ENVOY_UID=$(id -u)`): 1000 is the first uid of most
+        # hosts, and must not be that of another user of the image.
+        verify_ubuntu "uid=1000(envoy) gid=101(envoy) groups=101(envoy)" \
+                      -e ENVOY_UID=1000 "$UBUNTU_TEST_IMAGE" id
+        verify_ubuntu "uid=1000(envoy) gid=1000(envoy) groups=1000(envoy)" \
+                      -e ENVOY_UID=1000 -e ENVOY_GID=1000 "$UBUNTU_TEST_IMAGE" id
+        # As root.
+        verify_ubuntu "uid=0(root) gid=0(root) groups=0(root)" \
+                      -e ENVOY_UID=0 "$UBUNTU_TEST_IMAGE" id
+        # As the user of the container, which is not a user of the image.
+        verify_ubuntu "uid=1000 gid=1000 groups=1000" \
+                      --user 1000:1000 "$UBUNTU_TEST_IMAGE" id
+        # Envoy starts with the config of the image, as each of these.
+        for args in "" "-e ENVOY_UID=1000 -e ENVOY_GID=1000" "-e ENVOY_UID=0" "--user 1000:1000"; do
+            read -ra args <<< "$args"
+            verify_ubuntu "configuration '/etc/envoy/envoy.yaml' OK" \
+                          "${args[@]}" "$UBUNTU_TEST_IMAGE" --mode validate -c /etc/envoy/envoy.yaml
+        done
+
+        if [[ "${#UBUNTU_TEST_FAILED[@]}" -ne 0 ]]; then
+            echo "FAIL: ${#UBUNTU_TEST_FAILED[@]} checks of ${UBUNTU_TEST_IMAGE} failed" >&2
+            exit 1
+        fi
+        ;;
+
     verify_examples)
         pushd "$ENVOY_DOCS_PATH"
-        DEV_CONTAINER_ID=$(docker inspect --format='{{.Id}}' envoyproxy/envoy:dev)
+        # The examples are run with the images that were built here, which are loaded before this
+        # is run. The ids are given to the examples, so that a pass is only cached for these images.
+        # An image that Docker does not have is pulled when an example is built, and that is not
+        # the one that was built here.
+        EXAMPLE_IMAGES=()
+        for tag in dev distroless-dev contrib-dev contrib-distroless-dev; do
+            if image_id="$(docker inspect --format='{{.Id}}' "envoyproxy/envoy:${tag}" 2> /dev/null)"; then
+                EXAMPLE_IMAGES+=("$image_id")
+            else
+                echo "WARNING: envoyproxy/envoy:${tag} is not loaded, the published image will be used" >&2
+                EXAMPLE_IMAGES+=("$tag")
+            fi
+        done
+        EXAMPLE_IMAGE_IDS="$(IFS=,; echo "${EXAMPLE_IMAGES[*]}")"
         bazel test \
               --config=ci \
               --config=examples \
-              --action_env="DEV_CONTAINER_ID=${DEV_CONTAINER_ID}" \
-              --host_action_env="DEV_CONTAINER_ID=${DEV_CONTAINER_ID}" \
+              --@envoy-examples//:envoy-version=dev \
+              --@envoy-examples//:envoy-image-id="${EXAMPLE_IMAGE_IDS}" \
               @envoy-examples//:verify_examples
         popd
         ;;

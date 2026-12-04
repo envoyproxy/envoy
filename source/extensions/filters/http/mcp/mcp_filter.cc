@@ -27,6 +27,7 @@
 #include "source/extensions/filters/common/mcp/filter_state.h"
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -492,8 +493,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
   if (isValidMcpPostRequest(headers)) {
     is_json_post_request_ = true;
     ENVOY_LOG(debug, "valid MCP Post request");
-    if (use_new_spec_semantics_ ||
-        config_->attributeSource() != envoy::extensions::filters::http::mcp::v3::Mcp::BODY) {
+    if (use_new_spec_semantics_) {
       const auto method_headers = headers.get(kMcpMethod);
       if (!method_headers.empty()) {
         header_method_ = std::string(method_headers[0]->value().getStringView());
@@ -502,25 +502,18 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
       const auto name_headers = headers.get(kMcpName);
       if (!name_headers.empty()) {
         const absl::string_view name_value = name_headers[0]->value().getStringView();
-
-        if (use_new_spec_semantics_) {
-          const auto decoded_name = decodeMcpHeaderValue(name_value);
-          if (!decoded_name.has_value()) {
-            config_->stats().header_mismatch_.inc();
-            if (shouldRejectRequest()) {
-              sendHeaderMismatchReply("Invalid Base64-encoded Mcp-Name header");
-              return Http::FilterHeadersStatus::StopIteration;
-            }
-          } else {
-            header_name_ = *decoded_name;
+        const auto decoded_name = decodeMcpHeaderValue(name_value);
+        if (!decoded_name.has_value()) {
+          config_->stats().header_mismatch_.inc();
+          if (shouldRejectRequest()) {
+            sendHeaderMismatchReply("Invalid Base64-encoded Mcp-Name header");
+            return Http::FilterHeadersStatus::StopIteration;
           }
         } else {
-          header_name_ = std::string(name_value);
+          header_name_ = *decoded_name;
         }
       }
-    }
 
-    if (use_new_spec_semantics_) {
       if (header_method_.empty()) {
         config_->stats().header_mismatch_.inc();
         if (shouldRejectRequest()) {
@@ -575,7 +568,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
 }
 
 Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_stream) {
-  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_) {
+  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_ || parsing_complete_) {
     return Http::FilterDataStatus::Continue;
   }
 
@@ -583,9 +576,12 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
     parser_ = std::make_unique<JsonPathParser>(parserConfig());
   }
 
-  if (parsing_complete_) {
-    return Http::FilterDataStatus::Continue;
-  }
+  // The parser is only needed while the body is being parsed.
+  absl::Cleanup release_parser = [this] {
+    if (parsing_complete_ || !is_mcp_request_) {
+      parser_.reset();
+    }
+  };
 
   ENVOY_LOG(trace, "decodeData: buffer_size={}, already_parsed={}, end_stream={}", data.length(),
             bytes_parsed_, end_stream);
@@ -940,16 +936,12 @@ Http::FilterDataStatus McpFilter::completeParsing() {
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
-  if (config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS &&
-      hasCompleteHeaderAttributes() && !headerAttributesMatch()) {
-    config_->stats().header_mismatch_.inc();
-  }
-
   Protobuf::Struct metadata = parser_->metadata();
 
   std::string effective_method = parser_->getMethod();
 
-  if (config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS) {
+  if (use_new_spec_semantics_ &&
+      config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS) {
     if (!header_method_.empty()) {
       effective_method = header_method_;
       (*metadata.mutable_fields())["method"].set_string_value(header_method_);

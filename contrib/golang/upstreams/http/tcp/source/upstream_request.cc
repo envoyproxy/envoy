@@ -1,5 +1,6 @@
 #include "upstream_request.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
@@ -19,6 +20,7 @@
 #include "source/extensions/common/proxy_protocol/proxy_protocol_header.h"
 
 #include "processor_state.h"
+#include "upstream_connection_drainer.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -134,6 +136,64 @@ HttpTcpBridge::~HttpTcpBridge() {
   ASSERT(!decoding_state_.isProcessingInGo() && !encoding_state_.isProcessingInGo());
 
   dynamic_lib_->envoyGoHttpTcpBridgeOnDestroy(this);
+
+  closeUpstreamConnection();
+}
+
+// Only the plugin knows where its protocol's exchange ends, and it can end the response while the
+// upstream connection is still open, half-closed by the plugin or about to carry the rest of the
+// reply. So the connection never goes back to the pool for another request, and the bridge closes
+// it unless it has already closed.
+void HttpTcpBridge::closeUpstreamConnection() {
+  if (upstream_conn_data_ == nullptr) {
+    return;
+  }
+  Network::ClientConnection& upstream_connection = upstream_conn_data_->connection();
+  // A connection that already closed, such as the one whose close destroyed this bridge through the
+  // router's reset, reports Closed from inside its close event, so it is left alone.
+  const Network::Connection::State state = upstream_connection.state();
+  if (state == Network::Connection::State::Closed) {
+    return;
+  }
+  const bool data_unsent = unsent_upstream_bytes_ != nullptr && *unsent_upstream_bytes_ > 0;
+  ENVOY_CONN_LOG(debug, "golang http-tcp bridge closes the upstream connection, data unsent: {}",
+                 upstream_connection, data_unsent);
+  if (state == Network::Connection::State::Open && data_unsent) {
+    UpstreamConnectionDrainer::drain(std::move(upstream_conn_data_));
+    return;
+  }
+  // Releasing the connection before the close keeps the close from reaching this bridge or
+  // counting as a connection destroyed with an active request. The pool defers deleting a client it
+  // closes, so the reference outlives the release, and a draining pool closes the client itself.
+  upstream_conn_data_.reset();
+  if (upstream_connection.state() != Network::Connection::State::Closed) {
+    upstream_connection.close(Network::ConnectionCloseType::NoFlush, "golang_bridge_destroyed");
+  }
+}
+
+// The count charges every byte the socket takes to this bridge, which holds while the bridge is the
+// connection's only writer. A transport socket that writes bytes of its own, such as a PROXY
+// protocol header, or an upstream network filter that changes the byte count makes it read up to
+// that many bytes low, and the clamp keeps it from wrapping.
+void HttpTcpBridge::writeToUpstream(Buffer::Instance& data, bool end_stream) {
+  const uint64_t length = data.length();
+  if (length > 0) {
+    if (unsent_upstream_bytes_ == nullptr) {
+      unsent_upstream_bytes_ = std::make_shared<uint64_t>(0);
+      upstream_conn_data_->connection().addBytesSentCallback(
+          [unsent_upstream_bytes =
+               std::weak_ptr<uint64_t>(unsent_upstream_bytes_)](uint64_t bytes_sent) {
+            const std::shared_ptr<uint64_t> unsent = unsent_upstream_bytes.lock();
+            if (unsent == nullptr) {
+              return false;
+            }
+            *unsent -= std::min(*unsent, bytes_sent);
+            return true;
+          });
+    }
+    *unsent_upstream_bytes_ += length;
+  }
+  upstream_conn_data_->connection().write(data, end_stream);
 }
 
 void HttpTcpBridge::initResponse() {
@@ -179,7 +239,7 @@ Envoy::Http::Status HttpTcpBridge::encodeHeaders(const Envoy::Http::RequestHeade
   trySendProxyData(send_data_to_upstream, end_stream);
 
   if (send_data_to_upstream) {
-    upstream_conn_data_->connection().write(buffer, upstream_conn_self_half_close_);
+    writeToUpstream(buffer, upstream_conn_self_half_close_);
   }
 
   return Envoy::Http::okStatus();
@@ -217,7 +277,7 @@ void HttpTcpBridge::encodeData(Buffer::Instance& data, bool end_stream) {
 // TODO(duxin40): use golang to convert trailers to data buffer.
 void HttpTcpBridge::encodeTrailers(const Envoy::Http::RequestTrailerMap&) {
   Buffer::OwnedImpl data;
-  upstream_conn_data_->connection().write(data, true);
+  writeToUpstream(data, true);
 }
 
 void HttpTcpBridge::readDisable(bool disable) {
@@ -229,7 +289,8 @@ void HttpTcpBridge::readDisable(bool disable) {
 
 void HttpTcpBridge::resetStream() {
   upstream_request_ = nullptr;
-  upstream_conn_data_->connection().close(Network::ConnectionCloseType::NoFlush);
+  // A reset rather than a FIN tells the upstream that the part of the request it has is not whole.
+  upstream_conn_data_->connection().close(Network::ConnectionCloseType::AbortReset);
 }
 
 void HttpTcpBridge::onUpstreamData(Buffer::Instance& data, bool end_stream) {
@@ -305,7 +366,7 @@ void HttpTcpBridge::trySendProxyData(bool send_data_to_upstream, bool end_stream
     if (data.length() != 0 || end_stream) {
       bool self_half_close_connection =
           end_stream && !send_data_to_upstream ? upstream_conn_self_half_close_ : false;
-      upstream_conn_data_->connection().write(data, self_half_close_connection);
+      writeToUpstream(data, self_half_close_connection);
     }
   }
 }
@@ -337,7 +398,7 @@ void HttpTcpBridge::encodeDataGo(Buffer::Instance& data, bool end_stream) {
 
   if (encoding_state_.filterState() == FilterState::Done ||
       encoding_state_.filterState() == FilterState::WaitingData) {
-    upstream_conn_data_->connection().write(data, upstream_conn_self_half_close_);
+    writeToUpstream(data, upstream_conn_self_half_close_);
   }
 }
 

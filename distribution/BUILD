@@ -56,9 +56,9 @@ label_flag(
 )
 
 # The `.dwp`s with their debug sections compressed: llvm-dwp writes them uncompressed, several GB.
-# With zlib, which the debug images' gdb (12, Ubuntu 22.04) reads; it reads zstd only from gdb 13.
-# TODO(phlax): zstd (smaller, and ~3x faster to compress) once the images are based on Ubuntu 24.04
-# (gdb 15), along with the release links' `--compress-debug-sections` (ci/do_ci.sh); see #49222.
+# With zlib.
+# TODO(phlax): zstd (smaller, and ~3x faster to compress), which the debug images' gdb (15, Ubuntu
+# 24.04) reads, along with the release links' `--compress-debug-sections` (ci/do_ci.sh).
 # In 4 parts, joined locally: each part is cached as a smaller blob, which the remote cache serves
 # directly (blobs over ~700MB are often served from its fallback, slowly), and the parts download in
 # parallel.

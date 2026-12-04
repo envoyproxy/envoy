@@ -103,7 +103,7 @@ jobs:
   #       source ./ci/mac_ci_setup.sh
   #       bazel shutdown
   #     steps-post: |
-  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
   #         with:
   #           app: ${{ matrix.app }}
   #           args: ${{ matrix.args || '--config=mobile-ios' }}
@@ -148,7 +148,7 @@ jobs:
   #     source: |
   #       source ./ci/mac_ci_setup.sh
   #     steps-post: |
-  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@e0d2ffaac17df9f2cb36ff437b87d0d00d265335  # actions-v0.4.36
+  #       - uses: envoyproxy/toolshed/actions/envoy/ios/post@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
   #         with:
   #           app: ${{ matrix.app }}
   #           args: ${{ matrix.args || '--config=mobile-ios' }}
@@ -225,6 +225,51 @@ jobs:
           target: c-and-objc-tests
           timeout-minutes: 120
 
+  # TODO: validate the release with the SwiftPM example. This was the only job of the
+  # `Mobile/Release validation` workflow, which ran nothing since the job was disabled, and was
+  # removed. If it is wanted again it should be a job of this workflow (and a `needs` of `request`).
+  # validate-swiftpm-example:
+  #   permissions:
+  #     contents: read
+  #     packages: read
+  #   if: ${{ needs.load.outputs.request && fromJSON(needs.load.outputs.request).run.mobile-ios }}
+  #   needs: load
+  #   uses: ./.github/workflows/_run.yml
+  #   name: Build xframework
+  #   with:
+  #     args: >-
+  #       build
+  #       --config=mobile-remote-ci-macos-ios
+  #       //:ios_xcframework
+  #     command: bazel
+  #     container-command:
+  #     docker-ipv6: false
+  #     request: ${{ needs.load.outputs.request }}
+  #     # revert this to non-large once updated
+  #     runs-on: macos-15
+  #     source: |
+  #       source ./ci/mac_ci_setup.sh
+  #     # Ignore errors: Bad CRC when unzipping large files: https://bbs.archlinux.org/viewtopic.php?id=153011
+  #     steps-post: |
+  #       - run: |
+  #           unzip mobile/bazel-bin/library/swift/Envoy.xcframework.zip \
+  #                 -d mobile/examples/swift/swiftpm/Packages \
+  #               || :
+  #         shell: bash
+  #         name: Unzip xcframework
+  #       - run: |
+  #           xcodebuild -project mobile/examples/swift/swiftpm/EnvoySwiftPMExample.xcodeproj \
+  #                      -scheme EnvoySwiftPMExample \
+  #                      -destination platform="iOS Simulator,name=iPhone 16 Pro Max,OS=18.1" \
+  #                      -allowProvisioningUpdates
+  #         shell: bash
+  #         name: Build app
+  #       # TODO(jpsim): Run app and inspect logs to validate
+  #     target: validate-swiftpm-example
+  #     timeout-minutes: 120
+  #     trusted: ${{ needs.load.outputs.trusted && fromJSON(needs.load.outputs.trusted) || false }}
+  #     working-directory: mobile
+
   request:
     secrets:
       app-id: ${{ secrets.ENVOY_CI_APP_ID }}
@@ -247,6 +292,7 @@ jobs:
     - tests
     # - hello-world
     # - apps
+    # - validate-swiftpm-example
     uses: ./.github/workflows/_finish.yml
     with:
       needs: ${{ toJSON(needs) }}
