@@ -3591,6 +3591,44 @@ TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesFound) {
   EXPECT_EQ("v", absl::string_view(result.ptr, result.length));
 }
 
+// The buffer that get_filter_state_bytes returns stays valid and unchanged after the module sets
+// the same key again, which replaces the object that stored the first value and frees it.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesSurvivesSetOfTheSameKey) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string first(64, 'a');
+  std::string second(64, 'b');
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer first_buf = {first.data(), first.size()};
+  envoy_dynamic_module_type_module_buffer second_buf = {second.data(), second.size()};
+
+  ClusterLbFilterStateScratchGuard guard;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, first_buf));
+  envoy_dynamic_module_type_envoy_buffer view;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &view));
+  EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, second_buf));
+  // The first buffer still reads the first value, which an ASAN build checks for a freed read.
+  EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+
+  envoy_dynamic_module_type_envoy_buffer latest;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &latest));
+  EXPECT_EQ(second, absl::string_view(latest.ptr, latest.length));
+  // Each call stored its own copy, so the second read did not touch the first buffer, and the guard
+  // clears the copies when the callback returns.
+  EXPECT_NE(view.ptr, latest.ptr);
+  EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+  EXPECT_EQ(2U, clusterLbFilterStateScratchSizeForTest());
+}
+
 // Test get_filter_state_typed with nullptr context.
 TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNullContext) {
   std::string key = "k";
