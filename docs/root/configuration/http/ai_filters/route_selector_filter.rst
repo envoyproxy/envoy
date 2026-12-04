@@ -17,22 +17,6 @@ typed dynamic metadata record under :ref:`selected_route_metadata_namespace
 (default ``envoy.ai.selected_route``), which formatters can read directly via
 ``%CEL(metadata.typed_filter_metadata['envoy.ai.selected_route'].target_name)%``.
 
-Quota-aware skipping
---------------------
-
-When a downstream filter (such as a rate limit response consumer or
-:ref:`ext_proc <config_http_filters_ext_proc>`) writes an
-:ref:`envoy.data.ai.v3.RouteQuotaStatus
-<envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` typed dynamic metadata record
-under :ref:`quota_metadata_namespace
-<envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.quota_metadata_namespace>`
-(default ``envoy.ai.route_quota``) before routing, the route selector skips any
-candidate whose ``target_name`` appears in ``over_quota_targets``. The filter
-snapshots this quota decision on the first upstream attempt of each request and
-reuses that snapshot across retries. Writers should lower
-``x-envoy-max-retries`` to ``eligible_count - 1`` when skipping candidates so
-retries do not overshoot the eligible list.
-
 The filter always removes the client's ``authorization``, ``x-api-key`` and
 ``x-goog-api-key`` headers, whether or not the candidate has a credential. It
 then sends the candidate's credential, if it has one, in ``authorization``
@@ -43,6 +27,24 @@ is sent upstream unauthenticated.
 * This AI filter should be configured with the type URL
   ``type.googleapis.com/envoy.extensions.http.ai_filters.route_selector.v3.RouteSelector``.
 * :ref:`v3 API reference <envoy_v3_api_msg_extensions.http.ai_filters.route_selector.v3.RouteSelector>`
+
+Quota-aware skipping
+--------------------
+
+When a downstream filter (such as a rate limit consumer or
+:ref:`ext_proc <config_http_filters_ext_proc>`) writes an
+:ref:`envoy.data.ai.v3.RouteQuotaStatus
+<envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` typed dynamic metadata record
+under :ref:`quota_metadata_namespace
+<envoy_v3_api_field_extensions.http.ai_filters.route_selector.v3.RouteSelector.quota_metadata_namespace>`
+(default ``envoy.ai.route_quota``) before routing, the route selector skips any
+candidate whose ``target_name`` appears in ``over_quota_targets``. The filter
+snapshots this quota decision on the first upstream attempt of each request and
+reuses that snapshot across retries. Writers should lower
+``x-envoy-max-retries`` to ``eligible_count - 1`` when ``eligible_count > 0`` so
+retries do not overshoot the eligible list. If no candidates are eligible, a
+writer can either send a local ``429`` reply immediately or set
+``x-envoy-max-retries`` to ``0`` and let the route selector reject the request.
 
 Configuration
 -------------
