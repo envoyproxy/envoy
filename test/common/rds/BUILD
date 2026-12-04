@@ -21,6 +21,7 @@ envoy_cc_test(
     deps = [
         "//source/common/common:base64_lib",
         "//source/common/common:hash_lib",
+        "//source/common/config:worker_config_update_notifier_lib",
         "//source/common/init:manager_lib",
         "//source/common/protobuf:utility_lib",
         "//source/common/rds:rds_lib",
@@ -29,6 +30,7 @@ envoy_cc_test(
         "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/route/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/thrift_proxy/v3:pkg_cc_proto",

@@ -437,3 +437,26 @@ envoy_benchmark_test(
     name = "xds_resource_decoder_benchmark_test",
     benchmark_binary = "xds_resource_decoder_benchmark",
 )
+
+envoy_cc_test(
+    name = "worker_config_update_notifier_impl_test",
+    srcs = ["worker_config_update_notifier_impl_test.cc"],
+    deps = [
+        "//source/common/config:worker_config_update_notifier_lib",
+        "//source/common/singleton:manager_impl_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_test(
+    name = "worker_config_update_tracker_test",
+    srcs = ["worker_config_update_tracker_test.cc"],
+    deps = [
+        "//source/common/config:worker_config_update_notifier_lib",
+        "//source/common/config:worker_config_update_tracker_lib",
+        "//source/common/singleton:manager_impl_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+    ],
+)

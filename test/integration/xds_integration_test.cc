@@ -1,10 +1,13 @@
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
+#include "envoy/config/route/v3/route.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+#include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/service/runtime/v3/rtds.pb.h"
 #include "envoy/service/secret/v3/sds.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/protobuf/utility.h"
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/integration/filters/test_listener_filter.h"
@@ -61,6 +64,94 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, XdsIntegrationTest,
 
 TEST_P(XdsIntegrationTest, RouterRequestAndResponseWithBodyNoBuffer) {
   testRouterRequestAndResponseWithBody(1024, 512, false);
+}
+
+// Filesystem RDS updates with several workers. config_reload_worker_complete is incremented once
+// every worker has installed an update, which is later than config_reload. New streams on any
+// worker must be routed using the update from then on.
+class RdsWorkerUpdateIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
+                                       public HttpIntegrationTest {
+public:
+  RdsWorkerUpdateIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()),
+        rds_path_(TestEnvironment::temporaryPath("rds_worker_update.json")) {
+    concurrency_ = 4;
+    config_helper_.addConfigModifier(
+        [this](
+            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+                hcm) {
+          auto* rds = hcm.mutable_rds();
+          rds->set_route_config_name(RouteConfigName);
+          auto* config_source = rds->mutable_config_source();
+          config_source->set_resource_api_version(envoy::config::core::v3::ApiVersion::V3);
+          config_source->mutable_path_config_source()->set_path(rds_path_);
+        });
+  }
+
+  void initialize() override {
+    writeRoute("initial");
+    HttpIntegrationTest::initialize();
+  }
+
+  // Atomically replaces the RDS file with a route configuration that responds with the version in
+  // a header. Every version therefore has a different route configuration hash.
+  void writeRoute(absl::string_view version) {
+    envoy::config::route::v3::RouteConfiguration route_config;
+    route_config.set_name(RouteConfigName);
+    auto* virtual_host = route_config.add_virtual_hosts();
+    virtual_host->set_name("all");
+    virtual_host->add_domains("*");
+    auto* route = virtual_host->add_routes();
+    route->mutable_match()->set_prefix("/");
+    route->mutable_direct_response()->set_status(200);
+    auto* version_header = route->add_response_headers_to_add();
+    version_header->mutable_header()->set_key(VersionHeader);
+    version_header->mutable_header()->set_value(version);
+
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    std::ignore = response.add_resources()->PackFrom(route_config);
+    const std::string path = TestEnvironment::writeStringToFileForTest(
+        TestUtility::uniqueFilename("rds_worker_update"),
+        MessageUtil::getJsonStringFromMessageOrError(response));
+    TestEnvironment::renameFile(path, rds_path_);
+  }
+
+  // Sends a request on a new connection, which may land on any worker.
+  void expectRoute(absl::string_view version) {
+    auto client = makeHttpConnection(lookupPort("http"));
+    auto response = client->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    const auto values = response->headers().get(Http::LowerCaseString(VersionHeader));
+    ASSERT_EQ(1, values.size());
+    EXPECT_EQ(version, values[0]->value().getStringView());
+    client->close();
+  }
+
+  static constexpr absl::string_view RouteConfigName = "worker_routes";
+  static constexpr absl::string_view VersionHeader = "x-rds-version";
+  static constexpr absl::string_view StatPrefix = "http.config_test.rds.worker_routes.";
+  const std::string rds_path_;
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, RdsWorkerUpdateIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(RdsWorkerUpdateIntegrationTest, UpdatesAreRoutedOnceInstalledOnAllWorkers) {
+  initialize();
+  test_server_->waitForCounter(absl::StrCat(StatPrefix, "config_reload_worker_complete"), Eq(1));
+  expectRoute("initial");
+
+  for (uint64_t i = 1; i <= 10; ++i) {
+    const std::string version = absl::StrCat("v", i);
+    writeRoute(version);
+    test_server_->waitForCounter(absl::StrCat(StatPrefix, "config_reload_worker_complete"),
+                                 Eq(i + 1));
+    EXPECT_EQ(i + 1, test_server_->counter(absl::StrCat(StatPrefix, "config_reload"))->value());
+    expectRoute(version);
+  }
 }
 
 class XdsIntegrationTestTypedStruct : public XdsIntegrationTest {
