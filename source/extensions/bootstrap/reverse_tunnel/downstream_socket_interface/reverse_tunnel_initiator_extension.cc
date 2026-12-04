@@ -548,6 +548,12 @@ void ReverseTunnelInitiatorExtension::activeTunnels(
         if (!index.has_value()) {
           return;
         }
+        if (index.value() >= active_tunnels.size()) {
+          IS_ENVOY_BUG(fmt::format("reverse_tunnel: worker index {} out of range for "
+                                   "active_tunnels size {}",
+                                   index.value(), active_tunnels.size()));
+          return;
+        }
         local->activeTunnels(active_tunnels[index.value()]);
       },
       callback);

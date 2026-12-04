@@ -1386,6 +1386,107 @@ TEST_P(ReverseTunnelDrainIntegrationTest,
   verifyIdleTunnelReplacement(Server::DrainStrategy::Immediate, /*use_connection_events=*/false);
 }
 
+TEST_P(ReverseTunnelDrainIntegrationTest,
+       InPlaceUpdateDrainThenListenerStopReportsAndUnregistersTunnels) {
+  DISABLE_IF_ADMIN_DISABLED;
+  drain_strategy_ = Server::DrainStrategy::Immediate;
+  drain_time_ = std::chrono::seconds(9);
+  setDeterministicValue(1499);
+  addDrainingAwareReverseConnectionHcmListener(/*reverse_connection_count=*/2);
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* filter = bootstrap.mutable_static_resources()
+                       ->mutable_listeners(0)
+                       ->mutable_filter_chains(0)
+                       ->mutable_filters(0);
+    envoy::extensions::filters::network::reverse_tunnel::v3::DrainAwareHttpConnectionManager config;
+    ASSERT_TRUE(filter->typed_config().UnpackTo(&config));
+    config.set_enable_drain_with_goaway(true);
+    auto* hcm = config.mutable_hcm_config();
+    hcm->mutable_drain_timeout()->set_seconds(1);
+    hcm->mutable_route_config()
+        ->mutable_virtual_hosts(0)
+        ->mutable_routes(0)
+        ->mutable_direct_response()
+        ->mutable_body()
+        ->set_inline_string("in-place response");
+    ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(config));
+  });
+  initialize();
+
+  auto query_tunnels = [this]() {
+    BufferingStreamDecoderPtr response =
+        IntegrationUtil::makeSingleRequest(lookupPort("admin"), "GET", "/reverse_tunnel/tunnels",
+                                           "", Http::CodecType::HTTP1, GetParam());
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    return std::string(response->body());
+  };
+
+  FakeRawConnectionPtr first_tunnel;
+  FakeRawConnectionPtr second_tunnel;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(first_tunnel));
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(second_tunnel));
+  completeReverseTunnelHandshake(*first_tunnel);
+  completeReverseTunnelHandshake(*second_tunnel);
+  test_server_->waitForGauge("http.reverse_connection_hcm.downstream_cx_active", Eq(2));
+
+  // Trigger an in-place filter chain update so replacement tunnels are accepted on the updated
+  // listener while the original listener's drain group runs to completion.
+  const auto original_listener = config_helper_.bootstrap().static_resources().listeners(0);
+  ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+  updated_config.addConfigModifier([original_listener](
+                                       envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    *listener = original_listener;
+    auto* filter = listener->mutable_filter_chains(0)->mutable_filters(0);
+    envoy::extensions::filters::network::reverse_tunnel::v3::DrainAwareHttpConnectionManager config;
+    ASSERT_TRUE(filter->typed_config().UnpackTo(&config));
+    config.mutable_hcm_config()->set_stat_prefix("replacement_hcm");
+    ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(config));
+  });
+  updated_config.setLds("2");
+  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Eq(1));
+  test_server_->waitForWorkerThreads();
+
+  FakeRawConnectionPtr first_replacement;
+  FakeRawConnectionPtr second_replacement;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(first_replacement, std::chrono::seconds(1)));
+  ASSERT_TRUE(
+      fake_upstreams_[0]->waitForRawConnection(second_replacement, std::chrono::seconds(1)));
+  completeReverseTunnelHandshake(*first_replacement);
+  completeReverseTunnelHandshake(*second_replacement);
+  test_server_->waitForGauge("http.replacement_hcm.downstream_cx_active", Eq(2));
+  startHttp2Session(*first_replacement);
+  startHttp2Session(*second_replacement);
+
+  // Complete the in-place update's drain window so the old listener's drain group finishes.
+  timeSystem().advanceTimeWait(std::chrono::seconds(9));
+  ASSERT_TRUE(first_tunnel->waitForDisconnect());
+  ASSERT_TRUE(second_tunnel->waitForDisconnect());
+  test_server_->waitForWorkerThreads();
+  EXPECT_EQ("e2e-node:e2e-cluster:e2e-tenant: 2\n", query_tunnels());
+
+  // Stop the listener while the post-update tunnels remain open, detaching their parent handle.
+  BufferingStreamDecoderPtr drain_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "POST", "/drain_listeners", "", Http::CodecType::HTTP1, GetParam());
+  ASSERT_TRUE(drain_response->complete());
+  ASSERT_EQ("200", drain_response->headers().getStatusValue());
+  test_server_->waitForCounter("listener_manager.listener_stopped", Eq(1));
+  EXPECT_EQ(2, test_server_->gauge("http.replacement_hcm.downstream_cx_active")->value());
+
+  // Querying /reverse_tunnel/tunnels while the detached tunnels are open must still report them.
+  EXPECT_EQ("e2e-node:e2e-cluster:e2e-tenant: 2\n", query_tunnels());
+
+  // Closing a detached tunnel must unregister it from the worker registry without leaving a
+  // dangling pointer for subsequent /reverse_tunnel/tunnels queries.
+  ASSERT_TRUE(first_replacement->close());
+  test_server_->waitForGauge("http.replacement_hcm.downstream_cx_active", Eq(1));
+  EXPECT_EQ("e2e-node:e2e-cluster:e2e-tenant: 1\n", query_tunnels());
+
+  test_server_.reset();
+  ASSERT_TRUE(second_replacement->waitForDisconnect());
+}
+
 void ReverseTunnelDrainIntegrationTest::initializeIdleTunnelGrace() {
   drain_strategy_ = Server::DrainStrategy::Immediate;
   drain_time_ = std::chrono::seconds(9);

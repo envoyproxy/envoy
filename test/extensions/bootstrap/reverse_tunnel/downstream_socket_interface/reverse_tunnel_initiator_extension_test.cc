@@ -1170,6 +1170,105 @@ TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSurviveListenerResetFil
   EXPECT_TRUE(after_close.empty());
 }
 
+// Parent listener teardown detaches live child tunnels; activeTunnels must still report the
+// draining tunnel safely without dereferencing the null parent, and destroying the child must
+// unregister it from the worker registry so no dangling pointer remains.
+TEST_F(ReverseTunnelInitiatorExtensionTest,
+       ActiveTunnelsSurviveParentTeardownAndUnregisterOnChildClose) {
+  setupThreadLocalSlot();
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-a";
+  config.src_node_id = "node-a";
+  config.src_tenant_id = "tenant-a";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "a1");
+
+  // Destroy parent first (triggers detachParent() on live child).
+  parent.reset();
+  EXPECT_TRUE(tunnel->listenerStopped());
+
+  // Inspecting active tunnels while the detached child is alive must not dereference null parent.
+  absl::flat_hash_map<std::string, size_t> while_draining;
+  registry->activeTunnels(while_draining);
+  EXPECT_THAT(while_draining, UnorderedElementsAre(Pair("node-a:cluster-a:tenant-a", 1)));
+
+  // Closing and destroying the detached child must still unregister it from io_handles_.
+  tunnel.reset();
+  absl::flat_hash_map<std::string, size_t> after_close;
+  registry->activeTunnels(after_close);
+  EXPECT_TRUE(after_close.empty());
+}
+
+// Regression test isolating the destructor unregistration path after parent teardown.
+TEST_F(ReverseTunnelInitiatorExtensionTest,
+       ActiveTunnelsUnregistersChildAfterParentTeardownWithoutDanglingPointer) {
+  setupThreadLocalSlot();
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-b";
+  config.src_node_id = "node-b";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "b1");
+
+  parent.reset();
+  tunnel.reset();
+
+  absl::flat_hash_map<std::string, size_t> after_close;
+  registry->activeTunnels(after_close);
+  EXPECT_TRUE(after_close.empty());
+}
+
+// Dropping the worker-local registry while a tunnel is still alive must not leave a dangling
+// reference when the tunnel subsequently closes and is destroyed.
+TEST_F(ReverseTunnelInitiatorExtensionTest, TunnelDestructionIsSafeAfterLocalRegistryDestroyed) {
+  setupThreadLocalSlot();
+  const size_t slot_index = thread_local_.data_.size() - 1;
+  auto* registry = extension_->getLocalRegistry();
+  ASSERT_NE(registry, nullptr);
+
+  ReverseConnectionSocketConfig config;
+  config.src_cluster_id = "cluster-c";
+  config.src_node_id = "node-c";
+  auto parent = createTestIOHandle(config);
+  auto tunnel = createTunnelHandle(*parent, "c1");
+
+  absl::flat_hash_map<std::string, size_t> before_drop;
+  registry->activeTunnels(before_drop);
+  EXPECT_THAT(before_drop, UnorderedElementsAre(Pair("node-c:cluster-c:", 1)));
+
+  // Destroy the thread-local registry while the tunnel is still alive. The fixture keeps its own
+  // reference, so drop it too and check that nothing else keeps the registry alive.
+  std::weak_ptr<DownstreamSocketThreadLocal> registry_observer = thread_local_registry_;
+  thread_local_.data_[slot_index].reset();
+  thread_local_registry_.reset();
+  ASSERT_TRUE(registry_observer.expired());
+  EXPECT_EQ(extension_->getLocalRegistry(), nullptr);
+
+  // Closing and destroying the tunnel must safely observe the expired weak_ptr.
+  tunnel.reset();
+  parent.reset();
+}
+
+// Worker indices at or beyond active_tunnels.size() must trigger an ENVOY_BUG and be skipped.
+TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsOutOfRangeWorkerIndex) {
+  setupThreadLocalSlot();
+  const size_t slot_index = thread_local_.data_.size() - 1;
+
+  absl::InlinedVector<absl::flat_hash_map<std::string, size_t>, 3> active_tunnels(1);
+  auto callback = [] {};
+
+  NiceMock<Event::MockDispatcher> out_of_range{"worker_1"};
+  thread_local_.data_[slot_index] =
+      std::make_shared<DownstreamSocketThreadLocal>(out_of_range, *stats_scope_);
+  EXPECT_ENVOY_BUG(extension_->activeTunnels(callback, active_tunnels),
+                   "worker index 1 out of range for active_tunnels size 1");
+}
+
 TEST_F(ReverseTunnelInitiatorExtensionTest, ActiveTunnelsSkipsNonWorkerAndUninitializedSlots) {
   setupThreadLocalSlot();
   const size_t slot_index = thread_local_.data_.size() - 1;
