@@ -2150,11 +2150,11 @@ typed_config:
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
 
-  // Check the route match with RBAC policy works with multiple headers.
   Http::TestRequestHeaderMapImpl bypass_headers{
       {":method", "GET"}, {":path", "/resource"}, {":scheme", "http"}, {":authority", "h"}};
+  // Check the route match with RBAC policy works with multiple value header.
   bypass_headers.addCopy("x-api-tier", "admin");
-  bypass_headers.addCopy("x-api-tier", "x"); // ← decoy; remove to self-check.
+  bypass_headers.addCopy("x-api-tier", "x");
   auto resp = codec_client_->makeHeaderOnlyRequest(bypass_headers);
 
   ASSERT_TRUE(resp->waitForEndStream());
