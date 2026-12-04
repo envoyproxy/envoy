@@ -17,9 +17,10 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // [#protodoc-title: ProcessRateLimiter]
 // [#extension: envoy.access_loggers.extension_filters.process_ratelimit]
 
-// Filters for rate limiting the access log emission using global token buckets per process and shared across all listeners.
+// Filters for rate limiting the access log emission using token buckets.
 message ProcessRateLimitFilter {
-  // The dynamic config for the token bucket.
+  // The dynamic config for the token bucket. The token bucket is global per process and shared
+  // across all listeners.
   // Only one of ``dynamic_config`` or ``token_bucket`` can be set.
   DynamicTokenBucket dynamic_config = 1;
 
