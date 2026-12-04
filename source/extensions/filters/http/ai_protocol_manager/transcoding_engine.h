@@ -549,6 +549,10 @@ struct TranscodeContext {
   // The binding the client's request arrived in, when a filter named it. Request `ToIr` legs read
   // `request_path` under it, or else under the dialect's own and client bindings.
   LlmBindingConstSharedPtr request_binding{};
+  // That read, when the caller already has it (`AiRequest::bindingRead()`), so the leg applies it
+  // instead of matching `request_path` again; it points at nullopt when no binding matched. Null
+  // for the leg to read the path itself.
+  const std::optional<LlmBindingRead>* client_read{nullptr};
   // The binding request `FromIr` legs send the request in; null for the dialect's own, which also
   // fills the parts this one leaves empty.
   const LlmBinding* response_binding{nullptr};

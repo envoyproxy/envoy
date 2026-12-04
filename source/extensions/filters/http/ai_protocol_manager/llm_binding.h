@@ -82,23 +82,45 @@ struct LlmBindingRead {
   std::string model;
   // The path's other named variables, such as `{project}`. They never enter the body.
   absl::flat_hash_map<std::string, std::string> path_variables;
-  // The body fields the binding writes, as the client sent them.
+  // The body fields the binding writes, as the client sent them. Never `model` or `stream`, which
+  // are the request's own.
   absl::flat_hash_map<std::string, nlohmann::json> written_fields;
   // The headers the binding writes, as the client sent them.
   absl::flat_hash_map<std::string, std::string> written_headers;
+  // Whether `model` is the request's: the binding carries it in the path alone, or the body named
+  // none. False when the body's own `model` stands.
+  bool model_from_path{false};
+  // The streaming mode the path decided, where its spelling names one the body does not keep;
+  // nullopt when the body's own `stream` stands.
+  std::optional<bool> stream;
 };
 
 // Reads `path` into `body` under `binding`, with `api_binding` filling the parts it leaves empty,
 // or, when `binding` is null, under the first of `api_binding` and `client_bindings` that matches.
 // `{model}` and, where its spellings differ in the path, the `{unary|stream}` choice become the
 // body's `model` and `stream`, which the path overrides for a field the binding removes, and the
-// body fields the binding writes are taken out. The headers it writes are recorded from `header`
-// for the caller to take out (`LlmBindingRead::written_headers`). nullopt, and `body` untouched,
-// when no binding matches.
+// other body fields the binding writes are taken out. The headers it writes are recorded from
+// `header` for the caller to take out (`LlmBindingRead::written_headers`). nullopt, and `body`
+// untouched, when no binding matches.
 std::optional<LlmBindingRead>
 readClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
                absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
                nlohmann::json& body, const HeaderLookup& header);
+
+// What `readClientPath` would read, with `body` left as it is: for a filter that needs the
+// request's model or streaming mode but must not change what goes upstream, which only a
+// transcoder restores. Headers are not read.
+std::optional<LlmBindingRead>
+peekClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
+               absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
+               const nlohmann::json& body);
+
+// Finishes a read `peekClientPath` made under the same `binding` and `api_binding`, leaving
+// `body` and `read` as `readClientPath` would. The headers the binding writes are recorded from
+// `header` now rather than at the peek, since a filter in between may have edited them.
+void applyClientRead(LlmBindingRead& read, const LlmBindingConstSharedPtr& binding,
+                     const LlmBindingConstSharedPtr& api_binding, nlohmann::json& body,
+                     const HeaderLookup& header);
 
 // Renders the path for `body` under `binding`, with `api_binding` filling the parts it leaves
 // empty, and applies its mutations in order: body edits to `body`, header edits to `headers` for

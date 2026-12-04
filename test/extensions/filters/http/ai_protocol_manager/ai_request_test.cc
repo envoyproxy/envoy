@@ -1,5 +1,7 @@
+#include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "source/extensions/filters/http/ai_protocol_manager/ai_request.h"
 
@@ -70,6 +72,55 @@ TEST(AiRequestTest, ExternalRefsSurviveTheWrapper) {
   const absl::StatusOr<JsonWithExtBuf::ExternalRef> decoded = JsonWithExtBuf::externalRef(prompt);
   ASSERT_OK(decoded);
   EXPECT_EQ(*decoded, ref);
+}
+
+// However many filters ask, the path is read once.
+TEST(AiRequestTest, BindingReadRunsTheReaderOnce) {
+  int runs = 0;
+  JsonWithExtBuf index;
+  index.setJson(nlohmann::json{{"max_tokens", 8}});
+  AiRequest request(std::move(index), LLMProtocol::GeminiGenerateContent,
+                    [&runs](LLMProtocol protocol, const nlohmann::json& body) {
+                      ++runs;
+                      EXPECT_EQ(protocol, LLMProtocol::GeminiGenerateContent);
+                      EXPECT_EQ(body["max_tokens"], 8);
+                      LlmBindingRead read;
+                      read.model = "gemini-2.5-pro";
+                      return std::make_optional(std::move(read));
+                    });
+
+  const std::optional<LlmBindingRead>& first = request.bindingRead();
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->model, "gemini-2.5-pro");
+  EXPECT_EQ(&request.bindingRead(), &first);
+  EXPECT_EQ(runs, 1);
+}
+
+// Another protocol has other bindings, so its read is made afresh; a path that matched nothing is
+// saved like any other read.
+TEST(AiRequestTest, SetProtocolDropsTheSavedRead) {
+  std::vector<LLMProtocol> asked;
+  AiRequest request(JsonWithExtBuf(), LLMProtocol::Unspecified,
+                    [&asked](LLMProtocol protocol, const nlohmann::json&) {
+                      asked.push_back(protocol);
+                      return std::optional<LlmBindingRead>();
+                    });
+
+  EXPECT_FALSE(request.bindingRead().has_value());
+  request.setProtocol(LLMProtocol::Unspecified);
+  EXPECT_FALSE(request.bindingRead().has_value());
+  EXPECT_EQ(asked.size(), 1);
+
+  request.setProtocol(LLMProtocol::AnthropicMessages);
+  EXPECT_FALSE(request.bindingRead().has_value());
+  ASSERT_EQ(asked.size(), 2);
+  EXPECT_EQ(asked[1], LLMProtocol::AnthropicMessages);
+}
+
+// A request built without a reader, as most tests build one, reads nothing.
+TEST(AiRequestTest, BindingReadIsEmptyWithoutAReader) {
+  AiRequest request{JsonWithExtBuf()};
+  EXPECT_FALSE(request.bindingRead().has_value());
 }
 
 } // namespace
