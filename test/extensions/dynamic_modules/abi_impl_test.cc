@@ -1174,7 +1174,10 @@ WEAK_STUB(LbConfigHttpCallout,
 WEAK_STUB(LbConfigEnableTimer, envoy_dynamic_module_callback_lb_config_enable_timer(nullptr, 0))
 WEAK_STUB(LbConfigDisableTimer, envoy_dynamic_module_callback_lb_config_disable_timer(nullptr))
 WEAK_STUB(LbConfigScheduleOnServerInitialized,
-          envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(nullptr))
+          envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+              nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending))
+WEAK_STUB(LbConfigSignalInitComplete,
+          envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr))
 
 WEAK_STUB(MatcherGetHeadersSize,
           envoy_dynamic_module_callback_matcher_get_headers_size(
@@ -1187,6 +1190,10 @@ WEAK_STUB(MatcherGetHeaderValue,
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
               nullptr, 0, nullptr))
 WEAK_STUB(MatcherSetError, envoy_dynamic_module_callback_matcher_set_error(nullptr))
+
+WEAK_STUB(LocalAddressSelectorSetAddress,
+          envoy_dynamic_module_callback_local_address_selector_set_address(nullptr, {nullptr, 0},
+                                                                           0))
 WEAK_STUB(MatcherDataInputGetHeaderValue,
           envoy_dynamic_module_callback_matcher_data_input_get_header_value(
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},

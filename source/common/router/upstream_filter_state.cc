@@ -122,6 +122,7 @@ public:
                            : std::make_unique<StreamInfo::FilterState::Objects>();
   }
 
+  using StreamInfo::FilterState::setIndexedData;
   void setIndexedData(StreamInfo::FilterStateIndex index, std::shared_ptr<Object> data,
                       StreamInfo::FilterState::LifeSpan life_span,
                       StreamInfo::StreamSharingMayImpactPooling /*stream_sharing*/) override {

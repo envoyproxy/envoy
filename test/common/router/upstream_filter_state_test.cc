@@ -989,6 +989,7 @@ public:
   ObjectsPtr objectsSharedWithUpstreamConnection() const override {
     return inner_.objectsSharedWithUpstreamConnection();
   }
+  using FilterState::setIndexedData;
   void setIndexedData(FilterStateIndex index, std::shared_ptr<Object> data, LifeSpan life_span,
                       StreamInfo::StreamSharingMayImpactPooling stream_sharing) override {
     ++set_indexed_data_calls_;

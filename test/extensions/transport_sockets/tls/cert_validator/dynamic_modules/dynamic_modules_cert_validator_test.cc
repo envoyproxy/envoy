@@ -51,6 +51,34 @@ protected:
                                                std::move(module.value()));
   }
 
+  // Returns the verify mode that ContextImpl and ServerContextImpl leave on an SSL_CTX for the
+  // cert_validator_verify_mode module configured to ask for `module_mode`. ContextImpl reads the
+  // module's mode through initializeSslContexts before ServerContextImpl calls
+  // addClientValidationContext, so the helper runs them in that order.
+  int appliedVerifyMode(const std::string& module_mode, bool require_client_cert) {
+    auto config_or_error = createConfig("cert_validator_verify_mode", "test", module_mode);
+    if (!config_or_error.ok()) {
+      ADD_FAILURE() << config_or_error.status();
+      return -1;
+    }
+    DynamicModuleCertValidator validator(config_or_error.value(), stats_);
+    CSmartPtr<SSL_CTX, SSL_CTX_free> ssl_ctx(SSL_CTX_new(TLS_method()));
+    auto verify_mode = validator.initializeSslContexts({ssl_ctx.get()}, false, *store_.rootScope());
+    if (!verify_mode.ok()) {
+      ADD_FAILURE() << verify_mode.status();
+      return -1;
+    }
+    // ContextImpl installs the module's mode with its custom verify callback, unless the module
+    // asks for no verification.
+    if (*verify_mode != SSL_VERIFY_NONE) {
+      SSL_CTX_set_custom_verify(
+          ssl_ctx.get(), *verify_mode,
+          [](SSL*, uint8_t*)->enum ssl_verify_result_t { return ssl_verify_ok; });
+    }
+    EXPECT_OK(validator.addClientValidationContext(ssl_ctx.get(), require_client_cert));
+    return SSL_CTX_get_verify_mode(ssl_ctx.get());
+  }
+
   Api::ApiPtr api_;
   Stats::TestUtil::TestStore store_;
   SslStats stats_;
@@ -356,22 +384,37 @@ TEST_F(DynamicModuleCertValidatorTest, GetCaCertInformationReturnsEmpty) {
   EXPECT_TRUE(validator.getCaCertInformation().empty());
 }
 
-TEST_F(DynamicModuleCertValidatorTest, AddClientValidationContext) {
-  auto config_or_error = createConfig("cert_validator_no_op");
-  ASSERT_OK(config_or_error);
+// =============================================================================
+// addClientValidationContext tests.
+// =============================================================================
 
-  DynamicModuleCertValidator validator(config_or_error.value(), stats_);
+// A module that asks for a mandatory client certificate keeps it when the listener leaves
+// require_client_certificate unset, since only a certificate the module sees can be validated.
+TEST_F(DynamicModuleCertValidatorTest, AddClientValidationContextKeepsMandatoryModuleMode) {
+  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, appliedVerifyMode("3", false));
+  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, appliedVerifyMode("3", true));
+}
 
-  CSmartPtr<SSL_CTX, SSL_CTX_free> ssl_ctx(SSL_CTX_new(TLS_method()));
-  // With require_client_cert = true.
-  EXPECT_OK(validator.addClientValidationContext(ssl_ctx.get(), true));
-  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-            SSL_CTX_get_verify_mode(ssl_ctx.get()));
+// A module that asks for an optional client certificate keeps it, and require_client_certificate
+// makes it mandatory.
+TEST_F(DynamicModuleCertValidatorTest, AddClientValidationContextKeepsOptionalModuleMode) {
+  EXPECT_EQ(SSL_VERIFY_PEER, appliedVerifyMode("1", false));
+  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, appliedVerifyMode("1", true));
+}
 
-  // With require_client_cert = false.
-  CSmartPtr<SSL_CTX, SSL_CTX_free> ssl_ctx2(SSL_CTX_new(TLS_method()));
-  EXPECT_OK(validator.addClientValidationContext(ssl_ctx2.get(), false));
-  EXPECT_EQ(SSL_VERIFY_PEER, SSL_CTX_get_verify_mode(ssl_ctx2.get()));
+// A module that asks for no verification gets no client certificate request, rather than the
+// SSL_VERIFY_PEER request the validator used to add. With require_client_certificate set, Envoy
+// still demands a certificate.
+TEST_F(DynamicModuleCertValidatorTest, AddClientValidationContextModuleModeNone) {
+  EXPECT_EQ(SSL_VERIFY_NONE, appliedVerifyMode("0", false));
+  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, appliedVerifyMode("0", true));
+}
+
+// BoringSSL ignores SSL_VERIFY_FAIL_IF_NO_PEER_CERT on a server that does not also ask for
+// SSL_VERIFY_PEER, so a module that returns only the first flag still gets a certificate request.
+TEST_F(DynamicModuleCertValidatorTest, AddClientValidationContextModuleModeFailIfNoPeerCertOnly) {
+  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, appliedVerifyMode("2", false));
+  EXPECT_EQ(SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, appliedVerifyMode("2", true));
 }
 
 // =============================================================================

@@ -16,7 +16,7 @@ absl::string_view FilterState::indexToName(FilterStateIndex index) {
     return "";
   }
   static constexpr std::array<absl::string_view, FilterStateIndexCount> names = {
-#define GENERATE_NAMES(enum_val, string_val) string_val,
+#define GENERATE_NAMES(enum_val, string_val, obj_type) string_val,
       FOR_EACH_FILTER_STATE_INDEX(GENERATE_NAMES)
 #undef GENERATE_NAMES
   };
@@ -70,9 +70,10 @@ void FilterStateImpl::maybeCreateParent(FilterStateSharedPtr ancestor) {
 void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Object> data,
                               FilterState::LifeSpan life_span,
                               StreamSharingMayImpactPooling stream_sharing) {
-  auto index = FilterState::nameToIndex(data_name);
+  const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
-    setIndexedData(index.value(), std::move(data), life_span, stream_sharing);
+    storeIndexedData(index.value(), std::move(data), /*is_canonical=*/false, life_span,
+                     stream_sharing);
     return;
   }
   if (life_span > life_span_) {
@@ -98,13 +99,12 @@ void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Objec
     return;
   }
 
-  StoredObject& stored = data_storage_[data_name];
-  stored.data_ = std::move(data);
-  stored.stream_sharing_ = stream_sharing;
+  // Replace all fields before destroying the previous object in case its destructor re-enters.
+  std::exchange(data_storage_[data_name], StoredObject{std::move(data), stream_sharing});
 }
 
 bool FilterStateImpl::hasDataWithName(absl::string_view data_name) const {
-  auto index = FilterState::nameToIndex(data_name);
+  const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
     return hasIndexedData(index.value());
   }
@@ -113,20 +113,20 @@ bool FilterStateImpl::hasDataWithName(absl::string_view data_name) const {
 
 const FilterState::Object*
 FilterStateImpl::getDataReadOnlyGeneric(absl::string_view data_name) const {
-  auto index = FilterState::nameToIndex(data_name);
+  const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
     return getIndexedDataReadOnlyGeneric(index.value());
   }
-  const auto it = data_storage_.find(data_name);
-
-  if (it == data_storage_.end()) {
-    if (parent_) {
-      return parent_->getDataReadOnlyGeneric(data_name);
+  if (!data_storage_.empty()) {
+    const auto it = data_storage_.find(data_name);
+    if (it != data_storage_.end()) {
+      return it->second.data_.get();
     }
-    return nullptr;
   }
-
-  return it->second.data_.get();
+  if (parent_) {
+    return parent_->getDataReadOnlyGeneric(data_name);
+  }
+  return nullptr;
 }
 
 FilterState::Object* FilterStateImpl::getDataMutableGeneric(absl::string_view data_name) {
@@ -135,20 +135,20 @@ FilterState::Object* FilterStateImpl::getDataMutableGeneric(absl::string_view da
 
 std::shared_ptr<FilterState::Object>
 FilterStateImpl::getDataSharedMutableGeneric(absl::string_view data_name) {
-  auto index = FilterState::nameToIndex(data_name);
+  const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
     return getIndexedDataSharedMutableGeneric(index.value());
   }
-  const auto it = data_storage_.find(data_name);
-
-  if (it == data_storage_.end()) {
-    if (parent_) {
-      return parent_->getDataSharedMutableGeneric(data_name);
+  if (!data_storage_.empty()) {
+    const auto it = data_storage_.find(data_name);
+    if (it != data_storage_.end()) {
+      return it->second.data_;
     }
-    return nullptr;
   }
-
-  return it->second.data_;
+  if (parent_) {
+    return parent_->getDataSharedMutableGeneric(data_name);
+  }
+  return nullptr;
 }
 
 bool FilterStateImpl::hasDataAtOrAboveLifeSpan(FilterState::LifeSpan life_span) const {
@@ -211,8 +211,12 @@ void FilterStateImpl::mergeInto(FilterState& target, FilterState::LifeSpan max_l
   if (indexed_count_ > 0) {
     for (size_t i = 0; i < FilterStateIndexCount; ++i) {
       if (const auto& obj = indexed_data_storage_[i]; obj != nullptr) {
-        target.setIndexedData(static_cast<FilterStateIndex>(i), obj->data_, life_span_,
-                              obj->stream_sharing_);
+        const auto index = static_cast<FilterStateIndex>(i);
+        if (obj->is_canonical_) {
+          target.setIndexedDataGeneric(index, obj->data_, life_span_, obj->stream_sharing_);
+        } else {
+          target.setIndexedData(index, obj->data_, life_span_, obj->stream_sharing_);
+        }
       }
     }
   }
@@ -253,6 +257,24 @@ void FilterStateImpl::setIndexedData(FilterStateIndex index, std::shared_ptr<Obj
   if (idx >= FilterStateIndexCount) {
     return;
   }
+  storeIndexedData(index, std::move(data), /*is_canonical=*/false, life_span, stream_sharing);
+}
+
+void FilterStateImpl::setIndexedDataGeneric(FilterStateIndex index, std::shared_ptr<Object> data,
+                                            FilterState::LifeSpan life_span,
+                                            StreamSharingMayImpactPooling stream_sharing) {
+  const size_t idx = static_cast<size_t>(index);
+  if (idx >= FilterStateIndexCount) {
+    return;
+  }
+  const bool is_canonical = data != nullptr;
+  storeIndexedData(index, std::move(data), is_canonical, life_span, stream_sharing);
+}
+
+void FilterStateImpl::storeIndexedData(FilterStateIndex index, std::shared_ptr<Object>&& data,
+                                       bool is_canonical, FilterState::LifeSpan life_span,
+                                       StreamSharingMayImpactPooling stream_sharing) {
+  const size_t idx = static_cast<size_t>(index);
   if (life_span > life_span_) {
     if (indexed_data_storage_[idx] != nullptr) {
       IS_ENVOY_BUG(fmt::format("FilterStateAccessViolation: FilterState::setIndexedData<T> "
@@ -262,7 +284,11 @@ void FilterStateImpl::setIndexedData(FilterStateIndex index, std::shared_ptr<Obj
       return;
     }
     maybeCreateParent(nullptr);
-    parent_->setIndexedData(index, std::move(data), life_span, stream_sharing);
+    if (is_canonical) {
+      parent_->setIndexedDataGeneric(index, std::move(data), life_span, stream_sharing);
+    } else {
+      parent_->setIndexedData(index, std::move(data), life_span, stream_sharing);
+    }
     return;
   }
   if (parent_ && parent_->hasIndexedData(index)) {
@@ -275,11 +301,14 @@ void FilterStateImpl::setIndexedData(FilterStateIndex index, std::shared_ptr<Obj
 
   if (indexed_data_storage_[idx] == nullptr) {
     ++indexed_count_;
+    indexed_data_storage_[idx] =
+        std::make_unique<StoredObject>(StoredObject{std::move(data), stream_sharing, is_canonical});
+    return;
   }
-  auto filter_object = std::make_unique<StoredObject>();
-  filter_object->data_ = std::move(data);
-  filter_object->stream_sharing_ = stream_sharing;
-  indexed_data_storage_[idx] = std::move(filter_object);
+  // Replace all fields before destroying the previous object so a re-entrant destructor cannot
+  // observe a stale is_canonical_ flag paired with the new data_ pointer.
+  std::exchange(*indexed_data_storage_[idx],
+                StoredObject{std::move(data), stream_sharing, is_canonical});
 }
 
 const FilterState::Object*
@@ -288,18 +317,27 @@ FilterStateImpl::getIndexedDataReadOnlyGeneric(FilterStateIndex index) const {
   if (idx >= FilterStateIndexCount) {
     return nullptr;
   }
-  const auto& obj = indexed_data_storage_[idx];
-  if (obj == nullptr) {
-    if (parent_) {
-      return parent_->getIndexedDataReadOnlyGeneric(index);
-    }
-    return nullptr;
+  if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
+    return obj->data_.get();
   }
-  return obj->data_.get();
+  if (parent_) {
+    return parent_->getIndexedDataReadOnlyGeneric(index);
+  }
+  return nullptr;
 }
 
 FilterState::Object* FilterStateImpl::getIndexedDataMutableGeneric(FilterStateIndex index) {
-  return getIndexedDataSharedMutableGeneric(index).get();
+  const size_t idx = static_cast<size_t>(index);
+  if (idx >= FilterStateIndexCount) {
+    return nullptr;
+  }
+  if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
+    return obj->data_.get();
+  }
+  if (parent_) {
+    return parent_->getIndexedDataMutableGeneric(index);
+  }
+  return nullptr;
 }
 
 std::shared_ptr<FilterState::Object>
@@ -308,14 +346,13 @@ FilterStateImpl::getIndexedDataSharedMutableGeneric(FilterStateIndex index) {
   if (idx >= FilterStateIndexCount) {
     return nullptr;
   }
-  const auto& obj = indexed_data_storage_[idx];
-  if (obj == nullptr) {
-    if (parent_) {
-      return parent_->getIndexedDataSharedMutableGeneric(index);
-    }
-    return nullptr;
+  if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
+    return obj->data_;
   }
-  return obj->data_;
+  if (parent_) {
+    return parent_->getIndexedDataSharedMutableGeneric(index);
+  }
+  return nullptr;
 }
 
 bool FilterStateImpl::hasIndexedData(FilterStateIndex index) const {
@@ -324,6 +361,42 @@ bool FilterStateImpl::hasIndexedData(FilterStateIndex index) const {
     return false;
   }
   return indexed_data_storage_[idx] != nullptr || (parent_ && parent_->hasIndexedData(index));
+}
+
+const FilterState::Object*
+FilterStateImpl::getIndexedDataReadOnlyCanonical(FilterStateIndex index, bool& is_canonical) const {
+  const size_t idx = static_cast<size_t>(index);
+  if (idx >= FilterStateIndexCount) {
+    is_canonical = false;
+    return nullptr;
+  }
+  if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
+    is_canonical = obj->is_canonical_;
+    return obj->data_.get();
+  }
+  if (parent_) {
+    return parent_->getIndexedDataReadOnlyCanonical(index, is_canonical);
+  }
+  is_canonical = false;
+  return nullptr;
+}
+
+FilterState::Object* FilterStateImpl::getIndexedDataMutableCanonical(FilterStateIndex index,
+                                                                     bool& is_canonical) {
+  const size_t idx = static_cast<size_t>(index);
+  if (idx >= FilterStateIndexCount) {
+    is_canonical = false;
+    return nullptr;
+  }
+  if (const auto& obj = indexed_data_storage_[idx]; obj != nullptr) {
+    is_canonical = obj->is_canonical_;
+    return obj->data_.get();
+  }
+  if (parent_) {
+    return parent_->getIndexedDataMutableCanonical(index, is_canonical);
+  }
+  is_canonical = false;
+  return nullptr;
 }
 
 } // namespace StreamInfo

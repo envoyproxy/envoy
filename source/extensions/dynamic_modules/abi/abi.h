@@ -1385,6 +1385,10 @@ envoy_dynamic_module_on_http_filter_response_trailers(
  * Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  * same filter is on the stack, because a hook that ends the stream completes it inline.
  *
+ * The stream is already complete, so Envoy drops every call the module makes from here on to send a
+ * response, reset the stream, recreate the stream, send an immediate go away, continue the filter
+ * chain or append to a buffered body.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
  * @param filter_module_ptr is the pointer to the in-module HTTP filter created by
@@ -1727,6 +1731,11 @@ void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_water
  * The return value controls what happens after all filters have been informed:
  * - Continue: Send the local reply as normal.
  * - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+ *
+ * A local reply is already in progress while this hook runs, so Envoy drops every call the module
+ * makes from inside it to send a response, reset the stream, recreate the stream, send an
+ * immediate go away, continue the filter chain or append to a buffered body. Return
+ * ContinueAndResetStream to reset the stream.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -6757,6 +6766,15 @@ bool envoy_dynamic_module_callback_listener_filter_restore_local_address(
 /**
  * envoy_dynamic_module_callback_listener_filter_continue_filter_chain is called by the module to
  * continue the filter chain after returning StopIteration.
+ *
+ * A continue from inside envoy_dynamic_module_on_listener_filter_on_accept or _on_data takes effect
+ * after that hook returns, and the other callbacks keep working until then, while the runtime
+ * guard envoy.reloadable_features.listener_filter_reentrant_continue_guard is on. A continue from
+ * inside _on_close has no effect. A continue with success from any other hook, such as
+ * envoy_dynamic_module_on_listener_filter_scheduled or
+ * envoy_dynamic_module_on_listener_filter_http_callout_done, takes effect at once and may hand the
+ * socket over to the new connection, so from then on the callbacks that read or change the socket,
+ * the stream info, the filter state or the dynamic metadata return their failure value.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleListenerFilter object.
  * @param success is true if the filter execution was successful, false if the connection should
@@ -13916,11 +13934,15 @@ void envoy_dynamic_module_on_lb_config_timer(
 /**
  * envoy_dynamic_module_on_lb_config_server_initialized is called at most once on the main thread,
  * and only if on_lb_config_new called
- * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized. At startup it runs when
- * the server's init manager starts, after every cluster's initial warm-up. For a configuration
- * built after that, it runs inline while Envoy builds the cluster, even if Envoy then rejects it,
- * so a callout to that cluster returns ClusterNotFound when the cluster is new, or reaches the
- * version it replaces, which can reset the callout when the update lands.
+ * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized.
+ *
+ * When configured directly as a cluster's own policy added after startup, this runs once the
+ * cluster's init manager starts (for EDS, after the first endpoint assignment or fetch timeout).
+ * In AsyncPending mode, cluster warming is held until signal_init_complete is called.
+ *
+ * Warming is never held for configurations built before the server's init manager starts
+ * (including initial CDS responses) or for nested policies (such as under subset), which run
+ * inline during configuration.
  *
  * Runs on the main thread concurrently with workers; shared config state must be synchronized.
  *
@@ -14562,7 +14584,9 @@ envoy_dynamic_module_callback_lb_config_record_histogram_value(
  *
  * A callout to a cluster using this load balancer can call choose_host synchronously on the
  * main thread before returning, so the module must not hold locks across this call that
- * choose_host takes. A callout to its own cluster returns CannotCreateRequest.
+ * choose_host takes. A callout to a new cluster's own name before it is active returns
+ * ClusterNotFound, and on an in-place update reaches the version it replaces, which can reset the
+ * callout when the update lands.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param callout_id_out is a pointer to a variable where the callout ID will be stored. It is set
@@ -14612,16 +14636,68 @@ void envoy_dynamic_module_callback_lb_config_disable_timer(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 /**
+ * envoy_dynamic_module_type_lb_config_init_mode specifies how the server-initialized hook
+ * participates in cluster warming.
+ */
+typedef enum envoy_dynamic_module_type_lb_config_init_mode {
+  /**
+   * Synchronous initialization inline with on_server_initialized. Dynamic clusters unblock warming
+   * as soon as the hook returns.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_Inline = 0,
+  /**
+   * Asynchronous initialization. Dynamic clusters hold cluster warming until the module calls
+   * envoy_dynamic_module_callback_lb_config_signal_init_complete. Envoy does not time out the wait.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_AsyncPending = 1,
+  /**
+   * Not an init mode. Pins the type to a stable 32 bit size and widens its value range, so that a
+   * mode a newer ABI defines can be held and rejected by an Envoy that does not know it without
+   * undefined behavior.
+   */
+  envoy_dynamic_module_type_lb_config_init_mode_Sentinel = 0x7FFFFFFF,
+} envoy_dynamic_module_type_lb_config_init_mode;
+
+/**
  * envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized is called by the module
  * from envoy_dynamic_module_on_lb_config_new to opt into
- * envoy_dynamic_module_on_lb_config_server_initialized. Must be called on the main thread. Off
- * the main thread a debug build aborts, and other builds return false.
+ * envoy_dynamic_module_on_lb_config_server_initialized. Must be called on the main thread; off the
+ * main thread a debug build aborts, and other builds return false.
+ *
+ * Only a cluster's own direct load balancing policy holds cluster warming. Configurations built
+ * before the server init manager starts never hold cluster warming, and nested policies (such as
+ * under subset) run inline without holding warming.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @param mode specifies whether dynamic cluster warming completes Inline or is AsyncPending.
  * @return true if the hook was scheduled, or false if called after config creation, off the main
- * thread in release builds, or when the module does not implement it.
+ * thread in release builds, for an unknown mode, or when the hook is not implemented.
  */
 bool envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_init_mode mode);
+
+/**
+ * envoy_dynamic_module_callback_lb_config_signal_init_complete is called by the module to signal
+ * that initial routing state is ready.
+ *
+ * For dynamic clusters in AsyncPending mode, this marks the cluster's init target ready in a posted
+ * event, unblocking cluster warming. Envoy never times the hold out, and under ADS it also pauses
+ * CDS; a module should bound the wait with its own timer and decide whether to signal or keep
+ * warming.
+ *
+ * Calling this before the hook runs returns true and records the signal for when it runs, even
+ * where warming is not held. Calling this on configurations built before the server init manager
+ * starts, or when mode is Inline, returns false.
+ *
+ * Must be called on the main thread; off the main thread a debug build aborts, and other builds
+ * return false.
+ *
+ * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
+ * @return true if an armed init target transitioned to ready or a pending signal was recorded, or
+ * false otherwise.
+ */
+bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr);
 
 // =============================================================================
@@ -15015,6 +15091,14 @@ envoy_dynamic_module_on_cert_validator_do_verify_cert_chain(
  *
  * The return value should be a combination of SSL_VERIFY_* flags (e.g. SSL_VERIFY_PEER,
  * SSL_VERIFY_FAIL_IF_NO_PEER_CERT). Returning 0 means SSL_VERIFY_NONE.
+ *
+ * On a downstream TLS context Envoy applies the returned mode, and the listener's
+ * require_client_certificate setting can only add SSL_VERIFY_PEER and
+ * SSL_VERIFY_FAIL_IF_NO_PEER_CERT to it, never remove a flag. A module that returns both flags
+ * rejects a client that sends no certificate whether or not require_client_certificate is set. A
+ * module that returns 0 gets no client certificate request, and with require_client_certificate set
+ * Envoy requires a certificate but does not call do_verify_cert_chain, so every client is rejected.
+ * A module that validates client certificates must therefore return at least SSL_VERIFY_PEER.
  *
  * @param config_module_ptr is the pointer to the in-module cert validator configuration.
  * @param handshaker_provides_certificates is true if the handshaker provides certificates itself.
@@ -18277,7 +18361,10 @@ bool envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_extracted_
 
 /**
  * envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count returns the number of
- * tags on the counter at the given index.
+ * tags on the counter at the given index. The tags include the fixed tags (e.g. from the
+ * ``--stats-tag`` CLI option), reported before the counter's own tags. A fixed tag is omitted when
+ * the counter has its own tag with the same raw (unsanitized) name. The same applies to the tags of
+ * the other metric types.
  *
  * @param snapshot_envoy_ptr is the opaque snapshot handle.
  * @param index is the index of the counter (0-based).
@@ -21652,6 +21739,151 @@ void envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_fail
  */
 void envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(
     envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr scheduler_module_ptr);
+
+// =============================================================================
+// ========================= Local Address Selector ============================
+// =============================================================================
+
+// =============================================================================
+// Local Address Selector Types
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_type_local_address_selector_config_envoy_ptr is a raw pointer to the
+ * DynamicModuleLocalAddressSelectorConfig class in Envoy. It is passed to the module when creating
+ * a new in-module selector configuration and stays valid until
+ * envoy_dynamic_module_on_local_address_selector_config_destroy returns for that configuration.
+ *
+ * This has 1:1 correspondence with
+ * envoy_dynamic_module_type_local_address_selector_config_module_ptr in the module.
+ *
+ * OWNERSHIP: Envoy owns the pointer.
+ */
+typedef void* envoy_dynamic_module_type_local_address_selector_config_envoy_ptr;
+
+/**
+ * envoy_dynamic_module_type_local_address_selector_config_module_ptr is a pointer to an in-module
+ * local address selector configuration created by
+ * envoy_dynamic_module_on_local_address_selector_config_new. Envoy creates one configuration per
+ * cluster, and every connection of that cluster shares it.
+ *
+ * OWNERSHIP: The module is responsible for managing the lifetime of the pointer. The pointer can be
+ * released when envoy_dynamic_module_on_local_address_selector_config_destroy is called for the
+ * same pointer.
+ */
+typedef const void* envoy_dynamic_module_type_local_address_selector_config_module_ptr;
+
+/**
+ * envoy_dynamic_module_type_local_address_selector_envoy_ptr is a raw pointer to the Envoy context
+ * of a single address selection. It is the target of
+ * envoy_dynamic_module_callback_local_address_selector_set_address.
+ *
+ * OWNERSHIP: Envoy owns the pointer.
+ *
+ * THREADING: This pointer is only valid for the duration of a single
+ * envoy_dynamic_module_on_local_address_selector_select call. The module must not store it, share
+ * it across threads, or use it after the hook returns.
+ */
+typedef void* envoy_dynamic_module_type_local_address_selector_envoy_ptr;
+
+// =============================================================================
+// Local Address Selector Event Hooks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_on_local_address_selector_config_new is called when Envoy creates the local
+ * address selector of a cluster. This is called on the main thread.
+ *
+ * @param config_envoy_ptr is the pointer to the DynamicModuleLocalAddressSelectorConfig object.
+ * @param name is the selector_name from the configuration.
+ * @param config is the selector_config from the configuration.
+ * @param cluster_name is the name of the cluster that the selector is created for. A selector set
+ *        in the bootstrap bind config is created for every cluster without its own bind config,
+ *        including the xDS clusters, each with its own name.
+ * @return a pointer to the in-module selector configuration. Returning nullptr rejects the
+ *         configuration, and with it the cluster.
+ */
+envoy_dynamic_module_type_local_address_selector_config_module_ptr
+envoy_dynamic_module_on_local_address_selector_config_new(
+    envoy_dynamic_module_type_local_address_selector_config_envoy_ptr config_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer name, envoy_dynamic_module_type_envoy_buffer config,
+    envoy_dynamic_module_type_envoy_buffer cluster_name);
+
+/**
+ * envoy_dynamic_module_on_local_address_selector_config_destroy is called when the selector
+ * configuration is destroyed. Envoy releases it with the last reference to the cluster, which can
+ * happen on any thread.
+ *
+ * @param config_module_ptr is the pointer to the in-module selector configuration.
+ */
+void envoy_dynamic_module_on_local_address_selector_config_destroy(
+    envoy_dynamic_module_type_local_address_selector_config_module_ptr config_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_local_address_selector_select is called before Envoy creates each
+ * upstream connection of the cluster, to pick its source address. Envoy calls it once per attempt,
+ * including each happy eyeballs attempt. It is called on worker threads and on the main thread, for
+ * example for health checks, so it can run concurrently for the same configuration. It runs on the
+ * thread's event loop, so the module must not block.
+ *
+ * Envoy only calls this hook for IP endpoints. A non-IP endpoint uses the default selection. The
+ * DynamicModuleLocalAddressSelector API docs list the connections that do not follow the result,
+ * such as those redirected to an HTTP/1.1 proxy.
+ *
+ * To use its own address, the module calls
+ * envoy_dynamic_module_callback_local_address_selector_set_address and returns true. Returning true
+ * without setting an address keeps the address that the default local address selector picks from
+ * the bind config.
+ *
+ * Returning false fails the connection. Envoy closes it without connecting, and the connection pool
+ * handles it as a local origin connect failure of the host. Envoy only skips the connect while the
+ * runtime guard envoy.reloadable_features.client_connection_skip_connect_after_local_error is on.
+ * With it off, Envoy still connects to the host from a source address the kernel picks before
+ * closing. The pool counts upstream_cx_connect_fail and fails every request waiting for a
+ * connection to the host. Outlier detection counts each of those requests against the host, as a
+ * 503 response, or as a local origin failure if the cluster's outlier detection sets
+ * split_external_local_origin_errors. Either way, failing one connection with several requests
+ * waiting can eject a healthy host. The TCP proxy is the exception: it does not report local
+ * connect failures to outlier detection. Active health checks of the host fail too.
+ *
+ * @param config_module_ptr is the pointer to the in-module selector configuration.
+ * @param selector_envoy_ptr is the pointer to the Envoy selection context. It is only valid during
+ *        this call.
+ * @param endpoint_address is the IP address of the upstream endpoint, without brackets for IPv6. A
+ *        scoped IPv6 address ends with ``%`` and its numeric scope ID, as in ``fe80::1%2``. The
+ *        buffer is owned by Envoy and is only valid during this call.
+ * @param endpoint_port is the port of the upstream endpoint.
+ * @return true to create the connection, false to fail it.
+ */
+bool envoy_dynamic_module_on_local_address_selector_select(
+    envoy_dynamic_module_type_local_address_selector_config_module_ptr config_module_ptr,
+    envoy_dynamic_module_type_local_address_selector_envoy_ptr selector_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer endpoint_address, uint32_t endpoint_port);
+
+// =============================================================================
+// Local Address Selector Callbacks
+// =============================================================================
+
+/**
+ * envoy_dynamic_module_callback_local_address_selector_set_address records the source address of
+ * the connection being selected. It takes effect when the select hook returns true. A later call
+ * replaces an earlier one.
+ *
+ * The address must have the same IP family as the endpoint. Otherwise binding the socket fails and
+ * Envoy fails the connection. When the port is 0, the kernel picks the port at connect time, as for
+ * a ``source_address`` with port 0. Envoy keeps the socket options of the bind config, so options
+ * such as freebind and keepalive still apply, and for TCP and HTTP/3 its network namespace.
+ *
+ * @param selector_envoy_ptr is the pointer to the Envoy selection context.
+ * @param address is the source IP address, without brackets for IPv6. A scoped IPv6 address ends
+ *        with ``%`` and its scope ID, as in ``fe80::1%2``. The buffer is owned by the module.
+ * @param port is the source port.
+ * @return true if the address was recorded, false if the address is not a valid IP address or the
+ *         port is above 65535.
+ */
+bool envoy_dynamic_module_callback_local_address_selector_set_address(
+    envoy_dynamic_module_type_local_address_selector_envoy_ptr selector_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer address, uint32_t port);
 
 #ifdef __cplusplus
 }

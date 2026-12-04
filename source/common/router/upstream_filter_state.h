@@ -85,6 +85,7 @@ public:
   StreamInfo::FilterState::ObjectsPtr objectsSharedWithUpstreamConnection() const override;
 
   // Note: stream_sharing is ignored on UpstreamFilterState (see setData() above).
+  using StreamInfo::FilterState::setIndexedData;
   void setIndexedData(
       StreamInfo::FilterStateIndex index, std::shared_ptr<Object> data,
       StreamInfo::FilterState::LifeSpan life_span = StreamInfo::FilterState::LifeSpan::FilterChain,

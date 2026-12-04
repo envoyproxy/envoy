@@ -77,7 +77,10 @@ impl TransportSocketFactoryConfig<EnvoyTransportSocketImpl> for SpliceFactoryCon
     &self,
     _envoy: &mut EnvoyTransportSocketImpl,
   ) -> Box<dyn TransportSocket<EnvoyTransportSocketImpl>> {
-    Box::new(SpliceTransportSocket::new(self.role, self.engine))
+    Box::new(SpliceHooks(RefCell::new(SpliceTransportSocket::new(
+      self.role,
+      self.engine,
+    ))))
   }
 }
 
@@ -482,13 +485,10 @@ impl Drop for SpliceTransportSocket {
   }
 }
 
-impl TransportSocket<EnvoyTransportSocketImpl> for SpliceTransportSocket {
+// The hooks of the splice socket, run on its state by `SpliceHooks`.
+impl SpliceTransportSocket {
   fn on_set_callbacks(&mut self, envoy: &mut EnvoyTransportSocketImpl) {
     self.register_upstream(envoy);
-  }
-
-  fn on_connected(&mut self, envoy: &mut EnvoyTransportSocketImpl) {
-    envoy.raise_event(ConnectionEvent::Connected);
   }
 
   fn on_do_read(&mut self, envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
@@ -604,6 +604,57 @@ impl TransportSocket<EnvoyTransportSocketImpl> for SpliceTransportSocket {
 
   fn start_secure_transport(&mut self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
     false
+  }
+}
+
+// The splice socket changes its state in every hook, so the trait's `&self` hooks borrow it for the
+// step. The calls that re-enter a hook are `flush_write_buffer`, `raise_event` and a close, and a
+// step makes none of them, so no step finds the state borrowed. `on_connected` raises the connected
+// event with no borrow held. The calls that a step does make are the I/O calls, `set_is_readable`,
+// `set_is_writable`, `start_splice` and `add_wire_bytes`. None of them calls a hook of this socket
+// before it returns, as read in the host code at the time of this change.
+struct SpliceHooks(RefCell<SpliceTransportSocket>);
+
+impl TransportSocket<EnvoyTransportSocketImpl> for SpliceHooks {
+  fn on_set_callbacks(&self, envoy: &mut EnvoyTransportSocketImpl) {
+    self.0.borrow_mut().on_set_callbacks(envoy)
+  }
+
+  fn on_connected(&self, envoy: &mut EnvoyTransportSocketImpl) {
+    envoy.raise_event(ConnectionEvent::Connected);
+  }
+
+  fn on_do_read(&self, envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
+    self.0.borrow_mut().on_do_read(envoy)
+  }
+
+  fn on_do_write(&self, envoy: &mut EnvoyTransportSocketImpl, end_stream: bool) -> IoResult {
+    self.0.borrow_mut().on_do_write(envoy, end_stream)
+  }
+
+  fn on_close(
+    &self,
+    envoy: &mut EnvoyTransportSocketImpl,
+    event: ConnectionEvent,
+    abort_reset: bool,
+  ) {
+    self.0.borrow_mut().on_close(envoy, event, abort_reset)
+  }
+
+  fn get_protocol(&self, envoy: &mut EnvoyTransportSocketImpl) -> String {
+    self.0.borrow().get_protocol(envoy)
+  }
+
+  fn get_failure_reason(&self, envoy: &mut EnvoyTransportSocketImpl) -> String {
+    self.0.borrow().get_failure_reason(envoy)
+  }
+
+  fn can_flush_close(&self, envoy: &mut EnvoyTransportSocketImpl) -> bool {
+    self.0.borrow().can_flush_close(envoy)
+  }
+
+  fn start_secure_transport(&self, envoy: &mut EnvoyTransportSocketImpl) -> bool {
+    self.0.borrow_mut().start_secure_transport(envoy)
   }
 }
 

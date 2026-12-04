@@ -37,6 +37,7 @@ public:
   // Returns nullptr if there is no corresponding path mapping (filter should be bypassed).
   std::shared_ptr<const ProtoFileServerConfig::PathMapping>
   pathMapping(absl::string_view path) const;
+  // `path` is the decoded request path without its query string.
   // Returns nullopt if the resulting path is not lexically normalized,
   // e.g. foo/./bar rather than foo/bar, or foo/../bar rather than bar.
   static std::optional<std::filesystem::path>
