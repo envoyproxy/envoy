@@ -1,7 +1,7 @@
 #pragma once
 
-// The JA4 fingerprinter moved to source/common/tls so that QUIC can use it as well. This alias
-// keeps the existing include path and name working.
+// JA4 fingerprinting moved to source/common/tls so that QUIC can use it as well. This alias keeps
+// the existing include path and name working.
 #include "source/common/tls/ja4_fingerprint.h"
 
 namespace Envoy {
