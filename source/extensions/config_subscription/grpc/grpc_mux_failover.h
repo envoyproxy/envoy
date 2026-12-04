@@ -77,6 +77,7 @@ public:
                       "experimental and may be modified in future Envoy versions!");
       // Only create the retry timer if failover is supported.
       complete_retry_timer_ = dispatcher.createTimer([this]() -> void { retryConnections(); });
+      failover_connect_timer_ = dispatcher.createTimer([this]() -> void { connectToFailover(); });
       failover_callbacks_ = std::make_unique<FailoverGrpcStreamCallbacks>(*this);
       GrpcStreamCreator& failover_stream_creator_ref = failover_stream_creator.value();
       failover_grpc_stream_ = std::move(failover_stream_creator_ref(failover_callbacks_.get()));
@@ -93,6 +94,7 @@ public:
     // is already established or in the process of being established.
     if (complete_retry_timer_) {
       complete_retry_timer_->disableTimer();
+      failover_connect_timer_->disableTimer();
     }
     // If already connected to one of the source, return.
     if (connection_state_ == ConnectionState::ConnectedToPrimary ||
@@ -205,6 +207,12 @@ public:
     primary_grpc_stream_->establishNewStream();
   }
 
+  // Connects to the failover, after the primary failed to establish a connection.
+  void connectToFailover() {
+    ASSERT(connection_state_ == ConnectionState::ConnectingToFailover);
+    failover_grpc_stream_->establishNewStream();
+  }
+
 private:
   friend class GrpcMuxFailoverTest;
 
@@ -248,7 +256,10 @@ private:
             parent_.grpc_mux_callbacks_.onEstablishmentFailure(parent_.previously_connected_to_ ==
                                                                ConnectedTo::Failover);
             parent_.connection_state_ = ConnectionState::ConnectingToFailover;
-            parent_.failover_grpc_stream_->establishNewStream();
+            // The failover stream is established from a timer, and not from this callback of
+            // the primary stream: the primary stream can be closed where a stream cannot be
+            // created, e.g. when its connection is closed as the server shuts down.
+            parent_.failover_connect_timer_->enableTimer(std::chrono::milliseconds(0));
             return;
           }
         }
@@ -408,6 +419,7 @@ private:
       primary_grpc_stream_->closeStream();
     } else if (connectingToOrConnectedToFailover()) {
       ENVOY_LOG_MISC(debug, "Intentionally closing the failover gRPC stream");
+      failover_connect_timer_->disableTimer();
       failover_grpc_stream_->closeStream();
     }
   }
@@ -428,6 +440,11 @@ private:
   // connect again after both primary and failover attempts failed. Only
   // initialized when failover is supported.
   Event::TimerPtr complete_retry_timer_{nullptr};
+
+  // A timer that is used to connect to the failover after the primary failed,
+  // so that it is not done from a callback of the primary stream. Only
+  // initialized when failover is supported.
+  Event::TimerPtr failover_connect_timer_{nullptr};
 
   enum class ConnectionState {
     None,

@@ -1627,7 +1627,7 @@ envoy_dynamic_module_type_network_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_network_filter_scheduler_new(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr) {
   auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
-  return new DynamicModuleNetworkFilterScheduler(filter->schedulerTarget());
+  return new DynamicModuleNetworkFilterScheduler(filter->ensureSchedulerTarget());
 }
 
 void envoy_dynamic_module_callback_network_filter_scheduler_delete(
