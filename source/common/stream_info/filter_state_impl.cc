@@ -101,6 +101,21 @@ void FilterStateImpl::setData(absl::string_view data_name, std::shared_ptr<Objec
   std::exchange(data_storage_[data_name], StoredObject{std::move(data), stream_sharing});
 }
 
+void FilterStateImpl::clearData(absl::string_view data_name, FilterState::LifeSpan life_span) {
+  auto index = FilterState::nameToIndex(data_name);
+  if (index.has_value()) {
+    clearIndexedData(index.value(), life_span);
+    return;
+  }
+  if (life_span > life_span_) {
+    if (parent_ != nullptr) {
+      parent_->clearData(data_name, life_span);
+    }
+    return;
+  }
+  data_storage_.erase(data_name);
+}
+
 bool FilterStateImpl::hasDataWithName(absl::string_view data_name) const {
   const auto index = FilterState::nameToIndex(data_name);
   if (index.has_value()) {
@@ -258,6 +273,24 @@ void FilterStateImpl::storeIndexedData(FilterStateIndex index, std::shared_ptr<O
   // observe a stale is_canonical_ flag paired with the new data_ pointer.
   std::exchange(*indexed_data_storage_[idx],
                 StoredObject{std::move(data), stream_sharing, is_canonical});
+}
+
+void FilterStateImpl::clearIndexedData(FilterStateIndex index, FilterState::LifeSpan life_span) {
+  const size_t idx = static_cast<size_t>(index);
+  if (idx >= FilterStateIndexCount) {
+    return;
+  }
+  if (life_span > life_span_) {
+    if (parent_ != nullptr) {
+      parent_->clearIndexedData(index, life_span);
+    }
+    return;
+  }
+  if (indexed_data_storage_[idx] != nullptr) {
+    // Decrement and clear slot before destroying the object in case its destructor re-enters.
+    --indexed_count_;
+    auto removed = std::move(indexed_data_storage_[idx]);
+  }
 }
 
 const FilterState::Object*
