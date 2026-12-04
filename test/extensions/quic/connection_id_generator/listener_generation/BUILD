@@ -6,8 +6,11 @@ load(
     "envoy_py_test",
     "envoy_select_enable_http3",
 )
+load("//source/extensions/quic/connection_id_generator/listener_generation:bpf_object.bzl", "bpf_object")
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
+    "envoy_extension_cc_benchmark_binary",
     "envoy_extension_cc_test",
 )
 
@@ -58,6 +61,30 @@ envoy_extension_cc_test(
     ]),
 )
 
+envoy_extension_cc_benchmark_binary(
+    name = "listener_generation_speed_test",
+    srcs = envoy_select_enable_http3(["listener_generation_speed_test.cc"]),
+    extension_names = ["envoy.quic.connection_id_generator.listener_generation"],
+    external_deps = ["ssl"],
+    rbe_pool = {"build": "linux_x64_small"},
+    tags = ["skip_on_windows"],
+    deps = envoy_select_enable_http3([
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/quic:envoy_deterministic_connection_id_generator_lib",
+        "//source/extensions/quic/connection_id_generator/listener_generation:listener_generation_lib",
+        "@benchmark",
+        "@quiche//:quic_core_crypto_random_lib",
+    ]),
+)
+
+envoy_extension_benchmark_test(
+    name = "listener_generation_speed_test_benchmark_test",
+    benchmark_binary = "listener_generation_speed_test",
+    extension_names = ["envoy.quic.connection_id_generator.listener_generation"],
+    tags = ["skip_on_windows"],
+)
+
 envoy_extension_cc_test(
     name = "route_bpf_test",
     srcs = envoy_select_enable_http3(["route_bpf_test.cc"]),
@@ -76,6 +103,65 @@ envoy_extension_cc_test(
         "//test/test_common:environment_lib",
         "//test/test_common:status_utility_lib",
     ]),
+)
+
+bpf_object(
+    name = "select_timing_bpf_obj",
+    src = "select_timing.bpf.c",
+    out = "select_timing.bpf.o",
+    tags = ["skip_on_windows"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["@libbpf//:bpf"],
+)
+
+genrule(
+    name = "select_timing_bpf_embed",
+    srcs = [":select_timing_bpf_obj"],
+    outs = ["select_timing_bpf_embedded.h"],
+    cmd = "$(location //source/extensions/quic/connection_id_generator/listener_generation:embed_bpf_object) $< $@",
+    tags = ["skip_on_windows"],
+    target_compatible_with = ["@platforms//os:linux"],
+    tools = ["//source/extensions/quic/connection_id_generator/listener_generation:embed_bpf_object"],
+)
+
+envoy_extension_cc_benchmark_binary(
+    name = "route_bpf_speed_test",
+    srcs = envoy_select_enable_http3([
+        "route_bpf_speed_test.cc",
+        "select_timing_bpf_embedded.h",
+        "//source/extensions/quic/connection_id_generator/listener_generation:route_bpf_embedded.h",
+    ]),
+    extension_names = ["envoy.quic.connection_id_generator.listener_generation"],
+    external_deps = ["ssl"],
+    rbe_pool = {"build": "linux_x64_small"},
+    tags = [
+        "no-sandbox",
+        "skip_on_windows",
+    ],
+    deps = envoy_select_enable_http3([
+        "//bazel/deps:libbpf",
+        "//envoy/common:exception_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/common:utility_lib",
+        "//source/common/quic:envoy_deterministic_connection_id_generator_lib",
+        "//source/extensions/quic/connection_id_generator/listener_generation:bpf_lib",
+        "//source/extensions/quic/connection_id_generator/listener_generation:listener_generation_lib",
+        "//test/mocks/network:network_mocks",
+        "//test/test_common:network_utility_lib",
+        "@abseil-cpp//absl/strings",
+        "@benchmark",
+    ]),
+)
+
+envoy_extension_benchmark_test(
+    name = "route_bpf_speed_test_benchmark_test",
+    benchmark_binary = "route_bpf_speed_test",
+    extension_names = ["envoy.quic.connection_id_generator.listener_generation"],
+    tags = [
+        "no-sandbox",
+        "skip_on_windows",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 envoy_cc_test_binary(
