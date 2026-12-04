@@ -28,7 +28,7 @@ class ListenerFcdsIntegrationTest : public Grpc::DeltaSotwIntegrationParamTest,
                                     public HttpIntegrationTest {
 public:
   ListenerFcdsIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP1, ipVersion()) {
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   ~ListenerFcdsIntegrationTest() override {
@@ -489,6 +489,17 @@ TEST_P(ListenerFcdsIntegrationTest, BasicFcdsInPlaceUpdate) {
   // Assert that the listener was NOT added or created again (meaning no reconstruction).
   // Total added must remain 1.
   EXPECT_EQ(1, test_server_->counter("listener_manager.listener_added")->value());
+
+  // Verify default tag extraction on FCDS filter chain HTTP listener stats.
+  auto downstream_rq_2xx =
+      test_server_->counter("filter_chain.dynamic_filter_chain_1.http.fcds_test.downstream_rq_2xx");
+  ASSERT_NE(downstream_rq_2xx, nullptr);
+  EXPECT_EQ("filter_chain.http.downstream_rq_xx", downstream_rq_2xx->tagExtractedName());
+  EXPECT_THAT(downstream_rq_2xx->tags(), testing::IsSupersetOf(Stats::TagVector{
+                                             {"envoy.filter_chain_name", "dynamic_filter_chain_1"},
+                                             {"envoy.http_conn_manager_prefix", "fcds_test"},
+                                             {"envoy.response_code_class", "2"},
+                                         }));
 }
 
 // A listener without an FCDS config source finds a filter chain that a local caller adds to the

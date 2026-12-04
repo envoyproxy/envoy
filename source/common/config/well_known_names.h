@@ -191,6 +191,8 @@ public:
   const std::string TLS_CERTIFICATE = "envoy.tls_certificate";
   // XDS resource name
   const std::string XDS_RESOURCE_NAME = "envoy.xds_resource_name";
+  // Filter chain name (used by FCDS)
+  const std::string FILTER_CHAIN_NAME = "envoy.filter_chain_name";
 
   // Mapping from the names above to their respective regex strings.
   const std::vector<std::pair<std::string, std::string>> name_regex_pairs_;

@@ -171,6 +171,9 @@ TagNameValues::TagNameValues() {
   // internal state of the regex which performs better.
   addRe2(HTTP_CONN_MANAGER_PREFIX, R"(^listener\..*?\.http\.((<TAG_VALUE>)\.))", ".http.");
 
+  // filter_chain.[<filter_chain_name>.]http.(<stat_prefix>.)*
+  addRe2(HTTP_CONN_MANAGER_PREFIX, R"(^filter_chain\..*?\.http\.((<TAG_VALUE>)\.))", ".http.");
+
   // Extract ext_authz stat_prefix field
   // cluster.[<cluster>.]ext_authz.[<ext_authz_prefix>.]*
   addTokenized(EXT_AUTHZ_PREFIX, "cluster.*.ext_authz.$.**");
@@ -281,6 +284,9 @@ TagNameValues::TagNameValues() {
 
   // sds.[<resource_name>.]**
   addRe2(XDS_RESOURCE_NAME, R"(^sds\.((<TAG_VALUE>)\.).+)");
+
+  // filter_chain.(<filter_chain_name>.)http.*
+  addRe2(FILTER_CHAIN_NAME, R"(^filter_chain\.((.+?)\.)http\.)", ".http.");
 }
 
 void TagNameValues::addRe2(const std::string& name, const std::string& regex,

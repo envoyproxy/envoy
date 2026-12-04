@@ -4,6 +4,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/config/utility.h"
+#include "source/common/config/well_known_names.h"
 #include "source/common/grpc/common.h"
 #include "source/common/protobuf/utility.h"
 
@@ -141,7 +142,9 @@ FcdsFilterChainFactoryContextImpl::FcdsFilterChainFactoryContextImpl(
     Server::Configuration::ServerFactoryContext& server_context,
     const FilterChainProto& filter_chain)
     : server_context_(server_context), scope_(server_context_.scope().createScope("")),
-      prefixed_scope_(server_context_.scope().createScope(
+      prefixed_scope_(server_context_.scope().createScopeWithTaggedName(
+          "filter_chain",
+          {Stats::TagStringView{Config::TagNames::get().FILTER_CHAIN_NAME, filter_chain.name()}},
           absl::StrCat("filter_chain.", filter_chain.name(), "."))),
       init_manager_(absl::StrCat("fcds_filter_chain ", filter_chain.name())),
       transport_socket_factory_context_(

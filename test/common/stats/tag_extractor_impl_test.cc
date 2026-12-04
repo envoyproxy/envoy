@@ -672,6 +672,27 @@ TEST(TagExtractorTest, GoogleGrpcClientPrefixTagExtractors) {
       "extension_config_discovery.http_filter.payments.grpc.grpc.control.streams_closed_0", {});
 }
 
+TEST(TagExtractorTest, FcdsTagExtractors) {
+  DefaultTagRegexTester tester;
+  const auto& names = Config::TagNames::get();
+
+  // FCDS filter chain HTTP listener stats with simple and dotted/xdstp names.
+  const Tag simple_chain{names.FILTER_CHAIN_NAME, "dynamic_filter_chain_1"};
+  const Tag dotted_chain{names.FILTER_CHAIN_NAME,
+                         "xdstp://authority/envoy.config.listener.v3.FilterChain/svc.ns"};
+  const Tag hcm_prefix{names.HTTP_CONN_MANAGER_PREFIX, "fcds_test"};
+  const Tag response_code_class{names.RESPONSE_CODE_CLASS, "2"};
+  const Tag response_code{names.RESPONSE_CODE, "200"};
+
+  tester.testRegex("filter_chain.dynamic_filter_chain_1.http.fcds_test.downstream_rq_2xx",
+                   "filter_chain.http.downstream_rq_xx",
+                   {simple_chain, hcm_prefix, response_code_class});
+  tester.testRegex(
+      "filter_chain.xdstp://authority/envoy.config.listener.v3.FilterChain/svc.ns.http.fcds_test."
+      "downstream_rq_200",
+      "filter_chain.http.downstream_rq", {dotted_chain, hcm_prefix, response_code});
+}
+
 TEST(TagExtractorTest, ExtractRegexPrefix) {
   TagExtractorPtr tag_extractor; // Keep tag_extractor in this scope to prolong prefix lifetime.
   auto extractRegexPrefix = [&tag_extractor](const std::string& regex) -> absl::string_view {
