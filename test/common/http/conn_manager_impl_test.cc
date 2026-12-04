@@ -2,6 +2,9 @@
 
 #include "envoy/network/proxy_protocol.h"
 
+#include "source/common/runtime/extensible_runtime.h"
+#include "source/common/singleton/threadsafe_singleton.h"
+
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/mocks/http/early_header_mutation.h"
 #include "test/test_common/logging.h"
@@ -270,6 +273,37 @@ TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponseWithEarlyHeade
   EXPECT_EQ(1U, listener_stats_.downstream_rq_2xx_.value());
   EXPECT_EQ(1U, stats_.named_.downstream_rq_completed_.value());
   EXPECT_EQ(1U, listener_stats_.downstream_rq_completed_.value());
+}
+
+// The extensible runtime provider is notified of the request headers before they are processed.
+TEST_F(HttpConnectionManagerImplTest, ExtensibleRuntimeProviderNotifiedOfRequestHeaders) {
+  auto provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+  ExtensibleRuntime::MockProvider* provider_ptr = provider.get();
+  ScopedInjectableLoader<ExtensibleRuntime::Provider> scoped_provider(std::move(provider));
+
+  setup();
+  setupFilterChain(1, 0);
+
+  const StreamInfo::StreamInfo* provider_stream_info = nullptr;
+  EXPECT_CALL(*provider_ptr, onRequestHeaders(_, _))
+      .WillOnce([&provider_stream_info](const RequestHeaderMap& headers,
+                                        StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ("host", headers.getHostValue());
+        // The connection manager has not added its own headers yet.
+        EXPECT_EQ(nullptr, headers.ForwardedFor());
+        provider_stream_info = &stream_info;
+      });
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true))
+      .WillOnce([&](RequestHeaderMap& headers, bool) -> FilterHeadersStatus {
+        EXPECT_NE(nullptr, headers.ForwardedFor());
+        EXPECT_EQ(provider_stream_info, &decoder_filters_[0]->callbacks_->streamInfo());
+        return FilterHeadersStatus::StopIteration;
+      });
+
+  startRequest(true);
+
+  // Clean up.
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
 }
 
 TEST_F(HttpConnectionManagerImplTest, 1xxResponse) {
