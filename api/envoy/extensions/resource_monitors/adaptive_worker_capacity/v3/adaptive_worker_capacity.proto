@@ -23,6 +23,11 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // real-time burst capacity via a dynamic token bucket, reporting ``0.0`` pressure when full burst
 // headroom is available and ``1.0`` when burst capacity is exhausted, while adapting its refill
 // rate to track ``target_worker_utilization``.
+//
+// This monitor only reports non-zero pressure to ``loadshed_points``; periodic overload
+// ``actions`` and the server-wide ``overload.<name>.pressure`` gauge always see ``0.0``. See
+// :ref:`the overload manager guide <config_overload_manager_adaptive_worker_capacity>` for
+// configuration details.
 message AdaptiveWorkerCapacityConfig {
   // Size of the token bucket as a duration. The maximum burst capacity is this duration
   // multiplied by the current refill rate, clamped to between one and ``1e12`` tokens.

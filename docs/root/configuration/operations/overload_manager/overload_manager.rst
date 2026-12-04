@@ -173,8 +173,8 @@ refill rate log-linearly based on the error relative to ``target_worker_utilizat
 under overload and scaling up when utilization drops below target and bucket utilization exceeds
 ``min_bucket_utilization_for_rate_increase``.
 
-Because capacity is tracked per worker via synchronous feedback and ``updateResourceUsage`` reports
-``0.0`` on the main thread, pair this monitor with ``loadshed_points`` rather than periodic
+Because capacity is tracked per worker via synchronous feedback and periodic main-thread refreshes
+always report ``0.0`` pressure, pair this monitor with ``loadshed_points`` rather than periodic
 overload ``actions`` (which will not trigger, and the server-wide ``overload.<name>.pressure``
 gauge stays ``0``).
 
