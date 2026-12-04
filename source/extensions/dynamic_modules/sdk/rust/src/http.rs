@@ -323,6 +323,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// The `envoy_filter` can be used to interact with the underlying Envoy filter object.
   ///
   /// This is called before this [`HttpFilter`] object is dropped and access logs are flushed.
+  ///
+  /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
+  /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
+  /// made from here on.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
@@ -439,6 +443,10 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// Returns the action to take after the local reply hook completes:
   /// - Continue: Send the local reply as normal.
   /// - ContinueAndResetStream: Reset the stream instead of sending the local reply.
+  ///
+  /// A local reply is already in progress, so Envoy drops a call to send a response, reset or
+  /// recreate the stream, send an immediate go away, continue the filter chain or append to a
+  /// buffered body made from here. Return `ContinueAndResetStream` to reset the stream.
   fn on_local_reply(
     &self,
     _envoy_filter: &mut EHF,
@@ -616,6 +624,9 @@ pub trait EnvoyHttpFilterConfig {
   /// Create a new implementation of the [`EnvoyHttpFilterConfigScheduler`] trait.
   ///
   /// This can be used to schedule an event to the main thread where the filter config is running.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_scheduler(&self) -> Box<dyn EnvoyHttpFilterConfigScheduler>;
 
   /// Perform an HTTP callout from the config context. The result will be delivered to
@@ -2003,7 +2014,9 @@ pub trait EnvoyHttpFilter {
   /// Returns None if no per-route configuration is present on this route. Otherwise,
   /// returns the most specific per-route configuration (i.e. the one most up along the config
   /// hierarchy) created by the filter.
-  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any>>;
+  ///
+  /// Envoy shares one per-route configuration across every worker thread, so it is `Send + Sync`.
+  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any + Send + Sync>>;
 
   /// This can be called to continue the decoding of the HTTP request when the processing is
   /// stopped.
@@ -2018,6 +2031,9 @@ pub trait EnvoyHttpFilter {
   fn continue_encoding(&mut self);
 
   /// Create a new implementation of the [`EnvoyHttpFilterScheduler`] trait.
+  ///
+  /// This must only be called on the worker thread that processes the request, i.e. from within
+  /// the HTTP filter callbacks. Only the returned scheduler can be used from any thread.
   ///
   /// ## Example Usage
   ///
@@ -4149,11 +4165,11 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
-  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any>> {
+  fn get_most_specific_route_config(&self) -> Option<std::sync::Arc<dyn Any + Send + Sync>> {
     unsafe {
       let filter_config_ptr =
         abi::envoy_dynamic_module_callback_get_most_specific_route_config(self.raw_ptr)
-          as *mut std::sync::Arc<dyn Any>;
+          as *mut StoredPerRouteConfig;
 
       filter_config_ptr.as_ref().cloned()
     }
@@ -5089,10 +5105,14 @@ ffi_export! {
   unsafe fn envoy_dynamic_module_on_http_filter_per_route_config_destroy(
     config_ptr: abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr,
   ) {
-    let ptr = config_ptr as *mut std::sync::Arc<dyn Any>;
+    let ptr = config_ptr as *mut StoredPerRouteConfig;
     std::mem::drop(Box::from_raw(ptr));
   }
 }
+
+/// What the module pointer of a per-route config holds, behind a `Box`. Envoy shares it across
+/// every worker, so it is `Send + Sync`.
+type StoredPerRouteConfig = std::sync::Arc<dyn Any + Send + Sync>;
 
 pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
   name: &str,
@@ -5100,7 +5120,7 @@ pub fn envoy_dynamic_module_on_http_filter_per_route_config_new_impl(
   new_fn: &NewHttpFilterPerRouteConfigFunction,
 ) -> abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr {
   if let Some(config) = new_fn(name, config) {
-    let arc: std::sync::Arc<dyn Any> = std::sync::Arc::from(config);
+    let arc: StoredPerRouteConfig = std::sync::Arc::from(config);
     let ptr = Box::into_raw(Box::new(arc));
     ptr as abi::envoy_dynamic_module_type_http_filter_per_route_config_module_ptr
   } else {

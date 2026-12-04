@@ -308,11 +308,12 @@ At end of stream the result is published under the metadata namespace
 :ref:`envoy.data.ai.v3.TokenUsage <envoy_v3_api_msg_data.ai.v3.TokenUsage>`
 message with full ``uint64`` precision and enum-typed status fields. No
 untyped ``Struct`` mirror is emitted, so consumers that read only untyped
-metadata (``%DYNAMIC_METADATA%`` access-log formatters, CEL expressions)
-do not see this record; consume it through :ref:`ext_proc
-<config_http_filters_ext_proc>` typed metadata forwarding
-(``metadata_options.forwarding_namespaces.typed``) or a filter reading typed
-dynamic metadata, sharing the proto definition for safe parsing.
+metadata (such as ``%DYNAMIC_METADATA%`` access-log formatters) do not see
+this record. Read it with a :ref:`CEL expression
+<config_http_filters_ai_protocol_manager_token_usage_cel>`, through
+:ref:`ext_proc <config_http_filters_ext_proc>` typed metadata forwarding
+(``metadata_options.forwarding_namespaces.typed``), or with a filter reading
+typed dynamic metadata, sharing the proto definition for safe parsing.
 
 ``llm_protocol`` names the wire API the response spoke, deliberately not a
 provider identity: shape detection cannot distinguish an OpenAI-compatible
@@ -369,6 +370,56 @@ Example configuration:
       "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
       response_handling:
         token_usage: {}
+
+.. _config_http_filters_ai_protocol_manager_token_usage_cel:
+
+Reading token usage with CEL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+CEL expressions see the record as ``metadata.typed_filter_metadata['envoy.ai.token_usage']``,
+unpacked into its ``TokenUsage`` fields (see :ref:`attributes
+<arch_overview_attributes>`). In an access log, ``%TYPED_CEL%`` keeps counts as
+JSON numbers:
+
+.. literalinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
+    :language: yaml
+    :lines: 14-26
+    :lineno-start: 14
+    :emphasize-lines: 6-13
+    :linenos:
+    :caption: :download:`ai-protocol-manager-token-usage-cel.yaml <_include/ai-protocol-manager-token-usage-cel.yaml>`
+
+For a response with 12 input and 30 output tokens and no cache details, this
+logs:
+
+.. code-block:: json
+
+  {
+    "model": "gpt-4o",
+    "input_tokens": 12,
+    "output_tokens": 30,
+    "cached_tokens": null,
+    "usage": {
+      "model": "gpt-4o",
+      "input_tokens": "12",
+      "output_tokens": "30",
+      "extraction_status": "COMPLETE"
+    }
+  }
+
+Fields are ``null`` when no record was published, for example when the
+provider supplied no usage. Keep in mind:
+
+* Count fields are ``google.protobuf.UInt64Value`` wrappers. An unset one
+  reads as ``0``, not ``null``, so guard optional counts such as the cache
+  and reasoning details with ``has()`` as ``cached_tokens`` does above.
+* ``extraction_status`` reads as an integer (``1`` is ``COMPLETE``, ``2``
+  ``PARTIAL``, ``3`` ``FAILED``); ``llm_protocol`` likewise.
+* Logging the whole record renders it as protobuf JSON: enum names, and
+  ``uint64`` counts as strings.
+* The record is written at end of stream, so it is visible to access logs but
+  not to CEL evaluated earlier in the request, such as on request or response
+  headers.
 
 Filter ordering
 ~~~~~~~~~~~~~~~

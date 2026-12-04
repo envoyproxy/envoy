@@ -12,6 +12,7 @@ envoy.distribution.verify>=0.1.1
 gitpython>=3.2.1
 icalendar>=7.3.0
 orjson>=3.13.0
+protobuf>=7.37.0rc3
 pygithub
 pyyaml
 slack_sdk
