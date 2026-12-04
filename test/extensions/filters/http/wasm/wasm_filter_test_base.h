@@ -68,7 +68,8 @@ public:
           filename == "cluster_metadata") {
         filename = "headers";
       } else if (filename == "metadata" || filename == "property" || filename == "sign" ||
-                 filename == "verify_signature" || filename == "sign_and_verify_signature") {
+                 filename == "verify_signature" || filename == "sign_and_verify_signature" ||
+                 filename == "encrypt_decrypt") {
         filename = "advanced";
       } else if (filename == "grpc_call_proto") {
         filename = "grpc_call";
