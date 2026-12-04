@@ -40,3 +40,9 @@ extern "C" PROXY_WASM_KEEPALIVE void envoy_on_stats_update(uint32_t context_id,
                                                            uint32_t data_size) {
   getEnvoyRootContext(context_id)->onStatsUpdate(data_size);
 }
+
+extern "C" PROXY_WASM_KEEPALIVE void envoy_on_redis_call_result(uint32_t context_id,
+                                                                 uint32_t call_id,
+                                                                 uint32_t data_size) {
+  getEnvoyContextBase(context_id)->onRedisCallResult(call_id, data_size);
+}
