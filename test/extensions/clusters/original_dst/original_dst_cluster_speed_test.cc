@@ -405,7 +405,7 @@ void bmW1RawHostCreateLeanStyle(::benchmark::State& state) {
 BENCHMARK(bmW1RawHostCreateLeanStyle);
 
 // ============================================================================
-// W2: Stale-Snapshot Duplicate Race (4 workers x 10 repeats x 100 dests)
+// W2: Stale-Snapshot Duplicate Race (4 workers x 10 repeats x 100 destinations)
 //
 // The main thread dispatcher is not run until every selection has been made, so no load balancer
 // ever sees a host that was added. The host counts are therefore the upper bound for the default
@@ -471,7 +471,7 @@ BENCHMARK_TEMPLATE(bmW2DuplicateRace, ImplKind::kLegacyUpstream)
 BENCHMARK_TEMPLATE(bmW2DuplicateRace, ImplKind::kWorkerLocalCache)->Unit(::benchmark::kMillisecond);
 
 // ============================================================================
-// W3: Single-Threaded Steady-State Hits + Pure Cache Lookup Microbenchmark
+// W3: Single-Threaded Steady-State Hits + Pure Cache Lookup Benchmark
 // ============================================================================
 template <ImplKind kKind, bool kZipf, bool kIpv6> void bmW3SteadyHit(::benchmark::State& state) {
   const size_t n =
@@ -683,7 +683,8 @@ REG_S1(kWorkerLocalCache, 4096);
 // ============================================================================
 // S2 & S3: Barrier-Synchronized Concurrent CPU & Memory Worker Scaling
 //          Across W in {1, 2, 4, 8, 16, 32, 64} OS Worker Threads.
-// Enforces: true_agg_mops * cpu_ns_per_op == 1000 * eff_cores (<= nproc * 1000)
+// Enforces: aggregate throughput (millions of ops/s) * CPU ns per op == 1000 * effective cores
+// (at most the number of CPUs * 1000).
 //
 // Every destination is selected before the threads start, so this measures only selections of
 // existing hosts. The threads do nothing else: the result is the cost of chooseHost() alone and
@@ -813,11 +814,11 @@ void bmExactWorkerScale(::benchmark::State& state) {
       ->UseManualTime()                                                                            \
       ->Unit(::benchmark::kMillisecond)
 
-// S2a: Realistic Zipf-2048 steady state across W = 1..64.
+// S2a: Realistic skewed (power-law) 2048-destination steady state across 1 to 64 workers.
 REG_SCALE(kLegacyUpstream, 2048, true);
 REG_SCALE(kWorkerLocalCache, 2048, true);
 
-// S2b: High-cardinality Zipf-4096 across W = 1..64.
+// S2b: High-cardinality skewed (power-law) 4096-destination across 1 to 64 workers.
 REG_SCALE(kWorkerLocalCache, 4096, true);
 
 // S3: Single Hot Destination (K=1) across W = 1..64.
