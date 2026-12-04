@@ -102,9 +102,6 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
   setParentContextIsRemote(context->isRemote());
   setTraceId(context->traceId());
   setParentId(context->spanId());
-
-  // Replace the span's tracestate with the incoming context's tracestate, if
-  // it's non-empty. This might clobber the sampler-selected tracestate.
   if (!context->tracestate().empty()) {
     setTracestate(context->tracestate());
   }
