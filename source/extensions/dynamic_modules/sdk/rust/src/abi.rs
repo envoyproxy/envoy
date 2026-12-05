@@ -6155,6 +6155,12 @@ unsafe extern "C" {
  downstream connection's transport socket is of startTLS type. At the moment it is the only
  transport socket type which can be programmatically converted from non-secure to secure mode.
 
+ Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ call can run the module's connection event and write buffer watermark hooks, and close the
+ connection before it returns. A false return leaves the connection in clear-text, possibly
+ with those bytes still queued, and is final when the connection was closed. See
+ Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @return true if the downstream transport was successfully converted to secure mode, false
  otherwise.*/
@@ -6171,6 +6177,12 @@ unsafe extern "C" {
  This is done when the upstream connection's transport socket is of startTLS type. At the moment
  it is the only transport socket type which can be programmatically converted from non-secure
  mode to secure mode.
+
+ Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ so this call can run connection callbacks, which may reach the module's hooks, and close the
+ upstream connection before it returns. A false return leaves the connection in clear-text,
+ possibly with those bytes still queued, and is final when the connection was closed. See
+ Network::Connection::startSecureTransport() for every case.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  @return true if the upstream transport was successfully converted to secure mode, false
