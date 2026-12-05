@@ -96,22 +96,25 @@ If not set, Envoy will derive the gRPC status from the HTTP status code.
 
 **Example: Using default behavior (gRPC status derived from HTTP status)**
 
-.. code-block:: yaml
-
-  deny_response_settings:
-    http_status:
-      code: 429
+.. yamlinclude:: _include/rate-limit-quota-filter-configuration.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=http]
+       typed_config.http_filters[name=envoy.filters.http.rate_limit_quota]
+       typed_config.bucket_matchers.on_no_match.action
+       typed_config.deny_response_settings
 
 **Example: Using explicit gRPC status**
 
-.. code-block:: yaml
-
-  deny_response_settings:
-    http_status:
-      code: 429
-    grpc_status:
-      code: 8  # RESOURCE_EXHAUSTED
-      message: "Quota exhausted"
+.. yamlinclude:: _include/rate-limit-quota-filter-grpc-status.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.rate_limit_quota]
+       typed_config.bucket_matchers.on_no_match.action
+       typed_config.deny_response_settings
 
 Matcher extensions
 ------------------

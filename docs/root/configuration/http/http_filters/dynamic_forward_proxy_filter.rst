@@ -120,21 +120,16 @@ Filter State Usage Example
 The filter state values can be set by other filters in the filter chain before the dynamic forward proxy
 filter processes the request. For example, using a Set Filter State HTTP filter:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.set_filter_state
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config
-      on_request_headers:
-      - object_key: "envoy.upstream.dynamic_host"
-        format_string:
-          text_format_source:
-            inline_string: "example.com"
-      - object_key: "envoy.upstream.dynamic_port"
-        format_string:
-          text_format_source:
-            inline_string: "443"
+.. yamlinclude:: _include/dynamic-forward-proxy-filter-state.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=envoy.filters.http.set_filter_state].typed_config.on_request_headers
+       [name=envoy.filters.http.dynamic_forward_proxy]
+          typed_config.allow_dynamic_host_from_filter_state
 
 Statistics
 ----------

@@ -123,27 +123,12 @@ Basic Default Chain
 
 Applies a header-mutation filter to every request by default:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.filter_chain
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
-      default_filter_chain:
-        filters:
-        - name: envoy.filters.http.buffer
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-            mutations:
-              request_mutations:
-              - append:
-                  header:
-                    key: x-default-tag
-                    value: "true"
-                  append_action: APPEND_IF_EXISTS_OR_ADD
-  - name: envoy.filters.http.router
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+.. yamlinclude:: _include/filter-chain-filter-default.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 Per-Route Filter Chain
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -152,45 +137,15 @@ The default chain adds ``x-default-tag`` to every request. The ``/upload/`` rout
 own ``x-upload-tag`` header. Both filters run because their names are distinct — the
 per-route chain extends the default rather than replacing it:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.filter_chain
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
-      default_filter_chain:
-        filters:
-        - name: envoy.filters.http.header_mutation
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-            mutations:
-              request_mutations:
-              - append:
-                  header:
-                    key: x-default-tag
-                    value: "true"
-                  append_action: APPEND_IF_EXISTS_OR_ADD
-
-  routes:
-  - match:
-      prefix: /upload/
-    route:
-      cluster: upload_cluster
-    typed_per_filter_config:
-      envoy.filters.http.filter_chain:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfigPerRoute
-        filter_chain:
-          filters:
-          - name: add-upload-tag                   # distinct name — does NOT override the default
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-              mutations:
-                request_mutations:
-                - append:
-                    header:
-                      key: x-upload-tag
-                      value: "true"
-                    append_action: APPEND_IF_EXISTS_OR_ADD
+.. yamlinclude:: _include/filter-chain-filter-per-route.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize:
+       http_filters
+       route_config.virtual_hosts[name=local_service].routes[0]
 
 Overriding a Default Filter
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -200,45 +155,15 @@ The default chain and the per-route chain both configure a filter named
 wins — only the per-route version of that filter runs on the ``/api/`` route. The default
 version is skipped entirely:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.filter_chain
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
-      default_filter_chain:
-        filters:
-        - name: envoy.filters.http.header_mutation
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-            mutations:
-              request_mutations:
-              - append:
-                  header:
-                    key: x-tag
-                    value: default
-                  append_action: APPEND_IF_EXISTS_OR_ADD
-
-  routes:
-  - match:
-      prefix: /api/
-    route:
-      cluster: api_cluster
-    typed_per_filter_config:
-      envoy.filters.http.filter_chain:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfigPerRoute
-        filter_chain:
-          filters:
-          - name: envoy.filters.http.header_mutation  # same name — overrides the default
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-              mutations:
-                request_mutations:
-                - append:
-                    header:
-                      key: x-tag
-                      value: api-specific
-                    append_action: APPEND_IF_EXISTS_OR_ADD
+.. yamlinclude:: _include/filter-chain-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize:
+       http_filters
+       route_config.virtual_hosts[name=local_service].routes[0]
 
 Hybrid Route Level and Global Filters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -248,61 +173,15 @@ runs first, the application's own filters run next, and the global header mutati
 runs last. The application team only fills in the ``filter_chain`` slot in the middle and cannot
 change the surrounding order:
 
-.. code-block:: yaml
-
-  http_filters:
-  # Global filter owned by the platform team. Always runs first.
-  - name: envoy.filters.http.rbac
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
-      rules:
-        action: ALLOW
-        policies:
-          all:
-            permissions:
-            - any: true
-            principals:
-            - any: true
-  # Extension point left for the application team. No default chain is configured here, so
-  # routes that do not set a per-route config simply pass through.
-  - name: envoy.filters.http.filter_chain
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
-  # Global filter owned by the platform team. Always runs after the route level chain.
-  - name: envoy.filters.http.header_mutation
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-      mutations:
-        request_mutations:
-        - append:
-            header:
-              key: x-global-tag
-              value: "true"
-            append_action: APPEND_IF_EXISTS_OR_ADD
-  - name: envoy.filters.http.router
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-
-  routes:
-  - match:
-      prefix: /api/
-    route:
-      cluster: api_cluster
-    typed_per_filter_config:
-      envoy.filters.http.filter_chain:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfigPerRoute
-        filter_chain:
-          filters:
-          - name: add-api-tag
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
-              mutations:
-                request_mutations:
-                - append:
-                    header:
-                      key: x-api-tag
-                      value: "true"
-                    append_action: APPEND_IF_EXISTS_OR_ADD
+.. yamlinclude:: _include/filter-chain-filter-hybrid.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize:
+       http_filters
+       route_config.virtual_hosts[name=local_service].routes[0]
 
 Requests to ``/api/`` are processed by ``rbac`` -> ``add-api-tag`` -> ``header_mutation`` ->
 ``router``.
@@ -311,22 +190,12 @@ If more than one extension point is needed, for example one before the RBAC filt
 it, add another ``filter_chain`` filter at that position in ``http_filters``. Give each instance a
 distinct ``name``, because ``typed_per_filter_config`` is keyed by the configured filter name:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: pre-auth-chain
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
-  - name: envoy.filters.http.rbac
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
-      # ...
-  - name: post-auth-chain
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
-  - name: envoy.filters.http.router
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+.. yamlinclude:: _include/filter-chain-filter-multiple.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 A route then targets each extension point independently by using ``pre-auth-chain`` or
 ``post-auth-chain`` as the ``typed_per_filter_config`` key.

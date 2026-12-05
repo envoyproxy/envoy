@@ -58,41 +58,12 @@ range. The upstream filter chain is configured **on the cluster**, under
 ``http_filters`` (the same ``HttpProtocolOptions`` entry that carries the upstream protocol config),
 and ends with the ``upstream_codec`` terminal filter:
 
-.. code-block:: yaml
-
-  clusters:
-  - name: egress_cluster
-    connect_timeout: 5s
-    type: STRICT_DNS
-    load_assignment: {} # ... cluster endpoints ...
-    typed_extension_protocol_options:
-      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-        # Upstream protocol selection (required by HttpProtocolOptions).
-        explicit_http_config:
-          http_protocol_options: {}
-        # Upstream HTTP filter chain. Must end with envoy.filters.http.upstream_codec.
-        http_filters:
-        - name: envoy.filters.http.upstream_rbac
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
-            rules:
-              action: DENY
-              policies:
-                "deny-private-ips":
-                  permissions:
-                  - matcher:
-                      name: envoy.rbac.matchers.upstream_ip_port
-                      typed_config:
-                        "@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher
-                        upstream_ip:
-                          address_prefix: 10.0.0.0
-                          prefix_len: 8
-                  principals:
-                  - any: true
-        - name: envoy.filters.http.upstream_codec
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
+.. yamlinclude:: _include/upstream-rbac-filter.yaml
+    :path: static_resources.clusters[name=egress_cluster]
+    :emphasize:
+       typed_extension_protocol_options
+          "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+          http_filters
 
 Statistics
 ----------

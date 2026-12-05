@@ -16,12 +16,8 @@ Example
 
 A sample filter configuration could be:
 
-.. code-block:: yaml
-
-  listener_filters:
-    - name: "envoy.filters.listener.http_inspector"
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector
+.. yamlinclude:: _include/http-inspector.yaml
+    :path: static_resources.listeners[name=listener_0].listener_filters
 
 Statistics
 ----------

@@ -60,16 +60,13 @@ to do this without requiring an additional header mutation filter.
 
 For example, if your secret file contains just the token ``xyz123`` and you configure:
 
-.. code-block:: yaml
-
-    credential:
-      name: envoy.http.injected_credentials.generic
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
-        header: Authorization
-        header_value_prefix: "Bearer "
-        credential:
-          name: my_token
+.. yamlinclude:: _include/credential-injector-header-value-prefix.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.credential_injector]
+       typed_config.credential
 
 The resulting header will be: ``Authorization: Bearer xyz123``
 

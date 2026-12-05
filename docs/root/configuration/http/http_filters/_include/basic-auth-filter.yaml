@@ -1,0 +1,58 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match: {path: "/admin"}
+                route: {cluster: some_service}
+                typed_per_filter_config:
+                  envoy.filters.http.basic_auth:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuthPerRoute
+                    users:
+                      inline_string: |-
+                        admin:{SHA}QHxnmP4g/V113kojPBVswPzlEOM=
+              - match: {prefix: "/static"}
+                route: {cluster: some_service}
+                typed_per_filter_config:
+                  envoy.filters.http.basic_auth:
+                    "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+                    disabled: true
+              - match: {prefix: "/"}
+                route: {cluster: some_service}
+          http_filters:
+          - name: envoy.filters.http.basic_auth
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.basic_auth.v3.BasicAuth
+              users:
+                inline_string: |-
+                  user1:{SHA}cITX01o5usnNeIhzTkxmboYyykE=
+                  user2:{SHA}BwpZHjJYkMMwafGl74lXnWVbIXY=
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: some_service
+    type: STATIC
+    load_assignment:
+      cluster_name: some_service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

@@ -1,0 +1,13 @@
+overload_manager:
+  refresh_interval: 0.25s
+  resource_monitors:
+  - name: "envoy.resource_monitors.cgroup_memory"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig
+      max_memory_bytes: 1073741824  # 1GB
+  actions:
+  - name: "envoy.overload_actions.stop_accepting_requests"
+    triggers:
+    - name: "envoy.resource_monitors.cgroup_memory"
+      threshold:
+        value: 0.95  # Trigger at 95% memory utilization

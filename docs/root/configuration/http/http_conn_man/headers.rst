@@ -560,12 +560,14 @@ falls back to using the current connection's TLS status.
 
 Example configuration:
 
-.. code-block:: yaml
-
-  http_connection_manager:
-    forward_proto_config:
-      https_destination_ports: [443, 8443]
-      http_destination_ports: [80, 8080]
+.. yamlinclude:: _include/headers-forward-proto.yaml
+    :path: static_resources.listeners[name=listener_0]
+    :emphasize:
+       listener_filters
+       filter_chains[0].filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.use_remote_address
+       filter_chains[0].filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.forward_proto_config
 
 This is particularly useful for the following deployment pattern:
 

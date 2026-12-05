@@ -28,14 +28,12 @@ Example configuration
 
 Example filter configuration:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.tap
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.tap.v3.Tap
-    common_config:
-      admin_config:
-        config_id: test_config_id
+.. yamlinclude:: _include/tap-filter-admin.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.tap]
 
 The previous snippet configures the filter for control via the :http:post:`/tap` admin handler.
 See the following section for more details.
@@ -260,25 +258,12 @@ format should be used.
 
 An static filter configuration to enable streaming output looks like:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.tap
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.tap.v3.Tap
-    common_config:
-      static_config:
-        match:
-          http_response_headers_match:
-            headers:
-              - name: bar
-                string_match:
-                  exact: baz
-        output_config:
-          streaming: true
-          sinks:
-            - format: PROTO_BINARY_LENGTH_DELIMITED
-              file_per_tap:
-                path_prefix: /tmp/
+.. yamlinclude:: _include/tap-filter-streaming.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.tap]
 
 The previous configuration will match response headers, and as such will buffer request headers,
 body, and trailers until a match can be determined (buffered data limits still apply as described
@@ -311,13 +296,13 @@ Configure :ref:`tap_enabled
 <envoy_v3_api_field_config.tap.v3.TapConfig.tap_enabled>` to sample a
 fraction of requests at the tap filter:
 
-.. code-block:: yaml
-
-  tap_enabled:
-    default_value:
-      numerator: 1
-      denominator: TEN_THOUSAND
-    runtime_key: tap.sampling.my_route
+.. yamlinclude:: _include/tap-filter-sampling.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.tap]
+       typed_config.common_config.static_config.tap_enabled
 
 When sampling is configured, only the configured fraction of requests
 proceeds to match-predicate evaluation. The remainder is short-circuited
