@@ -37,6 +37,8 @@ std::string getStatusString(Status status) {
     return "Jwt payload is an invalid Base64url encoded";
   case Status::JwtEd25519SignatureWrongLength:
     return "Jwt ED25519 signature is wrong length";
+  case Status::JwtMlDsaSignatureWrongLength:
+    return "Jwt ML-DSA signature is wrong length";
   case Status::JwtPayloadParseErrorBadJson:
     return "Jwt payload is an invalid JSON";
   case Status::JwtPayloadParseErrorIssNotString:
@@ -151,6 +153,23 @@ std::string getStatusString(Status status) {
     return "[x] field is missing for an OKP key";
   case Status::JwksOKPKeyBadX:
     return "[x] field is not string for an OKP key";
+
+  case Status::JwksAKPKeyMissingAlg:
+    return "[alg] field is missing for an AKP key";
+  case Status::JwksAKPKeyBadAlg:
+    return "[alg] is not [ML-DSA-44], [ML-DSA-65] or [ML-DSA-87] for an AKP key";
+  case Status::JwksAKPKeyMissingPub:
+    return "[pub] field is missing for an AKP key";
+  case Status::JwksAKPKeyBadPub:
+    return "[pub] field is not string for an AKP key";
+  case Status::JwksAKPPubBadBase64:
+    return "Jwks AKP [pub] field is an invalid Base64.";
+  case Status::JwksAKPPubWrongLength:
+    return "Jwks AKP [pub] field is wrong length for its [alg].";
+  case Status::JwksAKPPubParseError:
+    return "Jwks AKP [pub] field is not a valid public key for its [alg].";
+  case Status::JwksAKPKeyNotSupported:
+    return "AKP keys are not supported in this build";
 
   case Status::JwksX509BioWriteError:
     return "X509 parse pubkey internal fails: memory allocation";

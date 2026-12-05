@@ -15,6 +15,10 @@
 #include "openssl/evp.h"
 #include "openssl/pem.h"
 
+#ifndef ENVOY_SSL_OPENSSL
+#include "openssl/mldsa.h"
+#endif
+
 namespace Envoy {
 namespace JwtVerify {
 
@@ -52,6 +56,12 @@ public:
     bssl::UniquePtr<RSA> rsa_;
     bssl::UniquePtr<EC_KEY> ec_key_;
     std::string okp_key_raw_;
+#ifndef ENVOY_SSL_OPENSSL
+    // The parsed public key of an "AKP" (ML-DSA) key. Only the one matching alg_ is set.
+    std::unique_ptr<MLDSA44_public_key> mldsa44_key_;
+    std::unique_ptr<MLDSA65_public_key> mldsa65_key_;
+    std::unique_ptr<MLDSA87_public_key> mldsa87_key_;
+#endif
     bssl::UniquePtr<BIO> bio_;
     bssl::UniquePtr<X509> x509_;
   };

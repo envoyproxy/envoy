@@ -15,7 +15,27 @@ Following are supported JWT alg:
    HS256, HS384, HS512,
    RS256, RS384, RS512,
    PS256, PS384, PS512,
-   EdDSA
+   EdDSA,
+   ML-DSA-44, ML-DSA-65, ML-DSA-87
+
+The ML-DSA algorithms are post-quantum signatures, defined for JOSE by
+`RFC 9964 <https://datatracker.ietf.org/doc/rfc9964/>`_. They are verified with JWKS keys of type
+``AKP``, which must carry an ``alg``; a key only verifies the algorithm it is published for, and a
+JWKS may hold ``AKP`` keys beside RSA, EC or OKP keys:
+
+.. code-block:: json
+
+   {"kty": "AKP", "alg": "ML-DSA-65", "kid": "key-1", "pub": "<base64url encoded public key>"}
+
+ML-DSA signatures are large: an ML-DSA-65 signature is 3,309 bytes, so a token is about 4.5 KB, well
+within the default request header size limit. Tokens bigger than
+:ref:`jwt_max_token_size <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtCacheConfig.jwt_max_token_size>`
+(4096 bytes by default) still verify, but are not cached; raise it to cache ML-DSA tokens.
+
+.. note::
+
+   ML-DSA is only available when Envoy is built with BoringSSL. Envoy builds against OpenSSL
+   reject ``AKP`` keys and ML-DSA tokens.
 
 Configuration
 -------------

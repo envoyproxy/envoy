@@ -14,8 +14,10 @@
 #include "absl/strings/match.h"
 #include "openssl/bio.h"
 #include "openssl/bn.h"
+#include "openssl/bytestring.h"
 #include "openssl/curve25519.h"
 #include "openssl/ecdsa.h"
+#include "openssl/err.h"
 #include "openssl/evp.h"
 #include "openssl/rsa.h"
 #include "openssl/sha.h"
@@ -307,6 +309,71 @@ Status extractJwkFromJwkOKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
   return e.getStatus();
 }
 
+#ifndef ENVOY_SSL_OPENSSL
+// Parses a raw ML-DSA public key, as carried in the "pub" field of an AKP key.
+template <size_t KeyLen, typename Key>
+Status parseMlDsaPublicKey(const std::string& pub, int (*parse)(Key*, CBS*),
+                           std::unique_ptr<Key>& out) {
+  if (pub.length() != KeyLen) {
+    return Status::JwksAKPPubWrongLength;
+  }
+  auto key = std::make_unique<Key>();
+  CBS cbs;
+  CBS_init(&cbs, castToUChar(pub), pub.length());
+  if (parse(key.get(), &cbs) != 1) {
+    ERR_clear_error();
+    return Status::JwksAKPPubParseError;
+  }
+  out = std::move(key);
+  return Status::Ok;
+}
+#endif
+
+// The "AKP" key type, for ML-DSA, is defined in RFC 9964.
+Status extractJwkFromJwkAKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
+  // alg is required for an AKP key: it selects the ML-DSA parameter set, so the key can only
+  // verify that one algorithm.
+  StructUtils jwk_getter(jwk_pb);
+  auto code = jwk_getter.GetString("alg", &jwk->alg_);
+  if (code == StructUtils::MISSING) {
+    return Status::JwksAKPKeyMissingAlg;
+  }
+  if (code == StructUtils::WRONG_TYPE ||
+      (jwk->alg_ != "ML-DSA-44" && jwk->alg_ != "ML-DSA-65" && jwk->alg_ != "ML-DSA-87")) {
+    return Status::JwksAKPKeyBadAlg;
+  }
+
+  // pub is the raw public key, base64url encoded.
+  std::string pub_str;
+  code = jwk_getter.GetString("pub", &pub_str);
+  if (code == StructUtils::MISSING) {
+    return Status::JwksAKPKeyMissingPub;
+  }
+  if (code == StructUtils::WRONG_TYPE) {
+    return Status::JwksAKPKeyBadPub;
+  }
+
+#ifdef ENVOY_SSL_OPENSSL
+  // The OpenSSL compatibility layer does not provide BoringSSL's ML-DSA API.
+  return Status::JwksAKPKeyNotSupported;
+#else
+  std::string pub;
+  if (!absl::WebSafeBase64Unescape(pub_str, &pub)) {
+    return Status::JwksAKPPubBadBase64;
+  }
+  if (jwk->alg_ == "ML-DSA-44") {
+    return parseMlDsaPublicKey<MLDSA44_PUBLIC_KEY_BYTES>(pub, MLDSA44_parse_public_key,
+                                                         jwk->mldsa44_key_);
+  }
+  if (jwk->alg_ == "ML-DSA-65") {
+    return parseMlDsaPublicKey<MLDSA65_PUBLIC_KEY_BYTES>(pub, MLDSA65_parse_public_key,
+                                                         jwk->mldsa65_key_);
+  }
+  return parseMlDsaPublicKey<MLDSA87_PUBLIC_KEY_BYTES>(pub, MLDSA87_parse_public_key,
+                                                       jwk->mldsa87_key_);
+#endif
+}
+
 Status extractJwk(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
   StructUtils jwk_getter(jwk_pb);
   // Check "kty" parameter, it should exist.
@@ -336,6 +403,8 @@ Status extractJwk(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
     return extractJwkFromJwkOct(jwk_pb, jwk);
   } else if (jwk->kty_ == "OKP") {
     return extractJwkFromJwkOKP(jwk_pb, jwk);
+  } else if (jwk->kty_ == "AKP") {
+    return extractJwkFromJwkAKP(jwk_pb, jwk);
   }
   return Status::JwksNotImplementedKty;
 }
