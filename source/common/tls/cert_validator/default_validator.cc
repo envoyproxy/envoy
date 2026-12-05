@@ -617,9 +617,11 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> DefaultCertValidator::getCaCertIn
   if (shared_ca_certs_ == nullptr) {
     return ca_details;
   }
+  // The CA certificates are loaded from config_, which names them.
   for (const auto& cert : shared_ca_certs_->certs) {
     ca_details.push_back(
         Utility::certificateDetails(cert.get(), getCaFileName(), context_.timeSource()));
+    ca_details.back()->set_name(config_->caCertName());
   }
   return ca_details;
 }

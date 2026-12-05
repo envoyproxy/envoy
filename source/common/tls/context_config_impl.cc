@@ -30,12 +30,41 @@ SINGLETON_MANAGER_REGISTRATION(cipher_suites_pool);
 
 namespace {
 
-std::string generateCertificateHash(const std::string& cert_data) {
+std::string generateCertificateHash(absl::string_view cert_data) {
   // Calculate SHA-256 hash of cert data and take first 8 chars
   auto hash =
       Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(cert_data));
 
   return hash.substr(0, 8);
+}
+
+// Returns the name of a TLS certificate that is configured inline rather than as an SDS secret.
+// The name keys the per-certificate stats, so the certificates of a context must get distinct
+// names.
+std::string unnamedCertificateName(
+    const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& tls_certificate,
+    Api::Api& api) {
+  std::string cert_id = "unnamed_cert_";
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
+    // Only inline_bytes contributes, so certificates loaded from a file, an inline string or an
+    // environment variable all get the same name.
+    if (tls_certificate.has_certificate_chain()) {
+      absl::StrAppend(&cert_id,
+                      generateCertificateHash(tls_certificate.certificate_chain().inline_bytes()));
+    }
+    return cert_id;
+  }
+  // Hash the certificate chain, or the PKCS#12 data that holds it, as loaded from any data source
+  // type. For inline_bytes, this is the same hash as above. A read error is reported when the
+  // certificate itself is loaded.
+  const absl::StatusOr<std::string> data = Config::DataSource::read(
+      tls_certificate.has_pkcs12() ? tls_certificate.pkcs12() : tls_certificate.certificate_chain(),
+      true, api);
+  if (data.ok()) {
+    absl::StrAppend(&cert_id, generateCertificateHash(*data));
+  }
+  return cert_id;
 }
 
 std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConfigProviders(
@@ -50,15 +79,13 @@ std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConf
         continue;
       }
 
-      std::string cert_id = "unnamed_cert_";
-      if (tls_certificate.has_certificate_chain()) {
-        const std::string hash_id =
-            generateCertificateHash(tls_certificate.certificate_chain().inline_bytes());
-        absl::StrAppend(&cert_id, hash_id);
-      }
-
+      // A configured name takes precedence when the certificate is loaded, so the certificate does
+      // not need to be read to generate one.
       providers.push_back(TlsCertificateConfigProviderSharedPtrWithName{
-          cert_id,
+          tls_certificate.name().empty()
+              ? unnamedCertificateName(tls_certificate,
+                                       factory_context.serverFactoryContext().api())
+              : tls_certificate.name(),
           factory_context.serverFactoryContext().secretManager().createInlineTlsCertificateProvider(
               tls_certificate)});
     }
