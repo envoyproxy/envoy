@@ -84,6 +84,148 @@ Envoy offers additional functionality over the Proxy-Wasm ABI via `proxy_call_fo
 * ``expr_create`` compiles a CEL expression for evaluation.
 * ``expr_evalute`` evaluates a compiled CEL expression.
 * ``expr_delete`` deletes a compiled CEL expression.
+* ``redis_call`` issues a Redis command against a cluster that speaks RESP2 (directly, or via an
+  ``envoy_internal`` address naming an internal listener), e.g. a :ref:`Redis proxy
+  <config_network_filters_redis_proxy>` network filter. See :ref:`Redis calls
+  <arch_overview_wasm_redis_call>` below for the full argument/result wire format.
+
+.. _arch_overview_wasm_redis_call:
+
+Redis calls
+~~~~~~~~~~~
+
+The ``redis_call`` foreign function lets a plugin issue a Redis command without speaking RESP2
+framing or managing connections itself. Envoy acquires a connection from a generic
+:ref:`Tcp::ConnectionPool <arch_overview_conn_pool>` for the target cluster, writes the command
+using the same RESP2 encoder/decoder as the :ref:`Redis proxy
+<config_network_filters_redis_proxy>` network filter, and releases the connection back to the pool
+once the single reply has been read. It is deliberately thin: no key-based shard hashing, Redis
+Cluster MOVED/ASK redirection, or pipelining -- one request and one reply per call.
+
+The call is split into two parts, the same split as every other asynchronous foreign function:
+
+1. The foreign function call itself is synchronous and only starts the Redis request; it returns
+   immediately with either an error, or a ``call_id`` identifying the eventual result.
+2. The result is delivered later, asynchronously, via the same Envoy-specific host-to-guest
+   callback pattern as DNS resolution (``envoy_on_redis_call_result``, mirroring
+   ``envoy_on_resolve_dns``) -- **on the context that issued the call**, never on some other
+   context. Unlike ``onResolveDns`` (root context only), ``onRedisCallResult`` is available on
+   both root and stream-level contexts, so a module issuing ``redis_call`` from a stream-level
+   context receives its result there directly, with no need to route it back itself.
+
+Both the argument and result payloads are Protobuf messages
+(``envoy.source.extensions.common.wasm.RedisCallArguments`` / ``RedisCallStartResult`` /
+``RedisCallResult``), serialized the same way as every other foreign function argument/result.
+These protos live under ``source/`` rather than in a published API or SDK package, so a module
+must bundle its own copy of (or hand-decode) the wire format described below.
+
+**Supported commands**
+
+``redis_call`` is a denylist, not an allowlist. The denylist exists because the connection is
+released back to the pool after one reply, so a command that mutates per-connection state, or that
+can produce more than one reply, could leak onto an unrelated later call that reuses the same
+connection. It is **not** a privilege boundary -- destructive/administrative commands like
+``FLUSHALL`` are not denylisted, since a Wasm module is operator-configured. Rejected by command
+name (case-insensitively), before any connection is acquired:
+
+* ``AUTH``, ``HELLO``, ``SELECT``, ``RESET`` -- change per-connection auth/protocol/DB state.
+* ``MULTI``, ``EXEC``, ``DISCARD``, ``WATCH``, ``UNWATCH`` -- transaction state is per-connection
+  and can't span a ``redis_call``'s single round trip.
+* ``SUBSCRIBE``/``UNSUBSCRIBE`` (and variants), ``MONITOR`` -- produce an unbounded stream of
+  pushed replies.
+* ``QUIT`` -- closes the connection after its reply, which would look like a normal call while
+  releasing a dead connection back to the pool.
+* ``CLIENT`` -- rejected wholesale, since subcommands like ``TRACKING``/``REPLY``/``PAUSE`` mutate
+  per-connection state.
+* ``READONLY``, ``READWRITE``, ``ASKING`` -- alter per-connection cluster-routing mode.
+* ``SYNC``, ``PSYNC``, ``REPLCONF`` -- enter unbounded replication streaming.
+
+Blocking commands (``BLPOP``, ``BRPOP``, ``WAIT``, etc.) are **not** denylisted, but tie up a
+pooled connection for however long they block, up to ``timeout_millis`` below.
+
+**Request** (``RedisCallArguments``):
+
+``cluster``
+  Name of the cluster to send the command to. Must resolve to something that speaks RESP2 on its
+  downstream-facing side -- directly, or via an ``envoy_internal`` address naming an internal
+  listener (e.g. a :ref:`Redis proxy <config_network_filters_redis_proxy>` network filter).
+  ``redis_call`` does not implement its own cluster-aware host/shard selection, auth, or
+  redirection handling.
+
+``command_args``
+  The Redis command and its arguments, e.g. ``["GET", "mykey"]``. Must be non-empty and not name a
+  denylisted command. No size cap beyond the calling module's own linear memory.
+
+``timeout_millis``
+  Mandatory, bounded to 5 minutes. Destroying the originating context cancels the call and
+  delivers a forced ``Failure`` result to that context before it finishes being destroyed --
+  unlike ``httpCall``/``grpcCall``, whose cancellation on context destruction is silent.
+  ``timeout_millis`` otherwise bounds how long the call may run.
+
+There is no dedicated concurrency limit on outstanding calls: backpressure comes from the target
+cluster's own circuit breakers, the same as ``httpCall``/``grpcCall``.
+
+The foreign function call returns:
+
+* ``WasmResult::Ok`` with a serialized ``RedisCallStartResult`` on success.
+* ``WasmResult::BadArgument`` if ``command_args`` is empty or rejected, ``timeout_millis`` is zero
+  or exceeds 5 minutes, or the cluster doesn't exist/has no connection pool.
+
+**Start result** (``RedisCallStartResult``), returned synchronously:
+
+``call_id``
+  Identifies this call's eventual ``RedisCallResult``, delivered via ``onRedisCallResult`` on the
+  context that issued the call. Unique among calls currently outstanding on that context, but not
+  globally -- a module tracking state across multiple contexts must key on both.
+
+**Result** (``RedisCallResult``), delivered via ``onRedisCallResult(call_id, data_size)``:
+
+``status``
+  ``Ok`` or ``Failure``. Failure covers connection/pool errors, a malformed reply, a reply that
+  arrives after the one expected (which also closes the connection instead of returning it to the
+  pool), a timeout, the issuing context being destroyed before a reply arrives, and a reply
+  exceeding the 10 MiB re-encoded-size cap -- enforced cumulatively against wire bytes received,
+  not only once a reply finishes decoding. That cap bounds wire bytes, not the RESP decoder's own
+  transient allocation while decoding an aggregate's header, which the decoder bounds separately
+  via its own element-count/nesting limits.
+
+``response``
+  On ``Ok``, the reply re-encoded as RESP2 regardless of whether the peer spoke RESP2 or RESP3.
+  RESP2's null array and null bulk string forms aren't distinguished internally, so a null reply is
+  always re-encoded as the null bulk string (``$-1\r\n``). Empty on ``Failure``.
+
+``call_id``
+  Matches the ``call_id`` from this call's ``RedisCallStartResult``.
+
+A plugin using ``redis_call`` implements ``onRedisCallResult`` -- declared on
+``EnvoyContextBase``, and so available on both ``EnvoyRootContext`` and ``EnvoyContext`` (see
+``source/extensions/common/wasm/ext/envoy_proxy_wasm_api.h``) -- on whichever context issues the
+call. A minimal, correct implementation (C++ SDK):
+
+.. code-block:: c++
+
+  void MyFilterContext::onRedisCallResult(uint32_t call_id, uint32_t data_size) {
+    auto data = getBufferBytes(WasmBufferType::CallData, 0, data_size);
+    RedisCallResult result;
+    if (!result.ParseFromString(data->toString())) {
+      return;
+    }
+    // call_id matches the id returned by the redis_call this result belongs to; a module issuing
+    // more than one concurrent call on this context must track its own per-call_id state to know
+    // which one this is.
+    onMyRedisCallResult(call_id, result);
+  }
+
+``onMyRedisCallResult`` is plugin-specific: it's whatever the context needs to do with the result
+(resume a paused request, write a header, etc.). Because delivery is always to the issuing context
+itself, a module never needs to route a result back to a different context the way DNS
+resolution's root-only ``onResolveDns`` requires.
+
+A call still outstanding when its context is destroyed -- including when reconfiguration replaces
+a root context, or a stream ends before its ``redis_call`` completes -- is cancelled and resolved
+as a forced ``Failure`` to that context before destruction finishes. A module never needs to guard
+against this itself, but should expect any call outstanding at that moment to resolve as
+``Failure`` rather than being silently dropped.
 
 Wasm runtime
 ------------

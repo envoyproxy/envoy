@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package envoy.source.extensions.common.wasm;
+
+message RedisCallArguments {
+  // Must resolve, directly or via an envoy_internal address, to something speaking RESP2.
+  string cluster = 1;
+  repeated bytes command_args = 2;
+  // Mandatory, non-zero, and bounded (see kMaxRedisCallTimeoutMillis in context.cc).
+  uint32 timeout_millis = 3;
+};
+
+message RedisCallStartResult {
+  // Identifies this call's eventual RedisCallResult among others delivered to the same Context.
+  uint32 call_id = 2;
+};
+
+// Delivered directly to the Context that issued the redis_call via onRedisCallResult().
+message RedisCallResult {
+  enum Status {
+    Unknown = 0; // Proto3's zero value, deliberately not a success state.
+    Ok = 1;
+    Failure = 2;
+  };
+  Status status = 1;
+  bytes response = 2;
+  uint32 call_id = 3;
+};
