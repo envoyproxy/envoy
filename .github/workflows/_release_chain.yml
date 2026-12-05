@@ -22,7 +22,7 @@ on:
 
 
 env:
-  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@8107552638223c5fd9feb9e859501628edf75313  # actions-v0.4.37
+  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
 
 jobs:
   # Reopen the released branch and create a synced release PR on the next

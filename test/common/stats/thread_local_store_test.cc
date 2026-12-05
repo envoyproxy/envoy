@@ -3295,6 +3295,36 @@ TEST_F(StatsThreadLocalStoreTest, SetSinkPredicates) {
   EXPECT_EQ(expected_sinked_stats, num_sinked_text_readouts);
 }
 
+TEST(ThreadLocalStoreTagsModeTest, DottedClusterNameAndResponseCodeInEachMode) {
+  for (const bool explicit_tags : {false, true}) {
+    SymbolTableImpl symbol_table;
+    Allocator alloc(symbol_table);
+    ThreadLocalStoreImpl store(alloc);
+    store.setTagProducer(TagProducerImpl::createTagProducer({}, {}).value());
+    store.setUseExplicitTags(explicit_tags);
+    ScopeSharedPtr scope = store.createScopeWithTaggedName(
+        "cluster", {TagStringView{"envoy.cluster_name", "backend.default.svc"}},
+        "cluster.backend.default.svc.");
+    Counter& cx_total = scope->counterFromString("upstream_cx_total");
+    Counter& rq_503 = scope->counterFromString("upstream_rq_503");
+    EXPECT_EQ("cluster.backend.default.svc.upstream_cx_total", cx_total.name());
+    EXPECT_EQ("cluster.backend.default.svc.upstream_rq_503", rq_503.name());
+    if (explicit_tags) {
+      EXPECT_EQ("cluster.upstream_cx_total", cx_total.tagExtractedName());
+      EXPECT_THAT(cx_total.tags(), ElementsAre(Tag{"envoy.cluster_name", "backend.default.svc"}));
+      // No regex runs on a stat with scope tags, so the response code stays in the name.
+      EXPECT_EQ("cluster.upstream_rq_503", rq_503.tagExtractedName());
+      EXPECT_THAT(rq_503.tags(), ElementsAre(Tag{"envoy.cluster_name", "backend.default.svc"}));
+    } else {
+      EXPECT_EQ("cluster.default.svc.upstream_cx_total", cx_total.tagExtractedName());
+      EXPECT_THAT(cx_total.tags(), ElementsAre(Tag{"envoy.cluster_name", "backend"}));
+      EXPECT_EQ("cluster.default.svc.upstream_rq", rq_503.tagExtractedName());
+      EXPECT_THAT(rq_503.tags(), UnorderedElementsAre(Tag{"envoy.cluster_name", "backend"},
+                                                      Tag{"envoy.response_code", "503"}));
+    }
+  }
+}
+
 // Exercises the explicit-tags logic of the thread-local store, enabled via setUseExplicitTags().
 class ThreadLocalStoreExplicitTagsTest : public testing::Test {
 public:

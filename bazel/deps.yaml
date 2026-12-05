@@ -242,6 +242,11 @@ dragonbox:
   - dataplane_ext
   extensions:
   - envoy.wasm.runtime.v8
+  # Built into the prebuilt wee8, with V8.
+  implied_untracked_deps:
+  - wee8_prebuilt_aarch64
+  - wee8_prebuilt_x86_64
+  - wee8_prebuilt_x86_64_libstdcxx
 
 elfutils:
   project_name: "elfutils"
@@ -269,7 +274,7 @@ envoy_toolshed:
   project_name: "envoy_toolshed"
   project_desc: "Tooling, libraries, runners and checkers for Envoy proxy's CI"
   project_url: "https://github.com/envoyproxy/toolshed"
-  release_date: "2026-12-01"
+  release_date: "2026-12-04"
   use_category:
   - build
   - controlplane
@@ -279,10 +284,6 @@ envoy_toolshed:
   - sysroot_linux_arm64
   - tsan_libs
   - msan_libs
-  # Prebuilt wee8 repos; must mirror api/bazel/deps.yaml.
-  - wee8_prebuilt_x86_64
-  - wee8_prebuilt_x86_64_libstdcxx
-  - wee8_prebuilt_aarch64
   license: "Apache-2.0"
   license_url: "https://github.com/envoyproxy/toolshed/blob/bazel-v{version}/LICENSE"
 
@@ -297,6 +298,11 @@ fast_float:
   - dataplane_ext
   extensions:
   - envoy.wasm.runtime.v8
+  # Built into the prebuilt wee8, with V8.
+  implied_untracked_deps:
+  - wee8_prebuilt_aarch64
+  - wee8_prebuilt_x86_64
+  - wee8_prebuilt_x86_64_libstdcxx
 
 fips_cmake_linux_aarch64:
   project_name: "CMake (Linux aarch64)"
@@ -415,6 +421,11 @@ fp16:
   - dataplane_ext
   extensions:
   - envoy.wasm.runtime.v8
+  # Built into the prebuilt wee8, with V8.
+  implied_untracked_deps:
+  - wee8_prebuilt_aarch64
+  - wee8_prebuilt_x86_64
+  - wee8_prebuilt_x86_64_libstdcxx
 
 gazelle:
   project_name: "Gazelle"
@@ -514,6 +525,11 @@ highway:
   - dataplane_ext
   extensions:
   - envoy.wasm.runtime.v8
+  # Built into the prebuilt wee8, with V8.
+  implied_untracked_deps:
+  - wee8_prebuilt_aarch64
+  - wee8_prebuilt_x86_64
+  - wee8_prebuilt_x86_64_libstdcxx
 
 hyperscan:
   project_name: "Hyperscan"
@@ -1214,6 +1230,11 @@ simdutf:
   - dataplane_ext
   extensions:
   - envoy.wasm.runtime.v8
+  # Built into the prebuilt wee8, with V8.
+  implied_untracked_deps:
+  - wee8_prebuilt_aarch64
+  - wee8_prebuilt_x86_64
+  - wee8_prebuilt_x86_64_libstdcxx
 
 skywalking-data-collect-protocol:
   project_name: "Skywalking data collect protocol"
@@ -1343,6 +1364,11 @@ v8:
   extensions:
   - envoy.wasm.runtime.v8
   cpe: "cpe:2.3:a:google:v8:*"
+  # The prebuilt wee8 is V8, as built by toolshed from the source of this module.
+  implied_untracked_deps:
+  - wee8_prebuilt_aarch64
+  - wee8_prebuilt_x86_64
+  - wee8_prebuilt_x86_64_libstdcxx
 
 vectorscan:
   project_name: "Vectorscan"

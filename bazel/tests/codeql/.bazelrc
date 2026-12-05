@@ -1,5 +1,5 @@
 common --registry=https://bcr.bazel.build/
-common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/81bc9d352000a40ccfbed0ad3be48cbc1b8d291a
+common --registry=https://raw.githubusercontent.com/envoyproxy/bazel-registry/98b35541c3684d02bb5ec4a6f679a32b7e4cbe48
 
 common --noincompatible_disallow_empty_glob
 common --noincompatible_disallow_ctx_resolve_tools
@@ -8,6 +8,10 @@ common --legacy_external_runfiles
 common --@rules_python//python/config_settings:bootstrap_impl=script
 common --@protobuf//bazel/flags:prefer_prebuilt_protoc=true
 common --incompatible_enable_proto_toolchain_resolution
+
+# Include paths of external repos are `-isystem`, as they are in Envoy's own build, so that
+# Envoy's warnings (eg `-Wold-style-cast`) are not raised as errors in the headers of its deps.
+build --features=system_include_paths --host_features=system_include_paths
 
 
 #############################################################################
