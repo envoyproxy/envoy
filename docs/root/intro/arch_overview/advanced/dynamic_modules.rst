@@ -166,8 +166,18 @@ and returns a fail-closed default:
 
 The SDK always guards each callback at the FFI boundary so a panic can never unwind into
 Envoy and corrupt the process, regardless of whether ``CatchUnwind`` is used. The wrapper
-adds graceful filter-level teardown on top of that guard. The affected request or
-connection is terminated. Other traffic is unaffected.
+adds graceful filter-level teardown on top of that guard. An HTTP filter is also torn down by the
+guard without the wrapper, as described below. The affected request or connection is terminated.
+Other traffic is unaffected.
+
+For an HTTP filter the guard fails closed without the wrapper. After a request-path, response-path
+or asynchronous callback panics, the SDK does not call the filter again and returns the stop status
+of each later callback that has one, and it ends the stream once. A request-path callback sends a
+500 response, unless a local reply was already sent for the stream, and a response-path or
+asynchronous callback resets the stream. The filter is not called again, which includes its
+stream complete and callout callbacks, so a module that releases a resource in one of them cannot
+rely on it after a panic. A panic in a notification callback, such as a watermark or the local
+reply callback, is only logged, and the filter keeps running.
 
 Getting started
 --------------------------
