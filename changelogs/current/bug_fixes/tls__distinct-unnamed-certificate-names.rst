@@ -11,4 +11,6 @@ also be configured with the new :ref:`name
 <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsCertificate.name>` field of
 ``TlsCertificate`` and :ref:`name
 <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.name>` field of
-``CertificateValidationContext``, which take precedence over the SDS secret name.
+``CertificateValidationContext``, which take precedence over the SDS secret name. The
+:ref:`/certs <operations_admin_interface_certs>` admin output now shows the name of each certificate
+in the new :ref:`name <envoy_v3_api_field_admin.v3.CertificateDetails.name>` field.

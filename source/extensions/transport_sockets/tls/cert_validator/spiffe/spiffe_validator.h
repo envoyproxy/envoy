@@ -104,12 +104,17 @@ private:
                                             std::string& error_details,
                                             std::vector<bssl::UniquePtr<X509>>& validated_chain);
 
-  void initializeCertExpirationStats(Stats::Scope& scope, const std::string& cert_name);
+  void initializeCertExpirationStats(Stats::Scope& scope);
+  // The name of the CA certificate at index idx of the trust bundles, in its expiration gauge and
+  // in the /certs admin output.
+  std::string caCertName(size_t idx) const;
 
   bool allow_expired_certificate_{false};
   bool suppress_client_ca_list_{false};
 
   std::string ca_file_name_;
+  // The name of the validation context, which the names of the CA certificates start with.
+  std::string ca_cert_name_;
   std::shared_ptr<SpiffeData> spiffe_data_;
   std::vector<SanMatcherPtr> subject_alt_name_matchers_;
   SslStats& stats_;

@@ -57,6 +57,8 @@ struct TlsContext {
   bool provides_sigalgs_{false};
   bssl::UniquePtr<X509> cert_chain_;
   std::string cert_chain_file_path_;
+  // The name of the certificate in the certificate stats and the /certs admin output.
+  std::string certificate_name_;
   std::unique_ptr<OcspResponseWrapper> ocsp_response_;
   // We initialize the curve name variable to EC_CURVE_INVALID_NID which is used as a sentinel value
   // for "not an ECDSA context".

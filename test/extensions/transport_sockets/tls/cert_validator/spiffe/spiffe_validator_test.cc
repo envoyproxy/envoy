@@ -1006,6 +1006,10 @@ typed_config:
 
   auto actual = validator().getCaCertInformation();
   EXPECT_FALSE(actual.empty());
+  // The CA certificates are named like their expiration gauges.
+  for (size_t i = 0; i < actual.size(); ++i) {
+    EXPECT_EQ(absl::StrCat("TEST_CA_CERT_NAME_", i), actual[i]->name());
+  }
 }
 
 TEST_F(TestSPIFFEValidator, TestDaysUntilFirstCertExpires) {

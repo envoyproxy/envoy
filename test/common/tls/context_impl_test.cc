@@ -917,6 +917,47 @@ TEST_F(SslContextImplTest, TestGetCertInformation) {
       message_differencer.Compare(cert_chain_details, *context->getCertChainInformation()[0]));
 }
 
+// The /certs admin output names the certificates as their stats do.
+TEST_F(SslContextImplTest, TestGetCertInformationName) {
+  for (const bool configured_names : {true, false}) {
+    SCOPED_TRACE(configured_names);
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(R"EOF(
+  common_tls_context:
+    tls_certificates:
+      name: client_cert
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      name: server_ca
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+)EOF"),
+                              tls_context);
+    if (!configured_names) {
+      tls_context.mutable_common_tls_context()->mutable_tls_certificates(0)->clear_name();
+      tls_context.mutable_common_tls_context()->mutable_validation_context()->clear_name();
+    }
+    auto cfg = *ClientContextConfigImpl::create(tls_context, factory_context_);
+    const std::string cert_name = cfg->tlsCertificates()[0].get().certificateName();
+    const std::string ca_cert_name = cfg->certificateValidationContext()->caCertName();
+    if (configured_names) {
+      EXPECT_EQ("client_cert", cert_name);
+      EXPECT_EQ("server_ca", ca_cert_name);
+    }
+
+    Envoy::Ssl::ClientContextSharedPtr context(
+        *manager_.createSslClientContext(*store_.rootScope(), *cfg));
+    auto cleanup = cleanUpHelper(context);
+    ASSERT_EQ(1, context->getCaCertInformation().size());
+    EXPECT_EQ(ca_cert_name, context->getCaCertInformation()[0]->name());
+    ASSERT_EQ(1, context->getCertChainInformation().size());
+    EXPECT_EQ(cert_name, context->getCertChainInformation()[0]->name());
+  }
+}
+
 TEST_F(SslContextImplTest, TestGetCertInformationWithSAN) {
   const std::string yaml = R"EOF(
   common_tls_context:
