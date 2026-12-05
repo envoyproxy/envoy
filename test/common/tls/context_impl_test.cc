@@ -2632,7 +2632,7 @@ TEST_F(CertificateNamingTest, TlsCertificateInlineNaming) {
   EXPECT_EQ("unnamed_cert_" + expected_hash, tls_certs[0].get().certificateName());
 }
 
-// Certificates loaded from files are named after the hash of the loaded chain, like inline_bytes
+// Certificates loaded from files are named after the hash of the loaded chain, like `inline_bytes`
 // ones, so that the certificates of a context get distinct names.
 TEST_F(CertificateNamingTest, TlsCertificateFileNaming) {
   EXPECT_EQ(
@@ -2646,7 +2646,7 @@ TEST_F(CertificateNamingTest, TlsCertificateFileNamingLegacy) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_distinct_unnamed_certificate_names", "false"}});
-  // Only inline_bytes contributes to the legacy name, so the certificates share a name.
+  // Only `inline_bytes` contributes to the legacy name, so the certificates share a name.
   EXPECT_EQ(
       std::vector<std::string>({"unnamed_cert_" + nameHash(""), "unnamed_cert_" + nameHash("")}),
       certificateNames({fileSource(rsa_cert_path_), fileSource(ecdsa_cert_path_)}));

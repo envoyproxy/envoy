@@ -47,7 +47,7 @@ std::string unnamedCertificateName(
   std::string cert_id = "unnamed_cert_";
   if (!Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
-    // Only inline_bytes contributes, so certificates loaded from a file, an inline string or an
+    // Only `inline_bytes` contributes, so certificates loaded from a file, an inline string or an
     // environment variable all get the same name.
     if (tls_certificate.has_certificate_chain()) {
       absl::StrAppend(&cert_id,
@@ -56,7 +56,7 @@ std::string unnamedCertificateName(
     return cert_id;
   }
   // Hash the certificate chain, or the PKCS#12 data that holds it, as loaded from any data source
-  // type. For inline_bytes, this is the same hash as above. A read error is reported when the
+  // type. For `inline_bytes`, this is the same hash as above. A read error is reported when the
   // certificate itself is loaded.
   const absl::StatusOr<std::string> data = Config::DataSource::read(
       tls_certificate.has_pkcs12() ? tls_certificate.pkcs12() : tls_certificate.certificate_chain(),
