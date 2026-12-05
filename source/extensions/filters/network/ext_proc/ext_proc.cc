@@ -111,7 +111,8 @@ Config::Config(
       stats_(generateStats(config.stat_prefix(), scope)),
       message_timeout_(std::chrono::milliseconds(
           PROTOBUF_GET_MS_OR_DEFAULT(config, message_timeout, DefaultMessageTimeoutMs))),
-      expression_manager_(builder, local_info, config.connection_attributes(), creation_status) {}
+      expression_manager_(builder, local_info, config.connection_attributes(), creation_status),
+      lock_step_(config.lock_step()) {}
 
 Config::Config(
     const envoy::extensions::filters::network::ext_proc::v3::NetworkExternalProcessor& config,
@@ -180,6 +181,10 @@ Network::FilterStatus NetworkExtProcFilter::onData(Buffer::Instance& data, bool 
     return Network::FilterStatus::Continue;
   }
 
+  if (maybeBufferData(data, end_stream, /*is_read=*/true)) {
+    return Network::FilterStatus::StopIteration;
+  }
+
   StreamOpenState state = openStream();
   if (state != StreamOpenState::Ok) {
     return (state == StreamOpenState::Error) ? handleStreamError()
@@ -195,6 +200,10 @@ Network::FilterStatus NetworkExtProcFilter::onWrite(Buffer::Instance& data, bool
 
   if (config_->processingMode().process_write() == ProcessingMode::SKIP) {
     return Network::FilterStatus::Continue;
+  }
+
+  if (maybeBufferData(data, end_stream, /*is_read=*/false)) {
+    return Network::FilterStatus::StopIteration;
   }
 
   StreamOpenState state = openStream();
@@ -299,16 +308,13 @@ void NetworkExtProcFilter::handleMessageTimeout(bool is_read) {
   stats_.message_timeouts_.inc();
   processing_complete_ = true;
 
-  read_pending_ = false;
-  write_pending_ = false;
-
-  closeStream();
-
   // Handle timeout based on failure mode
   if (config_->failureModeAllow()) {
     ENVOY_CONN_LOG(debug, "Message timeout with failure_mode_allow=true, continuing",
                    read_callbacks_->connection());
     stats_.failure_mode_allowed_.inc();
+    flushRetainedData();
+    closeStream();
   } else {
     ENVOY_CONN_LOG(info, "Message timeout with failure_mode_allow=false, closing connection",
                    read_callbacks_->connection());
@@ -363,12 +369,126 @@ void NetworkExtProcFilter::sendRequest(Buffer::Instance& data, bool end_stream, 
     timeout_manager_->startTimer(is_read);
   }
 
+  // Take the data out of the filter chain before sending, since sending may synchronously end the
+  // stream. In lock-step mode the bytes are retained until the response arrives, so that they can
+  // be passed on unmodified if the stream ends first.
+  if (config_->lockStep()) {
+    LockStepState& state = is_read ? read_lock_step_ : write_lock_step_;
+    state.in_flight_data_.move(data);
+    state.in_flight_end_stream_ = end_stream;
+  } else {
+    data.drain(data.length());
+  }
+
   // Send to external processor
   stream_->send(std::move(request), false);
   stats_.stream_msgs_sent_.inc();
+}
 
-  // Clear data buffer after sending
-  data.drain(data.length());
+bool NetworkExtProcFilter::maybeBufferData(Buffer::Instance& data, bool end_stream, bool is_read) {
+  // A pending request implies an open stream, as closeStream() clears the pending flags. A pending
+  // request may also be seen while retained data is being flushed, in which case the data is
+  // appended so that it is flushed in order.
+  if (!config_->lockStep() || !(is_read ? read_pending_ : write_pending_)) {
+    return false;
+  }
+
+  ENVOY_CONN_LOG(debug, "Buffering {} bytes of {} data while a request is pending, end_stream={}",
+                 read_callbacks_->connection(), data.length(), is_read ? "read" : "write",
+                 end_stream);
+  LockStepState& state = is_read ? read_lock_step_ : write_lock_step_;
+  state.buffered_data_.move(data);
+  if (end_stream) {
+    state.buffered_end_stream_ = true;
+  }
+
+  if (!is_read) {
+    stats_.write_data_buffered_.inc();
+    return true;
+  }
+
+  stats_.read_data_buffered_.inc();
+  // Apply backpressure to the downstream client rather than buffering without bound.
+  const uint32_t buffer_limit = read_callbacks_->connection().bufferLimit();
+  if (!read_disabled_ && buffer_limit > 0 && state.buffered_data_.length() > buffer_limit) {
+    ENVOY_CONN_LOG(debug, "Buffered read data exceeds {} bytes, disabling read",
+                   read_callbacks_->connection(), buffer_limit);
+    read_disabled_ = true;
+    read_callbacks_->connection().readDisable(true);
+  }
+  return true;
+}
+
+void NetworkExtProcFilter::sendBufferedData(bool is_read) {
+  LockStepState& state = is_read ? read_lock_step_ : write_lock_step_;
+  if (stream_ == nullptr || (state.buffered_data_.length() == 0 && !state.buffered_end_stream_)) {
+    return;
+  }
+
+  const bool end_stream = state.buffered_end_stream_;
+  state.buffered_end_stream_ = false;
+  sendRequest(state.buffered_data_, end_stream, is_read);
+  if (is_read) {
+    enableReadIfDisabled();
+  }
+}
+
+void NetworkExtProcFilter::flushRetainedData() {
+  if (!config_->lockStep()) {
+    return;
+  }
+  flushRetainedData(/*is_read=*/true);
+  flushRetainedData(/*is_read=*/false);
+}
+
+void NetworkExtProcFilter::flushRetainedData(bool is_read) {
+  // The retained data is passed on as is, so no request is pending in this direction anymore. Data
+  // received from here on bypasses the filter.
+  if (is_read) {
+    read_pending_ = false;
+  } else {
+    write_pending_ = false;
+  }
+  if (timeout_manager_) {
+    timeout_manager_->stopTimer(is_read);
+  }
+
+  LockStepState& state = is_read ? read_lock_step_ : write_lock_step_;
+  Buffer::OwnedImpl data;
+  data.move(state.in_flight_data_);
+  data.move(state.buffered_data_);
+  const bool end_stream = state.in_flight_end_stream_ || state.buffered_end_stream_;
+  state.in_flight_end_stream_ = false;
+  state.buffered_end_stream_ = false;
+
+  if (is_read) {
+    enableReadIfDisabled();
+  }
+
+  if (data.length() == 0 && !end_stream) {
+    return;
+  }
+
+  ENVOY_CONN_LOG(debug, "Passing on {} unprocessed bytes of {} data, end_stream={}",
+                 read_callbacks_->connection(), data.length(), is_read ? "read" : "write",
+                 end_stream);
+  if (is_read) {
+    stats_.read_data_flushed_.inc();
+    read_callbacks_->injectReadDataToFilterChain(data, end_stream);
+  } else {
+    stats_.write_data_flushed_.inc();
+    write_callbacks_->injectWriteDataToFilterChain(data, end_stream);
+  }
+}
+
+void NetworkExtProcFilter::enableReadIfDisabled() {
+  if (!read_disabled_) {
+    return;
+  }
+  read_disabled_ = false;
+  if (read_callbacks_->connection().state() == Network::Connection::State::Open) {
+    read_callbacks_->connection().readDisable(false);
+  }
 }
 
 void NetworkExtProcFilter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& res) {
@@ -407,33 +527,37 @@ void NetworkExtProcFilter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse
     }
   }
 
+  // The direction of the request this response completes, if any.
+  std::optional<bool> completed_is_read;
   if (response->has_read_data()) {
     const auto& data = response->read_data();
     if (timeout_manager_ && read_pending_) {
       timeout_manager_->stopTimer(true);
     }
     read_pending_ = false;
+    read_lock_step_.clearInFlight();
 
     ENVOY_CONN_LOG(trace, "Processing READ data response: {} bytes, end_stream={}",
                    read_callbacks_->connection(), data.data().size(), data.end_of_stream());
 
     Buffer::OwnedImpl buffer(data.data());
     read_callbacks_->injectReadDataToFilterChain(buffer, data.end_of_stream());
-    updateCloseCallbackStatus(false, true);
     stats_.read_data_injected_.inc();
+    completed_is_read = true;
   } else if (response->has_write_data()) {
     if (timeout_manager_ && write_pending_) {
       timeout_manager_->stopTimer(false);
     }
     write_pending_ = false;
+    write_lock_step_.clearInFlight();
 
     const auto& data = response->write_data();
     ENVOY_CONN_LOG(trace, "Processing WRITE data response: {} bytes, end_stream={}",
                    read_callbacks_->connection(), data.data().size(), data.end_of_stream());
     Buffer::OwnedImpl buffer(data.data());
     write_callbacks_->injectWriteDataToFilterChain(buffer, data.end_of_stream());
-    updateCloseCallbackStatus(false, false);
     stats_.write_data_injected_.inc();
+    completed_is_read = false;
   } else {
     ENVOY_CONN_LOG(debug, "Response contained no data, continuing", read_callbacks_->connection());
     stats_.empty_response_received_.inc();
@@ -446,8 +570,18 @@ void NetworkExtProcFilter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse
         "External processor requested to close sidestream. Future data will bypass ext_proc.",
         read_callbacks_->connection());
     processing_complete_ = true;
-
+    // Pass on the data the external processor has not seen or answered before closing the stream,
+    // which also re-enables connection close.
+    flushRetainedData();
     closeStream();
+    return;
+  }
+
+  if (completed_is_read.has_value()) {
+    // Send the data held during the round trip before re-enabling connection close, so that a
+    // pending close cannot take effect in between.
+    sendBufferedData(*completed_is_read);
+    updateCloseCallbackStatus(false, *completed_is_read);
   }
 }
 
@@ -462,8 +596,6 @@ void NetworkExtProcFilter::onGrpcError(Grpc::Status::GrpcStatus status,
   } else if (write_pending_) {
     recordCallCompletion(status, false);
   }
-
-  closeStream();
   stats_.streams_grpc_error_.inc();
 
   // If failure mode is not to allow, close the connection
@@ -475,12 +607,15 @@ void NetworkExtProcFilter::onGrpcError(Grpc::Status::GrpcStatus status,
   }
 
   stats_.failure_mode_allowed_.inc();
+  flushRetainedData();
+  closeStream();
 }
 
 void NetworkExtProcFilter::onGrpcClose() {
   ENVOY_CONN_LOG(debug, "gRPC stream closed by peer", read_callbacks_->connection());
   processing_complete_ = true;
   stats_.streams_grpc_close_.inc();
+  flushRetainedData();
   closeStream();
 }
 
