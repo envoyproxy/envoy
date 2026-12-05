@@ -48,7 +48,9 @@ pub trait EnvoyLoadBalancer {
   /// Returns the weight of a healthy host by index at a given priority.
   fn get_healthy_host_weight(&self, priority: u32, index: usize) -> u32;
 
-  /// Returns the value of a per-host stat for a healthy host at the given priority and index.
+  /// Returns the value of a per-host stat for a host by index within the healthy hosts at a given
+  /// priority, the index space of `HostSelection::index`. Returns 0 when the priority or index is
+  /// out of range, which reads the same as a stat of 0.
   fn get_healthy_host_stat(
     &self,
     priority: u32,

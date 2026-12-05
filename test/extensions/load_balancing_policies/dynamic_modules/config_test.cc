@@ -1228,9 +1228,16 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
             46);
 
   // host3_ is in hosts_ (index 2) but excluded from healthy_hosts_ (size 2).
+  host3_->stats().rq_active_.set(9);
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
                 lb_ptr, 0, 2, envoy_dynamic_module_type_host_stat_RqActive),
             0);
+
+  // Healthy index 0 names a different host than index 0 within all hosts.
+  priority_set_.getMockHostSet(0)->healthy_hosts_ = {host2_};
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressSuccess) {
