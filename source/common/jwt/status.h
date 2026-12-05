@@ -88,9 +88,6 @@ enum class Status {
   // Jwt ED25519 signature is wrong length
   JwtEd25519SignatureWrongLength,
 
-  // Jwt ML-DSA signature is wrong length
-  JwtMlDsaSignatureWrongLength,
-
   // Issuer is not configured.
   JwtUnknownIssuer,
 
@@ -198,23 +195,6 @@ enum class Status {
   // "x" field is not string for an OKP key
   JwksOKPKeyBadX,
 
-  // "alg" field is missing for an AKP key
-  JwksAKPKeyMissingAlg,
-  // "alg" is not "ML-DSA-44", "ML-DSA-65" or "ML-DSA-87" for an AKP key
-  JwksAKPKeyBadAlg,
-  // "pub" field is missing for an AKP key
-  JwksAKPKeyMissingPub,
-  // "pub" field is not string for an AKP key
-  JwksAKPKeyBadPub,
-  // AKP "pub" field is an invalid Base64
-  JwksAKPPubBadBase64,
-  // AKP "pub" field is not the public key length of its "alg"
-  JwksAKPPubWrongLength,
-  // AKP "pub" field is not a valid public key for its "alg"
-  JwksAKPPubParseError,
-  // AKP keys are not supported by the SSL library Envoy is built with
-  JwksAKPKeyNotSupported,
-
   // X509 BIO_Write function fails
   JwksX509BioWriteError,
   // X509 parse pubkey fails
@@ -234,6 +214,28 @@ enum class Status {
 
   // Jwt algorithm is not allowed.
   JwtAlgorithmNotAllowed,
+
+  // New values go last: the numeric value is published in failed_status_in_metadata.
+
+  // Jwt ML-DSA signature is wrong length
+  JwtMlDsaSignatureWrongLength,
+
+  // "alg" field is missing for an AKP key
+  JwksAKPKeyMissingAlg,
+  // "alg" is not "ML-DSA-44", "ML-DSA-65" or "ML-DSA-87" for an AKP key
+  JwksAKPKeyBadAlg,
+  // "pub" field is missing for an AKP key
+  JwksAKPKeyMissingPub,
+  // "pub" field is not string for an AKP key
+  JwksAKPKeyBadPub,
+  // AKP "pub" field is an invalid Base64
+  JwksAKPPubBadBase64,
+  // AKP "pub" field is not the public key length of its "alg"
+  JwksAKPPubWrongLength,
+  // AKP "pub" field is not a valid public key for its "alg"
+  JwksAKPPubParseError,
+  // AKP keys are not supported by the SSL library Envoy is built with
+  JwksAKPKeyNotSupported,
 };
 
 /**

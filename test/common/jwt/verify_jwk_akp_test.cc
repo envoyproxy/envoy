@@ -917,6 +917,19 @@ TEST(VerifyJwkAKPOpenSslTest, NotSupported) {
 
 #endif // ENVOY_SSL_OPENSSL
 
+// The numeric value of a Status is published in jwt_authn's failed_status_in_metadata, so adding
+// a value must not renumber the existing ones.
+TEST(StatusNumbersTest, ExistingValuesKeepTheirNumbers) {
+  EXPECT_EQ(static_cast<int>(Status::JwtMissed), 1);
+  EXPECT_EQ(static_cast<int>(Status::JwtExpired), 3);
+  EXPECT_EQ(static_cast<int>(Status::JwtUnknownIssuer), 24);
+  EXPECT_EQ(static_cast<int>(Status::JwtAudienceNotAllowed), 25);
+  EXPECT_EQ(static_cast<int>(Status::JwksFetchFail), 40);
+  EXPECT_EQ(static_cast<int>(Status::JwtAlgorithmNotAllowed), 73);
+  EXPECT_EQ(static_cast<int>(Status::JwtMlDsaSignatureWrongLength), 74);
+  EXPECT_EQ(static_cast<int>(Status::JwksAKPKeyNotSupported), 82);
+}
+
 } // namespace
 } // namespace JwtVerify
 } // namespace Envoy
