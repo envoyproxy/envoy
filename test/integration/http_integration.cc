@@ -389,7 +389,7 @@ void HttpIntegrationTest::initialize() {
   // Needs to be instantiated before base class calls initialize() which starts a QUIC listener
   // according to the config.
   quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-      *api_, stats_store_, context_manager_, thread_local_, san_to_match_);
+      *api_, clientTlsStatsStore(), context_manager_, thread_local_, san_to_match_);
 
   BaseIntegrationTest::initialize();
   registerTestServerPorts({"http"}, test_server_);

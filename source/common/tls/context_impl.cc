@@ -573,8 +573,10 @@ void ContextImpl::logHandshake(SSL* ssl) const {
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
-  bssl::UniquePtr<X509> cert(SSL_get_peer_certificate(ssl));
-  if (!cert.get()) {
+  // Check the CRYPTO_BUFFER chain rather than SSL_get_peer_certificate(): the latter is always
+  // null on the CRYPTO_BUFFER-based SSL objects that QUIC uses. BoringSSL leaves the chain null
+  // when the peer sends no certificate.
+  if (SSL_get0_peer_certificates(ssl) == nullptr) {
     stats_.no_certificate_.inc();
   }
 }
