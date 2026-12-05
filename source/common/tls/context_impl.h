@@ -102,8 +102,7 @@ public:
          Upstream::HostDescriptionConstSharedPtr host);
 
   /**
-   * Logs successful TLS handshake and updates stats. Called for both TCP TLS and QUIC
-   * connections; for QUIC, ssl is the CRYPTO_BUFFER-based SSL object of the QUIC crypto stream.
+   * Logs successful TLS handshake and updates stats.
    * @param ssl the connection to log
    */
   void logHandshake(SSL* ssl) const;
