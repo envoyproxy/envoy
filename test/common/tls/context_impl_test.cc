@@ -2528,7 +2528,43 @@ TEST_F(SslContextStatsTest, IncOnlyKnownCounters) {
 #endif
 }
 
-class CertificateNamingTest : public SslCertsTest {};
+class CertificateNamingTest : public SslCertsTest {
+protected:
+  // The hash part of a name generated for a certificate without an SDS name.
+  static std::string nameHash(absl::string_view data) {
+    return Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(data))
+        .substr(0, 8);
+  }
+
+  // Returns the names of the certificates of a context with one certificate chain per data source.
+  std::vector<std::string>
+  certificateNames(const std::vector<envoy::config::core::v3::DataSource>& chains) {
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    for (const auto& chain : chains) {
+      auto* tls_cert = tls_context.mutable_common_tls_context()->add_tls_certificates();
+      *tls_cert->mutable_certificate_chain() = chain;
+      tls_cert->mutable_private_key()->set_inline_string("dummy_key");
+    }
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    std::vector<std::string> names;
+    for (const auto& tls_cert : server_context_config->tlsCertificates()) {
+      names.push_back(tls_cert.get().certificateName());
+    }
+    return names;
+  }
+
+  static envoy::config::core::v3::DataSource fileSource(const std::string& path) {
+    envoy::config::core::v3::DataSource source;
+    source.set_filename(path);
+    return source;
+  }
+
+  const std::string rsa_cert_path_{TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem")};
+  const std::string ecdsa_cert_path_{TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_cert.pem")};
+};
 
 TEST_F(CertificateNamingTest, TlsCertificateInlineNaming) {
   std::string cert_data = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
@@ -2553,6 +2589,56 @@ TEST_F(CertificateNamingTest, TlsCertificateInlineNaming) {
   auto tls_certs = server_context_config->tlsCertificates();
   ASSERT_EQ(1, tls_certs.size());
   EXPECT_EQ("unnamed_cert_" + expected_hash, tls_certs[0].get().certificateName());
+}
+
+// Certificates loaded from files are named after the path, so that the certificates of a context
+// get distinct names, which stay the same when the files are rotated.
+TEST_F(CertificateNamingTest, TlsCertificateFileNaming) {
+  EXPECT_EQ(std::vector<std::string>({"unnamed_cert_" + nameHash(rsa_cert_path_),
+                                      "unnamed_cert_" + nameHash(ecdsa_cert_path_)}),
+            certificateNames({fileSource(rsa_cert_path_), fileSource(ecdsa_cert_path_)}));
+}
+
+TEST_F(CertificateNamingTest, TlsCertificateFileNamingLegacy) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_distinct_unnamed_certificate_names", "false"}});
+  // Only inline_bytes contributes to the legacy name, so the certificates share a name.
+  EXPECT_EQ(
+      std::vector<std::string>({"unnamed_cert_" + nameHash(""), "unnamed_cert_" + nameHash("")}),
+      certificateNames({fileSource(rsa_cert_path_), fileSource(ecdsa_cert_path_)}));
+}
+
+TEST_F(CertificateNamingTest, TlsCertificateInlineStringNaming) {
+  const std::string cert_data = TestEnvironment::readFileToStringForTest(rsa_cert_path_);
+  envoy::config::core::v3::DataSource source;
+  source.set_inline_string(cert_data);
+  EXPECT_EQ(std::vector<std::string>({"unnamed_cert_" + nameHash(cert_data)}),
+            certificateNames({source}));
+}
+
+TEST_F(CertificateNamingTest, TlsCertificateEnvironmentVariableNaming) {
+  const std::string variable = "ENVOY_TEST_TLS_CERTIFICATE_NAMING";
+  TestEnvironment::setEnvVar(variable, TestEnvironment::readFileToStringForTest(rsa_cert_path_), 1);
+  envoy::config::core::v3::DataSource source;
+  source.set_environment_variable(variable);
+  EXPECT_EQ(std::vector<std::string>({"unnamed_cert_" + nameHash(variable)}),
+            certificateNames({source}));
+  TestEnvironment::unsetEnvVar(variable);
+}
+
+TEST_F(CertificateNamingTest, TlsCertificatePkcs12Naming) {
+  const std::string path = TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/san_dns3_certkeychain.p12");
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  tls_context.mutable_common_tls_context()->add_tls_certificates()->mutable_pkcs12()->set_filename(
+      path);
+  auto server_context_config =
+      *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  auto tls_certs = server_context_config->tlsCertificates();
+  ASSERT_EQ(1, tls_certs.size());
+  EXPECT_EQ("unnamed_cert_" + nameHash(path), tls_certs[0].get().certificateName());
 }
 
 TEST_F(CertificateNamingTest, CACertificateInlineNaming) {
@@ -2639,6 +2725,52 @@ common_tls_context:
   ASSERT_EQ(1U, gauge_opt->tags().size());
   EXPECT_EQ("envoy.tls_certificate", gauge_opt->tags()[0].name_);
   EXPECT_EQ(actual_cert_name, gauge_opt->tags()[0].value_);
+}
+
+// Each certificate of a context that is loaded from a file has its own expiration gauge.
+TEST_F(CertificateExpirationMetricsTest, MultipleFileCertificatesExpirationMetrics) {
+  const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+  - certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+  - certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_key.pem"
+)EOF";
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+
+  Stats::TestUtil::TestStore store;
+  auto server_context_config =
+      *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  auto tls_certs = server_context_config->tlsCertificates();
+  ASSERT_EQ(2, tls_certs.size());
+  const std::string rsa_cert_name = tls_certs[0].get().certificateName();
+  const std::string ecdsa_cert_name = tls_certs[1].get().certificateName();
+  EXPECT_NE(rsa_cert_name, ecdsa_cert_name);
+
+  absl::Status creation_status = absl::OkStatus();
+  TestContextImpl context(*store.rootScope(), *server_context_config, server_factory_context_,
+                          creation_status);
+  ASSERT_OK(creation_status);
+
+  auto rsa_gauge = store.findGaugeByString(
+      absl::StrCat("ssl.certificate.", rsa_cert_name, ".expiration_unix_time_seconds"));
+  ASSERT_TRUE(rsa_gauge.has_value());
+  EXPECT_EQ(absl::ToUnixSeconds(
+                TestUtility::parseTime(TEST_SELFSIGNED_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT")),
+            rsa_gauge->value());
+
+  auto ecdsa_gauge = store.findGaugeByString(
+      absl::StrCat("ssl.certificate.", ecdsa_cert_name, ".expiration_unix_time_seconds"));
+  ASSERT_TRUE(ecdsa_gauge.has_value());
+  EXPECT_GT(ecdsa_gauge->value(), 0);
 }
 
 TEST_F(CertificateExpirationMetricsTest, ClientCertificateExpirationMetrics) {

@@ -30,12 +30,57 @@ SINGLETON_MANAGER_REGISTRATION(cipher_suites_pool);
 
 namespace {
 
-std::string generateCertificateHash(const std::string& cert_data) {
+std::string generateCertificateHash(absl::string_view cert_data) {
   // Calculate SHA-256 hash of cert data and take first 8 chars
   auto hash =
       Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(cert_data));
 
   return hash.substr(0, 8);
+}
+
+// Returns what identifies the certificate that a data source loads: the path of a file, the name
+// of an environment variable, or the inline data. A file or an environment variable keeps its
+// identity when the certificate it holds is rotated.
+absl::string_view dataSourceIdentity(const envoy::config::core::v3::DataSource& source) {
+  switch (source.specifier_case()) {
+  case envoy::config::core::v3::DataSource::SpecifierCase::kFilename:
+    return source.filename();
+  case envoy::config::core::v3::DataSource::SpecifierCase::kInlineBytes:
+    return source.inline_bytes();
+  case envoy::config::core::v3::DataSource::SpecifierCase::kInlineString:
+    return source.inline_string();
+  case envoy::config::core::v3::DataSource::SpecifierCase::kEnvironmentVariable:
+    return source.environment_variable();
+  case envoy::config::core::v3::DataSource::SpecifierCase::SPECIFIER_NOT_SET:
+    return {};
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
+
+// Returns the name of a TLS certificate that is configured inline rather than as an SDS secret.
+// The name keys the per-certificate stats, so the certificates of a context must get distinct
+// names.
+std::string unnamedCertificateName(
+    const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& tls_certificate) {
+  std::string cert_id = "unnamed_cert_";
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
+    // Only inline_bytes contributes, so certificates loaded from a file, an inline string or an
+    // environment variable all get the same name.
+    if (tls_certificate.has_certificate_chain()) {
+      absl::StrAppend(&cert_id,
+                      generateCertificateHash(tls_certificate.certificate_chain().inline_bytes()));
+    }
+    return cert_id;
+  }
+  if (tls_certificate.has_certificate_chain()) {
+    absl::StrAppend(
+        &cert_id, generateCertificateHash(dataSourceIdentity(tls_certificate.certificate_chain())));
+  } else if (tls_certificate.has_pkcs12()) {
+    absl::StrAppend(&cert_id,
+                    generateCertificateHash(dataSourceIdentity(tls_certificate.pkcs12())));
+  }
+  return cert_id;
 }
 
 std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConfigProviders(
@@ -50,15 +95,8 @@ std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConf
         continue;
       }
 
-      std::string cert_id = "unnamed_cert_";
-      if (tls_certificate.has_certificate_chain()) {
-        const std::string hash_id =
-            generateCertificateHash(tls_certificate.certificate_chain().inline_bytes());
-        absl::StrAppend(&cert_id, hash_id);
-      }
-
       providers.push_back(TlsCertificateConfigProviderSharedPtrWithName{
-          cert_id,
+          unnamedCertificateName(tls_certificate),
           factory_context.serverFactoryContext().secretManager().createInlineTlsCertificateProvider(
               tls_certificate)});
     }
