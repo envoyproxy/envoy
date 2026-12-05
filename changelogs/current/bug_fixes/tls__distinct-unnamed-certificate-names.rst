@@ -1,8 +1,9 @@
 Fixed TLS certificates that are configured inline rather than as SDS secrets, and loaded with
 ``filename``, ``inline_string`` or ``environment_variable``, all being named
 ``unnamed_cert_e3b0c442``. The certificates of a TLS context therefore shared a single
-:ref:`ssl.certificate.<cert_name>.expiration_unix_time_seconds <config_listener_stats_certs>`
-gauge. The generated name now hashes the loaded certificate chain for every data source type, as it
+:ref:`expiration gauge <config_listener_stats_certs>`,
+``ssl.certificate.<cert_name>.expiration_unix_time_seconds``. The generated name now hashes the
+loaded certificate chain for every data source type, as it
 already did for ``inline_bytes``. Certificates loaded with ``pkcs12``, previously named
 ``unnamed_cert_``, are named after a hash of the loaded PKCS#12 data. This changes the names of the
 gauges of these certificates. This behavior can be reverted by setting runtime guard
