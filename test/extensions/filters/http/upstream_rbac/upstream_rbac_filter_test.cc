@@ -37,6 +37,7 @@ class FakeUpstreamStreamFilterCallbacks : public Http::UpstreamStreamFilterCallb
 public:
   StreamInfo::StreamInfo& upstreamStreamInfo() override { return stream_info_; }
   StreamInfo::StreamInfo& downstreamStreamInfo() override { return downstream_stream_info_; }
+  StreamInfo::StreamInfo& localReplyStreamInfo() override { return stream_info_; }
   OptRef<Router::GenericUpstream> upstream() override { return {}; }
   void dumpState(std::ostream&, int) const override {}
   bool pausedForConnect() const override { return false; }
