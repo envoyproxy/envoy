@@ -1,9 +1,8 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
+load("@docs_pip3//:requirements.bzl", "requirement")
 load("@envoy//bazel:envoy_rbe.bzl", "envoy_exec_properties")
 load("@envoy_toolshed//dependency:macros.bzl", "module_deps_json", "module_updater")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_filegroup", "pkg_files")
-load("@rules_pkg//pkg:pkg.bzl", "pkg_tar")
-load("//bazel:sphinx_html.bzl", "sphinx_html")
+load("@envoy_toolshed//sphinx:sphinx.bzl", "sphinx_generated_sources", "sphinx_html", "sphinx_sources", "sphinx_sources_tar")
 
 licenses(["notice"])  # Apache 2
 
@@ -40,8 +39,8 @@ config_setting(
 )
 
 _LINK_SUFFIX_ENV = select({
-    ":with_pretty_links": "export ENVOY_DOCS_LINK_SUFFIX=''; ",
-    "//conditions:default": "",
+    ":with_pretty_links": {"ENVOY_DOCS_LINK_SUFFIX": ""},
+    "//conditions:default": {},
 })
 
 exports_files([
@@ -125,87 +124,50 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-genrule(
+sphinx_generated_sources(
     name = "extensions_security_rst",
     srcs = [
-        "@envoy//source/extensions:extensions_metadata.yaml",
         "@envoy//contrib:extensions_metadata.yaml",
+        "@envoy//source/extensions:extensions_metadata.yaml",
     ],
-    outs = ["extensions_security_rst.tar.gz"],
-    cmd = """
-    $(location //tools:generate_extensions_security_rst) \\
-        $(location @envoy//source/extensions:extensions_metadata.yaml) \\
-        $(location @envoy//contrib:extensions_metadata.yaml) $@
-    """,
-    tools = ["//tools:generate_extensions_security_rst"],
+    args = [
+        "$(location @envoy//source/extensions:extensions_metadata.yaml)",
+        "$(location @envoy//contrib:extensions_metadata.yaml)",
+    ],
+    tool = "//tools:generate_extensions_security_rst",
 )
 
-genrule(
+sphinx_generated_sources(
     name = "external_deps_rst",
-    outs = ["external_deps_rst.tar.gz"],
-    cmd = """
-    $(location //tools:generate_external_deps_rst) \
-        $(location @envoy//bazel:all_repository_locations) \
-        $@
-    """,
-    tools = [
-        "//tools:generate_external_deps_rst",
-        "@envoy//bazel:all_repository_locations",
-    ],
+    srcs = ["@envoy//bazel:all_repository_locations"],
+    args = ["$(location @envoy//bazel:all_repository_locations)"],
+    tool = "//tools:generate_external_deps_rst",
 )
 
-# These `proto_srcs` need to match the srcs in //tools/protodoc:api_v3_protodoc
-# TODO: figure a way to automate these queries from the `protodoc_rule`
-genquery(
-    name = "v3_proto_srcs",
-    expression = "labels(srcs, labels(deps, @envoy_api//:v3_protos))",
-    scope = ["@envoy_api//:v3_protos"],
-)
-
-genquery(
-    name = "xds_proto_srcs",
-    expression = "labels(srcs, labels(deps, @envoy_api//:xds_protos))",
-    scope = ["@envoy_api//:xds_protos"],
-)
-
-genrule(
-    name = "proto_srcs",
-    outs = ["proto_srcs.txt"],
-    cmd = """
-    cat $(location :v3_proto_srcs) $(location :xds_proto_srcs)  > $@
-    """,
-    tools = [
-        ":v3_proto_srcs",
-        ":xds_proto_srcs",
-    ],
-)
-
-genrule(
+sphinx_generated_sources(
     name = "empty_protos_rst",
     srcs = [":empty_extensions.json"],
-    outs = ["empty_protos_rst.tar.gz"],
-    cmd = """
-    $(location //tools/protodoc:generate_empty) \
-        $(location empty_extensions.json) $@
-    """,
-    tools = ["//tools/protodoc:generate_empty"],
+    args = ["$(location :empty_extensions.json)"],
+    tool = "//tools/protodoc:generate_empty",
 )
 
-genrule(
-    name = "api_rst",
+sphinx_generated_sources(
+    name = "version_histories",
     srcs = [
-        "//tools/protodoc:api_v3_protodoc",
-        ":proto_srcs",
+        ":versions.yaml",
+        "@envoy//:VERSION.txt",
+        "@envoy//changelogs",
+        "@envoy//changelogs:changelogs.yaml",
     ],
-    outs = ["api_rst.tar.gz"],
-    cmd = """
-    $(location //tools:generate_api_rst) \\
-        $(location proto_srcs) $(locations //tools/protodoc:api_v3_protodoc) $@
-    """,
-    tools = ["//tools:generate_api_rst"],
+    args = [
+        "--version_file=$(location @envoy//:VERSION.txt)",
+        "--versions=$(location :versions.yaml)",
+    ],
+    prefix = "version_history",
+    tool = "//tools:generate_version_histories",
 )
 
-pkg_files(
+sphinx_sources(
     name = "sphinx_base",
     srcs = [
         ":conf.py",
@@ -214,7 +176,7 @@ pkg_files(
     ],
 )
 
-pkg_files(
+sphinx_sources(
     name = "sphinx_root",
     srcs = glob([
         "root/**/*.css",
@@ -231,69 +193,42 @@ pkg_files(
         "root/**/*.svg",
         "root/**/*.yaml",
     ]) + ["root/_pygments/style.py"],
-    strip_prefix = "/root",
+    strip_prefix = "root",
 )
 
-pkg_files(
+sphinx_sources(
     name = "sphinx_inventories",
     srcs = glob(["inventories/**/*.inv"]),
-    strip_prefix = "",
 )
 
-genrule(
-    name = "version_histories",
-    outs = ["version_histories.tar.gz"],
-    cmd = """
-    $(location //tools:generate_version_histories) \
-        --path=$$(dirname $(location @envoy//:VERSION.txt)) \
-        --versions=$(location :versions.yaml) \
-        $@
-    """,
-    tools = [
-        ":versions.yaml",
-        "//tools:generate_version_histories",
-        "@envoy//:VERSION.txt",
-        "@envoy//changelogs",
-        "@envoy//changelogs:changelogs.yaml",
-    ],
-)
-
-pkg_files(
+sphinx_sources(
     name = "repo_configs",
     srcs = ["@envoy//configs:files"],
     prefix = "_configs/repo",
     strip_prefix = "/configs",
 )
 
-pkg_filegroup(
+sphinx_sources(
     name = "rst_files",
-    srcs = [
+    deps = [
+        ":empty_protos_rst",
+        ":extensions_security_rst",
+        ":external_deps_rst",
         ":repo_configs",
         ":sphinx_base",
         ":sphinx_inventories",
         ":sphinx_root",
+        ":version_histories",
+        "//tools/protodoc:api_v3_protodoc",
+        "@envoy-examples//_docs:sources",
     ],
 )
 
-pkg_tar(
-    name = "version_history_rst",
-    extension = "tar.gz",
-    package_dir = "version_history",
-    deps = [":version_histories"],
-)
-
-pkg_tar(
+# The docs build does not use this: it is for consumers of the rst.
+sphinx_sources_tar(
     name = "rst",
     srcs = [":rst_files"],
-    extension = "tar.gz",
-    deps = [
-        ":api_rst",
-        ":empty_protos_rst",
-        ":extensions_security_rst",
-        ":external_deps_rst",
-        ":version_history_rst",
-        "@envoy-examples//:docs",
-    ],
+    out = "rst.tar.gz",
 )
 
 # Sphinx builds in parallel (`-j auto`), which needs more than the single core (and 3GiB) of an
@@ -303,34 +238,49 @@ SPHINX_EXEC_PROPERTIES = envoy_exec_properties(
     test = False,
 )
 
+# Sphinx, and the theme and the extensions that `conf.py` uses.
+SPHINX_DEPS = [
+    requirement("pyyaml"),
+    requirement("sphinx"),
+    requirement("sphinx-copybutton"),
+    requirement("sphinx-rtd-theme"),
+    requirement("sphinx-tabs"),
+    requirement("sphinxcontrib-httpdomain"),
+    requirement("sphinxcontrib-jquery"),
+    requirement("sphinxext-rediraffe"),
+]
+
 sphinx_html(
     name = "html_release",
+    srcs = [":rst_files"],
     out = "html_release.tar.gz",
-    descriptor_path = "@envoy_api//:v3_proto_set",
-    exec_properties = SPHINX_EXEC_PROPERTIES,
-    link_suffix_env = _LINK_SUFFIX_ENV,
     # Build sha/tag may be supplied with --@envoy-docs//:build_sha=<sha> and
     # --@envoy-docs//:docs_tag=<tag>. When unset, stamped builds fall back to workspace status
     # (ENVOY_BUILD_SCM_REVISION), BUILD_DOCS_SHA, and BUILD_DOCS_TAG environment variables.
-    rst = ":rst",
-    sphinx_runner = "//tools:sphinx_runner",
+    build_sha = ":build_sha",
+    docs_tag = ":docs_tag",
+    env = _LINK_SUFFIX_ENV,
+    exec_properties = SPHINX_EXEC_PROPERTIES,
+    sphinx_args_flag = ":sphinx_args",
     stamp = 1,
     version_file = "@envoy//:VERSION.txt",
     visibility = ["//visibility:public"],
-    volatile_env = "@envoy//bazel:volatile_env",
+    deps = SPHINX_DEPS,
 )
 
 # No git stamping, speeds up local dev switching branches
 sphinx_html(
     name = "html",
+    srcs = [":rst_files"],
     out = "html.tar.gz",
-    descriptor_path = "@envoy_api//:v3_proto_set",
+    build_sha = ":build_sha",
+    docs_tag = ":docs_tag",
+    env = _LINK_SUFFIX_ENV,
     exec_properties = SPHINX_EXEC_PROPERTIES,
-    link_suffix_env = _LINK_SUFFIX_ENV,
-    rst = ":rst",
-    sphinx_runner = "//tools:sphinx_runner",
+    sphinx_args_flag = ":sphinx_args",
     version_file = "@envoy//:VERSION.txt",
     visibility = ["//visibility:public"],
+    deps = SPHINX_DEPS,
 )
 
 alias(
