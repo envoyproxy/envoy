@@ -356,7 +356,7 @@ public:
 using HostDescriptionConstSharedPtr = std::shared_ptr<const HostDescription>;
 using HostDescriptionOptConstRef = OptRef<const Upstream::HostDescription>;
 
-#define ALL_TRANSPORT_SOCKET_MATCH_STATS(COUNTER) COUNTER(total_match_count)
+#define ALL_TRANSPORT_SOCKET_MATCH_STATS(COUNTER) COUNTER(match_total)
 
 /**
  * The stats for transport socket match.

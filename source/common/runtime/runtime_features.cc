@@ -287,6 +287,11 @@ RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
 // and RTDS layers have no effect on it.
 RUNTIME_GUARD(envoy_restart_features_enable_stats_explicit_tags);
 RUNTIME_GUARD(envoy_restart_features_freeze_restart_features);
+// When enabled, which is the default, the transport socket match counter of a cluster is named
+// cluster.<name>.tls.<match_name>.match_total, with the match name extracted as the
+// envoy.tls_match tag. Disable to restore the previous name,
+// cluster.<name>.<match_name>.total_match_count.
+RUNTIME_GUARD(envoy_restart_features_transport_socket_match_tls_stats);
 RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
 // Begin false flags. Most of them should come with a TODO to flip true.
 

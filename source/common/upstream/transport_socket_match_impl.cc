@@ -10,6 +10,8 @@
 #include "source/common/matcher/exact_map_matcher.h"
 #include "source/common/matcher/matcher.h"
 #include "source/common/matcher/prefix_map_matcher.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/utility.h"
 #include "source/common/stream_info/filter_state_impl.h"
 
 #include "xds/type/matcher/v3/matcher.pb.h"
@@ -49,7 +51,8 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
     Server::Configuration::TransportSocketFactoryContext& factory_context,
     Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
     absl::Status& creation_status)
-    : stats_scope_(stats_scope),
+    : stats_scope_(stats_scope), tls_stat_names_(Runtime::runtimeFeatureEnabled(
+                                     "envoy.restart_features.transport_socket_match_tls_stats")),
       default_match_("default", std::move(default_factory), generateStats("default")) {
   setupLegacySocketMatches(socket_matches, factory_context, creation_status);
 }
@@ -61,7 +64,8 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
     Server::Configuration::TransportSocketFactoryContext& factory_context,
     Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
     absl::Status& creation_status)
-    : stats_scope_(stats_scope),
+    : stats_scope_(stats_scope), tls_stat_names_(Runtime::runtimeFeatureEnabled(
+                                     "envoy.restart_features.transport_socket_match_tls_stats")),
       default_match_("default", std::move(default_factory), generateStats("default")) {
   if (transport_socket_matcher.has_value()) {
     setupTransportSocketMatcher(transport_socket_matcher.value(), socket_matches, factory_context,
@@ -71,9 +75,17 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
   }
 }
 
-TransportSocketMatchStats
-TransportSocketMatcherImpl::generateStats(const std::string& prefix) const {
-  return {ALL_TRANSPORT_SOCKET_MATCH_STATS(POOL_COUNTER_PREFIX(stats_scope_, prefix))};
+TransportSocketMatchStats TransportSocketMatcherImpl::generateStats(absl::string_view name) const {
+  if (!tls_stat_names_) {
+    // Legacy name: <name>.total_match_count.
+    return {POOL_COUNTER_PREFIX(stats_scope_, absl::StrCat(name, "."))(total_match_count)};
+  }
+  Stats::LiteScopeHelper helper(
+      stats_scope_, "tls",
+      name.empty() ? Stats::TagStringViewSpan{}
+                   : Stats::TagStringViewSpan{{Config::TagNames::get().TLS_MATCH, name}},
+      absl::StrCat("tls.", name));
+  return {ALL_TRANSPORT_SOCKET_MATCH_STATS(POOL_COUNTER(helper))};
 }
 
 TransportSocketMatcher::MatchData TransportSocketMatcherImpl::resolve(
@@ -122,7 +134,7 @@ void TransportSocketMatcherImpl::setupLegacySocketMatches(
     auto factory_or_error = config_factory.createTransportSocketFactory(*message, factory_context);
     SET_AND_RETURN_IF_NOT_OK(factory_or_error.status(), creation_status);
     FactoryMatch factory_match(socket_match.name(), std::move(factory_or_error.value()),
-                               generateStats(absl::StrCat(socket_match.name(), ".")));
+                               generateStats(socket_match.name()));
     for (const auto& kv : socket_match.match().fields()) {
       factory_match.label_set.emplace_back(kv.first, kv.second);
     }
@@ -211,7 +223,7 @@ void TransportSocketMatcherImpl::setupTransportSocketMatcher(
     }
 
     // Pre-generate stats at config time to avoid mutex contention in the hot path.
-    matcher_stats_by_name_.emplace(socket_name, generateStats(absl::StrCat(socket_name, ".")));
+    matcher_stats_by_name_.emplace(socket_name, generateStats(socket_name));
   }
 
   // Create a validation visitor that detects if the filter state input is used.

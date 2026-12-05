@@ -335,6 +335,23 @@ TLS and CA certificate statistics are rooted in the ``cluster.<name>.ssl.certifi
 
 .. include:: ../../../_include/cert_stats.rst
 
+.. _config_cluster_manager_cluster_stats_transport_socket_match:
+
+Transport socket match statistics
+---------------------------------
+
+Every cluster has a counter for each of its
+:ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
+plus one named ``default`` for the cluster's default transport socket. The counters are rooted at
+*cluster.<name>.tls.<match_name>.*, and the match name is extracted as the
+``envoy.tls_match`` tag:
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  match_total, Counter, Number of times this transport socket match was selected for a host
+
 .. _config_cluster_manager_cluster_stats_tcp:
 
 TCP statistics

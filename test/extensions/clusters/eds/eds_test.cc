@@ -419,11 +419,11 @@ TEST_P(EdsHostReuseTest, UnchangedEndpointKeepsHost) {
   // Building a host resolves its transport socket, so the default match count shows whether
   // the unchanged push built a new host.
   const uint64_t matches =
-      stats_.findCounterByString("cluster.name.default.total_match_count").value().get().value();
+      stats_.findCounterByString("cluster.name.tls.default.match_total").value().get().value();
   doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
   EXPECT_EQ(
       matches + (GetParam() ? 0 : 1),
-      stats_.findCounterByString("cluster.name.default.total_match_count").value().get().value());
+      stats_.findCounterByString("cluster.name.tls.default.match_total").value().get().value());
   EXPECT_EQ(1UL,
             stats_.findCounterByString("cluster.name.update_no_rebuild").value().get().value());
   ASSERT_EQ(1, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
