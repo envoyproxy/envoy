@@ -24,6 +24,7 @@
 #include "source/common/config/well_known_names.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/matching/common_inputs/transport_socket/config.h"
+#include "source/server/generic_factory_context.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "xds/type/matcher/v3/matcher.pb.h"
@@ -43,19 +44,25 @@ public:
       Server::Configuration::TransportSocketFactoryContext& factory_context,
       Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope);
 
+  // When `previous` is set and envoy.reloadable_features.reuse_unchanged_transport_socket_factories
+  // is enabled, each named match whose transport_socket config equals the one in `previous` reuses
+  // the factory already built there instead of building a new one.
   static absl::StatusOr<std::unique_ptr<TransportSocketMatcherImpl>> create(
       const Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch>&
           socket_matches,
       OptRef<const xds::type::matcher::v3::Matcher> transport_socket_matcher,
       Server::Configuration::TransportSocketFactoryContext& factory_context,
-      Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope);
+      Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
+      const TransportSocketMatcherImpl* previous = nullptr);
+
+  using SharedTransportSocketFactory = std::shared_ptr<Network::UpstreamTransportSocketFactory>;
 
   struct FactoryMatch {
-    FactoryMatch(std::string match_name, Network::UpstreamTransportSocketFactoryPtr socket_factory,
+    FactoryMatch(std::string match_name, SharedTransportSocketFactory socket_factory,
                  TransportSocketMatchStats match_stats)
         : name(std::move(match_name)), factory(std::move(socket_factory)), stats(match_stats) {}
     const std::string name;
-    Network::UpstreamTransportSocketFactoryPtr factory;
+    SharedTransportSocketFactory factory;
     Config::Metadata::LabelSet label_set;
     mutable TransportSocketMatchStats stats;
   };
@@ -112,11 +119,29 @@ protected:
       OptRef<const xds::type::matcher::v3::Matcher> transport_socket_matcher,
       Server::Configuration::TransportSocketFactoryContext& factory_context,
       Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
-      absl::Status& creation_status);
+      const TransportSocketMatcherImpl* previous, absl::Status& creation_status);
 
   TransportSocketMatchStats generateStats(const std::string& prefix) const;
 
 private:
+  // A match factory that a later version of the cluster may reuse. It owns the factory context
+  // and keeps alive the stats scope the factory was built with, since the factory holds
+  // references to both and may outlive the matcher and cluster that built it. The context's init
+  // manager belongs to the building cluster; secret providers only use it at construction, and
+  // later secret updates reach the factory through its own callbacks.
+  struct ReusableFactory {
+    envoy::config::core::v3::TransportSocket config;
+    Stats::ScopeSharedPtr scope;
+    std::unique_ptr<Server::GenericFactoryContextImpl> context;
+    Network::UpstreamTransportSocketFactoryPtr factory;
+  };
+  using ReusableFactorySharedPtr = std::shared_ptr<const ReusableFactory>;
+
+  absl::StatusOr<SharedTransportSocketFactory>
+  createMatchFactory(const envoy::config::cluster::v3::Cluster::TransportSocketMatch& socket_match,
+                     Server::Configuration::TransportSocketFactoryContext& factory_context,
+                     const TransportSocketMatcherImpl* previous);
+
   /**
    * Resolve the transport socket configuration using the matcher if available.
    * @param endpoint_metadata the metadata of the given host.
@@ -139,7 +164,7 @@ private:
       const Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch>&
           socket_matches,
       Server::Configuration::TransportSocketFactoryContext& factory_context,
-      absl::Status& creation_status);
+      const TransportSocketMatcherImpl* previous, absl::Status& creation_status);
 
   /**
    * Setup transport socket matcher based on the provided configuration.
@@ -153,15 +178,17 @@ private:
       const Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch>&
           socket_matches,
       Server::Configuration::TransportSocketFactoryContext& factory_context,
-      absl::Status& creation_status);
+      const TransportSocketMatcherImpl* previous, absl::Status& creation_status);
 
   Stats::Scope& stats_scope_;
+  const bool reuse_factories_;
+  // Populated only when reuse_factories_ is true. Keyed by match name.
+  absl::flat_hash_map<std::string, ReusableFactorySharedPtr> reusable_factories_;
   FactoryMatch default_match_;
   std::vector<FactoryMatch> matches_;
 
   // Matcher-based transport socket selection.
-  using TransportSocketsByName =
-      absl::flat_hash_map<std::string, Network::UpstreamTransportSocketFactoryPtr>;
+  using TransportSocketsByName = absl::flat_hash_map<std::string, SharedTransportSocketFactory>;
   TransportSocketsByName transport_sockets_by_name_;
   // Pre-generated stats for matcher-selected transport sockets keyed by name.
   // Stats are created at config time to avoid calling generateStats() in the hot path.
