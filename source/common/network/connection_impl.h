@@ -243,6 +243,13 @@ private:
   bool bothSidesHalfClosed();
 
   void closeInternal(ConnectionCloseType type);
+  void startResetDrain();
+  void checkResetDrain();
+  void discardResetDrainInput();
+  void updateResetDrainFileEvents();
+  bool drainingForReset() const {
+    return delayed_close_state_ == DelayedCloseState::ResetAfterFlush;
+  }
 
   void onBufferHighWatermarkTimeout();
   void scheduleBufferHighWatermarkTimeout();
@@ -263,6 +270,7 @@ private:
   StreamInfo::DetectedCloseType detected_close_type_{StreamInfo::DetectedCloseType::Normal};
   std::chrono::milliseconds buffer_high_watermark_timeout_{};
   Event::TimerPtr buffer_high_watermark_timer_{nullptr};
+  Event::TimerPtr reset_drain_timer_;
   bool detect_early_close_ : 1 = true;
   bool enable_half_close_ : 1 = false;
   bool read_end_stream_raised_ : 1 = false;

@@ -22,6 +22,27 @@ namespace Envoy {
 namespace Network {
 namespace {
 
+#if ENVOY_PLATFORM_ENABLE_SEND_RST && defined(TIOCOUTQ)
+TEST(IoSocketHandleImpl, TcpSendQueueSize) {
+  class MockQueueHandle : public IoSocketHandleImpl {
+  public:
+    MOCK_METHOD(Api::SysCallIntResult, ioctl,
+                (unsigned long, void*, unsigned long, void*, unsigned long, unsigned long*),
+                (override));
+  };
+  testing::StrictMock<MockQueueHandle> handle;
+  EXPECT_CALL(handle, ioctl(TIOCOUTQ, _, sizeof(int), nullptr, 0, nullptr))
+      .WillOnce(
+          [](unsigned long, void* pending, unsigned long, void*, unsigned long, unsigned long*) {
+            *static_cast<int*>(pending) = 123;
+            return Api::SysCallIntResult{0, 0};
+          })
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOTTY}));
+  EXPECT_EQ(handle.tcpSendQueueSize(), 123);
+  EXPECT_EQ(handle.tcpSendQueueSize(), std::nullopt);
+}
+#endif
+
 TEST(IoSocketHandleImpl, TestIoSocketError) {
   EXPECT_DEBUG_DEATH(IoSocketError::create(SOCKET_ERROR_AGAIN),
                      ".*assert failure: .* Details: Didn't use getIoSocketEagainError.*");

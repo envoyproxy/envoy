@@ -244,7 +244,11 @@ Config::Config(const envoy::extensions::filters::network::tcp_proxy::v3::TcpProx
       drain_close_scope_(context.direction() == envoy::config::core::v3::TrafficDirection::INBOUND
                              ? Network::DrainDirection::InboundOnly
                              : Network::DrainDirection::All),
-      check_drain_close_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, check_drain_close, false)) {
+      check_drain_close_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, check_drain_close, false)),
+      upstream_reset_drain_timeout_(config.has_tunneling_config()
+                                        ? std::chrono::milliseconds::zero()
+                                        : std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(
+                                              config, upstream_reset_drain_timeout, 0))) {
   upstream_drain_manager_slot_->set([](Event::Dispatcher&) {
     ThreadLocal::ThreadLocalObjectSharedPtr drain_manager =
         std::make_shared<UpstreamDrainManager>();
@@ -1431,7 +1435,14 @@ void Filter::onUpstreamEvent(Network::ConnectionEvent event) {
           ENVOY_CONN_LOG(trace, "TCP:onUpstreamEvent(): propagating upstream RST to downstream",
                          read_callbacks_->connection());
           getStreamInfo().setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamRemoteReset);
-          read_callbacks_->connection().close(Network::ConnectionCloseType::AbortReset);
+          auto& downstream = read_callbacks_->connection();
+          const auto timeout = config_->upstreamResetDrainTimeout();
+          if (timeout.count() > 0) {
+            downstream.setDelayedCloseTimeout(timeout);
+            downstream.close(Network::ConnectionCloseType::FlushWriteThenReset);
+          } else {
+            downstream.close(Network::ConnectionCloseType::AbortReset);
+          }
         } else {
           read_callbacks_->connection().close(Network::ConnectionCloseType::FlushWrite);
         }
