@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
+#include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/server/process_context.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
@@ -662,6 +663,10 @@ protected:
 
   Network::DownstreamTransportSocketFactoryPtr
   createUpstreamTlsContext(const FakeUpstreamConfig& upstream_config);
+  // Creates the transport socket factory of an HTTP/3 fake upstream, with its TLS stats in
+  // upstreamStatsScope().
+  Network::DownstreamTransportSocketFactoryPtr createQuicUpstreamTlsContext(
+      const envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport& quic_config);
   // The scope for fake upstream TLS contexts, creating upstream_stats_store_ on first use. Call
   // from the test thread (upstream creation); the store itself is safe to use from any thread.
   Stats::Scope& upstreamStatsScope();
