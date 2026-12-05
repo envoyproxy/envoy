@@ -7,6 +7,8 @@
 #include "envoy/stats/scope.h"
 #include "envoy/type/v3/scope.pb.h"
 
+#include "source/common/common/thread.h"
+
 #include "absl/container/flat_hash_map.h"
 
 namespace Envoy {
@@ -26,7 +28,14 @@ public:
   ScopeProviderSingleton() = default;
 
 private:
-  absl::flat_hash_map<size_t, std::weak_ptr<Stats::Scope>> scopes_;
+  // Removes the cache entry for `hash` if the scope it refers to has expired. Called from the
+  // cleanup callback of the vended scope, which may run on any thread and at any point during
+  // teardown (e.g. after the main thread dispatcher has been destroyed), so it must not depend on
+  // anything but the provider itself.
+  void eraseIfExpired(size_t hash);
+
+  Thread::MutexBasicLockable mutex_;
+  absl::flat_hash_map<size_t, std::weak_ptr<Stats::Scope>> scopes_ ABSL_GUARDED_BY(mutex_);
 };
 
 } // namespace Stats
