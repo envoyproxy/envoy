@@ -396,13 +396,13 @@ TEST_F(CertSelectionTlsParamsTest, HandshakerOwnedParamsSkipped) {
 // Params that BoringSSL rejects fail selection instead of leaving the connection with the settings
 // it inherited from the context it was created from.
 TEST_F(CertSelectionTlsParamsTest, UnsupportedParamsFailSelection) {
-  EXPECT_LOG_CONTAINS("warn", "Failed to set per-cert cipher suites",
+  EXPECT_LOG_CONTAINS("warn", "Failed to set cipher suites",
                       EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
                                 selectCertificate({.cipher_suites = "not-a-cipher"})));
-  EXPECT_LOG_CONTAINS("warn", "Failed to set per-cert ECDH curves",
+  EXPECT_LOG_CONTAINS("warn", "Failed to set ECDH curves",
                       EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
                                 selectCertificate({.ecdh_curves = "not-a-curve"})));
-  EXPECT_LOG_CONTAINS("warn", "Failed to set per-cert signature algorithms",
+  EXPECT_LOG_CONTAINS("warn", "Failed to set signature algorithms",
                       EXPECT_EQ(Ssl::CertificateSelectionStatus::Failed,
                                 selectCertificate({.signature_algorithms = "not-a-sigalg"})));
   EXPECT_LOG_CONTAINS(

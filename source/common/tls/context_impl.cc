@@ -78,6 +78,9 @@ ContextImpl::ContextImpl(
       capabilities_(config.capabilities()), tls_keylog_local_(config.tlsKeyLogLocal()),
       tls_keylog_remote_(config.tlsKeyLogRemote()) {
 
+  quic_tls_params_.ecdh_curves = config.ecdhCurves();
+  quic_tls_params_.compliance_policy = config.compliancePolicy();
+
   auto cert_validator_name = getCertValidatorName(config.certificateValidationContext());
   auto cert_validator_factory =
       Registry::FactoryRegistry<CertValidatorFactory>::getFactory(cert_validator_name);
@@ -542,6 +545,11 @@ void ContextImpl::incCounter(const Stats::StatName name, const Stats::StatName t
   const Stats::StatNameJoiner flat_name({name, value_stat_name}, scope_.symbolTable());
   const Stats::StatNameTag tag{tag_name, value_stat_name};
   scope_.counterFromTaggedName(name, Stats::StatNameTagSpan{tag}, flat_name.statName()).inc();
+}
+
+absl::Status ContextImpl::applyQuicTlsParams(SSL* ssl) const {
+  return Utility::applyTlsParamsToSsl(quic_tls_params_, capabilities_.provides_ciphers_and_curves,
+                                      capabilities_.provides_sigalgs, ssl);
 }
 
 void ContextImpl::logHandshake(SSL* ssl) const {

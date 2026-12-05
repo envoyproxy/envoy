@@ -1,12 +1,46 @@
 #include "source/extensions/quic/crypto_stream/envoy_quic_crypto_server_stream.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/quic/envoy_tls_server_handshaker.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/server_context_impl.h"
 
+#include "absl/strings/str_cat.h"
+
 namespace Envoy {
 namespace Quic {
+
+namespace {
+
+// Applies the matched filter chain's TLS parameters before the stream reads the ClientHello.
+std::unique_ptr<quic::QuicCryptoServerStreamBase>
+applyTlsParams(std::unique_ptr<quic::QuicCryptoServerStreamBase> stream,
+               const Ssl::ServerContext* context) {
+  if (context == nullptr ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_apply_tls_params")) {
+    return stream;
+  }
+  SSL* ssl = stream->GetSsl();
+  if (ssl == nullptr) {
+    // Envoy only supports QUIC with the TLS handshake, whose crypto stream always has an SSL.
+    IS_ENVOY_BUG("QUIC crypto server stream has no SSL");
+    return stream;
+  }
+  const absl::Status status =
+      static_cast<const Extensions::TransportSockets::Tls::ServerContextImpl*>(context)
+          ->applyQuicTlsParams(ssl);
+  if (!status.ok()) {
+    IS_ENVOY_BUG(
+        absl::StrCat("Failed to apply TLS parameters to a QUIC connection: ", status.message()));
+    // Fail the handshake rather than continue with the TLS library's defaults.
+    SSL_set_min_proto_version(ssl, TLS1_3_VERSION);
+    SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+  }
+  return stream;
+}
+
+} // namespace
 
 std::unique_ptr<quic::QuicCryptoServerStreamBase>
 EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
@@ -31,11 +65,12 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
   // chain's context, so it is used whenever the chain requires or validates a client certificate.
   const bool validates_client_cert =
       factory.requiresClientCertificate() || factory.clientCertificateValidationConfigured();
-  if (!ticket_support && !keylog_support && !validates_client_cert) {
-    return quic::CreateCryptoServerStream(crypto_config, compressed_certs_cache, session, helper);
-  }
-
   Ssl::ServerContextSharedPtr pinned_ssl_ctx = factory.sslCtx();
+  if (!ticket_support && !keylog_support && !validates_client_cert) {
+    return applyTlsParams(
+        quic::CreateCryptoServerStream(crypto_config, compressed_certs_cache, session, helper),
+        pinned_ssl_ctx.get());
+  }
   bool disable_resumption = false;
   if (ticket_support) {
     const auto ticket_config = factory.getSessionTicketConfig();
@@ -51,8 +86,10 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
                          !server_ctx->hasSessionTicketKeys();
   }
 
-  return std::make_unique<EnvoyTlsServerHandshaker>(session, crypto_config,
-                                                    std::move(pinned_ssl_ctx), disable_resumption);
+  Ssl::ServerContext* context = pinned_ssl_ctx.get();
+  return applyTlsParams(std::make_unique<EnvoyTlsServerHandshaker>(
+                            session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption),
+                        context);
 }
 
 REGISTER_FACTORY(EnvoyQuicCryptoServerStreamFactoryImpl,

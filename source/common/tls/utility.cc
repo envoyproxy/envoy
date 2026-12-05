@@ -823,8 +823,45 @@ absl::Status Utility::applyCompliancePolicyToSsl(
     return ssl_policy_or_error.status();
   }
   if (SSL_set_compliance_policy(ssl, *ssl_policy_or_error) != 1) {
-    return absl::InternalError(absl::StrCat("Failed to apply per-cert compliance policy: ",
-                                            getLastCryptoError().value_or("")));
+    return absl::InternalError(
+        absl::StrCat("Failed to apply compliance policy: ", getLastCryptoError().value_or("")));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status Utility::applyTlsParamsToSsl(const Ssl::TlsParams& params,
+                                          bool provides_ciphers_and_curves, bool provides_sigalgs,
+                                          SSL* ssl) {
+  using TlsProto = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+  if (params.min_protocol_version != TlsProto::TLS_AUTO &&
+      SSL_set_min_proto_version(ssl, tlsVersionFromProto(params.min_protocol_version, 0)) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set min TLS version: ", getLastCryptoError().value_or("")));
+  }
+  if (params.max_protocol_version != TlsProto::TLS_AUTO &&
+      SSL_set_max_proto_version(ssl, tlsVersionFromProto(params.max_protocol_version, 0)) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set max TLS version: ", getLastCryptoError().value_or("")));
+  }
+  const EffectiveTlsParams effective =
+      effectiveTlsParams(params, provides_ciphers_and_curves, provides_sigalgs);
+  if (!effective.cipher_suites.empty() &&
+      SSL_set_strict_cipher_list(ssl, effective.cipher_suites.c_str()) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set cipher suites: ", getLastCryptoError().value_or("")));
+  }
+  if (!effective.ecdh_curves.empty() &&
+      SSL_set1_curves_list(ssl, effective.ecdh_curves.c_str()) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set ECDH curves: ", getLastCryptoError().value_or("")));
+  }
+  if (!effective.signature_algorithms.empty() &&
+      SSL_set1_sigalgs_list(ssl, effective.signature_algorithms.c_str()) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set signature algorithms: ", getLastCryptoError().value_or("")));
+  }
+  if (params.compliance_policy.has_value()) {
+    return applyCompliancePolicyToSsl(params.compliance_policy.value(), ssl);
   }
   return absl::OkStatus();
 }
