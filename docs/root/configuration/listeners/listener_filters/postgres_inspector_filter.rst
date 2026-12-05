@@ -61,8 +61,9 @@ SNI-based routing with Dynamic Forward Proxy
 ---------------------------------------------
 
 For SNI-based routing of PostgreSQL connections, use Dynamic Forward Proxy instead of filter chain
-selection. The TLS Inspector extracts SNI after the TLS handshake completes, and Dynamic Forward
-Proxy uses the SNI from connection metadata for routing:
+selection. The TCP proxy waits for the first decrypted data before selecting an upstream host, and
+Dynamic Forward Proxy resolves the connection's requested server name on the PostgreSQL port, set
+through the ``envoy.upstream.dynamic_port`` filter state:
 
 .. yamlinclude:: _include/postgres-inspector-dynamic-forward-proxy.yaml
     :path: static_resources
