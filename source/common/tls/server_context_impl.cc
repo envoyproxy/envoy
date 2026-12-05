@@ -171,6 +171,18 @@ ServerContextImpl::ServerContextImpl(
     return;
   }
 
+  // Count the full handshakes that present each certificate. logHandshake() finds the counter
+  // through the SSL_CTX that the certificate selector switches the connection to.
+  if (!config.capabilities().provides_certificates) {
+    for (size_t i = 0; i < tls_certificates.size(); ++i) {
+      Stats::Counter& counter =
+          createCertificateHandshakeCounter(scope, tls_certificates[i].get().certificateName());
+      const int rc = SSL_CTX_set_ex_data(tls_contexts_[i].ssl_ctx_.get(),
+                                         sslCtxCertificateHandshakeCounterIndex(), &counter);
+      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    }
+  }
+
   // First, configure the base context for ClientHello interception.
   // TODO(htuch): replace with SSL_IDENTITY when we have this as a means to do multi-cert in
   // BoringSSL.

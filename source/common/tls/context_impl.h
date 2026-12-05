@@ -116,6 +116,12 @@ public:
   static int sslExtendedSocketInfoIndex();
 
   static int sslSocketIndex();
+
+  /**
+   * The global SSL-library index used for storing a pointer to the
+   * ssl.certificate.<cert_name>.handshake counter in the SSL_CTX of a server certificate.
+   */
+  static int sslCtxCertificateHandshakeCounterIndex();
   // Ssl::Context
   std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;

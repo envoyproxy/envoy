@@ -408,6 +408,14 @@ void ContextImpl::maybeWriteKeyLog(const char* line, const Network::Address::Ins
   }
 }
 
+int ContextImpl::sslCtxCertificateHandshakeCounterIndex() {
+  CONSTRUCT_ON_FIRST_USE(int, []() -> int {
+    int index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    RELEASE_ASSERT(index >= 0, "");
+    return index;
+  }());
+}
+
 int ContextImpl::sslSocketIndex() {
   CONSTRUCT_ON_FIRST_USE(int, []() -> int {
     int ssl_socket_index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
@@ -549,6 +557,16 @@ void ContextImpl::logHandshake(SSL* ssl) const {
 
   if (SSL_session_reused(ssl)) {
     stats_.session_reused_.inc();
+  } else {
+    // A full handshake presents the certificate of the SSL_CTX that the certificate selector
+    // switched to. A resumed one presents no certificate. Only the SSL_CTXs of server certificates
+    // have the counter, which may belong to a context of the certificate selector rather than to
+    // this one.
+    auto* certificate_handshakes = static_cast<Stats::Counter*>(
+        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sslCtxCertificateHandshakeCounterIndex()));
+    if (certificate_handshakes != nullptr) {
+      certificate_handshakes->inc();
+    }
   }
 
   // The cipher tag name of the legacy extraction rules differs between the server (listener) and
