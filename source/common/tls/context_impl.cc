@@ -559,8 +559,8 @@ void ContextImpl::logHandshake(SSL* ssl) const {
     stats_.session_reused_.inc();
   } else {
     // A full handshake presents the certificate of the SSL_CTX that the certificate selector
-    // switched to. A resumed one presents no certificate. Only the SSL_CTXs of server certificates
-    // have the counter, which may belong to a context of the certificate selector rather than to
+    // switched to. A resumed one presents no certificate. Only the SSL_CTX of a server certificate
+    // has the counter, which may belong to a context of the certificate selector rather than to
     // this one.
     auto* certificate_handshakes = static_cast<Stats::Counter*>(
         SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sslCtxCertificateHandshakeCounterIndex()));
