@@ -236,22 +236,23 @@ which takes the path one segment at a time and matches each segment in full. Giv
 
 the value ``x.y.z`` is copied to a header by:
 
-.. code-block:: yaml
-
-    claim_to_headers:
-    - header_name: x-jwt-claim-c-d
-      claim_path:
-      - key: a.b
-      - key: c.d
+.. yamlinclude:: _include/jwt-authn-claim-path-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.jwt_authn]
+       typed_config.providers.dotted_claims.claim_to_headers
 
 The single-segment case covers the URL-namespaced claims issued by many OIDC providers:
 
-.. code-block:: yaml
-
-    claim_to_headers:
-    - header_name: x-jwt-claim-parent-token
-      claim_path:
-      - key: http://example.org/parent_token
+.. yamlinclude:: _include/jwt-authn-claim-path-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.jwt_authn]
+       typed_config.providers.namespaced_claims.claim_to_headers
 
 Statistics
 ----------
