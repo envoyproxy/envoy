@@ -2276,9 +2276,9 @@ TEST_P(SslSocketTest, MultiCertPreferEcdsaWithoutSni) {
   testUtil(test_options);
 }
 
-// ssl.certificate.<cert_name>.handshake tells which of an RSA and an ECDSA certificate a handshake
-// served, also with TLS 1.3, where the cipher suite does not.
-TEST_P(SslSocketTest, MultiCertHandshakeStats) {
+// ssl.certificate.<cert_name>.selected tells which of an RSA and an ECDSA certificate was selected
+// for a connection, also with TLS 1.3, where the cipher suite does not.
+TEST_P(SslSocketTest, MultiCertSelectedStats) {
   // The certificates are inlined so that their generated names differ.
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
   for (const auto& [cert, key] : std::vector<std::pair<std::string, std::string>>{
@@ -2296,9 +2296,9 @@ TEST_P(SslSocketTest, MultiCertHandshakeStats) {
   auto server_cfg =
       *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
   const std::string rsa_stat = absl::StrCat(
-      "ssl.certificate.", server_cfg->tlsCertificates()[0].get().certificateName(), ".handshake");
+      "ssl.certificate.", server_cfg->tlsCertificates()[0].get().certificateName(), ".selected");
   const std::string ecdsa_stat = absl::StrCat(
-      "ssl.certificate.", server_cfg->tlsCertificates()[1].get().certificateName(), ".handshake");
+      "ssl.certificate.", server_cfg->tlsCertificates()[1].get().certificateName(), ".selected");
   ASSERT_NE(rsa_stat, ecdsa_stat);
 
   struct TestCase {
@@ -2340,6 +2340,38 @@ TEST_P(SslSocketTest, MultiCertHandshakeStats) {
     testUtil(test_options.setExpectedServerStats(test_case.expected_stat));
   }
 }
+
+// The selection of a certificate is counted also when the handshake fails afterwards, here because
+// the client presents no certificate.
+TEST_P(SslSocketTest, CertificateSelectedStatsOnFailedHandshake) {
+  const std::string client_ctx_yaml = R"EOF(
+    common_tls_context:
+  )EOF";
+
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/fake_ca_cert.pem"
+      trust_chain_verification: VERIFY_TRUST_CHAIN
+      verify_certificate_hash: "0000000000000000000000000000000000000000000000000000000000000000"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml), server_tls_context);
+  auto server_cfg =
+      *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
+
+  TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, false, version_);
+  testUtilClientCertRejected(test_options.setExpectedServerStats(absl::StrCat(
+      "ssl.certificate.", server_cfg->tlsCertificates()[0].get().certificateName(), ".selected")));
+}
+
+// When client supports SNI, exact match is preferred over wildcard match.
 TEST_P(SslSocketTest, MultiCertPreferExactSniMatch) {
   const std::string client_ctx_yaml = absl::StrCat(R"EOF(
     sni: "server1.example.com"
@@ -5425,12 +5457,12 @@ TEST_P(SslSocketTest, SuppressClientCaListOnTheWireDisabled) {
 
 namespace {
 
-// Sums the ssl.certificate.<cert_name>.handshake counters.
-uint64_t certificateHandshakes(Stats::TestUtil::TestStore& store) {
+// Sums the ssl.certificate.<cert_name>.selected counters.
+uint64_t certificateSelections(Stats::TestUtil::TestStore& store) {
   uint64_t sum = 0;
   for (const Stats::CounterSharedPtr& counter : store.counters()) {
     const std::string name = counter->name();
-    if (absl::StartsWith(name, "ssl.certificate.") && absl::EndsWith(name, ".handshake")) {
+    if (absl::StartsWith(name, "ssl.certificate.") && absl::EndsWith(name, ".selected")) {
       sum += counter->value();
     }
   }
@@ -5580,8 +5612,8 @@ void testTicketSessionResumptionWithTlsVersion(
 
   EXPECT_EQ(0UL, server_stats_store.counter("ssl.session_reused").value());
   EXPECT_EQ(0UL, client_stats_store.counter("ssl.session_reused").value());
-  EXPECT_EQ(1UL, certificateHandshakes(server_stats_store));
-  EXPECT_EQ(0UL, certificateHandshakes(client_stats_store));
+  EXPECT_EQ(1UL, certificateSelections(server_stats_store));
+  EXPECT_EQ(0UL, certificateSelections(client_stats_store));
 
   client_connection = dispatcher->createClientConnection(
       socket2->connectionInfoProvider().localAddress(), Network::Address::InstanceConstSharedPtr(),
@@ -5649,9 +5681,9 @@ void testTicketSessionResumptionWithTlsVersion(
 
   EXPECT_EQ(expect_reuse ? 1UL : 0UL, server_stats_store.counter("ssl.session_reused").value());
   EXPECT_EQ(expect_reuse ? 1UL : 0UL, client_stats_store.counter("ssl.session_reused").value());
-  // A resumed handshake presents no certificate.
-  EXPECT_EQ(expect_reuse ? 1UL : 2UL, certificateHandshakes(server_stats_store));
-  EXPECT_EQ(0UL, certificateHandshakes(client_stats_store));
+  // A resumption also selects a certificate, although it presents none.
+  EXPECT_EQ(2UL, certificateSelections(server_stats_store));
+  EXPECT_EQ(0UL, certificateSelections(client_stats_store));
 }
 
 // Runs testTicketSessionResumptionWithTlsVersion() with TLS 1.2, and also with TLS 1.3 when both

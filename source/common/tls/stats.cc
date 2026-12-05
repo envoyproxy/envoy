@@ -104,9 +104,9 @@ Stats::Gauge& createCertificateExpirationGauge(Stats::Scope& scope, const std::s
       });
 }
 
-Stats::Counter& createCertificateHandshakeCounter(Stats::Scope& scope,
-                                                  const std::string& cert_name) {
-  return createCertificateStat(scope, cert_name, "handshake",
+Stats::Counter& createCertificateSelectedCounter(Stats::Scope& scope,
+                                                 const std::string& cert_name) {
+  return createCertificateStat(scope, cert_name, "selected",
                                [&scope](Stats::StatName base_name,
                                         const Stats::StatNameTagVec& tags,
                                         Stats::StatName flat_name) -> Stats::Counter& {

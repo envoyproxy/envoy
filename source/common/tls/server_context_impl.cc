@@ -171,15 +171,12 @@ ServerContextImpl::ServerContextImpl(
     return;
   }
 
-  // Count the full handshakes that present each certificate. logHandshake() finds the counter
-  // through the SSL_CTX that the certificate selector switches the connection to.
+  // Count the selections of each certificate, both by the certificate selector of TLS over TCP and
+  // by the QUIC proof source.
   if (!config.capabilities().provides_certificates) {
     for (size_t i = 0; i < tls_certificates.size(); ++i) {
-      Stats::Counter& counter =
-          createCertificateHandshakeCounter(scope, tls_certificates[i].get().certificateName());
-      const int rc = SSL_CTX_set_ex_data(tls_contexts_[i].ssl_ctx_.get(),
-                                         sslCtxCertificateHandshakeCounterIndex(), &counter);
-      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      tls_contexts_[i].selected_counter_ =
+          &createCertificateSelectedCounter(scope, tls_certificates[i].get().certificateName());
     }
   }
 

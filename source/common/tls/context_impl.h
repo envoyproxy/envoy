@@ -62,6 +62,9 @@ struct TlsContext {
   // for "not an ECDSA context".
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
   bool is_must_staple_{};
+  // The ssl.certificate.<cert_name>.selected counter of a server certificate, incremented each time
+  // the certificate is selected for a connection. Null for client certificates.
+  Stats::Counter* selected_counter_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
   // The parsed certificate chain and private key, held for this context's lifetime so that cached
   // entries stay reusable by sibling contexts and the next xDS generation.
@@ -116,12 +119,6 @@ public:
   static int sslExtendedSocketInfoIndex();
 
   static int sslSocketIndex();
-
-  /**
-   * The global SSL-library index used for storing a pointer to the
-   * ssl.certificate.<cert_name>.handshake counter in the SSL_CTX of a server certificate.
-   */
-  static int sslCtxCertificateHandshakeCounterIndex();
   // Ssl::Context
   std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;

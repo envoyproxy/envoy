@@ -187,9 +187,9 @@ require_client_certificate: true
   EXPECT_EQ(id, session_context_id("ca_cert.pem"));
 }
 
-// Only server contexts count the handshakes that present each certificate: a client presents its
-// certificate only if the server requests one.
-TEST_F(SslContextImplTest, CertificateHandshakeCounterOnlyForServers) {
+// Only server contexts count the selections of their certificates. Upstream client certificates are
+// not part of the listener certificate statistics.
+TEST_F(SslContextImplTest, CertificateSelectedCounterOnlyForServers) {
   const std::string yaml = R"EOF(
 common_tls_context:
   tls_certificates:
@@ -202,9 +202,8 @@ common_tls_context:
   TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), server_tls_context);
   auto server_config =
       *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
-  const std::string stat =
-      absl::StrCat("ssl.certificate.", server_config->tlsCertificates()[0].get().certificateName(),
-                   ".handshake");
+  const std::string stat = absl::StrCat(
+      "ssl.certificate.", server_config->tlsCertificates()[0].get().certificateName(), ".selected");
 
   Stats::TestUtil::TestStore store;
   envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
