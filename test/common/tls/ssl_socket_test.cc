@@ -40,13 +40,20 @@
 #include "test/common/tls/test_data/san_dns4_cert_info.h"
 #include "test/common/tls/test_data/san_dns_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ecdsa_1_cert_info.h"
+#include "test/common/tls/test_data/san_dns_ecdsa_p384_1_cert_info.h"
+#include "test/common/tls/test_data/san_dns_ed25519_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_2_cert_info.h"
+#include "test/common/tls/test_data/san_dns_rsa_4096_1_cert_info.h"
 #include "test/common/tls/test_data/san_multiple_dns_1_cert_info.h"
 #include "test/common/tls/test_data/san_multiple_dns_cert_info.h"
 #include "test/common/tls/test_data/san_uri_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_ecdsa_p256_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_ecdsa_p384_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_ecdsa_p521_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_rsa_3072_cert_info.h"
+#include "test/common/tls/test_data/selfsigned_rsa_4096_cert_info.h"
 #include "test/common/tls/test_private_key_method_provider.h"
 #include "test/mocks/buffer/mocks.h"
 #include "test/mocks/init/mocks.h"
@@ -2540,6 +2547,244 @@ TEST_P(SslSocketTest, MultiCertPreferEcdsaOnSniMatch) {
 
   TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
   testUtil(test_options.setExpectedSni("server1.example.com"));
+}
+
+namespace {
+
+// Returns a client config that offers `tls_params` and accepts only the certificate with SHA-256
+// hash `cert_hash`.
+std::string keyPreferenceClientCtxYaml(absl::string_view sni, absl::string_view tls_params,
+                                       absl::string_view cert_hash) {
+  return absl::StrCat(sni.empty() ? "" : absl::StrCat("sni: \"", sni, "\"\n"),
+                      "common_tls_context:\n  tls_params:", tls_params,
+                      "\n  validation_context:\n    verify_certificate_hash: ", cert_hash);
+}
+
+// Returns a server config with the certificates <name>_cert.pem and the keys <name>_key.pem of
+// `names`.
+std::string keyPreferenceServerCtxYaml(const std::vector<std::string>& names) {
+  std::string yaml = "common_tls_context:\n  tls_certificates:\n";
+  for (const std::string& name : names) {
+    absl::StrAppend(&yaml, "  - certificate_chain:\n      filename: \"{{ test_rundir }}",
+                    "/test/common/tls/test_data/", name, "_cert.pem\"\n",
+                    "    private_key:\n      filename: \"{{ test_rundir }}",
+                    "/test/common/tls/test_data/", name, "_key.pem\"\n");
+  }
+  return yaml;
+}
+
+struct KeyPreferenceTestCase {
+  std::string description;
+  std::string tls_params;
+  std::string expected_cert_hash;
+};
+
+// Certificates for server1.example.com, with the smaller keys of each type first, so that the
+// preference does not depend on the order.
+constexpr absl::string_view kServer1EcdsaAndRsaCerts = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_4096_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_rsa_4096_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_p384_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_key.pem"
+)EOF";
+
+constexpr absl::string_view kTls13WithP256AndP384 = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - ecdsa_secp384r1_sha384
+    - rsa_pss_rsae_sha256)EOF";
+
+constexpr absl::string_view kTls13WithP256 = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256)EOF";
+
+constexpr absl::string_view kTls13WithRsaOnly = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - rsa_pss_rsae_sha256)EOF";
+
+} // namespace
+
+// Of the certificates for a server name, a client gets the ECDSA one with the largest curve that it
+// supports, if that is P-384 or larger, or else the RSA one with the largest key, if the client
+// supports RSA.
+TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      {"TLS 1.3 P-256 and P-384", std::string(kTls13WithP256AndP384),
+       TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
+      // RSA 4096 is preferred over P-256, which is weaker.
+      {"TLS 1.3 P-256", std::string(kTls13WithP256), TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      {"TLS 1.3 RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      // TLS 1.3 handshake signatures require RSA-PSS for RSA keys.
+      {"TLS 1.3 P-256 and RSA PKCS#1", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pkcs1_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // TLS 1.2 clients tell the curves they support in supported_groups, and are assumed to
+      // support RSA.
+      {"TLS 1.2 P-256 and P-384", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - ECDHE-RSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    - P-384)EOF",
+       TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
+      {"TLS 1.2 P-256", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - ECDHE-RSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256)EOF",
+       TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 std::string(kServer1EcdsaAndRsaCerts), true, version_);
+    testUtil(test_options);
+  }
+}
+
+// Without SNI, a client gets the certificate with the most preferred key that it supports, of all
+// the certificates: ECDSA with P-384 or larger, then RSA 4096, then the weaker RSA 3072, P-256 and
+// RSA 2048.
+TEST_P(SslSocketTest, MultiCertPreferStrongerKeysWithoutSni) {
+  // The weaker keys are first, so that the preference does not depend on the order.
+  const std::vector<std::string> all_certs = {
+      "selfsigned",          "selfsigned_rsa_3072",   "selfsigned_ecdsa_p256",
+      "selfsigned_rsa_4096", "selfsigned_ecdsa_p384", "selfsigned_ecdsa_p521"};
+  struct TestCase {
+    std::string description;
+    std::vector<std::string> certs;
+    std::string tls_params;
+    std::string expected_cert_hash;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"P-521", all_certs, R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - ecdsa_secp384r1_sha384
+    - ecdsa_secp521r1_sha512
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SELFSIGNED_ECDSA_P521_CERT_256_HASH},
+      {"P-384", all_certs, std::string(kTls13WithP256AndP384),
+       TEST_SELFSIGNED_ECDSA_P384_CERT_256_HASH},
+      {"RSA 4096 over P-256", all_certs, std::string(kTls13WithP256),
+       TEST_SELFSIGNED_RSA_4096_CERT_256_HASH},
+      {"RSA 3072 over P-256",
+       {"selfsigned", "selfsigned_ecdsa_p256", "selfsigned_rsa_3072"},
+       std::string(kTls13WithP256),
+       TEST_SELFSIGNED_RSA_3072_CERT_256_HASH},
+      {"P-256 over RSA 2048",
+       {"selfsigned", "selfsigned_ecdsa_p256"},
+       std::string(kTls13WithP256),
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(
+        keyPreferenceClientCtxYaml("", test_case.tls_params, test_case.expected_cert_hash),
+        keyPreferenceServerCtxYaml(test_case.certs), true, version_);
+    testUtil(test_options);
+  }
+}
+
+#ifndef ENVOY_SSL_OPENSSL
+// Ed25519 certificates are not tested with the OpenSSL compatibility layer.
+
+// A certificate with a key type other than ECDSA and RSA, here Ed25519, is only selected for a TLS
+// 1.3 client that offers a signature algorithm for it, and is preferred over RSA 2048.
+TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ed25519_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ed25519_1_key.pem"
+)EOF";
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      {"TLS 1.3 Ed25519", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ed25519
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_ED25519_1_CERT_256_HASH},
+      {"TLS 1.3 RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+      {"TLS 1.2", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    signature_algorithms:
+    - ed25519
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 server_ctx_yaml, true, version_);
+    testUtil(test_options);
+  }
+}
+#endif
+
+// With envoy.reloadable_features.tls_certificate_key_preference disabled, only the first ECDSA
+// certificate and the first RSA certificate are used for a server name.
+TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      {"P-256 and P-384", std::string(kTls13WithP256AndP384), TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      {"RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
+                                                            test_case.tls_params,
+                                                            test_case.expected_cert_hash),
+                                 std::string(kServer1EcdsaAndRsaCerts), true, version_);
+    testUtil(test_options);
+  }
 }
 
 // On SNI match, the RSA certificate will be selected if ECDSA cert is not present.

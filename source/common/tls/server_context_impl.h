@@ -72,6 +72,12 @@ public:
 
   Ssl::CurveNIDVector getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client_hello) const;
 
+  // Returns the types of the keys that the client can verify a TLS 1.3 handshake signature from,
+  // as told by the signature algorithms that it offers. Returns nullopt unless both the client and
+  // this context support TLS 1.3.
+  std::optional<Ssl::PkeyTypeVector>
+  getClientTls13KeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) const;
+
   int sessionTicketProcess(SSL* ssl, uint8_t* key_name, uint8_t* iv, EVP_CIPHER_CTX* ctx,
                            HMAC_CTX* hmac_ctx, int encrypt);
   bool hasSessionTicketKeys() const { return !session_ticket_keys_.empty(); }

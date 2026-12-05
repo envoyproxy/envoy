@@ -154,7 +154,8 @@ Certificate config/loading rules:
 * DNS SANs or Subject Common Name is extracted as server name pattern to match SNI during handshake. Subject Common Name is not used if DNS SANs are present in the certificate.
 * FQDN like "test.example.com" and wildcard like "\*.example.com" are valid at the same time, which will be loaded
   as two different server name patterns.
-* If multiple certificates of a particular type (RSA or ECDSA) are specified for the same name or name pattern, the first one loaded is used for that name.
+* If multiple certificates with the same key type and size (for example RSA 2048 or ECDSA P-256) are specified for
+  the same name or name pattern, the first one loaded is used for that name.
 * Non-P-256, P-384 or P-521 server ECDSA certificates are rejected.
 * Static and SDS certificates may not be mixed in a given :ref:`DownstreamTlsContext
   <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>`.
@@ -162,23 +163,32 @@ Certificate config/loading rules:
 Certificate selection rules:
 
 * If the client supports SNI, e.g. SNI is "test.example.com", it looks for a cert that exactly matches to the SNI.
-  If the certificate adheres to the OCSP policy and matches to key type, it is selected for handshake.
-  If the certificate adheres to the OCSP policy, but key type is RSA while client is ECDSA capable, it is marked as
-  as the candidate and continues searching until a cert is selected with perfect match or certs exhausted.
-  Candidate will be selected for handshake if there is no perfect match.
+  Of the certificates that adhere to the OCSP policy and have a key that the client supports, the one with the
+  most preferred key is selected for handshake.
 * If the client supports SNI, but no cert is selected from certs that exactly matches to SNI, it matches on wildcard server name.
   e.g. if SNI is "test.example.com", a certificate with "test.example.com" will be preferred over "\*.example.com". And wildcard
   matching only works for 1 level of depth, so "\*.com" will not be a match for "test.example.com".
   Afterwards, it execuates OCSP and key type checking on each cert which is the same as what happens after exact SNI matching.
-* If no cert is selected from certs that matches wildcard name, the candidate cert is selected for handshake if it is present.
-  If there is no candidate, check :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`,
+* If no cert is selected from certs that matches wildcard name, check :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`,
   go to full scan all certificates if it is enabled, otherwise pick the first certificate for handshake.
 * If the client does not provide SNI at all, go to full scan no matter :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`
   is false or true.
 * Full scan execuates OCSP and key type checking on each cert which is the same as described above in exact SNI matching.
   It falls back to the first cert in the whole list if there is no cert selected.
-* Currently only two kinds of key type are supported, RSA or ECDSA. If the client supports P-256, P-384 or P-521 ECDSA, the P-256, P-384 or P-521 ECDSA certificate
-  is preferred over RSA. The certificate that it falls back to might result in a failed handshake. For instance, a client only supports
+* The keys are preferred in this order, which prefers the keys that are strong enough to keep using, then weaker keys:
+
+  * ECDSA with P-521, then P-384.
+  * RSA with 4096-bit or larger keys, larger keys first.
+  * RSA with 3072-bit keys.
+  * ECDSA with P-256.
+  * Any other key type, such as Ed25519.
+  * RSA with smaller keys, larger keys first.
+
+  Certificates with the same key type and size are preferred in the order they are loaded.
+* The client supports an ECDSA key if it supports its curve. A client that uses TLS 1.3 supports an RSA key or a key of
+  another type if it offers a TLS 1.3 signature algorithm for it, for example ``rsa_pss_rsae_sha256`` for RSA. A client
+  that does not use TLS 1.3 is assumed to support RSA, but no key type other than ECDSA and RSA.
+* The certificate that it falls back to might result in a failed handshake. For instance, a client only supports
   RSA certificates and the certificate only support ECDSA.
 * The final selected certificate must adhere to the OCSP policy. If no such certificate is found, the connection is refused.
 

@@ -195,6 +195,26 @@ cfg = san_dns_server2_cert.cfg
 issuer = ca
 info_header = san_dns_ecdsa_2_cert_info.h
 
+# Certificates for server1.example.com with other keys than san_dns_ecdsa_1 and san_dns_rsa_1.
+[cert san_dns_ecdsa_p384_1]
+key = selfsigned_ecdsa_p384_key.pem
+cfg = san_dns_server1_cert.cfg
+issuer = ca
+info_header = san_dns_ecdsa_p384_1_cert_info.h
+
+[cert san_dns_rsa_4096_1]
+key = selfsigned_rsa_4096_key.pem
+cfg = san_dns_server1_cert.cfg
+issuer = ca
+info_header = san_dns_rsa_4096_1_cert_info.h
+
+# Signed by the RSA CA, as the generator cannot sign with Ed25519.
+[cert san_dns_ed25519_1]
+key = san_dns_ed25519_1_key.pem
+cfg = san_dns_server1_cert.cfg
+issuer = ca
+info_header = san_dns_ed25519_1_cert_info.h
+
 [cert san_uri]
 key = san_uri_key.pem
 cfg = san_uri_cert.cfg
