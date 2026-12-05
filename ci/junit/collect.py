@@ -158,25 +158,41 @@ def run_meta(run):
     }
 
 
+def _load_watermark(path):
+    try:
+        with open(path) as f:
+            return json.load(f).get("uploaded", {})
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", required=True)
     parser.add_argument("--workflows", default="Envoy/Checks,Envoy/Prechecks")
-    parser.add_argument("--since-hours", type=float, default=2)
+    parser.add_argument("--since-hours", type=float, default=6)
     parser.add_argument("--out", default="junit")
     parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument(
+        "--watermark", default="",
+        help="Path to a run-id watermark file, to skip runs already uploaded by a previous "
+             "invocation.")
     args = parser.parse_args()
     token = os.environ.get("GITHUB_TOKEN")
     workflows = {w.strip() for w in args.workflows.split(",") if w.strip()}
+    watermark = _load_watermark(args.watermark) if args.watermark else {}
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=args.since_hours)
 
-    runs = [
+    matched = [
         run for run in _github(
             f"/repos/{args.repo}/actions/runs?status=completed&created=>={since:%Y-%m-%dT%H:%M:%SZ}",
             token, "workflow_runs")
         if run["name"] in workflows and run["conclusion"] not in ("skipped", "cancelled")
     ]
-    print(f"{len(runs)} completed runs of {sorted(workflows)} since {since:%Y-%m-%d %H:%M}Z")
+    runs = [run for run in matched if str(run["id"]) not in watermark]
+    skipped = len(matched) - len(runs)
+    skipped_note = f" ({skipped} already uploaded)" if skipped else ""
+    print(f"{len(runs)} completed runs of {sorted(workflows)} since {since:%Y-%m-%d %H:%M}Z{skipped_note}")
 
     jobs = [
         (run, job)
@@ -242,7 +258,7 @@ def main():
     print(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write(f"### JUnit collected from EngFlow\n\n{len(runs)} runs; {summary}\n")
+            f.write(f"### JUnit collected from EngFlow\n\n{len(runs)} runs{skipped_note}; {summary}\n")
 
 
 if __name__ == "__main__":
