@@ -541,10 +541,9 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarking) {
   request->sendData(empty, true);
 
   ResponseHeaderMapPtr response_headers(new TestResponseHeaderMapImpl{{":status", "200"}});
-  // On request end, we expect to run the low watermark callbacks and remove the
-  // downstream watermark callbacks.
+  // On request end, we expect to run the low watermark callbacks. Downstream watermark callbacks
+  // were never added because onPoolReady ran before setWatermarkCallbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
-  EXPECT_CALL(watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
   response_decoder_->decodeHeaders(std::move(response_headers), true);
 }
 
@@ -587,10 +586,7 @@ TEST_F(AsyncClientImplTest, OngoingRequestWithWatermarkingAndReset) {
   EXPECT_CALL(watermark_callbacks, onSidestreamAboveHighWatermark());
   dynamic_cast<MockStream&>(stream_encoder_.getStream()).runHighWatermarkCallbacks();
 
-  // Reset the stream, which will call the low watermark callbacks and remove
-  // the downstream watermark callbacks.
   EXPECT_CALL(watermark_callbacks, onSidestreamBelowLowWatermark());
-  EXPECT_CALL(watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
   expectSuccess(request, 503);
   stream_encoder_.getStream().resetStream(StreamResetReason::RemoteReset);
 }
@@ -2447,6 +2443,152 @@ TEST_F(AsyncClientImplTest, RemoveWatermarkCallbacks) {
   filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
   EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks);
   stream->removeWatermarkCallbacks();
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify that low-watermark unwinding is swallowed during UpstreamRequest teardown.
+TEST_F(AsyncClientImplTest, DownstreamWatermarkSwallowsUnwindOnUpstreamTeardown) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  auto* async_stream = dynamic_cast<Http::AsyncStreamImpl*>(stream);
+  Http::StreamDecoderFilterCallbacks* filter_callbacks = async_stream;
+
+  DownstreamWatermarkCallbacks* registered_callbacks = nullptr;
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_))
+      .WillOnce([&](DownstreamWatermarkCallbacks& cb) { registered_callbacks = &cb; });
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  ASSERT_EQ(registered_callbacks, static_cast<DownstreamWatermarkCallbacks*>(async_stream));
+
+  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark()).Times(2);
+  registered_callbacks->onAboveWriteBufferHighWatermark();
+  registered_callbacks->onAboveWriteBufferHighWatermark();
+
+  // Unwind 2 low watermarks during removal; UpstreamRequest must not receive them.
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              removeDownstreamWatermarkCallbacks(testing::Ref(*registered_callbacks)))
+      .WillOnce([](DownstreamWatermarkCallbacks& cb) {
+        cb.onBelowWriteBufferLowWatermark();
+        cb.onBelowWriteBufferLowWatermark();
+      });
+  EXPECT_CALL(downstream_watermark_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
+  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  // Subsequent callbacks after teardown are ignored.
+  registered_callbacks->onAboveWriteBufferHighWatermark();
+  registered_callbacks->onBelowWriteBufferLowWatermark();
+
+  stream->removeWatermarkCallbacks();
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify re-entrant UpstreamRequest teardown during unwind does not double-unregister and swallows
+// remaining unwound callbacks.
+TEST_F(AsyncClientImplTest, RemoveWatermarkCallbacksReEntrantTeardownDuringUnwind) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  auto* async_stream = dynamic_cast<Http::AsyncStreamImpl*>(stream);
+  Http::StreamDecoderFilterCallbacks* filter_callbacks = async_stream;
+
+  DownstreamWatermarkCallbacks* registered_callbacks = nullptr;
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_))
+      .WillOnce([&](DownstreamWatermarkCallbacks& cb) { registered_callbacks = &cb; });
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  ASSERT_EQ(registered_callbacks, static_cast<DownstreamWatermarkCallbacks*>(async_stream));
+
+  // First unwound callback triggers re-entrant teardown; second must be swallowed.
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              removeDownstreamWatermarkCallbacks(testing::Ref(*registered_callbacks)))
+      .WillOnce([](DownstreamWatermarkCallbacks& cb) {
+        cb.onBelowWriteBufferLowWatermark();
+        cb.onBelowWriteBufferLowWatermark();
+      });
+  EXPECT_CALL(downstream_watermark_callbacks, onBelowWriteBufferLowWatermark()).WillOnce([&]() {
+    filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  });
+  stream->removeWatermarkCallbacks();
+
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify live detach (removeWatermarkCallbacks) forwards low-watermark unwind to UpstreamRequest.
+TEST_F(AsyncClientImplTest, RemoveWatermarkCallbacksForwardsUnwindToLiveUpstream) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  auto* async_stream = dynamic_cast<Http::AsyncStreamImpl*>(stream);
+  Http::StreamDecoderFilterCallbacks* filter_callbacks = async_stream;
+
+  DownstreamWatermarkCallbacks* registered_callbacks = nullptr;
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_))
+      .WillOnce([&](DownstreamWatermarkCallbacks& cb) { registered_callbacks = &cb; });
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  ASSERT_EQ(registered_callbacks, static_cast<DownstreamWatermarkCallbacks*>(async_stream));
+
+  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark()).Times(2);
+  registered_callbacks->onAboveWriteBufferHighWatermark();
+  registered_callbacks->onAboveWriteBufferHighWatermark();
+
+  EXPECT_CALL(sidestream_watermark_callbacks,
+              removeDownstreamWatermarkCallbacks(testing::Ref(*registered_callbacks)))
+      .WillOnce([](DownstreamWatermarkCallbacks& cb) {
+        cb.onBelowWriteBufferLowWatermark();
+        cb.onBelowWriteBufferLowWatermark();
+      });
+  EXPECT_CALL(downstream_watermark_callbacks, onBelowWriteBufferLowWatermark()).Times(2);
+  stream->removeWatermarkCallbacks();
+
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+  EXPECT_CALL(stream_callbacks_, onReset());
+}
+
+// Verify flipping async_client_downstream_flow_control2 off mid-stream still unregisters cleanly.
+TEST_F(AsyncClientImplTest, RemoveDownstreamWatermarkCallbacksAfterRuntimeFlagFlippedOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  StrictMock<MockSidestreamWatermarkCallbacks> sidestream_watermark_callbacks;
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->setWatermarkCallbacks(sidestream_watermark_callbacks);
+  stream->sendHeaders(headers_, false);
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_watermark_callbacks;
+  Http::StreamDecoderFilterCallbacks* filter_callbacks =
+      dynamic_cast<Http::AsyncStreamImpl*>(stream);
+
+  EXPECT_CALL(sidestream_watermark_callbacks, addDownstreamWatermarkCallbacks(_));
+  filter_callbacks->addDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
+
+  // Flip flag off mid-stream.
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "false"}});
+
+  EXPECT_CALL(sidestream_watermark_callbacks, removeDownstreamWatermarkCallbacks(_));
+  filter_callbacks->removeDownstreamWatermarkCallbacks(downstream_watermark_callbacks);
   EXPECT_CALL(stream_callbacks_, onReset());
 }
 
