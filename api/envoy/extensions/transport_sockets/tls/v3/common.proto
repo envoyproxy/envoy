@@ -205,6 +205,9 @@ message TlsParameters {
   //   rsa_pss_rsae_sha384
   //   rsa_pss_rsae_sha512
   //   ed25519
+  //   mldsa44
+  //   mldsa65
+  //   mldsa87
   //   rsa_pkcs1_sha1
   //   ecdsa_sha1
   repeated string signature_algorithms = 5;
@@ -317,10 +320,11 @@ message TlsCertificate {
   // algorithms, or compliance policies per certificate.
   //
   // These parameters do not affect certificate selection, which continues to be based only on SNI,
-  // the client's ECDSA capability, and OCSP capability. They are applied after a certificate has
-  // been selected. For a multi-certificate configuration this means each certificate's parameters
-  // must be compatible with the clients that select it: if the selected certificate's parameters
-  // leave nothing in common with the client, the handshake fails and no other certificate is tried.
+  // the client's ECDSA and ML-DSA capabilities, and OCSP capability. They are applied after a
+  // certificate has been selected. For a multi-certificate configuration this means each
+  // certificate's parameters must be compatible with the clients that select it: if the selected
+  // certificate's parameters leave nothing in common with the client, the handshake fails and no
+  // other certificate is tried.
   //
   // Note: because these are overrides rather than constraints, a certificate-level
   // ``tls_minimum_protocol_version`` can lower the floor set by the context-level

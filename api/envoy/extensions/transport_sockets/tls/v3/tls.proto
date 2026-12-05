@@ -273,7 +273,7 @@ message CommonTlsContext {
   // Only a single TLS certificate is supported in client contexts unless
   // ``custom_tls_certificate_selector`` is explicitly defined with ``max_session_keys`` set to 0. In server contexts,
   // :ref:`Multiple TLS certificates <arch_overview_ssl_cert_select>` can be associated with the
-  // same context to allow both RSA and ECDSA certificates and support SNI-based selection.
+  // same context to allow RSA, ECDSA and ML-DSA certificates and support SNI-based selection.
   //
   // If ``tls_certificate_provider_instance`` is set, this field is ignored.
   // If this field is set, ``tls_certificate_sds_secret_configs`` is ignored.

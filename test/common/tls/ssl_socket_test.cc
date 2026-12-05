@@ -40,6 +40,7 @@
 #include "test/common/tls/test_data/san_dns4_cert_info.h"
 #include "test/common/tls/test_data/san_dns_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ecdsa_1_cert_info.h"
+#include "test/common/tls/test_data/san_dns_mldsa65_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_2_cert_info.h"
 #include "test/common/tls/test_data/san_multiple_dns_1_cert_info.h"
@@ -2485,6 +2486,155 @@ TEST_P(SslSocketTest, MultiCertPreferEcdsaOnSniMatch) {
   TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
   testUtil(test_options.setExpectedSni("server1.example.com"));
 }
+
+#ifndef ENVOY_SSL_OPENSSL
+// The OpenSSL compatibility layer does not support ML-DSA signature algorithms.
+namespace {
+
+// Returns a client config that offers `tls_params` and accepts only the certificate with SHA-256
+// hash `cert_hash`.
+std::string mlDsaClientCtxYaml(absl::string_view sni, absl::string_view tls_params,
+                               absl::string_view cert_hash) {
+  return absl::StrCat(sni.empty() ? "" : absl::StrCat("sni: \"", sni, "\"\n"),
+                      "common_tls_context:\n  tls_params:", tls_params,
+                      "\n  validation_context:\n    verify_certificate_hash: ", cert_hash);
+}
+
+constexpr absl::string_view kTls13WithMlDsa65 = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256
+    - mldsa65)EOF";
+
+} // namespace
+
+// An ML-DSA certificate is preferred over ECDSA and RSA ones for a client that offers the signature
+// algorithm of its key, which is only defined for TLS 1.3.
+TEST_P(SslSocketTest, MultiCertPreferMlDsa) {
+  // The ML-DSA certificate is last, so that the preference does not depend on the order.
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_key.pem"
+)EOF";
+
+  struct TestCase {
+    std::string description;
+    std::string sni;
+    std::string tls_params;
+    std::string expected_cert_hash;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"ML-DSA-65 on SNI match", "server1.example.com", std::string(kTls13WithMlDsa65),
+       TEST_SAN_DNS_MLDSA65_1_CERT_256_HASH},
+      // Without SNI, all the certificates are scanned.
+      {"ML-DSA-65 without SNI", "", std::string(kTls13WithMlDsa65),
+       TEST_SAN_DNS_MLDSA65_1_CERT_256_HASH},
+      {"no ML-DSA", "server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // The certificate has an ML-DSA-65 key, which the client does not support.
+      {"ML-DSA-44 only", "server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256
+    - mldsa44)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // TLS 1.2 has no ML-DSA signature algorithms.
+      {"TLS 1.2", "server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256
+    - mldsa65)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(
+        mlDsaClientCtxYaml(test_case.sni, test_case.tls_params, test_case.expected_cert_hash),
+        server_ctx_yaml, true, version_);
+    testUtil(test_options);
+  }
+}
+
+// An RSA certificate is selected over an ML-DSA one that the client does not support.
+TEST_P(SslSocketTest, MultiCertSkipUnsupportedMlDsa) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/no_san_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+)EOF";
+  TestUtilOptions test_options(mlDsaClientCtxYaml("server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256
+    - rsa_pss_rsae_sha256)EOF",
+                                                  TEST_SAN_DNS_RSA_1_CERT_256_HASH),
+                               server_ctx_yaml, true, version_);
+  testUtil(test_options);
+}
+
+// With envoy.reloadable_features.tls_mldsa_certificate_selection disabled, an ML-DSA certificate is
+// handled like an RSA one, so the ECDSA certificate is preferred.
+TEST_P(SslSocketTest, MultiCertMlDsaSelectionDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_mldsa_certificate_selection", "false"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+)EOF";
+  TestUtilOptions test_options(mlDsaClientCtxYaml("server1.example.com", kTls13WithMlDsa65,
+                                                  TEST_SAN_DNS_ECDSA_1_CERT_256_HASH),
+                               server_ctx_yaml, true, version_);
+  testUtil(test_options);
+}
+#endif
 
 // On SNI match, the RSA certificate will be selected if ECDSA cert is not present.
 TEST_P(SslSocketTest, MultiCertPickRSAOnSniMatch) {
