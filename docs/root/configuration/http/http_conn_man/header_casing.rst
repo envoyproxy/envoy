@@ -47,5 +47,12 @@ The following is an example configuration which will preserve HTTP/1 header case
 
    When Stateful formatters are used, headers added internally by Envoy or by filters (e.g. the Lua filter) will still be lowercased.
 
-.. literalinclude:: _include/preserve-case.yaml
-    :language: yaml
+.. yamlinclude:: _include/preserve-case.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_protocol_options.header_key_format
+       clusters[name=service_foo]
+          typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config.http_protocol_options.header_key_format

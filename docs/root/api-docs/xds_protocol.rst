@@ -836,7 +836,7 @@ A single ADS stream is available per Envoy instance.
 
 An example minimal ``bootstrap.yaml`` fragment for ADS configuration is:
 
-.. literalinclude:: ../_include/ads.yaml
+.. yamlinclude:: ../_include/ads.yaml
 
 .. _xds_protocol_delta:
 .. _extension_envoy.config_subscription.delta_grpc:
