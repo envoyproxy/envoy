@@ -14942,6 +14942,23 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_lb_get_healthy_host_stat returns the value of a per-host stat
+ for a healthy host at the given priority and index.
+
+ @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
+ @param priority is the priority level.
+ @param index is the index of the host within healthy hosts.
+ @param stat is the host stat to query.
+ @return the stat value, or 0 if the host was not found or the stat is invalid.*/
+    pub fn envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr: envoy_dynamic_module_type_lb_envoy_ptr,
+        priority: u32,
+        index: usize,
+        stat: envoy_dynamic_module_type_host_stat,
+    ) -> u64;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_lb_config_define_counter is called by the module during
  initialization to create a template for generating Stats::Counters with the given name and
  labels during the lifecycle of the module.

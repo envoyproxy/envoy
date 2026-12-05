@@ -1106,6 +1106,10 @@ WEAK_STUB(uint64_t, envoy_dynamic_module_callback_lb_get_host_stat, 0,
           envoy_dynamic_module_type_lb_envoy_ptr, uint32_t, size_t,
           envoy_dynamic_module_type_host_stat)
 
+WEAK_STUB(uint64_t, envoy_dynamic_module_callback_lb_get_healthy_host_stat, 0,
+          envoy_dynamic_module_type_lb_envoy_ptr, uint32_t, size_t,
+          envoy_dynamic_module_type_host_stat)
+
 WEAK_STUB(envoy_dynamic_module_type_metrics_result,
           envoy_dynamic_module_callback_lb_config_define_counter,
           envoy_dynamic_module_type_metrics_result_Success,
