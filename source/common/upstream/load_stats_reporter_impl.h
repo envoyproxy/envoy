@@ -41,6 +41,12 @@ namespace Upstream {
  *     - Current `rq_active_` is non-zero.
  *     - Latched `rq_total_` is non-zero.
  *     - Any custom load metrics are non-zero in `LoadMetricStats`.
+ * - envoy.restart_features.lrs_skip_idle_clusters: If true, the hosts of a cluster are only
+ *   visited (and their stats latched) when the cluster's host load updates
+ *   (`ClusterInfo::hostLoadUpdates()`) were marked since the last report or the last visit found
+ *   requests in progress. This does not change what is reported: a cluster that is skipped would
+ *   not have contributed any locality stats. It merely avoids walking the hosts of idle clusters,
+ *   which dominates the cost of load reporting with many clusters.
  */
 class LoadStatsReporterImpl
     : public LoadStatsReporter,
@@ -74,6 +80,10 @@ private:
 
     // Start of the current measurement interval.
     std::chrono::steady_clock::duration interval_start;
+    // Whether the last visit of the cluster's hosts found requests in progress. Such clusters are
+    // visited again on the next report so that total_requests_in_progress keeps being reported.
+    // Starts out true so that a newly tracked cluster is always visited at least once.
+    bool requests_in_progress{true};
     // Generation stamp assigned by startLoadReportPeriod(). Entries that were not (re)selected in
     // the current generation are no longer tracked.
     uint64_t generation{0};
@@ -89,10 +99,12 @@ private:
   // interval.
   void addClusterStats(envoy::service::load_stats::v3::LoadStatsRequest& request,
                        absl::string_view cluster_name, const Cluster& cluster,
-                       ClusterLoadReportState& state, bool report_load_for_non_zero_stats);
+                       ClusterLoadReportState& state, bool skip_idle_clusters,
+                       bool report_load_for_non_zero_stats);
   // Latches the load stats of all hosts of cluster and appends the resulting locality (and
   // optionally endpoint) stats to cluster_stats.
-  void addLocalityStats(envoy::config::endpoint::v3::ClusterStats& cluster_stats,
+  // @return whether any host of the cluster has requests in progress.
+  bool addLocalityStats(envoy::config::endpoint::v3::ClusterStats& cluster_stats,
                         const Cluster& cluster, bool report_load_for_non_zero_stats);
   // Marks cluster_name as selected for the current generation and, if it was not tracked yet,
   // starts tracking it with a measurement interval starting now.
