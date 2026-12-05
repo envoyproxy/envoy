@@ -140,21 +140,12 @@ Available field names:
 
 Example usage in access log configuration:
 
-.. code-block:: yaml
-
-  access_log:
-    - name: envoy.access_loggers.stdout
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
-        log_format:
-          json_format:
-            # Individual field access
-            ext_proc_header_latency: "%FILTER_STATE(envoy.filters.http.ext_proc:FIELD:request_header_latency_us)%"
-            ext_proc_body_calls: "%FILTER_STATE(envoy.filters.http.ext_proc:FIELD:request_body_call_count)%"
-            # Full structured data
-            ext_proc_all_stats: "%FILTER_STATE(envoy.filters.http.ext_proc:TYPED)%"
-            # Compact format
-            ext_proc_summary: "%FILTER_STATE(envoy.filters.http.ext_proc:PLAIN)%"
+.. yamlinclude:: _include/ext-proc-filter-state-access-log.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
 
 .. note::
 

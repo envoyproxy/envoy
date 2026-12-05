@@ -121,25 +121,8 @@ To establish reverse tunnels to multiple upstream clusters simultaneously, use t
 field on the listener. Each address in this list specifies an additional upstream cluster and the number
 of connections to establish to each of its resolved endpoints.
 
-.. code-block:: yaml
-
-  name: multi_cluster_listener
-  address:
-    socket_address:
-      address: "rc://node-1:downstream-cluster:tenant-a@cluster-a:2"
-      port_value: 0
-  additional_addresses:
-  - address:
-      socket_address:
-        address: "rc://node-1:downstream-cluster:tenant-a@cluster-b:3"
-        port_value: 0
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: dynamic_cluster
+.. yamlinclude:: _include/reverse-tunnel-initiator.yaml
+    :path: static_resources.listeners[name=multi_cluster_listener]
 
 This configuration establishes:
 
@@ -151,30 +134,13 @@ This configuration establishes:
 TLS configuration
 ~~~~~~~~~~~~~~~~~
 
-For secure reverse tunnel establishment, configure a TLS transport socket on the upstream cluster.
-The example below shows mutual TLS (mTLS) configuration with certificate pinning:
+For secure reverse tunnel establishment, configure a TLS transport socket on each upstream cluster
+the listener connects to. The example below shows mutual TLS (mTLS) configuration with certificate
+pinning on ``cluster-a`` (``cluster-b`` is configured the same way):
 
-.. code-block:: yaml
-
-  name: upstream-cluster
-  type: STRICT_DNS
-  connect_timeout: 30s
-  transport_socket:
-    name: envoy.transport_sockets.tls
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-      common_tls_context:
-        tls_certificates:
-        - certificate_chain:
-            filename: "/etc/ssl/certs/client-cert.pem"
-          private_key:
-            filename: "/etc/ssl/private/client-key.pem"
-        validation_context:
-          filename: "/etc/ssl/certs/ca-cert.pem"
-          verify_certificate_spki:
-          - "NdQcW/8B5PcygH/5tnDNXeA2WS/2JzV3K1PKz7xQlKo="
-        alpn_protocols: ["h2", "http/1.1"]
-      sni: upstream-envoy.example.com
+.. yamlinclude:: _include/reverse-tunnel-initiator.yaml
+    :path: static_resources.clusters[name=cluster-a]
+    :emphasize: transport_socket
 
 This configuration provides mutual TLS authentication between the initiator and responder Envoys.
 The client certificate authenticates the initiator, while the server certificate and SPKI pinning

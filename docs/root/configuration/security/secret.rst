@@ -72,52 +72,12 @@ Example one: static_resource
 
 This example show how to configure secrets in the static_resource:
 
-.. code-block:: yaml
-
-  static_resources:
-    secrets:
-      - name: server_cert
-        tls_certificate:
-          certificate_chain:
-            filename: certs/servercert.pem
-          private_key:
-            filename: certs/serverkey.pem
-      - name: client_cert
-        tls_certificate:
-          certificate_chain:
-            filename: certs/clientcert.pem
-          private_key:
-            filename: certs/clientkey.pem
-      - name: validation_context
-        validation_context:
-          trusted_ca:
-            filename: certs/cacert.pem
-          verify_certificate_hash:
-            E0:F3:C8:CE:5E:2E:A3:05:F0:70:1F:F5:12:E3:6E:2E:97:92:82:84:A2:28:BC:F7:73:32:D3:39:30:A1:B6:FD
-    clusters:
-      - connect_timeout: 0.25s
-        load_assignment:
-          cluster_name: local_service_tls
-          ...
-          transport_socket:
-            name: envoy.transport_sockets.tls
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-              common_tls_context:
-                tls_certificate_sds_secret_configs:
-                - name: client_cert
-    listeners:
-      ....
-      filter_chains:
-        transport_socket:
-          name: envoy.transport_sockets.tls
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-            common_tls_context:
-              tls_certificate_sds_secret_configs:
-              - name: server_cert
-              validation_context_sds_secret_config:
-                name: validation_context
+.. yamlinclude:: _include/secret-static.yaml
+    :emphasize:
+       static_resources.secrets
+       static_resources.listeners[name=listener_0]
+          filter_chains[0].transport_socket
+       static_resources.clusters[name=local_service_tls].transport_socket
 
 
 In this example, certificates are specified in the bootstrap static_resource, they are not fetched remotely. In the config, *secrets* static resource has 3 secrets: **client_cert**, **server_cert** and **validation_context**. In the cluster config, one of hosts uses **client_cert** in its *tls_certificate_sds_secret_configs*. In the listeners section, one of them uses **server_cert** in its *tls_certificate_sds_secret_configs* and **validation_context** for its *validation_context_sds_secret_config*.
@@ -144,41 +104,9 @@ This example shows how to set up xDS connection by sourcing SDS configuration fr
 The certificate and key files are watched with inotify and reloaded automatically without restart.
 In contrast, :ref:`sds_server_example` requires a restart to reload xDS certificates and key after update.
 
-.. code-block:: yaml
-
-    clusters:
-    - name: control_plane
-      type: LOGICAL_DNS
-      connect_timeout: 1s
-      load_assignment:
-        cluster_name: control_plane
-        endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: controlplane
-                  port_value: 8443
-      typed_extension_protocol_options:
-        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-          explicit_http_config:
-            http2_protocol_options: {}
-      transport_socket:
-        name: "envoy.transport_sockets.tls"
-        typed_config:
-          "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
-          common_tls_context:
-            tls_certificate_sds_secret_configs:
-              name: tls_sds
-              sds_config:
-                path_config_source:
-                  path: /etc/envoy/tls_certificate_sds_secret.yaml
-            validation_context_sds_secret_config:
-              name: validation_context_sds
-              sds_config:
-                path_config_source:
-                  path: /etc/envoy/validation_context_sds_secret.yaml
+.. yamlinclude:: _include/secret-xds-certificate-rotation.yaml
+    :path: static_resources.clusters[name=control_plane]
+    :emphasize: transport_socket
 
 When filesystem notifications are unreliable or a custom deployment model does not generate
 the move or modification events handled by watching the path or directory, configure :ref:`poll_interval
@@ -186,12 +114,11 @@ the move or modification events handled by watching the path or directory, confi
 ``path_config_source``. Envoy will poll both the SDS configuration file and the same secret files
 that are watched in event-based mode:
 
-.. code-block:: yaml
-
-    sds_config:
-      path_config_source:
-        path: /etc/envoy/tls_certificate_sds_secret.yaml
-        poll_interval: 5s
+.. yamlinclude:: _include/secret-xds-certificate-rotation-poll.yaml
+    :path:
+       static_resources.clusters[name=control_plane]
+       transport_socket.typed_config.common_tls_context
+       tls_certificate_sds_secret_configs[name=tls_sds].sds_config
 
 Paths to client certificate, including client's certificate chain and private key are given in SDS config file ``/etc/envoy/tls_certificate_sds_secret.yaml``:
 

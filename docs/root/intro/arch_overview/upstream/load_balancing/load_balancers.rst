@@ -68,19 +68,8 @@ child endpoint-picking policy under the :ref:`WrrLocality
 
 Example configuration using WrrLocality with ClientSideWeightedRoundRobin as child:
 
-.. code-block:: yaml
-
-  load_balancing_policy:
-    policies:
-    - typed_extension_config:
-        name: envoy.load_balancing_policies.wrr_locality
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality
-          endpoint_picking_policy:
-            typed_extension_config:
-              name: envoy.load_balancing_policies.client_side_weighted_round_robin
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin
+.. yamlinclude:: _include/load-balancers-wrr-locality.yaml
+    :path: static_resources.clusters[name=service].load_balancing_policy
 
 See the API reference above for full configuration details.
 
