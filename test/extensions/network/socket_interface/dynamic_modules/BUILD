@@ -49,6 +49,7 @@ envoy_extension_cc_dyn_module_test(
         "//source/extensions/network/socket_interface/dynamic_modules:config",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/server:server_factory_context_mocks",
+        "//test/test_common:logging_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/extensions/network/socket_interface/dynamic_modules/v3:pkg_cc_proto",
@@ -64,6 +65,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:socket_interface_test",
     ],
     extension_names = ["envoy.extensions.network.socket_interface.dynamic_modules"],
+    rbe_pool = {"gcc": {"build": "linux_x64_large"}},
     # The extension is supported on POSIX platforms only.
     tags = ["skip_on_windows"],
     deps = [

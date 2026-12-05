@@ -21971,7 +21971,8 @@ bool envoy_dynamic_module_on_socket_interface_ip_family_supported(
  *
  * When the module creates the socket, it hands the file descriptor to Envoy, which owns and closes
  * it from the point this returns. The file descriptor must have the requested address family and
- * socket type; Envoy rejects one that does not, as it does a flag the socket cannot use, closing
+ * socket type, and an IP stream socket must take TCP_NODELAY, as TCP does; Envoy rejects one that
+ * does not, as it does a flag the socket cannot use, closing
  * the file descriptor and treating the creation as failed. It must also be non-blocking, which
  * Envoy does not check: a blocking one stalls its thread. Envoy does not tell the hook whether the
  * socket becomes a listen or a client socket, and a client socket that sets HandsOverConnections
@@ -21986,7 +21987,8 @@ bool envoy_dynamic_module_on_socket_interface_ip_family_supported(
  * path, which for an abstract socket is "@" followed by the name. It is empty when Envoy creates
  * the socket without a concrete address.
  * @param port is the port of the address, or 0 for AF_UNIX sockets and empty addresses.
- * @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX.
+ * @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX. Where
+ * Envoy maps IPv4 onto IPv6 sockets, as on Android, an IPv4 address gets AF_INET6.
  * @param socket_v6only is whether the socket must be IPv6-only.
  * @param options are the socket creation options from Envoy.
  * @param fd_out is where the module writes the file descriptor of the created socket before it
@@ -22028,7 +22030,10 @@ void envoy_dynamic_module_on_socket_interface_socket_close(
  * envoy_dynamic_module_on_socket_interface_socket_duplicate is called when Envoy copies a socket
  * that sets a flag, for example a listen socket for each worker when the listener does not use
  * reuse_port, or on a listener update. The module creates the copy's file descriptor, for example
- * with dup(2), and its own per-socket state, and the copy keeps the original's flags. This hook is
+ * with dup(2), and its own per-socket state, and the copy keeps the original's flags. The file
+ * descriptor must have the original's address family and type, and an IP one must take
+ * TCP_NODELAY. Envoy refuses the original's own file descriptor or per-socket state, which it
+ * neither closes nor releases, and closes and releases any other copy it rejects. This hook is
  * required when the module implements the I/O hooks or the accept hook.
  *
  * Envoy copies a listen socket on the main thread during a listener update while the socket's
@@ -22149,11 +22154,13 @@ envoy_dynamic_module_on_socket_interface_io_shutdown(
  * calling this hook until it returns Again or the listener stops accepting.
  *
  * From the point this returns Success, Envoy owns the file descriptor and closes it. It must be a
- * connected stream socket of the listen socket's address family; for AF_UNIX it must have a name,
- * which Envoy reports as the peer address. Envoy rejects a file descriptor that does not, as it
- * does a flag the connection cannot use, closing the file descriptor. It must also be
- * non-blocking, which Envoy does not check. After Error, Envoy calls this hook again only once the
- * module reports Read or the listener is re-enabled.
+ * connected stream socket of the listen socket's address family, and an IP one must take
+ * TCP_NODELAY, as TCP does. An AF_UNIX one needs a name, which Envoy reports as the peer address,
+ * unless the module reports the peer address. Envoy rejects a file descriptor that does not, as it
+ * does a flag the connection cannot use, closing the file descriptor. It also refuses the listen
+ * socket's own file descriptor or per-socket state, which it neither closes nor releases. It must
+ * also be non-blocking, which Envoy does not check. After Error, Envoy calls this hook again only
+ * once the module reports Read or the listener is re-enabled.
  *
  * This hook is optional, and independent of the I/O hooks.
  *

@@ -195,6 +195,15 @@ private:
   bool progress_{false};
 };
 
+/**
+ * Returns why fd is not a socket of the given family and type, or an empty string when it is.
+ * Envoy sets TCP_NODELAY on every IP stream connection and aborts if that fails, so an IP stream
+ * socket must also take it, which rules out a protocol such as SCTP. own_addr receives the socket's
+ * own address.
+ */
+absl::string_view socketKindRejection(os_fd_t fd, int domain, int type, sockaddr_storage& own_addr,
+                                      socklen_t& own_addr_len);
+
 // Converts an fd a module returned, mapping a value outside the fd range to INVALID_SOCKET so a
 // truncated value never names another socket.
 inline os_fd_t toOsFd(int64_t fd) {

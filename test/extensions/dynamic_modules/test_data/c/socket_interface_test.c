@@ -46,6 +46,8 @@ static int fd_open_at_close = 0;
 
 static int force_bad_fd = 0;
 static int fail_io = 0;
+// Whether the next accept hands over an invalid file descriptor, which Envoy rejects.
+static int reject_next_accept = 0;
 static int listen_mode = 0;
 static int report_accept_addresses = 0;
 // 1 reports a write of 0 bytes, 2 reports 5 bytes more than offered on reads and writes, and 3
@@ -56,7 +58,8 @@ static int create_flags_mode = 0;
 // Hands over a connection with 1 no flags, 2 an invalid flag, 3 DelegateIo but no per-socket
 // state, 4 an unconnected socket, 5 an invalid port, 6 an IPv6 address, 7 v4-mapped IPv6
 // addresses, 8 a v4-mapped peer beside no local address, 9 a file descriptor above the int range,
-// or 10 the listen socket's own file descriptor and state.
+// 10 the listen socket's own file descriptor and state, or 11 a v4-mapped local address beside no
+// peer address, over a connection whose kernel peer is v4-mapped too.
 static int accept_mode = 0;
 static char greeting[64];
 static size_t greeting_length = 0;
@@ -94,10 +97,16 @@ static test_socket_state* new_state(int fd, int peer_fd) {
 }
 
 // Creates a connected IPv4 TCP pair: the client side goes to Envoy, the peer stays in the state.
-static test_socket_state* create_connected_pair(int domain) {
+// With mapped, an AF_INET6 pair connects dual-stack over ::ffff:127.0.0.1, so the kernel reports
+// v4-mapped addresses.
+static test_socket_state* create_connected_pair(int domain, int mapped) {
   int listener = socket(domain, SOCK_STREAM, 0);
   if (listener < 0) {
     return NULL;
+  }
+  const int v6only = 0;
+  if (mapped) {
+    setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
   }
   struct sockaddr_storage addr;
   memset(&addr, 0, sizeof(addr));
@@ -105,6 +114,11 @@ static test_socket_state* create_connected_pair(int domain) {
   if (domain == AF_INET6) {
     ((struct sockaddr_in6*)&addr)->sin6_family = AF_INET6;
     ((struct sockaddr_in6*)&addr)->sin6_addr = in6addr_loopback;
+    if (mapped) {
+      static const unsigned char mapped_loopback[16] = {0, 0, 0,    0,    0,   0, 0, 0,
+                                                        0, 0, 0xff, 0xff, 127, 0, 0, 1};
+      memcpy(&((struct sockaddr_in6*)&addr)->sin6_addr, mapped_loopback, sizeof(mapped_loopback));
+    }
     addr_len = sizeof(struct sockaddr_in6);
   } else {
     ((struct sockaddr_in*)&addr)->sin_family = AF_INET;
@@ -121,6 +135,9 @@ static test_socket_state* create_connected_pair(int domain) {
   if (client_fd < 0) {
     close(listener);
     return NULL;
+  }
+  if (mapped) {
+    setsockopt(client_fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
   }
   if (connect(client_fd, (struct sockaddr*)&addr, bind_len) < 0) {
     close(listener);
@@ -236,7 +253,7 @@ envoy_dynamic_module_on_socket_interface_socket(
   if (domain != AF_INET || !stream) {
     return envoy_dynamic_module_type_socket_interface_creation_result_UseDefault;
   }
-  test_socket_state* state = create_connected_pair(AF_INET);
+  test_socket_state* state = create_connected_pair(AF_INET, 0);
   if (state == NULL) {
     return envoy_dynamic_module_type_socket_interface_creation_result_Error;
   }
@@ -467,6 +484,11 @@ envoy_dynamic_module_on_socket_interface_accept(
     return envoy_dynamic_module_type_socket_interface_io_status_Again;
   }
   pending_accepts--;
+  if (reject_next_accept) {
+    reject_next_accept = 0;
+    *fd_out = -1;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
+  }
   if (force_bad_fd) {
     *fd_out = -1;
     return envoy_dynamic_module_type_socket_interface_io_status_Success;
@@ -482,8 +504,9 @@ envoy_dynamic_module_on_socket_interface_accept(
     return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
   const bool unix_domain = listen_state->domain == AF_UNIX;
-  test_socket_state* state =
-      unix_domain ? create_unix_pair() : create_connected_pair(listen_state->domain);
+  test_socket_state* state = unix_domain
+                                 ? create_unix_pair()
+                                 : create_connected_pair(listen_state->domain, accept_mode == 11);
   if (state == NULL) {
     return envoy_dynamic_module_type_socket_interface_io_status_Error;
   }
@@ -507,6 +530,13 @@ envoy_dynamic_module_on_socket_interface_accept(
     *flags_out = 0;
   } else if (accept_mode == 2) {
     *flags_out = envoy_dynamic_module_type_socket_interface_socket_flag_HandsOverConnections;
+  }
+  if (accept_mode == 11) {
+    static const char mapped_local[] = "::ffff:10.1.2.3";
+    local_address_out->address.ptr = mapped_local;
+    local_address_out->address.length = strlen(mapped_local);
+    local_address_out->port = 443;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
   if (accept_mode == 8) {
     static const char mapped_peer[] = "::ffff:10.9.8.7";
@@ -540,6 +570,8 @@ envoy_dynamic_module_on_socket_interface_accept(
 void setSocketInterfaceTestForceBadFd(int enabled) { force_bad_fd = enabled; }
 
 void setSocketInterfaceTestFailIo(int enabled) { fail_io = enabled; }
+
+void setSocketInterfaceTestRejectNextAccept(int enabled) { reject_next_accept = enabled; }
 
 void setSocketInterfaceTestByteReport(int mode) { byte_report = mode; }
 

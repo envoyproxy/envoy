@@ -140,6 +140,39 @@ TEST_F(DynamicModuleSocketInterfaceCreationOnlyIntegrationTest, ModuleCreatedSoc
   ASSERT_TRUE(upstream_connection->close());
 }
 
+// The admin listener's socket is created before the interface is installed, so it never reaches the
+// module: the module fails every socket to the admin's address, and the server still starts.
+class DynamicModuleSocketInterfaceAdminIntegrationTest
+    : public DynamicModuleSocketInterfaceCreationOnlyIntegrationTest {
+public:
+  DynamicModuleSocketInterfaceAdminIntegrationTest() {
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_admin()->mutable_address()->mutable_socket_address()->set_address(
+          "127.0.0.2");
+      auto* typed_config = bootstrap.mutable_bootstrap_extensions(0)->mutable_typed_config();
+      DynamicModuleSocketInterface proto_config;
+      ASSERT_TRUE(typed_config->UnpackTo(&proto_config));
+      Protobuf::StringValue mode;
+      mode.set_value("fail_127_0_0_2");
+      ASSERT_TRUE(proto_config.mutable_socket_interface_config()->PackFrom(mode));
+      ASSERT_TRUE(typed_config->PackFrom(proto_config));
+    });
+  }
+};
+
+TEST_F(DynamicModuleSocketInterfaceAdminIntegrationTest, AdminSocketNeverReachesTheModule) {
+  BaseIntegrationTest::initialize();
+  EXPECT_EQ("127.0.0.2", test_server_->server()
+                             .admin()
+                             ->socket()
+                             .connectionInfoProvider()
+                             .localAddress()
+                             ->ip()
+                             ->addressAsString());
+  EXPECT_EQ(0, test_server_->counter("dynamic_modules.socket_interface.creation_only.socket_failed")
+                   ->value());
+}
+
 // Two workers without reuse_port, so the second worker's listen socket is a copy. Each handed-over
 // connection serves "hello" from the module's memory over a socket the kernel never signals,
 // reported before Envoy registers it, and runs through tcp_proxy to the upstream.

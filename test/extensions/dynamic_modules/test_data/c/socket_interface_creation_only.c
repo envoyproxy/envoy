@@ -16,6 +16,7 @@
 // - "flag_without_hooks": an IPv4 socket with the DelegateIo flag, which needs I/O hooks this
 //   module does not implement.
 // - "wrong_family": an IPv6 socket for an IPv4 request.
+// - "fail_127_0_0_2": Error for a socket to 127.0.0.2, and otherwise as empty.
 
 static int config_dummy = 0;
 
@@ -25,6 +26,7 @@ typedef enum {
   mode_error,
   mode_flag_without_hooks,
   mode_wrong_family,
+  mode_fail_127_0_0_2,
 } creation_mode;
 
 static creation_mode mode = mode_create;
@@ -53,6 +55,8 @@ envoy_dynamic_module_on_socket_interface_config_new(
     mode = mode_flag_without_hooks;
   } else if (config_is(config, "wrong_family")) {
     mode = mode_wrong_family;
+  } else if (config_is(config, "fail_127_0_0_2")) {
+    mode = mode_fail_127_0_0_2;
   } else {
     mode = mode_create;
   }
@@ -79,10 +83,12 @@ envoy_dynamic_module_on_socket_interface_socket(
     uint32_t* flags_out,
     envoy_dynamic_module_type_socket_interface_socket_module_ptr* socket_module_ptr_out) {
   (void)config_module_ptr;
-  (void)address;
   (void)port;
   (void)socket_v6only;
   (void)options;
+  if (mode == mode_fail_127_0_0_2 && config_is(address, "127.0.0.2")) {
+    return envoy_dynamic_module_type_socket_interface_creation_result_Error;
+  }
   if (mode == mode_default) {
     return envoy_dynamic_module_type_socket_interface_creation_result_UseDefault;
   }
@@ -93,8 +99,14 @@ envoy_dynamic_module_on_socket_interface_socket(
       socket_type != envoy_dynamic_module_type_socket_interface_socket_type_Stream) {
     return envoy_dynamic_module_type_socket_interface_creation_result_UseDefault;
   }
-  int fd = socket(mode == mode_wrong_family ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+  int fd = socket(mode == mode_wrong_family ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
+    return envoy_dynamic_module_type_socket_interface_creation_result_Error;
+  }
+  // SOCK_NONBLOCK is Linux-only.
+  const int fd_flags = fcntl(fd, F_GETFL, 0);
+  if (fd_flags < 0 || fcntl(fd, F_SETFL, fd_flags | O_NONBLOCK) < 0) {
+    close(fd);
     return envoy_dynamic_module_type_socket_interface_creation_result_Error;
   }
   int one = 1;

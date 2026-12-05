@@ -54,6 +54,7 @@ extern "C" {
   fn socket(domain: i32, socket_type: i32, protocol: i32) -> i32;
   fn connect(fd: i32, addr: *const SockAddrIn, len: u32) -> i32;
   fn dup(fd: i32) -> i32;
+  fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
 }
 
 // The unit test build links the module as an executable where the host symbols do not exist, so
@@ -70,11 +71,16 @@ unsafe fn connect(_fd: i32, _addr: *const SockAddrIn, _len: u32) -> i32 {
 unsafe fn dup(_fd: i32) -> i32 {
   -1
 }
+#[cfg(test)]
+unsafe fn recv(_fd: i32, _buf: *mut u8, _len: usize, _flags: i32) -> isize {
+  -1
+}
 
 const AF_INET: i32 = 2;
 const SOCK_STREAM: i32 = 1;
 const SOCK_NONBLOCK: i32 = 0o4000;
 const EINPROGRESS: i32 = 115;
+const MSG_PEEK: i32 = 2;
 
 #[repr(C)]
 struct SockAddrIn {
@@ -378,6 +384,18 @@ impl SocketIo for GreetingSocket {
   fn io_shutdown(&mut self, how: i32) -> SocketShutdownStatus {
     self.inner.io_shutdown(how)
   }
+
+  fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketIo>)> {
+    // The copy takes over the connection, so it serves the rest of the greeting.
+    let (fd, inner) = self.inner.copy()?;
+    Some((
+      fd,
+      Box::new(GreetingSocket {
+        greeting: std::mem::take(&mut self.greeting),
+        inner,
+      }),
+    ))
+  }
 }
 
 // =================================================================================================
@@ -403,6 +421,14 @@ impl PassthroughSocket {
   fn stream(&self) -> ManuallyDropStream {
     unsafe { ManuallyDropStream::new(self.fd) }
   }
+
+  fn copy(&self) -> Option<(i64, PassthroughSocket)> {
+    let fd = unsafe { dup(self.fd) };
+    if fd < 0 {
+      return None;
+    }
+    Some((fd as i64, PassthroughSocket::new(fd)))
+  }
 }
 
 impl SocketIo for PassthroughSocket {
@@ -413,19 +439,26 @@ impl SocketIo for PassthroughSocket {
   fn io_read(&mut self, slices: &mut [&mut [MaybeUninit<u8>]], peek: bool) -> SocketIoStatus {
     let mut total = 0usize;
     for slice in slices.iter_mut() {
-      // The read syscall only writes into the slice, so handing it over uninitialized is safe.
-      let buf =
-        unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), slice.len()) };
-      let result = if peek {
-        self.stream().peek(buf)
+      // The slice may be uninitialized, so recv(2) writes through its raw pointer rather than a
+      // byte slice formed over it.
+      let n = unsafe {
+        recv(
+          self.fd,
+          slice.as_mut_ptr().cast::<u8>(),
+          slice.len(),
+          if peek { MSG_PEEK } else { 0 },
+        )
+      };
+      let result = if n < 0 {
+        Err(std::io::Error::last_os_error())
       } else {
-        self.stream().read(buf)
+        Ok(n as usize)
       };
       match result {
         Ok(n) => {
           total += n;
           // A short read ends the prefix, and a peek only looks at the first slice.
-          if n < buf.len() || peek {
+          if n < slice.len() || peek {
             break;
           }
         },
@@ -473,6 +506,11 @@ impl SocketIo for PassthroughSocket {
       Ok(()) => SocketShutdownStatus::Done,
       Err(_) => SocketShutdownStatus::Error,
     }
+  }
+
+  fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketIo>)> {
+    let (fd, copy) = self.copy()?;
+    Some((fd, Box::new(copy)))
   }
 }
 

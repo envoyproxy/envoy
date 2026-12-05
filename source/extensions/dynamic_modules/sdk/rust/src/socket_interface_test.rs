@@ -93,7 +93,7 @@ impl SocketIo for TestIo {
   }
 }
 
-// An I/O object that keeps the trait's default shutdown and duplicate.
+// An I/O object that keeps the trait's default shutdown and declines copies.
 struct DefaultIo;
 
 impl SocketIo for DefaultIo {
@@ -103,6 +103,9 @@ impl SocketIo for DefaultIo {
   }
   fn io_write(&mut self, _buffers: &[&[u8]]) -> SocketIoStatus {
     SocketIoStatus::Again
+  }
+  fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketIo>)> {
+    None
   }
 }
 
@@ -122,6 +125,13 @@ impl SocketAcceptor for TestAcceptor {
     record(&self.calls, "accept");
     match self.outcome {
       "accept" => panic!("accept panic"),
+      "panic_once" => {
+        if !recorded(&self.calls, "accept_panicked") {
+          record(&self.calls, "accept_panicked");
+          panic!("accept panic");
+        }
+        SocketAcceptResult::Again
+      },
       "again" => SocketAcceptResult::Again,
       "error" => SocketAcceptResult::Error,
       "kernel" => SocketAcceptResult::Accepted {
@@ -184,6 +194,17 @@ impl SocketInterfaceConfig for TestConfig {
     record(
       &self.calls,
       &format!("socket {}:{}", creation.address, creation.port),
+    );
+    record(
+      &self.calls,
+      &format!(
+        "creation {:?} domain={} v6only={} mptcp={} cache={}",
+        creation.socket_type,
+        creation.domain,
+        creation.socket_v6only,
+        creation.mptcp_enabled,
+        creation.max_addresses_cache_size
+      ),
     );
     if self.panic_on == "socket" {
       panic!("socket panic");
@@ -315,7 +336,12 @@ fn read_one(
 fn write_abc(
   state: abi::envoy_dynamic_module_type_socket_interface_socket_module_ptr,
 ) -> (envoy_dynamic_module_type_socket_interface_io_status, u64) {
-  let buffers = [envoy_buffer(b"ab"), envoy_buffer(b""), envoy_buffer(b"c")];
+  // Envoy can pass an empty buffer with a null pointer.
+  let empty = abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: ptr::null(),
+    length: 0,
+  };
+  let buffers = [envoy_buffer(b"ab"), empty, envoy_buffer(b"c")];
   let mut transferred: u64 = 0;
   let status = unsafe {
     envoy_dynamic_module_on_socket_interface_io_write(
@@ -633,7 +659,45 @@ fn test_io_hooks_map_to_the_abi() {
 }
 
 #[test]
-fn test_default_io_shutdown_and_duplicate() {
+fn test_socket_passes_every_creation_field() {
+  let calls = new_calls();
+  let config_ptr = new_config_ptr(&calls, "", Box::new(|_| SocketCreationResult::UseDefault));
+  let options = envoy_dynamic_module_type_socket_interface_creation_options {
+    mptcp_enabled: true,
+    max_addresses_cache_size: 7,
+  };
+  let mut fd: i64 = -1;
+  let mut flags: u32 = 0;
+  let mut state: abi::envoy_dynamic_module_type_socket_interface_socket_module_ptr =
+    ptr::null_mut();
+  let result = unsafe {
+    envoy_dynamic_module_on_socket_interface_socket(
+      config_ptr,
+      envoy_dynamic_module_type_socket_interface_socket_type::Datagram,
+      envoy_buffer(b"::1"),
+      9090,
+      10, // AF_INET6
+      true,
+      &options,
+      &mut fd,
+      &mut flags,
+      &mut state,
+    )
+  };
+  assert_eq!(
+    result,
+    envoy_dynamic_module_type_socket_interface_creation_result::UseDefault
+  );
+  assert!(recorded(&calls, "socket ::1:9090"));
+  assert!(recorded(
+    &calls,
+    "creation Datagram domain=10 v6only=true mptcp=true cache=7"
+  ));
+  unsafe { envoy_dynamic_module_on_socket_interface_config_destroy(config_ptr) };
+}
+
+#[test]
+fn test_default_io_shutdown_and_declined_duplicate() {
   let io = io_state(Box::new(DefaultIo));
   assert_eq!(
     unsafe { envoy_dynamic_module_on_socket_interface_io_shutdown(ptr::null(), io, 1) },
@@ -827,6 +891,17 @@ fn test_every_hook_recovers_from_panics() {
   assert_eq!(
     call_accept(acceptor).status,
     envoy_dynamic_module_type_socket_interface_io_status::Error
+  );
+  close_state(acceptor);
+  // A panic poisons the acceptor's lock, which the next accept recovers.
+  let acceptor = acceptor_state(new_acceptor(&calls, "panic_once"));
+  assert_eq!(
+    call_accept(acceptor).status,
+    envoy_dynamic_module_type_socket_interface_io_status::Error
+  );
+  assert_eq!(
+    call_accept(acceptor).status,
+    envoy_dynamic_module_type_socket_interface_io_status::Again
   );
   close_state(acceptor);
 

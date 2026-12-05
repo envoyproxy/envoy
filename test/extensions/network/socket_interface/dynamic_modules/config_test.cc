@@ -11,6 +11,7 @@
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -72,6 +73,21 @@ TEST_F(DynamicModuleSocketInterfaceConfigTest, FactoryIsRegistered) {
   EXPECT_EQ("envoy.extensions.network.socket_interface.dynamic_modules", factory->name());
   EXPECT_NE(nullptr, dynamic_cast<DynamicModuleSocketInterfaceProto*>(
                          factory->createEmptyConfigProto().get()));
+}
+
+TEST_F(DynamicModuleSocketInterfaceConfigTest, WarnsWhenAnotherInterfaceIsTheDefault) {
+  context_.bootstrap_.set_default_socket_interface(
+      "envoy.extensions.network.socket_interface.default_socket_interface");
+  EXPECT_LOG_CONTAINS("warn", "so the module is never asked for a socket",
+                      EXPECT_OK(createExtension(makeProto("socket_interface_test", "interface"))));
+}
+
+TEST_F(DynamicModuleSocketInterfaceConfigTest, NoWarningWhenThisInterfaceIsTheDefault) {
+  context_.bootstrap_.set_default_socket_interface(
+      "envoy.extensions.network.socket_interface.dynamic_modules");
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "so the module is never asked for a socket",
+      EXPECT_OK(createExtension(makeProto("socket_interface_test", "interface"))));
 }
 
 TEST_F(DynamicModuleSocketInterfaceConfigTest, ModuleConfigNewReturnsNull) {

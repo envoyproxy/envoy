@@ -134,4 +134,8 @@ test_program(name = "resource_monitor_test")
 
 test_program(name = "memory_tracking_integration_test")
 
-test_program(name = "socket_interface_test")
+# Its socket constants and sockaddr_in layout are Linux's.
+test_program(
+    name = "socket_interface_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)

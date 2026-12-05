@@ -67,20 +67,17 @@ std::string checkCreatedSocket(const DynamicModuleSocketInterfaceConfig& config,
   if (flags != 0 && !config.hotRestartDisabled()) {
     return "a flag while hot restart is enabled";
   }
-  auto& os_sys_calls = Api::OsSysCallsSingleton::get();
   sockaddr_storage own_addr = {};
   socklen_t own_addr_len = sizeof(own_addr);
-  int type = 0;
-  socklen_t type_len = sizeof(type);
-  if (!SOCKET_VALID(fd) ||
-      os_sys_calls.getsockname(fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
-              .return_value_ != 0 ||
-      own_addr.ss_family != domain ||
-      os_sys_calls.getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len).return_value_ != 0 ||
-      type != (stream ? SOCK_STREAM : SOCK_DGRAM)) {
-    return "a file descriptor that is not a socket of the requested family and type";
-  }
-  return "";
+  return std::string(
+      socketKindRejection(fd, domain, stream ? SOCK_STREAM : SOCK_DGRAM, own_addr, own_addr_len));
+}
+
+// The family of an IP socket. As in the standard socket interface, forceV6() puts IPv4 on IPv6
+// sockets.
+int ipSocketDomain(Network::Address::IpVersion version) {
+  return version == Network::Address::IpVersion::v6 || Network::Address::forceV6() ? AF_INET6
+                                                                                   : AF_INET;
 }
 
 } // namespace
@@ -125,7 +122,7 @@ void DynamicModuleSocketInterface::addressToModuleArgs(
     int& domain, bool& socket_v6only) const {
   if (addr->type() == Network::Address::Type::Ip) {
     const auto& ip = *addr->ip();
-    domain = ip.version() == Network::Address::IpVersion::v6 ? AF_INET6 : AF_INET;
+    domain = ipSocketDomain(ip.version());
     address = ip.addressAsString();
     port = ip.port();
     socket_v6only = ip.version() == Network::Address::IpVersion::v6 ? ip.ipv6()->v6only() : false;
@@ -223,8 +220,7 @@ DynamicModuleSocketInterface::socket(Network::Socket::Type socket_type,
   }
   int domain;
   if (addr_type == Network::Address::Type::Ip) {
-    domain = version == Network::Address::IpVersion::v6 || Network::Address::forceV6() ? AF_INET6
-                                                                                       : AF_INET;
+    domain = ipSocketDomain(version);
   } else if (addr_type == Network::Address::Type::Pipe) {
     domain = AF_UNIX;
   } else {
@@ -318,6 +314,13 @@ Server::BootstrapExtensionCreationResult DynamicModuleSocketInterface::createBoo
   RETURN_IF_NOT_OK_REF(module_config_or.status());
   auto& socket_interface_module = module_config_or.value();
   socket_interface_module->setHotRestartDisabled(context.options().hotRestartDisabled());
+  if (const std::string& selected = context.bootstrap().default_socket_interface();
+      selected != name()) {
+    ENVOY_LOG(warn,
+              "Dynamic module socket interface '{}' is configured, but the bootstrap's "
+              "default_socket_interface is '{}', so the module is never asked for a socket",
+              proto_config.socket_interface_name(), selected);
+  }
   return Server::BootstrapExtensionPtr{std::make_unique<DynamicModuleSocketInterfaceExtension>(
       *this, std::move(socket_interface_module))};
 #endif

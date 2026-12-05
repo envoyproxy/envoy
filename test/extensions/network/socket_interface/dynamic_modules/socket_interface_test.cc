@@ -784,7 +784,7 @@ TEST_F(DynamicModuleSocketInterfaceTest, AcceptConvertsV4MappedAddresses) {
 
 // The listener keeps a connection's local and peer addresses in one family: a v4-mapped peer stays
 // IPv6 beside a fixed IPv6 listener address, and becomes IPv4 with a v4-mapped local address on a
-// wildcard listener.
+// wildcard listener, including the kernel's peer when the module reports only the local address.
 TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
   if (!TestEnvironment::shouldRunTestForIpVersion(Network::Address::IpVersion::v6)) {
     GTEST_SKIP() << "The module connects over IPv6 loopback.";
@@ -795,7 +795,8 @@ TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
   for (const auto& [listener_address, accept_mode, version] :
        {std::make_tuple("::1", 8, Network::Address::IpVersion::v6),
         std::make_tuple("::1", 7, Network::Address::IpVersion::v6),
-        std::make_tuple("::", 7, Network::Address::IpVersion::v4)}) {
+        std::make_tuple("::", 7, Network::Address::IpVersion::v4),
+        std::make_tuple("::", 11, Network::Address::IpVersion::v4)}) {
     setSwitch("setSocketInterfaceTestAcceptMode", accept_mode);
     auto address = std::make_shared<Network::Address::Ipv6Instance>(listener_address, 443, nullptr,
                                                                     /*v6only=*/false);
@@ -820,6 +821,42 @@ TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
     accepted->close();
   }
   setSwitch("setSocketInterfaceTestAcceptMode", 0);
+}
+
+// The listener takes one connection per socket event here and stops at a rejected one, and the
+// module reports Read once for both connections, so the second arrives only through redelivery.
+TEST_F(DynamicModuleSocketInterfaceTest, AcceptLoopRedeliversAfterACapOrARejection) {
+  installInterface("socket_interface_test");
+  setSwitch("setSocketInterfaceTestListenMode", 1);
+  testing::NiceMock<Runtime::MockLoader> runtime;
+  for (const bool reject_first : {false, true}) {
+    auto address = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 443);
+    auto socket = std::make_shared<Network::TcpListenSocket>(
+        interface_.socket(Network::Socket::Type::Stream, address, Network::SocketCreationOptions{}),
+        address, nullptr);
+    testing::NiceMock<Network::MockTcpListenerCallbacks> callbacks;
+    Network::TcpListenerImpl listener(
+        *dispatcher_, api_->randomGenerator(), runtime, socket, callbacks, /*bind_to_port=*/true,
+        /*ignore_global_conn_limit=*/false,
+        /*bypass_overload_manager=*/false,
+        /*max_connections_to_accept_per_socket_event=*/1, Server::ThreadLocalOverloadStateOptRef{});
+    std::vector<Network::ConnectionSocketPtr> accepted;
+    ON_CALL(callbacks, onAccept_(testing::_))
+        .WillByDefault([&accepted](Network::ConnectionSocketPtr& socket) {
+          accepted.push_back(std::move(socket));
+        });
+    setSwitch("setSocketInterfaceTestRejectNextAccept", reject_first ? 1 : 0);
+    moduleFunction<void (*)(int)>("queueSocketInterfaceTestConnections")(2);
+    const size_t expected = reject_first ? 1 : 2;
+    for (int i = 0; i < 5 && accepted.size() < expected; ++i) {
+      runAndTakeEvents();
+    }
+    EXPECT_EQ(expected, accepted.size()) << reject_first;
+    for (auto& connection : accepted) {
+      connection->close();
+    }
+  }
+  EXPECT_EQ(1, counter("accept_failed"));
 }
 
 TEST_F(DynamicModuleSocketInterfaceTest, PausedListenerDefersTheAccept) {
@@ -1049,6 +1086,31 @@ TEST(DynamicModuleFailedSocketTest, SocketFailureIsABug) {
   EXPECT_ENVOY_BUG(
       EXPECT_EQ(nullptr, makeFailedIoHandle(AF_INET, Network::Socket::Type::Stream, false)),
       "socket(2) failed");
+}
+
+// Envoy aborts when TCP_NODELAY fails on an IP stream connection, so a stream socket of another
+// protocol, such as SCTP, is refused.
+TEST(DynamicModuleSocketKindTest, IpStreamSocketMustTakeTcpNoDelay) {
+  testing::NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  int family = AF_INET;
+  ON_CALL(os_sys_calls, getsockname(testing::_, testing::_, testing::_))
+      .WillByDefault([&family](os_fd_t, sockaddr* addr, socklen_t*) {
+        addr->sa_family = family;
+        return Api::SysCallIntResult{0, 0};
+      });
+  // The mock's getsockopt returns 1 for an option set to true, which is SOCK_STREAM.
+  static_assert(SOCK_STREAM == 1);
+  os_sys_calls.boolsockopts_[Api::MockOsSysCalls::SockOptKey(5, SOL_SOCKET, SO_TYPE)] = true;
+  ON_CALL(os_sys_calls, getsockopt_(testing::_, IPPROTO_TCP, TCP_NODELAY, testing::_, testing::_))
+      .WillByDefault(testing::Return(-1));
+  sockaddr_storage own_addr = {};
+  socklen_t own_addr_len = sizeof(own_addr);
+  EXPECT_EQ("a stream socket that does not take TCP_NODELAY",
+            socketKindRejection(5, AF_INET, SOCK_STREAM, own_addr, own_addr_len));
+  // An AF_UNIX stream socket has no TCP_NODELAY to take.
+  family = AF_UNIX;
+  EXPECT_EQ("", socketKindRejection(5, AF_UNIX, SOCK_STREAM, own_addr, own_addr_len));
 }
 
 TEST(DynamicModuleSocketInterfaceFallbackTest, WithoutExtensionUsesStandardHandle) {

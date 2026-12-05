@@ -132,6 +132,34 @@ private:
 
 } // namespace
 
+absl::string_view socketKindRejection(os_fd_t fd, int domain, int type, sockaddr_storage& own_addr,
+                                      socklen_t& own_addr_len) {
+  auto& os_sys_calls = Api::OsSysCallsSingleton::get();
+  own_addr_len = sizeof(own_addr);
+  if (!SOCKET_VALID(fd) ||
+      os_sys_calls.getsockname(fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
+              .return_value_ != 0 ||
+      own_addr.ss_family != domain) {
+    return "a file descriptor of another family";
+  }
+  int own_type = 0;
+  socklen_t own_type_len = sizeof(own_type);
+  if (os_sys_calls.getsockopt(fd, SOL_SOCKET, SO_TYPE, &own_type, &own_type_len).return_value_ !=
+          0 ||
+      own_type != type) {
+    return "a file descriptor of another socket type";
+  }
+  if (type == SOCK_STREAM && (domain == AF_INET || domain == AF_INET6)) {
+    int no_delay = 0;
+    socklen_t no_delay_len = sizeof(no_delay);
+    if (os_sys_calls.getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, &no_delay_len)
+            .return_value_ != 0) {
+      return "a stream socket that does not take TCP_NODELAY";
+    }
+  }
+  return {};
+}
+
 Network::IoHandlePtr makeFailedIoHandle(int domain, Network::Socket::Type socket_type,
                                         bool socket_v6only) {
   const int type = socket_type == Network::Socket::Type::Stream ? SOCK_STREAM : SOCK_DGRAM;
@@ -529,17 +557,10 @@ Network::IoHandlePtr DynamicModuleIoHandle::accept(struct sockaddr* addr, sockle
   }
   sockaddr_storage own_addr = {};
   socklen_t own_addr_len = sizeof(own_addr);
-  int socket_type = 0;
-  socklen_t socket_type_len = sizeof(socket_type);
-  if (!SOCKET_VALID(accepted_fd) ||
-      os_sys_calls.getsockname(accepted_fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
-              .return_value_ != 0 ||
-      own_addr.ss_family != domain ||
-      os_sys_calls.getsockopt(accepted_fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_len)
-              .return_value_ != 0 ||
-      socket_type != SOCK_STREAM) {
-    rejectAccepted(accepted_fd, accepted_module_ptr,
-                   "a file descriptor that is not a stream socket of the listener's family");
+  if (const absl::string_view rejection =
+          socketKindRejection(accepted_fd, domain, SOCK_STREAM, own_addr, own_addr_len);
+      !rejection.empty()) {
+    rejectAccepted(accepted_fd, accepted_module_ptr, rejection);
     return nullptr;
   }
   sockaddr_storage peer_addr = {};
@@ -578,11 +599,21 @@ Network::IoHandlePtr DynamicModuleIoHandle::accept(struct sockaddr* addr, sockle
   memcpy(addr, &peer_addr, std::min(peer_addr_len, *addrlen)); // NOLINT(safe-memcpy)
   *addrlen = peer_addr_len;
   if (domain == AF_INET6 && !socket_v6only_) {
-    auto local_v4 = v4MappedAddress(local_address);
-    auto peer_v4 = v4MappedAddress(peer_address);
-    if (local_v4 != nullptr && peer_v4 != nullptr) {
-      local_address = std::move(local_v4);
-      peer_address = std::move(peer_v4);
+    if (auto local_v4 = v4MappedAddress(local_address); local_v4 != nullptr) {
+      Network::Address::InstanceConstSharedPtr peer_v4;
+      if (peer_address != nullptr) {
+        peer_v4 = v4MappedAddress(peer_address);
+      } else if (auto fd_peer = Network::Address::addressFromSockAddr(peer_addr, peer_addr_len,
+                                                                      /*v6only=*/false);
+                 fd_peer.ok() && (*fd_peer)->ip() != nullptr &&
+                 (*fd_peer)->ip()->version() == Network::Address::IpVersion::v4) {
+        // The kernel's peer, which a dual-stack read converts when it is v4-mapped.
+        peer_v4 = std::move(*fd_peer);
+      }
+      if (peer_v4 != nullptr) {
+        local_address = std::move(local_v4);
+        peer_address = std::move(peer_v4);
+      }
     }
   }
 
@@ -610,22 +641,9 @@ absl::string_view DynamicModuleIoHandle::copyRejection(
   if (!SOCKET_VALID(fd) || fd == fd_) {
     return "no file descriptor of its own";
   }
-  auto& os_sys_calls = Api::OsSysCallsSingleton::get();
   sockaddr_storage own_addr = {};
   socklen_t own_addr_len = sizeof(own_addr);
-  if (os_sys_calls.getsockname(fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
-              .return_value_ != 0 ||
-      own_addr.ss_family != domain) {
-    return "a file descriptor of another family";
-  }
-  int socket_type = 0;
-  socklen_t socket_type_len = sizeof(socket_type);
-  if (os_sys_calls.getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_len)
-              .return_value_ != 0 ||
-      socket_type != SOCK_STREAM) {
-    return "a file descriptor that is not a stream socket";
-  }
-  return {};
+  return socketKindRejection(fd, domain, SOCK_STREAM, own_addr, own_addr_len);
 }
 
 Network::IoHandlePtr DynamicModuleIoHandle::duplicate() {
@@ -681,7 +699,8 @@ void DynamicModuleIoHandle::initializeFileEvent(Event::Dispatcher& dispatcher,
         const uint64_t generation = state->generation();
         bool connected_now = false;
         if (self->connecting_ && (file_events & Event::FileReadyType::Write)) {
-          // While connecting, Envoy injects nothing, so this Write is the kernel's.
+          // While connecting, a Write is the kernel's, or one Envoy injects for a prebind option,
+          // bind or immediate connect error, whose close ends this callback.
           self->connecting_ = false;
           connected_now = true;
         }

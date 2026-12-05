@@ -164,7 +164,9 @@ impl Drop for EnvoySocketIoReadyHandleImpl {
 ///
 /// Envoy calls its methods on the worker thread of the socket, one call at a time. Only stream
 /// sockets can delegate their I/O, and Envoy rejects a delegated socket while hot restart is
-/// enabled.
+/// enabled. Envoy closes the file descriptor before it drops the object, and the number may
+/// already belong to another socket by then, so a thread that flushes bytes after the drop keeps
+/// its own `dup(2)` of the file descriptor.
 pub trait SocketIo: Send {
   /// Called once per socket, right after Envoy wraps it. The implementation stores the handle to
   /// report readiness the kernel does not signal, or drops it if it does not need to.
@@ -174,7 +176,8 @@ pub trait SocketIo: Send {
   /// stops at the first slice it does not fill completely, since Envoy commits the byte count as
   /// one prefix across the slices. With `peek`, as listener filters use, it copies the bytes
   /// without consuming them, and a consuming read after a peek returns the peeked bytes at once.
-  /// The slices are only valid during this call.
+  /// Envoy commits the returned count as read data, so every byte it counts must have been written
+  /// into the slices. The slices are only valid during this call.
   fn io_read(&mut self, slices: &mut [&mut [MaybeUninit<u8>]], peek: bool) -> SocketIoStatus;
 
   /// Called when Envoy writes to the socket. The implementation takes a prefix of the bytes, in
@@ -194,11 +197,9 @@ pub trait SocketIo: Send {
 
   /// Called when Envoy copies the socket, for example when a reverse tunnel takes over a
   /// connection. Returns the copy's file descriptor, for example from `dup(2)`, and its per-socket
-  /// object. The default implementation returns `None`, which makes the copy a socket whose
-  /// operations fail.
-  fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketIo>)> {
-    None
-  }
+  /// object. Returning `None` makes the copy a socket whose operations fail, which a caller such as
+  /// a reverse tunnel can still count as an open copy.
+  fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketIo>)>;
 }
 
 /// An address the module reports for a connection it hands over.
@@ -223,9 +224,10 @@ pub enum SocketAcceptResult {
     handling: SocketHandling,
     /// The local address of the connection, for example the destination of a connection the
     /// module received over its own transport. Envoy uses it for filter chain matching only when
-    /// the listener's address is a wildcard IP address or has port 0, since such a listen socket is
-    /// never bound and reads its address back as the wildcard; otherwise the connection keeps the
-    /// listener's address. Envoy reads it from the file descriptor when this is `None`.
+    /// the listener's address is a wildcard IP address or has port 0, since such a listen socket
+    /// is never bound and reads its address back as the wildcard; otherwise the connection
+    /// keeps the listener's address. Envoy reads it from the file descriptor when this is
+    /// `None`.
     local_address: Option<SocketAddress>,
     /// The peer address of the connection. Envoy reads it from the file descriptor when this is
     /// `None`.
