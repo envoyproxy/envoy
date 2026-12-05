@@ -32,12 +32,12 @@ compression only. Other compression libraries can be supported as extensions.
 
 An example configuration of the filter may look like the following:
 
-.. literalinclude:: _include/compressor-filter.yaml
-    :language: yaml
-    :linenos:
-    :lineno-start: 37
-    :lines: 37-60
-    :caption: :download:`compressor-filter.yaml <_include/compressor-filter.yaml>`
+.. yamlinclude:: _include/compressor-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 By *default* request compression is disabled, but when enabled it will be *skipped* if:
 
@@ -190,12 +190,12 @@ Per-Route Configuration
 Response compression can be enabled and disabled on individual virtual hosts and routes.
 For example, to disable response compression for a particular virtual host, but enable response compression for its ``/static`` route:
 
-.. literalinclude:: _include/compressor-filter.yaml
-    :language: yaml
-    :linenos:
-    :lineno-start: 14
-    :lines: 14-36
-    :caption: :download:`compressor-filter.yaml <_include/compressor-filter.yaml>`
+.. yamlinclude:: _include/compressor-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 Additionally, the compressor library can be overridden on a per-route basis. This allows
 different routes to use different compression algorithms (e.g., gzip, brotli, zstd) while
@@ -224,11 +224,12 @@ Using different compressors for requests and responses
 If different compression libraries are desired for requests and responses, it is possible to install
 multiple compressor filters enabled only for requests or responses. For instance:
 
-.. literalinclude:: _include/compressor-filter-request-response.yaml
-    :language: yaml
-    :linenos:
-    :lines: 25-64
-    :caption: :download:`compressor-filter-request-response.yaml <_include/compressor-filter-request-response.yaml>`
+.. yamlinclude:: _include/compressor-filter-request-response.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 Upstream HTTP Filter Support
 ----------------------------
@@ -238,11 +239,10 @@ This is useful, for example, to compress requests before they are sent to the up
 
 An example configuration of the filter as an upstream HTTP filter for OTLP request compression may look like the following:
 
-.. literalinclude:: /_configs/repo/envoy-otel-http.yaml
-    :language: yaml
-    :start-after: OTLP request compression
-    :end-before: httpbingo
-    :caption: :download:`envoy-otel-http.yaml </_configs/repo/envoy-otel-http.yaml>`
+.. yamlinclude:: /_configs/repo/envoy-otel-http.yaml
+    :path:
+       static_resources.clusters[name=otel_collector]
+       typed_extension_protocol_options
 
 .. _compressor-statistics:
 

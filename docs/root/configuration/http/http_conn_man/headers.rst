@@ -823,12 +823,12 @@ is empty string. For example, the following configuration uses ``%RESPONSE_CODE%
 modify request headers using code from the response.  The output is an empty string, because request
 headers are modified before the request is sent upstream and the response is not received yet.
 
-.. literalinclude:: _include/header_formatters.yaml
-    :language: yaml
-    :linenos:
-    :lines: 15-20
-    :emphasize-lines: 3-6
-    :caption: :download:`header_formatters.yaml <_include/header_formatters.yaml>`
+.. yamlinclude:: _include/header_formatters.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[name=http]
+       filters[name=http_connection_manager]
+       typed_config.route_config.request_headers_to_add
 
 .. attention::
 
