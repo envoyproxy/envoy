@@ -347,6 +347,18 @@ TEST_P(OnDemandIntegrationTest, BasicSuccessWithoutPrefetch) {
   test_server_->waitForCounter("sds.server.update_success", Eq(1));
   test_server_->waitForCounter(onDemandStat("cert_updated"), Eq(1));
   EXPECT_EQ(0, test_server_->counter("sds.server.update_rejected")->value());
+
+  // The certificate of the on-demand context counts both selections, the asynchronous one of the
+  // first connection and the synchronous one of the second, in the scope of the selector. Upstream
+  // client certificates are not counted.
+  Stats::CounterSharedPtr selected =
+      test_server_->counter(onDemandStat("ssl.certificate.server.selected"));
+  if (upstream_selector_) {
+    EXPECT_EQ(nullptr, selected);
+  } else {
+    ASSERT_NE(nullptr, selected);
+    EXPECT_EQ(2, selected->value());
+  }
 }
 
 TEST_P(OnDemandIntegrationTest, BasicSuccessSNI) {

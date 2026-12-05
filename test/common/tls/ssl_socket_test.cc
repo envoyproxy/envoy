@@ -531,6 +531,12 @@ public:
   }
   const std::string& notExpectedClientStats() const { return not_expected_client_stats_; }
 
+  TestUtilOptions& setNotExpectedServerStats(const std::string& stat) {
+    not_expected_server_stats_ = stat;
+    return *this;
+  }
+  const std::string& notExpectedServerStats() const { return not_expected_server_stats_; }
+
   TestUtilOptions& setExpectedVerifyErrorCode(int code) {
     expected_verify_error_code_ = code;
     return *this;
@@ -583,6 +589,7 @@ private:
   bool ocsp_stapling_enabled_{false};
   std::string expected_transport_failure_reason_contains_;
   std::string not_expected_client_stats_;
+  std::string not_expected_server_stats_;
   int expected_verify_error_code_{-1};
   std::string expected_sni_;
 };
@@ -979,6 +986,10 @@ void testUtil(const TestUtilOptions& options) {
 
   if (!options.expectedServerStats().empty()) {
     EXPECT_EQ(1UL, server_stats_store.counter(options.expectedServerStats()).value());
+  }
+
+  if (!options.notExpectedServerStats().empty()) {
+    EXPECT_EQ(0, server_stats_store.counter(options.notExpectedServerStats()).value());
   }
 
   if (!options.notExpectedClientStats().empty()) {
@@ -2305,6 +2316,7 @@ TEST_P(SslSocketTest, MultiCertSelectedStats) {
     std::string tls_params;
     std::string cert_hash;
     std::string expected_stat;
+    std::string not_expected_stat;
   };
   const std::vector<TestCase> test_cases = {
       {R"EOF(
@@ -2313,23 +2325,23 @@ TEST_P(SslSocketTest, MultiCertSelectedStats) {
         cipher_suites:
         - ECDHE-ECDSA-AES128-GCM-SHA256
         - ECDHE-RSA-AES128-GCM-SHA256)EOF",
-       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, ecdsa_stat},
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, ecdsa_stat, rsa_stat},
       {R"EOF(
         tls_minimum_protocol_version: TLSv1_2
         tls_maximum_protocol_version: TLSv1_2
         cipher_suites:
         - ECDHE-RSA-AES128-GCM-SHA256)EOF",
-       TEST_SELFSIGNED_CERT_256_HASH, rsa_stat},
+       TEST_SELFSIGNED_CERT_256_HASH, rsa_stat, ecdsa_stat},
       {R"EOF(
         tls_minimum_protocol_version: TLSv1_3
         tls_maximum_protocol_version: TLSv1_3)EOF",
-       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, ecdsa_stat},
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, ecdsa_stat, rsa_stat},
       {R"EOF(
         tls_minimum_protocol_version: TLSv1_3
         tls_maximum_protocol_version: TLSv1_3
         signature_algorithms:
         - rsa_pss_rsae_sha256)EOF",
-       TEST_SELFSIGNED_CERT_256_HASH, rsa_stat},
+       TEST_SELFSIGNED_CERT_256_HASH, rsa_stat, ecdsa_stat},
   };
   for (const auto& test_case : test_cases) {
     SCOPED_TRACE(test_case.tls_params);
@@ -2337,7 +2349,9 @@ TEST_P(SslSocketTest, MultiCertSelectedStats) {
         absl::StrCat("common_tls_context:\n  tls_params:", test_case.tls_params,
                      "\n  validation_context:\n    verify_certificate_hash: ", test_case.cert_hash);
     TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
-    testUtil(test_options.setExpectedServerStats(test_case.expected_stat));
+    // Only the selected certificate counts the connection.
+    testUtil(test_options.setExpectedServerStats(test_case.expected_stat)
+                 .setNotExpectedServerStats(test_case.not_expected_stat));
   }
 }
 
