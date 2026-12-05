@@ -27,7 +27,7 @@ StreamInfo::FilterState::Object::FieldType getFilterStateField(
   const StreamInfo::FilterState* filter_state = nullptr;
   switch (source) {
   case envoy_dynamic_module_type_filter_state_source_Downstream:
-    filter_state = stream_info.filterState().get();
+    filter_state = &stream_info.filterState();
     break;
   case envoy_dynamic_module_type_filter_state_source_Upstream:
     if (const auto upstream = stream_info.upstreamInfo(); upstream.has_value()) {
