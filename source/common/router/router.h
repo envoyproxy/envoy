@@ -636,6 +636,8 @@ private:
                                                 const Http::ResponseHeaderMap& upstream_headers,
                                                 const Http::HeaderEntry& internal_redirect,
                                                 uint64_t status_code);
+  // Result to report when an upstream request times out after the upstream accepted it.
+  static Upstream::Outlier::Result requestTimeoutResult();
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
   void completeRetry();

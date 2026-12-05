@@ -941,6 +941,129 @@ TEST_F(OutlierDetectorImplTest, LargeNumberOfTimeouts) {
   EXPECT_TRUE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
 }
 
+// In split mode, request level local origin failures are not reset by a successful connection.
+// This is what happens for an upstream that accepts connections but never responds: every attempt
+// connects (H1 and H2 alike) and then the request times out.
+TEST_F(OutlierDetectorImplTest, LocalOriginRequestTimeoutNotResetByConnectSuccess) {
+  ON_CALL(runtime_.snapshot_, getInteger(MaxEjectionPercentRuntime, _)).WillByDefault(Return(100));
+  ON_CALL(runtime_.snapshot_, getInteger(ConsecutiveLocalOriginFailureRuntime, _))
+      .WillByDefault(Return(3));
+  EXPECT_CALL(cluster_.prioritySet(), addMemberUpdateCb(_));
+  addHosts({"tcp://127.0.0.1:80"}, true);
+  EXPECT_CALL(*interval_timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  std::shared_ptr<DetectorImpl> detector(DetectorImpl::create(cluster_, outlier_detection_split_,
+                                                              dispatcher_, runtime_, time_system_,
+                                                              event_logger_, random_)
+                                             .value());
+  ON_CALL(runtime_.snapshot_, featureEnabled(EnforcingConsecutiveLocalOriginFailureRuntime, 100))
+      .WillByDefault(Return(true));
+  detector->addChangedStateCb([&](HostSharedPtr host) -> void { checker_.check(host); });
+
+  EXPECT_CALL(checker_, check(hosts_[0]));
+  EXPECT_CALL(*event_logger_,
+              logEject(std::static_pointer_cast<const HostDescription>(hosts_[0]), _,
+                       envoy::data::cluster::v3::CONSECUTIVE_LOCAL_ORIGIN_FAILURE, true));
+  for (int i = 0; i < 3; i++) {
+    EXPECT_FALSE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectSuccess);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestTimeout);
+  }
+  EXPECT_TRUE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+}
+
+// A completed upstream response resets request level failures. The router reports it for any
+// response status, so it is independent of the ExtOrigin* results.
+TEST_F(OutlierDetectorImplTest, LocalOriginRequestCompleteResetsRequestTimeouts) {
+  ON_CALL(runtime_.snapshot_, getInteger(MaxEjectionPercentRuntime, _)).WillByDefault(Return(100));
+  ON_CALL(runtime_.snapshot_, getInteger(ConsecutiveLocalOriginFailureRuntime, _))
+      .WillByDefault(Return(3));
+  EXPECT_CALL(cluster_.prioritySet(), addMemberUpdateCb(_));
+  addHosts({"tcp://127.0.0.1:80"}, true);
+  EXPECT_CALL(*interval_timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  std::shared_ptr<DetectorImpl> detector(DetectorImpl::create(cluster_, outlier_detection_split_,
+                                                              dispatcher_, runtime_, time_system_,
+                                                              event_logger_, random_)
+                                             .value());
+  ON_CALL(runtime_.snapshot_, featureEnabled(EnforcingConsecutiveLocalOriginFailureRuntime, 100))
+      .WillByDefault(Return(true));
+  detector->addChangedStateCb([&](HostSharedPtr host) -> void { checker_.check(host); });
+
+  for (int i = 0; i < 10; i++) {
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectSuccess);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestTimeout);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectSuccess);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestTimeout);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectSuccess);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestComplete);
+  }
+  EXPECT_FALSE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+
+  // RequestComplete also resets connection level failures.
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectFailed);
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectFailed);
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestComplete);
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectFailed);
+  EXPECT_FALSE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+}
+
+// Connection level failures keep their old behavior: a successful connect resets them.
+TEST_F(OutlierDetectorImplTest, LocalOriginConnectFailuresResetByConnectSuccess) {
+  ON_CALL(runtime_.snapshot_, getInteger(MaxEjectionPercentRuntime, _)).WillByDefault(Return(100));
+  ON_CALL(runtime_.snapshot_, getInteger(ConsecutiveLocalOriginFailureRuntime, _))
+      .WillByDefault(Return(3));
+  EXPECT_CALL(cluster_.prioritySet(), addMemberUpdateCb(_));
+  addHosts({"tcp://127.0.0.1:80"}, true);
+  EXPECT_CALL(*interval_timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  std::shared_ptr<DetectorImpl> detector(DetectorImpl::create(cluster_, outlier_detection_split_,
+                                                              dispatcher_, runtime_, time_system_,
+                                                              event_logger_, random_)
+                                             .value());
+  ON_CALL(runtime_.snapshot_, featureEnabled(EnforcingConsecutiveLocalOriginFailureRuntime, 100))
+      .WillByDefault(Return(true));
+  detector->addChangedStateCb([&](HostSharedPtr host) -> void { checker_.check(host); });
+
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectFailed);
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectFailed);
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectSuccess);
+  hosts_[0]->outlierDetector().putResult(Result::LocalOriginConnectFailed);
+  EXPECT_FALSE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+}
+
+// Without split mode, LocalOriginRequestTimeout is a 504 like LocalOriginTimeout, and
+// LocalOriginRequestComplete is ignored.
+TEST_F(OutlierDetectorImplTest, LocalOriginRequestResultsNonSplit) {
+  EXPECT_EQ(Http::Code::GatewayTimeout,
+            DetectorHostMonitorImpl::resultToHttpCode(Result::LocalOriginRequestTimeout));
+  EXPECT_EQ(DetectorHostMonitorImpl::resultToHttpCode(Result::LocalOriginTimeout),
+            DetectorHostMonitorImpl::resultToHttpCode(Result::LocalOriginRequestTimeout));
+  EXPECT_FALSE(DetectorHostMonitorImpl::resultToHttpCode(Result::LocalOriginRequestComplete));
+
+  ON_CALL(runtime_.snapshot_, getInteger(MaxEjectionPercentRuntime, _)).WillByDefault(Return(100));
+  EXPECT_CALL(cluster_.prioritySet(), addMemberUpdateCb(_));
+  addHosts({"tcp://127.0.0.1:80"});
+  EXPECT_CALL(*interval_timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  std::shared_ptr<DetectorImpl> detector(DetectorImpl::create(cluster_, empty_outlier_detection_,
+                                                              dispatcher_, runtime_, time_system_,
+                                                              event_logger_, random_)
+                                             .value());
+  detector->addChangedStateCb([&](HostSharedPtr host) -> void { checker_.check(host); });
+
+  // RequestComplete does not reset the 5xx counter in non-split mode.
+  EXPECT_CALL(checker_, check(hosts_[0]));
+  EXPECT_CALL(*event_logger_, logEject(std::static_pointer_cast<const HostDescription>(hosts_[0]),
+                                       _, envoy::data::cluster::v3::CONSECUTIVE_5XX, true));
+  EXPECT_CALL(*event_logger_,
+              logEject(std::static_pointer_cast<const HostDescription>(hosts_[0]), _,
+                       envoy::data::cluster::v3::CONSECUTIVE_GATEWAY_FAILURE, false));
+  uint32_t n =
+      runtime_.snapshot_.getInteger(Consecutive5xxRuntime, detector->config().consecutive5xx());
+  while (n--) {
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestTimeout);
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestComplete);
+  }
+  EXPECT_TRUE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+}
+
 /**
  * Set of tests to verify ejecting and unejecting nodes when local/connect failures are reported.
  */

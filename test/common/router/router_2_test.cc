@@ -85,6 +85,7 @@ TEST_F(RouterTestSuppressEnvoyHeaders, EnvoyUpstreamServiceTime) {
 
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   Http::TestResponseHeaderMapImpl downstream_response_headers{
@@ -1023,7 +1024,7 @@ TEST_F(RouterTestSupressGRPCStatsEnabled, ExcludeTimeoutHttpStats) {
   EXPECT_CALL(callbacks_, encodeData(_, true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,
@@ -1076,7 +1077,7 @@ TEST_F(RouterTestSupressGRPCStatsDisabled, IncludeHttpTimeoutStats) {
   EXPECT_CALL(callbacks_, encodeData(_, true));
   EXPECT_CALL(*router_->retry_state_, shouldRetryReset(_, _, _, _)).Times(0);
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
-              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+              putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _));
   response_timeout_->invokeCallback();
 
   EXPECT_EQ(1U,

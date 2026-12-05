@@ -100,6 +100,9 @@ public:
   void setUpstreamMaxStreamDuration(uint32_t seconds);
   void enableHedgeOnPerTryTimeout();
 
+  // The router reports LocalOriginRequestComplete when a response ends. Call this in tests that
+  // set strict putResult expectations for other results.
+  void allowRequestCompleteReport();
   void expectNewStreamWithImmediateEncoder(Http::RequestEncoder& encoder,
                                            Http::ResponseDecoder** decoder,
                                            Http::Protocol protocol);
