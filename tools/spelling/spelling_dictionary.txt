@@ -28,6 +28,7 @@ ACL
 ACCEPTOR
 AES
 AJAX
+AKP
 AllMuxes
 ALPN
 ALS
@@ -201,6 +202,7 @@ DMA
 DNS
 DQUOTE
 DS
+DSA
 DST
 DW
 DWORD
@@ -321,6 +323,7 @@ ITOA
 Injectable
 Isode
 Iters
+JOSE
 JSON
 JSONs
 jsonrpc
@@ -997,6 +1000,7 @@ hardcoding
 hashable
 hasher
 hashtagging
+hazmat
 hd
 hdr
 healthcheck
@@ -1856,6 +1860,7 @@ msgs
 CRYSTALS
 encapsulation
 Kyber
+MLDSA
 MLKEM
 PQC
 quantum
