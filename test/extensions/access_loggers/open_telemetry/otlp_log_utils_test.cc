@@ -5,6 +5,7 @@
 #include "test/mocks/local_info/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "opentelemetry/proto/collector/logs/v1/logs_service.pb.h"
@@ -406,6 +407,38 @@ TEST(OtlpLogUtilsTest, CustomTagsUseConfiguredFormatters) {
   attr->mutable_value()->set_string_value("fake_value");
 
   EXPECT_TRUE(TestUtility::protoEqual(log_entry, expected));
+}
+
+TEST(OtlpLogUtilsTest, AddCustomTagsToAttributesSanitizesNonUtf8) {
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  envoy::extensions::access_loggers::open_telemetry::v3::OpenTelemetryAccessLogConfig config;
+  auto* tag = config.add_custom_tags();
+  tag->set_tag("raw_header");
+  tag->mutable_request_header()->set_name("x-non-utf8");
+  auto custom_tags = getCustomTags(config);
+
+  std::string raw_value("valid");
+  raw_value.append("\xff\xfe", 2);
+  Http::TestRequestHeaderMapImpl request_headers{{"x-non-utf8", raw_value}};
+  Formatter::Context context(&request_headers);
+
+  {
+    opentelemetry::proto::logs::v1::LogRecord log_entry;
+    addCustomTagsToAttributes(custom_tags, context, stream_info, log_entry);
+    ASSERT_EQ(log_entry.attributes_size(), 1);
+    EXPECT_EQ(log_entry.attributes(0).key(), "raw_header");
+    EXPECT_EQ(log_entry.attributes(0).value().string_value(), "valid!!");
+  }
+
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.otel_access_log_sanitize_utf8", "false"}});
+    opentelemetry::proto::logs::v1::LogRecord log_entry;
+    addCustomTagsToAttributes(custom_tags, context, stream_info, log_entry);
+    ASSERT_EQ(log_entry.attributes_size(), 1);
+    EXPECT_EQ(log_entry.attributes(0).value().string_value(), raw_value);
+  }
 }
 
 // Verifies that empty custom tags list is a no-op.

@@ -15,6 +15,7 @@
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/cluster_info.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -930,6 +931,79 @@ TEST(SubstitutionFormatterTest, CELFormatterTest) {
   }
 }
 #endif
+
+TEST(SubstitutionFormatterTest, SanitizesNonUtf8Strings) {
+  StreamInfo::MockStreamInfo stream_info;
+  std::string invalid_ua("test-agent");
+  invalid_ua.append("\xff\xfe", 2);
+  std::string surrogate_hdr("prefix");
+  surrogate_hdr.append("\xed\xb0\x80", 3);
+  std::string valid_utf8("hello \xc3\xa9\xf0\x9f\x9a\x95");
+  std::string multibyte_content_type("text/\xc3\xa9");
+
+  Http::TestRequestHeaderMapImpl request_header{{"user-agent", invalid_ua},
+                                                {"x-surrogate", surrogate_hdr},
+                                                {"x-valid-utf8", valid_utf8},
+                                                {"content-type", multibyte_content_type}};
+
+  KeyValueList key_mapping;
+  TestUtility::loadFromYaml(R"EOF(
+    values:
+      - key: "user_agent"
+        value:
+          string_value: "%REQ(user-agent)%"
+      - key: "surrogate"
+        value:
+          string_value: "%REQ(x-surrogate)%"
+      - key: "valid_utf8"
+        value:
+          string_value: "%REQ(x-valid-utf8)%"
+      - key: "truncated_multibyte"
+        value:
+          string_value: "%REQ(content-type):6%"
+      - key: "nested"
+        value:
+          kvlist_value:
+            values:
+              - key: "inner"
+                value:
+                  string_value: "%REQ(user-agent)%"
+      - key: "list"
+        value:
+          array_value:
+            values:
+              - string_value: "%REQ(user-agent)%"
+  )EOF",
+                            key_mapping);
+  OpenTelemetryFormatter formatter(key_mapping, {});
+
+  {
+    const KeyValueList output = formatter.format({&request_header}, stream_info);
+    ASSERT_EQ(output.values_size(), 6);
+    EXPECT_EQ(output.values(0).value().string_value(), "test-agent!!");
+    EXPECT_EQ(output.values(1).value().string_value(), "prefix!!!");
+    EXPECT_EQ(output.values(2).value().string_value(), valid_utf8);
+    EXPECT_EQ(output.values(3).value().string_value(), "text/!");
+    EXPECT_EQ(output.values(4).value().kvlist_value().values(0).value().string_value(),
+              "test-agent!!");
+    EXPECT_EQ(output.values(5).value().array_value().values(0).string_value(), "test-agent!!");
+  }
+
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.otel_access_log_sanitize_utf8", "false"}});
+    const KeyValueList output = formatter.format({&request_header}, stream_info);
+    ASSERT_EQ(output.values_size(), 6);
+    EXPECT_EQ(output.values(0).value().string_value(), invalid_ua);
+    EXPECT_EQ(output.values(1).value().string_value(), surrogate_hdr);
+    EXPECT_EQ(output.values(2).value().string_value(), valid_utf8);
+    EXPECT_EQ(output.values(3).value().string_value(), std::string("text/\xc3", 6));
+    EXPECT_EQ(output.values(4).value().kvlist_value().values(0).value().string_value(),
+              invalid_ua);
+    EXPECT_EQ(output.values(5).value().array_value().values(0).string_value(), invalid_ua);
+  }
+}
 
 } // namespace
 } // namespace OpenTelemetry
