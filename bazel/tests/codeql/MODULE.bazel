@@ -45,3 +45,18 @@ register_toolchains("@llvm_toolchain//:all")
 llvm_toolchain_alias_ext = use_extension("@envoy_toolshed//compile:extensions.bzl", "llvm_toolchain_alias_extension")
 llvm_toolchain_alias_ext.host(path = LLVM_PREFIX)
 use_repo(llvm_toolchain_alias_ext, "llvm_toolchain_llvm")
+
+# HACK: do not merge. Tests envoyproxy/toolshed#5756.
+git_override(
+    module_name = "envoy_toolshed",
+    commit = "dff3ca1c4bace79ada0532465929f05f15663b36",
+    remote = "https://github.com/phlax/toolshed",
+    strip_prefix = "bazel",
+)
+
+git_override(
+    module_name = "envoy_toolshed_jq",
+    commit = "dff3ca1c4bace79ada0532465929f05f15663b36",
+    remote = "https://github.com/phlax/toolshed",
+    strip_prefix = "jq",
+)

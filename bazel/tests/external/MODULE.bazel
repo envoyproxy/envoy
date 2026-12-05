@@ -46,3 +46,18 @@ arch_alias_ext.alias(
     amd64 = "@envoy//bazel/platforms/rbe:linux_x64",
 )
 use_repo(arch_alias_ext, "clang_platform")
+
+# HACK: do not merge. Tests envoyproxy/toolshed#5756.
+git_override(
+    module_name = "envoy_toolshed",
+    commit = "dff3ca1c4bace79ada0532465929f05f15663b36",
+    remote = "https://github.com/phlax/toolshed",
+    strip_prefix = "bazel",
+)
+
+git_override(
+    module_name = "envoy_toolshed_jq",
+    commit = "dff3ca1c4bace79ada0532465929f05f15663b36",
+    remote = "https://github.com/phlax/toolshed",
+    strip_prefix = "jq",
+)
