@@ -1483,6 +1483,14 @@ WEAK_STUB(AccessLoggerGetDynamicMetadataBool,
 WEAK_STUB(AccessLoggerGetFilterState,
           envoy_dynamic_module_callback_access_logger_get_filter_state(nullptr, {nullptr, 0},
                                                                        nullptr))
+WEAK_STUB(AccessLoggerGetFilterStateFieldString,
+          envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+              nullptr, envoy_dynamic_module_type_filter_state_source_Upstream, {nullptr, 0},
+              {nullptr, 0}, nullptr))
+WEAK_STUB(AccessLoggerGetFilterStateFieldNumber,
+          envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+              nullptr, envoy_dynamic_module_type_filter_state_source_Upstream, {nullptr, 0},
+              {nullptr, 0}, nullptr))
 WEAK_STUB(AccessLoggerGetHeaderValue,
           envoy_dynamic_module_callback_access_logger_get_header_value(
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
