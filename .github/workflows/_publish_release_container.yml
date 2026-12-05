@@ -51,9 +51,9 @@ concurrency:
 
 
 env:
-  _TS_0: &ts-diskspace envoyproxy/toolshed/actions/diskspace@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
-  _TS_1: &ts-jq envoyproxy/toolshed/actions/jq@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
-  _TS_2: &ts-oci-collector envoyproxy/toolshed/actions/oci/collector@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
+  _TS_0: &ts-diskspace envoyproxy/toolshed/actions/diskspace@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
+  _TS_1: &ts-jq envoyproxy/toolshed/actions/jq@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
+  _TS_2: &ts-oci-collector envoyproxy/toolshed/actions/oci/collector@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
 
 jobs:
   push-manifests:
