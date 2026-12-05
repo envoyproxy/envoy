@@ -33,6 +33,7 @@
 #include "envoy/type/v3/percent.pb.h"
 #include "envoy/upstream/cluster_manager.h"
 
+#include "source/common/http/codes.h"
 #include "source/common/router/upstream_to_downstream_impl_base.h"
 #include "source/common/stats/symbol_table.h"
 
@@ -341,13 +342,16 @@ public:
   const std::optional<std::string>& name() const override { return name_; }
   Stats::StatName statName() const override { return stat_name_.statName(); }
   VirtualClusterStats& stats() const override { return stats_; }
+  Http::CodeStatsCache& codeStatsCache() const override { return code_stats_cache_; }
 
   const std::optional<std::string> name_ = "fake_virtual_cluster";
   Stats::TestUtil::TestSymbolTable symbol_table_;
   Stats::StatNameManagedStorage stat_name_{"fake_virtual_cluster", *symbol_table_};
-  Stats::IsolatedStoreImpl stats_store_;
+  // Shares the symbol table of the test, as the response stats join the names of the test.
+  Stats::IsolatedStoreImpl stats_store_{*symbol_table_};
   VirtualClusterStatNames stat_names_{stats_store_.symbolTable()};
   mutable VirtualClusterStats stats_{generateStats(*stats_store_.rootScope(), stat_names_)};
+  mutable Http::CodeStatsCache code_stats_cache_{stats_store_.rootScope()};
 };
 
 class MockVirtualHost : public VirtualHost {
