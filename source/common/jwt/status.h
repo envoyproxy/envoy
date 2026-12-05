@@ -236,6 +236,8 @@ enum class Status {
   JwksAKPPubParseError,
   // AKP keys are not supported by the SSL library Envoy is built with
   JwksAKPKeyNotSupported,
+  // AKP key carries the private key "priv"
+  JwksAKPKeyHasPriv,
 };
 
 /**

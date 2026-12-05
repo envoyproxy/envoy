@@ -894,6 +894,32 @@ TEST(JwksParseAKPTest, BadAKPKeyIgnoredBesideGoodOne) {
   EXPECT_EQ(jwks->keys()[0]->kty_, "RSA");
 }
 
+TEST(JwksParseAKPTest, PrivRefused) {
+  // A valid public key that also carries "priv" is refused (RFC 9964 section 3), and the other
+  // keys in the JWKS still load.
+  std::string with_priv = akpJwk("ML-DSA-65", "mldsa65", MlDsa65PublicKey);
+  const std::string seed = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  with_priv.insert(with_priv.size() - 1, R"(, "priv": ")" + seed + R"(")");
+  auto jwks = Jwks::createFrom(jwksOf({with_priv}), Jwks::Type::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyHasPriv);
+
+  jwks = Jwks::createFrom(jwksOf({with_priv, RsaKeyJwk}), Jwks::Type::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::Ok);
+  ASSERT_EQ(jwks->keys().size(), 1);
+  EXPECT_EQ(jwks->keys()[0]->kty_, "RSA");
+}
+
+TEST(JwksParseAKPTest, PaddedPubRefused) {
+  // RFC 7515 section 2: base64url without padding. ML-DSA-44 (1312 bytes) and ML-DSA-65 (1952
+  // bytes) public keys would need padding; ML-DSA-87 (2592 bytes) never does.
+  auto jwks = Jwks::createFrom(jwksOf({akpJwk("ML-DSA-44", "a", MlDsa44PublicKey + "==")}),
+                               Jwks::Type::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPPubBadBase64);
+  jwks = Jwks::createFrom(jwksOf({akpJwk("ML-DSA-65", "a", MlDsa65PublicKey + "=")}),
+                          Jwks::Type::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPPubBadBase64);
+}
+
 #else // ENVOY_SSL_OPENSSL
 
 // The OpenSSL compatibility layer has no ML-DSA: AKP keys are refused with a clear status, the
@@ -928,6 +954,7 @@ TEST(StatusNumbersTest, ExistingValuesKeepTheirNumbers) {
   EXPECT_EQ(static_cast<int>(Status::JwtAlgorithmNotAllowed), 73);
   EXPECT_EQ(static_cast<int>(Status::JwtMlDsaSignatureWrongLength), 74);
   EXPECT_EQ(static_cast<int>(Status::JwksAKPKeyNotSupported), 82);
+  EXPECT_EQ(static_cast<int>(Status::JwksAKPKeyHasPriv), 83);
 }
 
 } // namespace

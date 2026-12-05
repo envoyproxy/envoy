@@ -331,6 +331,12 @@ Status parseMlDsaPublicKey(const std::string& pub, int (*parse)(Key*, CBS*),
 
 // The "AKP" key type, for ML-DSA, is defined in RFC 9964.
 Status extractJwkFromJwkAKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
+  // RFC 9964 section 3: "priv" (the private key seed) MUST NOT be present in a public key. A JWKS
+  // carrying it has leaked a signing key, so the key is refused rather than loaded.
+  if (jwk_pb.fields().contains("priv")) {
+    return Status::JwksAKPKeyHasPriv;
+  }
+
   // alg is required for an AKP key: it selects the ML-DSA parameter set, so the key can only
   // verify that one algorithm.
   StructUtils jwk_getter(jwk_pb);
@@ -357,8 +363,10 @@ Status extractJwkFromJwkAKP(const Protobuf::Struct& jwk_pb, Jwks::Pubkey* jwk) {
   // The OpenSSL compatibility layer does not provide BoringSSL's ML-DSA API.
   return Status::JwksAKPKeyNotSupported;
 #else
+  // RFC 7515 section 2: base64url without padding. absl::WebSafeBase64Unescape tolerates "=", so
+  // padding is refused here.
   std::string pub;
-  if (!absl::WebSafeBase64Unescape(pub_str, &pub)) {
+  if (absl::StrContains(pub_str, '=') || !absl::WebSafeBase64Unescape(pub_str, &pub)) {
     return Status::JwksAKPPubBadBase64;
   }
   if (jwk->alg_ == "ML-DSA-44") {

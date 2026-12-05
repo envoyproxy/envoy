@@ -1381,6 +1381,14 @@ TEST(JwksParseTest, JwksAKPKeyBadPub) {
   EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyBadPub);
 }
 
+TEST(JwksParseTest, JwksAKPKeyHasPriv) {
+  // RFC 9964 section 3: a public key MUST NOT carry the private key seed.
+  auto jwks = Jwks::createFrom(
+      R"({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA", "priv": "AAAA"}]})",
+      Jwks::JWKS);
+  EXPECT_EQ(jwks->getStatus(), Status::JwksAKPKeyHasPriv);
+}
+
 #ifndef ENVOY_SSL_OPENSSL
 TEST(JwksParseTest, JwksAKPPubBadBase64) {
   auto jwks = Jwks::createFrom(

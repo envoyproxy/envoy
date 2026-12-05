@@ -170,6 +170,8 @@ std::string getStatusString(Status status) {
     return "Jwks AKP [pub] field is not a valid public key for its [alg].";
   case Status::JwksAKPKeyNotSupported:
     return "AKP keys are not supported in this build";
+  case Status::JwksAKPKeyHasPriv:
+    return "[priv] field must not be present in an AKP public key";
 
   case Status::JwksX509BioWriteError:
     return "X509 parse pubkey internal fails: memory allocation";
