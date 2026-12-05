@@ -160,6 +160,27 @@ absl::string_view socketKindRejection(os_fd_t fd, int domain, int type, sockaddr
   return {};
 }
 
+void pairV4MappedAddresses(Network::Address::InstanceConstSharedPtr& local,
+                           Network::Address::InstanceConstSharedPtr& peer,
+                           const Network::Address::InstanceConstSharedPtr& kernel_peer) {
+  auto local_v4 = v4MappedAddress(local);
+  if (local_v4 == nullptr) {
+    return;
+  }
+  Network::Address::InstanceConstSharedPtr peer_v4;
+  if (peer != nullptr) {
+    peer_v4 = v4MappedAddress(peer);
+  } else if (kernel_peer != nullptr && kernel_peer->ip() != nullptr &&
+             kernel_peer->ip()->version() == Network::Address::IpVersion::v4) {
+    // The dual-stack read already converted a v4-mapped peer.
+    peer_v4 = kernel_peer;
+  }
+  if (peer_v4 != nullptr) {
+    local = std::move(local_v4);
+    peer = std::move(peer_v4);
+  }
+}
+
 Network::IoHandlePtr makeFailedIoHandle(int domain, Network::Socket::Type socket_type,
                                         bool socket_v6only) {
   const int type = socket_type == Network::Socket::Type::Stream ? SOCK_STREAM : SOCK_DGRAM;
@@ -599,22 +620,13 @@ Network::IoHandlePtr DynamicModuleIoHandle::accept(struct sockaddr* addr, sockle
   memcpy(addr, &peer_addr, std::min(peer_addr_len, *addrlen)); // NOLINT(safe-memcpy)
   *addrlen = peer_addr_len;
   if (domain == AF_INET6 && !socket_v6only_) {
-    if (auto local_v4 = v4MappedAddress(local_address); local_v4 != nullptr) {
-      Network::Address::InstanceConstSharedPtr peer_v4;
-      if (peer_address != nullptr) {
-        peer_v4 = v4MappedAddress(peer_address);
-      } else if (auto fd_peer = Network::Address::addressFromSockAddr(peer_addr, peer_addr_len,
-                                                                      /*v6only=*/false);
-                 fd_peer.ok() && (*fd_peer)->ip() != nullptr &&
-                 (*fd_peer)->ip()->version() == Network::Address::IpVersion::v4) {
-        // The kernel's peer, which a dual-stack read converts when it is v4-mapped.
-        peer_v4 = std::move(*fd_peer);
-      }
-      if (peer_v4 != nullptr) {
-        local_address = std::move(local_v4);
-        peer_address = std::move(peer_v4);
-      }
+    Network::Address::InstanceConstSharedPtr kernel_peer;
+    if (peer_address == nullptr) {
+      auto fd_peer = Network::Address::addressFromSockAddr(peer_addr, peer_addr_len,
+                                                           /*v6only=*/false);
+      kernel_peer = fd_peer.ok() ? std::move(*fd_peer) : nullptr;
     }
+    pairV4MappedAddresses(local_address, peer_address, kernel_peer);
   }
 
   auto handle = std::make_unique<DynamicModuleIoHandle>(

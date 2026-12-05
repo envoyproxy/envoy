@@ -824,7 +824,8 @@ TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
 }
 
 // The listener takes one connection per socket event here and stops at a rejected one, and the
-// module reports Read once for both connections, so the second arrives only through redelivery.
+// module reports Read once for both connections, so the second arrives only when Envoy delivers the
+// Read again.
 TEST_F(DynamicModuleSocketInterfaceTest, AcceptLoopRedeliversAfterACapOrARejection) {
   installInterface("socket_interface_test");
   setSwitch("setSocketInterfaceTestListenMode", 1);
@@ -1086,6 +1087,47 @@ TEST(DynamicModuleFailedSocketTest, SocketFailureIsABug) {
   EXPECT_ENVOY_BUG(
       EXPECT_EQ(nullptr, makeFailedIoHandle(AF_INET, Network::Socket::Type::Stream, false)),
       "socket(2) failed");
+}
+
+TEST(DynamicModuleAddressPairingTest, V4MappedAddressesConvertTogether) {
+  auto mapped = [](const std::string& address) -> Network::Address::InstanceConstSharedPtr {
+    return std::make_shared<Network::Address::Ipv6Instance>(address, 443, nullptr,
+                                                            /*v6only=*/false);
+  };
+  // A mapped pair converts together.
+  Network::Address::InstanceConstSharedPtr local = mapped("::ffff:10.1.2.3");
+  Network::Address::InstanceConstSharedPtr peer = mapped("::ffff:10.9.8.7");
+  pairV4MappedAddresses(local, peer, nullptr);
+  EXPECT_EQ("10.1.2.3:443", local->asString());
+  EXPECT_EQ("10.9.8.7:443", peer->asString());
+
+  // Without a reported peer, the kernel's converted peer pairs with the mapped local.
+  local = mapped("::ffff:10.1.2.3");
+  peer = nullptr;
+  auto kernel_peer = std::make_shared<Network::Address::Ipv4Instance>("10.9.8.7", 1234);
+  pairV4MappedAddresses(local, peer, kernel_peer);
+  EXPECT_EQ("10.1.2.3:443", local->asString());
+  EXPECT_EQ(kernel_peer, peer);
+
+  // A mapped local beside an IPv6 peer, reported or the kernel's, stays IPv6.
+  auto native_peer = std::make_shared<Network::Address::Ipv6Instance>("::1", 1234, nullptr,
+                                                                      /*v6only=*/false);
+  for (const bool reported : {true, false}) {
+    local = mapped("::ffff:10.1.2.3");
+    peer = reported ? native_peer : nullptr;
+    pairV4MappedAddresses(local, peer, reported ? nullptr : native_peer);
+    EXPECT_EQ(Network::Address::IpVersion::v6, local->ip()->version());
+    EXPECT_EQ(reported ? native_peer : nullptr, peer);
+  }
+
+  // An IPv6 local leaves a mapped peer alone, and a missing local changes nothing.
+  local = std::make_shared<Network::Address::Ipv6Instance>("::1", 443, nullptr, /*v6only=*/false);
+  peer = mapped("::ffff:10.9.8.7");
+  pairV4MappedAddresses(local, peer, nullptr);
+  EXPECT_EQ(Network::Address::IpVersion::v6, peer->ip()->version());
+  local = nullptr;
+  pairV4MappedAddresses(local, peer, nullptr);
+  EXPECT_EQ(nullptr, local);
 }
 
 // Envoy aborts when TCP_NODELAY fails on an IP stream connection, so a stream socket of another

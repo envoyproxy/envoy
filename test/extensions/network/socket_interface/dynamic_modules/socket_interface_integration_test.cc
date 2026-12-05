@@ -140,6 +140,7 @@ TEST_F(DynamicModuleSocketInterfaceCreationOnlyIntegrationTest, ModuleCreatedSoc
   ASSERT_TRUE(upstream_connection->close());
 }
 
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
 // The admin listener's socket is created before the interface is installed, so it never reaches the
 // module: the module fails every socket to the admin's address, and the server still starts.
 class DynamicModuleSocketInterfaceAdminIntegrationTest
@@ -172,6 +173,7 @@ TEST_F(DynamicModuleSocketInterfaceAdminIntegrationTest, AdminSocketNeverReaches
   EXPECT_EQ(0, test_server_->counter("dynamic_modules.socket_interface.creation_only.socket_failed")
                    ->value());
 }
+#endif
 
 // Two workers without reuse_port, so the second worker's listen socket is a copy. Each handed-over
 // connection serves "hello" from the module's memory over a socket the kernel never signals,

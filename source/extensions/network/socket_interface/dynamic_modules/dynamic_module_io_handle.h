@@ -204,6 +204,15 @@ private:
 absl::string_view socketKindRejection(os_fd_t fd, int domain, int type, sockaddr_storage& own_addr,
                                       socklen_t& own_addr_len);
 
+/**
+ * Converts an accepted connection's v4-mapped local address and its peer to IPv4 together, as the
+ * kernel path does on a dual-stack socket, and leaves both unchanged otherwise. kernel_peer is the
+ * peer from a dual-stack read of the file descriptor, used when the module reports no peer.
+ */
+void pairV4MappedAddresses(Network::Address::InstanceConstSharedPtr& local,
+                           Network::Address::InstanceConstSharedPtr& peer,
+                           const Network::Address::InstanceConstSharedPtr& kernel_peer);
+
 // Converts an fd a module returned, mapping a value outside the fd range to INVALID_SOCKET so a
 // truncated value never names another socket.
 inline os_fd_t toOsFd(int64_t fd) {
