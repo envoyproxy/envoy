@@ -31,7 +31,10 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
   // chain's context, so it is used whenever the chain requires or validates a client certificate.
   const bool validates_client_cert =
       factory.requiresClientCertificate() || factory.clientCertificateValidationConfigured();
-  if (!ticket_support && !keylog_support && !validates_client_cert) {
+  // The Envoy handshaker also fingerprints the ClientHello.
+  const bool fingerprints_client_hello =
+      factory.ja3FingerprintingEnabled() || factory.ja4FingerprintingEnabled();
+  if (!ticket_support && !keylog_support && !validates_client_cert && !fingerprints_client_hello) {
     return quic::CreateCryptoServerStream(crypto_config, compressed_certs_cache, session, helper);
   }
 
@@ -51,8 +54,12 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
                          !server_ctx->hasSessionTicketKeys();
   }
 
-  return std::make_unique<EnvoyTlsServerHandshaker>(session, crypto_config,
-                                                    std::move(pinned_ssl_ctx), disable_resumption);
+  // Fingerprinting only reads the ClientHello, so when it is the only reason to use the Envoy
+  // handshaker, resumption is left as the default handshaker leaves it.
+  const bool scope_resumption = ticket_support || keylog_support || validates_client_cert;
+  return std::make_unique<EnvoyTlsServerHandshaker>(
+      session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption, scope_resumption,
+      factory.ja3FingerprintingEnabled(), factory.ja4FingerprintingEnabled());
 }
 
 REGISTER_FACTORY(EnvoyQuicCryptoServerStreamFactoryImpl,
