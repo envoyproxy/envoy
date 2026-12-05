@@ -1251,6 +1251,7 @@ FilterManager::commonEncodePrefix(ActiveStreamEncoderFilter* filter, bool end_st
     if (end_stream) {
       ASSERT(!state_.observed_encode_end_stream_);
       state_.observed_encode_end_stream_ = true;
+      state_.received_encode_end_stream_ = true;
 
       // When half close semantics are disabled, receiving end stream from the upstream causes
       // decoder filter to stop, as neither filters nor upstream is interested in downstream data.
@@ -2004,6 +2005,11 @@ void FilterManager::maybeEndEncode(bool end_stream) {
   if (end_stream) {
     ASSERT(!state_.encoder_filter_chain_complete_);
     state_.encoder_filter_chain_complete_ = true;
+    if (state_.deferred_no_error_reset_) {
+      state_.deferred_no_error_reset_ = false;
+      resetStream(StreamResetReason::RemoteResetNoError, "");
+      return;
+    }
     if (filter_manager_callbacks_.isHalfCloseEnabled()) {
       // If independent half close is enabled the stream is closed when both decoder and encoder
       // filter chains has completed or were aborted.
@@ -2535,6 +2541,21 @@ void FilterManager::responseDataDrained() {
 
 void FilterManager::resetStream(StreamResetReason reason,
                                 absl::string_view transport_failure_reason) {
+  // A clean upstream reset follows the complete response, but encoder filters may still be
+  // holding its final data or trailers. Let them deliver end_stream to the codec before closing
+  // the downstream request half, so the reset cannot discard buffered response data. A reset
+  // before the response producer sends end_stream must propagate immediately, since there is no
+  // complete response for the filters to drain.
+  if (reason == StreamResetReason::RemoteResetNoError && state_.received_encode_end_stream_ &&
+      !state_.encoder_filter_chain_complete_ &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.filter_manager_defer_no_error_reset")) {
+    state_.deferred_no_error_reset_ = true;
+    state_.decoder_filter_chain_aborted_ = true;
+    return;
+  }
+  state_.deferred_no_error_reset_ = false;
+
   state_.decoder_filter_chain_aborted_ = true;
   state_.encoder_filter_chain_aborted_ = true;
   state_.saw_local_reset_ = true;
