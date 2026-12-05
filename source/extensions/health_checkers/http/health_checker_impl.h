@@ -103,6 +103,7 @@ private:
     void onInterval() override;
     void onTimeout() override;
     void onDeferredDelete() final;
+    void onNetworkFailure() override;
 
     // Http::StreamDecoder
     void decodeData(Buffer::Instance& data, bool end_stream) override;
@@ -178,6 +179,9 @@ private:
     // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
     // The protocol used for the health check request.
     Http::Protocol protocol_;
+    // Copied from `parent_` because onDeferredDelete() also runs from ~HealthCheckerImplBase(),
+    // when the members of `parent_` are already destroyed.
+    const bool collects_response_headers_ : 1;
     bool expect_reset_ : 1 = false;
     bool reuse_connection_ : 1 = false;
     bool request_in_flight_ : 1 = false;
@@ -207,6 +211,8 @@ private:
   std::optional<Matchers::StringMatcherImpl> service_name_matcher_;
   Router::HeaderParserPtr request_headers_parser_;
   const HttpStatusChecker http_status_checker_;
+  // `response_headers_to_metadata`, lower-cased. The names are also the health check metadata keys.
+  const std::vector<Http::LowerCaseString> response_headers_to_metadata_;
 
 protected:
   // The codec from `codec_client_type`: used as is when `negotiate_codec_` is false, and as the
