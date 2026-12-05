@@ -178,6 +178,7 @@ void ConnectivityGrid::WrapperCallbacks::signalFailureAndDeleteSelf(
     Upstream::HostDescriptionConstSharedPtr host) {
   ConnectionPool::Callbacks* callbacks = inner_callbacks_;
   inner_callbacks_ = nullptr;
+  stream_options_.stream_info_.reset();
   deleteThis();
   if (callbacks != nullptr) {
     ENVOY_LOG(trace, "Passing pool failure up to caller.");
@@ -236,6 +237,7 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptReady(
   grid_.dispatcher_.deferredDelete(attempt->removeFromList(connection_attempts_));
   ConnectionPool::Callbacks* callbacks = inner_callbacks_;
   inner_callbacks_ = nullptr;
+  stream_options_.stream_info_.reset();
   // If an HTTP/3 connection attempts is in progress, let it complete so that if it succeeds
   // it can be used for future requests. But if there is a TCP connection attempt in progress,
   // cancel it.
@@ -278,6 +280,7 @@ void ConnectivityGrid::WrapperCallbacks::ConnectionAttemptCallbacks::cancel(
 void ConnectivityGrid::WrapperCallbacks::cancel(Envoy::ConnectionPool::CancelPolicy cancel_policy) {
   // If the newStream caller cancels the stream request, pass the cancellation on
   // to each connection attempt.
+  stream_options_.stream_info_.reset();
   cancelAllPendingAttempts(cancel_policy);
   deleteThis();
 }
