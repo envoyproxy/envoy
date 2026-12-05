@@ -723,19 +723,27 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
               : less_specific.processing_request_modifier_factory_cb_) {}
 
 void Filter::updateDownstreamWatermarkPushback() {
-  // Enable downstream watermark push back on the side-stream when response body mode is
-  // FULL_DUPLEX_STREAMED and:
-  // 1) either there is no more request-path external processing,
-  // 2) or the complete downstream request has arrived and request body mode is
-  //    FULL_DUPLEX_STREAMED or request path external processing is done.
-  // In these cases, it is safe to enable push back on side-stream without causing deadlock.
-  const bool should_enable =
-      (decoding_state_.noMoreExternalProcess() ||
-       (decoding_state_.completeBodyAvailable() &&
-        (decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED ||
-         decoding_state_.callbackState() == ProcessorState::CallbackState::Idle))) &&
-      (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED);
-  watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(should_enable);
+  // For STREAMED response mode, flow control is handled by the chunk_queue size check.
+  if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
+    return;
+  }
+
+  // Enable downstream watermark push back on the side-stream when it is safe to do so without
+  // causing deadlock. Either `noMoreExternalProcess()` or (`completeBodyAvailable()`
+  // with `Idle` callback state) means there will be no further external processing on the request
+  // path, so enabling push back is safe in such cases.
+  const bool no_further_request_process =
+      decoding_state_.noMoreExternalProcess() ||
+      (decoding_state_.completeBodyAvailable() &&
+       decoding_state_.callbackState() == ProcessorState::CallbackState::Idle);
+  // If request body mode is full duplex, and request end_stream is received, it is
+  // safe to enable push back in this case as well.
+  const bool request_end_stream_for_duplex =
+      decoding_state_.completeBodyAvailable() &&
+      decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED;
+  watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(no_further_request_process ||
+                                                             request_end_stream_for_duplex);
 }
 
 void Filter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
