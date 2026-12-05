@@ -131,6 +131,14 @@ RUNTIME_GUARD(envoy_reloadable_features_filter_manager_forward_held_trailers);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_filter_manager_per_filter_buffer);
 RUNTIME_GUARD(envoy_reloadable_features_fix_http3_early_data_timing);
 RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
+// When enabled, gRPC async clients (EnvoyGrpc and GoogleGrpc) treat "-bin" metadata values in
+// Http::HeaderMap as already Base64-encoded (matching the rest of Envoy), stopping EnvoyGrpc from
+// re-encoding them and Base64-decoding them at the libgrpc boundary in GoogleGrpc. Disabled by
+// default to give callers passing raw bytes under "-bin" keys in GrpcService.initial_metadata or
+// onCreateInitialMetadata a migration window; tracer-injected "-bin" headers remain single-encoded
+// even while disabled.
+// TODO: flip to true once callers have had time to migrate.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_grpc_async_client_base64_bin_headers_in_header_map);
 RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control);
 RUNTIME_GUARD(envoy_reloadable_features_happy_eyeballs_sort_non_ip_addresses);
 RUNTIME_GUARD(envoy_reloadable_features_header_mutation_url_encode_query_params);
