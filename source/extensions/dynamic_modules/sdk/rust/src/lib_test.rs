@@ -6813,6 +6813,36 @@ fn test_lb_get_healthy_host_address() {
 }
 
 #[test]
+fn test_lb_get_healthy_host_stat() {
+  let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
+  mock_lb
+    .expect_get_healthy_host_stat()
+    .withf(|priority, index, stat| {
+      *priority == 0 && *index == 1 && *stat == abi::envoy_dynamic_module_type_host_stat::RqActive
+    })
+    .returning(|_, _, _| 42);
+  assert_eq!(
+    mock_lb.get_healthy_host_stat(0, 1, abi::envoy_dynamic_module_type_host_stat::RqActive),
+    42
+  );
+}
+
+#[test]
+fn test_lb_get_host_stat() {
+  let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
+  mock_lb
+    .expect_get_host_stat()
+    .withf(|priority, index, stat| {
+      *priority == 0 && *index == 1 && *stat == abi::envoy_dynamic_module_type_host_stat::RqActive
+    })
+    .returning(|_, _, _| 42);
+  assert_eq!(
+    mock_lb.get_host_stat(0, 1, abi::envoy_dynamic_module_type_host_stat::RqActive),
+    42
+  );
+}
+
+#[test]
 fn test_lb_get_host_address() {
   let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
   mock_lb

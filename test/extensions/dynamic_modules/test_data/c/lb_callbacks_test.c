@@ -86,6 +86,32 @@ bool envoy_dynamic_module_on_lb_choose_host(
         lb_envoy_ptr, 0, 0);
     (void)weight;
 
+    // Test healthy host stats (counters and gauges).
+    uint64_t healthy_active_rq = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive);
+    (void)healthy_active_rq;
+    uint64_t healthy_active_cx = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive);
+    (void)healthy_active_cx;
+    uint64_t healthy_cx_total = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxTotal);
+    (void)healthy_cx_total;
+    uint64_t healthy_rq_total = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal);
+    (void)healthy_rq_total;
+    uint64_t healthy_rq_error = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqError);
+    (void)healthy_rq_error;
+    uint64_t healthy_rq_success = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqSuccess);
+    (void)healthy_rq_success;
+    uint64_t healthy_rq_timeout = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTimeout);
+    (void)healthy_rq_timeout;
+    uint64_t healthy_cx_fail = envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxConnectFail);
+    (void)healthy_cx_fail;
+
     // Test host health callback.
     envoy_dynamic_module_type_host_health health =
         envoy_dynamic_module_callback_lb_get_host_health(lb_envoy_ptr, 0, 0);
