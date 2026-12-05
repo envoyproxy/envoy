@@ -4,12 +4,14 @@ package envoy.extensions.wasm.v3;
 
 import "envoy/config/core/v3/backoff.proto";
 import "envoy/config/core/v3/base.proto";
+import "envoy/extensions/transport_sockets/tls/v3/secret.proto";
 
 import "google/protobuf/any.proto";
 import "google/protobuf/wrappers.proto";
 
 import "envoy/annotations/deprecation.proto";
 import "udpa/annotations/status.proto";
+import "validate/validate.proto";
 
 option java_package = "io.envoyproxy.envoy.extensions.wasm.v3";
 option java_outer_classname = "WasmProto";
@@ -155,7 +157,7 @@ message EnvironmentVariables {
 }
 
 // Base Configuration for Wasm Plugins e.g. filters and services.
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message PluginConfig {
   // A unique name for a filters/services in a VM for use in identifying the filter/service if
   // multiple filters/services are handled by the same ``vm_id`` and ``root_id`` and for
@@ -210,6 +212,28 @@ message PluginConfig {
   // Whether or not to allow plugin onRequestHeaders and onResponseHeaders callbacks to return
   // FilterHeadersStatus::StopIteration.
   google.protobuf.BoolValue allow_on_headers_stop_iteration = 9;
+
+  // Generic secrets the plugin can read at runtime. The map key is the name the plugin uses to
+  // look a secret up, and each value refers to a :ref:`generic secret
+  // <envoy_v3_api_field_extensions.transport_sockets.tls.v3.Secret.generic_secret>`. When
+  // ``sds_config`` is not set, the name refers to a static secret defined in the bootstrap.
+  // Otherwise the secret is fetched through SDS, and new versions are applied in place without
+  // updating the plugin configuration. When the plugin is created while its listener or the server
+  // is initializing, that initialization waits until the SDS secrets are delivered.
+  //
+  // A plugin can only read the secrets declared in its own configuration. It reads them through
+  // the ``get_generic_secret`` foreign function, whose argument is the map key, optionally followed
+  // by a NUL byte and the name of an entry of a multi-entry secret. The function returns:
+  //
+  // * ``Ok`` with the current value. There is no data while an SDS secret has not been delivered
+  //   yet, or when the requested entry does not exist.
+  // * ``NotFound`` when the name is not declared here.
+  // * ``BadArgument`` when the name is empty or the function is called outside of a plugin.
+  //
+  // Secrets can be rotated at any time, so the plugin should read a secret every time it needs it
+  // instead of caching it.
+  map<string, transport_sockets.tls.v3.SdsSecretConfig> generic_secrets = 10
+      [(validate.rules).map = {keys {string {min_len: 1}}}];
 }
 
 // WasmService is configured as a built-in ``envoy.wasm_service`` :ref:`WasmService
