@@ -13,6 +13,8 @@ namespace Ssl {
 
 class TlsCertificateConfigImpl : public TlsCertificateConfig {
 public:
+  // certificate_name is the name of the certificate, such as the name of the SDS secret that
+  // delivers it. The name field of the config takes precedence over it.
   static absl::StatusOr<TlsCertificateConfigImpl>
   create(const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& config,
          Server::Configuration::TransportSocketFactoryContext& factory_context, Api::Api& api,

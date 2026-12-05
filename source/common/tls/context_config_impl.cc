@@ -38,30 +38,12 @@ std::string generateCertificateHash(absl::string_view cert_data) {
   return hash.substr(0, 8);
 }
 
-// Returns what identifies the certificate that a data source loads: the path of a file, the name
-// of an environment variable, or the inline data. A file or an environment variable keeps its
-// identity when the certificate it holds is rotated.
-absl::string_view dataSourceIdentity(const envoy::config::core::v3::DataSource& source) {
-  switch (source.specifier_case()) {
-  case envoy::config::core::v3::DataSource::SpecifierCase::kFilename:
-    return source.filename();
-  case envoy::config::core::v3::DataSource::SpecifierCase::kInlineBytes:
-    return source.inline_bytes();
-  case envoy::config::core::v3::DataSource::SpecifierCase::kInlineString:
-    return source.inline_string();
-  case envoy::config::core::v3::DataSource::SpecifierCase::kEnvironmentVariable:
-    return source.environment_variable();
-  case envoy::config::core::v3::DataSource::SpecifierCase::SPECIFIER_NOT_SET:
-    return {};
-  }
-  PANIC_DUE_TO_CORRUPT_ENUM;
-}
-
 // Returns the name of a TLS certificate that is configured inline rather than as an SDS secret.
 // The name keys the per-certificate stats, so the certificates of a context must get distinct
 // names.
 std::string unnamedCertificateName(
-    const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& tls_certificate) {
+    const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& tls_certificate,
+    Api::Api& api) {
   std::string cert_id = "unnamed_cert_";
   if (!Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
@@ -73,12 +55,14 @@ std::string unnamedCertificateName(
     }
     return cert_id;
   }
-  if (tls_certificate.has_certificate_chain()) {
-    absl::StrAppend(
-        &cert_id, generateCertificateHash(dataSourceIdentity(tls_certificate.certificate_chain())));
-  } else if (tls_certificate.has_pkcs12()) {
-    absl::StrAppend(&cert_id,
-                    generateCertificateHash(dataSourceIdentity(tls_certificate.pkcs12())));
+  // Hash the certificate chain, or the PKCS#12 data that holds it, as loaded from any data source
+  // type. For inline_bytes, this is the same hash as above. A read error is reported when the
+  // certificate itself is loaded.
+  const absl::StatusOr<std::string> data = Config::DataSource::read(
+      tls_certificate.has_pkcs12() ? tls_certificate.pkcs12() : tls_certificate.certificate_chain(),
+      true, api);
+  if (data.ok()) {
+    absl::StrAppend(&cert_id, generateCertificateHash(*data));
   }
   return cert_id;
 }
@@ -95,8 +79,13 @@ std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConf
         continue;
       }
 
+      // A configured name takes precedence when the certificate is loaded, so the certificate does
+      // not need to be read to generate one.
       providers.push_back(TlsCertificateConfigProviderSharedPtrWithName{
-          unnamedCertificateName(tls_certificate),
+          tls_certificate.name().empty()
+              ? unnamedCertificateName(tls_certificate,
+                                       factory_context.serverFactoryContext().api())
+              : tls_certificate.name(),
           factory_context.serverFactoryContext().secretManager().createInlineTlsCertificateProvider(
               tls_certificate)});
     }

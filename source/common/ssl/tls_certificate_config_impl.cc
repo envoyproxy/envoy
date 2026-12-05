@@ -69,7 +69,7 @@ TlsCertificateConfigImpl::TlsCertificateConfigImpl(
       certificate_chain_path_(
           Config::DataSource::getPath(config.certificate_chain())
               .value_or(certificate_chain_.empty() ? EMPTY_STRING : INLINE_STRING)),
-      certificate_name_(certificate_name),
+      certificate_name_(config.name().empty() ? certificate_name : config.name()),
       private_key_(
           maybeSet(Config::DataSource::read(config.private_key(), true, api), creation_status)),
       private_key_path_(Config::DataSource::getPath(config.private_key())

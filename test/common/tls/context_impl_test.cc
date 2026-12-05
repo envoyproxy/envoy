@@ -2591,12 +2591,14 @@ TEST_F(CertificateNamingTest, TlsCertificateInlineNaming) {
   EXPECT_EQ("unnamed_cert_" + expected_hash, tls_certs[0].get().certificateName());
 }
 
-// Certificates loaded from files are named after the path, so that the certificates of a context
-// get distinct names, which stay the same when the files are rotated.
+// Certificates loaded from files are named after the hash of the loaded chain, like inline_bytes
+// ones, so that the certificates of a context get distinct names.
 TEST_F(CertificateNamingTest, TlsCertificateFileNaming) {
-  EXPECT_EQ(std::vector<std::string>({"unnamed_cert_" + nameHash(rsa_cert_path_),
-                                      "unnamed_cert_" + nameHash(ecdsa_cert_path_)}),
-            certificateNames({fileSource(rsa_cert_path_), fileSource(ecdsa_cert_path_)}));
+  EXPECT_EQ(
+      std::vector<std::string>(
+          {"unnamed_cert_" + nameHash(TestEnvironment::readFileToStringForTest(rsa_cert_path_)),
+           "unnamed_cert_" + nameHash(TestEnvironment::readFileToStringForTest(ecdsa_cert_path_))}),
+      certificateNames({fileSource(rsa_cert_path_), fileSource(ecdsa_cert_path_)}));
 }
 
 TEST_F(CertificateNamingTest, TlsCertificateFileNamingLegacy) {
@@ -2619,10 +2621,11 @@ TEST_F(CertificateNamingTest, TlsCertificateInlineStringNaming) {
 
 TEST_F(CertificateNamingTest, TlsCertificateEnvironmentVariableNaming) {
   const std::string variable = "ENVOY_TEST_TLS_CERTIFICATE_NAMING";
-  TestEnvironment::setEnvVar(variable, TestEnvironment::readFileToStringForTest(rsa_cert_path_), 1);
+  const std::string cert_data = TestEnvironment::readFileToStringForTest(rsa_cert_path_);
+  TestEnvironment::setEnvVar(variable, cert_data, 1);
   envoy::config::core::v3::DataSource source;
   source.set_environment_variable(variable);
-  EXPECT_EQ(std::vector<std::string>({"unnamed_cert_" + nameHash(variable)}),
+  EXPECT_EQ(std::vector<std::string>({"unnamed_cert_" + nameHash(cert_data)}),
             certificateNames({source}));
   TestEnvironment::unsetEnvVar(variable);
 }
@@ -2638,7 +2641,8 @@ TEST_F(CertificateNamingTest, TlsCertificatePkcs12Naming) {
 
   auto tls_certs = server_context_config->tlsCertificates();
   ASSERT_EQ(1, tls_certs.size());
-  EXPECT_EQ("unnamed_cert_" + nameHash(path), tls_certs[0].get().certificateName());
+  EXPECT_EQ("unnamed_cert_" + nameHash(TestEnvironment::readFileToStringForTest(path)),
+            tls_certs[0].get().certificateName());
 }
 
 TEST_F(CertificateNamingTest, CACertificateInlineNaming) {
@@ -2676,6 +2680,122 @@ TEST_F(CertificateNamingTest, CACertificateInlineNaming) {
   ASSERT_NE(nullptr, server_context_config->certificateValidationContext());
   EXPECT_EQ("unnamed_ca_cert_" + expected_hash,
             server_context_config->certificateValidationContext()->caCertName());
+}
+
+// A name configured in a TlsCertificate is used instead of a generated one, and certificates may
+// share a name.
+TEST_F(CertificateNamingTest, TlsCertificateConfiguredName) {
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  for (const auto& [path, name] : std::vector<std::pair<std::string, std::string>>{
+           {rsa_cert_path_, "rsa"}, {ecdsa_cert_path_, "shared"}, {rsa_cert_path_, "shared"}}) {
+    auto* tls_cert = tls_context.mutable_common_tls_context()->add_tls_certificates();
+    tls_cert->set_name(name);
+    *tls_cert->mutable_certificate_chain() = fileSource(path);
+    tls_cert->mutable_private_key()->set_inline_string("dummy_key");
+  }
+  auto server_context_config =
+      *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  auto tls_certs = server_context_config->tlsCertificates();
+  ASSERT_EQ(3, tls_certs.size());
+  EXPECT_EQ("rsa", tls_certs[0].get().certificateName());
+  EXPECT_EQ("shared", tls_certs[1].get().certificateName());
+  EXPECT_EQ("shared", tls_certs[2].get().certificateName());
+}
+
+// A name configured in a TlsCertificate takes precedence over the name of the SDS secret that
+// delivers it.
+TEST_F(CertificateNamingTest, TlsCertificateConfiguredNameOverridesSdsSecretName) {
+  for (const auto& [secret_name, name] : std::vector<std::pair<std::string, std::string>>{
+           {"named_secret", "rsa"}, {"unnamed_secret", ""}}) {
+    envoy::extensions::transport_sockets::tls::v3::Secret secret;
+    secret.set_name(secret_name);
+    auto* tls_cert = secret.mutable_tls_certificate();
+    tls_cert->set_name(name);
+    *tls_cert->mutable_certificate_chain() = fileSource(rsa_cert_path_);
+    tls_cert->mutable_private_key()->set_inline_string("dummy_key");
+    EXPECT_OK(factory_context_.server_context_.secretManager().addStaticSecret(secret));
+  }
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  tls_context.mutable_common_tls_context()->add_tls_certificate_sds_secret_configs()->set_name(
+      "named_secret");
+  tls_context.mutable_common_tls_context()->add_tls_certificate_sds_secret_configs()->set_name(
+      "unnamed_secret");
+  auto server_context_config =
+      *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+
+  auto tls_certs = server_context_config->tlsCertificates();
+  ASSERT_EQ(2, tls_certs.size());
+  EXPECT_EQ("rsa", tls_certs[0].get().certificateName());
+  EXPECT_EQ("unnamed_secret", tls_certs[1].get().certificateName());
+}
+
+class CertificateValidationContextNamingTest : public CertificateNamingTest {
+protected:
+  // Returns the name of the CA certificates of a server context with the given common config, to
+  // which a TLS certificate is added.
+  std::string caCertName(envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common) {
+    auto* tls_cert = common.add_tls_certificates();
+    *tls_cert->mutable_certificate_chain() = fileSource(rsa_cert_path_);
+    tls_cert->mutable_private_key()->set_inline_string("dummy_key");
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    *tls_context.mutable_common_tls_context() = std::move(common);
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    EXPECT_NE(nullptr, server_context_config->certificateValidationContext());
+    return server_context_config->certificateValidationContext()->caCertName();
+  }
+
+  // Adds a static SDS secret with a validation context of the given name.
+  void addValidationContextSecret(const std::string& secret_name, const std::string& name) {
+    envoy::extensions::transport_sockets::tls::v3::Secret secret;
+    secret.set_name(secret_name);
+    secret.mutable_validation_context()->set_name(name);
+    *secret.mutable_validation_context()->mutable_trusted_ca() = fileSource(ca_cert_path_);
+    EXPECT_OK(factory_context_.server_context_.secretManager().addStaticSecret(secret));
+  }
+
+  const std::string ca_cert_path_{
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem")};
+};
+
+TEST_F(CertificateValidationContextNamingTest, ConfiguredNameInline) {
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  common.mutable_validation_context()->set_name("my_ca");
+  *common.mutable_validation_context()->mutable_trusted_ca() = fileSource(ca_cert_path_);
+  EXPECT_EQ("my_ca", caCertName(common));
+}
+
+// A name configured in a validation context takes precedence over the name of the SDS secret that
+// delivers it.
+TEST_F(CertificateValidationContextNamingTest, ConfiguredNameOverridesSdsSecretName) {
+  addValidationContextSecret("named_secret", "my_ca");
+  addValidationContextSecret("unnamed_secret", "");
+
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  common.mutable_validation_context_sds_secret_config()->set_name("named_secret");
+  EXPECT_EQ("my_ca", caCertName(common));
+  common.mutable_validation_context_sds_secret_config()->set_name("unnamed_secret");
+  EXPECT_EQ("unnamed_secret", caCertName(common));
+}
+
+// In a combined validation context, a name configured in the validation context delivered by SDS
+// takes precedence over one configured in the default validation context, which takes precedence
+// over the name of the SDS secret.
+TEST_F(CertificateValidationContextNamingTest, ConfiguredNameInCombinedValidationContext) {
+  addValidationContextSecret("named_secret", "sds_ca");
+  addValidationContextSecret("unnamed_secret", "");
+
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  auto* combined = common.mutable_combined_validation_context();
+  combined->mutable_default_validation_context()->set_name("default_ca");
+  combined->mutable_validation_context_sds_secret_config()->set_name("named_secret");
+  EXPECT_EQ("sds_ca", caCertName(common));
+  combined->mutable_validation_context_sds_secret_config()->set_name("unnamed_secret");
+  EXPECT_EQ("default_ca", caCertName(common));
+  combined->mutable_default_validation_context()->clear_name();
+  EXPECT_EQ("unnamed_secret", caCertName(common));
 }
 
 class CertificateExpirationMetricsTest : public SslCertsTest {
@@ -2771,6 +2891,36 @@ common_tls_context:
       absl::StrCat("ssl.certificate.", ecdsa_cert_name, ".expiration_unix_time_seconds"));
   ASSERT_TRUE(ecdsa_gauge.has_value());
   EXPECT_GT(ecdsa_gauge->value(), 0);
+}
+
+// The configured name of a certificate keys its expiration gauge.
+TEST_F(CertificateExpirationMetricsTest, ConfiguredNameExpirationMetrics) {
+  const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+  - name: rsa
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+)EOF";
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+
+  Stats::TestUtil::TestStore store;
+  auto server_context_config =
+      *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+  absl::Status creation_status = absl::OkStatus();
+  TestContextImpl context(*store.rootScope(), *server_context_config, server_factory_context_,
+                          creation_status);
+  ASSERT_OK(creation_status);
+
+  auto gauge = store.findGaugeByString("ssl.certificate.rsa.expiration_unix_time_seconds");
+  ASSERT_TRUE(gauge.has_value());
+  EXPECT_EQ(absl::ToUnixSeconds(
+                TestUtility::parseTime(TEST_SELFSIGNED_CERT_NOT_AFTER, "%b %d %H:%M:%S %Y GMT")),
+            gauge->value());
 }
 
 TEST_F(CertificateExpirationMetricsTest, ClientCertificateExpirationMetrics) {
