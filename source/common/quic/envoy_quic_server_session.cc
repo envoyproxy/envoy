@@ -18,6 +18,7 @@
 #include "source/common/quic/quic_filter_manager_connection_impl.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/server_context_impl.h"
 
 #include "quiche/quic/core/quic_config.h"
 #include "quiche/quic/core/quic_error_codes.h"
@@ -230,8 +231,30 @@ void EnvoyQuicServerSession::OnTlsHandshakeComplete() {
     // presented peer certificate chain (if any) while it is still available.
     quic_ssl_info_->cachePeerCertificateChain();
   }
+  logTlsHandshake();
   streamInfo().downstreamTiming().onDownstreamHandshakeComplete(dispatcher_.timeSource());
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
+}
+
+void EnvoyQuicServerSession::logTlsHandshake() {
+  if (!position_.has_value() ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
+    return;
+  }
+  // The transport socket factory of a QUIC filter chain is always a
+  // QuicServerTransportSocketFactory. Its server context is created on the listener's stats scope,
+  // like the one of a TCP TLS filter chain, so the handshake stats land in the same place. The
+  // context may have been replaced by an SDS update since the handshake started; both contexts
+  // share that scope.
+  const Ssl::ServerContextSharedPtr context = static_cast<const QuicServerTransportSocketFactory&>(
+                                                  position_->filter_chain_.transportSocketFactory())
+                                                  .sslCtx();
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  if (context == nullptr || ssl == nullptr) {
+    return;
+  }
+  static_cast<const Extensions::TransportSockets::Tls::ServerContextImpl&>(*context).logHandshake(
+      ssl);
 }
 
 void EnvoyQuicServerSession::OnRstStream(const quic::QuicRstStreamFrame& frame) {

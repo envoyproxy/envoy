@@ -19,6 +19,7 @@
 
 #include "test/test_common/logging.h"
 
+#include "absl/strings/match.h"
 #include "quiche/quic/core/quic_packet_writer_wrapper.h"
 #include "quiche/quic/test_tools/quic_connection_peer.h"
 
@@ -63,6 +64,17 @@ bool dualStackUdpIsBindable() {
   const auto rc = syscalls.bind(fd, addr->sockAddr(), addr->sockAddrLen()).return_value_;
   syscalls.close(fd);
   return rc == 0;
+}
+
+// Sums the values of the counters whose names start with `prefix`.
+uint64_t counterSum(IntegrationTestServer& server, absl::string_view prefix) {
+  uint64_t sum = 0;
+  for (const Stats::CounterSharedPtr& counter : server.counters()) {
+    if (absl::StartsWith(counter->name(), prefix)) {
+      sum += counter->value();
+    }
+  }
+  return sum;
 }
 
 } // namespace
@@ -312,6 +324,69 @@ TEST_P(QuicHttpIntegrationTest, EarlyDataDisabled) {
   EXPECT_FALSE(quic_session->EarlyDataAccepted());
   // Close the second connection.
   codec_client_->close();
+}
+
+// The listener records the TLS handshake stats of QUIC connections, like those of TCP TLS
+// connections.
+TEST_P(QuicHttpIntegrationTest, DownstreamTlsHandshakeStats) {
+  // Make sure all connections use the same PersistentQuicInfoImpl, so the second one resumes.
+  concurrency_ = 1;
+  initialize();
+  for (int i = 0; i < 2; ++i) {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest(0);
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    codec_client_->close();
+  }
+
+  test_server_->waitForCounter(listenerStatPrefix("ssl.handshake"), Eq(2u));
+  EXPECT_EQ(1u, test_server_->counter(listenerStatPrefix("ssl.session_reused"))->value());
+  EXPECT_EQ(2u, test_server_->counter(listenerStatPrefix("ssl.versions.TLSv1.3"))->value());
+  EXPECT_EQ(2u, counterSum(*test_server_, listenerStatPrefix("ssl.ciphers.")));
+  EXPECT_EQ(2u, counterSum(*test_server_, listenerStatPrefix("ssl.curves.")));
+  // The client presents no certificate, so there is no peer signature either.
+  EXPECT_EQ(2u, test_server_->counter(listenerStatPrefix("ssl.no_certificate"))->value());
+  EXPECT_EQ(0u, counterSum(*test_server_, listenerStatPrefix("ssl.sigalgs.")));
+}
+
+// The cluster records the TLS handshake stats of upstream QUIC connections, like those of TCP TLS
+// connections.
+TEST_P(QuicHttpIntegrationTest, UpstreamTlsHandshakeStats) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  codec_client_->close();
+
+  test_server_->waitForCounter("cluster.cluster_0.ssl.handshake", Eq(1u));
+  EXPECT_EQ(0u, test_server_->counter("cluster.cluster_0.ssl.session_reused")->value());
+  EXPECT_EQ(1u, test_server_->counter("cluster.cluster_0.ssl.versions.TLSv1.3")->value());
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.ciphers."));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.curves."));
+  // The upstream presents a certificate and signs the handshake with it.
+  EXPECT_EQ(0u, test_server_->counter("cluster.cluster_0.ssl.no_certificate")->value());
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.sigalgs."));
+}
+
+TEST_P(QuicHttpIntegrationTest, TlsHandshakeStatsDisabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_tls_handshake_stats", "false");
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  codec_client_->close();
+
+  // Both handshakes completed before the request was forwarded.
+  EXPECT_EQ(0u, test_server_->counter(listenerStatPrefix("ssl.handshake"))->value());
+  EXPECT_EQ(0u, test_server_->counter("cluster.cluster_0.ssl.handshake")->value());
 }
 
 // Not only test multiple quic connections, but disconnect and reconnect to

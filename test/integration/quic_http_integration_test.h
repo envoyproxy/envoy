@@ -361,7 +361,8 @@ public:
     ssl_client_option_.setSan(san_to_match_).setSni("lyft.com");
     NiceMock<Server::Configuration::MockTransportSocketFactoryContext> context;
     ON_CALL(context.server_context_, api()).WillByDefault(testing::ReturnRef(*api_));
-    ON_CALL(context, statsScope()).WillByDefault(testing::ReturnRef(stats_scope_));
+    ON_CALL(context, statsScope())
+        .WillByDefault(testing::ReturnRef(*clientTlsStatsStore().rootScope()));
     ON_CALL(context.server_context_, sslContextManager())
         .WillByDefault(testing::ReturnRef(context_manager_));
     ON_CALL(context.server_context_, threadLocal())

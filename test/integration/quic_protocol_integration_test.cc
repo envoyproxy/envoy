@@ -17,7 +17,7 @@ TEST_P(DownstreamProtocolIntegrationTest, DISABLED_BatchedPackets) {
   // Set up the transport factory so the codec client will have credentials to
   // talk to the upstream.
   quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-      *api_, stats_store_, context_manager_, thread_local_, san_to_match_,
+      *api_, clientTlsStatsStore(), context_manager_, thread_local_, san_to_match_,
       true /*connect to upstream*/);
 
   // Connect directly to the upstream.

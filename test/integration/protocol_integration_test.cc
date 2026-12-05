@@ -860,7 +860,7 @@ Network::ClientConnectionPtr ProtocolIntegrationTest::makeDownstreamMtlsConnecti
     // initialize() created the QUIC client transport socket factory with the default client
     // certificate; replace it with one presenting the requested certificate.
     quic_transport_socket_factory_ = IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-        *api_, stats_store_, context_manager_, thread_local_,
+        *api_, clientTlsStatsStore(), context_manager_, thread_local_,
         Ssl::ClientSslTransportOptions(options)
             .setAlpn(true)
             .setSan(san_to_match_)

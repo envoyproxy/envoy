@@ -13,6 +13,7 @@
 #include "source/common/quic/quic_network_connectivity_observer_impl.h"
 #include "source/common/quic/scone_state.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/client_context_impl.h"
 
 #include "absl/types/span.h"
 #include "quiche/quic/core/http/http_frames.h"
@@ -105,6 +106,7 @@ EnvoyQuicClientSession::EnvoyQuicClientSession(
       rtt_cache_(rtt_cache), transport_socket_options_(transport_socket_options),
       transport_socket_factory_(makeOptRefFromPtr(
           dynamic_cast<QuicTransportSocketFactoryBase*>(transport_socket_factory.ptr()))),
+      upstream_transport_socket_factory_(transport_socket_factory),
       session_handles_migration_(migration_helper != nullptr) {
   ENVOY_BUG(migration_helper == nullptr || writer != nullptr,
             "writer must be set if migration helper is set");
@@ -250,6 +252,7 @@ uint64_t EnvoyQuicClientSession::streamsAvailable() {
 
 void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
   quic::QuicSpdyClientSession::OnTlsHandshakeComplete();
+  logTlsHandshake();
 
   // Fake this to make sure we set the connection pool stream limit correctly
   // before use. This may result in OnCanCreateNewOutgoingStream with zero
@@ -260,6 +263,24 @@ void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
       dispatcher_.timeSource());
 
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
+}
+
+void EnvoyQuicClientSession::logTlsHandshake() {
+  if (!upstream_transport_socket_factory_.has_value() ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
+    return;
+  }
+  // The client context of the cluster's transport socket factory is created on the cluster's
+  // stats scope, like the one of a TCP TLS cluster, so the handshake stats land in the same place.
+  const Ssl::ClientContextSharedPtr context = upstream_transport_socket_factory_->sslCtx();
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  if (context == nullptr || ssl == nullptr) {
+    return;
+  }
+  ASSERT(dynamic_cast<Extensions::TransportSockets::Tls::ClientContextImpl*>(context.get()) !=
+         nullptr);
+  static_cast<const Extensions::TransportSockets::Tls::ClientContextImpl&>(*context).logHandshake(
+      ssl);
 }
 
 bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame,

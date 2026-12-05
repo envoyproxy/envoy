@@ -1,3 +1,7 @@
+QUIC (HTTP/3) connections update the handshake statistics (``handshake``, ``session_reused``,
+``no_certificate``, ``ciphers.<cipher>``, ``curves.<curve>``, ``sigalgs.<sigalg>`` and
+``versions.<version>``) the same way as TCP TLS connections.
+
 .. csv-table::
    :header: Name, Type, Description
    :widths: 1, 1, 2

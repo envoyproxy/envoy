@@ -167,6 +167,9 @@ protected:
 
 private:
   uint64_t streamsAvailable();
+  // Updates the cluster's TLS handshake stats (ssl.handshake, ssl.ciphers, ...) like a TCP TLS
+  // connection does.
+  void logTlsHandshake();
 
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   // IDs of client streams that buffered a WebTransport CONNECT request awaiting the peer's HTTP/3
@@ -183,6 +186,8 @@ private:
   bool disable_keepalive_{false};
   Network::TransportSocketOptionsConstSharedPtr transport_socket_options_;
   OptRef<QuicTransportSocketFactoryBase> transport_socket_factory_;
+  // The same factory as transport_socket_factory_, for access to its client context.
+  OptRef<Network::UpstreamTransportSocketFactory> upstream_transport_socket_factory_;
   std::vector<std::string> configured_alpns_;
   quic::HttpDatagramSupport http_datagram_support_ = quic::HttpDatagramSupport::kNone;
   const bool session_handles_migration_;

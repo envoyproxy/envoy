@@ -175,6 +175,9 @@ private:
   void ActivateStream(std::unique_ptr<quic::QuicStream> stream) override;
   // NOLINTNEXTLINE(readability-identifier-naming)
   void OnLastActiveStreamClosed();
+  // Updates the listener's TLS handshake stats (ssl.handshake, ssl.ciphers, ...) like a TCP TLS
+  // connection does.
+  void logTlsHandshake();
 
   std::unique_ptr<EnvoyQuicServerConnection> quic_connection_;
   // These callbacks are owned by network filters and quic session should out live
