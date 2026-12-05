@@ -13,17 +13,19 @@
 # serve to show the default.
 
 import os
+import pathlib
 import sys
 from datetime import datetime
 
 import yaml
 
 from docutils import nodes, utils
+from docutils.parsers.rst import directives
 
 from sphinx.directives.code import CodeBlock
 from sphinx.util.nodes import split_explicit_title
 
-# TODO(phlax): move the pygments style to envoy.docs.sphinx_runner and remove this
+# The pygments style
 sys.path.append(os.path.abspath("./_pygments"))
 
 
@@ -51,6 +53,20 @@ class SubstitutionCodeBlock(CodeBlock):
             new_content.append(item)
 
         self.content = new_content
+        return list(CodeBlock.run(self))
+
+
+class ValidatedCodeBlock(CodeBlock):
+    """A code block with the type of its config (``type-name``).
+
+    The type was used to validate the config, and is now ignored.
+
+    TODO(phlax): replace these with literalincludes of config that is tested.
+    """
+    option_spec = dict(CodeBlock.option_spec, **{"type-name": directives.unchanged})
+
+    def run(self):
+        self.options.pop("type-name", None)
         return list(CodeBlock.run(self))
 
 
@@ -105,6 +121,7 @@ def setup(app):
     app.add_config_value('release_level', '', 'env')
     app.add_config_value('substitutions', [], 'html')
     app.add_directive('substitution-code-block', SubstitutionCodeBlock)
+    app.add_directive('validated-code-block', ValidatedCodeBlock)
     app.add_role('dockerhub_envoy', dockerhub_envoy_role)
     app.connect('builder-inited', _blank_permalink_icon)
 
@@ -145,15 +162,13 @@ def _config(key):
 sys.path.append(os.path.abspath("./_ext"))
 
 extensions = [
-    'envoy.docs.sphinx_runner.ext.httpdomain',
     'sphinx.ext.extlinks',
     'sphinx.ext.ifconfig',
     'sphinx.ext.intersphinx',
     'sphinx_tabs.tabs',
     'sphinx_copybutton',
-    'envoy.docs.sphinx_runner.ext.validating_code_block',
     'sphinxext.rediraffe',
-    'envoy.docs.sphinx_runner.ext.powershell_lexer',
+    'sphinxcontrib.httpdomain',
     'sphinxcontrib.jquery',
 ]
 
@@ -242,6 +257,12 @@ exclude_patterns = [
     'Thumbs.db',
     '.DS_Store',
     '**/._*',
+]
+
+# Protos without anything to document have an empty rst.
+exclude_patterns += [
+    str(rst) for api in ("api-v3", "xds") for rst in pathlib.Path(api).rglob("*.proto.rst")
+    if not rst.stat().st_size
 ]
 
 # The reST default role (used for this markup: `text`) to use for all
