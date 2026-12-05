@@ -75,6 +75,7 @@ ContextImpl::ContextImpl(
     : scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
       tls_max_version_(config.maxProtocolVersion()),
       builtin_stat_names_(getTlsBuiltinStatNames(factory_context)),
+      close_notify_drain_timeout_(config.closeNotifyDrainTimeout()),
       capabilities_(config.capabilities()), tls_keylog_local_(config.tlsKeyLogLocal()),
       tls_keylog_remote_(config.tlsKeyLogRemote()) {
 

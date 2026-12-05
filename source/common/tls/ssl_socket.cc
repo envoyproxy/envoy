@@ -47,6 +47,9 @@ SslSocket::create(Envoy::Ssl::ContextSharedPtr ctx, InitialState state,
 SslSocket::SslSocket(Envoy::Ssl::ContextSharedPtr ctx,
                      const Network::TransportSocketOptionsConstSharedPtr& transport_socket_options)
     : transport_socket_options_(transport_socket_options),
+      close_notify_drain_timeout_(
+          ctx != nullptr ? std::dynamic_pointer_cast<ContextImpl>(ctx)->closeNotifyDrainTimeout()
+                         : std::chrono::milliseconds(0)),
       ctx_(std::dynamic_pointer_cast<ContextImpl>(ctx)) {}
 
 absl::Status SslSocket::initialize(InitialState state,
@@ -412,6 +415,21 @@ void SslSocket::shutdownSsl() {
     ENVOY_CONN_LOG(debug, "SSL shutdown: rc={}", callbacks_->connection(), rc);
     drainErrorQueue();
     info_->setState(Ssl::SocketState::ShutdownSent);
+    // rc == 0 means close_notify was sent but the peer has not answered. If a drain timeout is
+    // configured, arm a timer to force-close the connection if the peer never responds (e.g.
+    // servers that do not echo close_notify, permitted for TLS 1.3 one-way closure).
+    if (rc == 0 && close_notify_drain_timeout_.count() > 0 &&
+        close_notify_drain_timer_ == nullptr) {
+      close_notify_drain_timer_ = callbacks_->connection().dispatcher().createTimer([this]() {
+        ENVOY_CONN_LOG(warn,
+                       "close_notify drain timeout expired; force-closing connection after "
+                       "peer failed to answer close_notify",
+                       callbacks_->connection());
+        callbacks_->connection().close(Network::ConnectionCloseType::NoFlush,
+                                       "close_notify_drain_timeout");
+      });
+      close_notify_drain_timer_->enableTimer(close_notify_drain_timeout_);
+    }
   }
 }
 
@@ -425,6 +443,7 @@ void SslSocket::shutdownBasic() {
 }
 
 void SslSocket::closeSocket(Network::ConnectionEvent, bool abort_reset) {
+  close_notify_drain_timer_.reset();
   // Unregister the SSL connection object from private key method providers.
   for (auto const& provider : ctx_->getPrivateKeyMethodProviders()) {
     provider->unregisterPrivateKeyMethod(rawSsl());

@@ -140,6 +140,8 @@ public:
   void maybeWriteKeyLog(const char* line, const Network::Address::Instance* local_addr,
                         const Network::Address::Instance* remote_addr) const;
 
+  std::chrono::milliseconds closeNotifyDrainTimeout() const { return close_notify_drain_timeout_; }
+
 protected:
   friend class ContextImplPeer;
 
@@ -191,6 +193,7 @@ protected:
   const unsigned tls_max_version_;
   // Server-wide shared TLS stat name builtins, kept alive for this context's lifetime.
   const std::shared_ptr<TlsBuiltinStatNames> builtin_stat_names_;
+  const std::chrono::milliseconds close_notify_drain_timeout_;
   const Ssl::HandshakerCapabilities capabilities_;
   const Network::Address::IpList tls_keylog_local_;
   const Network::Address::IpList tls_keylog_remote_;
