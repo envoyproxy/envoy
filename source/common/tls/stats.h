@@ -74,6 +74,11 @@ getTlsBuiltinStatNames(Server::Configuration::CommonFactoryContext& factory_cont
 
 Stats::Gauge& createCertificateExpirationGauge(Stats::Scope& scope, const std::string& cert_name);
 
+// Creates the ssl.certificate.<cert_name>.handshake counter, which counts the full handshakes in
+// which a server presented the certificate.
+Stats::Counter& createCertificateHandshakeCounter(Stats::Scope& scope,
+                                                  const std::string& cert_name);
+
 } // namespace Tls
 } // namespace TransportSockets
 } // namespace Extensions

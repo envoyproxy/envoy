@@ -187,6 +187,42 @@ require_client_certificate: true
   EXPECT_EQ(id, session_context_id("ca_cert.pem"));
 }
 
+// Only server contexts count the handshakes that present each certificate: a client presents its
+// certificate only if the server requests one.
+TEST_F(SslContextImplTest, CertificateHandshakeCounterOnlyForServers) {
+  const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), server_tls_context);
+  auto server_config =
+      *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
+  const std::string stat =
+      absl::StrCat("ssl.certificate.", server_config->tlsCertificates()[0].get().certificateName(),
+                   ".handshake");
+
+  Stats::TestUtil::TestStore store;
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), client_tls_context);
+  auto client_config = *ClientContextConfigImpl::create(client_tls_context, factory_context_);
+  Envoy::Ssl::ClientContextSharedPtr client_context =
+      *manager_.createSslClientContext(*store.rootScope(), *client_config);
+  auto client_cleanup = cleanUpHelper(client_context);
+  EXPECT_FALSE(store.findCounterByString(stat).has_value());
+
+  Envoy::Ssl::ServerContextSharedPtr server_context =
+      *manager_.createSslServerContext(*store.rootScope(), *server_config, nullptr);
+  auto server_cleanup = cleanUpHelper(server_context);
+  auto counter = store.findCounterByString(stat);
+  ASSERT_TRUE(counter.has_value());
+  EXPECT_EQ(0, counter->value());
+}
+
 #ifndef ENVOY_SSL_OPENSSL
 // Uses BoringSSL-only ClientHello building and parsing APIs.
 namespace {
