@@ -1643,11 +1643,18 @@ void ConnectionManagerImpl::ActiveStream::decodeHeaders(RequestHeaderMapSharedPt
   }
 
   // Drop new requests when overloaded as soon as we have decoded the headers.
+  const bool can_shed_request = connection_manager_.accept_new_http_stream_ != nullptr ||
+                                connection_manager_.overload_stop_accepting_requests_ref_.phase() !=
+                                    Server::OverloadActionState::Phase::Inactive;
+  const bool exempt_from_overload =
+      can_shed_request && connection_manager_.config_->isOverloadExempt(
+                              *request_headers_, filter_manager_.streamInfo());
   const bool drop_request_due_to_overload =
-      (connection_manager_.accept_new_http_stream_ != nullptr &&
-       connection_manager_.accept_new_http_stream_->shouldShedLoad()) ||
-      connection_manager_.random_generator_.bernoulli(
-          connection_manager_.overload_stop_accepting_requests_ref_.value());
+      !exempt_from_overload &&
+      ((connection_manager_.accept_new_http_stream_ != nullptr &&
+        connection_manager_.accept_new_http_stream_->shouldShedLoad()) ||
+       connection_manager_.random_generator_.bernoulli(
+           connection_manager_.overload_stop_accepting_requests_ref_.value()));
 
   if (drop_request_due_to_overload) {
     // In this one special case, do not create the filter chain. If there is a risk of memory
