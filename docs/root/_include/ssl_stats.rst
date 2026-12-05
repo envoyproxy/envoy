@@ -1,7 +1,3 @@
-QUIC (HTTP/3) connections update the handshake statistics (``handshake``, ``session_reused``,
-``no_certificate``, ``ciphers.<cipher>``, ``curves.<curve>``, ``sigalgs.<sigalg>`` and
-``versions.<version>``) the same way as TCP TLS connections.
-
 .. csv-table::
    :header: Name, Type, Description
    :widths: 1, 1, 2
@@ -22,3 +18,7 @@ QUIC (HTTP/3) connections update the handshake statistics (``handshake``, ``sess
    curves.<curve>, Counter, Total successful TLS connections that used ECDHE curve <curve>
    sigalgs.<sigalg>, Counter, Total successful TLS connections that used signature algorithm <sigalg>
    versions.<version>, Counter, Total successful TLS connections that used protocol version <version>
+
+QUIC (HTTP/3) connections update the handshake statistics (``handshake``, ``session_reused``,
+``no_certificate``, ``ciphers.<cipher>``, ``curves.<curve>``, ``sigalgs.<sigalg>`` and
+``versions.<version>``) the same way as TCP TLS connections.

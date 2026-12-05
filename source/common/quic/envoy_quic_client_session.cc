@@ -270,11 +270,14 @@ void EnvoyQuicClientSession::logTlsHandshake() {
       !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
     return;
   }
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  ASSERT(ssl != nullptr);
   // The client context of the cluster's transport socket factory is created on the cluster's
   // stats scope, like the one of a TCP TLS cluster, so the handshake stats land in the same place.
+  // An SDS update since the connection was created may have replaced it, with a null context if
+  // the update found the TLS config not ready.
   const Ssl::ClientContextSharedPtr context = upstream_transport_socket_factory_->sslCtx();
-  SSL* ssl = GetCryptoStream()->GetSsl();
-  if (context == nullptr || ssl == nullptr) {
+  if (context == nullptr) {
     return;
   }
   ASSERT(dynamic_cast<Extensions::TransportSockets::Tls::ClientContextImpl*>(context.get()) !=

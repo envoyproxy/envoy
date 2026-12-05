@@ -241,6 +241,9 @@ void EnvoyQuicServerSession::logTlsHandshake() {
       !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
     return;
   }
+  // The SSL object is only released after the peer acknowledges handshake completion.
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  ASSERT(ssl != nullptr);
   // The transport socket factory of a QUIC filter chain is always a
   // QuicServerTransportSocketFactory. Its server context is created on the listener's stats scope,
   // like the one of a TCP TLS filter chain, so the handshake stats land in the same place. The
@@ -249,8 +252,9 @@ void EnvoyQuicServerSession::logTlsHandshake() {
   const Ssl::ServerContextSharedPtr context = static_cast<const QuicServerTransportSocketFactory&>(
                                                   position_->filter_chain_.transportSocketFactory())
                                                   .sslCtx();
-  SSL* ssl = GetCryptoStream()->GetSsl();
-  if (context == nullptr || ssl == nullptr) {
+  // The replacement is null if the update found the TLS config not ready, e.g. a validation
+  // context update that follows a rejected certificate update.
+  if (context == nullptr) {
     return;
   }
   static_cast<const Extensions::TransportSockets::Tls::ServerContextImpl&>(*context).logHandshake(
