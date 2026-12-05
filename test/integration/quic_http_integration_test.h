@@ -66,10 +66,10 @@ public:
                                 Event::Dispatcher& dispatcher,
                                 Network::ConnectionSocketPtr&& connection_socket,
                                 quic::ConnectionIdGeneratorInterface& generator,
-                                bool validation_failure_on_path_response)
+                                bool validation_failure_on_path_response, bool prefer_gro = true)
       : EnvoyQuicClientConnection(server_connection_id, helper, alarm_factory, writer, owns_writer,
                                   supported_versions, dispatcher, std::move(connection_socket),
-                                  generator),
+                                  generator, prefer_gro),
         dispatcher_(dispatcher),
         validation_failure_on_path_response_(validation_failure_on_path_response) {}
 
@@ -246,7 +246,8 @@ public:
         static_cast<Quic::PersistentQuicInfoImpl&>(*quic_connection_persistent_info_);
     QuicClientPacketWriterFactory::CreationResult creation_result =
         persistent_info.writer_factory_->createSocketAndQuicPacketWriter(
-            server_addr_, quic::kInvalidNetworkHandle, local_addr, options);
+            server_addr_, quic::kInvalidNetworkHandle, local_addr, options,
+            persistent_info.prefer_gro_);
     quic::QuicForceBlockablePacketWriter* wrapper = nullptr;
     if (quiche_handles_migration_) {
       wrapper = new quic::QuicForceBlockablePacketWriter();
@@ -260,7 +261,7 @@ public:
              : static_cast<quic::QuicPacketWriter*>(creation_result.writer_.release())),
         /*owns_writer=*/true, quic::ParsedQuicVersionVector{supported_versions_[0]}, *dispatcher_,
         std::move(creation_result.socket_), connection_id_generator_,
-        validation_failure_on_path_response_);
+        validation_failure_on_path_response_, persistent_info.prefer_gro_);
     EnvoyQuicClientConnection::EnvoyQuicMigrationHelper* migration_helper = nullptr;
     if (quiche_handles_migration_) {
       migration_helper = &connection->getOrCreateMigrationHelper(*persistent_info.writer_factory_,

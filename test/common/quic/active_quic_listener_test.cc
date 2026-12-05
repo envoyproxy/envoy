@@ -668,6 +668,8 @@ TEST_P(ActiveQuicListenerTest, EcnReporting) {
   initialize();
   maybeConfigureMocks(/* connection_count = */ 1);
   quic::QuicConnectionId connection_id = quic::test::TestConnectionId(1);
+  const size_t expected_packets =
+      generateChloPacketsToSend(quic_version_, quic_config_, connection_id).size();
   sendCHLO(connection_id);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   quic::QuicConnection* connection =
@@ -675,7 +677,7 @@ TEST_P(ActiveQuicListenerTest, EcnReporting) {
   EXPECT_EQ(connection->connection_id(), quic::test::TestConnectionId(1));
   ASSERT(connection != nullptr);
   const quic::QuicConnectionStats& stats = connection->GetStats();
-  EXPECT_EQ(stats.num_ecn_marks_received.ect1, 1);
+  EXPECT_EQ(stats.num_ecn_marks_received.ect1, expected_packets);
 }
 
 TEST_P(ActiveQuicListenerTest, EcnReportingDualStack) {
@@ -685,6 +687,8 @@ TEST_P(ActiveQuicListenerTest, EcnReportingDualStack) {
   initialize();
   maybeConfigureMocks(/* connection_count = */ 1);
   quic::QuicConnectionId connection_id = quic::test::TestConnectionId(1);
+  const size_t expected_packets =
+      generateChloPacketsToSend(quic_version_, quic_config_, connection_id).size();
   sendCHLO(connection_id, /*dual_stack=*/true);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   quic::QuicConnection* connection =
@@ -692,7 +696,7 @@ TEST_P(ActiveQuicListenerTest, EcnReportingDualStack) {
   EXPECT_EQ(connection->connection_id(), quic::test::TestConnectionId(1));
   ASSERT(connection != nullptr);
   const quic::QuicConnectionStats& stats = connection->GetStats();
-  EXPECT_EQ(stats.num_ecn_marks_received.ect1, 1);
+  EXPECT_EQ(stats.num_ecn_marks_received.ect1, expected_packets);
 }
 
 TEST_P(ActiveQuicListenerTest, MaxSessionsPerEventLoopNotConfigured) {

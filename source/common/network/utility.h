@@ -65,6 +65,7 @@ public:
 
 static const uint64_t DEFAULT_UDP_MAX_DATAGRAM_SIZE = 1500;
 static const uint64_t NUM_DATAGRAMS_PER_RECEIVE = 16;
+static const uint64_t NUM_DATAGRAMS_PER_RECEIVE_WITH_GRO = 4;
 static const uint64_t MAX_NUM_PACKETS_PER_EVENT_LOOP = 6000;
 
 /**
@@ -87,6 +88,8 @@ enum class UdpRecvMsgMethod {
   RecvMsgWithGro,
   // The `recvmmsg` system call.
   RecvMmsg,
+  // The `recvmmsg` system call combined with GRO (generic receive offload).
+  RecvMmsgWithGro,
 };
 
 /**

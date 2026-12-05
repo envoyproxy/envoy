@@ -14,7 +14,7 @@ public:
   CreationResult createSocketAndQuicPacketWriter(
       Network::Address::InstanceConstSharedPtr server_addr, quic::QuicNetworkHandle network,
       Network::Address::InstanceConstSharedPtr& local_addr,
-      const Network::ConnectionSocket::OptionsSharedPtr& options) override;
+      const Network::ConnectionSocket::OptionsSharedPtr& options, bool prefer_gro = true) override;
 
 private:
   Event::Dispatcher& dispatcher_;

@@ -306,6 +306,175 @@ TEST(IoSocketHandleImpl, DroppedUdpDatagramsMmsg) {
 
 #endif
 
+#if ENVOY_MMSG_MORE
+TEST(IoSocketHandleImpl, RecvMmsgPerPacketTos) {
+  NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
+  Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+
+  constexpr uint8_t kTosValues[] = {0x02, 0x01, 0x03};
+  EXPECT_CALL(os_sys_calls, recvmmsg(_, _, 3, _, _))
+      .WillOnce(
+          [&](int /*fd*/, mmsghdr* mmsg_hdr, unsigned int num, int /*flags*/, timespec* /*tp*/) {
+            EXPECT_EQ(3u, num);
+            for (unsigned int i = 0; i < num; ++i) {
+              mmsg_hdr[i].msg_len = 64 + i;
+              mmsg_hdr[i].msg_hdr.msg_flags = 0;
+
+              sockaddr_in peer_address{};
+              peer_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+              peer_address.sin_family = AF_INET;
+              peer_address.sin_port = htons(12345 + i);
+              memcpy(mmsg_hdr[i].msg_hdr.msg_name, &peer_address, sizeof(peer_address));
+              mmsg_hdr[i].msg_hdr.msg_namelen = sizeof(peer_address);
+
+              struct cmsghdr* cmsg = CMSG_FIRSTHDR(&mmsg_hdr[i].msg_hdr);
+              ASSERT(cmsg != nullptr);
+              cmsg->cmsg_level = IPPROTO_IP;
+              cmsg->cmsg_type = IP_TOS;
+              cmsg->cmsg_len = CMSG_LEN(sizeof(uint8_t));
+              memcpy(CMSG_DATA(cmsg), &kTosValues[i], sizeof(uint8_t));
+              mmsg_hdr[i].msg_hdr.msg_controllen = CMSG_SPACE(sizeof(uint8_t));
+            }
+            return Api::SysCallIntResult{3, 0};
+          });
+
+  uint32_t dropped_packets = 0;
+  char buffers[3][128] = {};
+  RawSliceArrays slices = {
+      {Buffer::RawSlice{buffers[0], sizeof(buffers[0])}},
+      {Buffer::RawSlice{buffers[1], sizeof(buffers[1])}},
+      {Buffer::RawSlice{buffers[2], sizeof(buffers[2])}},
+  };
+  Network::IoHandle::RecvMsgOutput output(slices.size(), &dropped_packets);
+
+  IoSocketHandleImpl io_handle;
+  auto result = io_handle.recvmmsg(slices, 1111, IoHandle::UdpSaveCmsgConfig(), output);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(3u, result.return_value_);
+  EXPECT_EQ(0x02, output.msg_[0].tos_);
+  EXPECT_EQ(0x01, output.msg_[1].tos_);
+  EXPECT_EQ(0x03, output.msg_[2].tos_);
+  EXPECT_EQ(64u, output.msg_[0].msg_len_);
+  EXPECT_EQ(65u, output.msg_[1].msg_len_);
+  EXPECT_EQ(66u, output.msg_[2].msg_len_);
+}
+
+TEST(IoSocketHandleImpl, RecvMmsgPerPacketIpv6Tclass) {
+  NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
+  Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  ON_CALL(os_sys_calls, socket(_, _, _)).WillByDefault(Return(Api::SysCallSocketResult{1, 0}));
+  ON_CALL(os_sys_calls, close(_)).WillByDefault(Return(Api::SysCallIntResult{0, 0}));
+
+  constexpr int kTclassValues[] = {0x02, 0x03};
+  EXPECT_CALL(os_sys_calls, recvmmsg(_, _, 2, _, _))
+      .WillOnce(
+          [&](int /*fd*/, mmsghdr* mmsg_hdr, unsigned int num, int /*flags*/, timespec* /*tp*/) {
+            EXPECT_EQ(2u, num);
+            for (unsigned int i = 0; i < num; ++i) {
+              mmsg_hdr[i].msg_len = 80 + i;
+              mmsg_hdr[i].msg_hdr.msg_flags = 0;
+
+              sockaddr_in6 peer_address{};
+              peer_address.sin6_family = AF_INET6;
+              peer_address.sin6_addr = in6addr_loopback;
+              peer_address.sin6_port = htons(12345 + i);
+              memcpy(mmsg_hdr[i].msg_hdr.msg_name, &peer_address, sizeof(peer_address));
+              mmsg_hdr[i].msg_hdr.msg_namelen = sizeof(peer_address);
+
+              struct cmsghdr* cmsg = CMSG_FIRSTHDR(&mmsg_hdr[i].msg_hdr);
+              ASSERT(cmsg != nullptr);
+              cmsg->cmsg_level = IPPROTO_IPV6;
+              cmsg->cmsg_type = IPV6_TCLASS;
+              cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+              memcpy(CMSG_DATA(cmsg), &kTclassValues[i], sizeof(int));
+              mmsg_hdr[i].msg_hdr.msg_controllen = CMSG_SPACE(sizeof(int));
+            }
+            return Api::SysCallIntResult{2, 0};
+          });
+
+  uint32_t dropped_packets = 0;
+  char buffers[2][128] = {};
+  RawSliceArrays slices = {
+      {Buffer::RawSlice{buffers[0], sizeof(buffers[0])}},
+      {Buffer::RawSlice{buffers[1], sizeof(buffers[1])}},
+  };
+  Network::IoHandle::RecvMsgOutput output(slices.size(), &dropped_packets);
+
+  IoSocketHandleImpl io_handle;
+  auto result = io_handle.recvmmsg(slices, 1111, IoHandle::UdpSaveCmsgConfig(), output);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(2u, result.return_value_);
+  EXPECT_EQ(0x02, output.msg_[0].tos_);
+  EXPECT_EQ(0x03, output.msg_[1].tos_);
+}
+
+#ifdef UDP_GRO
+TEST(IoSocketHandleImpl, RecvMmsgPerPacketGroAndTos) {
+  NiceMock<Envoy::Api::MockOsSysCalls> os_sys_calls;
+  Envoy::TestThreadsafeSingletonInjector<Envoy::Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+
+  constexpr uint8_t kTosValues[] = {0x02, 0x01, 0x03};
+  constexpr uint16_t kGsoSizes[] = {1200, 0, 1350};
+  EXPECT_CALL(os_sys_calls, recvmmsg(_, _, 3, _, _))
+      .WillOnce(
+          [&](int /*fd*/, mmsghdr* mmsg_hdr, unsigned int num, int /*flags*/, timespec* /*tp*/) {
+            EXPECT_EQ(3u, num);
+            for (unsigned int i = 0; i < num; ++i) {
+              mmsg_hdr[i].msg_len = 2400 + i;
+              mmsg_hdr[i].msg_hdr.msg_flags = 0;
+
+              sockaddr_in peer_address{};
+              peer_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+              peer_address.sin_family = AF_INET;
+              peer_address.sin_port = htons(12345 + i);
+              memcpy(mmsg_hdr[i].msg_hdr.msg_name, &peer_address, sizeof(peer_address));
+              mmsg_hdr[i].msg_hdr.msg_namelen = sizeof(peer_address);
+
+              struct cmsghdr* cmsg = CMSG_FIRSTHDR(&mmsg_hdr[i].msg_hdr);
+              ASSERT(cmsg != nullptr);
+              cmsg->cmsg_level = IPPROTO_IP;
+              cmsg->cmsg_type = IP_TOS;
+              cmsg->cmsg_len = CMSG_LEN(sizeof(uint8_t));
+              memcpy(CMSG_DATA(cmsg), &kTosValues[i], sizeof(uint8_t));
+              size_t total_cmsg_len = CMSG_SPACE(sizeof(uint8_t));
+
+              if (kGsoSizes[i] > 0) {
+                cmsg = CMSG_NXTHDR(&mmsg_hdr[i].msg_hdr, cmsg);
+                ASSERT(cmsg != nullptr);
+                cmsg->cmsg_level = SOL_UDP;
+                cmsg->cmsg_type = UDP_GRO;
+                cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+                memcpy(CMSG_DATA(cmsg), &kGsoSizes[i], sizeof(uint16_t));
+                total_cmsg_len += CMSG_SPACE(sizeof(uint16_t));
+              }
+              mmsg_hdr[i].msg_hdr.msg_controllen = total_cmsg_len;
+            }
+            return Api::SysCallIntResult{3, 0};
+          });
+
+  uint32_t dropped_packets = 0;
+  char buffers[3][128] = {};
+  RawSliceArrays slices = {
+      {Buffer::RawSlice{buffers[0], sizeof(buffers[0])}},
+      {Buffer::RawSlice{buffers[1], sizeof(buffers[1])}},
+      {Buffer::RawSlice{buffers[2], sizeof(buffers[2])}},
+  };
+  Network::IoHandle::RecvMsgOutput output(slices.size(), &dropped_packets);
+
+  IoSocketHandleImpl io_handle;
+  auto result = io_handle.recvmmsg(slices, 1111, IoHandle::UdpSaveCmsgConfig(), output);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(3u, result.return_value_);
+  EXPECT_EQ(1200u, output.msg_[0].gso_size_);
+  EXPECT_EQ(0u, output.msg_[1].gso_size_);
+  EXPECT_EQ(1350u, output.msg_[2].gso_size_);
+  EXPECT_EQ(0x02, output.msg_[0].tos_);
+  EXPECT_EQ(0x01, output.msg_[1].tos_);
+  EXPECT_EQ(0x03, output.msg_[2].tos_);
+}
+#endif
+#endif
+
 TEST(IoSocketHandleImpl, SendEmptyPayloadCallsSend) {
   NiceMock<Api::MockOsSysCalls> os_sys_calls;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);

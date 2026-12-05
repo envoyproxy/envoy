@@ -102,10 +102,11 @@ protected:
 
   Event::FileEventPtr file_event_{nullptr};
 
-  // The minimum cmsg buffer size to filled in destination address, packets dropped and gso
-  // size when receiving a packet. It is possible for a received packet to contain both IPv4
-  // and IPV6 addresses.
-  const size_t cmsg_space_{CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct in_pktinfo)) +
+  // The minimum cmsg buffer size to fill in destination address, packets dropped, TOS/TCLASS,
+  // and gso size when receiving a packet. It is possible for a received packet to contain both
+  // IPv4 and IPv6 addresses.
+  const size_t cmsg_space_{CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(int)) +
+                           CMSG_SPACE(sizeof(struct in_pktinfo)) +
                            CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(uint16_t))};
 
   size_t addressCacheMaxSize() const { return address_cache_max_capacity_; }

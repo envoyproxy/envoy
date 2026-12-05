@@ -11,9 +11,9 @@ QuicClientPacketWriterFactory::CreationResult
 QuicClientPacketWriterFactoryImpl::createSocketAndQuicPacketWriter(
     Network::Address::InstanceConstSharedPtr server_addr, quic::QuicNetworkHandle /*network*/,
     Network::Address::InstanceConstSharedPtr& local_addr,
-    const Network::ConnectionSocket::OptionsSharedPtr& options) {
-  Network::ConnectionSocketPtr connection_socket =
-      createConnectionSocket(server_addr, local_addr, options);
+    const Network::ConnectionSocket::OptionsSharedPtr& options, bool prefer_gro) {
+  Network::ConnectionSocketPtr connection_socket = createConnectionSocket(
+      server_addr, local_addr, options, quic::kInvalidNetworkHandle, nullptr, prefer_gro);
   Network::IoHandle& io_handle = connection_socket->ioHandle();
   return {std::make_unique<EnvoyQuicPacketWriter>(
               std::make_unique<Network::UdpDefaultWriter>(io_handle)),
