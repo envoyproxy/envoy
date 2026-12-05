@@ -381,6 +381,11 @@ TEST(PrefixRoutesTest, RouteReadWriteToDiffClusters) {
   EXPECT_EQ(upstream_cr, router.upstreamPool(key1, stream_info)->upstream(get_command));
   EXPECT_EQ(upstream_c, router.upstreamPool(key1, stream_info)->upstream(set_command));
 
+  for (std::string write_command : {"HSETEX", "HGETEX", "HGETDEL"}) {
+    EXPECT_EQ(upstream_c, router.upstreamPool(key1, stream_info)->upstream(write_command))
+        << write_command << " should not be routed to the read cluster";
+  }
+
   std::string key2("ab:bar");
   EXPECT_EQ(upstream_a, router.upstreamPool(key2, stream_info)->upstream(get_command));
   EXPECT_EQ(upstream_a, router.upstreamPool(key2, stream_info)->upstream(set_command));
