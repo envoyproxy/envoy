@@ -835,6 +835,7 @@ public:
   Event::Dispatcher& dispatcher();
 
 private:
+  Network::HotRestartDrainTracker hot_restart_drain_tracker_;
   UpstreamDrainManager& parent_;
   std::shared_ptr<Filter::UpstreamCallbacks> callbacks_;
   Tcp::ConnectionPool::ConnectionDataPtr upstream_conn_data_;

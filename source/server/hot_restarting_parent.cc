@@ -59,7 +59,8 @@ HotRestartingParent::HotRestartingParent(int base_id, int restart_epoch,
 
 void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) {
   ASSERT(dispatcher_.has_value());
-  dispatcher_->post([this, msg = std::move(msg)]() {
+  dispatcher_->post([this, msg = std::move(msg),
+                     pending = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
     if (!udp_forwarding_rpc_stream_.queueHotRestartMessage(child_address_udp_forwarding_, msg)) {
       udp_forwarding_dropped_->inc();
       ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(5),
@@ -69,6 +70,7 @@ void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) 
                          udp_forwarding_rpc_stream_.sendQueueDatagrams());
       return;
     }
+    pending_udp_forwarding_ = std::move(pending);
     flushUdpForwarding();
   });
 }
@@ -78,6 +80,7 @@ void HotRestartingParent::flushUdpForwarding() {
   const bool flushed = udp_forwarding_rpc_stream_.flushSendQueue();
   const uint64_t queued_after = udp_forwarding_rpc_stream_.sendQueueDatagrams();
   if (flushed) {
+    pending_udp_forwarding_.reset();
     // Either everything went, or the stream dropped its queue on a fatal send error.
     udp_forwarding_datagrams_->add(queued_before - queued_after -
                                    udp_forwarding_rpc_stream_.lastFlushDropped());
@@ -159,7 +162,8 @@ void HotRestartingParent::onSocketEvent() {
 
     case HotRestartMessage::Request::kStats: {
       HotRestartMessage wrapped_reply;
-      internal_->exportStatsToChild(wrapped_reply.mutable_reply()->mutable_stats());
+      internal_->exportStatsToChild(wrapped_reply.mutable_reply()->mutable_stats(),
+                                    wrapped_request->request().stats().stop_udp_listeners());
       main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
       break;
     }
@@ -253,7 +257,8 @@ HotRestartingParent::Internal::getListenSocketsForChild(const HotRestartMessage:
 // implementation can negate the benefit of symbolized stat names by periodically reaching the
 // magnitude of memory usage that they are meant to avoid, since this map holds full-string
 // names. The problem can be solved by splitting the export up over many chunks.
-void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply::Stats* stats) {
+void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply::Stats* stats,
+                                                       bool stop_udp_listeners) {
   server_->stats().forEachSinkedGauge(nullptr, [this, stats](Stats::Gauge& gauge) mutable {
     if (gauge.used()) {
       const std::string name = gauge.name();
@@ -278,6 +283,50 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
   });
   stats->set_memory_allocated(Memory::Stats::totalCurrentlyAllocated());
   stats->set_num_connections(server_->listenerManager().numConnections());
+  stats->set_ready_to_terminate(false);
+  stats->set_udp_listeners_drained(false);
+  if (!draining_ || stats->num_connections() != 0 ||
+      !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
+    return;
+  }
+  bool has_udp_listener = false;
+  for (Network::ListenerConfig& listener :
+       server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
+    // These paths need drain accounting beyond TCP connection resources.
+    if (listener.internalListenerConfig().has_value() ||
+        listener.handOffRestoredDestinationConnections()) {
+      return;
+    }
+    if (listener.udpListenerConfig().has_value()) {
+      has_udp_listener = true;
+      continue;
+    }
+    for (auto& factory : listener.listenSocketFactories()) {
+      for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
+        if (factory->getListenSocket(worker)->ioHandle().isOpen()) {
+          return;
+        }
+      }
+    }
+    // This includes accepted sockets still running listener filters or queued for balancing.
+    if (listener.openConnections().count() != 0) {
+      return;
+    }
+  }
+  if (has_udp_listener && !udp_stop_requested_) {
+    Network::ExtraShutdownListenerOptions options;
+    if (stop_udp_listeners) {
+      udp_stop_requested_ = true;
+      options.udp_listener_stop_tracker_ = std::make_shared<Network::HotRestartDrainTracker>();
+    } else {
+      options.non_dispatched_udp_packet_handler_ = *this;
+    }
+    server_->listenerManager().stopListeners(ListenerManager::StopListenersType::All, options);
+  }
+  if (!Network::HotRestartDrainTracker::hasPendingWork()) {
+    stats->set_udp_listeners_drained(has_udp_listener && !udp_stop_requested_);
+    stats->set_ready_to_terminate(!has_udp_listener || udp_stop_requested_);
+  }
 }
 
 void HotRestartingParent::Internal::recordDynamics(HotRestartMessage::Reply::Stats* stats,
@@ -308,6 +357,7 @@ void HotRestartingParent::Internal::drainListeners() {
   Network::ExtraShutdownListenerOptions options;
   options.non_dispatched_udp_packet_handler_ = *this;
   server_->drainListeners(options);
+  draining_ = true;
 }
 
 } // namespace Server

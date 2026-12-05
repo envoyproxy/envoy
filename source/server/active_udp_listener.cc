@@ -45,12 +45,14 @@ ActiveUdpListenerBase::~ActiveUdpListenerBase() {
 }
 
 void ActiveUdpListenerBase::post(Network::UdpRecvData&& data) {
-  ASSERT(!udp_listener_->dispatcher().isThreadSafe(),
+  ASSERT(!udp_dispatcher_.isThreadSafe(),
          "Shouldn't be posting if thread safe; use onWorkerData() instead.");
 
   auto address = listen_socket_.connectionInfoProvider().localAddress();
-  udp_listener_->dispatcher().post([data = std::move(data), tag = config_->listenerTag(),
-                                    &parent = parent_, address]() mutable {
+  // Posts can race the start of draining on the destination worker.
+  udp_dispatcher_.post([data = std::move(data), tag = config_->listenerTag(), &parent = parent_,
+                        address,
+                        pending = std::make_shared<Network::HotRestartDrainTracker>()]() mutable {
     Network::UdpListenerCallbacksOptRef listener = parent.getUdpListenerCallbacks(tag, *address);
     if (listener.has_value()) {
       listener->onDataWorker(std::move(data));
@@ -117,7 +119,7 @@ ActiveRawUdpListener::ActiveRawUdpListener(uint32_t worker_index, uint32_t concu
 }
 
 void ActiveRawUdpListener::onDataWorker(Network::UdpRecvData&& data) {
-  if (udp_listener_ == nullptr) {
+  if (udp_listener_ == nullptr && !non_dispatched_udp_packet_handler_.has_value()) {
     // Already shut down.
     return;
   }

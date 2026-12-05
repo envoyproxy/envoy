@@ -2,7 +2,9 @@
 
 #include "envoy/config/metrics/v3/stats.pb.h"
 
+#include "source/common/common/basic_resource_impl.h"
 #include "source/common/network/address_impl.h"
+#include "source/common/network/utility.h"
 #include "source/common/stats/allocator_impl.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
@@ -572,6 +574,124 @@ TEST_F(HotRestartingParentTest, DrainListeners) {
   hot_restarting_parent_.drainListeners();
 }
 
+class HotRestartingParentReadinessTest : public HotRestartingParentTest {
+public:
+  HotRestartingParentReadinessTest() {
+    ON_CALL(server_.listener_manager_, listeners(ListenerManager::ListenerState::ALL))
+        .WillByDefault(Return(
+            std::vector<std::reference_wrapper<Network::ListenerConfig>>{std::ref(listener_)}));
+    ON_CALL(server_.options_, concurrency()).WillByDefault(Return(1));
+    ON_CALL(listener_, openConnections()).WillByDefault(ReturnRef(connections_));
+    EXPECT_CALL(
+        *static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
+        getListenSocket(_))
+        .WillRepeatedly(Return(listener_.socket_));
+    ON_CALL(*static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_, isOpen())
+        .WillByDefault(Return(false));
+  }
+
+  bool readyToTerminate() {
+    HotRestartMessage::Reply::Stats stats;
+    hot_restarting_parent_.exportStatsToChild(&stats);
+    return stats.ready_to_terminate();
+  }
+
+  NiceMock<Network::MockListenerConfig> listener_;
+  BasicResourceLimitImpl connections_;
+};
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForDrainAndConnections) {
+  EXPECT_FALSE(readyToTerminate());
+  hot_restarting_parent_.drainListeners();
+  EXPECT_TRUE(readyToTerminate());
+  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(0));
+  EXPECT_TRUE(readyToTerminate());
+  connections_.inc();
+  EXPECT_FALSE(readyToTerminate());
+  connections_.dec();
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForAllUpstreamFlushes) {
+  hot_restarting_parent_.drainListeners();
+  {
+    Network::HotRestartDrainTracker first;
+    EXPECT_FALSE(readyToTerminate());
+    {
+      Network::HotRestartDrainTracker second;
+      EXPECT_FALSE(readyToTerminate());
+    }
+    EXPECT_FALSE(readyToTerminate());
+  }
+  EXPECT_TRUE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForWarmingListeners) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(server_.listener_manager_, listeners(ListenerManager::ListenerState::WARMING))
+      .WillByDefault(Return(
+          std::vector<std::reference_wrapper<Network::ListenerConfig>>{std::ref(listener_)}));
+  EXPECT_FALSE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForUdpHandoffAndWorkerStops) {
+  hot_restarting_parent_.drainListeners();
+  NiceMock<Network::MockUdpListenerConfig> udp_config;
+  ON_CALL(listener_, udpListenerConfig())
+      .WillByDefault(Return(Network::UdpListenerConfigOptRef{udp_config}));
+  auto worker = std::make_unique<Network::HotRestartDrainTracker>();
+  EXPECT_CALL(server_.listener_manager_, stopListeners(ListenerManager::StopListenersType::All, _))
+      .WillOnce([](auto, const Network::ExtraShutdownListenerOptions& options) {
+        EXPECT_TRUE(options.non_dispatched_udp_packet_handler_.has_value());
+      })
+      .WillOnce([&](auto, auto&) { worker.reset(); });
+  HotRestartMessage::Reply::Stats stats;
+  hot_restarting_parent_.exportStatsToChild(&stats);
+  EXPECT_FALSE(stats.udp_listeners_drained());
+  hot_restarting_parent_.exportStatsToChild(&stats);
+  EXPECT_TRUE(stats.udp_listeners_drained());
+  EXPECT_FALSE(stats.ready_to_terminate());
+
+  std::shared_ptr<void> pending_worker;
+  EXPECT_CALL(server_.listener_manager_, stopListeners(ListenerManager::StopListenersType::All, _))
+      .WillOnce([&](auto, const Network::ExtraShutdownListenerOptions& options) {
+        pending_worker = options.udp_listener_stop_tracker_;
+      });
+  hot_restarting_parent_.exportStatsToChild(&stats, true);
+  hot_restarting_parent_.exportStatsToChild(&stats, true);
+  EXPECT_FALSE(readyToTerminate());
+  pending_worker.reset();
+  hot_restarting_parent_.exportStatsToChild(&stats);
+  EXPECT_TRUE(stats.ready_to_terminate());
+  EXPECT_FALSE(stats.udp_listeners_drained());
+}
+
+TEST_F(HotRestartingParentReadinessTest, KeepsRestoredDestinationHandoffOnShutdownTimeout) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(listener_, handOffRestoredDestinationConnections()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, WaitsForEveryWorkerAcceptorToClose) {
+  hot_restarting_parent_.drainListeners();
+  ON_CALL(server_.options_, concurrency()).WillByDefault(Return(2));
+  auto second_socket = std::make_shared<NiceMock<Network::MockListenSocket>>();
+  EXPECT_CALL(*static_cast<Network::MockListenSocketFactory*>(listener_.socket_factories_[0].get()),
+              getListenSocket(1))
+      .WillRepeatedly(Return(second_socket));
+  auto& first_io_handle =
+      *static_cast<Network::MockListenSocket*>(listener_.socket_.get())->io_handle_;
+  ON_CALL(first_io_handle, isOpen()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(first_io_handle, isOpen()).WillByDefault(Return(false));
+  ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(true));
+  EXPECT_FALSE(readyToTerminate());
+  ON_CALL(*second_socket->io_handle_, isOpen()).WillByDefault(Return(false));
+  EXPECT_TRUE(readyToTerminate());
+}
+
 TEST_F(HotRestartingParentTest, UdpPacketIsForwarded) {
   uint32_t worker_index = 12; // arbitrary index
   Network::UdpRecvData packet;
@@ -671,7 +791,12 @@ TEST_F(HotRestartingParentUdpForwardingTest, ForwardsWithoutBlockingWhenChildSoc
     EXPECT_EQ(flags & MSG_DONTWAIT, MSG_DONTWAIT);
     return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
   });
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { posted = std::move(cb); });
   parent_->sendHotRestartMessage(forwardedPacket(100));
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
+  posted();
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
   EXPECT_EQ(helper_->queuedDatagrams(), 0);
   EXPECT_TRUE(socketIsNonBlocking());
   EXPECT_EQ(forwarded(), 1);
@@ -687,6 +812,7 @@ TEST_F(HotRestartingParentUdpForwardingTest, QueuesWhenChildSocketIsFullAndRetri
   EXPECT_CALL(*retry_timer_, enableTimer(HotRestartingParent::UDP_FORWARDING_RETRY_INTERVAL, _));
   parent_->sendHotRestartMessage(forwardedPacket(100));
   EXPECT_EQ(helper_->queuedDatagrams(), 1);
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   EXPECT_TRUE(socketIsNonBlocking());
 
   // A second packet queues behind the first; the flush attempt sends neither yet.
@@ -712,6 +838,7 @@ TEST_F(HotRestartingParentUdpForwardingTest, QueuesWhenChildSocketIsFullAndRetri
   EXPECT_EQ(forwarded(), 2);
   EXPECT_EQ(retries(), 2);
   EXPECT_EQ(dropped(), 0);
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 // After shutdown() there is no retry timer: a packet that finds the child's socket full stays
