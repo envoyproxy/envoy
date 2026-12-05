@@ -27,6 +27,10 @@ JWKS may hold ``AKP`` keys beside RSA, EC or OKP keys:
 
    {"kty": "AKP", "alg": "ML-DSA-65", "kid": "key-1", "pub": "<base64url encoded public key>"}
 
+``pub`` must be base64url without padding. An ``AKP`` key that also carries ``priv``, the private
+key seed, is refused, since publishing it leaks the signing key; the other keys in the JWKS still
+load.
+
 ML-DSA signatures are large: an ML-DSA-65 signature is 3,309 bytes, so a token is about 4.5 KB, well
 within the default request header size limit. Tokens bigger than
 :ref:`jwt_max_token_size <envoy_v3_api_field_extensions.filters.http.jwt_authn.v3.JwtCacheConfig.jwt_max_token_size>`
