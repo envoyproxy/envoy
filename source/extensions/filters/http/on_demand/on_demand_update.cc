@@ -254,7 +254,9 @@ Http::FilterDataStatus OnDemandRouteUpdate::decodeData(Buffer::Instance&, bool e
 
 Http::FilterTrailersStatus OnDemandRouteUpdate::decodeTrailers(Http::RequestTrailerMap&) {
   downstream_end_stream_ = true;
-  return Http::FilterTrailersStatus::Continue;
+  return filter_iteration_state_ == Http::FilterHeadersStatus::StopIteration
+             ? Http::FilterTrailersStatus::StopIteration
+             : Http::FilterTrailersStatus::Continue;
 }
 
 void OnDemandRouteUpdate::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {

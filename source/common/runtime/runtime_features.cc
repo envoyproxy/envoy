@@ -147,6 +147,7 @@ RUNTIME_GUARD(envoy_reloadable_features_http2_include_cookies_in_limits);
 RUNTIME_GUARD(envoy_reloadable_features_http2_mask_continuation_flags);
 RUNTIME_GUARD(envoy_reloadable_features_http2_oghttp2_cap_data_frame_payload);
 RUNTIME_GUARD(envoy_reloadable_features_http2_reject_frames_after_end_stream);
+RUNTIME_GUARD(envoy_reloadable_features_http2_reject_pseudo_header_after_regular_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_track_size_of_dropped_host_header);
 RUNTIME_GUARD(envoy_reloadable_features_http2_trailers_after_exhausted_window);
 RUNTIME_GUARD(envoy_reloadable_features_http3_fix_goaway_loadshed_point);
@@ -275,6 +276,12 @@ FALSE_RUNTIME_GUARD(envoy_restart_features_shared_cares_dns_resolver);
 RUNTIME_GUARD(envoy_reloadable_features_zipkin_preserve_b3_single_header_format);
 RUNTIME_GUARD(envoy_reloadable_features_zstd_compressor_flush);
 RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
+// When true (and the stats config carries no custom tags extraction rules), the stats store uses
+// the explicit-tags scope logic that propagates scope-level tags onto every stat instead of
+// re-parsing the flat stat name. Evaluated once at startup, before the runtime loader exists, so
+// it can ONLY be overridden by the static layers of the bootstrap `layered_runtime`; disk, admin
+// and RTDS layers have no effect on it.
+RUNTIME_GUARD(envoy_restart_features_enable_stats_explicit_tags);
 RUNTIME_GUARD(envoy_restart_features_freeze_restart_features);
 RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
 // Begin false flags. Most of them should come with a TODO to flip true.
@@ -287,10 +294,6 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_test_feature_false);
 // Test flag.
 FALSE_RUNTIME_GUARD(envoy_restart_features_test_feature);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_srds_partial_acceptance);
-// When true (and the stats config carries no custom tags), the stats store uses the explicit-tags
-// scope logic that propagates scope-level tags onto every stat. Evaluated once at startup.
-// TODO: flip to true after sufficient testing.
-FALSE_RUNTIME_GUARD(envoy_reloadable_features_enable_stats_explicit_tags);
 // TODO: Flip to true after sufficient testing to enable formatter support for rate limit action
 // descriptor_value fields by default.
 FALSE_RUNTIME_GUARD(

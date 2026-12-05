@@ -1528,6 +1528,20 @@ envoy.regex_engines.google_re2:
   status: stable
   type_urls:
   - envoy.extensions.regex_engines.v3.GoogleRE2
+envoy.reverse_tunnel.initiator_handshake.http1:
+  categories:
+  - envoy.reverse_tunnel.initiator_handshake
+  security_posture: unknown
+  status: wip
+  type_urls:
+  - envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface.HttpHandshakeConfig
+envoy.reverse_tunnel.responder_handshake.http1:
+  categories:
+  - envoy.reverse_tunnel.responder_handshake
+  security_posture: unknown
+  status: alpha
+  type_urls:
+  - envoy.extensions.filters.network.reverse_tunnel.v3.HttpHandshakeConfig
 envoy.request_id.uuid:
   categories:
   - envoy.request_id
