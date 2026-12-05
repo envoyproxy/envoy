@@ -617,6 +617,10 @@ deprecated in the future.
 of the route entry, to get the metadata from. If it is set, only the metadata under the given
 namespace is returned and neither the filter config name nor the filter canonical name is used.
 
+This method returns only route metadata; virtual host metadata is not merged into it. Use
+:ref:`handle:virtualHost() <config_http_filters_lua_stream_handle_api_virtual_host>` to access
+the virtual host metadata separately.
+
 .. note::
 
   This method will be deprecated in the future. In order to access route configuration,
@@ -1992,6 +1996,10 @@ under the :ref:`filter config name
 ``ns`` is an optional string that supplies the namespace, i.e. the key in the ``filter_metadata``
 of the route entry, to get the metadata from. If it is set, the metadata under the given
 namespace is returned rather than the metadata under the filter config name.
+
+This method returns only route metadata; virtual host metadata is not merged into it. Use
+:ref:`handle:virtualHost() <config_http_filters_lua_stream_handle_api_virtual_host>` to access
+the virtual host metadata separately.
 
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.Route>`.
 
