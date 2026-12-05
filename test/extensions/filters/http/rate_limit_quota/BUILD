@@ -33,8 +33,12 @@ envoy_extension_cc_test(
         ":client_test_utils",
         "//source/common/http:message_lib",
         "//source/extensions/filters/http/rate_limit_quota:config",
+        "//source/extensions/filters/http/rate_limit_quota:filter_persistence",
+        "//source/extensions/filters/http/rate_limit_quota:quota_bucket_cache",
         "//test/mocks/server:factory_context_mocks",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/rate_limit_quota/v3:pkg_cc_proto",
+        "@envoy_api//envoy/type/v3:pkg_cc_proto",
     ],
 )
 
@@ -97,6 +101,7 @@ envoy_extension_cc_test(
         "//source/extensions/filters/http/rate_limit_quota:config",
         "//source/extensions/filters/http/rate_limit_quota:global_client_lib",
         "//test/common/http:common_lib",
+        "//test/test_common:simulated_time_system_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",

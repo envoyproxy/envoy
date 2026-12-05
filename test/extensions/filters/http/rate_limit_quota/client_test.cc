@@ -22,6 +22,7 @@
 #include "test/extensions/filters/http/rate_limit_quota/client_test_utils.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 
 #include "absl/container/flat_hash_map.h"
@@ -91,7 +92,7 @@ inline void waitForNotification(std::unique_ptr<absl::Notification>& notif,
 }
 
 // Directly exercise the internal stream management done by the global client.
-class GlobalClientTest : public ::testing::Test {
+class GlobalClientTest : public Event::TestUsingSimulatedTime, public ::testing::Test {
 protected:
   GlobalClientTest() {
     (*sample_bucket_id_.mutable_bucket())["mock_id_key"] = "mock_id_value";
@@ -436,6 +437,42 @@ TEST_F(GlobalClientTest, BasicUsageReporting) {
   quota_usage = getQuotaUsage(*buckets_tls_, sample_id_hash_);
   EXPECT_EQ(quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 0);
   EXPECT_EQ(quota_usage->num_requests_denied.load(std::memory_order_relaxed), 0);
+}
+
+// Periodic usage reports should preserve sub-second precision in time_elapsed
+// so that fractional reporting intervals are never reported as a zero duration.
+TEST_F(GlobalClientTest, SubsecondUsageReporting) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_);
+
+  // Expect an immediate usage report for the new bucket.
+  RateLimitQuotaUsageReports initial_report = buildReports(
+      std::vector<ReportData>{{/*allowed=*/1, /*denied=*/0, /*bucket_id=*/sample_bucket_id_}});
+  EXPECT_CALL(
+      mock_stream_client->stream_,
+      sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(initial_report), false));
+
+  cb_ptr_->expectBuckets({sample_id_hash_});
+  global_client_->createBucket(sample_bucket_id_, sample_id_hash_, default_allow_action, nullptr,
+                               std::chrono::milliseconds::zero(), true);
+  cb_ptr_->waitForExpectedBuckets();
+
+  // Advance time by a fractional amount before the next periodic report.
+  simTime().setMonotonicTime(simTime().monotonicTime() + std::chrono::milliseconds(1500));
+
+  RateLimitQuotaUsageReports expected_reports = buildReports(
+      std::vector<ReportData>{{/*allowed=*/0, /*denied=*/0, /*bucket_id=*/sample_bucket_id_}});
+  auto* time_elapsed = expected_reports.mutable_bucket_quota_usages(0)->mutable_time_elapsed();
+  time_elapsed->set_seconds(1);
+  time_elapsed->set_nanos(500000000);
+  EXPECT_CALL(
+      mock_stream_client->stream_,
+      sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_reports), false));
+
+  ASSERT_TRUE(mock_stream_client->timer_);
+  ASSERT_TRUE(mock_stream_client->timer_->enabled_);
+  mock_stream_client->timer_->invokeCallback();
+  waitForNotification(cb_ptr_->report_sent);
 }
 
 // The usage reporting timer handles stream retries while it's inactive (either
