@@ -42,6 +42,19 @@ backend session map. Each backend is then initialized on-demand when a request f
 
 This is useful when some backends are slow or unreliable and should not block client initialization.
 
+Initialize response instructions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With eager initialization and one backend, the router returns the backend's nonempty
+``instructions`` as provided. With multiple backends, the router starts with the gateway
+message and adds a section for each backend that returns nonempty instructions, sorted by
+configured backend name. Each section starts with the backend name followed by a colon and
+a newline. A blank line separates the sections from each other and from the gateway message.
+
+The router returns only the gateway message when no backend provides instructions or
+when ``lazy_initialization`` is enabled. Lazy initialization responds to the client's
+``initialize`` request before contacting any backends.
+
 .. _config_http_filters_mcp_router_server_requests:
 
 Server-to-client requests
