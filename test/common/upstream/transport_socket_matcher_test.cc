@@ -22,6 +22,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -310,9 +311,11 @@ filter_metadata:
   envoy.lb: { type: "tls" }
 )EOF",
                             endpoint_metadata);
-  auto& factory_tls = matcher_->resolve(&endpoint_metadata, nullptr).factory_;
-  const auto& foo_tls = dynamic_cast<const FakeTransportSocketFactory&>(factory_tls);
+  auto match_tls = matcher_->resolve(&endpoint_metadata, nullptr);
+  const auto& foo_tls = dynamic_cast<const FakeTransportSocketFactory&>(match_tls.factory_);
   EXPECT_EQ("tls_id", foo_tls.id());
+  EXPECT_EQ("transport_socket_match.test.tls.tls.match_total",
+            match_tls.stats_.match_total_.name());
 
   // Endpoint metadata selects raw.
   envoy::config::core::v3::Metadata endpoint_metadata2;
@@ -810,6 +813,68 @@ transport_socket:
     id: "b"
  )EOF"});
   EXPECT_THAT(matcher_->matchNames(), testing::UnorderedElementsAre("match_a", "match_b"));
+}
+
+TEST_F(TransportSocketMatcherTest, MatchStatsUseTlsNamesAndTag) {
+  init({R"EOF(
+name: "sidecar_socket"
+match:
+  sidecar: "true"
+transport_socket:
+  name: "foo"
+  typed_config:
+    "@type": type.googleapis.com/envoy.config.core.v3.Node
+    id: "sidecar"
+ )EOF"});
+
+  envoy::config::core::v3::Metadata metadata;
+  TestUtility::loadFromYaml(R"EOF(
+filter_metadata:
+  envoy.transport_socket_match: { sidecar: "true" }
+)EOF",
+                            metadata);
+  const auto& tag_name = Config::TagNames::get().TLS_MATCH;
+
+  Stats::Counter& matched = matcher_->resolve(&metadata, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.tls.sidecar_socket.match_total", matched.name());
+  EXPECT_EQ("transport_socket_match.test.tls.match_total", matched.tagExtractedName());
+  EXPECT_THAT(matched.tags(), testing::ElementsAre(Stats::Tag{tag_name, "sidecar_socket"}));
+
+  Stats::Counter& fallback = matcher_->resolve(nullptr, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.tls.default.match_total", fallback.name());
+  EXPECT_EQ("transport_socket_match.test.tls.match_total", fallback.tagExtractedName());
+  EXPECT_THAT(fallback.tags(), testing::ElementsAre(Stats::Tag{tag_name, "default"}));
+}
+
+TEST_F(TransportSocketMatcherTest, MatchStatsUseLegacyNamesWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.restart_features.transport_socket_match_tls_stats", "false"}});
+  init({R"EOF(
+name: "sidecar_socket"
+match:
+  sidecar: "true"
+transport_socket:
+  name: "foo"
+  typed_config:
+    "@type": type.googleapis.com/envoy.config.core.v3.Node
+    id: "sidecar"
+ )EOF"});
+
+  envoy::config::core::v3::Metadata metadata;
+  TestUtility::loadFromYaml(R"EOF(
+filter_metadata:
+  envoy.transport_socket_match: { sidecar: "true" }
+)EOF",
+                            metadata);
+
+  Stats::Counter& matched = matcher_->resolve(&metadata, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.sidecar_socket.total_match_count", matched.name());
+  EXPECT_TRUE(matched.tags().empty());
+
+  Stats::Counter& fallback = matcher_->resolve(nullptr, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.default.total_match_count", fallback.name());
+  EXPECT_TRUE(fallback.tags().empty());
 }
 
 } // namespace

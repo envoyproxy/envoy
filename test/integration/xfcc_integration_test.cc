@@ -674,7 +674,7 @@ TEST_P(XfccIntegrationTest, TagExtractedNameGenerationTest) {
        "http.downstream_cx_destroy_remote_active_rq"},
       {"http.admin.downstream_rq_3xx", "http.downstream_rq_xx"},
       {"http.admin.downstream_cx_upgrades_total", "http.downstream_cx_upgrades_total"},
-      {"cluster.cluster_0.default.total_match_count", "cluster.default.total_match_count"},
+      {"cluster.cluster_0.tls.default.match_total", "cluster.tls.match_total"},
       {"cluster.cluster_0.upstream_internal_redirect_succeeded_total",
        "cluster.upstream_internal_redirect_succeeded_total"},
       {"http.admin.downstream_cx_max_requests_reached", "http.downstream_cx_max_requests_reached"},
