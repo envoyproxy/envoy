@@ -403,9 +403,7 @@ void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
   }
   auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
       SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
-  if (extended_socket_info != nullptr) {
-    extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
-  }
+  extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
 }
 
 void ContextImpl::maybeWriteKeyLog(const char* line, const Network::Address::Instance* local_addr,
@@ -588,8 +586,7 @@ void ContextImpl::logHandshake(SSL* ssl) const {
 
   const auto* extended_socket_info = reinterpret_cast<const Envoy::Ssl::SslExtendedSocketInfo*>(
       SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
-  const uint16_t local_sigalg_id =
-      extended_socket_info != nullptr ? extended_socket_info->localSignatureAlgorithm() : 0;
+  const uint16_t local_sigalg_id = extended_socket_info->localSignatureAlgorithm();
   if (local_sigalg_id) {
     incCounter(builtin_stat_names_->ssl_local_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_,
                absl::NullSafeStringView(
