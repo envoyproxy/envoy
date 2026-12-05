@@ -435,6 +435,7 @@ envoy_cc_library(
         "//source/common/network:utility_lib",
         "//source/common/quic:quic_server_factory_stub_lib",
         "//source/common/router:config_lib",
+        "//source/common/stats:prefix_utility_lib",
         "//source/common/stats:timespan_lib",
         "//source/common/stats:utility_lib",
         "//source/common/stream_info:stream_info_lib",
