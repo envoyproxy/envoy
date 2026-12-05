@@ -87,6 +87,32 @@ void HistogramStatisticsImpl::refresh(const histogram_t* new_histogram_ptr) {
     sample_sum_ /= percent_scale;
   }
 
+  // The bins are sorted, so the extremes are in the first and the last non-empty bins. Values are
+  // recorded as non-negative integers, so the largest value a bin can hold is its upper bound minus
+  // one, or its lower bound if the bin is narrower than one (values below 10).
+  sample_min_ = 0;
+  sample_max_ = 0;
+  const int num_bins = hist_bucket_count(new_histogram_ptr);
+  hist_bucket_t bin;
+  uint64_t bin_count;
+  for (int i = 0; i < num_bins; ++i) {
+    if (hist_bucket_idx_bucket(new_histogram_ptr, i, &bin, &bin_count) && bin_count > 0) {
+      sample_min_ = hist_bucket_to_double(bin);
+      break;
+    }
+  }
+  for (int i = num_bins - 1; i >= 0; --i) {
+    if (hist_bucket_idx_bucket(new_histogram_ptr, i, &bin, &bin_count) && bin_count > 0) {
+      const double width = hist_bucket_to_double_bin_width(bin);
+      sample_max_ = hist_bucket_to_double(bin) + (width >= 1 ? width - 1 : 0);
+      break;
+    }
+  }
+  if (unit_ == Histogram::Unit::Percent) {
+    sample_min_ /= percent_scale;
+    sample_max_ /= percent_scale;
+  }
+
   computed_buckets_.clear();
   ConstSupportedBuckets& supported_buckets = supportedBuckets();
   computed_buckets_.reserve(supported_buckets.size());
