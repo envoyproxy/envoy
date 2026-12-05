@@ -46,6 +46,14 @@ namespace Tls {
 Ssl::CurveNIDVector getClientCurveNIDSupported(CBS& cbs);
 bool isClientOcspCapable(const SSL_CLIENT_HELLO& ssl_client_hello);
 
+// Returns the key type of the ML-DSA signature algorithm `signature_algorithm`. Returns
+// EVP_PKEY_NONE if it is not an ML-DSA signature algorithm, or if the TLS library does not support
+// it.
+int mlDsaKeyType(uint16_t signature_algorithm);
+
+// Returns whether `pkey_type` is the key type of an ML-DSA signature algorithm.
+bool isMlDsaKeyType(int pkey_type);
+
 class ServerContextImpl : public ContextImpl,
                           public Envoy::Ssl::ServerContext,
                           public Envoy::Ssl::TlsCertificateSelectorContext {
@@ -71,6 +79,12 @@ public:
                  bool client_ocsp_capable, bool* cert_matched_sni);
 
   Ssl::CurveNIDVector getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client_hello) const;
+
+  // Returns the ML-DSA key types for which the client offers a signature algorithm. ML-DSA is only
+  // defined for TLS 1.3, so the result is empty unless both the client and this context support
+  // TLS 1.3.
+  Ssl::MlDsaPkeyTypeVector
+  getClientMlDsaCapabilities(const SSL_CLIENT_HELLO& ssl_client_hello) const;
 
   int sessionTicketProcess(SSL* ssl, uint8_t* key_name, uint8_t* iv, EVP_CIPHER_CTX* ctx,
                            HMAC_CTX* hmac_ctx, int encrypt);

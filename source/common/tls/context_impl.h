@@ -25,6 +25,7 @@
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/container/inlined_vector.h"
 #include "absl/synchronization/mutex.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
@@ -41,6 +42,9 @@ namespace Envoy {
 namespace Ssl {
 
 const int EC_CURVE_INVALID_NID = -1;
+
+// EVP_PKEY_ML_DSA_* key types.
+using MlDsaPkeyTypeVector = absl::InlinedVector<int, 3>;
 
 struct TlsContext {
   // Each certificate specified for the context has its own SSL_CTX. `SSL_CTXs`
@@ -61,6 +65,8 @@ struct TlsContext {
   // We initialize the curve name variable to EC_CURVE_INVALID_NID which is used as a sentinel value
   // for "not an ECDSA context".
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
+  // The EVP_PKEY_* type of the certificate's public key.
+  int pkey_type_ = EVP_PKEY_NONE;
   bool is_must_staple_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
   // The parsed certificate chain and private key, held for this context's lifetime so that cached

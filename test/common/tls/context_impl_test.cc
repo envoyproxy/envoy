@@ -192,10 +192,14 @@ require_client_certificate: true
 namespace {
 
 // Builds a ClientHello body (starting at legacy_version) that lists ecdsa_secp256r1_sha256 first in
-// signature_algorithms, like Java clients. `supported_versions` is the raw extension body, if any.
-std::vector<uint8_t>
-buildClientHello(const std::vector<uint16_t>& cipher_suites,
-                 const std::optional<std::vector<uint8_t>>& supported_versions) {
+// signature_algorithms by default, like Java clients. `supported_versions` is the raw extension
+// body, if any.
+std::vector<uint8_t> buildClientHello(const std::vector<uint16_t>& cipher_suites,
+                                      const std::optional<std::vector<uint8_t>>& supported_versions,
+                                      const std::vector<uint16_t>& signature_algorithms = {
+                                          SSL_SIGN_ECDSA_SECP256R1_SHA256,
+                                          SSL_SIGN_RSA_PSS_RSAE_SHA256,
+                                          SSL_SIGN_RSA_PKCS1_SHA256}) {
   bssl::ScopedCBB cbb;
   CBB ciphers, compression, extensions, ext, list;
   EXPECT_TRUE(CBB_init(cbb.get(), 128));
@@ -224,9 +228,9 @@ buildClientHello(const std::vector<uint16_t>& cipher_suites,
   EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_signature_algorithms));
   EXPECT_TRUE(CBB_add_u16_length_prefixed(&extensions, &ext));
   EXPECT_TRUE(CBB_add_u16_length_prefixed(&ext, &list));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_ECDSA_SECP256R1_SHA256));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_RSA_PSS_RSAE_SHA256));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_RSA_PKCS1_SHA256));
+  for (const uint16_t signature_algorithm : signature_algorithms) {
+    EXPECT_TRUE(CBB_add_u16(&list, signature_algorithm));
+  }
 
   if (supported_versions.has_value()) {
     EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_supported_versions));
@@ -298,6 +302,61 @@ TEST_F(SslContextImplTest, EcdsaCapabilitiesHonorSupportedVersionsContent) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_ecdsa_selection_check_supported_versions", "false"}});
   EXPECT_TRUE(ecdsa_capable({ecdhe_rsa}, tls12_only));
+}
+
+// The ML-DSA capabilities are the key types of the ML-DSA signature algorithms in the ClientHello,
+// which only count if both the client and the server support TLS 1.3.
+TEST_F(SslContextImplTest, MlDsaCapabilities) {
+  const auto create_server_context = [&](absl::string_view tls_params) {
+    const std::string yaml = absl::StrCat(R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_mldsa65_1_key.pem"
+    tls_params:)EOF",
+                                          tls_params);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    return *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+  };
+  Ssl::ServerContextSharedPtr context = create_server_context(" {}");
+  auto cleanup = cleanUpHelper(context);
+  Ssl::ServerContextSharedPtr tls12_context =
+      create_server_context("\n      tls_maximum_protocol_version: TLSv1_2");
+  auto tls12_cleanup = cleanUpHelper(tls12_context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ssl_ctx.get()));
+  const auto mldsa_capabilities = [&](const Ssl::ServerContextSharedPtr& server_context,
+                                      const std::optional<std::vector<uint8_t>>& supported_versions,
+                                      const std::vector<uint16_t>& signature_algorithms) {
+    const std::vector<uint8_t> hello =
+        buildClientHello({0x1301}, supported_versions, signature_algorithms);
+    SSL_CLIENT_HELLO client_hello;
+    EXPECT_TRUE(SSL_parse_client_hello(ssl.get(), &client_hello, hello.data(), hello.size()));
+    return dynamic_cast<ServerContextImpl&>(*server_context)
+        .getClientMlDsaCapabilities(client_hello);
+  };
+
+  const std::vector<uint8_t> tls12_only = {0x02, 0x03, 0x03};
+  const std::vector<uint8_t> tls13_and_tls12 = {0x04, 0x03, 0x04, 0x03, 0x03};
+  const std::vector<uint16_t> signature_algorithms = {
+      SSL_SIGN_ML_DSA_87, SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_ML_DSA_44, SSL_SIGN_ML_DSA_65};
+
+  EXPECT_THAT(mldsa_capabilities(context, tls13_and_tls12, signature_algorithms),
+              testing::ElementsAre(EVP_PKEY_ML_DSA_87, EVP_PKEY_ML_DSA_44, EVP_PKEY_ML_DSA_65));
+  EXPECT_THAT(mldsa_capabilities(context, tls13_and_tls12,
+                                 {SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::IsEmpty());
+  // The client does not offer TLS 1.3.
+  EXPECT_THAT(mldsa_capabilities(context, tls12_only, signature_algorithms), testing::IsEmpty());
+  EXPECT_THAT(mldsa_capabilities(context, std::nullopt, signature_algorithms), testing::IsEmpty());
+  // The server does not support TLS 1.3.
+  EXPECT_THAT(mldsa_capabilities(tls12_context, tls13_and_tls12, signature_algorithms),
+              testing::IsEmpty());
 }
 #endif // ENVOY_SSL_OPENSSL
 

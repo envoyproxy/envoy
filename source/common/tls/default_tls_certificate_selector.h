@@ -33,12 +33,22 @@ public:
                                         Ssl::CertificateSelectionCallbackPtr cb) override;
 
   // Finds the best matching context. The returned context will have the same lifetime as
-  // ``ServerContextImpl``.
+  // ``ServerContextImpl``. This is also the QUIC entry point, which has no ClientHello to tell the
+  // ML-DSA capabilities of the client, so ML-DSA certificates are not selected.
   std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
   findTlsContext(absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                  bool client_ocsp_capable, bool* cert_matched_sni) override;
 
 private:
+  // Like findTlsContext(), for a client that also offers the ML-DSA key types in
+  // `client_mldsa_capabilities`. If it is null, which it is when the
+  // envoy.reloadable_features.tls_mldsa_certificate_selection runtime guard is disabled, ML-DSA
+  // certificates are handled like RSA ones.
+  std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
+  findTlsContextImpl(absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
+                     const Ssl::MlDsaPkeyTypeVector* client_mldsa_capabilities,
+                     bool client_ocsp_capable, bool* cert_matched_sni);
+
   // Currently, at most one certificate of a given key type may be specified for each exact
   // server name or wildcard domain name.
   using PkeyTypesMap = absl::flat_hash_map<int, std::reference_wrapper<const Ssl::TlsContext>>;
