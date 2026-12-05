@@ -5,11 +5,19 @@ permissions:
 
 on:
   schedule:
-  # Sundays, for the week (Sunday to Sunday, midnight UTC) which just ended
+  # Sundays, for the week (Sunday to Sunday, midnight UTC) which just ended. It is posted, and
+  # not kept: what it has is in the report of its month.
   - cron: '1 2 * * 0'
-  # The 1st, for the month which just ended
+  # Sundays, for this month so far. It is posted, and kept, so that there is a year to date.
+  - cron: '31 2 * * 0'
+  # The 1st, for the month which just ended. It is posted, and kept.
   - cron: '1 3 1 * *'
-  # New Year's Day, for the year which just ended, once its last month is in
+  # Sundays, for this year so far, once this month is in. It is neither posted nor kept: it is
+  # the summary and the artifact of the run. A year is of the months which were kept, and its
+  # summary says which were not: there are none from before there were reports.
+  - cron: '31 3 * * 0'
+  # New Year's Day, for the year which just ended, once its last month is in. It is posted, and
+  # kept.
   - cron: '1 5 1 1 *'
   workflow_dispatch:
     inputs:
@@ -48,14 +56,15 @@ on:
 env:
   _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
   _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
-  _TS_2: &ts-jq envoyproxy/toolshed/actions/jq@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
   PERIOD: >-
     ${{ inputs.period
-        || (github.event.schedule == '1 3 1 * *' && 'month')
-        || (github.event.schedule == '1 5 1 1 *' && 'year')
+        || ((github.event.schedule == '31 2 * * 0' || github.event.schedule == '1 3 1 * *') && 'month')
+        || ((github.event.schedule == '31 3 * * 0' || github.event.schedule == '1 5 1 1 *') && 'year')
         || 'week' }}
+  # Those which are for the month or the year so far, and not for the last which ended
+  TO_DATE: ${{ github.event.schedule == '31 2 * * 0' || github.event.schedule == '31 3 * * 0' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.run_id }}
@@ -72,6 +81,7 @@ jobs:
       && (github.event.schedule
           || !contains(github.actor, '[bot]'))
       && (inputs.period == 'year'
+          || github.event.schedule == '31 3 * * 0'
           || github.event.schedule == '1 5 1 1 *')
     permissions:
       contents: read
@@ -125,11 +135,15 @@ jobs:
       with:
         name: ci-report-months
         path: months
+    # Without a date the report is for the last period which ended.
+    - id: date
+      if: env.TO_DATE == 'true'
+      run: echo "value=$(date -u +%F)" >> "${GITHUB_OUTPUT}"
     - id: report
       uses: *ts-envoy-ci-report
       with:
         period: ${{ env.PERIOD }}
-        date: ${{ inputs.date }}
+        date: ${{ inputs.date || steps.date.outputs.value }}
         branches: ${{ inputs.branches || 'main,release/v*' }}
         repo: ${{ env.REPO }}
         months: months
@@ -139,35 +153,20 @@ jobs:
         name: ci-report-${{ steps.report.outputs.frame }}
         path: ci-report.json
         retention-days: 90
-    # A year which has months missing, eg as December's report was late or failed, is not one
-    # to keep. What there is of it is an artifact of this run, and its summary says which months
-    # are missing, but failing here means that it is neither uploaded nor posted.
-    - id: missing
-      if: env.PERIOD == 'year'
-      uses: *ts-jq
-      with:
-        input: ci-report.json
-        input-format: json-path
-        options: -r
-        filter: |
-          .missing // [] | join(", ")
-    - if: steps.missing.outputs.value
-      run: |
-        echo "::error::No monthly report for: ${MISSING}"
-        exit 1
-      env:
-        MISSING: ${{ steps.missing.outputs.value }}
 
   upload:
     # GitHub keeps neither artifacts nor checks for a year, so the data is kept in the
     # postsubmit artifact bucket for compiling longer reports. Separate from the report so that
     # only this job sees the key.
     needs: postsubmit
-    # Without a status function this is skipped whenever `months` was.
+    # Without a status function this is skipped whenever `months` was. The months are kept,
+    # and the years which have ended.
     if: >-
       !cancelled()
       && needs.postsubmit.result == 'success'
-      && (github.event_name == 'schedule'
+      && (github.event.schedule == '31 2 * * 0'
+          || github.event.schedule == '1 3 1 * *'
+          || github.event.schedule == '1 5 1 1 *'
           || inputs.upload)
     permissions:
       contents: read
@@ -204,7 +203,17 @@ jobs:
             echo "::error::No artifact bucket configured"
             exit 1
         fi
-        python3 -m json.tool ci-report.json > /dev/null
+        # A week is in the report of its month, and a year so far is not the year: a month so
+        # far is kept, as the year so far is compiled from it.
+        KEPT="$(python3 -c '
+        import json
+        report = json.load(open("ci-report.json"))
+        period = report["period"]
+        print(period == "month" or (period == "year" and report["complete"] is True))')"
+        if [[ "$KEPT" != "True" ]]; then
+            echo "::error::Only months, and years which have ended, are uploaded (${FRAME})"
+            exit 1
+        fi
         echo "url=gs://${BUCKET}/${PREFIX}/${FRAME%%-*}/${FRAME#*-}.json" >> "${GITHUB_OUTPUT}"
     - uses: *ts-gcp-setup
       with:
@@ -222,7 +231,8 @@ jobs:
     if: >-
       !cancelled()
       && needs.postsubmit.result == 'success'
-      && (github.event_name == 'schedule'
+      && ((github.event_name == 'schedule'
+           && github.event.schedule != '31 3 * * 0')
           || inputs.slack)
     permissions:
       contents: read
