@@ -17415,15 +17415,32 @@ fn test_access_logger_filter_state_fields() {
       &mut value as *mut String as *mut std::ffi::c_void,
       access_log::AccessLogType::DownstreamEnd,
     );
-    let result = ctx.get_filter_state_field_string(Upstream, key, "ip").unwrap();
+    let result = ctx
+      .get_filter_state_field_string(Upstream, key, "ip")
+      .unwrap();
     assert_eq!(ip.as_bytes(), result.as_slice());
     assert_eq!(value.as_ptr(), result.as_slice().as_ptr());
-    assert_eq!(Some(8443), ctx.get_filter_state_field_number(Upstream, key, "port"));
-    assert!(ctx.get_filter_state_field_string(Upstream, key, "port").is_none());
-    assert!(ctx.get_filter_state_field_number(Upstream, key, "ip").is_none());
-    assert!(ctx.get_filter_state_field_string(Upstream, key, "missing").is_none());
-    assert!(ctx.get_filter_state_field_string(Upstream, "missing", "ip").is_none());
-    assert!(ctx.get_filter_state_field_string(Downstream, key, "ip").is_none());
-    assert!(ctx.get_filter_state_field_number(Downstream, key, "port").is_none());
+    assert_eq!(
+      Some(8443),
+      ctx.get_filter_state_field_number(Upstream, key, "port")
+    );
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "port")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_number(Upstream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "missing")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, "missing", "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Downstream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_number(Downstream, key, "port")
+      .is_none());
   }
 }
