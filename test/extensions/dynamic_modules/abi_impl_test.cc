@@ -1147,6 +1147,8 @@ WEAK_STUB(LbGetMemberUpdateHostAddress,
                                                                           nullptr))
 WEAK_STUB(LbGetHostStat, envoy_dynamic_module_callback_lb_get_host_stat(
                              nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal))
+WEAK_STUB(LbGetHealthyHostStat, envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                                    nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal))
 
 WEAK_STUB(LbConfigDefineCounter,
           envoy_dynamic_module_callback_lb_config_define_counter(nullptr, {"counter", 7}, nullptr,

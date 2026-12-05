@@ -14395,6 +14395,20 @@ envoy_dynamic_module_callback_lb_get_host_stat(envoy_dynamic_module_type_lb_envo
                                                uint32_t priority, size_t index,
                                                envoy_dynamic_module_type_host_stat stat);
 
+/**
+ * envoy_dynamic_module_callback_lb_get_healthy_host_stat returns the value of a per-host stat
+ * for a healthy host at the given priority and index.
+ *
+ * @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
+ * @param priority is the priority level.
+ * @param index is the index of the host within healthy hosts.
+ * @param stat is the host stat to query.
+ * @return the stat value, or 0 if the host was not found or the stat is invalid.
+ */
+uint64_t envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+    envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
+    envoy_dynamic_module_type_host_stat stat);
+
 // =============================================================================
 // Load Balancer Callbacks - Metrics
 // =============================================================================
