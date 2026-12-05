@@ -109,7 +109,7 @@ public:
 
   /**
    * Applies this context's key-exchange groups and compliance policy to a QUIC connection, whose
-   * SSL is created from the QUIC stack's own SSL_CTX.
+   * SSL is created from the QUIC stack's own SSL_CTX. On failure the connection's handshake fails.
    * @param ssl the connection to configure
    */
   absl::Status applyQuicTlsParams(SSL* ssl) const;

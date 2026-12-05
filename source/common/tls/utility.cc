@@ -866,6 +866,22 @@ absl::Status Utility::applyTlsParamsToSsl(const Ssl::TlsParams& params,
   return absl::OkStatus();
 }
 
+absl::Status Utility::applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
+                                                         bool provides_ciphers_and_curves,
+                                                         bool provides_sigalgs, SSL* ssl) {
+  if (ssl == nullptr) {
+    return absl::InvalidArgumentError("Connection has no SSL");
+  }
+  const absl::Status status =
+      applyTlsParamsToSsl(params, provides_ciphers_and_curves, provides_sigalgs, ssl);
+  if (!status.ok()) {
+    // An empty version range fails the handshake.
+    SSL_set_min_proto_version(ssl, TLS1_3_VERSION);
+    SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+  }
+  return status;
+}
+
 Utility::EffectiveTlsParams Utility::effectiveTlsParams(const Ssl::TlsParams& params,
                                                         bool provides_ciphers_and_curves,
                                                         bool provides_sigalgs) {

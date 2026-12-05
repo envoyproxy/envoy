@@ -21,22 +21,10 @@ applyTlsParams(std::unique_ptr<quic::QuicCryptoServerStreamBase> stream,
       !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_apply_tls_params")) {
     return stream;
   }
-  SSL* ssl = stream->GetSsl();
-  if (ssl == nullptr) {
-    // Envoy only supports QUIC with the TLS handshake, whose crypto stream always has an SSL.
-    IS_ENVOY_BUG("QUIC crypto server stream has no SSL");
-    return stream;
-  }
   const absl::Status status =
       static_cast<const Extensions::TransportSockets::Tls::ServerContextImpl*>(context)
-          ->applyQuicTlsParams(ssl);
-  if (!status.ok()) {
-    IS_ENVOY_BUG(
-        absl::StrCat("Failed to apply TLS parameters to a QUIC connection: ", status.message()));
-    // Fail the handshake rather than continue with the TLS library's defaults.
-    SSL_set_min_proto_version(ssl, TLS1_3_VERSION);
-    SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
-  }
+          ->applyQuicTlsParams(stream->GetSsl());
+  ENVOY_BUG(status.ok(), absl::StrCat("QUIC TLS parameters not applied: ", status.message()));
   return stream;
 }
 

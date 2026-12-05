@@ -548,8 +548,9 @@ void ContextImpl::incCounter(const Stats::StatName name, const Stats::StatName t
 }
 
 absl::Status ContextImpl::applyQuicTlsParams(SSL* ssl) const {
-  return Utility::applyTlsParamsToSsl(quic_tls_params_, capabilities_.provides_ciphers_and_curves,
-                                      capabilities_.provides_sigalgs, ssl);
+  return Utility::applyTlsParamsToSslOrFailHandshake(quic_tls_params_,
+                                                     capabilities_.provides_ciphers_and_curves,
+                                                     capabilities_.provides_sigalgs, ssl);
 }
 
 void ContextImpl::logHandshake(SSL* ssl) const {
