@@ -48,8 +48,11 @@ Http::FilterHeadersStatus Http1BridgeFilter::decodeHeaders(Http::RequestHeaderMa
     do_bridging_ = true;
   }
 
-  if (do_bridging_ && ignore_query_parameters_) {
-    ignoreQueryParams(headers);
+  if (do_bridging_) {
+    headers.setReferenceTE(Http::Headers::get().TEValues.Trailers);
+    if (ignore_query_parameters_) {
+      ignoreQueryParams(headers);
+    }
   }
   return Http::FilterHeadersStatus::Continue;
 }
