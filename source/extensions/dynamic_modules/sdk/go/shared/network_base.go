@@ -260,7 +260,11 @@ type NetworkFilterHandle interface {
 	HasUpstreamHost() bool
 
 	// StartUpstreamSecureTransport upgrades the upstream connection into secure mode when the
-	// transport socket supports StartTLS-style promotion.
+	// transport socket supports StartTLS-style promotion. The upstream connection first writes the
+	// clear-text bytes it still buffers, so the call can run connection callbacks and close the
+	// connection before it returns. A false return leaves the connection in clear-text, and is
+	// final when the connection was closed. See
+	// envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
 	StartUpstreamSecureTransport() bool
 
 	// GetConnectionState returns the current connection state.

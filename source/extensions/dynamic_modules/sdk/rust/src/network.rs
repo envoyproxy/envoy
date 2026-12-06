@@ -672,11 +672,22 @@ pub trait EnvoyNetworkFilter {
   /// Signal the downstream connection to enable secure transport mode.
   /// This is done when the downstream connection's transport socket is of startTLS type.
   /// Returns true if the downstream transport was successfully converted to secure mode.
+  ///
+  /// The connection first writes the clear-text bytes it still buffers, so this call can run
+  /// this filter's connection event and write buffer watermark hooks, and close the connection
+  /// before it returns. A false return leaves the connection in clear-text, and is final when the
+  /// connection was closed. See
+  /// `envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport`.
   fn start_downstream_secure_transport(&mut self) -> bool;
 
   /// Signal to the filter manager to enable secure transport mode in upstream connection.
   /// This is done when upstream connection's transport socket is of startTLS type.
   /// Returns true if the upstream transport was successfully converted to secure mode.
+  ///
+  /// The upstream connection first writes the clear-text bytes it still buffers, so this call can
+  /// run connection callbacks and close the connection before it returns. A false return leaves
+  /// the connection in clear-text, and is final when the connection was closed. See
+  /// `envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport`.
   fn start_upstream_secure_transport(&mut self) -> bool;
 
   /// Get the current state of the connection (Open, Closing, or Closed).

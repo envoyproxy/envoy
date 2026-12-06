@@ -4154,6 +4154,152 @@ TEST_F(MockTransportConnectionImplTest, FlushWriteBufferAndRtt) {
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, true}));
 }
 
+// Writes the first 4 bytes of the buffer, as a socket does when its send buffer is nearly full.
+IoResult simulatePartialWrite(Buffer::Instance& buffer, bool) {
+  buffer.drain(4);
+  return {PostIoAction::KeepOpen, 4, false};
+}
+
+// Clear-text bytes still buffered when the switch is requested are written through the transport
+// socket before it is asked to switch. Bytes written after the switch are not written by a later
+// call, which still reaches the transport socket.
+TEST_F(MockTransportConnectionImplTest, SecureTransportWritesBufferedClearTextFirst) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  {
+    InSequence s;
+    EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+        .WillOnce(Invoke(simulateSuccessfulWrite));
+    EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  }
+  EXPECT_TRUE(connection_->startSecureTransport());
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  Buffer::OwnedImpl secure("secure");
+  connection_->write(secure, false);
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+  // The close in the fixture's destructor writes what is left.
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+}
+
+// When the socket takes only part of the clear-text bytes, the switch is refused so that the rest
+// is not encrypted. A later call succeeds once the rest can be written.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedAfterPartialWrite) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulatePartialWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, connection_->state());
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("r-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// The write of the clear-text bytes takes every byte and then closes the connection, here from a
+// bytes-sent callback. The switch is refused.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhenWriteClosesConnection) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  connection_->addBytesSentCallback([this](uint64_t) {
+    connection_->close(ConnectionCloseType::NoFlush);
+    return true;
+  });
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Closed, connection_->state());
+}
+
+// A bytes-sent callback run by the write of the clear-text bytes requests the switch again. The
+// inner request is refused and the transport socket is asked to switch once, by the outer one.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhenRequestedDuringItsWrite) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  int inner_calls = 0;
+  bool inner_result = true;
+  connection_->addBytesSentCallback([&](uint64_t) {
+    ++inner_calls;
+    inner_result = connection_->startSecureTransport();
+    return false;
+  });
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+  EXPECT_EQ(1, inner_calls);
+  EXPECT_FALSE(inner_result);
+}
+
+// An event loop write takes part of the clear-text bytes and its bytes-sent callback requests the
+// switch. The switch is refused without writing from inside the connection's own write.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromWriteCallbackWithBufferedBytes) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  int callback_calls = 0;
+  bool callback_result = true;
+  connection_->addBytesSentCallback([&](uint64_t) {
+    ++callback_calls;
+    callback_result = connection_->startSecureTransport();
+    return false;
+  });
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulatePartialWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_TRUE(file_ready_cb_(Event::FileReadyType::Write).ok());
+  EXPECT_EQ(1, callback_calls);
+  EXPECT_FALSE(callback_result);
+  EXPECT_EQ(Connection::State::Open, connection_->state());
+  // The close in the fixture's destructor writes what is left.
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedOnClosedConnection) {
+  initializeConnection();
+  connection_->close(ConnectionCloseType::NoFlush);
+
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+}
+
+// With the runtime guard off, the switch is delegated to the transport socket as is.
+TEST_F(MockTransportConnectionImplTest, SecureTransportDelegatedWithRuntimeGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  connection_->close(ConnectionCloseType::NoFlush);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(false));
+  EXPECT_FALSE(connection_->startSecureTransport());
+}
+
 TEST_F(MockTransportConnectionImplTest, BufferHighWatermarkTimeoutClosesConnection) {
   initializeConnection();
   InSequence s;
@@ -4746,6 +4892,44 @@ TEST_P(TcpClientConnectionImplTest, BadConnectConnRefusedWithTransportError) {
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   EXPECT_THAT(connection->transportFailureReason(), StartsWith("delayed connect error"));
   EXPECT_THAT(connection->transportFailureReason(), EndsWith("custom error"));
+}
+
+// A connection that is still connecting cannot write yet. With clear-text bytes buffered the
+// switch is refused, because they would be encrypted after the handshake. With nothing buffered
+// the switch is delegated to the transport socket.
+TEST_P(TcpClientConnectionImplTest, SecureTransportWhileConnecting) {
+  const auto connect_in_progress = [this](MockTransportSocket*& transport_socket) {
+    auto socket = std::make_unique<NiceMock<MockTransportSocket>>();
+    transport_socket = socket.get();
+    // The connect stays in progress, as the dispatcher never runs.
+    EXPECT_CALL(*socket, connect(_))
+        .WillOnce(Return(Api::SysCallIntResult{-1, SOCKET_ERROR_IN_PROGRESS}));
+    ClientConnectionPtr connection = dispatcher_->createClientConnection(
+        Network::Test::getCanonicalLoopbackAddress(GetParam()),
+        Network::Address::InstanceConstSharedPtr(), std::move(socket), nullptr, nullptr);
+    connection->connect();
+    EXPECT_TRUE(connection->connecting());
+    return connection;
+  };
+
+  MockTransportSocket* buffered_transport_socket = nullptr;
+  ClientConnectionPtr buffered = connect_in_progress(buffered_transport_socket);
+  Buffer::OwnedImpl clear_text("clear-text");
+  buffered->write(clear_text, false);
+  EXPECT_CALL(*buffered_transport_socket, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*buffered_transport_socket, startSecureTransport()).Times(0);
+  EXPECT_FALSE(buffered->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, buffered->state());
+  // The close below writes what is left.
+  testing::Mock::VerifyAndClearExpectations(buffered_transport_socket);
+
+  MockTransportSocket* empty_transport_socket = nullptr;
+  ClientConnectionPtr empty = connect_in_progress(empty_transport_socket);
+  EXPECT_CALL(*empty_transport_socket, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(empty->startSecureTransport());
+
+  buffered->close(ConnectionCloseType::NoFlush);
+  empty->close(ConnectionCloseType::NoFlush);
 }
 
 class PipeClientConnectionImplTest : public testing::Test {
