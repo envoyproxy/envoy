@@ -28,6 +28,7 @@
 #include "source/common/config/datasource.h"
 #include "source/common/config/metadata.h"
 #include "source/common/grpc/common.h"
+#include "source/common/http/codes.h"
 #include "source/common/http/hash_policy.h"
 #include "source/common/http/header_mutation.h"
 #include "source/common/http/header_utility.h"
@@ -436,7 +437,8 @@ private:
                        Stats::Scope& scope, const VirtualClusterStatNames& stat_names,
                        Stats::StatName vhost_stat_name)
         : name_(name), stat_name_(stat_name),
-          stats_(createVclusterStats(scope, stat_names, vhost_stat_name, stat_name_)) {}
+          stats_(createVclusterStats(scope, stat_names, vhost_stat_name, stat_name_)),
+          code_stats_cache_(std::make_unique<Http::CodeStatsCache>(scope.getShared())) {}
 
     // Router::VirtualCluster
     // name_ and stat_name_ are two different representations for the same string, retained in
@@ -444,6 +446,7 @@ private:
     const std::optional<std::string>& name() const override { return name_; }
     Stats::StatName statName() const override { return stat_name_; }
     VirtualClusterStats& stats() const override { return stats_; }
+    Http::CodeStatsCache& codeStatsCache() const override { return *code_stats_cache_; }
 
   private:
     // Creates the stats of one virtual cluster directly in the shared vhost scope, with the
@@ -456,6 +459,8 @@ private:
     const std::optional<std::string> name_;
     const Stats::StatName stat_name_;
     mutable VirtualClusterStats stats_;
+    // Held by pointer as the cache cannot be moved, and the virtual clusters are kept in a vector.
+    std::unique_ptr<Http::CodeStatsCache> code_stats_cache_;
   };
 
   struct VirtualClusterEntry : public StatNameProvider, public VirtualClusterBase {
