@@ -1414,6 +1414,26 @@ TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesIgnoredWithRuntimeGuardOff) {
   EXPECT_EQ("X25519MLKEM768", waitForAccessLog(access_log_name_));
 }
 
+// Session ticket support makes the Envoy handshaker run the handshake, which applies them too.
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesAppliedByEnvoyHandshaker) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_session_ticket_support",
+                                    "true");
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+// With ecdh_curves unset, the listener uses Envoy's default groups, which leave out P-384.
+TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesRejectP384OnlyClient) {
+  initialize();
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
+  EXPECT_TRUE(codec_client_->disconnected());
+  EXPECT_EQ(quic::QUIC_HANDSHAKE_FAILED,
+            static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
+}
+
 TEST_P(QuicHttpIntegrationTest, EcdhCurvesPerFilterChain) {
   useAccessLog("%DOWNSTREAM_TLS_GROUP%");
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {

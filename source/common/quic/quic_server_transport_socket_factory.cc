@@ -26,6 +26,10 @@ QuicServerTransportSocketConfigFactory::createTransportSocketFactory(
           quic_transport.downstream_tls_context(), context, server_names, true);
   RETURN_IF_NOT_OK(server_config_or_error.status());
   auto server_config = std::move(server_config_or_error.value());
+  if (server_config->compliancePolicy().has_value()) {
+    ENVOY_LOG_MISC(warn, "QUIC listeners do not apply a compliance policy's signature algorithm "
+                         "restrictions yet");
+  }
   // Requiring a client certificate is gated by a runtime guard, and needs a validation context to
   // validate the presented chain against.
   if (server_config->requireClientCertificate()) {

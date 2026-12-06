@@ -875,7 +875,9 @@ absl::Status Utility::applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& p
   const absl::Status status =
       applyTlsParamsToSsl(params, provides_ciphers_and_curves, provides_sigalgs, ssl);
   if (!status.ok()) {
-    // An empty version range fails the handshake.
+    // An empty version range fails the handshake. On QUIC, BoringSSL raises the minimum to TLS 1.3,
+    // which leaves the range empty. The context validated these params at config load, so only a
+    // bug reaches this.
     SSL_set_min_proto_version(ssl, TLS1_3_VERSION);
     SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
   }

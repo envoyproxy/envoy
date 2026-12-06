@@ -9,6 +9,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
@@ -55,6 +56,23 @@ public:
   Api::ApiPtr server_api_;
   NiceMock<Server::Configuration::MockTransportSocketFactoryContext> context_;
 };
+
+TEST_F(QuicServerTransportSocketFactoryConfigTest, CompliancePolicyWarnsOfSignatureAlgorithms) {
+  const std::string yaml = TestEnvironment::substitute(R"EOF(
+downstream_tls_context:
+  common_tls_context:
+    tls_params:
+      compliance_policies: [FIPS_202205]
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"
+)EOF");
+
+  EXPECT_LOG_CONTAINS("warn", "do not apply a compliance policy's signature algorithm",
+                      verifyQuicServerTransportSocketFactory(yaml, true));
+}
 
 TEST_F(QuicServerTransportSocketFactoryConfigTest, EarlyDataEnabledByDefault) {
   const std::string yaml = TestEnvironment::substitute(R"EOF(

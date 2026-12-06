@@ -107,13 +107,6 @@ public:
    */
   void logHandshake(SSL* ssl) const;
 
-  /**
-   * Applies this context's key-exchange groups and compliance policy to a QUIC connection, whose
-   * SSL is created from the QUIC stack's own SSL_CTX. On failure the connection's handshake fails.
-   * @param ssl the connection to configure
-   */
-  absl::Status applyQuicTlsParams(SSL* ssl) const;
-
   SslStats& stats() { return stats_; }
 
   /**
@@ -196,8 +189,6 @@ protected:
   std::string cert_chain_file_path_;
   Server::Configuration::CommonFactoryContext& factory_context_;
   const unsigned tls_max_version_;
-  // The context-level key-exchange groups and compliance policy, applied per connection by QUIC.
-  Ssl::TlsParams quic_tls_params_;
   // Server-wide shared TLS stat name builtins, kept alive for this context's lifetime.
   const std::shared_ptr<TlsBuiltinStatNames> builtin_stat_names_;
   const Ssl::HandshakerCapabilities capabilities_;

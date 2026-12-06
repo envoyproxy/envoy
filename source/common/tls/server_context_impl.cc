@@ -126,6 +126,8 @@ ServerContextImpl::ServerContextImpl(
     : ContextImpl(scope, config, tls_certificates, factory_context, additional_init,
                   creation_status),
       session_ticket_keys_(config.sessionTicketKeys()),
+      quic_tls_params_{.ecdh_curves = config.ecdhCurves(),
+                       .compliance_policy = config.compliancePolicy()},
       ocsp_staple_policy_(config.ocspStaplePolicy()) {
   if (!creation_status.ok()) {
     return;
@@ -437,6 +439,12 @@ ServerContextImpl::generateHashForSessionContextId(const std::vector<std::string
                  "SHA256 hash length must match TLS Session ID size");
 
   return session_id;
+}
+
+absl::Status ServerContextImpl::applyQuicTlsParams(SSL* ssl) const {
+  return Utility::applyTlsParamsToSslOrFailHandshake(quic_tls_params_,
+                                                     capabilities_.provides_ciphers_and_curves,
+                                                     capabilities_.provides_sigalgs, ssl);
 }
 
 int ServerContextImpl::sessionTicketProcess(SSL*, uint8_t* key_name, uint8_t* iv,

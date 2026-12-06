@@ -294,7 +294,8 @@ absl::Status applyTlsParamsToSsl(const Ssl::TlsParams& params, bool provides_cip
 
 /**
  * Like applyTlsParamsToSsl, for a connection that must not fall back to the TLS library's defaults:
- * if ssl is null or params cannot be applied, the connection's handshake is made to fail.
+ * if params cannot be applied, the connection's handshake is made to fail. Returns an error if ssl
+ * is null.
  */
 absl::Status applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
                                                 bool provides_ciphers_and_curves,
