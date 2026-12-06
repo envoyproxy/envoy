@@ -75,7 +75,7 @@ compatibility with existing infrastructure through the hybrid construction.
 
 X25519MLKEM768 is included in the default ECDH curves for both downstream and upstream TLS
 connections (including FIPS builds). Peers that do not support ML-KEM will gracefully fall back to
-X25519 or P-256 via standard TLS group negotiation.
+X25519, P-256 or P-384 via standard TLS group negotiation.
 
 To disable post-quantum key exchange, set the runtime flag
 ``envoy.reloadable_features.pqc_default_ecdh_curves`` to ``false``, or explicitly configure
