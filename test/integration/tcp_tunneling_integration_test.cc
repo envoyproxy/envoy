@@ -2243,6 +2243,13 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   // stay buffered inside Envoy rather than being delivered to upstream_request_.
   upstream_request_->readDisable(true);
 
+  // Synchronization only, mirroring TcpProxyUpstreamFlush above: prove that readDisable(true)
+  // has actually taken effect on the fake upstream's dispatcher thread before writing more than
+  // the window allows below. Without this, the write can race ahead of readDisable and flow
+  // through before backpressure ever engages, making the test a no-op.
+  upstream_request_->encodeData("sync", false);
+  ASSERT_TRUE(tcp_client_->waitForData(4));
+
   // Write more than the stream window. Some of this will be sent immediately (up to the window)
   // and the rest will be buffered in Envoy's HTTP/2 codec send buffer, blocked on flow control.
   const uint32_t size = window_size * 4;
