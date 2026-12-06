@@ -841,6 +841,149 @@ TEST_F(McpRouterFilterTest, MetadataSubjectExtractionDisabledModeProceeds) {
   filter.decodeData(buffer, true);
 }
 
+// Verifies ENFORCE rejects a request that carries no session ID and no identity, rather than
+// routing it to a backend.
+TEST_F(McpRouterFilterTest, EnforceRejectsSessionlessRequestWithoutIdentity) {
+  envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
+  auto* server = proto_config.add_servers();
+  server->set_name("test");
+  server->mutable_mcp_cluster()->set_cluster("test_cluster");
+
+  auto* identity = proto_config.mutable_session_identity();
+  identity->mutable_identity()->mutable_header()->set_name("x-user-id");
+  identity->mutable_validation()->set_mode(
+      envoy::extensions::filters::http::mcp_router::v3::ValidationPolicy::ENFORCE);
+
+  setMcpToolCallMetadata("get_time");
+
+  auto config = createConfig(proto_config);
+
+  std::vector<Http::AsyncClient::StreamCallbacks*> http_callbacks;
+  std::vector<std::unique_ptr<NiceMock<Http::MockAsyncClientStream>>> http_streams;
+  setupMockAsyncClient(http_callbacks, http_streams);
+
+  auto filter = std::make_shared<McpRouterFilter>(config);
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{
+      {":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _))
+      .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("403", headers.getStatusValue());
+      });
+
+  filter->decodeHeaders(headers, false);
+
+  const std::string body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_time"}})";
+  Buffer::OwnedImpl buffer(body);
+  filter->decodeData(buffer, true);
+
+  EXPECT_TRUE(http_callbacks.empty());
+  EXPECT_EQ(1, store_.counterFromString("test.mcp_router.rq_auth_failure").value());
+}
+
+// Verifies DISABLED still routes a request that carries no session ID and no identity.
+TEST_F(McpRouterFilterTest, DisabledRoutesSessionlessRequestWithoutIdentity) {
+  envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
+  auto* server = proto_config.add_servers();
+  server->set_name("test");
+  server->mutable_mcp_cluster()->set_cluster("test_cluster");
+
+  auto* identity = proto_config.mutable_session_identity();
+  identity->mutable_identity()->mutable_header()->set_name("x-user-id");
+  identity->mutable_validation()->set_mode(
+      envoy::extensions::filters::http::mcp_router::v3::ValidationPolicy::DISABLED);
+
+  setMcpToolCallMetadata("get_time");
+
+  auto config = createConfig(proto_config);
+
+  std::vector<Http::AsyncClient::StreamCallbacks*> http_callbacks;
+  std::vector<std::unique_ptr<NiceMock<Http::MockAsyncClientStream>>> http_streams;
+  setupMockAsyncClient(http_callbacks, http_streams);
+
+  auto filter = std::make_shared<McpRouterFilter>(config);
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{
+      {":method", "POST"}, {":path", "/mcp"}, {"content-type", "application/json"}};
+
+  filter->decodeHeaders(headers, false);
+
+  const std::string body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_time"}})";
+  Buffer::OwnedImpl buffer(body);
+  filter->decodeData(buffer, true);
+
+  EXPECT_EQ(1, http_callbacks.size());
+  EXPECT_EQ(0, store_.counterFromString("test.mcp_router.rq_auth_failure").value());
+}
+
+// Verifies that under ENFORCE, a session minted by lazy initialization for a request that arrived
+// without a session ID is bound to the authenticated subject.
+TEST_F(McpRouterFilterTest, EnforceLazyInitBindsSubjectWithoutSessionId) {
+  envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
+  proto_config.set_lazy_initialization(true);
+  auto* server = proto_config.add_servers();
+  server->set_name("test");
+  server->mutable_mcp_cluster()->set_cluster("test_cluster");
+
+  auto* identity = proto_config.mutable_session_identity();
+  identity->mutable_identity()->mutable_header()->set_name("x-user-id");
+  identity->mutable_validation()->set_mode(
+      envoy::extensions::filters::http::mcp_router::v3::ValidationPolicy::ENFORCE);
+
+  setMcpToolCallMetadata("get_time");
+
+  auto config = createConfig(proto_config);
+
+  std::vector<Http::AsyncClient::StreamCallbacks*> http_callbacks;
+  std::vector<std::unique_ptr<NiceMock<Http::MockAsyncClientStream>>> http_streams;
+  setupMockAsyncClient(http_callbacks, http_streams);
+
+  auto filter = std::make_shared<McpRouterFilter>(config);
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {":path", "/mcp"},
+                                         {"content-type", "application/json"},
+                                         {"x-user-id", "alice"}};
+
+  filter->decodeHeaders(headers, false);
+
+  const std::string body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_time"}})";
+  Buffer::OwnedImpl buffer(body);
+  filter->decodeData(buffer, true);
+
+  ASSERT_EQ(1, http_callbacks.size());
+  simulateBackendResponse(
+      http_callbacks[0],
+      R"({"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18","capabilities":{}}})",
+      "backend-session-1");
+  ASSERT_EQ(2, http_callbacks.size());
+
+  std::string minted_session;
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _))
+      .WillOnce([&](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("200", headers.getStatusValue());
+        auto session_header = headers.get(Http::LowerCaseString("mcp-session-id"));
+        ASSERT_FALSE(session_header.empty());
+        minted_session = std::string(session_header[0]->value().getStringView());
+      });
+  EXPECT_CALL(decoder_callbacks_, encodeData(_, true));
+
+  simulateBackendResponse(
+      http_callbacks[1],
+      R"({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"12:00"}]}})");
+
+  auto parsed = SessionCodec::parseCompositeSessionId(SessionCodec::decode(minted_session));
+  ASSERT_TRUE(parsed.ok());
+  EXPECT_EQ("alice", parsed->subject);
+}
+
 // Verifies tools/list aggregation preserves all MCP tool attributes.
 TEST(AggregateToolsListTest, PreservesAllToolAttributes) {
   // Backend response with all MCP tool attributes.
