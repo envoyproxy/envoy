@@ -30,10 +30,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@fdb930b37539f566801bf8f833d9e81f48cf63ee  # actions-v0.4.41
-  _TS_1: &ts-env-summary envoyproxy/toolshed/actions/github/env/summary@fdb930b37539f566801bf8f833d9e81f48cf63ee  # actions-v0.4.41
-  _TS_2: &ts-envoy-ci-request envoyproxy/toolshed/actions/envoy/ci/request@fdb930b37539f566801bf8f833d9e81f48cf63ee  # actions-v0.4.41
-  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@fdb930b37539f566801bf8f833d9e81f48cf63ee  # actions-v0.4.41
+  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-env-summary envoyproxy/toolshed/actions/github/env/summary@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_2: &ts-envoy-ci-request envoyproxy/toolshed/actions/envoy/ci/request@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   CI_DEBUG: ${{ (vars.CI_DEBUG || vars.RUNNER_DEBUG) && true || false }}
 
 
