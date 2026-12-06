@@ -472,9 +472,16 @@ TEST_P(CdsIntegrationTest, CdsClusterWithThreadAwareLbCycleUpDownUp) {
   cleanupUpstreamAndDownstream();
 }
 
-// Re-sending a byte-identical resource set keeps the clusters serving, and a later update that
-// adds a cluster next to the unchanged one is applied.
-TEST_P(CdsIntegrationTest, IdenticalResendThenAddCluster) {
+// With reuse_unchanged_resources set, re-sending a byte-identical resource set keeps the clusters
+// serving, and a later update that adds a cluster next to the unchanged one is applied. Delta
+// subscriptions ignore the field, so they take the same steps without reuse.
+TEST_P(CdsIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_dynamic_resources()
+        ->mutable_cds_config()
+        ->mutable_api_config_source()
+        ->set_reuse_unchanged_resources(true);
+  });
   testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
   cleanupUpstreamAndDownstream();
   ASSERT_TRUE(codec_client_->waitForDisconnect());

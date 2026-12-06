@@ -10,7 +10,6 @@
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/enum_test_utils.h"
 #include "test/test_common/simulated_time_system.h"
-#include "test/test_common/test_runtime.h"
 
 #include "absl/container/flat_hash_set.h"
 #include "gmock/gmock.h"
@@ -97,15 +96,19 @@ protected:
       : resource_decoder_(
             std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
                 envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name")) {
-    // The tests below check the per-response arena; the decode cache has its own tests.
-    scoped_runtime_.mergeValues(
-        {{"envoy.reloadable_features.xds_skip_unchanged_resource_decode", "false"}});
-    ttl_timer_ = new Event::MockTimer(&dispatcher_);
     xds_resources_delegate_ = std::make_unique<TestXdsResourcesDelegate>();
+    makeState(/*reuse_unchanged_resources=*/false);
+  }
+
+  // Replaces state_ with one subscribed to name1..name3 that reuses unchanged decodes or not.
+  void makeState(bool reuse_unchanged_resources) {
+    state_.reset();
+    ttl_timer_ = new Event::MockTimer(&dispatcher_);
     state_ = std::make_unique<XdsMux::SotwSubscriptionState>(
         Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
         dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
-        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server");
+        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server",
+        reuse_unchanged_resources);
     state_->updateSubscriptionInterest({"name1", "name2", "name3"}, {});
     auto cur_request = getNextDiscoveryRequestAckless();
     EXPECT_THAT(cur_request->resource_names(), UnorderedElementsAre("name1", "name2", "name3"));
@@ -188,7 +191,6 @@ protected:
 
   void throwExceptionInDelegate() { xds_resources_delegate_->setThrowsException(); }
 
-  TestScopedRuntime scoped_runtime_;
   NiceMock<MockUntypedConfigUpdateCallbacks> callbacks_;
   OpaqueResourceDecoderSharedPtr resource_decoder_;
   NiceMock<Event::MockDispatcher> dispatcher_;
@@ -483,11 +485,10 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
   state_->handleResponse(response);
 }
 
-// With the decode cache on, identical bytes in the next response reuse the previous decode;
+// With reuse_unchanged_resources set, identical bytes in the next response reuse the previous decode;
 // changed bytes are decoded again and resources dropped from a response are forgotten.
 TEST_F(SotwSubscriptionStateTest, SkipsDecodeOfUnchangedResources) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.xds_skip_unchanged_resource_decode", "true"}});
+  makeState(/*reuse_unchanged_resources=*/true);
 
   const Protobuf::Message* first_name1 = nullptr;
   const Protobuf::Message* first_name2 = nullptr;
@@ -542,8 +543,7 @@ TEST_F(SotwSubscriptionStateTest, SkipsDecodeOfUnchangedResources) {
 
 // A response with a resource that fails to decode must not become the cache's reference.
 TEST_F(SotwSubscriptionStateTest, SkipUnchangedDecodeFailureKeepsPreviousReference) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.xds_skip_unchanged_resource_decode", "true"}});
+  makeState(/*reuse_unchanged_resources=*/true);
 
   const Protobuf::Message* name1_message = nullptr;
   {

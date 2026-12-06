@@ -26,7 +26,8 @@ public:
                         OpaqueResourceDecoderSharedPtr resource_decoder,
                         XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef xds_resources_delegate,
-                        const std::string& target_xds_authority);
+                        const std::string& target_xds_authority,
+                        bool reuse_unchanged_resources = false);
   ~SotwSubscriptionState() override;
 
   // Update which resources we're interested in subscribing to.
@@ -55,7 +56,9 @@ private:
 
   OpaqueResourceDecoderSharedPtr resource_decoder_;
 
-  // Reuses the decode of resources whose bytes did not change since the previous response.
+  // Reuses the decode of resources whose bytes did not change since the previous response; only
+  // used when reuse_unchanged_resources_ is set.
+  const bool reuse_unchanged_resources_;
   DecodedResourceCache decode_cache_;
 
   // The version_info carried by the last accepted DiscoveryResponse.
@@ -74,7 +77,8 @@ private:
 
 class SotwSubscriptionStateFactory : public SubscriptionStateFactory<SotwSubscriptionState> {
 public:
-  SotwSubscriptionStateFactory(Event::Dispatcher& dispatcher) : dispatcher_(dispatcher) {}
+  SotwSubscriptionStateFactory(Event::Dispatcher& dispatcher, bool reuse_unchanged_resources)
+      : dispatcher_(dispatcher), reuse_unchanged_resources_(reuse_unchanged_resources) {}
   ~SotwSubscriptionStateFactory() override = default;
   std::unique_ptr<SotwSubscriptionState>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
@@ -84,11 +88,13 @@ public:
                         const std::string& target_xds_authority) override {
     return std::make_unique<SotwSubscriptionState>(type_url, callbacks, dispatcher_,
                                                    resource_decoder, xds_config_tracker,
-                                                   xds_resources_delegate, target_xds_authority);
+                                                   xds_resources_delegate, target_xds_authority,
+                                                   reuse_unchanged_resources_);
   }
 
 private:
   Event::Dispatcher& dispatcher_;
+  const bool reuse_unchanged_resources_;
 };
 
 } // namespace XdsMux

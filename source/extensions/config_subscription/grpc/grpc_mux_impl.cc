@@ -70,6 +70,7 @@ GrpcMuxImpl::GrpcMuxImpl(GrpcMuxContext& grpc_mux_context)
                                           grpc_mux_context.rate_limit_settings_)),
       local_info_(grpc_mux_context.local_info_),
       skip_subsequent_node_(grpc_mux_context.skip_subsequent_node_),
+      reuse_unchanged_resources_(grpc_mux_context.reuse_unchanged_resources_),
       config_validators_(std::move(grpc_mux_context.config_validators_)),
       xds_config_tracker_(grpc_mux_context.xds_config_tracker_),
       xds_resources_delegate_(grpc_mux_context.xds_resources_delegate_),
@@ -420,8 +421,6 @@ void GrpcMuxImpl::onDiscoveryResponse(
     OpaqueResourceDecoder& resource_decoder = *api_state.watches_.front()->resource_decoder_;
     Protobuf::Arena batch_arena(resource_decoder.arenaOptions());
     std::vector<DecodedResourcePtr> resources;
-    const bool skip_unchanged = Runtime::runtimeFeatureEnabled(
-        "envoy.reloadable_features.xds_skip_unchanged_resource_decode");
 
     for (const auto& resource : message->resources()) {
       // TODO(snowp): Check the underlying type when the resource is a Resource.
@@ -433,7 +432,7 @@ void GrpcMuxImpl::onDiscoveryResponse(
       }
 
       DecodedResourcePtr decoded_resource;
-      if (skip_unchanged) {
+      if (reuse_unchanged_resources_) {
         decoded_resource = THROW_OR_RETURN_VALUE(
             api_state.decode_cache_.decode(resource_decoder, resource, message->version_info(),
                                            batch_arena),
@@ -450,7 +449,7 @@ void GrpcMuxImpl::onDiscoveryResponse(
       }
     }
 
-    if (skip_unchanged) {
+    if (reuse_unchanged_resources_) {
       // Every resource decoded: this response is the cache's reference from now on.
       api_state.decode_cache_.endUpdate();
     }
@@ -732,7 +731,8 @@ public:
         /*target_xds_authority_=*/Config::Utility::getGrpcControlPlane(ads_config).value_or(""),
         /*eds_resources_cache_=*/std::make_unique<EdsResourcesCacheImpl>(dispatcher),
         /*skip_subsequent_node_=*/ads_config.set_node_on_first_message_only(),
-        /*load_stats_reporter_factory_=*/load_stats_reporter_factory};
+        /*load_stats_reporter_factory_=*/load_stats_reporter_factory,
+        /*reuse_unchanged_resources_=*/ads_config.reuse_unchanged_resources()};
     return std::make_shared<Config::GrpcMuxImpl>(grpc_mux_context);
   }
 };

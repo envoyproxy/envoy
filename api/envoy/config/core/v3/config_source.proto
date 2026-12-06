@@ -40,7 +40,7 @@ enum ApiVersion {
 
 // API configuration source. This identifies the API type and cluster that Envoy
 // will use to fetch an xDS API.
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message ApiConfigSource {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.core.ApiConfigSource";
 
@@ -118,6 +118,14 @@ message ApiConfigSource {
   // the client, and a NACK will be sent.
   // [#extension-category: envoy.config.validators]
   repeated TypedExtensionConfig config_validators = 9;
+
+  // For state-of-the-world gRPC APIs, keep each accepted resource's serialized bytes and decoded
+  // copy, and when a later response carries the same bytes for that resource, reuse the decoded
+  // copy instead of unpacking and validating the resource again. This lowers main thread time for
+  // control planes that re-send unchanged resources on every update, at the cost of the memory
+  // that holds the serialized bytes and decoded copy of every resource. Ignored for delta gRPC
+  // APIs.
+  bool reuse_unchanged_resources = 10;
 }
 
 // Aggregated Discovery Service (ADS) options. This is currently empty, but when

@@ -2,7 +2,6 @@
 
 #include "source/common/common/cleanup.h"
 #include "source/common/config/utility.h"
-#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/config_subscription/grpc/xds_source_id.h"
 
 namespace Envoy {
@@ -12,10 +11,11 @@ namespace XdsMux {
 SotwSubscriptionState::SotwSubscriptionState(
     std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
     OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
-    XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority)
+    XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
+    bool reuse_unchanged_resources)
     : BaseSubscriptionState(std::move(type_url), callbacks, dispatcher, xds_config_tracker,
                             xds_resources_delegate, target_xds_authority),
-      resource_decoder_(resource_decoder) {}
+      resource_decoder_(resource_decoder), reuse_unchanged_resources_(reuse_unchanged_resources) {}
 
 SotwSubscriptionState::~SotwSubscriptionState() = default;
 
@@ -49,12 +49,10 @@ void SotwSubscriptionState::handleGoodResponse(
     envoy::service::discovery::v3::DiscoveryResponse& message) {
   Protobuf::Arena batch_arena(resource_decoder_->arenaOptions());
   std::vector<DecodedResourcePtr> non_heartbeat_resources;
-  const bool skip_unchanged = Runtime::runtimeFeatureEnabled(
-      "envoy.reloadable_features.xds_skip_unchanged_resource_decode");
   // A rejected response must not become the cache's reference.
   bool decoded_all = false;
-  Cleanup abort_cache_update([this, &decoded_all, skip_unchanged]() {
-    if (skip_unchanged && !decoded_all) {
+  Cleanup abort_cache_update([this, &decoded_all]() {
+    if (reuse_unchanged_resources_ && !decoded_all) {
       decode_cache_.abortUpdate();
     }
   });
@@ -71,7 +69,7 @@ void SotwSubscriptionState::handleGoodResponse(
       }
 
       DecodedResourcePtr decoded_resource;
-      if (skip_unchanged) {
+      if (reuse_unchanged_resources_) {
         decoded_resource = THROW_OR_RETURN_VALUE(
             decode_cache_.decode(*resource_decoder_, any, message.version_info(), batch_arena),
             DecodedResourcePtr);
@@ -88,7 +86,7 @@ void SotwSubscriptionState::handleGoodResponse(
       non_heartbeat_resources.push_back(std::move(decoded_resource));
     }
   }
-  if (skip_unchanged) {
+  if (reuse_unchanged_resources_) {
     decode_cache_.endUpdate();
     decoded_all = true;
   }
