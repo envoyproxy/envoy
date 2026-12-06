@@ -34,6 +34,25 @@ For each message:
 * ``connection_status`` can keep the connection open (``CONTINUE``), close it (``CLOSE``), or
   reset it (``CLOSE_RST``).
 
+Lock-step processing and detaching
+----------------------------------
+
+By default, every chunk of data is sent to the external processor as soon as it is received, so
+multiple requests can be in flight in each direction. The external processor can stop processing a
+connection by setting
+:ref:`close_stream_to_ext_proc_server <envoy_v3_api_field_service.network_ext_proc.v3.ProcessingResponse.close_stream_to_ext_proc_server>`
+in a response, after which data bypasses the filter. Without lock-step processing, any data that was
+already sent to the processor but not yet answered is lost when it does so.
+
+Set :ref:`lock_step <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.lock_step>`
+to ``true`` to keep at most one request in flight per direction. Data received while a request is
+pending is buffered in Envoy and sent as a single request once the response arrives. When the stream
+to the processor ends while the connection continues, whether because the processor detached, closed
+the stream, or failed with ``failure_mode_allow`` enabled, Envoy passes all data the processor has not
+answered to the next filter unmodified. Detaching is therefore lossless regardless of the application
+protocol. If buffered read data exceeds the connection buffer limit, Envoy stops reading from the
+downstream connection until the buffered data has been sent.
+
 Failure handling
 ----------------
 
@@ -132,3 +151,7 @@ This filter outputs counters in the ``network_ext_proc.<stat_prefix>.`` namespac
   stream_open_failures, Counter, Number of failures opening the gRPC stream.
   failure_mode_allowed, Counter, Number of failures ignored because ``failure_mode_allow`` is enabled.
   message_timeouts, Counter, Number of message processing timeouts.
+  read_data_buffered, Counter, Number of read-direction data frames buffered in ``lock_step`` mode while a request was pending.
+  write_data_buffered, Counter, Number of write-direction data frames buffered in ``lock_step`` mode while a request was pending.
+  read_data_flushed, Counter, Number of times unprocessed read-direction data was passed on in ``lock_step`` mode when the stream ended.
+  write_data_flushed, Counter, Number of times unprocessed write-direction data was passed on in ``lock_step`` mode when the stream ended.
