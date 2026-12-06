@@ -2488,33 +2488,33 @@ TEST_P(HttpConnectionManagerUnderscoreHeaderTest, RejectHeaders) {
   ON_CALL(response_encoder_, streamErrorOnInvalidHttpMessage()).WillByDefault(Return(stream_error));
   EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
   EXPECT_CALL(header_validator_factory_, createServerHeaderValidator(protocol, _))
-      .WillOnce(InvokeWithoutArgs([enable_flag]() {
+      .WillOnce([enable_flag]() {
         auto validator = std::make_unique<testing::StrictMock<MockServerHeaderValidator>>();
-        EXPECT_CALL(*validator, validateRequestHeaders(_)).WillOnce(InvokeWithoutArgs([]() {
+        EXPECT_CALL(*validator, validateRequestHeaders(_)).WillOnce([]() {
           return HeaderValidator::ValidationResult(
               HeaderValidator::ValidationResult::Action::Reject, "uhv.unexpected_underscore");
-        }));
+        });
         if (enable_flag) {
-          EXPECT_CALL(*validator, transformResponseHeaders(_)).WillOnce(InvokeWithoutArgs([]() {
+          EXPECT_CALL(*validator, transformResponseHeaders(_)).WillOnce([]() {
             return ServerHeaderValidator::ResponseHeadersTransformationResult::success();
-          }));
+          });
         }
         return validator;
-      }));
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+      });
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
     decoder_ = &conn_manager_->newStream(response_encoder_);
     RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
         {":authority", "host"}, {":path", "/something"}, {":method", "GET"}, {"foo_bar", "baz"}}};
     decoder_->decodeHeaders(std::move(headers), true);
     data.drain(4);
     return Http::okStatus();
-  }));
+  });
   if (enable_flag) {
     EXPECT_CALL(response_encoder_.stream_, resetStream(_)).Times(0);
     EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-        .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) {
+        .WillOnce([](const ResponseHeaderMap& headers, bool) {
           EXPECT_EQ("400", headers.getStatusValue());
-        }));
+        });
   } else {
     EXPECT_CALL(response_encoder_.stream_, resetStream(_));
     EXPECT_CALL(response_encoder_, encodeHeaders(_, _)).Times(0);
@@ -2662,7 +2662,7 @@ public:
     ON_CALL(response_encoder_, streamErrorOnInvalidHttpMessage())
         .WillByDefault(Return(stream_error));
     const bool legacy_underscore_reset =
-        protocol == Protocol::Http2 && details == "uhv.unexpected_underscore";
+        protocol >= Protocol::Http2 && details == "uhv.unexpected_underscore";
     const bool legacy_connection_error = !enable_flag && !stream_error && !legacy_underscore_reset;
     EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(legacy_connection_error ? 1 : 0);
     expectUhvTrailerCheck(
@@ -2679,7 +2679,7 @@ public:
           .WillOnce(Return(FilterHeadersStatus::StopIteration));
       EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
     }
-    EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+    EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
       decoder_ = &conn_manager_->newStream(response_encoder_);
       RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
           {":authority", "host"}, {":path", "/something"}, {":method", "GET"}}};
@@ -2692,13 +2692,13 @@ public:
       decoder_->decodeTrailers(std::move(trailers));
       data.drain(4);
       return Http::okStatus();
-    }));
+    });
     if (enable_flag && !response_started) {
       EXPECT_CALL(response_encoder_.stream_, resetStream(_)).Times(0);
       EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
-          .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) {
+          .WillOnce([&](const ResponseHeaderMap& headers, bool) {
             EXPECT_EQ("400", headers.getStatusValue());
-          }));
+          });
     } else {
       EXPECT_CALL(response_encoder_.stream_, resetStream(_));
     }

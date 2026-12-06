@@ -467,6 +467,8 @@ TEST_F(EnvoyQuicServerStreamTest, UnderscoreHeaderCheckDependsOnUhvBuild) {
   EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::REJECT,
             stream->validateHeader("foo_bar", "value"));
 #endif
+  // The fixture's stream is reset when the test ends.
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }
 
 TEST_F(EnvoyQuicServerStreamTest, ResetStreamByHCM) {

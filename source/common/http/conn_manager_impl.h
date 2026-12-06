@@ -452,7 +452,15 @@ private:
 
     // Note: this method is a noop unless ENVOY_ENABLE_UHV is defined
     // Call header validator extension to validate request header map after it was deserialized.
-    // If header map failed validation, it sends an error response and returns false.
+    // If header map failed validation, this method does the following and returns false:
+    // 1. It sends a local reply (307 or 400 or 501).
+    // 2. For H/2 and H/3 rejections due to underscores in header names, it resets the stream
+    //    instead, unless the runtime flag
+    //    `envoy.reloadable_features.http2_h3_send_400_for_underscored_headers` is enabled.
+    // 3. If the `stream_error_on_invalid_http_message` is set to `false` (it is by default) in the
+    //    HTTP connection manager configuration, then the entire connection is also closed, except
+    //    for H/2 and H/3 underscore rejections and for paths with a fragment, escaped slashes or
+    //    `%00`.
     bool validateHeaders();
 
     // Note: this method is a noop unless ENVOY_ENABLE_UHV is defined

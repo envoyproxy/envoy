@@ -1516,8 +1516,12 @@ bool ConnectionManagerImpl::ActiveStream::validateHeaders() {
         filter_manager_.streamInfo().setResponseCodeDetails(failure_details);
         resetStream();
       } else {
+        // Send a local reply for:
+        // - H/1 rejections.
+        // - H/2 and H/3 rejections not caused by underscores.
+        // - H/2 and H/3 underscore rejections when the runtime flag is enabled. These stay
+        //   stream-only, so the connection is not closed.
         sendLocalReply(response_code, "", modify_headers, grpc_status, failure_details);
-        // H/2 and H/3 underscore rejections stay stream-only.
         if (!response_encoder_->streamErrorOnInvalidHttpMessage() &&
             !streamErrorOnlyErrors(failure_details) && !multiplexed_underscore_rejection) {
           connection_manager_.handleCodecError(failure_details);
