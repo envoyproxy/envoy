@@ -141,8 +141,9 @@ TEST_F(DynamicModuleSocketInterfaceCreationOnlyIntegrationTest, ModuleCreatedSoc
 }
 
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
-// The admin listener's socket is created before the interface is installed, so it never reaches the
-// module: the module fails every socket to the admin's address, and the server still starts.
+// The admin address resolves before the interface is installed and keeps the standard socket
+// interface, so the admin listener's socket never reaches the module. The module fails every
+// socket to the admin's address, and the server still starts.
 class DynamicModuleSocketInterfaceAdminIntegrationTest
     : public DynamicModuleSocketInterfaceCreationOnlyIntegrationTest {
 public:

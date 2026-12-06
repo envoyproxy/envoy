@@ -21755,7 +21755,8 @@ void envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(
 //
 // Envoy creates and closes listen sockets on the main thread, and creates a client socket on the
 // thread that opens its connection, which is the main thread for health checks and xDS. No hook may
-// block. The extension is supported on POSIX platforms only.
+// block. The extension is supported on POSIX platforms only, and not where Envoy maps IPv4 onto
+// IPv6 sockets, as on Android or on Apple with `always_use_v6`.
 
 // =============================================================================
 // Socket Interface Types
@@ -21878,9 +21879,10 @@ typedef enum envoy_dynamic_module_type_socket_interface_socket_flag {
   // Envoy delegates the socket's reads, writes and shutdown to the I/O hooks, and the module
   // reports readiness for data the kernel does not signal. Only valid for stream sockets, and when
   // the module implements the I/O hooks. Code that uses the file descriptor directly, such as a
-  // transport socket's splice or a listener filter's fd accessor, bypasses these hooks. There is no
-  // Closed event, so a read-disabled connection sees a peer close the kernel cannot signal only
-  // once reads resume.
+  // transport socket's splice, a listener filter's fd accessor or a reverse tunnel initiator, which
+  // wraps a copy's file descriptor in a plain handle after taking over the connection, bypasses
+  // these hooks. There is no Closed event, so a read-disabled connection sees a peer close the
+  // kernel cannot signal only once reads resume.
   envoy_dynamic_module_type_socket_interface_socket_flag_DelegateIo = 0x1,
   // The socket is a listen socket whose connections the module hands Envoy with
   // envoy_dynamic_module_on_socket_interface_accept. Envoy never binds the socket or listens on it,
@@ -21987,8 +21989,7 @@ bool envoy_dynamic_module_on_socket_interface_ip_family_supported(
  * path, which for an abstract socket is "@" followed by the name. It is empty when Envoy creates
  * the socket without a concrete address.
  * @param port is the port of the address, or 0 for AF_UNIX sockets and empty addresses.
- * @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX. Where
- * Envoy maps IPv4 onto IPv6 sockets, as on Android, an IPv4 address gets AF_INET6.
+ * @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX.
  * @param socket_v6only is whether the socket must be IPv6-only.
  * @param options are the socket creation options from Envoy.
  * @param fd_out is where the module writes the file descriptor of the created socket before it
@@ -22178,9 +22179,11 @@ envoy_dynamic_module_on_socket_interface_io_shutdown(
  * since such a listen socket is never bound and reads its address back as the wildcard; otherwise
  * the connection keeps the listener's address. Envoy initializes it to empty.
  * @param peer_address_out is where the module writes the peer address of the connection, which
- * filters such as RBAC and x-forwarded-for handling trust as the client's. Envoy initializes it to
- * empty. The memory of both addresses must stay valid until the module's next accept call for the
- * listen socket.
+ * filters such as RBAC and x-forwarded-for handling trust as the client's. On a dual-stack wildcard
+ * listener, a v4-mapped peer becomes IPv4 only beside a v4-mapped local address, reported or the
+ * file descriptor's, so an IPv4 client reported over a native IPv6 connection stays IPv6 and IPv4
+ * rules do not match it. Envoy initializes it to empty. The memory of both addresses must stay
+ * valid until the module's next accept call for the listen socket.
  * @return Success when a connection is handed over, Again when no connection is pending, or Error
  * when the accept failed.
  */

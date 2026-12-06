@@ -230,7 +230,9 @@ pub enum SocketAcceptResult {
     /// `None`.
     local_address: Option<SocketAddress>,
     /// The peer address of the connection. Envoy reads it from the file descriptor when this is
-    /// `None`.
+    /// `None`. On a dual-stack wildcard listener, a v4-mapped peer becomes IPv4 only beside a
+    /// v4-mapped local address, reported or the file descriptor's, so an IPv4 client reported over
+    /// a native IPv6 connection stays IPv6 and IPv4 rules do not match it.
     peer_address: Option<SocketAddress>,
   },
   /// No connection is pending.
@@ -268,7 +270,9 @@ pub enum SocketHandling {
   /// Envoy performs the socket's I/O on the kernel file descriptor. The module keeps no
   /// per-socket object.
   Kernel,
-  /// Envoy delegates the socket's reads, writes and shutdown to the [`SocketIo`].
+  /// Envoy delegates the socket's reads, writes and shutdown to the [`SocketIo`]. Code that uses
+  /// the file descriptor directly, such as a reverse tunnel initiator that wraps a copy's file
+  /// descriptor in a plain handle after taking over the connection, bypasses it.
   DelegatedIo(Box<dyn SocketIo>),
   /// The socket is a listen socket whose connections the [`SocketAcceptor`] hands over. Only valid
   /// for [`SocketCreationResult::Created`].

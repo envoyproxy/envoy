@@ -48,6 +48,9 @@ static int force_bad_fd = 0;
 static int fail_io = 0;
 // Whether the next accept hands over an invalid file descriptor, which Envoy rejects.
 static int reject_next_accept = 0;
+// Whether handed-over IPv6 connections connect over ::ffff:127.0.0.1, so the kernel reports
+// v4-mapped addresses.
+static int mapped_pair = 0;
 static int listen_mode = 0;
 static int report_accept_addresses = 0;
 // 1 reports a write of 0 bytes, 2 reports 5 bytes more than offered on reads and writes, and 3
@@ -58,8 +61,9 @@ static int create_flags_mode = 0;
 // Hands over a connection with 1 no flags, 2 an invalid flag, 3 DelegateIo but no per-socket
 // state, 4 an unconnected socket, 5 an invalid port, 6 an IPv6 address, 7 v4-mapped IPv6
 // addresses, 8 a v4-mapped peer beside no local address, 9 a file descriptor above the int range,
-// 10 the listen socket's own file descriptor and state, or 11 a v4-mapped local address beside no
-// peer address, over a connection whose kernel peer is v4-mapped too.
+// 10 the listen socket's own file descriptor and state, 11 a v4-mapped local address beside no
+// peer address, over a connection whose kernel peer is v4-mapped too, or 12 a native IPv6 peer
+// beside no local address.
 static int accept_mode = 0;
 static char greeting[64];
 static size_t greeting_length = 0;
@@ -504,9 +508,9 @@ envoy_dynamic_module_on_socket_interface_accept(
     return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
   const bool unix_domain = listen_state->domain == AF_UNIX;
-  test_socket_state* state = unix_domain
-                                 ? create_unix_pair()
-                                 : create_connected_pair(listen_state->domain, accept_mode == 11);
+  test_socket_state* state =
+      unix_domain ? create_unix_pair()
+                  : create_connected_pair(listen_state->domain, accept_mode == 11 || mapped_pair);
   if (state == NULL) {
     return envoy_dynamic_module_type_socket_interface_io_status_Error;
   }
@@ -536,6 +540,13 @@ envoy_dynamic_module_on_socket_interface_accept(
     local_address_out->address.ptr = mapped_local;
     local_address_out->address.length = strlen(mapped_local);
     local_address_out->port = 443;
+    return envoy_dynamic_module_type_socket_interface_io_status_Success;
+  }
+  if (accept_mode == 12) {
+    static const char native_peer[] = "2001:db8::7";
+    peer_address_out->address.ptr = native_peer;
+    peer_address_out->address.length = strlen(native_peer);
+    peer_address_out->port = 1234;
     return envoy_dynamic_module_type_socket_interface_io_status_Success;
   }
   if (accept_mode == 8) {
@@ -572,6 +583,8 @@ void setSocketInterfaceTestForceBadFd(int enabled) { force_bad_fd = enabled; }
 void setSocketInterfaceTestFailIo(int enabled) { fail_io = enabled; }
 
 void setSocketInterfaceTestRejectNextAccept(int enabled) { reject_next_accept = enabled; }
+
+void setSocketInterfaceTestMappedPair(int enabled) { mapped_pair = enabled; }
 
 void setSocketInterfaceTestByteReport(int mode) { byte_report = mode; }
 

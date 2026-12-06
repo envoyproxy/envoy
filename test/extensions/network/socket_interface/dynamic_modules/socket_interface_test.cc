@@ -792,12 +792,20 @@ TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
   installInterface("socket_interface_test");
   setSwitch("setSocketInterfaceTestListenMode", 1);
   testing::NiceMock<Runtime::MockLoader> runtime;
-  for (const auto& [listener_address, accept_mode, version] :
-       {std::make_tuple("::1", 8, Network::Address::IpVersion::v6),
-        std::make_tuple("::1", 7, Network::Address::IpVersion::v6),
-        std::make_tuple("::", 7, Network::Address::IpVersion::v4),
-        std::make_tuple("::", 11, Network::Address::IpVersion::v4)}) {
+  // Each row is the listener address, the accept mode, whether the connection is v4-mapped, and
+  // the family both addresses end up in.
+  for (const auto& [listener_address, accept_mode, mapped, version] :
+       {std::make_tuple("::1", 8, false, Network::Address::IpVersion::v6),
+        std::make_tuple("::1", 7, false, Network::Address::IpVersion::v6),
+        std::make_tuple("::", 7, false, Network::Address::IpVersion::v4),
+        std::make_tuple("::", 11, true, Network::Address::IpVersion::v4),
+        // Nothing reported, and only a mapped peer, over a mapped connection.
+        std::make_tuple("::", 0, true, Network::Address::IpVersion::v4),
+        std::make_tuple("::", 8, true, Network::Address::IpVersion::v4),
+        // Only a native IPv6 peer over a mapped connection keeps the local IPv6 beside it.
+        std::make_tuple("::", 12, true, Network::Address::IpVersion::v6)}) {
     setSwitch("setSocketInterfaceTestAcceptMode", accept_mode);
+    setSwitch("setSocketInterfaceTestMappedPair", mapped ? 1 : 0);
     auto address = std::make_shared<Network::Address::Ipv6Instance>(listener_address, 443, nullptr,
                                                                     /*v6only=*/false);
     auto socket = std::make_shared<Network::TcpListenSocket>(
@@ -815,12 +823,13 @@ TEST_F(DynamicModuleSocketInterfaceTest, ListenerPairsTheAddressFamilies) {
             [&accepted](Network::ConnectionSocketPtr& socket) { accepted = std::move(socket); });
     moduleFunction<void (*)(int)>("queueSocketInterfaceTestConnections")(1);
     runAndTakeEvents();
-    ASSERT_NE(nullptr, accepted) << listener_address << " " << accept_mode;
+    ASSERT_NE(nullptr, accepted) << listener_address << " " << accept_mode << " " << mapped;
     EXPECT_EQ(version, accepted->connectionInfoProvider().localAddress()->ip()->version());
     EXPECT_EQ(version, accepted->connectionInfoProvider().remoteAddress()->ip()->version());
     accepted->close();
   }
   setSwitch("setSocketInterfaceTestAcceptMode", 0);
+  setSwitch("setSocketInterfaceTestMappedPair", 0);
 }
 
 // The listener takes one connection per socket event here and stops at a rejected one, and the
@@ -1150,9 +1159,30 @@ TEST(DynamicModuleSocketKindTest, IpStreamSocketMustTakeTcpNoDelay) {
   socklen_t own_addr_len = sizeof(own_addr);
   EXPECT_EQ("a stream socket that does not take TCP_NODELAY",
             socketKindRejection(5, AF_INET, SOCK_STREAM, own_addr, own_addr_len));
+  family = AF_INET6;
+  EXPECT_EQ("a stream socket that does not take TCP_NODELAY",
+            socketKindRejection(5, AF_INET6, SOCK_STREAM, own_addr, own_addr_len));
   // An AF_UNIX stream socket has no TCP_NODELAY to take.
   family = AF_UNIX;
   EXPECT_EQ("", socketKindRejection(5, AF_UNIX, SOCK_STREAM, own_addr, own_addr_len));
+
+  // An invalid file descriptor, and one that is not a socket, each get their own reason.
+  EXPECT_EQ("an invalid file descriptor",
+            socketKindRejection(INVALID_SOCKET, AF_INET, SOCK_STREAM, own_addr, own_addr_len));
+  ON_CALL(os_sys_calls, getsockname(testing::_, testing::_, testing::_))
+      .WillByDefault(testing::Return(Api::SysCallIntResult{-1, ENOTSOCK}));
+  EXPECT_EQ("a file descriptor that is not a socket",
+            socketKindRejection(5, AF_INET, SOCK_STREAM, own_addr, own_addr_len));
+}
+
+// A datagram socket is not asked to take TCP_NODELAY.
+TEST(DynamicModuleSocketKindTest, DatagramSocketPasses) {
+  const os_fd_t fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  ASSERT_TRUE(SOCKET_VALID(fd));
+  sockaddr_storage own_addr = {};
+  socklen_t own_addr_len = sizeof(own_addr);
+  EXPECT_EQ("", socketKindRejection(fd, AF_INET, SOCK_DGRAM, own_addr, own_addr_len));
+  ::close(fd);
 }
 
 TEST(DynamicModuleSocketInterfaceFallbackTest, WithoutExtensionUsesStandardHandle) {

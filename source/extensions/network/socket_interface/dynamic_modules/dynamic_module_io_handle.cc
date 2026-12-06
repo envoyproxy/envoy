@@ -134,12 +134,16 @@ private:
 
 absl::string_view socketKindRejection(os_fd_t fd, int domain, int type, sockaddr_storage& own_addr,
                                       socklen_t& own_addr_len) {
+  if (!SOCKET_VALID(fd)) {
+    return "an invalid file descriptor";
+  }
   auto& os_sys_calls = Api::OsSysCallsSingleton::get();
   own_addr_len = sizeof(own_addr);
-  if (!SOCKET_VALID(fd) ||
-      os_sys_calls.getsockname(fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
-              .return_value_ != 0 ||
-      own_addr.ss_family != domain) {
+  if (os_sys_calls.getsockname(fd, reinterpret_cast<sockaddr*>(&own_addr), &own_addr_len)
+          .return_value_ != 0) {
+    return "a file descriptor that is not a socket";
+  }
+  if (own_addr.ss_family != domain) {
     return "a file descriptor of another family";
   }
   int own_type = 0;
@@ -620,6 +624,14 @@ Network::IoHandlePtr DynamicModuleIoHandle::accept(struct sockaddr* addr, sockle
   memcpy(addr, &peer_addr, std::min(peer_addr_len, *addrlen)); // NOLINT(safe-memcpy)
   *addrlen = peer_addr_len;
   if (domain == AF_INET6 && !socket_v6only_) {
+    if (local_address == nullptr) {
+      // Unconverted and not v6only, so the pairing below converts a mapped local with its peer.
+      auto fd_local =
+          Network::Address::InstanceFactory::createInstancePtr<Network::Address::Ipv6Instance>(
+              reinterpret_cast<const sockaddr_in6&>(own_addr),
+              /*v6only=*/false);
+      local_address = fd_local.ok() ? std::move(*fd_local) : nullptr;
+    }
     Network::Address::InstanceConstSharedPtr kernel_peer;
     if (peer_address == nullptr) {
       auto fd_peer = Network::Address::addressFromSockAddr(peer_addr, peer_addr_len,
