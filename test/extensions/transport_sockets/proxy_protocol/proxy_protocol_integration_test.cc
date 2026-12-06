@@ -625,6 +625,35 @@ TEST_P(ProxyProtocolTLVsIntegrationTest, TestV2TLVProxyProtocolPassSepcificTLVs)
   ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
 }
 
+// A v1 header from a downstream client with an IPv6 link-local address that has a scope id must be
+// written to the upstream as a valid v2 header, instead of crashing Envoy.
+// The expected header has the client's address, the destination address and both ports. The scope
+// id is not part of the wire format.
+const uint8_t V2ScopedIpv6ClientHeader[] = {
+    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+    0x21, 0x00, 0x24, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10, 0x92, 0x01, 0xbb};
+
+TEST_P(ProxyProtocolTLVsIntegrationTest, TestV1ScopedIpv6ClientGetsV2Header) {
+  setup(true, {}, {}, {}, {}, false);
+  initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->write("PROXY TCP6 fe80::1%1 2001:db8::1 4242 443\r\ndata"));
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection_));
+
+  std::string observed_data;
+  ASSERT_TRUE(
+      fake_upstream_connection_->waitForData(sizeof(V2ScopedIpv6ClientHeader) + 4, &observed_data));
+  const std::string expected_header(reinterpret_cast<const char*>(V2ScopedIpv6ClientHeader),
+                                    sizeof(V2ScopedIpv6ClientHeader));
+  EXPECT_EQ(expected_header + "data", observed_data);
+
+  tcp_client->close();
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+}
+
 TEST_P(ProxyProtocolTLVsIntegrationTest, TestV2TLVProxyProtocolPassAll) {
   setup(true, {}, {}, {}, {}, false);
   initialize();

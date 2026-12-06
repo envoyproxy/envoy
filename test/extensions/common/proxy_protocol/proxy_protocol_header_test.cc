@@ -110,6 +110,95 @@ TEST(ProxyProtocolHeaderTest, GeneratesV2IPv6Header) {
   EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, util_buf));
 }
 
+Network::Address::InstanceConstSharedPtr scopedIpv6(const char* addr, uint16_t port,
+                                                    uint32_t scope_id) {
+  sockaddr_in6 sa{};
+  sa.sin6_family = AF_INET6;
+  EXPECT_EQ(1, inet_pton(AF_INET6, addr, &sa.sin6_addr));
+  sa.sin6_port = htons(port);
+  sa.sin6_scope_id = scope_id;
+  return std::make_shared<Network::Address::Ipv6Instance>(sa);
+}
+
+// Expected v2 header for a link-local source and destination: the fixed prefix, both addresses and
+// then both ports. The scope id is not part of the wire format.
+const uint8_t V2ScopedIpv6Header[] = {
+    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+    0x21, 0x00, 0x24, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x1f, 0x90, 0x01, 0xbb};
+
+TEST(ProxyProtocolHeaderTest, GeneratesV2IPv6HeaderWithScopeId) {
+  const auto src_addr = scopedIpv6("fe80::1", 8080, 2);
+  const auto dst_addr = scopedIpv6("fe80::2", 443, 2);
+  ASSERT_EQ(2u, src_addr->ip()->ipv6()->scopeId());
+
+  const Buffer::OwnedImpl expectedBuff(V2ScopedIpv6Header, sizeof(V2ScopedIpv6Header));
+  Buffer::OwnedImpl buff;
+  generateV2Header(*src_addr->ip(), *dst_addr->ip(), buff);
+
+  EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, buff));
+}
+
+TEST(ProxyProtocolHeaderTest, GeneratesV2IPv6HeaderWithScopeIdFromProxyProtocolData) {
+  const auto src_addr = scopedIpv6("fe80::1", 8080, 2);
+  const auto dst_addr = scopedIpv6("fe80::2", 443, 3);
+  Network::ProxyProtocolData proxy_proto_data{src_addr, dst_addr, {}};
+
+  const Buffer::OwnedImpl expectedBuff(V2ScopedIpv6Header, sizeof(V2ScopedIpv6Header));
+  Buffer::OwnedImpl buff;
+  EXPECT_TRUE(generateV2Header(proxy_proto_data, buff, true, {}, {}));
+
+  EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, buff));
+}
+
+// Expected v2 headers when the IP versions differ: the IPv6 family is used and the IPv4 address is
+// written as an IPv4-mapped IPv6 address.
+const uint8_t V2MappedSourceHeader[] = {
+    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+    0x21, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0x01, 0x02, 0x03, 0x04, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x1f, 0x90, 0x01, 0xbb};
+
+const uint8_t V2MappedDestinationHeader[] = {
+    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+    0x21, 0x00, 0x24, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0xff, 0xff, 0x05, 0x06, 0x07, 0x08, 0x1f, 0x90, 0x01, 0xbb};
+
+TEST(ProxyProtocolHeaderTest, GeneratesV2HeaderWithMappedIpv4Source) {
+  const auto src_addr =
+      Network::Address::InstanceConstSharedPtr(new Network::Address::Ipv4Instance("1.2.3.4", 8080));
+  const auto dst_addr = scopedIpv6("fe80::2", 443, 2);
+  const Buffer::OwnedImpl expectedBuff(V2MappedSourceHeader, sizeof(V2MappedSourceHeader));
+
+  Buffer::OwnedImpl buff;
+  generateV2Header(*src_addr->ip(), *dst_addr->ip(), buff);
+  EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, buff));
+
+  Buffer::OwnedImpl data_buff;
+  Network::ProxyProtocolData proxy_proto_data{src_addr, dst_addr, {}};
+  EXPECT_TRUE(generateV2Header(proxy_proto_data, data_buff, true, {}, {}));
+  EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, data_buff));
+}
+
+TEST(ProxyProtocolHeaderTest, GeneratesV2HeaderWithMappedIpv4Destination) {
+  const auto src_addr = scopedIpv6("fe80::1", 8080, 2);
+  const auto dst_addr =
+      Network::Address::InstanceConstSharedPtr(new Network::Address::Ipv4Instance("5.6.7.8", 443));
+  const Buffer::OwnedImpl expectedBuff(V2MappedDestinationHeader,
+                                       sizeof(V2MappedDestinationHeader));
+
+  Buffer::OwnedImpl buff;
+  generateV2Header(*src_addr->ip(), *dst_addr->ip(), buff);
+  EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, buff));
+
+  Buffer::OwnedImpl data_buff;
+  Network::ProxyProtocolData proxy_proto_data{src_addr, dst_addr, {}};
+  EXPECT_TRUE(generateV2Header(proxy_proto_data, data_buff, true, {}, {}));
+  EXPECT_TRUE(TestUtility::buffersEqual(expectedBuff, data_buff));
+}
+
 TEST(ProxyProtocolHeaderTest, GeneratesV2LocalHeader) {
   const uint8_t v2_protocol[] = {0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51,
                                  0x55, 0x49, 0x54, 0x0a, 0x20, 0x00, 0x00, 0x00};
