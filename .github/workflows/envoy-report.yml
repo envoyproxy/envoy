@@ -8,7 +8,7 @@ on:
   # Sundays, for the week (Sunday to Sunday, midnight UTC) which just ended. It is posted, and
   # not kept: what it has is in the report of its month.
   - cron: '1 2 * * 0'
-  # Sundays, for this month so far. It is posted, and kept, so that there is a year to date.
+  # Sundays, for this month so far. It is posted. What is kept of it is kept current below.
   - cron: '31 2 * * 0'
   # The 1st, for the month which just ended. It is posted, and kept.
   - cron: '1 3 1 * *'
@@ -19,6 +19,13 @@ on:
   # New Year's Day, for the year which just ended, once its last month is in. It is posted, and
   # kept.
   - cron: '1 5 1 1 *'
+  # Every 15 minutes, the data the CI site and the badges are of is kept current: this month so
+  # far, its badges, and the JUnit XML of the runs of the last few hours. Nothing is posted. Off
+  # the hour, as GitHub is busiest on it.
+  - cron: '7,22,37,52 * * * *'
+  # Every six hours, as above, but with the jobs of every failed run fetched again, in case one
+  # was rerun, and the JUnit XML of the last day and a bit, in case a run was missed.
+  - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       period:
@@ -52,10 +59,42 @@ on:
         description: Slack channel to post to.
         type: string
         default: '#envoy-ci'
+      live:
+        description: >-
+          Keep the data of the CI site and badges current, as every 15 minutes, rather than
+          report.
+        type: boolean
+        default: false
+      toolshed-run:
+        description: >-
+          With `live`, put the CI site of a run of the toolshed's Rust CI in `ci-preview/`, to
+          try it out.
+        type: string
+        default: ""
+      junit-since-hours:
+        description: >-
+          With `live`, collect the JUnit XML of the runs created in the last N hours, rather
+          than 3, as to fill a gap. EngFlow keeps it for under three weeks.
+        type: number
+        default: 3
+      junit-until-hours:
+        description: With `live`, end the window of JUnit XML N hours ago rather than now.
+        type: number
+        default: 0
+      junit-collect-again-before:
+        description: >-
+          With `live`, collect the runs of the window created before this time (ISO 8601, UTC)
+          again, even if they are in the bucket.
+        type: string
+        default: ""
 
 env:
   _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  # The CI site, which is released with the toolshed's bins. It is deployed when this changes.
+  CI_SITE_RELEASE: bins-v0.2.38
+  CI_SITE_VERSION: 0.1.1
+  CI_SITE_SHA256: 95c25e37aab3f17239eeee9a9afd58e07c6b2c7935a18e268ea9224b594b34d4
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
   PERIOD: >-
@@ -80,6 +119,7 @@ jobs:
        || github.event_name == 'workflow_dispatch')
       && (github.event.schedule
           || !contains(github.actor, '[bot]'))
+      && !inputs.live
       && (inputs.period == 'year'
           || github.event.schedule == '31 3 * * 0'
           || github.event.schedule == '1 5 1 1 *')
@@ -114,6 +154,9 @@ jobs:
           || github.event_name == 'workflow_dispatch')
       && (github.event.schedule
           || !contains(github.actor, '[bot]'))
+      && github.event.schedule != '7,22,37,52 * * * *'
+      && github.event.schedule != '23 */6 * * *'
+      && !inputs.live
     permissions:
       actions: read
       checks: read
@@ -164,8 +207,7 @@ jobs:
     if: >-
       !cancelled()
       && needs.postsubmit.result == 'success'
-      && (github.event.schedule == '31 2 * * 0'
-          || github.event.schedule == '1 3 1 * *'
+      && (github.event.schedule == '1 3 1 * *'
           || github.event.schedule == '1 5 1 1 *'
           || inputs.upload)
     permissions:
@@ -246,3 +288,288 @@ jobs:
         method: chat.postMessage
         token: ${{ secrets.SLACK_BOT_TOKEN }}
         payload: ${{ needs.postsubmit.outputs.slack }}
+
+  # The data of the CI site and the badges, kept current. Each job has its own concurrency
+  # group, so that a slow one only holds up itself, and a run waits for the last one's, with only
+  # the newest waiting.
+
+  live:
+    # This month so far, from the checks of its commits, as is reported on above. The jobs of
+    # runs which failed are kept with it, and only those of other runs are fetched, as there are
+    # not the requests for all of them every 15 minutes.
+    if: >-
+      github.repository == 'envoyproxy/envoy'
+      && (github.event.schedule == '7,22,37,52 * * * *'
+          || github.event.schedule == '23 */6 * * *'
+          || inputs.live)
+    concurrency:
+      group: ${{ github.workflow }}-live
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      frame: ${{ steps.report.outputs.frame }}
+    steps:
+    - id: month
+      run: echo "value=$(date -u +%Y-%m)" >> "${GITHUB_OUTPUT}"
+    - name: Fetch the jobs which are known
+      # Not every six hours, when they are all fetched again, in case a run was rerun.
+      if: github.event.schedule != '23 */6 * * *'
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        MONTH: ${{ steps.month.outputs.value }}
+      run: |
+        # There are none at the start of a month, or the first time.
+        curl -sSfL -o known-jobs.json \
+            "https://storage.googleapis.com/${BUCKET}/${PREFIX}/jobs/${MONTH}.json" \
+            || rm -f known-jobs.json
+    - id: report
+      uses: *ts-envoy-ci-report
+      with:
+        period: month
+        date: ${{ steps.month.outputs.value }}-01
+        jobs: ${{ hashFiles('known-jobs.json') != '' && 'known-jobs.json' || '' }}
+        jobs-path: ci-report-jobs.json
+        summary: false
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      with:
+        name: ci-report-live
+        path: |
+          ci-report.json
+          ci-report-jobs.json
+        retention-days: 1
+
+  live-upload:
+    # Uploaded only if it changed, but for when it was made, and with a short cache lifetime, as
+    # it is replaced in place. With the badges, which are of it and of last month. Separate from
+    # the report so that only this job sees the key.
+    needs: live
+    concurrency:
+      group: ${{ github.workflow }}-live-upload
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      with:
+        sparse-checkout: ci/report
+        path: source
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: ci-report-live
+    - name: What has changed
+      id: changed
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        FRAME: ${{ needs.live.outputs.frame }}
+      run: |
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        if ! [[ "$FRAME" =~ ^month-([0-9]{4}-[0-9]{2})$ ]]; then
+            echo "::error::Unexpected report name (${FRAME})"
+            exit 1
+        fi
+        MONTH="${BASH_REMATCH[1]}"
+        echo "month=${MONTH}" >> "${GITHUB_OUTPUT}"
+        BASE="https://storage.googleapis.com/${BUCKET}/${PREFIX}"
+        curl -sSfL -o kept-report.json "${BASE}/month/${MONTH}.json" || echo '{}' > kept-report.json
+        curl -sSfL -o kept-jobs.json "${BASE}/jobs/${MONTH}.json" || echo '{}' > kept-jobs.json
+        # The two months before, which the last 30 days can reach into, for the badges. A month
+        # which is not there was before there were reports, but one which could not be fetched
+        # stops the run, rather than the badges being of only some of their days.
+        mkdir -p earlier
+        for ago in 1 2; do
+            EARLIER="$(date -u -d "${MONTH}-01 -${ago} month" +%Y-%m)"
+            STATUS="$(curl -sSL --retry 3 -o "earlier/${EARLIER}.json" -w '%{http_code}' \
+                "${BASE}/month/${EARLIER}.json" || :)"
+            case "$STATUS" in
+                200) ;;
+                403|404) rm -f "earlier/${EARLIER}.json" ;;
+                *)
+                    echo "::error::The report of ${EARLIER} could not be fetched (${STATUS:-no response})"
+                    exit 1 ;;
+            esac
+        done
+        same () { cmp -s <(jq -S "$3" "$1") <(jq -S "$3" "$2"); }
+        same ci-report.json kept-report.json 'del(.generated)' || echo "report=true" >> "${GITHUB_OUTPUT}"
+        same ci-report-jobs.json kept-jobs.json '.' || echo "jobs=true" >> "${GITHUB_OUTPUT}"
+    - name: Make the badges
+      run: |
+        python3 source/ci/report/badges.py ci-report.json earlier/*.json --out badge
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        MONTH: ${{ steps.changed.outputs.month }}
+        REPORT: ${{ steps.changed.outputs.report }}
+        JOBS: ${{ steps.changed.outputs.jobs }}
+      run: |
+        URL="gs://${BUCKET}/${PREFIX}"
+        # Short-lived in caches, as each is replaced in place.
+        CACHE="public, max-age=60"
+        if [[ "$JOBS" == "true" ]]; then
+            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                ci-report-jobs.json "${URL}/jobs/${MONTH}.json"
+        fi
+        if [[ "$REPORT" == "true" ]]; then
+            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                ci-report.json "${URL}/month/${MONTH}.json"
+            echo "Uploaded to \`${URL}/month/${MONTH}.json\`" >> "${GITHUB_STEP_SUMMARY}"
+        else
+            echo "\`${URL}/month/${MONTH}.json\` is as it was" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        if [[ -d badge ]]; then
+            gcloud storage cp --recursive --content-type=application/json --cache-control="$CACHE" \
+                badge "${URL}/"
+        fi
+
+  junit:
+    # The JUnit XML of the runs of the last few hours, or every six hours of the last day and a
+    # bit, or of the window it is asked for. Runs which are in the bucket already are not
+    # collected again, unless asked to be. A window of more than six hours is split into jobs of
+    # six, as a day of runs takes a job about an hour.
+    if: >-
+      github.repository == 'envoyproxy/envoy'
+      && (github.event.schedule == '7,22,37,52 * * * *'
+          || github.event.schedule == '23 */6 * * *'
+          || inputs.live)
+    concurrency:
+      # One at a time, as they upload to the same place.
+      group: ci-junit
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/_junit.yml
+    with:
+      # The numbers a dispatch is given are strings, which these are not.
+      since-hours: ${{ github.event.schedule == '23 */6 * * *' && 30 || fromJSON(inputs.junit-since-hours || '3') }}
+      until-hours: ${{ fromJSON(inputs.junit-until-hours || '0') }}
+      slice-hours: ${{ (github.event.schedule == '23 */6 * * *' || fromJSON(inputs.junit-since-hours || '0') > 6) && 6 || 0 }}
+      collect-again-before: ${{ inputs.junit-collect-again-before }}
+      upload: true
+    secrets:
+      gcp-key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+
+  site:
+    # The CI site, deployed beside the data it is of, which it reads from `../stats/` and
+    # `../junit/`, when the release of it which is pinned above is not the one there. Or that of
+    # a run of the toolshed's CI, to try it out, in `ci-preview/`.
+    if: >-
+      github.repository == 'envoyproxy/envoy'
+      && (github.event.schedule == '7,22,37,52 * * * *'
+          || github.event.schedule == '23 */6 * * *'
+          || inputs.live)
+    concurrency:
+      group: ${{ github.workflow }}-site
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      TOOLSHED_RUN: ${{ inputs.toolshed-run }}
+    steps:
+    - name: Whether it is there
+      id: wanted
+      run: |
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        if [[ -n "$TOOLSHED_RUN" ]]; then
+            echo "destination=ci-preview" >> "${GITHUB_OUTPUT}"
+            echo "deploy=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+        fi
+        echo "destination=ci" >> "${GITHUB_OUTPUT}"
+        if [[ -z "$CI_SITE_RELEASE" || -z "$CI_SITE_SHA256" ]]; then
+            echo "::warning::No release of the site is pinned"
+            exit 0
+        fi
+        THERE="$(curl -sSfL "https://storage.googleapis.com/${BUCKET}/ci/release.txt" || :)"
+        if [[ "$THERE" != "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" ]]; then
+            echo "deploy=true" >> "${GITHUB_OUTPUT}"
+        fi
+    - name: Fetch the released site
+      if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN == ''
+      run: |
+        mkdir -p site
+        curl -sSfL -o site.tar.gz \
+            "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/ci-site-${CI_SITE_VERSION}.tar.gz"
+        echo "${CI_SITE_SHA256}  site.tar.gz" | sha256sum -c
+        tar xzf site.tar.gz -C site
+        echo "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" > site/ci/release.txt
+    - name: Fetch the site from a run of the toolshed's CI
+      if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: rust-artifacts-ci-site-*
+        merge-multiple: true
+        path: preview
+        repository: envoyproxy/toolshed
+        run-id: ${{ env.TOOLSHED_RUN }}
+        github-token: ${{ github.token }}
+    - name: Unpack the site from a run of the toolshed's CI
+      if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN != ''
+      run: |
+        mkdir -p site
+        shopt -s nullglob
+        tarballs=(preview/ci-site-*.tar.gz)
+        if [[ ${#tarballs[@]} -ne 1 ]]; then
+            echo "::error::Expected one site in the run's artifacts, found ${#tarballs[@]}"
+            exit 1
+        fi
+        tar xzf "${tarballs[0]}" -C site
+    - if: steps.wanted.outputs.deploy
+      run: |
+        # Only files and directories, as what is uploaded is read with the bucket's key, and a
+        # link could point at anything on the runner, the key included.
+        others="$(find site ! -type f ! -type d)"
+        if [[ -n "$others" ]]; then
+            echo "::error::The site has other than files and directories: ${others//$'\n'/, }"
+            exit 1
+        fi
+        if [[ ! -f site/ci/index.html ]]; then
+            echo "::error::The site has no index.html"
+            exit 1
+        fi
+        ls -l site/ci
+    - if: steps.wanted.outputs.deploy
+      uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      if: steps.wanted.outputs.deploy
+      env:
+        DESTINATION: ${{ steps.wanted.outputs.destination }}
+      run: |
+        URL="gs://${BUCKET}/${DESTINATION}"
+        # The files other than the page are named for what is in them, so the page is uploaded
+        # last, and not cached, so that it never refers to files which are not there yet. Then
+        # what was released, which says that it is there. Those of earlier releases are left, as
+        # a page which is open, or being loaded, may still refer to them, and they are small.
+        gcloud storage rsync --exclude='^(index\.html|release\.txt)$' site/ci "${URL}"
+        for wasm in site/ci/*.wasm; do
+            gcloud storage objects update "${URL}/$(basename "$wasm")" --content-type=application/wasm
+        done
+        gcloud storage cp --cache-control=no-cache --content-type=text/html \
+            site/ci/index.html "${URL}/index.html"
+        if [[ -f site/ci/release.txt ]]; then
+            gcloud storage cp --cache-control=no-cache --content-type=text/plain \
+                site/ci/release.txt "${URL}/release.txt"
+        fi
+        PAGE="https://storage.googleapis.com/${BUCKET}/${DESTINATION}/index.html"
+        echo "Deployed to ${PAGE}" >> "$GITHUB_STEP_SUMMARY"
