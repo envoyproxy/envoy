@@ -450,6 +450,27 @@ TEST_P(LeastRequestLoadBalancerTest, SlowStartNoWait) {
   EXPECT_EQ(hostSet().healthy_hosts_[1], lb_2.chooseHost(nullptr).host);
 }
 
+TEST_P(LeastRequestLoadBalancerTest, SlowStartWindowEndRestoresUnweightedSelection) {
+  envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;
+  lr_lb_config.mutable_slow_start_config()->mutable_slow_start_window()->set_seconds(10);
+  LeastRequestLoadBalancer lb{priority_set_, nullptr, stats_,       runtime_,
+                              random_,       50,      lr_lb_config, simTime()};
+
+  simTime().advanceTimeWait(std::chrono::seconds(1));
+  hostSet().healthy_hosts_ = {makeTestHost(info_, "tcp://127.0.0.1:80"),
+                              makeTestHost(info_, "tcp://127.0.0.1:81")};
+  hostSet().hosts_ = hostSet().healthy_hosts_;
+  hostSet().runCallbacks(hostSet().hosts_, {});
+
+  EXPECT_TRUE(EdfLoadBalancerBasePeer::hasEdfScheduler(lb));
+
+  // Once the slow start window ends, the scheduler is rebuilt and least request returns to
+  // unweighted selection.
+  simTime().advanceTimeWait(std::chrono::seconds(11));
+  lb.chooseHost(nullptr);
+  EXPECT_FALSE(EdfLoadBalancerBasePeer::hasEdfScheduler(lb));
+}
+
 TEST_P(LeastRequestLoadBalancerTest, SlowStartWithActiveHC) {
   const auto initial_time = simTime().monotonicTime();
   envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest lr_lb_config;

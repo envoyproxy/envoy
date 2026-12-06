@@ -554,6 +554,7 @@ protected:
 
 private:
   friend class EdfLoadBalancerBasePeer;
+  void refreshIfSlowStartWindowEnded(uint32_t priority);
   virtual void refreshHostSource(const HostsSource& source) PURE;
   virtual double hostWeight(const Host& host) const PURE;
   virtual HostConstSharedPtr unweightedHostPeek(const HostVector& hosts_to_use,
@@ -566,6 +567,7 @@ private:
   Common::CallbackHandlePtr priority_update_cb_;
   Common::CallbackHandlePtr member_update_cb_;
   absl::flat_hash_set<uint32_t> dirty_priorities_;
+  absl::flat_hash_set<uint32_t> priorities_pending_slow_start_refresh_;
 
 protected:
   // Slow start related config
