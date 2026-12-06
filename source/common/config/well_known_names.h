@@ -91,6 +91,8 @@ public:
   const std::string CLUSTER_NAME = "envoy.cluster_name";
   // Health check name tag
   const std::string HEALTH_CHECK_NAME = "envoy.health_check_name";
+  // Transport socket match name tag, for cluster.<name>.tls.<match_name>.* stats
+  const std::string TLS_MATCH = "envoy.tls_match";
   // Originating zone of a cluster's upstream per-zone stats
   const std::string UPSTREAM_FROM_ZONE = "envoy.upstream_from_zone";
   // Destination zone of a cluster's upstream per-zone stats
