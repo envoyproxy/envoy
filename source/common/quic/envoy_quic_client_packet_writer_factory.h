@@ -32,13 +32,13 @@ public:
    * @param local_addr The local address to bind if not nullptr and if the network is invalid. Will
    * be set to the actual local address of the created socket.
    * @param options The socket options to apply.
+   * @param prefer_gro Whether to enable UDP GRO on the created socket when supported.
    * @return A struct containing the created socket and writer objects.
    */
-  virtual CreationResult
-  createSocketAndQuicPacketWriter(Network::Address::InstanceConstSharedPtr server_addr,
-                                  quic::QuicNetworkHandle network,
-                                  Network::Address::InstanceConstSharedPtr& local_addr,
-                                  const Network::ConnectionSocket::OptionsSharedPtr& options) PURE;
+  virtual CreationResult createSocketAndQuicPacketWriter(
+      Network::Address::InstanceConstSharedPtr server_addr, quic::QuicNetworkHandle network,
+      Network::Address::InstanceConstSharedPtr& local_addr,
+      const Network::ConnectionSocket::OptionsSharedPtr& options, bool prefer_gro = true) PURE;
 };
 
 using QuicClientPacketWriterFactoryPtr = std::shared_ptr<QuicClientPacketWriterFactory>;

@@ -61,6 +61,7 @@ public:
   MobileEngineBuilder& enableHttp3(bool http3_on);
   MobileEngineBuilder& enableEarlyData(bool early_data_on);
   MobileEngineBuilder& enableScone(bool enable);
+  MobileEngineBuilder& setQuicClientPreferGro(bool prefer_gro);
   MobileEngineBuilder& addQuicConnectionOption(std::string option);
   MobileEngineBuilder& addQuicClientConnectionOption(std::string option);
   // Deprecated, use addQuicConnectionOption() instead.
@@ -236,6 +237,7 @@ private:
   bool enable_http3_ = true;
   bool enable_early_data_{true};
   bool scone_enabled_ = false;
+  std::optional<bool> quic_client_prefer_gro_ = std::nullopt;
   std::string http3_connection_options_ = "";
   std::string http3_client_connection_options_ = "";
   // EVMB is to distinguish Envoy Mobile client connections.
