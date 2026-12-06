@@ -209,8 +209,9 @@ bool addHosts(envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uin
   return true;
 }
 
-// Host selection runs serially per worker thread, so a thread local deque gives each serialized
-// filter state value a stable address for the duration of the host selection callback. A deque is
+// Host selection runs serially per worker thread, so a thread local deque gives each filter state
+// value that a getter copies a stable address for the duration of the host selection callback. A
+// deque is
 // used because it never relocates existing elements. The depth counter clears the storage when the
 // outermost callback is entered and again when it returns.
 thread_local std::deque<std::string> cluster_lb_filter_state_scratch;
@@ -1046,8 +1047,12 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
                         "key '{}' not found in filter state", key_view);
     return false;
   }
-  absl::string_view str = filter_state->asString();
-  *result = {const_cast<char*>(str.data()), str.size()};
+  // Copy the value, since setting the same key replaces the object that owns it and frees it while
+  // the module may still hold the buffer. ClusterLbFilterStateScratchGuard clears the copy when the
+  // host selection callback returns, as it does for the typed getter.
+  const absl::string_view value = filter_state->asString();
+  const std::string& stored = cluster_lb_filter_state_scratch.emplace_back(value);
+  *result = {const_cast<char*>(stored.data()), stored.size()};
   return true;
 }
 
