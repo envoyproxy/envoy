@@ -2214,6 +2214,55 @@ TEST_P(TcpTunnelingIntegrationTest, TcpProxyUpstreamFlush) {
   }
 }
 
+// when the downstream TCP
+// connection closes while some already-accepted request bytes are still buffered on the
+// upstream HTTP/2 CONNECT stream (blocked by flow control), HttpUpstream::onDownstreamEvent
+// resets the stream immediately instead of draining it. That drops the buffered bytes and the
+// upstream observes RST_STREAM instead of the full request body + a clean end_stream.
+//
+// With the bug present, this test is expected to fail: waitForData(size) will not observe the
+// full payload (some bytes blocked by flow control are dropped by the reset), and/or
+// upstream_request_->waitForReset() will succeed when it should not. Once HttpUpstream gains a
+// drain path (mirroring TcpUpstream's FlushWrite + Drainer), this test should pass.
+TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstreamFlush) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+
+  // Use a small upstream HTTP/2 window so that a write larger than the window gets buffered
+  // inside Envoy's HTTP/2 codec (on the request/CONNECT stream)
+  const uint32_t window_size = 65535; // Default minimum H2 stream/connection window.
+  config_helper_.setUpstreamHttp2WindowSize(window_size, window_size);
+
+  initialize();
+
+  setUpConnection(fake_upstream_connection_);
+
+  // Stop the upstream from reading the CONNECT request body. Combined with the small window
+  // above, this guarantees that once the client write exceeds the window, the remaining bytes
+  // stay buffered inside Envoy rather than being delivered to upstream_request_.
+  upstream_request_->readDisable(true);
+
+  // Write more than the stream window. Some of this will be sent immediately (up to the window)
+  // and the rest will be buffered in Envoy's HTTP/2 codec send buffer, blocked on flow control.
+  const uint32_t size = window_size * 4;
+  std::string data(size, 'a');
+  ASSERT_TRUE(tcp_client_->write(data, false));
+
+  // The downstream client now closes while some request bytes are still buffered (blocked on
+  // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
+  // will immediately reset the stream here, dropping the buffered bytes.
+  tcp_client_->close();
+
+  // Let the upstream catch up on reading; if drain worked correctly, all previously-buffered
+  // bytes should still be delivered once flow control opens back up.
+  upstream_request_->readDisable(false);
+
+  // Desired behavior: the full request body eventually arrives, with no premature reset.
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, size));
+  EXPECT_FALSE(upstream_request_->waitForReset(std::chrono::milliseconds(0)));
+}
+
 // Test that h2/h3 connection is reused.
 TEST_P(TcpTunnelingIntegrationTest, ConnectionReuse) {
   if (upstreamProtocol() == Http::CodecType::HTTP1) {
