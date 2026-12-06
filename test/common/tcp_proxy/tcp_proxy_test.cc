@@ -61,6 +61,16 @@ using ::testing::ReturnPointee;
 using ::testing::ReturnRef;
 using ::testing::SaveArg;
 
+// Records whether the filter cancelled an asynchronous host selection.
+class TestAsyncHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
+public:
+  explicit TestAsyncHostSelectionHandle(bool& cancelled) : cancelled_(cancelled) {}
+  void cancel() override { cancelled_ = true; }
+
+private:
+  bool& cancelled_;
+};
+
 class TcpProxyTest : public TcpProxyTestBase {
 public:
   TcpProxyTest() {
@@ -225,6 +235,25 @@ public:
     auto config = defaultConfig();
     config.mutable_on_demand()->mutable_odcds_config();
     return config;
+  }
+
+  // Makes the next host selection asynchronous. The handle sets `cancelled` when cancelled.
+  void expectAsyncHostSelection(bool& cancelled) {
+    EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_,
+                chooseHost(_))
+        .WillOnce([&cancelled](Upstream::LoadBalancerContext*) {
+          return Upstream::HostSelectionResponse{
+              nullptr, std::make_unique<TestAsyncHostSelectionHandle>(cancelled)};
+        })
+        .RetiresOnSaturation();
+  }
+
+  // Completes the pending asynchronous host selection with the cluster's host.
+  void completeAsyncHostSelection() {
+    filter_->onAsyncHostSelection(
+        Upstream::HostConstSharedPtr{factory_context_.server_factory_context_.cluster_manager_
+                                         .thread_local_cluster_.lb_.host_},
+        "");
   }
 
   // Saved api handle pointer. The pointer is assigned in setup() in most of the on demand cases.
@@ -1205,6 +1234,125 @@ TEST_P(TcpProxyTest, NoHost) {
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
   filter_.reset();
   EXPECT_EQ(access_log_data_, "UH");
+}
+
+// The connection waits for asynchronous host selection, then connects to the selected host and
+// proxies data.
+TEST_P(TcpProxyTest, AsyncHostSelection) {
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  setup(1);
+  EXPECT_TRUE(conn_pool_callbacks_.empty());
+
+  completeAsyncHostSelection();
+  ASSERT_EQ(1, conn_pool_callbacks_.size());
+  raiseEventUpstreamConnected(0);
+
+  Buffer::OwnedImpl buffer("hello");
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferEqual(&buffer), false));
+  filter_->onData(buffer, false);
+
+  Buffer::OwnedImpl response("world");
+  EXPECT_CALL(filter_callbacks_.connection_, write(BufferEqual(&response), false));
+  upstream_callbacks_->onUpstreamData(response, false);
+  EXPECT_FALSE(cancelled);
+}
+
+// Early data received while host selection is in flight is flushed once the upstream connects.
+TEST_P(TcpProxyTest, AsyncHostSelectionReceiveBeforeConnect) {
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  setup(/*connections=*/1, /*set_redirect_records=*/false, /*receive_before_connect=*/true);
+
+  std::string early_data("early data");
+  Buffer::OwnedImpl early_data_buffer(early_data);
+  EXPECT_CALL(*upstream_connections_.at(0), write(_, _)).Times(0);
+  EXPECT_CALL(filter_callbacks_.connection_, readDisable(true));
+  filter_->onData(early_data_buffer, /*end_stream=*/false);
+
+  completeAsyncHostSelection();
+  EXPECT_CALL(*upstream_connections_.at(0), write(BufferString(early_data), false));
+  raiseEventUpstreamConnected(/*conn_index=*/0);
+  EXPECT_FALSE(cancelled);
+}
+
+// A failed asynchronous host selection closes the connection as no healthy upstream.
+TEST_P(TcpProxyTest, AsyncHostSelectionNoHost) {
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  setup(0, accessLogConfig("%RESPONSE_FLAGS%"));
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  filter_->onAsyncHostSelection(nullptr, "no_host");
+  filter_.reset();
+  EXPECT_EQ(access_log_data_, "UH");
+  EXPECT_FALSE(cancelled);
+}
+
+// The cluster is fetched again on completion, and its removal closes the connection.
+TEST_P(TcpProxyTest, AsyncHostSelectionClusterRemovedBeforeCompletion) {
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  setup(0, accessLogConfig("%RESPONSE_FLAGS%"));
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+
+  EXPECT_CALL(factory_context_.server_factory_context_.cluster_manager_, getThreadLocalCluster(_))
+      .WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  completeAsyncHostSelection();
+  filter_.reset();
+  EXPECT_EQ(access_log_data_, "UH");
+}
+
+// Closing the downstream connection cancels the asynchronous host selection.
+TEST_P(TcpProxyTest, AsyncHostSelectionCancelledOnDownstreamClose) {
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  setup(0);
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+  EXPECT_FALSE(cancelled);
+
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_TRUE(cancelled);
+  filter_.reset();
+}
+
+// With the runtime guard off, an asynchronous host selection is cancelled and treated as no host.
+TEST_P(TcpProxyTest, AsyncHostSelectionRuntimeGuardDisabled) {
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.async_host_selection", "false"}});
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  setup(0, accessLogConfig("%RESPONSE_FLAGS%"));
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+  EXPECT_TRUE(cancelled);
+  filter_.reset();
+  EXPECT_EQ(access_log_data_, "UH");
+}
+
+// A retry after an upstream connect failure can also select its host asynchronously.
+TEST_P(TcpProxyTest, AsyncHostSelectionOnRetry) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0); // Disable idle timeout.
+  config.mutable_max_connect_attempts()->set_value(2);
+  Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  setup(2, config);
+
+  bool cancelled = false;
+  expectAsyncHostSelection(cancelled);
+  EXPECT_CALL(*retry_timer, enableTimer(std::chrono::milliseconds(0), _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::LocalConnectionFailure);
+  retry_timer->invokeCallback();
+  EXPECT_EQ(1, conn_pool_callbacks_.size());
+
+  completeAsyncHostSelection();
+  ASSERT_EQ(2, conn_pool_callbacks_.size());
+  raiseEventUpstreamConnected(1);
+  EXPECT_EQ(2U, filter_->getStreamInfo().attemptCount().value());
+  EXPECT_FALSE(cancelled);
+
+  EXPECT_CALL(*retry_timer, disableTimer());
 }
 
 // Tests StreamDecoderFilterCallbacks interface implementation
