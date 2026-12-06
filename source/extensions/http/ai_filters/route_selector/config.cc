@@ -22,6 +22,10 @@ RouteSelectorFilterConfigFactory::createAiFilterFactory(
       config, context.messageValidationVisitor());
 
   auto filter_config = std::make_shared<const RouteSelectorFilterConfig>(proto, scope);
+  if (filter_config->quotaMetadataNamespace() == filter_config->selectedRouteMetadataNamespace()) {
+    return absl::InvalidArgumentError(
+        "quota_metadata_namespace and selected_route_metadata_namespace must be distinct");
+  }
   return [filter_config](const HttpFilters::AiProtocolManager::AiFilterContext& stream_context)
              -> HttpFilters::AiProtocolManager::AiFilterSharedPtr {
     return std::make_shared<RouteSelectorFilter>(filter_config, stream_context);

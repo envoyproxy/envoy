@@ -19,10 +19,20 @@ namespace RouteSelector {
 
 // `success`: a route was selected for the current attempt and applied to headers and filter state.
 // `invalid_route_data`: the resolved routes filter state is missing, the upstream attempt count is
-// missing or out of bounds, or the selected route has an unspecified LLM protocol.
+// missing or out of bounds (without quota skipping), or the selected route has an unspecified LLM
+// protocol.
+// `over_quota_rejected`: all candidate routes were marked over quota and the request was rejected
+// locally with 429.
+// `eligible_exhausted`: retries exceeded the remaining eligible routes after quota filtering and
+// the attempt failed locally with 503.
+// `invalid_quota_metadata`: the configured quota metadata namespace held an entry that could not
+// be unpacked as `RouteQuotaStatus`; the filter failed open without skipping candidates.
 #define ALL_ROUTE_SELECTOR_FILTER_STATS(COUNTER)                                                   \
   COUNTER(success)                                                                                 \
-  COUNTER(invalid_route_data)
+  COUNTER(invalid_route_data)                                                                      \
+  COUNTER(over_quota_rejected)                                                                     \
+  COUNTER(eligible_exhausted)                                                                      \
+  COUNTER(invalid_quota_metadata)
 
 struct RouteSelectorFilterStats {
   ALL_ROUTE_SELECTOR_FILTER_STATS(GENERATE_COUNTER_STRUCT)
@@ -36,9 +46,15 @@ public:
       Stats::Scope& scope);
 
   const RouteSelectorFilterStats& stats() const { return stats_; }
+  const std::string& quotaMetadataNamespace() const { return quota_metadata_namespace_; }
+  const std::string& selectedRouteMetadataNamespace() const {
+    return selected_route_metadata_namespace_;
+  }
 
 private:
   const RouteSelectorFilterStats stats_;
+  const std::string quota_metadata_namespace_;
+  const std::string selected_route_metadata_namespace_;
 };
 using RouteSelectorFilterConfigSharedPtr = std::shared_ptr<const RouteSelectorFilterConfig>;
 

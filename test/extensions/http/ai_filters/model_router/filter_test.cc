@@ -3,8 +3,10 @@
 #include <string>
 #include <utility>
 
+#include "envoy/data/ai/v3/routing.pb.h"
 #include "envoy/extensions/http/ai_filters/model_router/v3/model_router.pb.h"
 
+#include "source/common/protobuf/utility.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
@@ -207,6 +209,59 @@ TEST_F(ModelRouterFilterTest, MultipleTargetsRouteSetsMaxRetriesAndPrimaryAuthor
   EXPECT_EQ(request_headers_.getHostValue(), "primary.llm.example.com:8443");
   EXPECT_EQ(request_headers_.getEnvoyMaxRetriesValue(), "2");
   EXPECT_EQ(counterValue("success"), 1);
+
+  EXPECT_EQ(routes_obj->routes()[0].target_name, "gpt4o");
+  EXPECT_EQ(routes_obj->routes()[1].target_name, "gpt4o_mini");
+  EXPECT_EQ(routes_obj->routes()[2].target_name, "gpt4o_nano");
+
+  const auto& typed_metadata = stream_info_.dynamicMetadata().typed_filter_metadata();
+  const auto meta_it = typed_metadata.find("envoy.ai.routing");
+  ASSERT_NE(meta_it, typed_metadata.end());
+  envoy::data::ai::v3::ModelRouting routing_meta;
+  ASSERT_TRUE(MessageUtil::unpackTo(meta_it->second, routing_meta).ok());
+  EXPECT_EQ(routing_meta.requested_model(), "multi_fallback_model");
+  ASSERT_EQ(routing_meta.candidates_size(), 3);
+  EXPECT_EQ(routing_meta.candidates(0).target_name(), "gpt4o");
+  EXPECT_EQ(routing_meta.candidates(0).model(), "gpt-4o");
+  EXPECT_EQ(routing_meta.candidates(1).target_name(), "gpt4o_mini");
+  EXPECT_EQ(routing_meta.candidates(2).target_name(), "gpt4o_nano");
+}
+
+TEST_F(ModelRouterFilterTest, PublishesRoutingMetadataUnderCustomNamespace) {
+  ModelRouterProto proto;
+  TestUtility::loadFromYaml(R"EOF(
+metadata_namespace: custom.ai.routing
+providers:
+  - name: anthropic
+    llm_protocol: ANTHROPIC_MESSAGES
+    host_and_port: api.anthropic.com
+models:
+  - name: haiku
+    provider: anthropic
+    model: claude-haiku-4-5
+routes:
+  - requested_model: fast
+    targets:
+      - model: haiku
+)EOF",
+                            proto);
+  auto config_or = ModelRouterFilterConfig::create(proto, *api_, *stats_store_.rootScope());
+  ASSERT_TRUE(config_or.ok()) << config_or.status();
+
+  setModelInFilterState("fast");
+  run(*std::move(config_or));
+  EXPECT_FALSE(reply_code_.has_value());
+
+  const auto& typed_metadata = stream_info_.dynamicMetadata().typed_filter_metadata();
+  EXPECT_FALSE(typed_metadata.contains("envoy.ai.routing"));
+  const auto meta_it = typed_metadata.find("custom.ai.routing");
+  ASSERT_NE(meta_it, typed_metadata.end());
+  envoy::data::ai::v3::ModelRouting routing_meta;
+  ASSERT_TRUE(MessageUtil::unpackTo(meta_it->second, routing_meta).ok());
+  EXPECT_EQ(routing_meta.requested_model(), "fast");
+  ASSERT_EQ(routing_meta.candidates_size(), 1);
+  EXPECT_EQ(routing_meta.candidates(0).target_name(), "haiku");
+  EXPECT_EQ(routing_meta.candidates(0).model(), "claude-haiku-4-5");
 }
 
 } // namespace
