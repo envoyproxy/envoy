@@ -192,14 +192,18 @@ require_client_certificate: true
 namespace {
 
 // Builds a ClientHello body (starting at legacy_version) that lists ecdsa_secp256r1_sha256 first in
-// signature_algorithms, like Java clients. `supported_versions` is the raw extension body, if any.
-std::vector<uint8_t>
-buildClientHello(const std::vector<uint16_t>& cipher_suites,
-                 const std::optional<std::vector<uint8_t>>& supported_versions) {
+// signature_algorithms by default, like Java clients, and omits signature_algorithms if
+// `signature_algorithms` is empty. `supported_versions` is the raw extension body, if any.
+std::vector<uint8_t> buildClientHello(const std::vector<uint16_t>& cipher_suites,
+                                      const std::optional<std::vector<uint8_t>>& supported_versions,
+                                      const std::vector<uint16_t>& signature_algorithms =
+                                          {SSL_SIGN_ECDSA_SECP256R1_SHA256,
+                                           SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PKCS1_SHA256},
+                                      uint16_t legacy_version = TLS1_2_VERSION) {
   bssl::ScopedCBB cbb;
   CBB ciphers, compression, extensions, ext, list;
   EXPECT_TRUE(CBB_init(cbb.get(), 128));
-  EXPECT_TRUE(CBB_add_u16(cbb.get(), TLS1_2_VERSION));
+  EXPECT_TRUE(CBB_add_u16(cbb.get(), legacy_version));
   EXPECT_TRUE(CBB_add_zeros(cbb.get(), SSL3_RANDOM_SIZE));
   EXPECT_TRUE(CBB_add_u8(cbb.get(), 0)); // session_id
   EXPECT_TRUE(CBB_add_u16_length_prefixed(cbb.get(), &ciphers));
@@ -221,12 +225,14 @@ buildClientHello(const std::vector<uint16_t>& cipher_suites,
   EXPECT_TRUE(CBB_add_u8_length_prefixed(&ext, &list));
   EXPECT_TRUE(CBB_add_u8(&list, TLSEXT_ECPOINTFORMAT_uncompressed));
 
-  EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_signature_algorithms));
-  EXPECT_TRUE(CBB_add_u16_length_prefixed(&extensions, &ext));
-  EXPECT_TRUE(CBB_add_u16_length_prefixed(&ext, &list));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_ECDSA_SECP256R1_SHA256));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_RSA_PSS_RSAE_SHA256));
-  EXPECT_TRUE(CBB_add_u16(&list, SSL_SIGN_RSA_PKCS1_SHA256));
+  if (!signature_algorithms.empty()) {
+    EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_signature_algorithms));
+    EXPECT_TRUE(CBB_add_u16_length_prefixed(&extensions, &ext));
+    EXPECT_TRUE(CBB_add_u16_length_prefixed(&ext, &list));
+    for (const uint16_t signature_algorithm : signature_algorithms) {
+      EXPECT_TRUE(CBB_add_u16(&list, signature_algorithm));
+    }
+  }
 
   if (supported_versions.has_value()) {
     EXPECT_TRUE(CBB_add_u16(&extensions, TLSEXT_TYPE_supported_versions));
@@ -298,6 +304,111 @@ TEST_F(SslContextImplTest, EcdsaCapabilitiesHonorSupportedVersionsContent) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_ecdsa_selection_check_supported_versions", "false"}});
   EXPECT_TRUE(ecdsa_capable({ecdhe_rsa}, tls12_only));
+}
+
+// The key types other than ECDSA that a client supports. A client that offers TLS 1.3 to a server
+// that supports it tells them in the signature algorithms that it offers for TLS 1.3 handshake
+// signatures. Any other client supports RSA if it offers an RSA cipher suite that the server
+// enables, and an RSA signature algorithm or no signature_algorithms extension.
+TEST_F(SslContextImplTest, ClientKeyTypes) {
+  const auto create_server_context = [&](absl::string_view tls_params) {
+    const std::string yaml = absl::StrCat(R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+    tls_params:
+      cipher_suites:
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+      - ECDHE-RSA-AES128-GCM-SHA256
+      - ECDHE-RSA-AES128-SHA
+      - AES128-GCM-SHA256)EOF",
+                                          tls_params);
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    auto config = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    return *manager_.createSslServerContext(*store_.rootScope(), *config, nullptr);
+  };
+  Ssl::ServerContextSharedPtr context = create_server_context("");
+  auto cleanup = cleanUpHelper(context);
+  Ssl::ServerContextSharedPtr tls12_context =
+      create_server_context("\n      tls_maximum_protocol_version: TLSv1_2");
+  auto tls12_cleanup = cleanUpHelper(tls12_context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ssl_ctx.get()));
+  const auto key_types = [&](const Ssl::ServerContextSharedPtr& server_context,
+                             const std::vector<uint16_t>& cipher_suites,
+                             const std::optional<std::vector<uint8_t>>& supported_versions,
+                             const std::vector<uint16_t>& signature_algorithms,
+                             uint16_t legacy_version = TLS1_2_VERSION) {
+    const std::vector<uint8_t> hello =
+        buildClientHello(cipher_suites, supported_versions, signature_algorithms, legacy_version);
+    SSL_CLIENT_HELLO client_hello;
+    EXPECT_TRUE(SSL_parse_client_hello(ssl.get(), &client_hello, hello.data(), hello.size()));
+    return dynamic_cast<ServerContextImpl&>(*server_context).getClientKeyTypes(client_hello);
+  };
+
+  constexpr uint16_t ecdhe_ecdsa = 0xc02b;      // ECDHE-ECDSA-AES128-GCM-SHA256
+  constexpr uint16_t ecdhe_rsa = 0xc02f;        // ECDHE-RSA-AES128-GCM-SHA256
+  constexpr uint16_t ecdhe_rsa_cbc = 0xc013;    // ECDHE-RSA-AES128-SHA
+  constexpr uint16_t ecdhe_rsa_aes256 = 0xc030; // ECDHE-RSA-AES256-GCM-SHA384, not enabled
+  constexpr uint16_t rsa = 0x009c;              // AES128-GCM-SHA256
+  constexpr uint16_t tls13_aes = 0x1301;        // TLS_AES_128_GCM_SHA256
+  const std::vector<uint8_t> tls12_only = {0x02, 0x03, 0x03};
+  const std::vector<uint8_t> tls13_and_tls12 = {0x04, 0x03, 0x04, 0x03, 0x03};
+  const std::vector<uint16_t> ecdsa_only = {SSL_SIGN_ECDSA_SECP256R1_SHA256};
+
+  // TLS 1.3: PKCS#1 v1.5 and SHA-1 do not count, as TLS 1.3 does not use them for handshake
+  // signatures, and neither do the cipher suites.
+  EXPECT_THAT(
+      key_types(context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12,
+                {SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SHA1, SSL_SIGN_ECDSA_SECP384R1_SHA384,
+                 SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_ED25519, SSL_SIGN_RSA_PSS_RSAE_SHA384}),
+      testing::ElementsAre(EVP_PKEY_RSA, EVP_PKEY_ED25519));
+  EXPECT_THAT(key_types(context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12,
+                        {SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SECP256R1_SHA256}),
+              testing::IsEmpty());
+  // TLS 1.3 requires signature_algorithms to authenticate with a certificate.
+  EXPECT_THAT(key_types(context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12, {}), testing::IsEmpty());
+
+  // TLS 1.2: an RSA cipher suite is required.
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, std::nullopt, {SSL_SIGN_RSA_PKCS1_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(key_types(context, {ecdhe_ecdsa}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {ecdhe_rsa_aes256}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::IsEmpty());
+  // An RSA key requires an RSA signature algorithm, which the TLS 1.3 code point of PKCS#1 v1.5 is
+  // not, or no signature_algorithms extension, which implies SHA-1.
+  EXPECT_THAT(key_types(context, {ecdhe_ecdsa, ecdhe_rsa}, tls12_only, ecdsa_only),
+              testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, tls12_only,
+                        {SSL_SIGN_RSA_PKCS1_SHA256_LEGACY, SSL_SIGN_ECDSA_SECP256R1_SHA256}),
+              testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, tls12_only, {}), testing::ElementsAre(EVP_PKEY_RSA));
+  // So does RSA key exchange, although it signs nothing.
+  EXPECT_THAT(key_types(context, {ecdhe_ecdsa, rsa}, tls12_only, ecdsa_only), testing::IsEmpty());
+  EXPECT_THAT(key_types(context, {rsa}, tls12_only, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+
+  // Before TLS 1.2, signature_algorithms is not used, and TLS 1.2 cipher suites cannot be.
+  EXPECT_THAT(key_types(context, {ecdhe_rsa_cbc}, std::nullopt, ecdsa_only, TLS1_VERSION),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(key_types(context, {ecdhe_rsa}, std::nullopt, ecdsa_only, TLS1_VERSION),
+              testing::IsEmpty());
+
+  // A server that does not support TLS 1.3 uses the cipher suites of a client that offers it.
+  EXPECT_THAT(key_types(tls12_context, {tls13_aes, ecdhe_rsa}, tls13_and_tls12,
+                        {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+              testing::ElementsAre(EVP_PKEY_RSA));
+  EXPECT_THAT(
+      key_types(tls12_context, {tls13_aes}, tls13_and_tls12, {SSL_SIGN_RSA_PSS_RSAE_SHA256}),
+      testing::IsEmpty());
 }
 #endif // ENVOY_SSL_OPENSSL
 

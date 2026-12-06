@@ -78,6 +78,15 @@ constexpr uint8_t StatusRequestExtension[] = {0x00, 0x05, 0x00, 0x05, 0x01, 0x00
 // The ALPN extension of a ClientHello that offers h2.
 constexpr uint8_t AlpnExtension[] = {0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '2'};
 
+// Makes `client_hello` a TLS 1.2 ClientHello that offers ECDHE-RSA-AES128-GCM-SHA256, without which
+// Envoy's default certificate selector does not select an RSA certificate.
+void offerRsaCipherSuite(SSL_CLIENT_HELLO& client_hello) {
+  static constexpr uint8_t EcdheRsaAes128GcmSha256[] = {0xc0, 0x2f};
+  client_hello.version = TLS1_2_VERSION;
+  client_hello.cipher_suites = EcdheRsaAes128GcmSha256;
+  client_hello.cipher_suites_len = sizeof(EcdheRsaAes128GcmSha256);
+}
+
 // The certificate request timeout of useTimingOutConfig().
 constexpr std::chrono::milliseconds CertificateRequestTimeout{5000};
 
@@ -484,7 +493,13 @@ TEST_F(DynamicModuleTlsCertificateSelectorTest, PassThroughLetsEnvoySelectByServ
   initializeDownstream("tls_certificate_selector_dynamic");
   // The module serves the first certificate for this name, which Envoy would not select.
   EXPECT_EQ(&server_context_->getTlsContexts()[0], selectDownstream("lyft2.com").selected_ctx);
-  EXPECT_EQ(&server_context_->getTlsContexts()[1], selectDownstream("www.lyft2.com").selected_ctx);
+  // The module passes this name through to Envoy, which selects the certificate for it.
+  ASSERT_EQ(1, SSL_set_tlsext_host_name(ssl_.get(), "www.lyft2.com"));
+  SSL_CLIENT_HELLO client_hello{};
+  client_hello.ssl = ssl_.get();
+  offerRsaCipherSuite(client_hello);
+  EXPECT_EQ(&server_context_->getTlsContexts()[1],
+            selector_->selectTlsContext(client_hello, nullptr).selected_ctx);
   EXPECT_EQ(1U, counterValue("dynamicmodulescustom.selected.outcome.configured"));
   EXPECT_EQ(1U, counterValue("dynamicmodulescustom.selected.outcome.passthrough"));
 }
@@ -1676,6 +1691,7 @@ TEST_F(DynamicModuleTlsCertificateSelectorConfigFactoryTest, DownstreamFactoryCr
   ASSERT_EQ(1, SSL_set_tlsext_host_name(ssl_.get(), "www.lyft2.com"));
   SSL_CLIENT_HELLO client_hello{};
   client_hello.ssl = ssl_.get();
+  offerRsaCipherSuite(client_hello);
   EXPECT_EQ(&server_context_->getTlsContexts()[1],
             selector->selectTlsContext(client_hello, nullptr).selected_ctx);
 }

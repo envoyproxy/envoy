@@ -31,6 +31,7 @@
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/algorithm/container.h"
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
@@ -88,6 +89,38 @@ bool supportedVersionsIncludesTls13(const uint8_t* data, size_t len) {
     }
   }
   return false;
+}
+
+// Sets `signature_algorithms` to the list in the signature_algorithms extension of the ClientHello.
+// Returns false if the extension is absent or malformed.
+bool getSignatureAlgorithms(const SSL_CLIENT_HELLO& ssl_client_hello, CBS& signature_algorithms) {
+  const uint8_t* data;
+  size_t len;
+  if (!SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_signature_algorithms,
+                                            &data, &len)) {
+    return false;
+  }
+  CBS ext;
+  CBS_init(&ext, data, len);
+  return CBS_get_u16_length_prefixed(&ext, &signature_algorithms) && CBS_len(&ext) == 0;
+}
+
+// Returns the type of the key that signs with `signature_algorithm` in a TLS 1.3 handshake, or
+// EVP_PKEY_NONE if it cannot be used for that.
+int tls13KeyType(uint16_t signature_algorithm) {
+  switch (signature_algorithm) {
+  // RFC 8446 section 4.2.3: PKCS#1 v1.5 and SHA-1 are not used for handshake signatures.
+  case SSL_SIGN_RSA_PKCS1_MD5_SHA1:
+  case SSL_SIGN_RSA_PKCS1_SHA1:
+  case SSL_SIGN_RSA_PKCS1_SHA256:
+  case SSL_SIGN_RSA_PKCS1_SHA256_LEGACY:
+  case SSL_SIGN_RSA_PKCS1_SHA384:
+  case SSL_SIGN_RSA_PKCS1_SHA512:
+  case SSL_SIGN_ECDSA_SHA1:
+    return EVP_PKEY_NONE;
+  default:
+    return SSL_get_signature_algorithm_key_type(signature_algorithm);
+  }
 }
 
 } // namespace
@@ -520,21 +553,11 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
         (!Runtime::runtimeFeatureEnabled(
              "envoy.reloadable_features.tls_ecdsa_selection_check_supported_versions") ||
          supportedVersionsIncludesTls13(supported_versions_data, supported_versions_len))) {
-      const uint8_t* signature_algorithms_data;
-      size_t signature_algorithms_len;
-      if (SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_signature_algorithms,
-                                               &signature_algorithms_data,
-                                               &signature_algorithms_len)) {
-        CBS signature_algorithms_ext, signature_algorithms;
-        CBS_init(&signature_algorithms_ext, signature_algorithms_data, signature_algorithms_len);
-        if (!CBS_get_u16_length_prefixed(&signature_algorithms_ext, &signature_algorithms) ||
-            CBS_len(&signature_algorithms_ext) != 0) {
-          return Ssl::CurveNIDVector{};
-        }
-        return getClientCurveNIDSupported(signature_algorithms);
+      CBS signature_algorithms;
+      if (!getSignatureAlgorithms(ssl_client_hello, signature_algorithms)) {
+        return Ssl::CurveNIDVector{};
       }
-
-      return Ssl::CurveNIDVector{};
+      return getClientCurveNIDSupported(signature_algorithms);
     }
   }
 
@@ -568,12 +591,69 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
     // All tls_context_ share the same set of enabled ciphers, so we can just look at the base
     // context. Per-certificate cipher_suites are applied to the per-connection SSL object after
     // selection, so they do not differentiate the contexts here.
-    if (tls_contexts_[0].isCipherEnabled(cipher_id, client_version)) {
+    const SSL_CIPHER* cipher = tls_contexts_[0].getEnabledCipher(cipher_id, client_version);
+    if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_ecdsa) {
       return client_capabilities;
     }
   }
 
   return Ssl::CurveNIDVector{};
+}
+
+Ssl::PkeyTypeVector
+ServerContextImpl::getClientKeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) const {
+  Ssl::PkeyTypeVector key_types;
+  CBS signature_algorithms;
+  const bool has_signature_algorithms =
+      getSignatureAlgorithms(ssl_client_hello, signature_algorithms);
+  uint16_t signature_algorithm;
+
+  // A ClientHello that offers TLS 1.3 has the TLS 1.2 legacy version and lists TLS 1.3 in the
+  // supported_versions extension.
+  const uint8_t* supported_versions_data;
+  size_t supported_versions_len;
+  if (ssl_client_hello.version == TLS1_2_VERSION && tls_max_version_ == TLS1_3_VERSION &&
+      SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_supported_versions,
+                                           &supported_versions_data, &supported_versions_len) &&
+      supportedVersionsIncludesTls13(supported_versions_data, supported_versions_len)) {
+    // TLS 1.3 requires signature_algorithms to authenticate with a certificate, so without it the
+    // client supports no key.
+    while (has_signature_algorithms && CBS_get_u16(&signature_algorithms, &signature_algorithm)) {
+      const int key_type = tls13KeyType(signature_algorithm);
+      if (key_type != EVP_PKEY_NONE && key_type != EVP_PKEY_EC &&
+          !absl::c_linear_search(key_types, key_type)) {
+        key_types.push_back(key_type);
+      }
+    }
+    return key_types;
+  }
+
+  // Before TLS 1.3, the cipher suite tells the type of the key. An RSA key also needs a signature
+  // algorithm that the client offers, or before TLS 1.2 or without signature_algorithms, SHA-1
+  // (RFC 5246 section 7.4.1.4.1). RSA key exchange, which signs nothing, is not an exception, so
+  // that the selection is the same with OpenSSL.
+  bool rsa_signature = ssl_client_hello.version < TLS1_2_VERSION || !has_signature_algorithms;
+  while (!rsa_signature && CBS_get_u16(&signature_algorithms, &signature_algorithm)) {
+    // The legacy code point of PKCS#1 v1.5 with SHA-256 is only for TLS 1.3.
+    rsa_signature = signature_algorithm != SSL_SIGN_RSA_PKCS1_SHA256_LEGACY &&
+                    SSL_get_signature_algorithm_key_type(signature_algorithm) == EVP_PKEY_RSA;
+  }
+  if (!rsa_signature) {
+    return key_types;
+  }
+  CBS cipher_suites;
+  CBS_init(&cipher_suites, ssl_client_hello.cipher_suites, ssl_client_hello.cipher_suites_len);
+  uint16_t cipher_id;
+  while (CBS_get_u16(&cipher_suites, &cipher_id)) {
+    // As in getClientEcdsaCapabilities(), the base context has the ciphers of all contexts.
+    const SSL_CIPHER* cipher =
+        tls_contexts_[0].getEnabledCipher(cipher_id, ssl_client_hello.version);
+    if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_rsa) {
+      key_types.push_back(EVP_PKEY_RSA);
+      break;
+    }
+  }
+  return key_types;
 }
 
 bool isClientOcspCapable(const SSL_CLIENT_HELLO& ssl_client_hello) {

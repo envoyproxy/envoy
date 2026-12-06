@@ -561,6 +561,7 @@ envoy_cc_test(
         "//test/test_common:environment_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+        "@quiche//:quic_core_crypto_certificate_view_lib",
         "@quiche//:quic_test_tools_test_certificates_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
