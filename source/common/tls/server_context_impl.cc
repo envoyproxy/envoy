@@ -31,6 +31,7 @@
 #include "source/common/tls/stats.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/algorithm/container.h"
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
@@ -90,7 +91,49 @@ bool supportedVersionsIncludesTls13(const uint8_t* data, size_t len) {
   return false;
 }
 
+// Sets `signature_algorithms` to the list in the signature_algorithms extension of the ClientHello.
+// Returns false if the extension is absent or malformed.
+bool getSignatureAlgorithms(const SSL_CLIENT_HELLO& ssl_client_hello, CBS& signature_algorithms) {
+  const uint8_t* data;
+  size_t len;
+  if (!SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_signature_algorithms,
+                                            &data, &len)) {
+    return false;
+  }
+  CBS ext;
+  CBS_init(&ext, data, len);
+  return CBS_get_u16_length_prefixed(&ext, &signature_algorithms) && CBS_len(&ext) == 0;
+}
+
+constexpr uint16_t kMlDsaSignatureAlgorithms[] = {SSL_SIGN_ML_DSA_44, SSL_SIGN_ML_DSA_65,
+                                                  SSL_SIGN_ML_DSA_87};
+
+// Returns the key types of the ML-DSA signature algorithms that the TLS library supports.
+const Ssl::MlDsaPkeyTypeVector& mlDsaKeyTypes() {
+  CONSTRUCT_ON_FIRST_USE(Ssl::MlDsaPkeyTypeVector, []() {
+    Ssl::MlDsaPkeyTypeVector key_types;
+    for (const uint16_t ml_dsa : kMlDsaSignatureAlgorithms) {
+      const int key_type = SSL_get_signature_algorithm_key_type(ml_dsa);
+      if (key_type != EVP_PKEY_NONE) {
+        key_types.push_back(key_type);
+      }
+    }
+    return key_types;
+  }());
+}
+
 } // namespace
+
+int mlDsaKeyType(uint16_t signature_algorithm) {
+  for (const uint16_t ml_dsa : kMlDsaSignatureAlgorithms) {
+    if (signature_algorithm == ml_dsa) {
+      return SSL_get_signature_algorithm_key_type(signature_algorithm);
+    }
+  }
+  return EVP_PKEY_NONE;
+}
+
+bool isMlDsaKeyType(int pkey_type) { return absl::c_linear_search(mlDsaKeyTypes(), pkey_type); }
 
 int ServerContextImpl::alpnSelectCallback(const unsigned char** out, unsigned char* outlen,
                                           const unsigned char* in, unsigned int inlen) {
@@ -520,21 +563,11 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
         (!Runtime::runtimeFeatureEnabled(
              "envoy.reloadable_features.tls_ecdsa_selection_check_supported_versions") ||
          supportedVersionsIncludesTls13(supported_versions_data, supported_versions_len))) {
-      const uint8_t* signature_algorithms_data;
-      size_t signature_algorithms_len;
-      if (SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_signature_algorithms,
-                                               &signature_algorithms_data,
-                                               &signature_algorithms_len)) {
-        CBS signature_algorithms_ext, signature_algorithms;
-        CBS_init(&signature_algorithms_ext, signature_algorithms_data, signature_algorithms_len);
-        if (!CBS_get_u16_length_prefixed(&signature_algorithms_ext, &signature_algorithms) ||
-            CBS_len(&signature_algorithms_ext) != 0) {
-          return Ssl::CurveNIDVector{};
-        }
-        return getClientCurveNIDSupported(signature_algorithms);
+      CBS signature_algorithms;
+      if (!getSignatureAlgorithms(ssl_client_hello, signature_algorithms)) {
+        return Ssl::CurveNIDVector{};
       }
-
-      return Ssl::CurveNIDVector{};
+      return getClientCurveNIDSupported(signature_algorithms);
     }
   }
 
@@ -574,6 +607,32 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
   }
 
   return Ssl::CurveNIDVector{};
+}
+
+Ssl::MlDsaPkeyTypeVector
+ServerContextImpl::getClientMlDsaCapabilities(const SSL_CLIENT_HELLO& ssl_client_hello) const {
+  // A ClientHello that offers TLS 1.3 has the TLS 1.2 legacy version and lists TLS 1.3 in the
+  // supported_versions extension.
+  const uint8_t* supported_versions_data;
+  size_t supported_versions_len;
+  CBS signature_algorithms;
+  if (ssl_client_hello.version != TLS1_2_VERSION || tls_max_version_ != TLS1_3_VERSION ||
+      !SSL_early_callback_ctx_extension_get(&ssl_client_hello, TLSEXT_TYPE_supported_versions,
+                                            &supported_versions_data, &supported_versions_len) ||
+      !supportedVersionsIncludesTls13(supported_versions_data, supported_versions_len) ||
+      !getSignatureAlgorithms(ssl_client_hello, signature_algorithms)) {
+    return {};
+  }
+
+  Ssl::MlDsaPkeyTypeVector capabilities;
+  uint16_t signature_algorithm;
+  while (CBS_get_u16(&signature_algorithms, &signature_algorithm)) {
+    const int key_type = mlDsaKeyType(signature_algorithm);
+    if (key_type != EVP_PKEY_NONE) {
+      capabilities.push_back(key_type);
+    }
+  }
+  return capabilities;
 }
 
 bool isClientOcspCapable(const SSL_CLIENT_HELLO& ssl_client_hello) {

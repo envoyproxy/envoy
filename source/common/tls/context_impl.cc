@@ -249,6 +249,7 @@ ContextImpl::ContextImpl(
 
       bssl::UniquePtr<EVP_PKEY> public_key(X509_get_pubkey(ctx.cert_chain_.get()));
       const int pkey_id = EVP_PKEY_id(public_key.get());
+      ctx.pkey_type_ = pkey_id;
       switch (pkey_id) {
       case EVP_PKEY_EC: {
         // We only support P-256, P-384 or P-521 ECDSA today.
