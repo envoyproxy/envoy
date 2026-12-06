@@ -1473,12 +1473,13 @@ TEST_F(Http2ConnPoolImplTest, SettingsFrameIncreaseAttachesPendingStream) {
   CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
   EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 0);
 
-  // Raising the limit makes the client ready and attaches the queued stream.
+  // Raising the limit by one makes the client ready and attaches the queued stream, which fills
+  // the client again.
   expectStreamConnect(0, r2);
-  settings.max_concurrent_streams_ = 10;
+  settings.max_concurrent_streams_ = 2;
   test_clients_[0].codec_client_->onSettings(settings);
-  CHECK_STATE(2 /*active*/, 0 /*pending*/, 8 /*capacity*/);
-  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 1);
+  CHECK_STATE(2 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Busy).size(), 1);
 
   completeRequest(r1);
   completeRequest(r2);
