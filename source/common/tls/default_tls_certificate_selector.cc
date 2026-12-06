@@ -72,8 +72,9 @@ std::pair<int, int> DefaultTlsCertificateSelector::keyPreference(const Ssl::TlsC
   return {key_class, ctx.pkey_bits_};
 }
 
-std::pair<int, int> DefaultTlsCertificateSelector::keyType(const Ssl::TlsContext& ctx) const {
-  return {ctx.pkey_type_, key_preference_ ? ctx.pkey_bits_ : 0};
+bool DefaultTlsCertificateSelector::sameKeyType(const Ssl::TlsContext& a,
+                                                const Ssl::TlsContext& b) const {
+  return a.pkey_type_ == b.pkey_type_ && (!key_preference_ || a.pkey_bits_ == b.pkey_bits_);
 }
 
 void DefaultTlsCertificateSelector::populateServerNamesMap(const Ssl::TlsContext& ctx) {
@@ -86,11 +87,11 @@ void DefaultTlsCertificateSelector::populateServerNamesMap(const Ssl::TlsContext
     if (absl::StartsWith(sn, "*.")) {
       sn_pattern = sn.substr(1);
     }
-    // Multiple certs with different key type are allowed for one server name pattern.
+    // Multiple certs with different types of key, and with key_preference_ different sizes, are
+    // allowed for one server name pattern.
     std::vector<TlsContextRef>& contexts = server_names_map_[sn_pattern];
-    const std::pair<int, int> key_type = keyType(ctx);
     for (const Ssl::TlsContext& existing : contexts) {
-      if (keyType(existing) == key_type) {
+      if (sameKeyType(existing, ctx)) {
         // When there are duplicate names, prefer the earlier one.
         //
         // If all of the SANs in a certificate are unused due to duplicates, it could be useful
@@ -142,13 +143,11 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   const Ssl::CurveNIDVector client_ecdsa_capabilities =
       server_ctx_.getClientEcdsaCapabilities(ssl_client_hello);
   const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
-  const std::optional<Ssl::PkeyTypeVector> client_tls13_key_types =
-      key_preference_ ? server_ctx_.getClientTls13KeyTypes(ssl_client_hello) : std::nullopt;
+  const Ssl::PkeyTypeVector client_key_types =
+      key_preference_ ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
 
   auto [selected_ctx, ocsp_staple_action] = findTlsContextImpl(
-      sni, client_ecdsa_capabilities,
-      client_tls13_key_types.has_value() ? &client_tls13_key_types.value() : nullptr,
-      client_ocsp_capable, nullptr);
+      sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable, nullptr);
 
   auto stats = server_ctx_.stats();
   if (client_ocsp_capable) {
@@ -221,15 +220,14 @@ std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
 DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
                                               const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                                               bool client_ocsp_capable, bool* cert_matched_sni) {
-  return findTlsContextImpl(sni, client_ecdsa_capabilities, nullptr, client_ocsp_capable,
-                            cert_matched_sni);
+  return findTlsContextImpl(sni, client_ecdsa_capabilities, Ssl::PkeyTypeVector{EVP_PKEY_RSA},
+                            client_ocsp_capable, cert_matched_sni);
 }
 
 std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
 DefaultTlsCertificateSelector::findTlsContextImpl(
     absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
-    const Ssl::PkeyTypeVector* client_tls13_key_types, bool client_ocsp_capable,
-    bool* cert_matched_sni) {
+    const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable, bool* cert_matched_sni) {
   bool unused = false;
   if (cert_matched_sni == nullptr) {
     // Avoid need for nullptr checks when this is set.
@@ -255,12 +253,7 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
     if (!key_preference_) {
       return true;
     }
-    // A client that uses TLS 1.3 tells the keys it supports in its signature algorithms. Any
-    // other client is assumed to support RSA, but no newer key type.
-    if (client_tls13_key_types == nullptr) {
-      return ctx.pkey_type_ == EVP_PKEY_RSA;
-    }
-    return absl::c_linear_search(*client_tls13_key_types, ctx.pkey_type_);
+    return absl::c_linear_search(client_key_types, ctx.pkey_type_);
   };
 
   // selected_ctx represents the final selected certificate.

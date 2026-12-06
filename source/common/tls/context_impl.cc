@@ -711,24 +711,21 @@ ValidationResults ContextImpl::customVerifyCertChainForQuic(
 
 namespace Ssl {
 
-bool TlsContext::isCipherEnabled(uint16_t cipher_id, uint16_t client_version) const {
+const SSL_CIPHER* TlsContext::getEnabledCipher(uint16_t cipher_id, uint16_t client_version) const {
   const SSL_CIPHER* c = SSL_get_cipher_by_value(cipher_id);
   if (c == nullptr) {
-    return false;
+    return nullptr;
   }
   // Skip TLS 1.2 only ciphersuites unless the client supports it.
   if (SSL_CIPHER_get_min_version(c) > client_version) {
-    return false;
-  }
-  if (SSL_CIPHER_get_auth_nid(c) != NID_auth_ecdsa) {
-    return false;
+    return nullptr;
   }
   for (const SSL_CIPHER* our_c : SSL_CTX_get_ciphers(ssl_ctx_.get())) {
     if (SSL_CIPHER_get_id(our_c) == SSL_CIPHER_get_id(c)) {
-      return true;
+      return c;
     }
   }
-  return false;
+  return nullptr;
 }
 
 absl::Status

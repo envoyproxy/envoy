@@ -83,7 +83,9 @@ struct TlsContext {
 #endif
 
   std::string getCertChainFileName() const { return cert_chain_file_path_; };
-  bool isCipherEnabled(uint16_t cipher_id, uint16_t client_version) const;
+  // Returns the cipher suite `cipher_id` if it is enabled and can be used by a client with the
+  // maximum version `client_version`, or else nullptr.
+  const SSL_CIPHER* getEnabledCipher(uint16_t cipher_id, uint16_t client_version) const;
   Envoy::Ssl::PrivateKeyMethodProviderSharedPtr getPrivateKeyMethodProvider() {
     return private_key_method_provider_;
   }

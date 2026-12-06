@@ -147,7 +147,8 @@ Certificate selection
 ---------------------
 
 :ref:`DownstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` support multiple TLS
-certificates. These may be a mix of RSA and ECDSA certificates for multiple server name patterns.
+certificates. These may be a mix of certificates with different types and sizes of keys, such as RSA and ECDSA, for
+multiple server name patterns.
 
 Certificate config/loading rules:
 
@@ -187,7 +188,11 @@ Certificate selection rules:
   Certificates with the same key type and size are preferred in the order they are loaded.
 * The client supports an ECDSA key if it supports its curve. A client that uses TLS 1.3 supports an RSA key or a key of
   another type if it offers a TLS 1.3 signature algorithm for it, for example ``rsa_pss_rsae_sha256`` for RSA. A client
-  that does not use TLS 1.3 is assumed to support RSA, but no key type other than ECDSA and RSA.
+  that does not use TLS 1.3 supports an RSA key if it offers an RSA cipher suite that the listener enables, and for ECDHE
+  key exchange, also an RSA signature algorithm or no ``signature_algorithms`` extension. It supports no key type other
+  than ECDSA and RSA.
+* For QUIC, which has no access to the ClientHello yet, the client is assumed to support RSA and the curves that QUIC
+  supports, but no key type other than ECDSA and RSA.
 * The certificate that it falls back to might result in a failed handshake. For instance, a client only supports
   RSA certificates and the certificate only support ECDSA.
 * The final selected certificate must adhere to the OCSP policy. If no such certificate is found, the connection is refused.

@@ -34,7 +34,9 @@ public:
 
   // Finds the best matching context. The returned context will have the same lifetime as
   // ``ServerContextImpl``. This is also the QUIC entry point, which has no ClientHello to tell the
-  // signature algorithms of the client, so it is handled like a client that does not use TLS 1.3.
+  // signature algorithms of the client. As QUIC uses TLS 1.3, whose clients must support
+  // `rsa_pss_rsae_sha256` (RFC 8446 section 9.1), the client is assumed to support RSA, but no key
+  // type other than ECDSA and RSA.
   std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
   findTlsContext(absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                  bool client_ocsp_capable, bool* cert_matched_sni) override;
@@ -42,25 +44,24 @@ public:
 private:
   using TlsContextRef = std::reference_wrapper<const Ssl::TlsContext>;
 
-  // Like findTlsContext(), for a client that can also verify TLS 1.3 handshake signatures from the
-  // keys in `client_tls13_key_types`. It is null for a client that does not use TLS 1.3, which is
-  // assumed to support RSA but no key type other than RSA and ECDSA.
+  // Like findTlsContext(), for a client that supports the keys of the types in `client_key_types`
+  // other than ECDSA, which are only used with key_preference_.
   std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
   findTlsContextImpl(absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
-                     const Ssl::PkeyTypeVector* client_tls13_key_types, bool client_ocsp_capable,
+                     const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable,
                      bool* cert_matched_sni);
 
-  // Returns the place of the certificate's key in the order of preference, compared
-  // lexicographically, higher being preferred. With key_preference_, ECDSA with P-384 or P-521 is
+  // Returns the place of the certificate's key in the order of preference, as a class of keys and
+  // then a size, higher being preferred. With key_preference_, ECDSA with P-384 or P-521 is
   // preferred, then RSA with 4096-bit or larger keys, then the weaker ones: RSA with 3072-bit keys,
   // ECDSA with P-256, any other key type such as Ed25519, and smaller RSA keys. Larger keys are
   // preferred over smaller ones in the same position. Without key_preference_, ECDSA keys are
   // preferred over all others.
   std::pair<int, int> keyPreference(const Ssl::TlsContext& ctx) const;
 
-  // Returns the type of the certificate's key. At most one certificate of each type is used for
-  // each server name. With key_preference_, keys of different sizes are of different types.
-  std::pair<int, int> keyType(const Ssl::TlsContext& ctx) const;
+  // Returns whether the keys of `a` and `b` have the same type, and with key_preference_, the same
+  // size. At most one certificate with each type and size of key is used for each server name.
+  bool sameKeyType(const Ssl::TlsContext& a, const Ssl::TlsContext& b) const;
 
   // The certificates for each exact server name or wildcard domain name, in order of preference.
   // Both exact server names and wildcard domains are part of the same map, in which wildcard

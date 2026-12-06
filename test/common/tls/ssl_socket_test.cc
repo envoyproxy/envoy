@@ -48,6 +48,8 @@
 #include "test/common/tls/test_data/san_multiple_dns_1_cert_info.h"
 #include "test/common/tls/test_data/san_multiple_dns_cert_info.h"
 #include "test/common/tls/test_data/san_uri_cert_info.h"
+#include "test/common/tls/test_data/san_wildcard_dns_cert_info.h"
+#include "test/common/tls/test_data/san_wildcard_dns_rsa_4096_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_ecdsa_p256_cert_info.h"
 #include "test/common/tls/test_data/selfsigned_ecdsa_p384_cert_info.h"
@@ -2577,6 +2579,8 @@ struct KeyPreferenceTestCase {
   std::string description;
   std::string tls_params;
   std::string expected_cert_hash;
+  // Appended to the server config.
+  std::string server_tls_params{};
 };
 
 // Certificates for server1.example.com, with the smaller keys of each type first, so that the
@@ -2635,7 +2639,7 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
       // RSA 4096 is preferred over P-256, which is weaker.
       {"TLS 1.3 P-256", std::string(kTls13WithP256), TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
       {"TLS 1.3 RSA", std::string(kTls13WithRsaOnly), TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
-      // TLS 1.3 handshake signatures require RSA-PSS for RSA keys.
+      // TLS 1.3 does not use PKCS#1 v1.5 for handshake signatures with RSA keys.
       {"TLS 1.3 P-256 and RSA PKCS#1", R"EOF(
     tls_minimum_protocol_version: TLSv1_3
     tls_maximum_protocol_version: TLSv1_3
@@ -2643,8 +2647,8 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
     - ecdsa_secp256r1_sha256
     - rsa_pkcs1_sha256)EOF",
        TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
-      // TLS 1.2 clients tell the curves they support in supported_groups, and are assumed to
-      // support RSA.
+      // TLS 1.2 clients tell the curves they support in supported_groups, and that they support RSA
+      // by offering an RSA cipher suite.
       {"TLS 1.2 P-256 and P-384", R"EOF(
     tls_minimum_protocol_version: TLSv1_2
     tls_maximum_protocol_version: TLSv1_2
@@ -2664,15 +2668,98 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
     ecdh_curves:
     - P-256)EOF",
        TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH},
+      {"TLS 1.2 P-256 without RSA cipher suites", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // With ECDHE key exchange, an RSA key also requires an RSA signature algorithm.
+      {"TLS 1.2 P-256 without RSA signature algorithms", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - ECDHE-RSA-AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256)EOF",
+       TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // RSA key exchange does not.
+      {"TLS 1.2 RSA key exchange without RSA signature algorithms",
+       R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-ECDSA-AES128-GCM-SHA256
+    - AES128-GCM-SHA256
+    ecdh_curves:
+    - P-256
+    signature_algorithms:
+    - ecdsa_secp256r1_sha256)EOF",
+       TEST_SAN_DNS_RSA_4096_1_CERT_256_HASH, R"EOF(
+    tls_params:
+      cipher_suites:
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+      - AES128-GCM-SHA256
+)EOF"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.description);
+    TestUtilOptions test_options(
+        keyPreferenceClientCtxYaml("server1.example.com", test_case.tls_params,
+                                   test_case.expected_cert_hash),
+        absl::StrCat(kServer1EcdsaAndRsaCerts, test_case.server_tls_params), true, version_);
+    testUtil(test_options);
+  }
+}
+
+// A wildcard server name can also have a certificate for each key type and size.
+TEST_P(SslSocketTest, MultiCertPreferStrongerKeysForWildcard) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_wildcard_dns_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_wildcard_dns_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_wildcard_dns_rsa_4096_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_rsa_4096_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
+)EOF";
+  const std::vector<KeyPreferenceTestCase> test_cases = {
+      // A certificate for the exact name is selected over the ones for the wildcard name, though
+      // their keys are stronger.
+      {"exact name", std::string(kTls13WithP256), TEST_SAN_DNS_ECDSA_1_CERT_256_HASH},
+      // The client does not support the certificate for the exact name.
+      {"wildcard", std::string(kTls13WithRsaOnly), TEST_SAN_WILDCARD_DNS_RSA_4096_CERT_256_HASH},
   };
   for (const auto& test_case : test_cases) {
     SCOPED_TRACE(test_case.description);
     TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com",
                                                             test_case.tls_params,
                                                             test_case.expected_cert_hash),
-                                 std::string(kServer1EcdsaAndRsaCerts), true, version_);
+                                 server_ctx_yaml, true, version_);
     testUtil(test_options);
   }
+
+  // Without the key preference, only the first RSA certificate is used for the wildcard name.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  TestUtilOptions test_options(keyPreferenceClientCtxYaml("www.example.com",
+                                                          std::string(kTls13WithRsaOnly),
+                                                          TEST_SAN_WILDCARD_DNS_CERT_256_HASH),
+                               server_ctx_yaml, true, version_);
+  testUtil(test_options);
 }
 
 // Without SNI, a client gets the certificate with the most preferred key that it supports, of all
@@ -2727,6 +2814,9 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeysWithoutSni) {
 // A certificate with a key type other than ECDSA and RSA, here Ed25519, is only selected for a TLS
 // 1.3 client that offers a signature algorithm for it, and is preferred over RSA 2048.
 TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
+  if (FIPS_mode()) {
+    GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
+  }
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_certificates:
@@ -2762,6 +2852,34 @@ TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
                                                             test_case.tls_params,
                                                             test_case.expected_cert_hash),
                                  server_ctx_yaml, true, version_);
+    testUtil(test_options);
+  }
+}
+
+// With envoy.reloadable_features.tls_certificate_key_preference disabled, of the certificates with
+// keys other than ECDSA for a server name, the first one loaded is selected.
+TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabledOtherKeyTypes) {
+  if (FIPS_mode()) {
+    GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
+  }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
+  const std::string tls_params = R"EOF(
+    tls_minimum_protocol_version: TLSv1_3
+    tls_maximum_protocol_version: TLSv1_3
+    signature_algorithms:
+    - ed25519
+    - rsa_pss_rsae_sha256)EOF";
+  const std::vector<std::pair<std::vector<std::string>, std::string>> test_cases = {
+      {{"san_dns_ed25519_1", "san_dns_rsa_1"}, TEST_SAN_DNS_ED25519_1_CERT_256_HASH},
+      {{"san_dns_rsa_1", "san_dns_ed25519_1"}, TEST_SAN_DNS_RSA_1_CERT_256_HASH},
+  };
+  for (const auto& [certs, expected_cert_hash] : test_cases) {
+    SCOPED_TRACE(certs[0]);
+    TestUtilOptions test_options(
+        keyPreferenceClientCtxYaml("server1.example.com", tls_params, expected_cert_hash),
+        keyPreferenceServerCtxYaml(certs), true, version_);
     testUtil(test_options);
   }
 }
@@ -10399,6 +10517,43 @@ TEST_P(SslSocketTest, TestConnectionFailsOnMultipleCertificatesNonePassOcspPolic
 
   TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, false, version_);
   testUtil(test_options.setExpectedServerStats("ssl.ocsp_staple_failed").enableOcspStapling());
+}
+
+// Of the certificates that the client supports, the most preferred one that adheres to the OCSP
+// policy is selected. The two certificates have the same key, so the first loaded is preferred, but
+// its OCSP response has no nextUpdate and so counts as expired; with must-staple it is skipped and
+// the second, which has a valid response, is selected and stapled.
+TEST_P(SslSocketTest, MultiCertSkipsCertFailingOcspPolicy) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/revoked_ocsp_resp.der"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_key.pem"
+      ocsp_staple:
+        filename: "{{ test_rundir }}/test/common/tls/ocsp/test_data/good_ocsp_resp.der"
+  ocsp_staple_policy: must_staple
+  )EOF";
+  const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_params:
+      cipher_suites:
+      - ECDHE-RSA-AES128-GCM-SHA256
+)EOF";
+  const std::string expected_response = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/ocsp/test_data/"
+                                  "good_ocsp_resp.der"));
+  TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
+  testUtil(test_options.enableOcspStapling()
+               .setExpectedServerStats("ssl.ocsp_staple_responses")
+               .setExpectedOcspResponse(expected_response));
 }
 
 TEST_P(SslSocketTest, Sni) {

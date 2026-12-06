@@ -215,6 +215,13 @@ cfg = san_dns_server1_cert.cfg
 issuer = ca
 info_header = san_dns_ed25519_1_cert_info.h
 
+# A certificate for *.example.com with another key size than san_wildcard_dns.
+[cert san_wildcard_dns_rsa_4096]
+key = selfsigned_rsa_4096_key.pem
+cfg = san_wildcard_dns_cert.cfg
+issuer = ca
+info_header = san_wildcard_dns_rsa_4096_cert_info.h
+
 [cert san_uri]
 key = san_uri_key.pem
 cfg = san_uri_cert.cfg
