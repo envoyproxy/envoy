@@ -32,6 +32,7 @@ envoy_extension_cc_test(
             "test": "linux_x64_small",
         },
     },
+    shard_count = 4,
     deps = [
         "//envoy/http:codes_interface",
         "//source/common/buffer:buffer_lib",
