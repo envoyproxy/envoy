@@ -18,20 +18,24 @@
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/ja3_fingerprint.h"
+#include "source/common/tls/ja4_fingerprint.h"
 #include "source/common/tls/utility.h"
-#include "source/extensions/filters/listener/tls_inspector/ja4_fingerprint.h"
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "openssl/md5.h"
 #include "openssl/ssl.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace ListenerFilters {
 namespace TlsInspector {
+
+using TransportSockets::Tls::JA3Fingerprinter;
+using TransportSockets::Tls::JA4Fingerprinter;
+
 namespace {
 
 uint64_t computeClientHelloSize(const BIO* bio, uint64_t prior_bytes_read,
@@ -281,118 +285,12 @@ ParseState Filter::parseClientHello(const void* data, size_t len,
   return state;
 }
 
-void writeCipherSuites(const SSL_CLIENT_HELLO* ssl_client_hello, std::string& fingerprint) {
-  CBS cipher_suites;
-  CBS_init(&cipher_suites, ssl_client_hello->cipher_suites, ssl_client_hello->cipher_suites_len);
-
-  bool write_cipher = true;
-  bool first = true;
-  while (write_cipher && CBS_len(&cipher_suites) > 0) {
-    uint16_t id;
-    write_cipher = CBS_get_u16(&cipher_suites, &id);
-    if (write_cipher && JA4Fingerprinter::isNotGrease(id)) {
-      if (!first) {
-        absl::StrAppend(&fingerprint, "-");
-      }
-      absl::StrAppendFormat(&fingerprint, "%d", id);
-      first = false;
-    }
-  }
-}
-
-void writeExtensions(const SSL_CLIENT_HELLO* ssl_client_hello, std::string& fingerprint) {
-  CBS extensions;
-  CBS_init(&extensions, ssl_client_hello->extensions, ssl_client_hello->extensions_len);
-
-  bool write_extension = true;
-  bool first = true;
-  while (write_extension && CBS_len(&extensions) > 0) {
-    uint16_t id;
-    CBS extension;
-
-    write_extension =
-        (CBS_get_u16(&extensions, &id) && CBS_get_u16_length_prefixed(&extensions, &extension));
-    if (write_extension && JA4Fingerprinter::isNotGrease(id)) {
-      if (!first) {
-        absl::StrAppend(&fingerprint, "-");
-      }
-      absl::StrAppendFormat(&fingerprint, "%d", id);
-      first = false;
-    }
-  }
-}
-
-void writeEllipticCurves(const SSL_CLIENT_HELLO* ssl_client_hello, std::string& fingerprint) {
-  const uint8_t* ec_data;
-  size_t ec_len;
-  if (SSL_early_callback_ctx_extension_get(ssl_client_hello, TLSEXT_TYPE_supported_groups, &ec_data,
-                                           &ec_len)) {
-    CBS ec;
-    CBS_init(&ec, ec_data, ec_len);
-
-    // skip list length
-    uint16_t id;
-    bool write_elliptic_curve = CBS_get_u16(&ec, &id);
-
-    bool first = true;
-    while (write_elliptic_curve && CBS_len(&ec) > 0) {
-      write_elliptic_curve = CBS_get_u16(&ec, &id);
-      if (write_elliptic_curve) {
-        if (!first) {
-          absl::StrAppend(&fingerprint, "-");
-        }
-        absl::StrAppendFormat(&fingerprint, "%d", id);
-        first = false;
-      }
-    }
-  }
-}
-
-void writeEllipticCurvePointFormats(const SSL_CLIENT_HELLO* ssl_client_hello,
-                                    std::string& fingerprint) {
-  const uint8_t* ecpf_data;
-  size_t ecpf_len;
-  if (SSL_early_callback_ctx_extension_get(ssl_client_hello, TLSEXT_TYPE_ec_point_formats,
-                                           &ecpf_data, &ecpf_len)) {
-    CBS ecpf;
-    CBS_init(&ecpf, ecpf_data, ecpf_len);
-
-    // skip list length
-    uint8_t id;
-    bool write_point_format = CBS_get_u8(&ecpf, &id);
-
-    bool first = true;
-    while (write_point_format && CBS_len(&ecpf) > 0) {
-      write_point_format = CBS_get_u8(&ecpf, &id);
-      if (write_point_format) {
-        if (!first) {
-          absl::StrAppend(&fingerprint, "-");
-        }
-        absl::StrAppendFormat(&fingerprint, "%d", id);
-        first = false;
-      }
-    }
-  }
-}
-
 void Filter::createJA3Hash(const SSL_CLIENT_HELLO* ssl_client_hello) {
   if (config_->enableJA3Fingerprinting()) {
-    std::string fingerprint;
-    const uint16_t client_version = ssl_client_hello->version;
-    absl::StrAppendFormat(&fingerprint, "%d,", client_version);
-    writeCipherSuites(ssl_client_hello, fingerprint);
-    absl::StrAppend(&fingerprint, ",");
-    writeExtensions(ssl_client_hello, fingerprint);
-    absl::StrAppend(&fingerprint, ",");
-    writeEllipticCurves(ssl_client_hello, fingerprint);
-    absl::StrAppend(&fingerprint, ",");
-    writeEllipticCurvePointFormats(ssl_client_hello, fingerprint);
-
+    const std::string fingerprint = JA3Fingerprinter::create(ssl_client_hello);
     ENVOY_LOG(trace, "tls:createJA3Hash(), fingerprint: {}", fingerprint);
 
-    uint8_t buf[MD5_DIGEST_LENGTH];
-    MD5(reinterpret_cast<const uint8_t*>(fingerprint.data()), fingerprint.size(), buf);
-    std::string md5 = Envoy::Hex::encode(absl::Span<const uint8_t>(buf, MD5_DIGEST_LENGTH));
+    std::string md5 = JA3Fingerprinter::hash(fingerprint);
     ENVOY_LOG(trace, "tls:createJA3Hash(), hash: {}", md5);
 
     cb_->socket().setJA3Hash(md5);
