@@ -43,6 +43,28 @@ TCP connections when memory usage reaches 95% (configured via
             threshold:
               value: 0.95
 
+Runtime threshold overrides
+---------------------------
+
+Threshold triggers on actions and load shed points can use a :ref:`runtime key
+<envoy_v3_api_field_config.overload.v3.ThresholdTrigger.runtime_key>`. For example:
+
+.. code-block:: yaml
+
+   threshold:
+     value: 0.95
+     runtime_key: overload.heap.admission_threshold
+
+Set ``overload.heap.admission_threshold`` in a :ref:`runtime layer <config_runtime_layering>`
+such as :ref:`RTDS <config_runtime_rtds>`. The key must resolve to a finite double in
+[0, 1], including ``0`` and ``1``. A missing or invalid runtime value uses the configured
+threshold. Set ``value`` explicitly when using a runtime key. Its default of ``0``
+saturates at any nonnegative pressure. Triggers that should move together can reference
+the same key.
+
+Periodic triggers apply changes on the next successful resource update. Load shed points
+using synchronous feedback apply changes when evaluating the current resource pressure.
+
 Resource monitors
 -----------------
 
