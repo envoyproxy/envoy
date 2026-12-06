@@ -173,7 +173,8 @@ adaptive_concurrency.enabled
     specified for ``enabled`` in the filter configuration.
 
 adaptive_concurrency.gradient_controller.min_rtt_calc_interval_ms
-    Overrides the interval in which the ideal round-trip time (minRTT) will be recalculated.
+    Overrides the interval in which the ideal round-trip time (minRTT) will be recalculated. A value
+    of ``0`` is ignored and the configured interval is used.
 
 adaptive_concurrency.gradient_controller.min_rtt_aggregate_request_count
     Overrides the number of requests sampled for calculation of the minRTT.
