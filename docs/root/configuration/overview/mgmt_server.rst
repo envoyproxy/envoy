@@ -34,6 +34,8 @@ Management Server has a statistics tree rooted at *control_plane.* with the foll
 
    connected_state, Gauge, A boolean (1 for connected and 0 for disconnected) that indicates the current connection state with management server
    rate_limit_enforced, Counter, Total number of times rate limit was enforced for management server requests
+   resource_reuse_hit, Counter, Total resources whose previous decode was reused because their bytes were unchanged (only with :ref:`reuse_unchanged_resources <envoy_v3_api_field_config.core.v3.ApiConfigSource.reuse_unchanged_resources>`)
+   resource_reuse_miss, Counter, Total resources decoded and kept for reuse (only with :ref:`reuse_unchanged_resources <envoy_v3_api_field_config.core.v3.ApiConfigSource.reuse_unchanged_resources>`)
    pending_requests, Gauge, Total number of pending requests when the rate limit was enforced
    identifier, TextReadout, The identifier of the control plane instance that sent the last discovery response
 

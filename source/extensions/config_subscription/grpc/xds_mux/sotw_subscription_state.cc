@@ -12,10 +12,12 @@ SotwSubscriptionState::SotwSubscriptionState(
     std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
     OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
     XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
-    bool reuse_unchanged_resources)
+    const DecodedResourceCacheStats* decode_cache_stats)
     : BaseSubscriptionState(std::move(type_url), callbacks, dispatcher, xds_config_tracker,
                             xds_resources_delegate, target_xds_authority),
-      resource_decoder_(resource_decoder), reuse_unchanged_resources_(reuse_unchanged_resources) {}
+      resource_decoder_(resource_decoder),
+      reuse_unchanged_resources_(decode_cache_stats != nullptr), decode_cache_(decode_cache_stats) {
+}
 
 SotwSubscriptionState::~SotwSubscriptionState() = default;
 
@@ -71,7 +73,7 @@ void SotwSubscriptionState::handleGoodResponse(
       DecodedResourcePtr decoded_resource;
       if (reuse_unchanged_resources_) {
         decoded_resource = THROW_OR_RETURN_VALUE(
-            decode_cache_.decode(*resource_decoder_, any, message.version_info(), batch_arena),
+            decode_cache_.decode(resource_decoder_, any, message.version_info(), batch_arena),
             DecodedResourcePtr);
       } else {
         decoded_resource =

@@ -27,7 +27,7 @@ public:
                         XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef xds_resources_delegate,
                         const std::string& target_xds_authority,
-                        bool reuse_unchanged_resources = false);
+                        const DecodedResourceCacheStats* decode_cache_stats = nullptr);
   ~SotwSubscriptionState() override;
 
   // Update which resources we're interested in subscribing to.
@@ -57,7 +57,7 @@ private:
   OpaqueResourceDecoderSharedPtr resource_decoder_;
 
   // Reuses the decode of resources whose bytes did not change since the previous response; only
-  // used when reuse_unchanged_resources_ is set.
+  // used when reuse_unchanged_resources_ is set, which comes with the cache's stats.
   const bool reuse_unchanged_resources_;
   DecodedResourceCache decode_cache_;
 
@@ -77,8 +77,13 @@ private:
 
 class SotwSubscriptionStateFactory : public SubscriptionStateFactory<SotwSubscriptionState> {
 public:
-  SotwSubscriptionStateFactory(Event::Dispatcher& dispatcher, bool reuse_unchanged_resources)
-      : dispatcher_(dispatcher), reuse_unchanged_resources_(reuse_unchanged_resources) {}
+  SotwSubscriptionStateFactory(Event::Dispatcher& dispatcher, Stats::Scope& scope,
+                               bool reuse_unchanged_resources)
+      : dispatcher_(dispatcher),
+        decode_cache_stats_(reuse_unchanged_resources
+                                ? std::make_unique<DecodedResourceCacheStats>(
+                                      DecodedResourceCache::generateStats(scope))
+                                : nullptr) {}
   ~SotwSubscriptionStateFactory() override = default;
   std::unique_ptr<SotwSubscriptionState>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
@@ -88,12 +93,13 @@ public:
                         const std::string& target_xds_authority) override {
     return std::make_unique<SotwSubscriptionState>(
         type_url, callbacks, dispatcher_, resource_decoder, xds_config_tracker,
-        xds_resources_delegate, target_xds_authority, reuse_unchanged_resources_);
+        xds_resources_delegate, target_xds_authority, decode_cache_stats_.get());
   }
 
 private:
   Event::Dispatcher& dispatcher_;
-  const bool reuse_unchanged_resources_;
+  // Set only when unchanged resources are reused.
+  const std::unique_ptr<DecodedResourceCacheStats> decode_cache_stats_;
 };
 
 } // namespace XdsMux

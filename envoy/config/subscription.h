@@ -114,10 +114,10 @@ public:
   virtual const Protobuf::ArenaOptions& arenaOptions() const PURE;
 
   /**
-   * Whether decoding the same bytes always yields an equivalent message. A decoder that injects
-   * per-call state (for example a generated name) returns false so its decodes are never reused.
+   * Whether decoding the same bytes always yields an equivalent message, so a decode may be
+   * reused. A decoder that injects per-call state (for example a generated name) returns false.
    */
-  virtual bool isDeterministic() const { return true; }
+  virtual bool isDeterministic() const { return false; }
 };
 
 using OpaqueResourceDecoderSharedPtr = std::shared_ptr<OpaqueResourceDecoder>;

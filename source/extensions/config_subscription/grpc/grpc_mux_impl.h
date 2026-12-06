@@ -142,6 +142,10 @@ private:
 
     ~GrpcMuxWatchImpl() override {
       watches_.erase(iter_);
+      if (watches_.empty()) {
+        // A type without watches keeps no decodes.
+        parent_.apiStateFor(type_url_).decode_cache_.clear();
+      }
       if (!resources_.empty()) {
         parent_.queueDiscoveryRequest(type_url_);
         if (eds_resources_cache_.has_value()) {
@@ -280,8 +284,9 @@ private:
   // Per muxed API state.
   struct ApiState {
     ApiState(Event::Dispatcher& dispatcher,
-             std::function<void(const std::vector<std::string>&)> callback)
-        : ttl_(callback, dispatcher, dispatcher.timeSource()) {}
+             std::function<void(const std::vector<std::string>&)> callback,
+             const DecodedResourceCacheStats* decode_cache_stats)
+        : ttl_(callback, dispatcher, dispatcher.timeSource()), decode_cache_(decode_cache_stats) {}
 
     bool paused() const { return pauses_ > 0; }
 
@@ -335,6 +340,8 @@ private:
   const LocalInfo::LocalInfo& local_info_;
   const bool skip_subsequent_node_;
   const bool reuse_unchanged_resources_;
+  // Set only when reuse_unchanged_resources_ is.
+  const std::unique_ptr<DecodedResourceCacheStats> decode_cache_stats_;
   CustomConfigValidatorsPtr config_validators_;
   XdsConfigTrackerOptRef xds_config_tracker_;
   XdsResourcesDelegateOptRef xds_resources_delegate_;

@@ -71,6 +71,10 @@ GrpcMuxImpl::GrpcMuxImpl(GrpcMuxContext& grpc_mux_context)
       local_info_(grpc_mux_context.local_info_),
       skip_subsequent_node_(grpc_mux_context.skip_subsequent_node_),
       reuse_unchanged_resources_(grpc_mux_context.reuse_unchanged_resources_),
+      decode_cache_stats_(reuse_unchanged_resources_
+                              ? std::make_unique<DecodedResourceCacheStats>(
+                                    DecodedResourceCache::generateStats(grpc_mux_context.scope_))
+                              : nullptr),
       config_validators_(std::move(grpc_mux_context.config_validators_)),
       xds_config_tracker_(grpc_mux_context.xds_config_tracker_),
       xds_resources_delegate_(grpc_mux_context.xds_resources_delegate_),
@@ -434,8 +438,8 @@ void GrpcMuxImpl::onDiscoveryResponse(
       DecodedResourcePtr decoded_resource;
       if (reuse_unchanged_resources_) {
         decoded_resource = THROW_OR_RETURN_VALUE(
-            api_state.decode_cache_.decode(resource_decoder, resource, message->version_info(),
-                                           batch_arena),
+            api_state.decode_cache_.decode(api_state.watches_.front()->resource_decoder_, resource,
+                                           message->version_info(), batch_arena),
             DecodedResourcePtr);
       } else {
         decoded_resource = THROW_OR_RETURN_VALUE(
@@ -657,9 +661,10 @@ GrpcMuxImpl::ApiState& GrpcMuxImpl::apiStateFor(absl::string_view type_url) {
   auto itr = api_state_.find(type_url);
   if (itr == api_state_.end()) {
     api_state_.emplace(
-        type_url, std::make_unique<ApiState>(dispatcher_, [this, type_url](const auto& expired) {
-          expiryCallback(type_url, expired);
-        }));
+        type_url, std::make_unique<ApiState>(
+                      dispatcher_,
+                      [this, type_url](const auto& expired) { expiryCallback(type_url, expired); },
+                      decode_cache_stats_.get()));
   }
 
   return *api_state_.find(type_url)->second;

@@ -120,12 +120,22 @@ message ApiConfigSource {
   repeated TypedExtensionConfig config_validators = 9;
 
   // For state-of-the-world gRPC APIs, keep each accepted resource's serialized bytes and decoded
-  // copy, and when a later response carries the same bytes for that resource, reuse the decoded
+  // copy, and when the next response of the same type carries the same bytes, reuse the decoded
   // copy instead of unpacking and validating the resource again. This lowers main thread time for
-  // control planes that re-send unchanged resources on every update, at the cost of the memory
-  // that holds the serialized bytes and decoded copy of every resource. Ignored for delta gRPC
-  // APIs. A reused resource is not validated again, so a runtime change that would now reject the
-  // same bytes (for example a deprecation override) takes effect when the resource changes.
+  // control planes that re-send unchanged resources on every update. It costs the memory that
+  // holds the serialized bytes and decoded copy of every resource, and one extra copy of each
+  // changed resource. Only the previous accepted response of a type counts, so a resource left out
+  // of a response (for example by an EDS or RDS response that carries a subset) is decoded again
+  // when it returns. A resource is unchanged only if its bytes are identical, so this helps only a
+  // control plane that serializes deterministically (for example, map fields in a fixed order).
+  // Listeners are never reused, and delta gRPC APIs ignore this field.
+  //
+  // A reused resource is not validated again: a runtime change that would now reject the same
+  // bytes (for example a deprecation override) takes effect when the resource changes, and a
+  // reused resource does not log deprecated-field warnings or count toward the deprecated feature
+  // and work-in-progress counters again. For an ADS config, the value is fixed at startup. The
+  // ``control_plane.resource_reuse_hit`` and ``control_plane.resource_reuse_miss`` counters show
+  // how many decodes were reused.
   bool reuse_unchanged_resources = 10;
 }
 

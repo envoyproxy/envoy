@@ -98,7 +98,10 @@ envoy_cc_library(
     deps = [
         ":decoded_resource_lib",
         "//envoy/config:subscription_interface",
+        "//envoy/stats:stats_interface",
+        "//envoy/stats:stats_macros",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
     ],

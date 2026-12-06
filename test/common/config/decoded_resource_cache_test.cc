@@ -3,6 +3,7 @@
 
 #include "source/common/config/decoded_resource_cache.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/config/mocks.h"
 #include "test/test_common/utility.h"
 
@@ -27,8 +28,14 @@ Protobuf::Any clusterAny(const std::string& name, uint32_t connect_timeout_s) {
 
 class DecodedResourceCacheTest : public testing::Test {
 protected:
-  DecodedResourceCacheTest() {
-    ON_CALL(decoder_, decodeResource(_, _))
+  using MockDecoder = testing::NiceMock<MockOpaqueResourceDecoder>;
+
+  DecodedResourceCacheTest() : decoder_(makeDecoder()) {}
+
+  // A decoder that unpacks a Cluster and counts its decodes.
+  std::shared_ptr<MockDecoder> makeDecoder() {
+    auto decoder = std::make_shared<MockDecoder>();
+    ON_CALL(*decoder, decodeResource(_, _))
         .WillByDefault(Invoke([this](const Protobuf::Any& any, Protobuf::Arena& arena)
                                   -> Protobuf::Arena::UniquePtr<Protobuf::Message> {
           ++decodes_;
@@ -36,19 +43,24 @@ protected:
           EXPECT_TRUE(any.UnpackTo(cluster.get()));
           return cluster;
         }));
-    ON_CALL(decoder_, resourceName(_)).WillByDefault(Invoke([](const Protobuf::Message& m) {
+    ON_CALL(*decoder, resourceName(_)).WillByDefault(Invoke([](const Protobuf::Message& m) {
       return dynamic_cast<const envoy::config::cluster::v3::Cluster&>(m).name();
     }));
+    return decoder;
   }
 
   DecodedResourcePtr decode(const Protobuf::Any& any, const std::string& version) {
     return std::move(cache_.decode(decoder_, any, version, arena_).value());
   }
 
-  testing::NiceMock<MockOpaqueResourceDecoder> decoder_;
-  Protobuf::Arena arena_;
-  DecodedResourceCache cache_;
+  uint64_t hits() { return store_.counter("control_plane.resource_reuse_hit").value(); }
+
+  Stats::TestUtil::TestStore store_;
+  const DecodedResourceCacheStats stats_{DecodedResourceCache::generateStats(*store_.rootScope())};
   int decodes_{};
+  std::shared_ptr<MockDecoder> decoder_;
+  Protobuf::Arena arena_;
+  DecodedResourceCache cache_{&stats_};
 };
 
 TEST_F(DecodedResourceCacheTest, UnchangedBytesAreNotDecodedAgain) {
@@ -59,7 +71,7 @@ TEST_F(DecodedResourceCacheTest, UnchangedBytesAreNotDecodedAgain) {
   DecodedResourcePtr again = decode(clusterAny("a", 1), "v2");
   cache_.endUpdate();
   EXPECT_EQ(1, decodes_);
-  EXPECT_EQ(1, cache_.hits());
+  EXPECT_EQ(1, hits());
   EXPECT_EQ("a", again->name());
   // The update's version, not the version the bytes were first decoded in.
   EXPECT_EQ("v2", again->version());
@@ -69,13 +81,13 @@ TEST_F(DecodedResourceCacheTest, UnchangedBytesAreNotDecodedAgain) {
 }
 
 TEST_F(DecodedResourceCacheTest, NonDeterministicDecoderIsNeverReused) {
-  ON_CALL(decoder_, isDeterministic()).WillByDefault(Return(false));
+  ON_CALL(*decoder_, isDeterministic()).WillByDefault(Return(false));
   decode(clusterAny("a", 1), "v1");
   cache_.endUpdate();
   decode(clusterAny("a", 1), "v2");
   cache_.endUpdate();
   EXPECT_EQ(2, decodes_);
-  EXPECT_EQ(0, cache_.hits());
+  EXPECT_EQ(0, hits());
 }
 
 TEST_F(DecodedResourceCacheTest, ChangedBytesAreDecoded) {
@@ -128,7 +140,7 @@ TEST_F(DecodedResourceCacheTest, WrappedResourceReportsTheCurrentUpdateVersion) 
   EXPECT_EQ("v1", decode(any, "v1")->version());
   cache_.endUpdate();
   DecodedResourcePtr again = decode(any, "v2");
-  EXPECT_EQ(1, cache_.hits());
+  EXPECT_EQ(1, hits());
   EXPECT_EQ("v2", again->version());
 }
 
@@ -143,6 +155,61 @@ TEST_F(DecodedResourceCacheTest, ReusedResourceOutlivesTheArenaItWasDecodedOn) {
   EXPECT_EQ(7, dynamic_cast<const envoy::config::cluster::v3::Cluster&>(reused->resource())
                    .connect_timeout()
                    .seconds());
+}
+
+TEST_F(DecodedResourceCacheTest, MissesAndHitsAreCounted) {
+  decode(clusterAny("a", 1), "v1");
+  decode(clusterAny("b", 1), "v1");
+  cache_.endUpdate();
+  decode(clusterAny("a", 1), "v2");
+  decode(clusterAny("b", 2), "v2");
+  cache_.endUpdate();
+  EXPECT_EQ(1, hits());
+  EXPECT_EQ(3, store_.counter("control_plane.resource_reuse_miss").value());
+}
+
+// Decoders may validate differently, so a decode by another decoder is not reused.
+TEST_F(DecodedResourceCacheTest, AnotherDecoderDecodesAgain) {
+  decode(clusterAny("a", 1), "v1");
+  cache_.endUpdate();
+  decoder_ = makeDecoder();
+  decode(clusterAny("a", 1), "v2");
+  EXPECT_EQ(2, decodes_);
+  EXPECT_EQ(0, hits());
+}
+
+TEST_F(DecodedResourceCacheTest, ClearForgetsEveryDecode) {
+  decode(clusterAny("a", 1), "v1");
+  cache_.endUpdate();
+  cache_.clear();
+  decode(clusterAny("a", 1), "v2");
+  EXPECT_EQ(2, decodes_);
+}
+
+// Type URL "T" with value "\0V" and type URL "T\0" with value "V" are different resources.
+TEST_F(DecodedResourceCacheTest, KeyKeepsTypeUrlAndValueApart) {
+  ON_CALL(*decoder_, decodeResource(_, _))
+      .WillByDefault(
+          Invoke([this](const Protobuf::Any& any,
+                        Protobuf::Arena& arena) -> Protobuf::Arena::UniquePtr<Protobuf::Message> {
+            ++decodes_;
+            auto cluster = Protobuf::Arena::MakeUnique<envoy::config::cluster::v3::Cluster>(&arena);
+            cluster->set_name(any.type_url());
+            return cluster;
+          }));
+  const std::string nul(1, '\0');
+  Protobuf::Any first;
+  first.set_type_url("T");
+  first.set_value(nul + "V");
+  Protobuf::Any second;
+  second.set_type_url("T" + nul);
+  second.set_value("V");
+
+  decode(first, "v1");
+  cache_.endUpdate();
+  EXPECT_EQ("T" + nul, decode(second, "v2")->name());
+  EXPECT_EQ(2, decodes_);
+  EXPECT_EQ(0, hits());
 }
 
 } // namespace

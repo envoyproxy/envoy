@@ -42,7 +42,7 @@ namespace Upstream {
 
 class EdsSpeedTest {
 public:
-  EdsSpeedTest(State& state, bool use_unified_mux)
+  EdsSpeedTest(State& state, bool use_unified_mux, bool reuse_unchanged_resources = false)
       : state_(state), use_unified_mux_(use_unified_mux),
         type_url_("type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment"),
         subscription_stats_(Config::Utility::generateStats(scope_)),
@@ -67,7 +67,9 @@ public:
         /*backoff_strategy_=*/std::move(backoff_strategy),
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/nullptr,
-        /*skip_subsequent_node_=*/true};
+        /*skip_subsequent_node_=*/true,
+        /*load_stats_reporter_factory_=*/nullptr,
+        /*reuse_unchanged_resources_=*/reuse_unchanged_resources};
     if (use_unified_mux_) {
       grpc_mux_ = std::make_shared<Config::XdsMux::GrpcMuxSotw>(grpc_mux_context);
     } else {
@@ -116,7 +118,7 @@ public:
   // they are loaded as expected.
   void priorityAndLocalityWeightedHelper(bool ignore_unknown_dynamic_fields, size_t num_hosts,
                                          bool healthy, absl::string_view metadata_version = "",
-                                         bool distinct_metadata = false) {
+                                         bool distinct_metadata = false, bool timed = true) {
     state_.PauseTiming();
 
     // Every endpoint gets the same metadata, as the endpoints of one workload do, and with
@@ -176,8 +178,12 @@ public:
     response->set_type_url(type_url_);
     response->set_version_info(fmt::format("version-{}", version_++));
     auto* resource = response->mutable_resources()->Add();
-    std::ignore = resource->PackFrom(cluster_load_assignment);
-    state_.ResumeTiming();
+    // Deterministic, so the same assignment always has the same bytes despite its metadata maps.
+    resource->set_type_url(type_url_);
+    resource->set_value(MessageUtil::serializeDeterministically(cluster_load_assignment));
+    if (timed) {
+      state_.ResumeTiming();
+    }
     if (use_unified_mux_) {
       dynamic_cast<Config::XdsMux::GrpcMuxSotw&>(*grpc_mux_)
           .grpcStreamForTest()
@@ -189,7 +195,12 @@ public:
     }
     ASSERT(cluster_->prioritySet().hostSetsPerPriority()[1]->hostsPerLocality().get()[0].size() ==
            num_hosts);
+    if (!timed) {
+      state_.ResumeTiming();
+    }
   }
+
+  uint64_t reuseHits() { return stats_.counter("control_plane.resource_reuse_hit").value(); }
 
   NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
   Stats::TestUtil::TestStore& stats_ = server_context_.store_;
@@ -288,6 +299,37 @@ static void metadataOnlyUpdate(State& state) {
 
 BENCHMARK(metadataOnlyUpdate)
     ->Ranges({{1, 100000}, {false, true}, {false, true}})
+    ->Unit(benchmark::kMillisecond);
+
+// The resend of an assignment, unchanged or with every endpoint's metadata changed, with or
+// without reuse_unchanged_resources.
+static void reuseUnchangedResources(State& state) {
+  Envoy::Thread::MutexBasicLockable lock;
+  Envoy::Logger::Context logging_state(spdlog::level::warn,
+                                       Envoy::Logger::Logger::DEFAULT_LOG_FORMAT, lock, false);
+
+  for (auto _ : state) { // NOLINT: Silences warning about dead store
+    state.PauseTiming();
+    auto speed_test =
+        std::make_unique<Envoy::Upstream::EdsSpeedTest>(state, state.range(1), state.range(2));
+    state.ResumeTiming();
+    uint32_t endpoints = skipExpensiveBenchmarks() ? 1 : state.range(0);
+
+    // Only the resend is timed.
+    speed_test->priorityAndLocalityWeightedHelper(false, endpoints, true, "v1.2.3", false,
+                                                  /*timed=*/false);
+    speed_test->priorityAndLocalityWeightedHelper(false, endpoints, true,
+                                                  state.range(3) ? "v1.2.4" : "v1.2.3");
+    state.PauseTiming();
+    state.counters["reuse_hits"] = speed_test->reuseHits();
+    speed_test.reset();
+    state.ResumeTiming();
+  }
+}
+
+// Endpoints, unified mux, reuse_unchanged_resources, every endpoint changed.
+BENCHMARK(reuseUnchangedResources)
+    ->ArgsProduct({{1, 100000}, {false, true}, {false, true}, {false, true}})
     ->Unit(benchmark::kMillisecond);
 
 static void healthOnlyUpdate(State& state) {

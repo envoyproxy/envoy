@@ -532,7 +532,8 @@ GrpcMuxDelta::GrpcMuxDelta(GrpcMuxContext& grpc_mux_context)
 
 GrpcMuxSotw::GrpcMuxSotw(GrpcMuxContext& grpc_mux_context)
     : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(
-                      grpc_mux_context.dispatcher_, grpc_mux_context.reuse_unchanged_resources_),
+                      grpc_mux_context.dispatcher_, grpc_mux_context.scope_,
+                      grpc_mux_context.reuse_unchanged_resources_),
                   grpc_mux_context) {}
 
 Config::GrpcMuxWatchPtr NullGrpcMuxImpl::addWatch(const std::string&,

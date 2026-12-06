@@ -977,6 +977,54 @@ TEST_P(XdsManagerImplTest, AdsReplacementDifferentAdsTypeRejection) {
             "Cannot replace an ADS config with a different api_type (expected: GRPC)");
 }
 
+// Validates that ADS replacement fails when reuse_unchanged_resources changes.
+TEST_P(XdsManagerImplTest, AdsReplacementDifferentReuseUnchangedResourcesRejection) {
+  NiceMock<MockGrpcMuxFactory> factory;
+  Registry::InjectFactory<MuxFactory> registry(factory);
+
+  initialize(R"EOF(
+    dynamic_resources:
+      ads_config:
+        api_type: GRPC
+        set_node_on_first_message_only: true
+        grpc_services:
+          envoy_grpc:
+            cluster_name: ads_cluster
+    static_resources:
+      clusters:
+      - name: ads_cluster
+        connect_timeout: 0.250s
+        type: static
+        lb_policy: round_robin
+        load_assignment:
+          cluster_name: ads_cluster
+          endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: 127.0.0.1
+                    port_value: 11001
+  )EOF");
+  EXPECT_OK(xds_manager_impl_.initializeAdsConnections(server_.bootstrap_));
+
+  envoy::config::core::v3::ApiConfigSource new_ads_config;
+  TestUtility::loadFromYaml(R"EOF(
+      api_type: GRPC
+      set_node_on_first_message_only: true
+      reuse_unchanged_resources: true
+      grpc_services:
+        envoy_grpc:
+          cluster_name: ads_cluster
+  )EOF",
+                            new_ads_config);
+  const auto res = xds_manager_impl_.setAdsConfigSource(new_ads_config);
+  EXPECT_THAT(res, StatusCodeIs(absl::StatusCode::kInternal));
+  EXPECT_EQ(res.message(),
+            "Cannot replace an ADS config with a different reuse_unchanged_resources (expected: "
+            "false)");
+}
+
 // Validates that ADS replacement fails when a wrong backoff strategy is used.
 TEST_P(XdsManagerImplTest, AdsReplacementInvalidBackoffRejection) {
   NiceMock<MockGrpcMuxFactory> factory;

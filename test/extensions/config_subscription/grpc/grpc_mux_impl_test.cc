@@ -97,7 +97,9 @@ public:
             random_),
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/std::unique_ptr<MockEdsResourcesCache>(eds_resources_cache_),
-        /*skip_subsequent_node_=*/true};
+        /*skip_subsequent_node_=*/true,
+        /*load_stats_reporter_factory_=*/nullptr,
+        /*reuse_unchanged_resources_=*/reuse_unchanged_resources_};
     grpc_mux_ = std::make_unique<GrpcMuxImpl>(grpc_mux_context);
   }
 
@@ -150,6 +152,7 @@ public:
   NiceMock<MockXdsResourcesDelegate> resources_delegate_;
   bool use_config_tracker_{false};
   bool use_resources_delegate_{false};
+  bool reuse_unchanged_resources_{false};
 };
 
 class GrpcMuxImplTest : public GrpcMuxImplTestBase {
@@ -430,6 +433,123 @@ TEST_P(GrpcMuxImplTest, TypeUrlMismatch) {
     grpc_mux_->grpcStreamForTest().onReceiveMessage(std::move(invalid_response));
   }
   expectSendMessage("foo", {}, "");
+}
+
+// Sends ClusterLoadAssignments named `names` (plus an Any of another type when `bad_resource` is
+// set, which rejects the response) to the legacy mux.
+void sendLoadAssignments(GrpcMuxImpl& mux, const std::vector<std::string>& names,
+                         const std::string& version, bool bad_resource = false) {
+  auto response = std::make_unique<envoy::service::discovery::v3::DiscoveryResponse>();
+  response->set_type_url(Config::TestTypeUrl::get().ClusterLoadAssignment);
+  response->set_version_info(version);
+  for (const auto& name : names) {
+    envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+    load_assignment.set_cluster_name(name);
+    std::ignore = response->add_resources()->PackFrom(load_assignment);
+  }
+  if (bad_resource) {
+    response->add_resources()->set_type_url("bar");
+  }
+  mux.grpcStreamForTest().onReceiveMessage(std::move(response));
+}
+
+class GrpcMuxImplReuseTest : public GrpcMuxImplTest {
+public:
+  void startWithReuse() {
+    reuse_unchanged_resources_ = true;
+    setup();
+    EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+    EXPECT_CALL(async_stream_, sendMessageRaw_(_, false)).Times(testing::AnyNumber());
+  }
+  uint64_t hits() { return stats_.counter("control_plane.resource_reuse_hit").value(); }
+  uint64_t misses() { return stats_.counter("control_plane.resource_reuse_miss").value(); }
+
+  OpaqueResourceDecoderSharedPtr load_assignment_decoder_{
+      std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+          envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name")};
+};
+
+INSTANTIATE_TEST_SUITE_P(GrpcMuxImpl, GrpcMuxImplReuseTest, ::testing::Bool());
+
+// A resend of unchanged bytes reuses the previous decode; changed bytes are decoded again.
+TEST_P(GrpcMuxImplReuseTest, ResendOfUnchangedResourcesIsNotDecodedAgain) {
+  startWithReuse();
+  auto sub = grpc_mux_->addWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {}, callbacks_,
+                                 load_assignment_decoder_, {});
+  grpc_mux_->start();
+
+  sendLoadAssignments(*grpc_mux_, {"x", "y"}, "1");
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(2, misses());
+  sendLoadAssignments(*grpc_mux_, {"x", "y"}, "2");
+  EXPECT_EQ(2, hits());
+  EXPECT_EQ(2, misses());
+  sendLoadAssignments(*grpc_mux_, {"x", "z"}, "3");
+  EXPECT_EQ(3, hits());
+  EXPECT_EQ(3, misses());
+}
+
+// A rejected response, whether it fails to decode or its watch rejects it, does not become the
+// reference, so a resource first seen in it is decoded again.
+TEST_P(GrpcMuxImplReuseTest, RejectedResponseKeepsThePreviousReference) {
+  startWithReuse();
+  auto sub = grpc_mux_->addWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {}, callbacks_,
+                                 load_assignment_decoder_, {});
+  grpc_mux_->start();
+
+  sendLoadAssignments(*grpc_mux_, {"x"}, "1");
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _)).Times(2);
+  // "y" decodes before the bad resource rejects the response.
+  sendLoadAssignments(*grpc_mux_, {"x", "y"}, "2", /*bad_resource=*/true);
+  EXPECT_EQ(2, misses());
+  // The watch rejects this one.
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, "3"))
+      .WillOnce(Return(absl::InvalidArgumentError("rejected")));
+  sendLoadAssignments(*grpc_mux_, {"x", "y"}, "3");
+  EXPECT_EQ(3, misses());
+
+  // Only "x" from the accepted response is reused.
+  sendLoadAssignments(*grpc_mux_, {"x", "y"}, "4");
+  EXPECT_EQ(3, hits());
+  EXPECT_EQ(4, misses());
+}
+
+// A type that loses its last watch keeps no decodes.
+TEST_P(GrpcMuxImplReuseTest, LastWatchRemovalForgetsDecodes) {
+  startWithReuse();
+  auto sub = grpc_mux_->addWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {}, callbacks_,
+                                 load_assignment_decoder_, {});
+  grpc_mux_->start();
+  sendLoadAssignments(*grpc_mux_, {"x"}, "1");
+  sub.reset();
+
+  sub = grpc_mux_->addWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {}, callbacks_,
+                            load_assignment_decoder_, {});
+  sendLoadAssignments(*grpc_mux_, {"x"}, "2");
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(2, misses());
+}
+
+// A decode by another decoder is not reused, since decoders may validate differently.
+TEST_P(GrpcMuxImplReuseTest, AnotherDecoderDecodesAgain) {
+  startWithReuse();
+  auto sub = grpc_mux_->addWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {}, callbacks_,
+                                 load_assignment_decoder_, {});
+  grpc_mux_->start();
+  sendLoadAssignments(*grpc_mux_, {"x"}, "1");
+
+  // The new front watch decodes with its own decoder.
+  OpaqueResourceDecoderSharedPtr other_decoder =
+      std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
+          envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name");
+  NiceMock<MockSubscriptionCallbacks> other_callbacks;
+  auto other_sub = grpc_mux_->addWatch(Config::TestTypeUrl::get().ClusterLoadAssignment, {},
+                                       other_callbacks, other_decoder, {});
+  sub.reset();
+  sendLoadAssignments(*grpc_mux_, {"x"}, "2");
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(2, misses());
 }
 
 TEST_P(GrpcMuxImplTest, RpcErrorMessageTruncated) {

@@ -472,9 +472,9 @@ TEST_P(CdsIntegrationTest, CdsClusterWithThreadAwareLbCycleUpDownUp) {
   cleanupUpstreamAndDownstream();
 }
 
-// With reuse_unchanged_resources set, re-sending a byte-identical resource set keeps the clusters
-// serving, and a later update that adds a cluster next to the unchanged one is applied. Delta
-// subscriptions ignore the field, so they take the same steps without reuse.
+// With reuse_unchanged_resources set, re-sending a byte-identical resource set reuses its decode
+// and keeps the clusters serving, and a later update that adds a cluster next to the unchanged one
+// is applied. Delta subscriptions ignore the field, so they take the same steps without reuse.
 TEST_P(CdsIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster) {
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
     bootstrap.mutable_dynamic_resources()
@@ -489,12 +489,19 @@ TEST_P(CdsIntegrationTest, ReuseUnchangedResourcesIdenticalResendThenAddCluster)
   const uint64_t added = test_server_->counter("cluster_manager.cluster_added")->value();
   const uint64_t modified = test_server_->counter("cluster_manager.cluster_modified")->value();
   const uint64_t updates = test_server_->counter("cluster_manager.cds.update_success")->value();
+  const bool sotw =
+      sotwOrDelta() == Grpc::SotwOrDelta::Sotw || sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw;
+  const std::string reuse_hits = "cluster_manager.cds.control_plane.resource_reuse_hit";
+  const uint64_t hits = sotw ? test_server_->counter(reuse_hits)->value() : 0;
 
   EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55", {}, {}, {}));
   sendClusterDiscoveryResponse({cluster1_}, {cluster1_}, {}, "56");
   test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(updates + 1));
   EXPECT_EQ(added, test_server_->counter("cluster_manager.cluster_added")->value());
   EXPECT_EQ(modified, test_server_->counter("cluster_manager.cluster_modified")->value());
+  if (sotw) {
+    EXPECT_EQ(hits + 1, test_server_->counter(reuse_hits)->value());
+  }
 
   testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
   cleanupUpstreamAndDownstream();
