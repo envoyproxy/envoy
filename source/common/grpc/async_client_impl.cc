@@ -1,6 +1,13 @@
 #include "source/common/grpc/async_client_impl.h"
 
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "envoy/config/core/v3/grpc_service.pb.h"
+#include "envoy/http/header_map.h"
 
 #include "source/common/buffer/zero_copy_input_stream_impl.h"
 #include "source/common/common/enum_to_int.h"
@@ -8,12 +15,19 @@
 #include "source/common/grpc/common.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/escaping.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Grpc {
 namespace {
+using BinHeaderCounts = absl::flat_hash_map<std::pair<std::string, std::string>, size_t>;
+
 std::string enhancedGrpcMessage(const std::string& original_message,
                                 const Http::AsyncClient::Stream* stream) {
   const auto& http_response_code_details = (stream && stream->streamInfo().responseCodeDetails())
@@ -25,19 +39,61 @@ std::string enhancedGrpcMessage(const std::string& original_message,
              : absl::StrCat(original_message, "{", http_response_code_details, "}");
 }
 
-void base64EscapeBinHeaders(Http::RequestHeaderMap& headers) {
-  absl::flat_hash_map<absl::string_view, std::string> bin_metadata;
-  headers.iterate([&bin_metadata](const Http::HeaderEntry& header) {
-    if (absl::EndsWith(header.key().getStringView(), "-bin")) {
-      bin_metadata.emplace(header.key().getStringView(),
-                           absl::Base64Escape(header.value().getStringView()));
+BinHeaderCounts collectBinHeaders(const Http::HeaderMap& headers) {
+  BinHeaderCounts counts;
+  headers.iterate([&counts](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    if (absl::EndsWith(key, "-bin")) {
+      ++counts[{std::string(key), std::string(header.value().getStringView())}];
     }
     return Http::HeaderMap::Iterate::Continue;
   });
+  return counts;
+}
+
+BinHeaderCounts diffBinHeaders(const Http::HeaderMap& headers, BinHeaderCounts before) {
+  BinHeaderCounts added;
+  headers.iterate([&before, &added](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    if (absl::EndsWith(key, "-bin")) {
+      std::pair<std::string, std::string> entry(key, header.value().getStringView());
+      auto it = before.find(entry);
+      if (it != before.end() && it->second > 0) {
+        --it->second;
+      } else {
+        ++added[std::move(entry)];
+      }
+    }
+    return Http::HeaderMap::Iterate::Continue;
+  });
+  return added;
+}
+
+void base64EscapeBinHeaders(Http::RequestHeaderMap& headers, BinHeaderCounts& tracer_bin_entries) {
+  std::vector<std::pair<Http::LowerCaseString, std::string>> bin_metadata;
+  headers.iterate([&bin_metadata, &tracer_bin_entries](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    if (absl::EndsWith(key, "-bin")) {
+      const absl::string_view value = header.value().getStringView();
+      bool is_tracer_injected = false;
+      if (!tracer_bin_entries.empty()) {
+        auto it = tracer_bin_entries.find({std::string(key), std::string(value)});
+        if (it != tracer_bin_entries.end() && it->second > 0) {
+          --it->second;
+          is_tracer_injected = true;
+        }
+      }
+      bin_metadata.emplace_back(Http::LowerCaseString(key), is_tracer_injected
+                                                                ? std::string(value)
+                                                                : absl::Base64Escape(value));
+    }
+    return Http::HeaderMap::Iterate::Continue;
+  });
+  for (const auto& [key, _] : bin_metadata) {
+    headers.remove(key);
+  }
   for (const auto& [key, value] : bin_metadata) {
-    Http::LowerCaseString key_string(key);
-    headers.remove(key_string);
-    headers.addCopy(key_string, value);
+    headers.addCopy(key, value);
   }
 }
 } // namespace
@@ -222,18 +278,35 @@ void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
   parent_.metadata_parser_->evaluateHeaders(headers_message_->headers(),
                                             options_.parent_context.stream_info);
 
+  const bool base64_bin_headers = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map");
+  std::optional<BinHeaderCounts> tracer_bin_entries;
+  std::optional<BinHeaderCounts> before_inject_bin_entries;
+  if (!base64_bin_headers) {
+    before_inject_bin_entries = collectBinHeaders(headers_message_->headers());
+  }
+
   Tracing::HttpTraceContext trace_context(headers_message_->headers());
   Tracing::UpstreamContext upstream_context(nullptr,                         // host_
                                             cluster_info_.get(),             // cluster_
                                             Tracing::ServiceType::EnvoyGrpc, // service_type_
                                             true                             // async_client_span_
   );
-  current_span_->injectContext(trace_context, upstream_context);
+  activeSpan().injectContext(trace_context, upstream_context);
+  if (before_inject_bin_entries.has_value()) {
+    tracer_bin_entries =
+        diffBinHeaders(headers_message_->headers(), std::move(*before_inject_bin_entries));
+  }
+
   if (callbacks_.has_value()) {
     callbacks_->onCreateInitialMetadata(headers_message_->headers());
   }
-  // base64 encode on "-bin" metadata.
-  base64EscapeBinHeaders(headers_message_->headers());
+  if (!base64_bin_headers) {
+    // Legacy behavior: Base64-encode raw "-bin" metadata from initial_metadata and
+    // onCreateInitialMetadata while preserving tracer-injected "-bin" headers (which are already
+    // Base64-encoded in Http::HeaderMap) without double-encoding them.
+    base64EscapeBinHeaders(headers_message_->headers(), *tracer_bin_entries);
+  }
   stream_->sendHeaders(headers_message_->headers(), false);
 }
 
@@ -515,13 +588,6 @@ void AsyncRequestImpl::detach() {
 }
 
 void AsyncRequestImpl::onCreateInitialMetadata(Http::RequestHeaderMap& metadata) {
-  Tracing::HttpTraceContext trace_context(metadata);
-  Tracing::UpstreamContext upstream_context(nullptr,                         // host_
-                                            cluster_info_.get(),             // cluster_
-                                            Tracing::ServiceType::EnvoyGrpc, // service_type_
-                                            true                             // async_client_span_
-  );
-  current_span_->injectContext(trace_context, upstream_context);
   callbacks_.onCreateInitialMetadata(metadata);
 }
 

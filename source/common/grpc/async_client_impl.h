@@ -109,6 +109,14 @@ public:
   }
 
 protected:
+  // Returns the active tracing span for injectContext() in initialize(). AsyncRequestImpl owns a
+  // separate current_span_ shadowing AsyncStreamImpl::current_span_, so this hook ensures unary
+  // requests inject their request span once in initialize() instead of duplicating injectContext()
+  // in onCreateInitialMetadata(). Note: notifyRemoteClose() and closeStream() intentionally
+  // continue using AsyncStreamImpl::current_span_ (a NullSpan for AsyncRequestImpl) because
+  // AsyncRequestImpl::onRemoteClose() and cancel() tag and finish its own current_span_ directly.
+  virtual Tracing::Span& activeSpan() { return *current_span_; }
+
   Upstream::ClusterInfoConstSharedPtr cluster_info_;
 
 private:
@@ -163,6 +171,8 @@ public:
 
 private:
   using AsyncStreamImpl::streamInfo;
+  // Overrides AsyncStreamImpl::activeSpan() to return AsyncRequestImpl's shadowing current_span_.
+  Tracing::Span& activeSpan() override { return *current_span_; }
   // Grpc::AsyncStreamCallbacks
   void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) override;
   void onReceiveInitialMetadata(Http::ResponseHeaderMapPtr&&) override;
