@@ -1,0 +1,100 @@
+name: Envoy/CI site
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolshed-run:
+        description: >-
+          The id of a run of the toolshed's Rust CI to take the site from, to try it out. It is
+          put in `ci-preview/` rather than `ci/`.
+        type: string
+        default: ""
+
+env:
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
+  # The site for the reports of postsubmit CI, which is released with the toolshed's bins.
+  CI_SITE_RELEASE: ""
+  CI_SITE_VERSION: 0.1.0
+  CI_SITE_SHA256: ""
+  TOOLSHED_RUN: ${{ inputs.toolshed-run }}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Served from the postsubmit artifact bucket, beside the reports it is of, which it reads
+    # from `../stats/`.
+    if: github.repository == 'envoyproxy/envoy'
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - name: Fetch the released site
+      if: env.TOOLSHED_RUN == ''
+      run: |
+        if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::The site is only deployed from main"
+            exit 1
+        fi
+        if [[ -z "$CI_SITE_RELEASE" || -z "$CI_SITE_SHA256" ]]; then
+            echo "::error::No release of the site is pinned"
+            exit 1
+        fi
+        mkdir -p site
+        curl -sSfL -o site.tar.gz \
+            "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/ci-site-${CI_SITE_VERSION}.tar.gz"
+        echo "${CI_SITE_SHA256}  site.tar.gz" | sha256sum -c
+        tar xzf site.tar.gz -C site
+        echo "DESTINATION=ci" >> "$GITHUB_ENV"
+    - name: Fetch the site from a run of the toolshed's CI
+      if: env.TOOLSHED_RUN != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: rust-artifacts-ci-site-*
+        merge-multiple: true
+        path: preview
+        repository: envoyproxy/toolshed
+        run-id: ${{ env.TOOLSHED_RUN }}
+        github-token: ${{ github.token }}
+    - name: Unpack the site from a run of the toolshed's CI
+      if: env.TOOLSHED_RUN != ''
+      run: |
+        mkdir -p site
+        tar xzf preview/ci-site-*.tar.gz -C site
+        echo "DESTINATION=ci-preview" >> "$GITHUB_ENV"
+    - run: |
+        if [[ ! -f site/ci/index.html ]]; then
+            echo "::error::The site has no index.html"
+            exit 1
+        fi
+        ls -l site/ci
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      run: |
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        URL="gs://${BUCKET}/${DESTINATION}"
+        # The files other than the page are named for what is in them, so the page is uploaded
+        # last, and not cached, so that it never refers to files which are not there yet.
+        gcloud storage rsync --delete-unmatched-destination-objects --exclude='^index\.html$' \
+            site/ci "${URL}"
+        for wasm in site/ci/*.wasm; do
+            gcloud storage objects update "${URL}/$(basename "$wasm")" --content-type=application/wasm
+        done
+        gcloud storage cp --cache-control=no-cache --content-type=text/html \
+            site/ci/index.html "${URL}/index.html"
+        PAGE="https://storage.googleapis.com/${BUCKET}/${DESTINATION}/index.html"
+        echo "Deployed to ${PAGE}" >> "$GITHUB_STEP_SUMMARY"
