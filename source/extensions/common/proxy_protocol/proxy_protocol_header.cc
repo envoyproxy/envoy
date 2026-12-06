@@ -53,12 +53,37 @@ uint32_t v2AddrStructLen(Network::Address::IpVersion ip_version) {
   PANIC_DUE_TO_CORRUPT_ENUM;
 }
 
+// Returns the IP version to use for the v2 header. If the addresses have different IP versions,
+// IPv6 is used and the IPv4 address is written as an IPv4-mapped IPv6 address.
+Network::Address::IpVersion v2IpVersion(const Network::Address::Ip& src,
+                                        const Network::Address::Ip& dst) {
+  if (src.version() == Network::Address::IpVersion::v6 ||
+      dst.version() == Network::Address::IpVersion::v6) {
+    return Network::Address::IpVersion::v6;
+  }
+  return Network::Address::IpVersion::v4;
+}
+
+// IPv4-mapped IPv6 prefix: 80 zero bits followed by 16 one bits.
+constexpr uint8_t V4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+
+// Adds the address in its 16 byte IPv6 form, mapping an IPv4 address into IPv6 if needed.
+void addAsIpv6(const Network::Address::Ip& address, Buffer::Instance& out) {
+  if (address.version() == Network::Address::IpVersion::v6) {
+    const absl::uint128 ipv6_address = address.ipv6()->address();
+    out.add(&ipv6_address, 16);
+    return;
+  }
+  const uint32_t ipv4_address = address.ipv4()->address();
+  out.add(V4MappedPrefix, sizeof(V4MappedPrefix));
+  out.add(&ipv4_address, 4);
+}
+
 // Writes a v2 header using the address bytes held by the Ip objects directly, so that addresses
-// which don't survive a string round trip (e.g. IPv6 with a scope id) are handled. The caller must
-// ensure that both addresses have the same IP version.
+// which don't survive a string round trip (e.g. IPv6 with a scope id) are handled.
 void generateV2HeaderFromIp(const Network::Address::Ip& src, const Network::Address::Ip& dst,
                             uint16_t extension_length, Buffer::Instance& out) {
-  const Network::Address::IpVersion ip_version = src.version();
+  const Network::Address::IpVersion ip_version = v2IpVersion(src, dst);
   const uint32_t addr_struct_len = v2AddrStructLen(ip_version);
   const uint32_t addr_length = addr_struct_len + static_cast<uint32_t>(extension_length);
   if (Runtime::runtimeFeatureEnabled(
@@ -112,10 +137,8 @@ void generateV2HeaderFromIp(const Network::Address::Ip& src, const Network::Addr
     break;
   }
   case Network::Address::IpVersion::v6: {
-    const absl::uint128 net_src_addr = src.ipv6()->address();
-    const absl::uint128 net_dst_addr = dst.ipv6()->address();
-    out.add(&net_src_addr, 16);
-    out.add(&net_dst_addr, 16);
+    addAsIpv6(src, out);
+    addAsIpv6(dst, out);
     break;
   }
   }
@@ -155,10 +178,6 @@ void generateV2Header(const std::string& src_addr, const std::string& dst_addr, 
 
 void generateV2Header(const Network::Address::Ip& source_address,
                       const Network::Address::Ip& dest_address, Buffer::Instance& out) {
-  if (source_address.version() != dest_address.version()) {
-    IS_ENVOY_BUG("Source and destination IP versions differ for the v2 PROXY protocol header");
-    return;
-  }
   generateV2HeaderFromIp(source_address, dest_address, 0, out);
 }
 
@@ -176,14 +195,10 @@ bool generateV2Header(const Network::ProxyProtocolData& proxy_proto_data, Buffer
 
   const auto& src = *proxy_proto_data.src_addr_->ip();
   const auto& dst = *proxy_proto_data.dst_addr_->ip();
-  if (src.version() != dst.version()) {
-    IS_ENVOY_BUG("Source and destination IP versions differ in proxy_proto_data_");
-    return false;
-  }
 
   // The wire `len` field covers the address struct (addresses + ports) plus the TLVs,
   // and must fit in uint16_t. Reserve room for the address struct when capping TLVs.
-  const uint32_t addr_struct_len = v2AddrStructLen(src.version());
+  const uint32_t addr_struct_len = v2AddrStructLen(v2IpVersion(src, dst));
   const bool remove_too_long_tlvs = Runtime::runtimeFeatureEnabled(
       "envoy.reloadable_features.proxy_protocol_remove_too_long_tlvs");
   const uint64_t max_extension_length =
