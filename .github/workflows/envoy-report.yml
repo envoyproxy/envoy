@@ -41,7 +41,9 @@ on:
         description: Repository to report on. Defaults to this one.
         type: string
       upload:
-        description: Upload the report data to GCS.
+        description: >-
+          Upload the report data to GCS, and the badges of a week or month. A week is not kept,
+          so only its badges are.
         type: boolean
         default: false
       slack:
@@ -167,7 +169,7 @@ jobs:
       && (github.event.schedule == '31 2 * * 0'
           || github.event.schedule == '1 3 1 * *'
           || github.event.schedule == '1 5 1 1 *'
-          || inputs.upload)
+          || (inputs.upload && inputs.period != 'week'))
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -224,6 +226,100 @@ jobs:
       run: |
         gcloud storage cp --content-type=application/json ci-report.json "${URL}"
         echo "Uploaded to \`${URL}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+  badges:
+    # The pass rate of each branch in the last week and the last month, as shields.io endpoint
+    # badges, eg
+    # https://img.shields.io/endpoint?url=https://storage.googleapis.com/<bucket>/stats/badge/main/week.json
+    # Each is from the report of the week or month which just ended, so they change when those
+    # do. Separate from the report so that only this job sees the key.
+    needs: postsubmit
+    if: >-
+      !cancelled()
+      && needs.postsubmit.result == 'success'
+      && (github.event.schedule == '1 2 * * 0'
+          || github.event.schedule == '1 3 1 * *'
+          || (inputs.upload && inputs.period != 'year'))
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: ci-report-${{ needs.postsubmit.outputs.frame }}
+    - name: Make the badges
+      env:
+        BRANCHES: ${{ inputs.branches || 'main,release/v*' }}
+        REPO: ${{ inputs.repo || github.repository }}
+      run: |
+        # As with the reports which are kept, only those of the default branches of this
+        # repository, and only of periods which have ended.
+        if [[ "$BRANCHES" != "main,release/v*" ]]; then
+            echo "::error::Only the default branches have badges (${BRANCHES})"
+            exit 1
+        fi
+        if [[ "$GITHUB_REPOSITORY" == "envoyproxy/envoy" && "$REPO" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::Only this repository has badges (${REPO})"
+            exit 1
+        fi
+        python3 - <<'EOF'
+        import json
+        import os
+        import pathlib
+
+        report = json.load(open("ci-report.json"))
+        period = report["period"]
+        if period not in ("week", "month") or report["complete"] is not True:
+            raise SystemExit(f"::error::Only weeks and months which have ended have badges ({period})")
+        # The scale the reports and the site use: all, from 90%, from 80%, and below.
+        def color(rate):
+            if rate >= 100:
+                return "brightgreen"
+            if rate >= 90:
+                return "yellow"
+            if rate >= 80:
+                return "orange"
+            return "red"
+        for branch, data in report["branches"].items():
+            ran = data["commits_with_ci"]
+            if not ran:
+                continue
+            rate = (ran - data["commits_not_green"]) * 100 / ran
+            path = pathlib.Path("badge", branch, f"{period}.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                "schemaVersion": 1,
+                "label": f"{branch} CI, last {period}",
+                "message": "100%" if rate == 100 else f"{rate:.1f}%",
+                "color": color(rate),
+            }))
+            print(f"{path}: {rate:.1f}% of {ran}")
+        EOF
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      run: |
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        # Short-lived in caches, as each is replaced in place.
+        gcloud storage cp --recursive \
+            --content-type=application/json \
+            --cache-control="public, max-age=300" \
+            badge "gs://${BUCKET}/${PREFIX}/"
+        {
+            echo "### Badges"
+            echo
+            find badge -name '*.json' | sort | while read -r path; do
+                url="https://storage.googleapis.com/${BUCKET}/${PREFIX}/${path}"
+                echo "- ![${path}](https://img.shields.io/endpoint?url=${url}) \`${url}\`"
+            done
+        } >> "${GITHUB_STEP_SUMMARY}"
 
   slack:
     # Separate from the report so that only this job sees the Slack token.
