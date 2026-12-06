@@ -1,4 +1,5 @@
 #include "source/common/singleton/manager_impl.h"
+#include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/extensions/access_loggers/stats/scope_provider_singleton.h"
 
@@ -193,8 +194,6 @@ TEST_F(ScopeProviderSingletonTest, SupportsGetSharedAndCopying) {
       .WillRepeatedly(ReturnRef(mock_store_.mockScope()));
   EXPECT_CALL(factory_context_, scope()).WillRepeatedly(ReturnRef(mock_store_.mockScope()));
   EXPECT_CALL(factory_context_, statsScope()).WillRepeatedly(ReturnRef(mock_store_.mockScope()));
-  EXPECT_CALL(factory_context_.server_context_, mainThreadDispatcher())
-      .WillRepeatedly(ReturnRef(factory_context_.server_context_.dispatcher_));
 
   EXPECT_CALL(mock_store_.mockScope(), createScope_(_, _))
       .WillOnce([&](const std::string& name, const std::string&) {
@@ -212,14 +211,93 @@ TEST_F(ScopeProviderSingletonTest, SupportsGetSharedAndCopying) {
   Stats::ScopeSharedPtr shared_copy = wrapped_scope->getShared();
   EXPECT_EQ(wrapped_scope.get(), shared_copy.get());
 
-  // Resetting wrapped_scope should NOT trigger cleanup because shared_copy still holds it.
+  // Neither releasing a reference nor destroying the scope may touch the main thread dispatcher.
   EXPECT_CALL(factory_context_.server_context_.dispatcher_, post(_)).Times(0);
-  wrapped_scope.reset();
-  testing::Mock::VerifyAndClearExpectations(&factory_context_.server_context_.dispatcher_);
 
-  // Resetting shared_copy should trigger cleanup because it's the last reference.
-  EXPECT_CALL(factory_context_.server_context_.dispatcher_, post(_));
+  // Resetting wrapped_scope should NOT release the cached scope because shared_copy still holds it.
+  wrapped_scope.reset();
+  EXPECT_CALL(mock_store_.mockScope(), createScope_(_, _)).Times(0);
+  EXPECT_EQ(shared_copy, Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config));
+  testing::Mock::VerifyAndClearExpectations(&mock_store_.mockScope());
+
+  // Resetting shared_copy releases the last reference and the cached entry; the next request
+  // creates a new scope.
   shared_copy.reset();
+  EXPECT_CALL(mock_store_.mockScope(), createScope_(_, _))
+      .WillOnce([&](const std::string& name, const std::string&) {
+        auto scope_name_storage =
+            std::make_unique<Stats::StatNameDynamicStorage>(name, mock_store_.symbolTable());
+        return std::shared_ptr<Stats::Scope>(
+            new NiceMock<Stats::MockScope>(scope_name_storage->statName(), mock_store_));
+      });
+  EXPECT_NE(nullptr, Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config));
+}
+
+// Regression test: a shared scope may be destroyed after the main thread dispatcher. This is what
+// happens in config validation mode, where the Stats::IsolatedStoreImpl retains every scope it
+// creates and outlives the ValidationInstance (and therefore its dispatcher). Destroying the scope
+// must not touch the (already destroyed) dispatcher.
+TEST_F(ScopeProviderSingletonTest, SharedScopeOutlivesMainThreadDispatcher) {
+  auto store = std::make_unique<Stats::IsolatedStoreImpl>();
+  Stats::Scope& root_scope = *store->rootScope();
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main_thread");
+
+  ON_CALL(factory_context_.server_context_, serverScope()).WillByDefault(ReturnRef(root_scope));
+  ON_CALL(factory_context_.server_context_, mainThreadDispatcher())
+      .WillByDefault(ReturnRef(*dispatcher));
+
+  envoy::type::v3::Scope scope_config;
+  scope_config.set_prefix("shared");
+  scope_config.set_sharing_name("outlives_dispatcher");
+
+  Stats::ScopeSharedPtr scope =
+      Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config);
+  ASSERT_NE(scope, nullptr);
+  scope->counterFromString("counter").inc();
+  EXPECT_EQ(1, TestUtility::findCounter(*store, "shared.counter")->value());
+
+  // The isolated store still holds a reference to the scope after the caller drops it.
+  scope.reset();
+  dispatcher->shutdown();
+  dispatcher.reset();
+
+  // Destroying the store destroys the scope, running its cleanup callback after the dispatcher is
+  // gone.
+  store.reset();
+}
+
+// The last reference to a shared scope may be released on a non-main thread (e.g. by an access
+// logger torn down on a worker). The scope's cleanup callback then runs on that thread and must
+// update the cache without going through the main thread dispatcher.
+TEST_F(ScopeProviderSingletonTest, SharedScopeReleasedOnAnotherThread) {
+  envoy::type::v3::Scope scope_config;
+  scope_config.set_sharing_name("released_on_other_thread");
+
+  EXPECT_CALL(factory_context_.server_context_, serverScope())
+      .WillRepeatedly(ReturnRef(mock_store_.mockScope()));
+  EXPECT_CALL(factory_context_.server_context_.dispatcher_, post(_)).Times(0);
+  EXPECT_CALL(mock_store_.mockScope(), createScope_(_, _))
+      .Times(2)
+      .WillRepeatedly([&](const std::string& name, const std::string&) {
+        auto scope_name_storage =
+            std::make_unique<Stats::StatNameDynamicStorage>(name, mock_store_.symbolTable());
+        return std::shared_ptr<Stats::Scope>(
+            new NiceMock<Stats::MockScope>(scope_name_storage->statName(), mock_store_));
+      });
+
+  Stats::ScopeSharedPtr scope =
+      Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config);
+  ASSERT_NE(scope, nullptr);
+
+  // Hand the only reference over to another thread and drop it there, which destroys the scope
+  // and runs its cleanup callback on that thread.
+  Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread(
+      [scope = std::move(scope)]() mutable { scope.reset(); });
+  thread->join();
+
+  // The cached scope is gone, so the next request creates a new one.
+  EXPECT_NE(nullptr, Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config));
 }
 
 } // namespace
