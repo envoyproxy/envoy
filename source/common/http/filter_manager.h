@@ -28,6 +28,8 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/stream_info_impl.h"
 
+#include "absl/container/inlined_vector.h"
+
 namespace Envoy {
 namespace Http {
 
@@ -945,8 +947,9 @@ public:
    */
   bool aboveHighWatermark() { return high_watermark_count_ != 0; }
 
-  // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark
-  // events for this stream and the downstream connection to the router filter.
+  // Pass on downstream watermark callbacks to watermark subscribers (e.g. the router filter on the
+  // downstream filter manager, or UpstreamCodecFilter and subscribed upstream filters on an
+  // UpstreamFilterManager).
   void callHighWatermarkCallbacks();
   void callLowWatermarkCallbacks();
 
@@ -956,6 +959,7 @@ public:
   // own pause/resume in step with the upstream.
   void callUpstreamHighWatermarkCallbacks();
   void callUpstreamLowWatermarkCallbacks();
+  uint32_t upstreamHighWatermarkCount() const { return upstream_high_watermark_count_; }
 
   void requestHeadersInitialized() {
     if (Http::Headers::get().MethodValues.Head ==
@@ -1457,12 +1461,90 @@ private:
   Buffer::InstancePtr buffered_response_data_;
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
+  // Reentrancy-safe watermark callback list: removals during fanout tombstone the slot instead of
+  // invalidating iteration, and per-subscriber delivered depth prevents nested high/low updates
+  // from inverting callback order (e.g. delivering a low before a high to a later subscriber).
+  template <typename Callback> struct WatermarkCallbackList {
+    struct Entry {
+      Callback* cb{nullptr};
+      uint32_t delivered_depth{0};
+    };
+
+    void add(Callback& cb, const uint32_t& target_depth) {
+      ASSERT(find(cb) == callbacks_.end());
+      callbacks_.push_back(Entry{&cb, 0});
+      sync(target_depth);
+    }
+
+    void remove(Callback& cb, bool allow_empty) {
+      auto it = find(cb);
+      if (it != callbacks_.end()) {
+        if (syncing_) {
+          it->cb = nullptr;
+          has_tombstones_ = true;
+        } else {
+          callbacks_.erase(it);
+        }
+      } else {
+        ASSERT(allow_empty && std::all_of(callbacks_.begin(), callbacks_.end(),
+                                          [](const Entry& e) { return e.cb == nullptr; }));
+      }
+    }
+
+    void sync(const uint32_t& target_depth) {
+      if (syncing_) {
+        dirty_ = true;
+        return;
+      }
+      syncing_ = true;
+      do {
+        dirty_ = false;
+        for (size_t i = 0; i < callbacks_.size(); ++i) {
+          Callback* cb = callbacks_[i].cb;
+          if (cb == nullptr) {
+            continue;
+          }
+          if (callbacks_[i].delivered_depth < target_depth) {
+            ++callbacks_[i].delivered_depth;
+            cb->onAboveWriteBufferHighWatermark();
+            if (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != target_depth) {
+              dirty_ = true;
+            }
+          } else if (callbacks_[i].delivered_depth > target_depth) {
+            --callbacks_[i].delivered_depth;
+            cb->onBelowWriteBufferLowWatermark();
+            if (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != target_depth) {
+              dirty_ = true;
+            }
+          }
+        }
+      } while (dirty_);
+      if (has_tombstones_) {
+        callbacks_.erase(std::remove_if(callbacks_.begin(), callbacks_.end(),
+                                        [](const Entry& e) { return e.cb == nullptr; }),
+                         callbacks_.end());
+        has_tombstones_ = false;
+      }
+      syncing_ = false;
+    }
+
+    auto find(Callback& cb) {
+      return std::find_if(callbacks_.begin(), callbacks_.end(),
+                          [&cb](const Entry& e) { return e.cb == &cb; });
+    }
+
+    absl::InlinedVector<Entry, 4> callbacks_;
+    bool syncing_{false};
+    bool dirty_{false};
+    bool has_tombstones_{false};
+  };
+
   uint32_t high_watermark_count_{0};
-  std::list<DownstreamWatermarkCallbacks*> watermark_callbacks_;
+  WatermarkCallbackList<DownstreamWatermarkCallbacks> watermark_callbacks_;
   // Upstream-request watermark subscribers and the count of outstanding high watermarks, so a
   // filter subscribing mid-stream is brought up to the current back-pressure state.
   uint32_t upstream_high_watermark_count_{0};
-  std::list<UpstreamWatermarkCallbacks*> upstream_watermark_callbacks_;
+  WatermarkCallbackList<UpstreamWatermarkCallbacks> upstream_watermark_callbacks_;
   Network::Socket::OptionsSharedPtr upstream_options_;
   Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;
 
