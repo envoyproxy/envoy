@@ -485,8 +485,8 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
   state_->handleResponse(response);
 }
 
-// With reuse_unchanged_resources set, identical bytes in the next response reuse the previous decode;
-// changed bytes are decoded again and resources dropped from a response are forgotten.
+// With reuse_unchanged_resources set, identical bytes in the next response reuse the previous
+// decode; changed bytes are decoded again and resources dropped from a response are forgotten.
 TEST_F(SotwSubscriptionStateTest, SkipsDecodeOfUnchangedResources) {
   makeState(/*reuse_unchanged_resources=*/true);
 

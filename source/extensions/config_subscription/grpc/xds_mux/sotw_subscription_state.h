@@ -86,10 +86,9 @@ public:
                         XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef xds_resources_delegate,
                         const std::string& target_xds_authority) override {
-    return std::make_unique<SotwSubscriptionState>(type_url, callbacks, dispatcher_,
-                                                   resource_decoder, xds_config_tracker,
-                                                   xds_resources_delegate, target_xds_authority,
-                                                   reuse_unchanged_resources_);
+    return std::make_unique<SotwSubscriptionState>(
+        type_url, callbacks, dispatcher_, resource_decoder, xds_config_tracker,
+        xds_resources_delegate, target_xds_authority, reuse_unchanged_resources_);
   }
 
 private:
