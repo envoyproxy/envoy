@@ -121,5 +121,53 @@ TEST_F(HistogramSettingsImplTest, ScaledPercent) {
   EXPECT_EQ(settings_->buckets("abcd"), ConstSupportedBuckets({0.1, 2}));
 }
 
+// The min and the max are the bounds of the lowest and the highest non-empty bins.
+TEST(HistogramStatisticsImplTest, MinMax) {
+  histogram_t* histogram = hist_alloc();
+
+  HistogramStatisticsImpl statistics(histogram);
+  EXPECT_EQ(0, statistics.sampleMin());
+  EXPECT_EQ(0, statistics.sampleMax());
+
+  for (int64_t value : {52, 7, 850}) {
+    hist_insert_intscale(histogram, value, 0, 1);
+  }
+  statistics.refresh(histogram);
+  EXPECT_DOUBLE_EQ(7, statistics.sampleMin());   // Bin [7, 7.1).
+  EXPECT_DOUBLE_EQ(859, statistics.sampleMax()); // Bin [850, 860).
+
+  hist_clear(histogram);
+  hist_insert_intscale(histogram, 20, 0, 1);
+  statistics.refresh(histogram);
+  EXPECT_DOUBLE_EQ(20, statistics.sampleMin()); // Bin [20, 21).
+  EXPECT_DOUBLE_EQ(20, statistics.sampleMax());
+
+  hist_clear(histogram);
+  hist_insert_intscale(histogram, 3, 0, 1);
+  statistics.refresh(histogram);
+  EXPECT_DOUBLE_EQ(3, statistics.sampleMin()); // Bin [3, 3.1).
+  EXPECT_DOUBLE_EQ(3, statistics.sampleMax());
+
+  hist_clear(histogram);
+  hist_insert_intscale(histogram, 0, 0, 1);
+  statistics.refresh(histogram);
+  EXPECT_EQ(0, statistics.sampleMin()); // The zero bin.
+  EXPECT_EQ(0, statistics.sampleMax());
+
+  hist_free(histogram);
+}
+
+// The min and the max of a percent histogram are scaled like its other statistics.
+TEST(HistogramStatisticsImplTest, MinMaxPercent) {
+  histogram_t* histogram = hist_alloc();
+  hist_insert_intscale(histogram, Histogram::PercentScale / 2, 0, 1);
+
+  HistogramStatisticsImpl statistics(histogram, Histogram::Unit::Percent);
+  EXPECT_DOUBLE_EQ(0.5, statistics.sampleMin()); // Bin [0.5, 0.51).
+  EXPECT_DOUBLE_EQ(0.509999, statistics.sampleMax());
+
+  hist_free(histogram);
+}
+
 } // namespace Stats
 } // namespace Envoy

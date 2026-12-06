@@ -67,6 +67,8 @@ public:
   uint64_t sampleCount() const override { return sample_count_; }
   uint64_t outOfBoundCount() const override { return out_of_bound_count_; }
   double sampleSum() const override { return sample_sum_; }
+  double sampleMin() const override { return sample_min_; }
+  double sampleMax() const override { return sample_max_; }
 
 private:
   ConstSupportedBuckets& supported_buckets_;
@@ -75,6 +77,8 @@ private:
   uint64_t sample_count_{0};
   uint64_t out_of_bound_count_{0};
   double sample_sum_{0};
+  double sample_min_{0};
+  double sample_max_{0};
   const Histogram::Unit unit_{Histogram::Unit::Unspecified};
 };
 
