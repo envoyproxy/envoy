@@ -150,6 +150,66 @@ TEST_F(MatcherClusterSpecifierPluginTest, NormalConfigWithoutDefaultCluster) {
   }
 }
 
+TEST_F(MatcherClusterSpecifierPluginTest, PathAndQueryParamMatchInputs) {
+  const std::string path_and_query_yaml = R"EOF(
+cluster_matcher:
+  matcher_list:
+    matchers:
+    - predicate:
+        and_matcher:
+          predicate:
+          - single_predicate:
+              input:
+                name: envoy.matching.inputs.request_path
+                typed_config:
+                  '@type': type.googleapis.com/envoy.type.matcher.v3.HttpRequestPathMatchInput
+                  ignore_case: true
+                  ensure_trailing_slash: true
+              value_match:
+                prefix: "/api/"
+          - single_predicate:
+              input:
+                name: query_params
+                typed_config:
+                  '@type': type.googleapis.com/envoy.type.matcher.v3.HttpRequestQueryParamMatchInput
+                  query_param: "tier"
+              value_match:
+                exact: "canary"
+      on_match:
+        action:
+          name: "canary-cluster"
+          typed_config:
+            '@type': type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
+            cluster: "canary-cluster"
+  on_no_match:
+    action:
+      name: "default-cluster"
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.router.cluster_specifiers.matcher.v3.ClusterAction
+        cluster: "default-cluster"
+  )EOF";
+
+  setUpTest(path_and_query_yaml);
+
+  auto mock_route = std::make_shared<NiceMock<Envoy::Router::MockRoute>>();
+  {
+    Http::TestRequestHeaderMapImpl headers{{":path", "/API?tier=canary#frag"}};
+    auto route = plugin_->route(mock_route, headers, stream_info_, 0);
+    EXPECT_EQ("canary-cluster", route->routeEntry()->clusterName());
+  }
+  {
+    Http::TestRequestHeaderMapImpl headers{{":path", "/apix?tier=canary"}};
+    auto route = plugin_->route(mock_route, headers, stream_info_, 0);
+    EXPECT_EQ("default-cluster", route->routeEntry()->clusterName());
+  }
+  // Pathless request falls through cleanly to on_no_match.
+  {
+    Http::TestRequestHeaderMapImpl headers{{":method", "CONNECT"}, {":authority", "example.com"}};
+    auto route = plugin_->route(mock_route, headers, stream_info_, 0);
+    EXPECT_EQ("default-cluster", route->routeEntry()->clusterName());
+  }
+}
+
 TEST(SenselessTestForCoverage, SenselessTestForCoverage) {
   ClusterActionFactory factory;
   EXPECT_EQ("cluster", factory.name());
