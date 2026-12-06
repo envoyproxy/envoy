@@ -53,10 +53,9 @@ private:
 
   // Returns the place of the certificate's key in the order of preference, as a class of keys and
   // then a size, higher being preferred. With key_preference_, ECDSA with P-384 or P-521 is
-  // preferred, then RSA with 4096-bit or larger keys, then the weaker ones: RSA with 3072-bit keys,
-  // ECDSA with P-256, any other key type such as Ed25519, and smaller RSA keys. Larger keys are
-  // preferred over smaller ones in the same position. Without key_preference_, ECDSA keys are
-  // preferred over all others.
+  // preferred, then RSA with 3072-bit or larger keys, then the weaker ones: ECDSA with P-256, any
+  // other key type such as Ed25519, and smaller RSA keys. Larger keys are preferred over smaller
+  // ones in the same position. Without key_preference_, ECDSA keys are preferred over all others.
   std::pair<int, int> keyPreference(const Ssl::TlsContext& ctx) const;
 
   // Returns whether the keys of `a` and `b` have the same type, and with key_preference_, the same

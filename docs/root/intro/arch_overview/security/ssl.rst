@@ -179,8 +179,7 @@ Certificate selection rules:
 * The keys are preferred in this order, which prefers the keys that are strong enough to keep using, then weaker keys:
 
   * ECDSA with P-521, then P-384.
-  * RSA with 4096-bit or larger keys, larger keys first.
-  * RSA with 3072-bit keys.
+  * RSA with 3072-bit or larger keys, larger keys first.
   * ECDSA with P-256.
   * Any other key type, such as Ed25519.
   * RSA with smaller keys, larger keys first.

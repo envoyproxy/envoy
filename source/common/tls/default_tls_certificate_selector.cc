@@ -44,24 +44,21 @@ std::pair<int, int> DefaultTlsCertificateSelector::keyPreference(const Ssl::TlsC
   }
 
   // The classes of keys, from least to most preferred. ECDSA with P-384 or larger curves and RSA
-  // with 4096-bit or larger keys are preferred over the weaker ones, which are only used if a
+  // with 3072-bit or larger keys are preferred over the weaker ones, which are only used if a
   // client supports nothing else.
   enum KeyClass : int {
     WeakRsa = 1,
     OtherKeyType,
     WeakEcdsa,
-    Rsa3072,
-    Rsa4096,
+    Rsa,
     Ecdsa,
   };
   const bool rsa = ctx.pkey_type_ == EVP_PKEY_RSA;
   KeyClass key_class;
   if (ecdsa) {
     key_class = ctx.pkey_bits_ >= 384 ? Ecdsa : WeakEcdsa;
-  } else if (rsa && ctx.pkey_bits_ >= 4096) {
-    key_class = Rsa4096;
   } else if (rsa && ctx.pkey_bits_ >= 3072) {
-    key_class = Rsa3072;
+    key_class = Rsa;
   } else if (rsa) {
     key_class = WeakRsa;
   } else {
