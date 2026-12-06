@@ -14,6 +14,7 @@
 #include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
 #include "envoy/registry/registry.h"
+#include "envoy/server/config_tracker.h"
 #include "envoy/server/filter_config.h"
 #include "envoy/server/instance.h"
 #include "envoy/server/listener_manager.h"
@@ -612,6 +613,8 @@ private:
   void onFilterChainWarmed(Network::DrainableFilterChainSharedPtr filter_chain);
   void updateTlsState();
   void scheduleTlsUpdate();
+  ProtobufTypes::MessagePtr
+  dumpFilterChainConfigs(const Matchers::StringMatcher& name_matcher) const;
   // Called by the handle of a local caller, whose subscription keeps the state of the name.
   absl::StatusOr<bool> updateLocalFilterChain(const FilterChainProto& filter_chain);
   void removeLocalFilterChain(absl::string_view filter_chain_name);
@@ -626,6 +629,10 @@ private:
 
   // Pauses filter chain discovery requests while a thread local publish is pending.
   Config::ScopedResume xds_pause_;
+
+  // Must be destroyed before subscriptions_ so /config_dump callbacks cannot observe torn-down
+  // state.
+  Server::ConfigTracker::EntryOwnerPtr config_tracker_entry_;
 };
 
 } // namespace Server
