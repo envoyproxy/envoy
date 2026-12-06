@@ -142,10 +142,12 @@ void MultiplexedActiveClientBase::onSettings(ReceivedSettings& settings) {
     new_raw_capacity = std::min<int64_t>(remaining_streams_, new_raw_capacity);
     uint32_t new_pool_contribution = static_cast<uint32_t>(std::max<int64_t>(0, new_raw_capacity));
 
+    bool became_ready = false;
     if (state() == ActiveClient::State::Ready && new_raw_capacity <= 0) {
       parent_.transitionActiveClientState(*this, ActiveClient::State::Busy);
     } else if (state() == ActiveClient::State::Busy && new_raw_capacity > 0) {
       parent_.transitionActiveClientState(*this, ActiveClient::State::Ready);
+      became_ready = true;
     }
 
     capacity_debt_ = static_cast<uint32_t>(std::max<int64_t>(0, -new_raw_capacity));
@@ -158,6 +160,13 @@ void MultiplexedActiveClientBase::onSettings(ReceivedSettings& settings) {
       uint32_t pool_delta = new_pool_contribution - old_pool_contribution;
       parent_.incrClusterStreamCapacity(pool_delta);
       ENVOY_CONN_LOG(trace, "Increasing stream capacity by {}", *codec_client_, pool_delta);
+    }
+
+    // Streams that queued while this client was busy wait for a ready client, so attach them now.
+    // This runs after the capacity update so that attaching sees the new capacity.
+    if (became_ready && Runtime::runtimeFeatureEnabled(
+                            "envoy.reloadable_features.http2_attach_pending_streams_on_settings")) {
+      parent_.onUpstreamReady();
     }
   }
 }
