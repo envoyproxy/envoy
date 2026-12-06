@@ -2483,8 +2483,12 @@ TEST_P(ProtocolIntegrationTest, HeadersWithUnderscoresRemainByDefault) {
 }
 
 // Verify that request with headers containing underscores is rejected when configured.
-TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresCauseRequestRejected) {
+void DownstreamProtocolIntegrationTest::testRejectedUnderscoreHeaders(bool enable_flag) {
   useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+  if (enable_flag) {
+    config_helper_.addRuntimeOverride(
+        "envoy.reloadable_features.http2_h3_send_400_for_underscored_headers", "true");
+  }
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
               hcm) -> void {
@@ -2500,8 +2504,24 @@ TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresCauseRequestReje
                                      {":authority", "sni.lyft.com"},
                                      {"foo_bar", "baz"}});
 
-  if (downstream_protocol_ == Http::CodecType::HTTP1) {
-    ASSERT_TRUE(codec_client_->waitForDisconnect());
+  if (downstream_protocol_ == Http::CodecType::HTTP1 ||
+      (use_universal_header_validator_ && enable_flag)) {
+    if (downstream_protocol_ == Http::CodecType::HTTP1) {
+      ASSERT_TRUE(codec_client_->waitForDisconnect());
+    } else {
+      ASSERT_TRUE(response->waitForEndStream());
+      // A second rejected stream must still receive its response on the same connection.
+      auto next_response = codec_client_->makeHeaderOnlyRequest(
+          Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                         {":path", "/"},
+                                         {":scheme", "http"},
+                                         {":authority", "sni.lyft.com"},
+                                         {"foo_bar", "baz"}});
+      ASSERT_TRUE(next_response->waitForEndStream());
+      EXPECT_TRUE(next_response->complete());
+      EXPECT_EQ("400", next_response->headers().getStatusValue());
+      codec_client_->close();
+    }
     ASSERT_TRUE(response->complete());
     EXPECT_EQ("400", response->headers().getStatusValue());
   } else {
@@ -2518,47 +2538,114 @@ TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresCauseRequestReje
   EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("unexpected_underscore"));
 }
 
-// Verify that request with trailers containing underscores is rejected when configured.
-TEST_P(DownstreamProtocolIntegrationTest, TrailerWithUnderscoresCauseRequestRejected) {
+TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresCauseRequestRejected) {
+  testRejectedUnderscoreHeaders(/*enable_flag=*/true);
+}
+
+TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresLegacyRejection) {
+  testRejectedUnderscoreHeaders(/*enable_flag=*/false);
+}
+
+void DownstreamProtocolIntegrationTest::testRejectedTrailers(bool underscore, bool enable_flag,
+                                                             bool stream_error_on_invalid_message) {
   useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+  if (enable_flag) {
+    config_helper_.addRuntimeOverride(
+        "envoy.reloadable_features.http2_h3_send_400_for_invalid_trailers", "true");
+  }
   config_helper_.addConfigModifier(setEnableDownstreamTrailersHttp1());
   config_helper_.addConfigModifier(setEnableUpstreamTrailersHttp1());
   config_helper_.addConfigModifier(
-      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
-              hcm) -> void {
+      [stream_error_on_invalid_message](
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) {
         hcm.mutable_common_http_protocol_options()->set_headers_with_underscores_action(
             envoy::config::core::v3::HttpProtocolOptions::REJECT_REQUEST);
+        hcm.mutable_http2_protocol_options()
+            ->mutable_override_stream_error_on_invalid_http_message()
+            ->set_value(stream_error_on_invalid_message);
+        hcm.mutable_http3_protocol_options()
+            ->mutable_override_stream_error_on_invalid_http_message()
+            ->set_value(stream_error_on_invalid_message);
       });
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder =
-      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                                                 {":path", "/test/long/url"},
-                                                                 {":scheme", "http"},
-                                                                 {":authority", "sni.lyft.com"}});
-  request_encoder_ = &encoder_decoder.first;
-  auto response = std::move(encoder_decoder.second);
-  codec_client_->sendData(*request_encoder_, 1, false);
-  codec_client_->sendTrailers(
-      *request_encoder_,
-      Http::TestRequestTrailerMapImpl{{"trailer1", "value1"}, {"trailer_2", "value2"}});
-
-  if (downstream_protocol_ == Http::CodecType::HTTP1) {
-    ASSERT_TRUE(codec_client_->waitForDisconnect());
+  auto send_request = [&]() {
+    auto encoder_decoder =
+        codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                                                   {":path", "/test/long/url"},
+                                                                   {":scheme", "http"},
+                                                                   {":authority", "sni.lyft.com"}});
+    codec_client_->sendData(encoder_decoder.first, 1, false);
+    Http::TestRequestTrailerMapImpl trailers{{"trailer1", "value1"}};
+    if (underscore) {
+      trailers.addCopy("trailer_2", "value2");
+    } else {
+      // DEL is representable in a header map but invalid according to UHV.
+      Http::HeaderString invalid_value;
+      invalid_value.setCopyUnvalidatedForTestOnly("abc\x7Fxyz");
+      trailers.addViaMove(Http::HeaderString(absl::string_view("trailer2")),
+                          std::move(invalid_value));
+    }
+    codec_client_->sendTrailers(encoder_decoder.first, trailers);
+    return std::move(encoder_decoder.second);
+  };
+  auto response = send_request();
+  bool expect_local_reply = downstream_protocol_ == Http::CodecType::HTTP1 ||
+                            (use_universal_header_validator_ && enable_flag);
+  // The QUIC codec rejects DEL while parsing the field, before it delivers a trailer map to UHV.
+  if (!underscore && downstream_protocol_ == Http::CodecType::HTTP3) {
+    expect_local_reply = false;
+  }
+#ifdef ENVOY_NGHTTP2
+  // nghttp2 rejects DEL while parsing the field, before it delivers a trailer map to UHV.
+  if (!underscore && downstream_protocol_ == Http::CodecType::HTTP2 &&
+      GetParam().http2_implementation == Http2Impl::Nghttp2) {
+    expect_local_reply = false;
+  }
+#endif
+  if (expect_local_reply) {
+    if (downstream_protocol_ == Http::CodecType::HTTP1) {
+      ASSERT_TRUE(codec_client_->waitForDisconnect());
+    } else {
+      ASSERT_TRUE(response->waitForEndStream());
+      // Both replies must arrive over the same multiplexed connection.
+      auto next_response = send_request();
+      ASSERT_TRUE(next_response->waitForEndStream());
+      EXPECT_TRUE(next_response->complete());
+      EXPECT_EQ("400", next_response->headers().getStatusValue());
+      codec_client_->close();
+    }
     ASSERT_TRUE(response->complete());
     EXPECT_EQ("400", response->headers().getStatusValue());
   } else {
     ASSERT_TRUE(response->waitForReset());
     codec_client_->close();
     ASSERT_TRUE(response->reset());
-    // TODO(wbpcode): We should standardize the reset reason for HTTP/2 and HTTP/3.
-    EXPECT_EQ((downstream_protocol_ == Http::CodecType::HTTP3
-                   ? Http::StreamResetReason::ProtocolError
-               : GetParam().use_universal_header_validator ? Http::StreamResetReason::ProtocolError
-                                                           : Http::StreamResetReason::RemoteReset),
-              response->resetReason());
+    if (underscore) {
+      EXPECT_EQ((downstream_protocol_ == Http::CodecType::HTTP3 || use_universal_header_validator_
+                     ? Http::StreamResetReason::ProtocolError
+                     : Http::StreamResetReason::RemoteReset),
+                response->resetReason());
+    } else {
+      EXPECT_EQ(stream_error_on_invalid_message ? Http::StreamResetReason::ProtocolError
+                                                : Http::StreamResetReason::ConnectionTermination,
+                response->resetReason());
+    }
   }
-  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("unexpected_underscore"));
+  if (underscore) {
+    EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("unexpected_underscore"));
+  } else if (!use_universal_header_validator_ && downstream_protocol_ != Http::CodecType::HTTP3) {
+    EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("DPE"));
+  }
+}
+
+TEST_P(DownstreamProtocolIntegrationTest, TrailerWithUnderscoresCauseRequestRejected) {
+  testRejectedTrailers(/*underscore=*/true, /*enable_flag=*/true);
+}
+
+TEST_P(DownstreamProtocolIntegrationTest, TrailerWithUnderscoresLegacyRejection) {
+  testRejectedTrailers(/*underscore=*/true, /*enable_flag=*/false);
 }
 
 // Verify that headers with underscores in response do not cause request to be rejected.
@@ -6093,102 +6180,28 @@ TEST_P(DownstreamProtocolIntegrationTest, InvalidSchemeHeaderWithWhitespace) {
   EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
-// Verify that request with invalid trailers is rejected.
 TEST_P(DownstreamProtocolIntegrationTest, InvalidTrailer) {
-  useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
-  config_helper_.addConfigModifier(setEnableDownstreamTrailersHttp1());
-  config_helper_.addConfigModifier(setEnableUpstreamTrailersHttp1());
-  initialize();
-  codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder =
-      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                                                 {":path", "/test/long/url"},
-                                                                 {":scheme", "http"},
-                                                                 {":authority", "sni.lyft.com"}});
-  request_encoder_ = &encoder_decoder.first;
-  auto response = std::move(encoder_decoder.second);
-  codec_client_->sendData(*request_encoder_, 1, false);
-  Http::TestRequestTrailerMapImpl trailers{{"trailer1", "value1"}};
-  // DEL (0x7F) is invalid header value
-  Http::HeaderString invalid_value;
-  invalid_value.setCopyUnvalidatedForTestOnly("abc\x7Fxyz");
-  trailers.addViaMove(Http::HeaderString(absl::string_view("trailer2")), std::move(invalid_value));
-
-  codec_client_->sendTrailers(*request_encoder_, trailers);
-
-  if (downstream_protocol_ == Http::CodecType::HTTP1) {
-    ASSERT_TRUE(codec_client_->waitForDisconnect());
-    ASSERT_TRUE(response->complete());
-    EXPECT_EQ("400", response->headers().getStatusValue());
-  } else {
-    ASSERT_TRUE(response->waitForReset());
-    codec_client_->close();
-    ASSERT_TRUE(response->reset());
-    EXPECT_EQ(Http::StreamResetReason::ConnectionTermination, response->resetReason());
-  }
-
-  if (!use_universal_header_validator_) {
-    // TODO(#24620) UHV does not include the DPE prefix in the downstream protocol error reasons
-    if (downstreamProtocol() != Http::CodecType::HTTP3) {
-      // TODO(#24630) QUIC also does not include the DPE prefix in the downstream protocol error
-      // reasons
-      EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("DPE"));
-    }
-  }
+  testRejectedTrailers(/*underscore=*/false, /*enable_flag=*/true);
 }
 
-// Verify that stream is reset with invalid trailers, when configured.
+TEST_P(DownstreamProtocolIntegrationTest, InvalidTrailerLegacyRejection) {
+  testRejectedTrailers(/*underscore=*/false, /*enable_flag=*/false);
+}
+
 TEST_P(DownstreamProtocolIntegrationTest, InvalidTrailerStreamError) {
-  // H/1 requests are not affected by the override_stream_error_on_invalid_http_message
   if (downstream_protocol_ == Http::CodecType::HTTP1) {
     return;
   }
-  useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
-  config_helper_.addConfigModifier(setEnableDownstreamTrailersHttp1());
-  config_helper_.addConfigModifier(setEnableUpstreamTrailersHttp1());
-  config_helper_.addConfigModifier(
-      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
-             hcm) -> void {
-        hcm.mutable_http3_protocol_options()
-            ->mutable_override_stream_error_on_invalid_http_message()
-            ->set_value(true);
-        hcm.mutable_http2_protocol_options()
-            ->mutable_override_stream_error_on_invalid_http_message()
-            ->set_value(true);
-        hcm.mutable_http_protocol_options()
-            ->mutable_override_stream_error_on_invalid_http_message()
-            ->set_value(true);
-      });
-  initialize();
-  codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder =
-      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                                                 {":path", "/test/long/url"},
-                                                                 {":scheme", "http"},
-                                                                 {":authority", "sni.lyft.com"}});
-  request_encoder_ = &encoder_decoder.first;
-  auto response = std::move(encoder_decoder.second);
-  codec_client_->sendData(*request_encoder_, 1, false);
-  Http::TestRequestTrailerMapImpl trailers{{"trailer1", "value1"}};
-  // DEL (0x7F) is invalid header value
-  Http::HeaderString invalid_value;
-  invalid_value.setCopyUnvalidatedForTestOnly("abc\x7Fxyz");
-  trailers.addViaMove(Http::HeaderString(absl::string_view("trailer2")), std::move(invalid_value));
+  testRejectedTrailers(/*underscore=*/false, /*enable_flag=*/true,
+                       /*stream_error_on_invalid_message=*/true);
+}
 
-  codec_client_->sendTrailers(*request_encoder_, trailers);
-
-  ASSERT_TRUE(response->waitForReset());
-  codec_client_->close();
-  ASSERT_TRUE(response->reset());
-  EXPECT_EQ(Http::StreamResetReason::ProtocolError, response->resetReason());
-  if (!use_universal_header_validator_) {
-    // TODO(#24620) UHV does not include the DPE prefix in the downstream protocol error reasons
-    if (downstreamProtocol() != Http::CodecType::HTTP3) {
-      // TODO(#24630) QUIC also does not include the DPE prefix in the downstream protocol error
-      // reasons
-      EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("DPE"));
-    }
+TEST_P(DownstreamProtocolIntegrationTest, InvalidTrailerLegacyStreamError) {
+  if (downstream_protocol_ == Http::CodecType::HTTP1) {
+    return;
   }
+  testRejectedTrailers(/*underscore=*/false, /*enable_flag=*/false,
+                       /*stream_error_on_invalid_message=*/true);
 }
 
 TEST_P(DownstreamProtocolIntegrationTest, UnknownPseudoHeader) {

@@ -46,8 +46,10 @@ message HeaderValidatorConfig {
     // Allow headers with underscores. This is the default behavior.
     ALLOW = 0;
 
-    // Reject client request. HTTP/1 requests are rejected with the 400 status. HTTP/2 requests
-    // end with the stream reset. The
+    // Reject requests with underscores in header names. HTTP/1 sends a 400
+    // response when UHV is enabled. HTTP/2 and HTTP/3 reset the stream by default.
+    // Enable ``envoy.reloadable_features.http2_h3_send_400_for_underscored_headers``
+    // to send a 400 response when UHV rejects the request. The
     // :ref:`httpN.requests_rejected_with_underscores_in_headers <config_http_conn_man_stats_per_codec>` counter
     // is incremented for each rejected request.
     REJECT_REQUEST = 1;

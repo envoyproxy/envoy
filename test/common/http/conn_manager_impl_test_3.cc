@@ -1,4 +1,5 @@
 #include <chrono>
+#include <tuple>
 
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/common/http/custom_header_extension.h"
@@ -2468,6 +2469,61 @@ TEST_F(HttpConnectionManagerImplTest, HeaderValidatorRejectHttp2) {
   conn_manager_->onData(fake_input, false);
 }
 
+class HttpConnectionManagerUnderscoreHeaderTest
+    : public HttpConnectionManagerImplMixin,
+      public testing::TestWithParam<std::tuple<Protocol, bool, bool>> {};
+
+INSTANTIATE_TEST_SUITE_P(ProtocolsAndRuntime, HttpConnectionManagerUnderscoreHeaderTest,
+                         testing::Combine(testing::Values(Protocol::Http2, Protocol::Http3),
+                                          testing::Bool(), testing::Bool()));
+
+TEST_P(HttpConnectionManagerUnderscoreHeaderTest, RejectHeaders) {
+  const auto [protocol, enable_flag, stream_error] = GetParam();
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http2_h3_send_400_for_underscored_headers",
+        enable_flag ? "true" : "false"}});
+  codec_->protocol_ = protocol;
+  setup();
+  ON_CALL(response_encoder_, streamErrorOnInvalidHttpMessage()).WillByDefault(Return(stream_error));
+  EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
+  EXPECT_CALL(header_validator_factory_, createServerHeaderValidator(protocol, _))
+      .WillOnce(InvokeWithoutArgs([enable_flag]() {
+        auto validator = std::make_unique<testing::StrictMock<MockServerHeaderValidator>>();
+        EXPECT_CALL(*validator, validateRequestHeaders(_)).WillOnce(InvokeWithoutArgs([]() {
+          return HeaderValidator::ValidationResult(
+              HeaderValidator::ValidationResult::Action::Reject, "uhv.unexpected_underscore");
+        }));
+        if (enable_flag) {
+          EXPECT_CALL(*validator, transformResponseHeaders(_)).WillOnce(InvokeWithoutArgs([]() {
+            return ServerHeaderValidator::ResponseHeadersTransformationResult::success();
+          }));
+        }
+        return validator;
+      }));
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+    decoder_ = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
+        {":authority", "host"}, {":path", "/something"}, {":method", "GET"}, {"foo_bar", "baz"}}};
+    decoder_->decodeHeaders(std::move(headers), true);
+    data.drain(4);
+    return Http::okStatus();
+  }));
+  if (enable_flag) {
+    EXPECT_CALL(response_encoder_.stream_, resetStream(_)).Times(0);
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
+        .WillOnce(Invoke([](const ResponseHeaderMap& headers, bool) {
+          EXPECT_EQ("400", headers.getStatusValue());
+        }));
+  } else {
+    EXPECT_CALL(response_encoder_.stream_, resetStream(_));
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, _)).Times(0);
+  }
+  Buffer::OwnedImpl fake_input("1234");
+  conn_manager_->onData(fake_input, false);
+  EXPECT_EQ("uhv.unexpected_underscore", decoder_->streamInfo().responseCodeDetails().value());
+}
+
 // Header validator rejects gRPC request
 TEST_F(HttpConnectionManagerImplTest, HeaderValidatorRejectGrpcRequest) {
   codec_->protocol_ = Protocol::Http2;
@@ -2591,29 +2647,90 @@ TEST_F(HttpConnectionManagerImplTest, HeaderValidatorRejectTrailersBeforeRespons
   conn_manager_->onData(fake_input, false);
 }
 
-TEST_F(HttpConnectionManagerImplTest, HeaderValidatorRejectTrailersBeforeResponseHttp2) {
-  codec_->protocol_ = Protocol::Http2;
-  setup();
-  expectUhvTrailerCheck(HeaderValidator::ValidationResult(
-                            HeaderValidator::ValidationResult::Action::Reject, "bad_trailer_map"),
-                        HeaderValidator::TransformationResult::success(), false);
+class HttpConnectionManagerTrailerRejectionTest
+    : public HttpConnectionManagerImplMixin,
+      public testing::TestWithParam<std::tuple<Protocol, bool, bool>> {
+public:
+  void testRejection(absl::string_view details, bool transformation_failure = false,
+                     bool response_started = false) {
+    const auto [protocol, enable_flag, stream_error] = GetParam();
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.http2_h3_send_400_for_invalid_trailers",
+                                 enable_flag ? "true" : "false"}});
+    codec_->protocol_ = protocol;
+    setup();
+    ON_CALL(response_encoder_, streamErrorOnInvalidHttpMessage())
+        .WillByDefault(Return(stream_error));
+    const bool legacy_underscore_reset =
+        protocol == Protocol::Http2 && details == "uhv.unexpected_underscore";
+    const bool legacy_connection_error = !enable_flag && !stream_error && !legacy_underscore_reset;
+    EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(legacy_connection_error ? 1 : 0);
+    expectUhvTrailerCheck(
+        transformation_failure ? HeaderValidator::ValidationResult::success()
+                               : HeaderValidator::ValidationResult(
+                                     HeaderValidator::ValidationResult::Action::Reject, details),
+        transformation_failure ? HeaderValidator::TransformationResult(
+                                     HeaderValidator::TransformationResult::Action::Reject, details)
+                               : HeaderValidator::TransformationResult::success(),
+        enable_flag || response_started);
+    if (response_started) {
+      setupFilterChain(1, 0, 1);
+      EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+          .WillOnce(Return(FilterHeadersStatus::StopIteration));
+      EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+    }
+    EXPECT_CALL(*codec_, dispatch(_)).WillOnce(Invoke([&](Buffer::Instance& data) -> Http::Status {
+      decoder_ = &conn_manager_->newStream(response_encoder_);
+      RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
+          {":authority", "host"}, {":path", "/something"}, {":method", "GET"}}};
+      decoder_->decodeHeaders(std::move(headers), false);
+      if (response_started) {
+        ResponseHeaderMapPtr response_headers{new TestResponseHeaderMapImpl{{":status", "200"}}};
+        decoder_filters_[0]->callbacks_->encodeHeaders(std::move(response_headers), false, "");
+      }
+      RequestTrailerMapPtr trailers{new TestRequestTrailerMapImpl{{"trailer_name", "value"}}};
+      decoder_->decodeTrailers(std::move(trailers));
+      data.drain(4);
+      return Http::okStatus();
+    }));
+    if (enable_flag && !response_started) {
+      EXPECT_CALL(response_encoder_.stream_, resetStream(_)).Times(0);
+      EXPECT_CALL(response_encoder_, encodeHeaders(_, true))
+          .WillOnce(Invoke([&](const ResponseHeaderMap& headers, bool) {
+            EXPECT_EQ("400", headers.getStatusValue());
+          }));
+    } else {
+      EXPECT_CALL(response_encoder_.stream_, resetStream(_));
+    }
+    Buffer::OwnedImpl fake_input("1234");
+    conn_manager_->onData(fake_input, false);
+    EXPECT_EQ(details, decoder_->streamInfo().responseCodeDetails().value());
+  }
+};
 
-  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
-    decoder_ = &conn_manager_->newStream(response_encoder_);
-    RequestHeaderMapPtr headers{new TestRequestHeaderMapImpl{
-        {":authority", "host"}, {":path", "/something"}, {":method", "GET"}}};
-    decoder_->decodeHeaders(std::move(headers), false);
-    RequestTrailerMapPtr trailers{
-        new TestRequestTrailerMapImpl{{"trailer1", "value1"}, {"trailer2", "value2"}}};
-    decoder_->decodeTrailers(std::move(trailers));
-    data.drain(4);
-    return Http::okStatus();
-  });
+INSTANTIATE_TEST_SUITE_P(ProtocolsAndRuntime, HttpConnectionManagerTrailerRejectionTest,
+                         testing::Combine(testing::Values(Protocol::Http2, Protocol::Http3),
+                                          testing::Bool(), testing::Bool()));
 
-  EXPECT_CALL(response_encoder_.stream_, resetStream(_));
+TEST_P(HttpConnectionManagerTrailerRejectionTest, Underscores) {
+  testRejection("uhv.unexpected_underscore");
+}
 
-  Buffer::OwnedImpl fake_input("1234");
-  conn_manager_->onData(fake_input, false);
+TEST_P(HttpConnectionManagerTrailerRejectionTest, InvalidName) {
+  testRejection("uhv.invalid_name_characters");
+}
+
+TEST_P(HttpConnectionManagerTrailerRejectionTest, InvalidValue) {
+  testRejection("uhv.invalid_value_characters");
+}
+
+TEST_P(HttpConnectionManagerTrailerRejectionTest, TransformationFailure) {
+  testRejection("trailer_transformation_failed", /*transformation_failure=*/true);
+}
+
+TEST_P(HttpConnectionManagerTrailerRejectionTest, ResponseAlreadyStarted) {
+  testRejection("uhv.invalid_value_characters", /*transformation_failure=*/false,
+                /*response_started=*/true);
 }
 
 TEST_F(HttpConnectionManagerImplTest, HeaderValidatorFailTrailersTransformationBeforeResponse) {

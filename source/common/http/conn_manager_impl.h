@@ -458,11 +458,14 @@ private:
     // Note: this method is a noop unless ENVOY_ENABLE_UHV is defined
     // Call header validator extension to validate the request trailer map after it was
     // deserialized. If the trailer map failed validation, this method does the following:
-    // 1. For H/1 it sends 400 response and returns false.
-    // 2. For H/2 and H/3 it resets the stream (without error response). Issue #24735 is filed to
-    //    harmonize this behavior with H/1.
-    // 3. If the `stream_error_on_invalid_http_message` is set to `false` (it is by default) in the
-    // HTTP connection manager configuration, then the entire connection is closed.
+    // 1. For H/1, it sends a 400 response and returns false.
+    // 2. For H/2 and H/3, it sends a 400 response when the runtime flag
+    //    `envoy.reloadable_features.http2_h3_send_400_for_invalid_trailers` is enabled.
+    //    If final response headers have already been sent, the stream is reset.
+    // 3. By default, the flag is disabled and H/2 and H/3 reset the stream.
+    // 4. If the `stream_error_on_invalid_http_message` is set to `false` (it is by default) in the
+    //    HTTP connection manager configuration, then the entire connection is closed for H/1, and
+    //    for H/2 and H/3 non-underscore rejections when the flag is disabled.
     bool validateTrailers(RequestTrailerMap& trailers);
 
     std::weak_ptr<bool> stillAlive() { return {still_alive_}; }

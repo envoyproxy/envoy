@@ -1503,17 +1503,23 @@ bool ConnectionManagerImpl::ActiveStream::validateHeaders() {
       filter_manager_.streamInfo().setResponseFlag(
           StreamInfo::CoreResponseFlag::DownstreamProtocolError);
 
-      // H/2 codec was resetting requests that were rejected due to headers with underscores,
-      // instead of sending 400. Preserving this behavior for now.
-      // TODO(#24466): Make H/2 behavior consistent with H/1 and H/3.
-      if (failure_details == UhvResponseCodeDetail::get().InvalidUnderscore &&
-          connection_manager_.codec_->protocol() == Protocol::Http2) {
+      // H/2 and H/3 rejections for underscores in header names:
+      // - By default, reset only this stream without sending a response.
+      // - With envoy.reloadable_features.http2_h3_send_400_for_underscored_headers enabled,
+      //   send a 400 on this stream and keep the connection open.
+      const bool multiplexed_underscore_rejection =
+          connection_manager_.codec_->protocol() >= Protocol::Http2 &&
+          failure_details == UhvResponseCodeDetail::get().InvalidUnderscore;
+      if (multiplexed_underscore_rejection &&
+          !Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.http2_h3_send_400_for_underscored_headers")) {
         filter_manager_.streamInfo().setResponseCodeDetails(failure_details);
         resetStream();
       } else {
         sendLocalReply(response_code, "", modify_headers, grpc_status, failure_details);
+        // H/2 and H/3 underscore rejections stay stream-only.
         if (!response_encoder_->streamErrorOnInvalidHttpMessage() &&
-            !streamErrorOnlyErrors(failure_details)) {
+            !streamErrorOnlyErrors(failure_details) && !multiplexed_underscore_rejection) {
           connection_manager_.handleCodecError(failure_details);
         }
       }
@@ -1548,24 +1554,28 @@ bool ConnectionManagerImpl::ActiveStream::validateTrailers(RequestTrailerMap& tr
   filter_manager_.streamInfo().setResponseFlag(
       StreamInfo::CoreResponseFlag::DownstreamProtocolError);
 
-  // H/2 codec was resetting requests that were rejected due to headers with underscores,
-  // instead of sending 400. Preserving this behavior for now.
-  // TODO(#24466): Make H/2 behavior consistent with H/1 and H/3.
-  if (failure_details == UhvResponseCodeDetail::get().InvalidUnderscore &&
-      connection_manager_.codec_->protocol() == Protocol::Http2) {
-    filter_manager_.streamInfo().setResponseCodeDetails(failure_details);
-    resetStream();
-  } else {
-    // TODO(#24735): Harmonize H/2 and H/3 behavior with H/1
-    if (connection_manager_.codec_->protocol() < Protocol::Http2) {
-      sendLocalReply(response_code, "", nullptr, grpc_status, failure_details);
-    } else {
-      filter_manager_.streamInfo().setResponseCodeDetails(failure_details);
-      resetStream();
-    }
+  if (connection_manager_.codec_->protocol() < Protocol::Http2) {
+    // H/1: send 400, then close the connection unless stream_error_on_invalid_http_message is set.
+    sendLocalReply(response_code, "", nullptr, grpc_status, failure_details);
     if (!response_encoder_->streamErrorOnInvalidHttpMessage()) {
       connection_manager_.handleCodecError(failure_details);
     }
+  } else if (!Runtime::runtimeFeatureEnabled(
+                 "envoy.reloadable_features.http2_h3_send_400_for_invalid_trailers")) {
+    // H/2 and H/3: reset the stream. Underscore rejections keep the connection
+    // open. Other rejections close it unless stream_error_on_invalid_http_message is set.
+    filter_manager_.streamInfo().setResponseCodeDetails(failure_details);
+    resetStream();
+    if (failure_details != UhvResponseCodeDetail::get().InvalidUnderscore &&
+        !response_encoder_->streamErrorOnInvalidHttpMessage()) {
+      connection_manager_.handleCodecError(failure_details);
+    }
+  } else {
+    // H/2 and H/3 with envoy.reloadable_features.http2_h3_send_400_for_invalid_trailers enabled:
+    // send 400 and keep the connection open. Record the end of the request first, or
+    // doEndStream() resets the stream after the reply.
+    maybeRecordLastByteReceived(true);
+    sendLocalReply(response_code, "", nullptr, grpc_status, failure_details);
   }
   return false;
 }

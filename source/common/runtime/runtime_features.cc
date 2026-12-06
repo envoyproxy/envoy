@@ -328,6 +328,10 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_quic_session_ticket_support);
 // For more information about Universal Header Validation, please see
 // https://github.com/envoyproxy/envoy/issues/10646
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_enable_universal_header_validator);
+// TODO(#24466): Enable HTTP 400 responses by default after rollout.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_h3_send_400_for_underscored_headers);
+// TODO(#24735): Enable HTTP 400 responses for invalid request trailers after rollout.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_http2_h3_send_400_for_invalid_trailers);
 // TODO(alyssar) evaluate and either make this a config knob or remove.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_reresolve_null_addresses);
 // TODO(alyssar) evaluate and either make this a config knob or remove.

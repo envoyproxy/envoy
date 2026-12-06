@@ -455,6 +455,20 @@ TEST_F(EnvoyQuicServerStreamTest, DecodeHeadersBodyAndTrailers) {
   EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }
 
+TEST_F(EnvoyQuicServerStreamTest, UnderscoreHeaderCheckDependsOnUhvBuild) {
+  auto stream = std::make_unique<EnvoyQuicServerStream>(
+      stream_id_ + 4, &quic_session_, quic::BIDIRECTIONAL, stats_, http3_options_,
+      envoy::config::core::v3::HttpProtocolOptions::REJECT_REQUEST);
+#ifdef ENVOY_ENABLE_UHV
+  // UHV checks underscores, so the codec accepts them.
+  EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::ACCEPT,
+            stream->validateHeader("foo_bar", "value"));
+#else
+  EXPECT_EQ(Http::HeaderUtility::HeaderValidationResult::REJECT,
+            stream->validateHeader("foo_bar", "value"));
+#endif
+}
+
 TEST_F(EnvoyQuicServerStreamTest, ResetStreamByHCM) {
   receiveRequest(request_body_, false, request_body_.size() * 2);
   EXPECT_CALL(quic_session_, MaybeSendStopSendingFrame(_, _));
