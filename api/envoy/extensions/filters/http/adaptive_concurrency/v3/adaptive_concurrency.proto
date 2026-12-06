@@ -54,7 +54,7 @@ message GradientControllerConfig {
   }
 
   // Parameters controlling the periodic minRTT recalculation.
-  // [#next-free-field: 7]
+  // [#next-free-field: 8]
   message MinimumRTTCalculationParams {
     option (udpa.annotations.versioning).previous_message_type =
         "envoy.config.filter.http.adaptive_concurrency.v2alpha.GradientControllerConfig."
@@ -88,6 +88,12 @@ message GradientControllerConfig {
     //
     // Defaults to 25%.
     type.v3.Percent buffer = 5;
+
+    // Minimum absolute buffer added to minRTT. The effective buffer is the larger of this duration
+    // and the relative :ref:`buffer
+    // <envoy_v3_api_field_extensions.filters.http.adaptive_concurrency.v3.GradientControllerConfig.MinimumRTTCalculationParams.buffer>`.
+    // Unset or zero preserves the existing percentage-only behavior.
+    google.protobuf.Duration min_latency_delta = 7 [(validate.rules).duration = {gte {}}];
   }
 
   // The percentile to use when summarizing aggregated samples. Defaults to p50.
