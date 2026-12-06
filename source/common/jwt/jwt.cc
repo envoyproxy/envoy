@@ -19,13 +19,22 @@ namespace JwtVerify {
 
 namespace {
 
+// ML-DSA, from RFC 9964. The OpenSSL compatibility layer does not provide it.
+bool isMlDsa([[maybe_unused]] absl::string_view alg) {
+#ifdef ENVOY_SSL_OPENSSL
+  return false;
+#else
+  return alg == "ML-DSA-44" || alg == "ML-DSA-65" || alg == "ML-DSA-87";
+#endif
+}
+
 bool isImplemented(absl::string_view alg) {
   static const absl::flat_hash_set<absl::string_view> implemented_algs = {
       {"ES256"}, {"ES384"}, {"ES512"}, {"HS256"}, {"HS384"}, {"HS512"}, {"RS256"},
       {"RS384"}, {"RS512"}, {"PS256"}, {"PS384"}, {"PS512"}, {"EdDSA"},
   };
 
-  return implemented_algs.contains(alg);
+  return implemented_algs.contains(alg) || isMlDsa(alg);
 }
 
 } // namespace
