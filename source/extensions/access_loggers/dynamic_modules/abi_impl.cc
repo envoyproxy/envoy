@@ -17,6 +17,36 @@ using Envoy::Extensions::DynamicModules::ContextAccessor;
 using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
 using Envoy::Extensions::DynamicModules::MetricRegistry;
 
+namespace {
+
+// Returns the value of a field of the filter state object stored under key, or monostate if the
+// source has no filter state, no object is stored under key, or the object has no field access.
+StreamInfo::FilterState::Object::FieldType getFilterStateField(
+    const StreamInfo::StreamInfo& stream_info, envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field) {
+  const StreamInfo::FilterState* filter_state = nullptr;
+  switch (source) {
+  case envoy_dynamic_module_type_filter_state_source_Downstream:
+    filter_state = &stream_info.filterState();
+    break;
+  case envoy_dynamic_module_type_filter_state_source_Upstream:
+    if (const auto upstream = stream_info.upstreamInfo(); upstream.has_value()) {
+      filter_state = upstream->upstreamFilterState().get();
+    }
+    break;
+  }
+  if (filter_state == nullptr) {
+    return absl::monostate{};
+  }
+  const auto* object = filter_state->getDataReadOnlyGeneric(absl::string_view(key.ptr, key.length));
+  if (object == nullptr || !object->hasFieldSupport()) {
+    return absl::monostate{};
+  }
+  return object->getField(absl::string_view(field.ptr, field.length));
+}
+
+} // namespace
+
 extern "C" {
 
 // -----------------------------------------------------------------------------
@@ -740,6 +770,37 @@ bool envoy_dynamic_module_callback_access_logger_get_local_reply_body(
     envoy_dynamic_module_type_envoy_buffer* result) {
   auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
   return ContextAccessor::getLocalReplyBody(*logger->log_context_, result);
+}
+
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto value = getFilterStateField(*logger->stream_info_, source, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto value = getFilterStateField(*logger->stream_info_, source, key, field);
+  const auto* number_value = absl::get_if<int64_t>(&value);
+  if (number_value == nullptr) {
+    return false;
+  }
+  *result = *number_value;
+  return true;
 }
 
 // -----------------------------------------------------------------------------
