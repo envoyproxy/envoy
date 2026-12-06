@@ -1173,6 +1173,52 @@ TEST(DefaultCertValidatorTest, SharesCaCertsAcrossContexts) {
   EXPECT_EQ(getCaCertCache(context.singletonManager())->size(), 2);
 }
 
+class ShareCaStoreTest : public testing::TestWithParam<bool> {
+protected:
+  X509_STORE* initStore(const std::string& ca_cert, bssl::UniquePtr<SSL_CTX>& ssl_ctx) {
+    configs_.push_back(makeSuppressConfig(ca_cert, false));
+    validators_.push_back(
+        std::make_unique<DefaultCertValidator>(configs_.back().get(), stats_, context_));
+    ssl_ctx.reset(SSL_CTX_new(TLS_method()));
+    std::vector<SSL_CTX*> contexts = {ssl_ctx.get()};
+    EXPECT_OK(validators_.back()->initializeSslContexts(contexts, false, *store_.rootScope()));
+    X509_STORE* cert_store = SSL_CTX_get_cert_store(ssl_ctx.get());
+    EXPECT_FALSE(sk_X509_OBJECT_num(X509_STORE_get0_objects(cert_store)) == 0);
+    return cert_store;
+  }
+
+  TestScopedRuntime scoped_runtime_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::TestUtil::TestStore store_;
+  SslStats stats_ = generateSslStats(*store_.rootScope());
+  std::vector<TestCertificateValidationContextConfigPtr> configs_;
+  std::vector<std::unique_ptr<DefaultCertValidator>> validators_;
+};
+
+INSTANTIATE_TEST_SUITE_P(GuardOnOff, ShareCaStoreTest, testing::Bool());
+
+// With the guard on, contexts trusting the same CA content point at one filled store; different CA
+// content gets its own. With the guard off, every context fills its own store.
+TEST_P(ShareCaStoreTest, SharesStoreForIdenticalCa) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.share_tls_ca_store", GetParam() ? "true" : "false"}});
+  const std::string ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+  const std::string other_ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/fake_ca_cert.pem"));
+
+  bssl::UniquePtr<SSL_CTX> ctx1, ctx2, ctx3;
+  X509_STORE* store1 = initStore(ca_cert, ctx1);
+  X509_STORE* store2 = initStore(ca_cert, ctx2);
+  X509_STORE* store3 = initStore(other_ca_cert, ctx3);
+  EXPECT_EQ(store1 == store2, GetParam());
+  EXPECT_NE(store1, store3);
+
+  // The shared store outlives the context that first filled it.
+  ctx1.reset();
+  EXPECT_FALSE(sk_X509_OBJECT_num(X509_STORE_get0_objects(store2)) == 0);
+}
+
 } // namespace Tls
 } // namespace TransportSockets
 } // namespace Extensions
