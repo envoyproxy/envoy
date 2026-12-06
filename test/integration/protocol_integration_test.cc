@@ -73,6 +73,51 @@ void setDoNotValidateRouteConfig(
   route_config->mutable_validate_clusters()->set_value(false);
 };
 
+TEST_P(DownstreamProtocolIntegrationTest, PerWorkerRequestStats) {
+  autonomous_upstream_ = true;
+  concurrency_ = 2;
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_static_resources()
+        ->mutable_listeners(0)
+        ->mutable_connection_balance_config()
+        ->mutable_exact_balance();
+  });
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        hcm.set_stat_prefix("per_worker_test");
+        hcm.set_emit_per_worker_stats(true);
+      });
+  initialize();
+
+  const std::string first_counter = "http.per_worker_test.worker_0.downstream_rq_total";
+  const std::string second_counter = "http.per_worker_test.worker_1.downstream_rq_total";
+  EXPECT_EQ(nullptr, test_server_->counter(first_counter));
+  EXPECT_EQ(nullptr, test_server_->counter(second_counter));
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto second_client = makeHttpConnection(lookupPort("http"));
+  for (uint32_t i = 0; i < 3; ++i) {
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+  }
+  auto response = second_client->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  test_server_->waitForCounterExists(first_counter);
+  test_server_->waitForCounterExists(second_counter);
+  const uint64_t first_requests = test_server_->counter(first_counter)->value();
+  const uint64_t second_requests = test_server_->counter(second_counter)->value();
+  EXPECT_EQ(4, first_requests + second_requests);
+  EXPECT_EQ(1, std::min(first_requests, second_requests));
+  EXPECT_EQ(3, std::max(first_requests, second_requests));
+  EXPECT_EQ(4, test_server_->counter("http.per_worker_test.downstream_rq_total")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("http.per_worker_test.worker_2.downstream_rq_total"));
+
+  codec_client_->close();
+  second_client->close();
+}
+
 TEST_P(ProtocolIntegrationTest, TrailerSupportHttp1) {
   config_helper_.addConfigModifier(setEnableDownstreamTrailersHttp1());
   config_helper_.addConfigModifier(setEnableUpstreamTrailersHttp1());
