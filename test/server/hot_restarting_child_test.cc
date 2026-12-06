@@ -11,6 +11,7 @@
 #include "test/server/hot_restart_udp_forwarding_test_helper.h"
 #include "test/server/utility.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
 #include "gtest/gtest.h"
@@ -156,6 +157,42 @@ public:
   virtual bool hotRestartIsSkipped() const { return false; }
   virtual bool skipParentStats() const { return false; }
 };
+
+TEST_F(HotRestartingChildTest, TerminatesDrainedParentAfterMergingStats) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  Stats::TestUtil::TestStore store;
+  HotRestartMessage::Reply::Stats stats;
+  stats.set_ready_to_terminate(true);
+  (*stats.mutable_counter_deltas())["parent.counter"] = 7;
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
+    EXPECT_EQ(FakeHotRestartingParent::requestCase(msg), HotRestartMessage::Request::kTerminate);
+    return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
+  });
+
+  hot_restarting_child_->mergeParentStats(store, stats);
+
+  EXPECT_EQ(store.counter("parent.counter").value(), 7);
+  EXPECT_TRUE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  EXPECT_EQ(hot_restarting_child_->getParentStats(), nullptr);
+  hot_restarting_child_->sendParentTerminateRequest();
+}
+
+TEST_F(HotRestartingChildTest, RequiresEnabledGuardAndReadinessAcknowledgement) {
+  TestScopedRuntime runtime;
+  Stats::TestUtil::TestStore store;
+  HotRestartMessage::Reply::Stats stats;
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).Times(0);
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent",
+                          enabled ? "true" : "false"}});
+    stats.set_ready_to_terminate(!enabled);
+    hot_restarting_child_->mergeParentStats(store, stats);
+    EXPECT_FALSE(HotRestartUdpForwardingTestHelper(*hot_restarting_child_).parentTerminated());
+  }
+  hot_restarting_child_.reset();
+}
 
 class HotRestartingChildWithSkipTest : public HotRestartingChildTest {
 public:
@@ -399,13 +436,31 @@ public:
 };
 
 TEST_F(HotRestartingChildWaitingForParentTest, ServicesUdpForwardingWhileWaitingForParentStats) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.hot_restart_terminate_drained_parent", "true"}});
+  Stats::TestUtil::TestStore store;
+  testing::MockFunction<void()> taken_over;
+  hot_restarting_child_->registerParentDrainedCallback(test_listener_addr_,
+                                                       taken_over.AsStdFunction());
+  HotRestartMessage::Reply::Stats drained;
+  drained.set_udp_listeners_drained(true);
+  EXPECT_CALL(taken_over, Call());
+  hot_restarting_child_->mergeParentStats(store, drained);
+  EXPECT_FALSE(helper_->parentTerminated());
+  EXPECT_TRUE(Network::HotRestartDrainTracker::hasPendingWork());
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
     EXPECT_EQ(FakeHotRestartingParent::requestCase(msg), envoy::HotRestartMessage::Request::kStats);
+    HotRestartMessage sent;
+    EXPECT_TRUE(
+        sent.ParseFromArray(static_cast<uint8_t*>(msg->msg_iov[0].iov_base) + sizeof(uint64_t),
+                            msg->msg_iov[0].iov_len - sizeof(uint64_t)));
+    EXPECT_TRUE(sent.request().stats().stop_udp_listeners());
     return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
   });
   parentRepliesOnlyAfterForwardIsRead();
   expectPacketDelivered();
 
+  std::string last_forward = forwarded_wire_;
   std::unique_ptr<envoy::HotRestartMessage> reply = hot_restarting_child_->getParentStats();
   ASSERT_NE(reply, nullptr);
   EXPECT_EQ(reply->reply().stats().gauges().at("parent.gauge"), 7);
@@ -413,6 +468,15 @@ TEST_F(HotRestartingChildWaitingForParentTest, ServicesUdpForwardingWhileWaiting
   // The reply was not available on the first read of the main socket.
   EXPECT_GE(main_socket_polls_, 1);
   EXPECT_FALSE(helper_->parentUnresponsive());
+
+  // A final packet can arrive on the separate forwarding stream alongside the readiness reply.
+  forwarded_wire_ = std::move(last_forward);
+  expectPacketDelivered();
+  reply->mutable_reply()->mutable_stats()->set_ready_to_terminate(true);
+  fake_parent_->expectParentTerminateMessages();
+  hot_restarting_child_->mergeParentStats(store, reply->reply().stats());
+  EXPECT_TRUE(helper_->parentTerminated());
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest,
@@ -485,6 +549,7 @@ TEST_F(HotRestartingChildWaitingForParentTest, WritesParentOffAfterReplyTimeout)
   fake_parent_->expectParentTerminateMessages();
   hot_restarting_child_->sendParentTerminateRequest();
   EXPECT_TRUE(helper_->parentTerminated());
+  EXPECT_FALSE(Network::HotRestartDrainTracker::hasPendingWork());
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest, CompletesDrainsWhenProbeFindsParentGone) {

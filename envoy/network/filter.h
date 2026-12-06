@@ -766,6 +766,9 @@ class UdpListenerReadFilter {
 public:
   virtual ~UdpListenerReadFilter() = default;
 
+  // Stateful filters must account for all sessions and buffered work before opting into early exit.
+  virtual bool isDrained() const { return false; }
+
   /**
    * Called when a new data packet is received on a UDP listener.
    * @param data supplies the read data which may be modified.

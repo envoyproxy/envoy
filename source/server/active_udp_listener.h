@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 
 #include "envoy/network/connection_handler.h"
 #include "envoy/network/filter.h"
@@ -55,8 +57,10 @@ protected:
   Network::UdpConnectionHandler& parent_;
   Network::Socket& listen_socket_;
   Network::UdpListenerPtr udp_listener_;
+  Event::Dispatcher& udp_dispatcher_{udp_listener_->dispatcher()};
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
+  std::optional<Network::HotRestartDrainTracker> hot_restart_drain_tracker_{std::in_place};
 };
 
 /**
@@ -101,12 +105,20 @@ public:
   void resumeListening() override { udp_listener_->enable(); }
   void shutdownListener(const Network::ExtraShutdownListenerOptions& options) override {
     if (options.non_dispatched_udp_packet_handler_) {
-      // Keep the listener alive during hot restart drain. Forward datagrams of unknown sessions to
-      // the child only when the guard is enabled, otherwise keep serving them locally on the
-      // draining parent rather than forwarding each over the hot restart RPC.
-      if (Runtime::runtimeFeatureEnabled(
+      // Keep the listener alive during hot restart drain. Early termination requires forwarding
+      // unknown sessions to the child; otherwise honor the handoff guard.
+      const bool terminate_drained_parent = Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.hot_restart_terminate_drained_parent");
+      if (terminate_drained_parent ||
+          Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
         non_dispatched_udp_packet_handler_ = options.non_dispatched_udp_packet_handler_;
+        if (terminate_drained_parent && active_sessions_.empty() &&
+            std::all_of(read_filters_.begin(), read_filters_.end(),
+                        [](const auto& filter) { return filter->isDrained(); }) &&
+            udp_packet_writer_->flush().ok()) {
+          hot_restart_drain_tracker_.reset();
+        }
       }
       return;
     }
