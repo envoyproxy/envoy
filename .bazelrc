@@ -504,3 +504,7 @@ build:docker-tsan --config=tsan
 try-import %workspace%/clang.bazelrc
 try-import %workspace%/user.bazelrc
 try-import %workspace%/local_tsan.bazelrc
+
+# Interpret the Rust SDK tests with the pinned Miri toolchain.
+build:miri --extra_toolchains=@rust_miri//:toolchain
+build:miri --//source/extensions/dynamic_modules/sdk/rust:miri=true
