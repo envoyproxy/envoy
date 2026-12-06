@@ -197,6 +197,11 @@ void DeltaSubscriptionState::handleGoodResponse(
 
   auto non_heartbeat_resources_span = absl::MakeConstSpan(
       message.resources().data(), last_non_heartbeat - message.resources().begin());
+  // TODO(wbpcode): if some watches applied their resources but others rejected theirs (a
+  // WatchUpdateException, or LDS/CDS applying the valid resources and returning an error), the
+  // throw below skips the version and TTL bookkeeping for the applied resources too. That leaves
+  // stale versions in initial_resource_versions, keeps stale TTL timers, and NACKs later
+  // heartbeats. Record state for the resources that weren't rejected before propagating the error.
   callbacks().onConfigUpdate(non_heartbeat_resources_span, message.removed_resources(),
                              message.system_version_info());
 

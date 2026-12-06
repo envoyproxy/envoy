@@ -1329,6 +1329,35 @@ TEST_F(DeltaSubscriptionStateTest, TypeUrlMismatch) {
   handleResponse(message);
 }
 
+TEST_F(DeltaSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatches) {
+  envoy::service::discovery::v3::DeltaDiscoveryResponse message;
+  *message.mutable_resources() = populateRepeatedResource({{"name1", "version1A"}});
+  message.set_system_version_info("debug1");
+  message.set_nonce("nonce1");
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce(Throw(WatchUpdateException("name1: bad, name2: worse")));
+  // The WatchMap has already notified the failing watches.
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _)).Times(0);
+  UpdateAck ack = handleResponse(message);
+  EXPECT_EQ("nonce1", ack.nonce_);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("name1: bad, name2: worse", ack.error_detail_.message());
+}
+
+TEST_F(DeltaSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
+  envoy::service::discovery::v3::DeltaDiscoveryResponse message;
+  *message.mutable_resources() = populateRepeatedResource({{"name1", "version1A"}});
+  message.set_system_version_info("debug1");
+  message.set_nonce("nonce1");
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce(Throw(EnvoyException("validator failed")));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _));
+  UpdateAck ack = handleResponse(message);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("validator failed", ack.error_detail_.message());
+}
+
 // Verifies that an update that is NACKed doesn't update the tracked
 // versions of the registered resources.
 TEST_F(DeltaSubscriptionStateTest, NoVersionUpdateOnNack) {
