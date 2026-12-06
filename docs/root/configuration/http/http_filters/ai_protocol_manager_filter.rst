@@ -381,13 +381,15 @@ unpacked into its ``TokenUsage`` fields (see :ref:`attributes
 <arch_overview_attributes>`). In an access log, ``%TYPED_CEL%`` keeps counts as
 JSON numbers:
 
-.. literalinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
-    :language: yaml
-    :lines: 14-26
-    :lineno-start: 14
-    :emphasize-lines: 6-13
-    :linenos:
-    :caption: :download:`ai-protocol-manager-token-usage-cel.yaml <_include/ai-protocol-manager-token-usage-cel.yaml>`
+.. yamlinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
+    :emphasize:
+       [name=envoy.access_loggers.stdout]
+          typed_config.log_format.json_format
 
 For a response with 12 input and 30 output tokens and no cache details, this
 logs:
