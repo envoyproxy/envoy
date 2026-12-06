@@ -1468,6 +1468,11 @@ TEST_F(Http2ConnPoolImplTest, SettingsFrameIncreaseAttachesPendingStream) {
   ActiveTestRequest r2(*this, 0, false);
   CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
 
+  // A SETTINGS frame that frees no stream, here a repeat of the limit, leaves the stream queued.
+  test_clients_[0].codec_client_->onSettings(settings);
+  CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
+  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 0);
+
   // Raising the limit makes the client ready and attaches the queued stream.
   expectStreamConnect(0, r2);
   settings.max_concurrent_streams_ = 10;
