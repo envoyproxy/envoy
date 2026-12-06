@@ -44,16 +44,21 @@ public:
       Server::Configuration::TransportSocketFactoryContext& factory_context,
       Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope);
 
-  // When `previous` is set and envoy.reloadable_features.reuse_unchanged_transport_socket_factories
-  // is enabled, each named match whose transport_socket config equals the one in `previous` reuses
-  // the factory already built there instead of building a new one.
+  // When `previous` is set with the same `reuse_key` and
+  // envoy.reloadable_features.reuse_unchanged_transport_socket_factories is enabled, each named
+  // match whose transport_socket config equals the one in `previous` reuses the factory already
+  // built there instead of building a new one.
   static absl::StatusOr<std::unique_ptr<TransportSocketMatcherImpl>> create(
       const Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch>&
           socket_matches,
       OptRef<const xds::type::matcher::v3::Matcher> transport_socket_matcher,
       Server::Configuration::TransportSocketFactoryContext& factory_context,
       Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
-      const TransportSocketMatcherImpl* previous = nullptr);
+      const TransportSocketMatcherImpl* previous = nullptr, uint64_t reuse_key = 0);
+
+  // A hash of the cluster config apart from its transport socket matches and endpoints, so match
+  // factories are reused only when nothing else in the cluster changed.
+  static uint64_t reuseKey(const envoy::config::cluster::v3::Cluster& cluster);
 
   using SharedTransportSocketFactory = std::shared_ptr<Network::UpstreamTransportSocketFactory>;
 
@@ -119,16 +124,17 @@ protected:
       OptRef<const xds::type::matcher::v3::Matcher> transport_socket_matcher,
       Server::Configuration::TransportSocketFactoryContext& factory_context,
       Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
-      const TransportSocketMatcherImpl* previous, absl::Status& creation_status);
+      const TransportSocketMatcherImpl* previous, uint64_t reuse_key,
+      absl::Status& creation_status);
 
   TransportSocketMatchStats generateStats(const std::string& prefix) const;
 
 private:
   // A match factory that a later version of the cluster may reuse. It owns the factory context
-  // and keeps alive the stats scope the factory was built with, since the factory holds
-  // references to both and may outlive the matcher and cluster that built it. The context's init
-  // manager belongs to the building cluster; secret providers only use it at construction, and
-  // later secret updates reach the factory through its own callbacks.
+  // and its own child of the cluster's stats scope, since the factory holds references to both
+  // and may outlive the matcher and cluster that built it. The context's init manager belongs to
+  // the building cluster; secret providers only use it at construction, and later secret updates
+  // reach the factory through its own callbacks.
   struct ReusableFactory {
     envoy::config::core::v3::TransportSocket config;
     Stats::ScopeSharedPtr scope;
@@ -182,6 +188,7 @@ private:
 
   Stats::Scope& stats_scope_;
   const bool reuse_factories_;
+  const uint64_t reuse_key_;
   // Populated only when reuse_factories_ is true. Keyed by match name.
   absl::flat_hash_map<std::string, ReusableFactorySharedPtr> reusable_factories_;
   FactoryMatch default_match_;

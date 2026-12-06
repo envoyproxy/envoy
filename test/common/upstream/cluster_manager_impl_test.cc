@@ -407,6 +407,29 @@ TEST_F(ClusterManagerImplTest, ClusterUpdateReusesUnchangedTransportSocketFactor
   EXPECT_EQ(1, factory_.stats_.counter("cluster_manager.cluster_modified").value());
   EXPECT_EQ(factory_a, resolve("a"));
   EXPECT_NE(factory_a, resolve("b"));
+
+  // An endpoint change keeps the match factories.
+  envoy::config::cluster::v3::Cluster v3 = parseClusterFromV3Yaml(
+      fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                  fmt::format(fmt::runtime(match_yaml), "b")));
+  v3.mutable_load_assignment()
+      ->mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_port_value(11002);
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v3, "v3"));
+  EXPECT_EQ(factory_a, resolve("a"));
+
+  // Any other change rebuilds them. The previous version is kept alive so its factory's address
+  // cannot be reused.
+  ClusterInfoConstSharedPtr v3_info =
+      cluster_manager_->clusters().active_clusters_.find("cluster_1")->second.get().info();
+  envoy::config::cluster::v3::Cluster v4 = v3;
+  v4.set_alt_stat_name("renamed");
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v4, "v4"));
+  EXPECT_NE(factory_a, resolve("a"));
 }
 
 TEST_F(ClusterManagerImplTest, NoSdsConfig) {
