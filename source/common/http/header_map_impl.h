@@ -242,13 +242,18 @@ protected:
       if (!lazy_map_.empty()) {
         // Lazy map is used, iterate over its elements and remove those that satisfy the predicate
         // from the map and from the list.
+        // Each map key is a view into the key of the first entry inserted for it. If that entry is
+        // removed while other entries with the same key remain, the map key would dangle.
+        bool removed_map_key_owner = false;
         for (auto map_it = lazy_map_.begin(); map_it != lazy_map_.end();) {
           auto& values_vec = map_it->second;
           ASSERT(!values_vec.empty());
           // The following call to absl::erase_if removes the elements that satisfy the
           // UnaryPredicate and resizes the vector.
+          bool removed_key_owner = false;
           absl::erase_if(values_vec, [&](HeaderNode it) {
             if (p(*(it->entry_))) {
+              removed_key_owner |= map_it->first.data() == it->key().getStringView().data();
               // Remove the element from the list.
               if (pseudo_headers_end_ == it->entry_) {
                 pseudo_headers_end_++;
@@ -263,8 +268,13 @@ protected:
           if (values_vec.empty()) {
             lazy_map_.erase(map_it++);
           } else {
+            removed_map_key_owner |= removed_key_owner;
             map_it++;
           }
+        }
+        // Drop the map so that the next lookup rebuilds it with keys that point into live entries.
+        if (removed_map_key_owner) {
+          lazy_map_.clear();
         }
       } else {
         // The lazy map isn't used, iterate over the list elements and remove elements that satisfy
