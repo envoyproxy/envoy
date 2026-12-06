@@ -10,35 +10,129 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/empty_string.h"
+#include "source/common/common/logger.h"
 #include "source/common/config/metadata.h"
 #include "source/common/config/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/hash/hash.h"
+
 namespace Envoy {
 namespace Router {
 
 namespace {
-bool populateDescriptor(const std::vector<RateLimit::DescriptorProducerPtr>& actions,
-                        std::vector<RateLimit::DescriptorEntry>& descriptor_entries,
-                        const std::string& local_service_cluster,
-                        const Http::RequestHeaderMap& headers, const StreamInfo::StreamInfo& info) {
-  bool result = true;
-  for (const RateLimit::DescriptorProducerPtr& action : actions) {
-    RateLimit::DescriptorEntry descriptor_entry;
-    result = result &&
-             action->populateDescriptor(descriptor_entry, local_service_cluster, headers, info);
-    if (!result) {
-      break;
-    }
-    if (!descriptor_entry.key_.empty()) {
-      descriptor_entries.push_back(descriptor_entry);
+
+struct DescriptorEntriesPtrHash {
+  size_t operator()(const RateLimit::DescriptorEntries* entries) const {
+    return absl::HashOf(*entries);
+  }
+};
+
+struct DescriptorEntriesPtrEq {
+  bool operator()(const RateLimit::DescriptorEntries* lhs,
+                  const RateLimit::DescriptorEntries* rhs) const {
+    return *lhs == *rhs;
+  }
+};
+
+void appendNonEmptyEntries(RateLimit::DescriptorEntries& dst,
+                           const RateLimit::DescriptorEntries& src) {
+  for (const RateLimit::DescriptorEntry& entry : src) {
+    if (!entry.key_.empty()) {
+      dst.push_back(entry);
     }
   }
-  return result;
+}
+
+void moveNonEmptyEntries(RateLimit::DescriptorEntries& dst, RateLimit::DescriptorEntries& src) {
+  for (RateLimit::DescriptorEntry& entry : src) {
+    if (!entry.key_.empty()) {
+      dst.push_back(std::move(entry));
+    }
+  }
 }
 
 } // namespace
+
+bool populateDescriptorEntries(const std::vector<RateLimit::DescriptorProducerPtr>& actions,
+                               std::vector<RateLimit::DescriptorEntries>& expanded_entries,
+                               const std::string& local_service_cluster,
+                               const Http::RequestHeaderMap& headers,
+                               const StreamInfo::StreamInfo& info) {
+  expanded_entries.clear();
+  expanded_entries.emplace_back();
+  std::vector<RateLimit::DescriptorEntries> action_tuples;
+
+  for (const RateLimit::DescriptorProducerPtr& action : actions) {
+    action_tuples.clear();
+    if (!action->populateDescriptors(action_tuples, local_service_cluster, headers, info) ||
+        action_tuples.empty()) {
+      expanded_entries.clear();
+      return false;
+    }
+
+    if (action_tuples.size() == 1) {
+      RateLimit::DescriptorEntries& tuple = action_tuples.front();
+      if (!tuple.empty()) {
+        if (expanded_entries.size() == 1) {
+          moveNonEmptyEntries(expanded_entries.front(), tuple);
+        } else {
+          for (RateLimit::DescriptorEntries& entries : expanded_entries) {
+            appendNonEmptyEntries(entries, tuple);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (action_tuples.size() > MaxDescriptorsPerPolicy / expanded_entries.size()) {
+      ENVOY_LOG_EVERY_POW_2_TO_LOGGER(
+          Logger::Registry::getLog(Logger::Id::router), warn,
+          "Rate limit policy descriptor fan-out exceeded maximum of {} descriptors; skipping "
+          "policy",
+          MaxDescriptorsPerPolicy);
+      expanded_entries.clear();
+      return false;
+    }
+
+    std::vector<RateLimit::DescriptorEntries> next_expanded;
+    next_expanded.reserve(expanded_entries.size() * action_tuples.size());
+    for (const RateLimit::DescriptorEntries& prefix : expanded_entries) {
+      for (const RateLimit::DescriptorEntries& tuple : action_tuples) {
+        RateLimit::DescriptorEntries combined;
+        combined.reserve(prefix.size() + tuple.size());
+        combined.insert(combined.end(), prefix.begin(), prefix.end());
+        appendNonEmptyEntries(combined, tuple);
+        next_expanded.emplace_back(std::move(combined));
+      }
+    }
+    expanded_entries = std::move(next_expanded);
+  }
+
+  // Deduplicate resulting descriptors (preserving order) when fan-out produced multiple entries
+  // so duplicate or empty-key-collapsed tuples do not charge quota multiple times.
+  if (expanded_entries.size() > 1) {
+    absl::flat_hash_set<const RateLimit::DescriptorEntries*, DescriptorEntriesPtrHash,
+                        DescriptorEntriesPtrEq>
+        seen;
+    seen.reserve(expanded_entries.size());
+    size_t write_idx = 0;
+    for (size_t read_idx = 0; read_idx < expanded_entries.size(); ++read_idx) {
+      if (!seen.contains(&expanded_entries[read_idx])) {
+        if (write_idx != read_idx) {
+          expanded_entries[write_idx] = std::move(expanded_entries[read_idx]);
+        }
+        seen.insert(&expanded_entries[write_idx]);
+        ++write_idx;
+      }
+    }
+    expanded_entries.resize(write_idx);
+  }
+
+  return true;
+}
 
 // Ratelimit::DescriptorProducer
 bool MatchInputRateLimitDescriptor::populateDescriptor(RateLimit::DescriptorEntry& descriptor_entry,
@@ -548,17 +642,28 @@ void RateLimitPolicyEntryImpl::populateDescriptors(std::vector<RateLimit::Descri
                                                    const std::string& local_service_cluster,
                                                    const Http::RequestHeaderMap& headers,
                                                    const StreamInfo::StreamInfo& info) const {
-  RateLimit::Descriptor descriptor;
-  const bool result =
-      populateDescriptor(actions_, descriptor.entries_, local_service_cluster, headers, info);
-
-  if (limit_override_) {
-    limit_override_.value()->populateOverride(descriptor, &info.dynamicMetadata());
+  std::vector<RateLimit::DescriptorEntries> expanded_entries;
+  if (!populateDescriptorEntries(actions_, expanded_entries, local_service_cluster, headers,
+                                 info)) {
+    return;
   }
 
-  if (result) {
-    descriptor.x_ratelimit_option_ = x_ratelimit_option_;
-    descriptors.emplace_back(descriptor);
+  RateLimit::Descriptor base_descriptor;
+  if (limit_override_) {
+    limit_override_.value()->populateOverride(base_descriptor, &info.dynamicMetadata());
+  }
+  base_descriptor.x_ratelimit_option_ = x_ratelimit_option_;
+
+  if (expanded_entries.size() == 1) {
+    base_descriptor.entries_ = std::move(expanded_entries.front());
+    descriptors.emplace_back(std::move(base_descriptor));
+    return;
+  }
+
+  for (RateLimit::DescriptorEntries& entries : expanded_entries) {
+    RateLimit::Descriptor descriptor = base_descriptor;
+    descriptor.entries_ = std::move(entries);
+    descriptors.emplace_back(std::move(descriptor));
   }
 }
 
@@ -566,11 +671,13 @@ void RateLimitPolicyEntryImpl::populateLocalDescriptors(
     std::vector<Envoy::RateLimit::LocalDescriptor>& descriptors,
     const std::string& local_service_cluster, const Http::RequestHeaderMap& headers,
     const StreamInfo::StreamInfo& info) const {
-  RateLimit::LocalDescriptor descriptor({});
-  const bool result =
-      populateDescriptor(actions_, descriptor.entries_, local_service_cluster, headers, info);
-  if (result) {
-    descriptors.emplace_back(descriptor);
+  std::vector<RateLimit::DescriptorEntries> expanded_entries;
+  if (!populateDescriptorEntries(actions_, expanded_entries, local_service_cluster, headers,
+                                 info)) {
+    return;
+  }
+  for (RateLimit::DescriptorEntries& entries : expanded_entries) {
+    descriptors.emplace_back(Envoy::RateLimit::LocalDescriptor{std::move(entries)});
   }
 }
 

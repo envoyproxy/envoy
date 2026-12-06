@@ -192,16 +192,13 @@ void RateLimitPolicy::populateDescriptors(const Http::RequestHeaderMap& headers,
                                           const StreamInfo::StreamInfo& stream_info,
                                           const std::string& local_service_cluster,
                                           RateLimitDescriptors& descriptors) const {
-  Envoy::RateLimit::Descriptor descriptor;
-  for (const Envoy::RateLimit::DescriptorProducerPtr& action : actions_) {
-    Envoy::RateLimit::DescriptorEntry entry;
-    if (!action->populateDescriptor(entry, local_service_cluster, headers, stream_info)) {
-      return;
-    }
-    if (!entry.key_.empty()) {
-      descriptor.entries_.emplace_back(std::move(entry));
-    }
+  std::vector<Envoy::RateLimit::DescriptorEntries> expanded_entries;
+  if (!Envoy::Router::populateDescriptorEntries(actions_, expanded_entries, local_service_cluster,
+                                                headers, stream_info)) {
+    return;
   }
+
+  Envoy::RateLimit::Descriptor base_descriptor;
 
   // Populate hits_addend if set.
   if (hits_addend_provider_ != nullptr) {
@@ -227,27 +224,38 @@ void RateLimitPolicy::populateDescriptors(const Http::RequestHeaderMap& headers,
     }
 
     if (success) {
-      descriptor.hits_addend_ = static_cast<uint64_t>(hits_addend);
+      base_descriptor.hits_addend_ = static_cast<uint64_t>(hits_addend);
     } else {
       ENVOY_LOG_EVERY_POW_2(warn, "Invalid hits_addend: {}", hits_addend_value.DebugString());
       return;
     }
 
   } else if (hits_addend_.has_value()) {
-    descriptor.hits_addend_ = hits_addend_.value();
+    base_descriptor.hits_addend_ = hits_addend_.value();
   }
 
   // Populate is_negative.
-  descriptor.is_negative_hits_ = is_negative_hits_;
+  base_descriptor.is_negative_hits_ = is_negative_hits_;
 
   // Populate the limit override if configured.
   if (limit_override_) {
-    limit_override_.value()->populateOverride(descriptor, &stream_info.dynamicMetadata());
+    limit_override_.value()->populateOverride(base_descriptor, &stream_info.dynamicMetadata());
   }
 
   // Populate enable_x_rate_limit_headers.
-  descriptor.x_ratelimit_option_ = x_ratelimit_option_;
-  descriptors.emplace_back(std::move(descriptor));
+  base_descriptor.x_ratelimit_option_ = x_ratelimit_option_;
+
+  if (expanded_entries.size() == 1) {
+    base_descriptor.entries_ = std::move(expanded_entries.front());
+    descriptors.emplace_back(std::move(base_descriptor));
+    return;
+  }
+
+  for (Envoy::RateLimit::DescriptorEntries& entries : expanded_entries) {
+    Envoy::RateLimit::Descriptor descriptor = base_descriptor;
+    descriptor.entries_ = std::move(entries);
+    descriptors.emplace_back(std::move(descriptor));
+  }
 }
 
 RateLimitConfig::RateLimitConfig(const Protobuf::RepeatedPtrField<ProtoRateLimit>& configs,

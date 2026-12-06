@@ -752,6 +752,7 @@ canonicalizer
 canonicalizes
 canonicalizing
 cardinality
+cartesian
 casted
 cfg
 charset
@@ -837,6 +838,7 @@ decrypt
 dedup
 dedupe
 deduplicate
+deduplicated
 deduplicates
 deduplication
 deflater

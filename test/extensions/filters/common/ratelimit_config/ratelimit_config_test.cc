@@ -17,6 +17,7 @@
 #include "test/mocks/ratelimit/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
@@ -2311,6 +2312,371 @@ actions:
 
   rate_limit_entry_->populateDescriptors(header, nullptr, stream_info_, "", descriptors_);
   EXPECT_TRUE(descriptors_.empty());
+}
+
+class MultiTupleDescriptorProducer : public Envoy::RateLimit::DescriptorProducer {
+public:
+  MultiTupleDescriptorProducer(std::vector<Envoy::RateLimit::DescriptorEntries> tuples,
+                               bool succeed = true)
+      : tuples_(std::move(tuples)), succeed_(succeed) {}
+
+  bool populateDescriptor(Envoy::RateLimit::DescriptorEntry&, const std::string&,
+                          const Http::RequestHeaderMap&,
+                          const StreamInfo::StreamInfo&) const override {
+    return false;
+  }
+
+  bool populateDescriptors(std::vector<Envoy::RateLimit::DescriptorEntries>& entry_tuples,
+                           const std::string&, const Http::RequestHeaderMap&,
+                           const StreamInfo::StreamInfo&) const override {
+    if (!succeed_) {
+      return false;
+    }
+    entry_tuples.insert(entry_tuples.end(), tuples_.begin(), tuples_.end());
+    return true;
+  }
+
+private:
+  std::vector<Envoy::RateLimit::DescriptorEntries> tuples_;
+  bool succeed_;
+};
+
+class MultiTupleDescriptorFactory : public Envoy::RateLimit::DescriptorProducerFactory {
+public:
+  MultiTupleDescriptorFactory(std::string name,
+                              std::vector<Envoy::RateLimit::DescriptorEntries> tuples,
+                              bool succeed = true)
+      : name_(std::move(name)), tuples_(std::move(tuples)), succeed_(succeed) {}
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return name_; }
+
+  absl::StatusOr<Envoy::RateLimit::DescriptorProducerPtr>
+  createDescriptorProducerFromProto(const Protobuf::Message& message,
+                                    Server::Configuration::CommonFactoryContext&) override {
+    const auto& config = dynamic_cast<const Protobuf::Struct&>(message);
+    auto it = config.fields().find("key");
+    if (it != config.fields().end() && config.fields().contains("values")) {
+      std::vector<Envoy::RateLimit::DescriptorEntries> parsed_tuples;
+      const std::string& key = it->second.string_value();
+      for (const auto& val : config.fields().at("values").list_value().values()) {
+        parsed_tuples.push_back({{key, val.string_value()}});
+      }
+      return std::make_unique<MultiTupleDescriptorProducer>(std::move(parsed_tuples), succeed_);
+    }
+    return std::make_unique<MultiTupleDescriptorProducer>(tuples_, succeed_);
+  }
+
+private:
+  std::string name_;
+  std::vector<Envoy::RateLimit::DescriptorEntries> tuples_;
+  bool succeed_;
+};
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutWithSharedFields) {
+  const std::string yaml = R"EOF(
+hits_addend:
+  number: 42
+  is_negative_hits: true
+limit:
+  rate_limit:
+    requests_per_unit: 100
+    unit: MINUTE
+x_ratelimit_option: "OFF"
+actions:
+- request_headers:
+    header_name: x-tenant
+    descriptor_key: tenant
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+- generic_key:
+    descriptor_key: metric
+    descriptor_value: tokens
+  )EOF";
+
+  MultiTupleDescriptorFactory factory(
+      "test.multi_tuple_producer",
+      {
+          {{"provider", "anthropic"}, {"model", "claude-haiku"}, {"", "ignored"}},
+          {{"provider", "openai"}, {"model", "gpt-4o"}},
+      });
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+
+  absl::Status status;
+  RateLimitPolicy policy(parseRateLimitFromV3Yaml(yaml), factory_context_, status,
+                         /*no_limit=*/false);
+  ASSERT_TRUE(status.ok());
+
+  headers_.setCopy(Http::LowerCaseString("x-tenant"), "acme");
+  policy.populateDescriptors(headers_, nullptr, stream_info_, "service_cluster", descriptors_);
+
+  ASSERT_EQ(2, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"},
+                                                 {"provider", "anthropic"},
+                                                 {"model", "claude-haiku"},
+                                                 {"metric", "tokens"}}),
+            descriptors_[0].entries_);
+  EXPECT_EQ(
+      (Envoy::RateLimit::DescriptorEntries{
+          {"tenant", "acme"}, {"provider", "openai"}, {"model", "gpt-4o"}, {"metric", "tokens"}}),
+      descriptors_[1].entries_);
+  for (const auto& descriptor : descriptors_) {
+    ASSERT_TRUE(descriptor.hits_addend_.has_value());
+    EXPECT_EQ(42, descriptor.hits_addend_.value());
+    EXPECT_TRUE(descriptor.is_negative_hits_);
+    ASSERT_TRUE(descriptor.limit_.has_value());
+    EXPECT_EQ(100, descriptor.limit_->requests_per_unit_);
+    EXPECT_EQ(envoy::type::v3::RateLimitUnit::MINUTE, descriptor.limit_->unit_);
+    EXPECT_EQ(envoy::config::route::v3::RateLimit::OFF, descriptor.x_ratelimit_option_);
+  }
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutCartesianProduct) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: a
+        values: ["1", "2"]
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: b
+        values: ["x", "y"]
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer", {});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+
+  ASSERT_EQ(4, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "1"}, {"b", "x"}}),
+            descriptors_[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "1"}, {"b", "y"}}),
+            descriptors_[1].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "2"}, {"b", "x"}}),
+            descriptors_[2].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"a", "2"}, {"b", "y"}}),
+            descriptors_[3].entries_);
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutReturnsTrueWithEmptyVectorAbortsPolicy) {
+  const std::string yaml = R"EOF(
+actions:
+- generic_key:
+    descriptor_key: prefix
+    descriptor_value: val
+- extension:
+    name: test.multi_tuple_empty
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_empty", {}, /*succeed=*/true);
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutReturnsFalseAbortsPolicy) {
+  const std::string yaml = R"EOF(
+actions:
+- generic_key:
+    descriptor_key: prefix
+    descriptor_value: val
+- extension:
+    name: test.multi_tuple_fail
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_fail", {{{"k", "v"}}}, /*succeed=*/false);
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutFollowedByFailingActionAbortsWithNoPartialOutput) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+- request_headers:
+    header_name: x-required-header
+    descriptor_key: req
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer",
+                                      {{{"model", "m1"}}, {{"model", "m2"}}});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutFollowedBySkipIfAbsentMissingHeader) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+- request_headers:
+    header_name: x-optional-header
+    descriptor_key: opt
+    skip_if_absent: true
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer",
+                                      {{{"model", "m1"}}, {{"model", "m2"}}});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+
+  ASSERT_EQ(2, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"model", "m1"}}), descriptors_[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"model", "m2"}}), descriptors_[1].entries_);
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutDeduplicatesIdenticalAndCollapsedTuples) {
+  const std::string yaml = R"EOF(
+actions:
+- generic_key:
+    descriptor_key: tenant
+    descriptor_value: acme
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer", {
+                                                                       {{"model", "m1"}},
+                                                                       {{"", "collapsed-1"}},
+                                                                       {{"model", "m2"}},
+                                                                       {{"model", "m1"}},
+                                                                       {{"", "collapsed-2"}},
+                                                                       {{"model", "m3"}},
+                                                                   });
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+  rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+
+  // Order-preserving deduplication (including shifting unique entries after duplicates):
+  // m1, collapsed (tenant only), m2, m3.
+  ASSERT_EQ(4, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"model", "m1"}}),
+            descriptors_[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}}), descriptors_[1].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"model", "m2"}}),
+            descriptors_[2].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"model", "m3"}}),
+            descriptors_[3].entries_);
+}
+
+TEST_F(RateLimitPolicyTest, MultiTupleFanOutExceedingCapLogsWarningAndAborts) {
+  const std::string yaml = R"EOF(
+actions:
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: a
+        values: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+- extension:
+    name: test.multi_tuple_producer
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+      value:
+        key: b
+        values: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  )EOF";
+
+  // 9 * 8 = 72 > Router::MaxDescriptorsPerPolicy (64).
+  MultiTupleDescriptorFactory factory("test.multi_tuple_producer", {});
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+
+  EXPECT_LOG_CONTAINS("warn", "exceeded maximum", {
+    rate_limit_entry_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors_);
+  });
+  EXPECT_TRUE(descriptors_.empty());
+}
+
+class TestResponseConsumer : public Envoy::RateLimit::ResponseConsumer {
+public:
+  Envoy::RateLimit::ResponseConsumerResult
+  consume(Envoy::RateLimit::OverallStatus overall_status,
+          absl::Span<const Envoy::RateLimit::Descriptor> descriptors,
+          absl::Span<const Envoy::RateLimit::DescriptorStatus> statuses, Http::RequestHeaderMap&,
+          StreamInfo::StreamInfo&) const override {
+    EXPECT_TRUE(statuses.empty() || statuses.size() == descriptors.size());
+    if (overall_status == Envoy::RateLimit::OverallStatus::OverLimit) {
+      return {Envoy::RateLimit::ResponseDecision::Allow, /*clear_route_cache=*/true};
+    }
+    return {};
+  }
+};
+
+class TestResponseConsumerFactory : public Envoy::RateLimit::ResponseConsumerFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return "test.response_consumer"; }
+  absl::StatusOr<Envoy::RateLimit::ResponseConsumerPtr>
+  createResponseConsumerFromProto(const Protobuf::Message&,
+                                  Server::Configuration::CommonFactoryContext&) override {
+    return std::make_unique<TestResponseConsumer>();
+  }
+};
+
+TEST_F(RateLimitPolicyTest, ResponseConsumerFactoryInterface) {
+  TestResponseConsumerFactory factory;
+  EXPECT_EQ("envoy.rate_limit_response_consumers", factory.category());
+  auto consumer_or =
+      factory.createResponseConsumerFromProto(*factory.createEmptyConfigProto(), factory_context_);
+  ASSERT_TRUE(consumer_or.ok());
+
+  Envoy::RateLimit::DescriptorStatus status;
+  EXPECT_EQ(Envoy::RateLimit::DescriptorStatus::Code::Unknown, status.code);
+  EXPECT_FALSE(status.shadow_over_limit);
+  EXPECT_FALSE(status.current_limit.has_value());
+  EXPECT_FALSE(status.limit_remaining.has_value());
+  EXPECT_FALSE(status.duration_until_reset.has_value());
+
+  status.code = Envoy::RateLimit::DescriptorStatus::Code::OverLimit;
+  status.limit_remaining = 0;
+  status.duration_until_reset = std::chrono::milliseconds(500);
+
+  descriptors_.push_back({{{"ai_target", "haiku"}}});
+  const auto result = (*consumer_or)
+                          ->consume(Envoy::RateLimit::OverallStatus::OverLimit, descriptors_,
+                                    absl::MakeConstSpan(&status, 1), headers_, stream_info_);
+  EXPECT_EQ(Envoy::RateLimit::ResponseDecision::Allow, result.decision);
+  EXPECT_TRUE(result.clear_route_cache);
+
+  const auto error_result = (*consumer_or)
+                                ->consume(Envoy::RateLimit::OverallStatus::Error, descriptors_, {},
+                                          headers_, stream_info_);
+  EXPECT_EQ(Envoy::RateLimit::ResponseDecision::Default, error_result.decision);
+  EXPECT_FALSE(error_result.clear_route_cache);
 }
 
 } // namespace
