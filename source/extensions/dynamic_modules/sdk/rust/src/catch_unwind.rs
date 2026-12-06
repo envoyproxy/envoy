@@ -154,18 +154,18 @@ use crate::buffer::EnvoyBuffer;
 use crate::http::{EnvoyHttpFilter, HttpFilter};
 
 /// Fail-closed 500 response sent when an HTTP filter panics on the request path.
-fn send_500<EHF: EnvoyHttpFilter>(envoy: &mut EHF) {
+pub(crate) fn send_500<EHF: EnvoyHttpFilter>(envoy: &mut EHF) {
   envoy.send_response(
     500,
     &[("content-type", b"text/plain")],
     Some(b"Internal Server Error: filter panic"),
-    None,
+    Some("dynamic_module_filter_panic"),
   );
 }
 
 /// Reset the stream when an HTTP filter panics on the response path.
 /// We can't send a 500 at this point because response headers may already be sent downstream.
-fn reset_stream<EHF: EnvoyHttpFilter>(envoy: &mut EHF) {
+pub(crate) fn reset_stream<EHF: EnvoyHttpFilter>(envoy: &mut EHF) {
   envoy.reset_stream(
     abi::envoy_dynamic_module_type_http_filter_stream_reset_reason::LocalReset,
     "filter panic",

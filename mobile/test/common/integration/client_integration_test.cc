@@ -187,6 +187,10 @@ public:
     if (upstream_connection_) {
       ASSERT_TRUE(upstream_connection_->close());
       ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+      // A callback that was posted to the thread of the connection (eg `encodeResetStream()`)
+      // can still be running when the disconnect that it caused is seen here. Wait for it to
+      // complete before the connection is destroyed.
+      ASSERT_TRUE(upstream_connection_->waitForNoPost());
       upstream_connection_.reset();
     }
     BaseClientIntegrationTest::TearDown();
@@ -1427,6 +1431,7 @@ TEST_P(ClientIntegrationTest, CancelDuringResponse) {
   if (getCodecType() == Http::CodecType::HTTP3) {
     ASSERT_TRUE(upstream_connection_->close());
     ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+    ASSERT_TRUE(upstream_connection_->waitForNoPost());
     upstream_connection_.reset();
     ASSERT_TRUE(
         waitForCounter("http3.upstream.tx.quic_connection_close_error_code_QUIC_NO_ERROR", Ge(1)));
@@ -1896,6 +1901,7 @@ TEST_P(ClientIntegrationTest, HttpsWithEarlyData) {
   // Close connection to force reconnect and use session ticket
   ASSERT_TRUE(upstream_connection_->close());
   ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+  ASSERT_TRUE(upstream_connection_->waitForNoPost());
   upstream_connection_.reset();
   ASSERT_TRUE(waitForCounter("cluster.base.upstream_cx_destroy", Ge(old_upstream_cx_destroy + 1)));
 

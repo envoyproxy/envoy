@@ -376,11 +376,9 @@ typed_config:
 // (IPv6). The stat prefix avoids "tcp", which collides with the tcp_proxy extraction rule.
 TEST_P(RoleBasedAccessControlNetworkFilterIntegrationTest,
        StatsTagsAndNamesAreIdenticalInBothModes) {
-  // The mode is read during server initialization, so it must be set directly rather than with
-  // addRuntimeOverride().
   const bool explicit_tags = GetParam() == Network::Address::IpVersion::v6;
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicit_tags);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicit_tags ? "true" : "false");
   initializeFilter(R"EOF(
 name: rbac
 typed_config:

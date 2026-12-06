@@ -1,3 +1,6 @@
+#include "source/common/common/assert.h"
+#include "source/common/common/thread.h"
+#include "source/common/http/message_impl.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
@@ -635,6 +638,42 @@ envoy_dynamic_module_callback_lb_get_host_stat(envoy_dynamic_module_type_lb_envo
   return 0;
 }
 
+uint64_t envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+    envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr, uint32_t priority, size_t index,
+    envoy_dynamic_module_type_host_stat stat) {
+  if (lb_envoy_ptr == nullptr) {
+    return 0;
+  }
+  const auto& host_sets = getLb(lb_envoy_ptr)->prioritySet().hostSetsPerPriority();
+  if (priority >= host_sets.size()) {
+    return 0;
+  }
+  const auto& healthy_hosts = host_sets[priority]->healthyHosts();
+  if (index >= healthy_hosts.size()) {
+    return 0;
+  }
+  const auto& host_stats = healthy_hosts[index]->stats();
+  switch (stat) {
+  case envoy_dynamic_module_type_host_stat_CxConnectFail:
+    return host_stats.cx_connect_fail_.value();
+  case envoy_dynamic_module_type_host_stat_CxTotal:
+    return host_stats.cx_total_.value();
+  case envoy_dynamic_module_type_host_stat_RqError:
+    return host_stats.rq_error_.value();
+  case envoy_dynamic_module_type_host_stat_RqSuccess:
+    return host_stats.rq_success_.value();
+  case envoy_dynamic_module_type_host_stat_RqTimeout:
+    return host_stats.rq_timeout_.value();
+  case envoy_dynamic_module_type_host_stat_RqTotal:
+    return host_stats.rq_total_.value();
+  case envoy_dynamic_module_type_host_stat_CxActive:
+    return host_stats.cx_active_.value();
+  case envoy_dynamic_module_type_host_stat_RqActive:
+    return host_stats.rq_active_.value();
+  }
+  return 0;
+}
+
 } // extern "C"
 
 // =============================================================================
@@ -915,6 +954,100 @@ envoy_dynamic_module_callback_lb_config_record_histogram_value(
                                    label_values_length);
   histogram->recordValue(config->metrics().scope(), tags, value);
   return envoy_dynamic_module_type_metrics_result_Success;
+}
+
+// =============================================================================
+// HTTP Callout and Timer Callbacks
+// =============================================================================
+
+envoy_dynamic_module_type_http_callout_init_result
+envoy_dynamic_module_callback_lb_config_http_callout(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr, uint64_t* callout_id_out,
+    envoy_dynamic_module_type_module_buffer cluster_name,
+    envoy_dynamic_module_type_module_http_header* headers, size_t headers_size,
+    envoy_dynamic_module_type_module_buffer body, uint64_t timeout_milliseconds) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG(
+        "envoy_dynamic_module_callback_lb_config_http_callout must be called on the main thread");
+    return envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  absl::string_view cluster_name_view(cluster_name.ptr, cluster_name.length);
+
+  if (headers_size > 0 && headers == nullptr) {
+    return envoy_dynamic_module_type_http_callout_init_result_MissingRequiredHeaders;
+  }
+
+  Envoy::Http::RequestHeaderMapPtr header_map = Envoy::Http::RequestHeaderMapImpl::create();
+  for (size_t i = 0; i < headers_size; ++i) {
+    const auto& header = headers[i];
+    const absl::string_view key(static_cast<const char*>(header.key_ptr), header.key_length);
+    const absl::string_view value(static_cast<const char*>(header.value_ptr), header.value_length);
+    header_map->addCopy(Envoy::Http::LowerCaseString(key), value);
+  }
+  auto message = std::make_unique<Envoy::Http::RequestMessageImpl>(std::move(header_map));
+  if (message->headers().Path() == nullptr || message->headers().Method() == nullptr ||
+      message->headers().Host() == nullptr) {
+    return envoy_dynamic_module_type_http_callout_init_result_MissingRequiredHeaders;
+  }
+  if (body.length > 0 && body.ptr) {
+    message->body().add(absl::string_view(static_cast<const char*>(body.ptr), body.length));
+    message->headers().setContentLength(body.length);
+  }
+  return config->sendHttpCallout(callout_id_out, cluster_name_view, std::move(message),
+                                 timeout_milliseconds);
+}
+
+void envoy_dynamic_module_callback_lb_config_enable_timer(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    uint64_t interval_milliseconds) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG(
+        "envoy_dynamic_module_callback_lb_config_enable_timer must be called on the main thread");
+    return;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  config->enableTimer(interval_milliseconds);
+}
+
+void envoy_dynamic_module_callback_lb_config_disable_timer(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG(
+        "envoy_dynamic_module_callback_lb_config_disable_timer must be called on the main thread");
+    return;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  config->disableTimer();
+}
+
+bool envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
+    envoy_dynamic_module_type_lb_config_init_mode mode) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized must be "
+                 "called on the main thread");
+    return false;
+  }
+  if (!lb_config_envoy_ptr) {
+    return false;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  return config->scheduleOnServerInitialized(mode);
+}
+
+bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_lb_config_signal_init_complete must be "
+                 "called on the main thread");
+    return false;
+  }
+  if (!lb_config_envoy_ptr) {
+    return false;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  return config->signalInitComplete();
 }
 
 } // extern "C"

@@ -261,8 +261,11 @@ The lifecycle logger emits the following event names:
 
 * ``idle_ping_sent`` – an ``RPING`` probe was sent to verify the idle connection is alive.
 * ``idle_ping_ack`` – the peer acknowledged the ``RPING``.
-* ``idle_ping_miss`` – no ``RPING`` acknowledgement was received within the expected window.
-* ``idle_ping_timeout`` – the idle connection is being closed because the peer failed to respond to ``RPING`` probes.
+* ``idle_ping_miss`` – no ``RPING`` acknowledgement was received within the expected window, or a
+  read of five bytes was not ``RPING``.
+* ``idle_ping_timeout`` – the idle connection is being closed because it reached
+  ``ping_failure_threshold`` misses. The ``tunnel_closed`` event that follows carries
+  ``idle_ping_timeout`` or ``idle_unexpected_data``.
 
 The dynamic metadata namespace is ``envoy.reverse_tunnel.lifecycle``. The emitted fields are
 ``event``, ``node_id``, ``cluster_id``, ``tenant_id``, ``worker``, ``initiator_worker_id``,
@@ -287,6 +290,14 @@ the handshake (empty when the initiator does not advertise them).
 * ``idle_read_error`` – a read error occurred on the idle connection.
 * ``idle_ping_write_failure`` – writing an ``RPING`` probe to the idle connection failed.
 * ``idle_ping_timeout`` – the idle connection was closed because ``RPING`` probes went unanswered.
+* ``idle_unexpected_data`` – the idle connection was closed after missed ``RPING`` probes, at least
+  one of which was a read of five bytes that was not ``RPING``. Unanswered probes and such reads
+  both count as misses, and an answered ``RPING`` resets the count. A read that is not ``RPING``
+  leaves an outstanding probe's response timer running, so its timeout can add a second miss. When
+  the misses reach ``ping_failure_threshold``, the close reason is ``idle_unexpected_data`` if any of
+  them was such a read, and ``idle_ping_timeout`` otherwise. A read shorter than five bytes is
+  dropped, so an ``RPING`` echo split across reads can leave later reads misaligned and close a
+  healthy peer's tunnel under this reason too.
 * ``remote_close`` – the peer closed the connection after handoff.
 * ``local_close`` – Envoy closed the connection after handoff.
 * ``explicit_close`` – the connection was explicitly closed (e.g., during shutdown).
@@ -300,6 +311,30 @@ The same identifiers are also copied into connection filter state under these ke
 * ``envoy.reverse_tunnel.initiator_worker_id`` (only when advertised by the initiator)
 * ``envoy.reverse_tunnel.initiator_connection_id`` (only when advertised by the initiator)
 * ``envoy.reverse_tunnel.fd``
+
+.. _config_reverse_tunnel_idle_close_stats:
+
+Idle close statistics
+~~~~~~~~~~~~~~~~~~~~~
+
+The upstream socket interface counts every idle reverse tunnel it closes, whether or not lifecycle
+access logs are configured. The counters are rooted at ``<stat_prefix>.idle_close.``, where
+``<stat_prefix>`` is the interface's ``stat_prefix`` and defaults to ``reverse_tunnel_acceptor``.
+Each counter is named after the ``close_reason`` that the ``tunnel_closed`` event of the same close
+carries. The counters exist from startup at zero and sum every worker. A tunnel that was handed off
+to an upstream connection pool counts under none of them, and neither does a tunnel closed at
+shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idle_peer_close`` and
+``idle_read_error`` also rise during its rollouts.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  idle_peer_close, Counter, Idle tunnels the peer closed.
+  idle_read_error, Counter, Idle tunnels closed on a read error.
+  idle_ping_write_failure, Counter, Idle tunnels closed because an ``RPING`` write failed.
+  idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
+  idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
 
 .. _config_reverse_tunnel_network_filter:
 
