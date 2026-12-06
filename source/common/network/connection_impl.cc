@@ -1041,7 +1041,12 @@ void ConnectionImpl::flushWriteBuffer() {
 bool ConnectionImpl::startSecureTransport() {
   if (!Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
-    return transport_socket_->startSecureTransport();
+    const bool started = transport_socket_->startSecureTransport();
+    // A later guard change must not flush bytes from an already-secure transport.
+    if (started) {
+      secure_transport_started_ = true;
+    }
+    return started;
   }
 
   if (state() != State::Open) {
@@ -1111,7 +1116,9 @@ bool ConnectionImpl::startSecureTransport() {
 void ConnectionImpl::dumpState(std::ostream& os, int indent_level) const {
   const char* spaces = spacesForLevel(indent_level);
   os << spaces << "ConnectionImpl " << this << DUMP_MEMBER(connecting_) << DUMP_MEMBER(bind_error_)
-     << DUMP_MEMBER(state()) << DUMP_MEMBER(read_buffer_limit_) << "\n";
+     << DUMP_MEMBER(state()) << DUMP_MEMBER(read_buffer_limit_) << DUMP_MEMBER(in_write_ready_)
+     << DUMP_MEMBER(flushing_before_secure_transport_) << DUMP_MEMBER(secure_transport_started_)
+     << DUMP_MEMBER(write_buffer_->length()) << "\n";
 
   DUMP_DETAILS(socket_);
 }

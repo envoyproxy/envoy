@@ -210,13 +210,10 @@ private:
   Network::ConnectionCallbacks* upstream_callbacks_;
 };
 
-using StartTlsTestParamsType = std::pair<Network::Address::IpVersion, absl::string_view>;
-// Fixture class for integration tests.
-class StartTlsIntegrationTest : public testing::TestWithParam<StartTlsTestParamsType>,
-                                public BaseIntegrationTest {
+class StartTlsIntegrationTestBase : public BaseIntegrationTest {
 public:
-  StartTlsIntegrationTest()
-      : BaseIntegrationTest(GetParam().first, ConfigHelper::baseConfig()),
+  explicit StartTlsIntegrationTestBase(Network::Address::IpVersion ip_version)
+      : BaseIntegrationTest(ip_version, ConfigHelper::baseConfig()),
         stream_info_(timeSystem(), nullptr, StreamInfo::FilterState::LifeSpan::Connection) {}
   void initialize() override;
 
@@ -234,7 +231,7 @@ public:
   StreamInfo::StreamInfoImpl stream_info_;
 };
 
-void StartTlsIntegrationTest::initialize() {
+void StartTlsIntegrationTestBase::initialize() {
   config_helper_.renameListener("starttls_test");
 
   // Modifications to ConfigHelper::baseConfig.
@@ -297,6 +294,14 @@ void StartTlsIntegrationTest::initialize() {
 
   BaseIntegrationTest::initialize();
 }
+
+using StartTlsTestParamsType = std::pair<Network::Address::IpVersion, absl::string_view>;
+
+class StartTlsIntegrationTest : public testing::TestWithParam<StartTlsTestParamsType>,
+                                public StartTlsIntegrationTestBase {
+public:
+  StartTlsIntegrationTest() : StartTlsIntegrationTestBase(GetParam().first) {}
+};
 
 // Test creates a client connection to Envoy and passes some date to fake_upstream.
 // After that fake_upstream is converted to use TLS transport socket.
@@ -361,10 +366,16 @@ TEST_P(StartTlsIntegrationTest, SwitchToTlsFromClient) {
   test_server_.reset();
 }
 
+class StartTlsClearTextIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
+                                         public StartTlsIntegrationTestBase {
+public:
+  StartTlsClearTextIntegrationTest() : StartTlsIntegrationTestBase(GetParam()) {}
+};
+
 // A filter writes the last clear-text message of a protocol to the upstream and switches the
 // upstream to secure mode in the same callback, before the connection has written the message.
 // The message must still reach fake_upstream in clear-text, ahead of the TLS handshake.
-TEST_P(StartTlsIntegrationTest, ClearTextWrittenBeforeSwitchIsNotEncrypted) {
+TEST_P(StartTlsClearTextIntegrationTest, ClearTextWrittenBeforeSwitchIsNotEncrypted) {
   initialize();
 
   IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("starttls_test"));
@@ -412,5 +423,7 @@ std::vector<StartTlsTestParamsType> generateTestParams() {
 
 INSTANTIATE_TEST_SUITE_P(StartTlsIntegrationTestSuite, StartTlsIntegrationTest,
                          testing::ValuesIn(generateTestParams()));
+INSTANTIATE_TEST_SUITE_P(IpVersions, StartTlsClearTextIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()));
 
 } // namespace Envoy

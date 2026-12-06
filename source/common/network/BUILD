@@ -146,6 +146,7 @@ envoy_cc_library(
     deps = [
         ":connection_base_lib",
         ":connection_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 

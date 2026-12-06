@@ -435,7 +435,7 @@ public:
    * run connection callbacks such as bytes-sent and write buffer watermark callbacks, and close
    * the connection before it returns.
    *
-   * The call returns false and the connection stays in clear-text when:
+   * The call can return false when:
    * - the connection is not open, including when it was closed during the call. This is final.
    * - the clear-text bytes could not all be written: the socket is not ready to take them, the
    *   connection is still connecting, or the call came from one of this connection's own write
@@ -443,8 +443,8 @@ public:
    * - the switch is requested again from a callback that runs during the call.
    * - the underlying transport socket does not support the switch.
    *
-   * @return boolean telling if underlying transport socket was able to
-             start secure transport.
+   * @return true if this call started secure transport. False means that no switch happened, so
+   * bytes written after it are not protected unless secure transport was already active.
    */
   virtual bool startSecureTransport() PURE;
 

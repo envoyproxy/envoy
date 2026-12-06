@@ -673,10 +673,11 @@ pub trait EnvoyNetworkFilter {
   /// This is done when the downstream connection's transport socket is of startTLS type.
   /// Returns true if the downstream transport was successfully converted to secure mode.
   ///
-  /// The connection first writes the clear-text bytes it still buffers, so this call can run
-  /// this filter's connection event and write buffer watermark hooks, and close the connection
-  /// before it returns. A false return leaves the connection in clear-text, and is final when the
-  /// connection was closed. See
+  /// The connection first writes buffered clear-text bytes. This can run connection event and
+  /// write buffer watermark hooks on the same filter, and close the connection, before this call
+  /// returns. Those hooks run while the calling hook still holds `&mut self`, so the filter is
+  /// mutably borrowed twice. Do not rely on exclusive access to the filter across this call. A
+  /// false return means that no switch happened. See
   /// `envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport`.
   fn start_downstream_secure_transport(&mut self) -> bool;
 
@@ -684,9 +685,11 @@ pub trait EnvoyNetworkFilter {
   /// This is done when upstream connection's transport socket is of startTLS type.
   /// Returns true if the upstream transport was successfully converted to secure mode.
   ///
-  /// The upstream connection first writes the clear-text bytes it still buffers, so this call can
-  /// run connection callbacks and close the connection before it returns. A false return leaves
-  /// the connection in clear-text, and is final when the connection was closed. See
+  /// The upstream connection first writes buffered clear-text bytes. If that write closes the
+  /// upstream connection, the proxy can close the downstream connection and run a connection
+  /// event hook on this same filter before this call returns, while the calling hook still holds
+  /// `&mut self`, so the filter is mutably borrowed twice. Do not rely on exclusive access to the
+  /// filter across this call. A false return means that no switch happened. See
   /// `envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport`.
   fn start_upstream_secure_transport(&mut self) -> bool;
 
