@@ -21,12 +21,9 @@ The following sections walk through the static configuration provided in the
 The :ref:`static_resources <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.static_resources>` contain
 everything that is configured statically when Envoy starts, as opposed to dynamically at runtime.
 
-.. literalinclude:: _include/envoy-demo.yaml
-    :language: yaml
-    :linenos:
+.. yamlinclude:: _include/envoy-demo.yaml
     :lines: 1-3
     :emphasize-lines: 1
-    :caption: :download:`envoy-demo.yaml <_include/envoy-demo.yaml>`
 
 .. _start_quick_start_static_listeners:
 
@@ -39,12 +36,8 @@ on port ``10000``.
 All paths are matched and routed to the ``service_envoyproxy_io``
 :ref:`cluster <start_quick_start_static_clusters>`.
 
-.. literalinclude:: _include/envoy-demo.yaml
-    :language: yaml
-    :linenos:
-    :lines: 1-36
-    :emphasize-lines: 3-33
-    :caption: :download:`envoy-demo.yaml <_include/envoy-demo.yaml>`
+.. yamlinclude:: _include/envoy-demo.yaml
+    :path: static_resources.listeners
 
 .. _start_quick_start_static_clusters:
 
@@ -54,9 +47,5 @@ All paths are matched and routed to the ``service_envoyproxy_io``
 The ``service_envoyproxy_io`` :ref:`cluster <envoy_v3_api_file_envoy/config/cluster/v3/cluster.proto>`
 proxies over ``TLS`` to https://www.envoyproxy.io.
 
-.. literalinclude:: _include/envoy-demo.yaml
-    :language: yaml
-    :lineno-start: 31
-    :lines: 31-53
-    :emphasize-lines: 5-23
-    :caption: :download:`envoy-demo.yaml <_include/envoy-demo.yaml>`
+.. yamlinclude:: _include/envoy-demo.yaml
+    :path: static_resources.clusters
