@@ -14,6 +14,7 @@
 #include "envoy/server/factory_context.h"
 #include "envoy/server/transport_socket_config.h"
 #include "envoy/stats/scope.h"
+#include "envoy/stats/stats_macros.h"
 #include "envoy/stream_info/filter_state.h"
 #include "envoy/upstream/host_description.h"
 #include "envoy/upstream/transport_socket_matching_data.h"
@@ -27,6 +28,7 @@
 #include "source/server/generic_factory_context.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/types/optional.h"
 #include "xds/type/matcher/v3/matcher.pb.h"
 
 namespace Envoy {
@@ -34,6 +36,15 @@ namespace Upstream {
 
 // Action factory context for transport socket name actions - using the server factory context.
 using TransportSocketActionFactoryContext = Server::Configuration::ServerFactoryContext;
+
+#define ALL_TRANSPORT_SOCKET_REUSE_STATS(COUNTER) COUNTER(transport_socket_match_reused)
+
+/**
+ * The stats for transport socket factory reuse across cluster updates.
+ */
+struct TransportSocketReuseStats {
+  ALL_TRANSPORT_SOCKET_REUSE_STATS(GENERATE_COUNTER_STRUCT)
+};
 
 class TransportSocketMatcherImpl : public Logger::Loggable<Logger::Id::upstream>,
                                    public TransportSocketMatcher {
@@ -191,6 +202,8 @@ private:
   const uint64_t reuse_key_;
   // Populated only when reuse_factories_ is true. Keyed by match name.
   absl::flat_hash_map<std::string, ReusableFactorySharedPtr> reusable_factories_;
+  // Set only when reuse_factories_ is true and the cluster has matches.
+  absl::optional<TransportSocketReuseStats> reuse_stats_;
   FactoryMatch default_match_;
   std::vector<FactoryMatch> matches_;
 

@@ -75,6 +75,10 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
   if (previous != nullptr && previous->reuse_key_ != reuse_key_) {
     previous = nullptr;
   }
+  if (reuse_factories_ && !socket_matches.empty()) {
+    reuse_stats_.emplace(
+        TransportSocketReuseStats{ALL_TRANSPORT_SOCKET_REUSE_STATS(POOL_COUNTER(stats_scope_))});
+  }
   if (transport_socket_matcher.has_value()) {
     setupTransportSocketMatcher(transport_socket_matcher.value(), socket_matches, factory_context,
                                 previous, creation_status);
@@ -109,6 +113,8 @@ TransportSocketMatcherImpl::createMatchFactory(
     if (it != previous->reusable_factories_.end() &&
         Protobuf::util::MessageDifferencer::Equals(it->second->config, socket_config)) {
       reusable_factories_[name] = it->second;
+      ASSERT(reuse_stats_.has_value());
+      reuse_stats_->transport_socket_match_reused_.inc();
       return SharedTransportSocketFactory(it->second, it->second->factory.get());
     }
   }

@@ -1557,13 +1557,10 @@ TEST_P(SdsCdsIntegrationTest, ReusedMatchFactoryReceivesSecretRotation) {
   add_match("b");
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
       Config::TestTypeUrl::get().Cluster, {dynamic_cluster_}, {dynamic_cluster_}, {}, "56");
-  test_server_->waitForCounter("cluster_manager.cluster_modified", Ge(1));
+  test_server_->waitForCounter("cluster.dynamic.transport_socket_match_reused", Eq(1));
   // "a" and "b" each count their initial secret.
   test_server_->waitForCounter(
       "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(2));
-  const uint64_t updates_before =
-      test_server_->counter("cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds")
-          ->value();
 
   // A rotation reaches both live match factories, including the reused one.
   envoy::extensions::transport_sockets::tls::v3::Secret rotated = getClientSecret();
@@ -1579,12 +1576,11 @@ TEST_P(SdsCdsIntegrationTest, ReusedMatchFactoryReceivesSecretRotation) {
 
   test_server_->waitForCounter("sds.client_cert.update_success", Ge(2));
   test_server_->waitForCounter(
-      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds",
-      Ge(updates_before + 2));
-  EXPECT_EQ(
-      updates_before + 2,
-      test_server_->counter("cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds")
-          ->value());
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(4));
+  // A rebuilt "a" would have counted its initial secret a second time.
+  EXPECT_EQ(4, test_server_
+                   ->counter("cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds")
+                   ->value());
 }
 
 // Test SDS cluster with dynamic cluster i.e. declared via CDS.

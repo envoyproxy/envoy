@@ -499,6 +499,7 @@ envoy_cc_library(
         ":upstream_includes",
         "//envoy/matcher:matcher_interface",
         "//envoy/server:factory_context_interface",
+        "//envoy/stats:stats_macros",
         "//source/common/common:utility_lib",
         "//source/common/config:utility_lib",
         "//source/common/matcher:field_matcher_lib",

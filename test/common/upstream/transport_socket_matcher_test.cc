@@ -845,6 +845,12 @@ public:
     return matcher.resolve(&metadata, nullptr).factory_;
   }
 
+  uint64_t reusedCount() {
+    Stats::CounterSharedPtr counter = TestUtility::findCounter(
+        stats_store_, "transport_socket_match.test.transport_socket_match_reused");
+    return counter == nullptr ? 0 : counter->value();
+  }
+
   static std::string matchYaml(const std::string& name, const std::string& id) {
     return fmt::format(R"EOF(
 name: "{0}"
@@ -878,6 +884,7 @@ TEST_F(TransportSocketMatcherReuseTest, ReusesUnchangedAndRebuildsChanged) {
             dynamic_cast<const FakeTransportSocketFactory&>(resolveFactory(*second, "b")).id());
   EXPECT_EQ("c1",
             dynamic_cast<const FakeTransportSocketFactory&>(resolveFactory(*second, "c")).id());
+  EXPECT_EQ(1, reusedCount());
 
   // The reused factory stays valid after the matcher that built it is gone.
   first.reset();
@@ -886,6 +893,7 @@ TEST_F(TransportSocketMatcherReuseTest, ReusesUnchangedAndRebuildsChanged) {
   EXPECT_EQ(first_a, &resolveFactory(*third, "a"));
   EXPECT_EQ("a1",
             dynamic_cast<const FakeTransportSocketFactory&>(resolveFactory(*third, "a")).id());
+  EXPECT_EQ(2, reusedCount());
 }
 
 TEST_F(TransportSocketMatcherReuseTest, RebuildsAllWhenGuardOff) {
@@ -899,6 +907,7 @@ TEST_F(TransportSocketMatcherReuseTest, RebuildsAllWhenGuardOff) {
       {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "false"}});
   auto second = build({matchYaml("a", "a1")}, first.get());
   EXPECT_NE(first_a, &resolveFactory(*second, "a"));
+  EXPECT_EQ(0, reusedCount());
 }
 
 TEST_F(TransportSocketMatcherReuseTest, RebuildsAllWhenReuseKeyChanges) {
@@ -997,8 +1006,13 @@ TEST(TransportSocketMatcherReuseKeyTest, IgnoresOnlyMatchesAndEndpoints) {
   changed.mutable_load_assignment()->set_cluster_name("cluster_1");
   EXPECT_EQ(key, TransportSocketMatcherImpl::reuseKey(changed));
 
-  changed.set_alt_stat_name("renamed");
-  EXPECT_NE(key, TransportSocketMatcherImpl::reuseKey(changed));
+  envoy::config::cluster::v3::Cluster renamed = changed;
+  renamed.set_alt_stat_name("renamed");
+  EXPECT_NE(key, TransportSocketMatcherImpl::reuseKey(renamed));
+
+  envoy::config::cluster::v3::Cluster stats_matched = changed;
+  stats_matched.mutable_stats_matcher()->set_reject_all(true);
+  EXPECT_NE(key, TransportSocketMatcherImpl::reuseKey(stats_matched));
 }
 
 } // namespace
