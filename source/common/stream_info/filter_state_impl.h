@@ -61,6 +61,14 @@ public:
   FilterState::LifeSpan lifeSpan() const override { return life_span_; }
   FilterStateSharedPtr parent() const override { return parent_; }
 
+  // Removes entries stored directly at this instance's life_span_ (without touching parent_)
+  // that are present in `other`.
+  void eraseKeysPresentIn(const FilterState& other);
+
+  // Merges entries from this hierarchy with life_span_ <= max_life_span (parent tiers first)
+  // into target via standard target.setData() and target.setIndexedData().
+  void mergeInto(FilterState& target, FilterState::LifeSpan max_life_span) const;
+
 protected:
   void setIndexedDataGeneric(
       FilterStateIndex index, std::shared_ptr<Object> data,
