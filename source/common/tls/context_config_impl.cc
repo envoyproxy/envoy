@@ -8,7 +8,6 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/config/datasource.h"
-#include "source/common/crypto/utility.h"
 #include "source/common/network/cidr_range.h"
 #include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/protobuf/utility.h"
@@ -17,6 +16,7 @@
 #include "source/common/shared_pool/shared_pool.h"
 #include "source/common/ssl/certificate_validation_context_config_impl.h"
 #include "source/common/tls/ssl_handshaker.h"
+#include "source/common/tls/utility.h"
 
 #include "openssl/crypto.h"
 #include "openssl/ssl.h"
@@ -30,43 +30,6 @@ SINGLETON_MANAGER_REGISTRATION(cipher_suites_pool);
 
 namespace {
 
-std::string generateCertificateHash(absl::string_view cert_data) {
-  // Calculate SHA-256 hash of cert data and take first 8 chars
-  auto hash =
-      Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(cert_data));
-
-  return hash.substr(0, 8);
-}
-
-// Returns the name of a TLS certificate that is configured inline rather than as an SDS secret.
-// The name keys the per-certificate stats, so the certificates of a context must get distinct
-// names.
-std::string unnamedCertificateName(
-    const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& tls_certificate,
-    Api::Api& api) {
-  std::string cert_id = "unnamed_cert_";
-  if (!Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
-    // Only `inline_bytes` contributes, so certificates loaded from a file, an inline string or an
-    // environment variable all get the same name.
-    if (tls_certificate.has_certificate_chain()) {
-      absl::StrAppend(&cert_id,
-                      generateCertificateHash(tls_certificate.certificate_chain().inline_bytes()));
-    }
-    return cert_id;
-  }
-  // Hash the certificate chain, or the PKCS#12 data that holds it, as loaded from any data source
-  // type. For `inline_bytes`, this is the same hash as above. A read error is reported when the
-  // certificate itself is loaded.
-  const absl::StatusOr<std::string> data = Config::DataSource::read(
-      tls_certificate.has_pkcs12() ? tls_certificate.pkcs12() : tls_certificate.certificate_chain(),
-      true, api);
-  if (data.ok()) {
-    absl::StrAppend(&cert_id, generateCertificateHash(*data));
-  }
-  return cert_id;
-}
-
 std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConfigProviders(
     const envoy::extensions::transport_sockets::tls::v3::CommonTlsContext& config,
     Server::Configuration::TransportSocketFactoryContext& factory_context,
@@ -79,13 +42,10 @@ std::vector<TlsCertificateConfigProviderSharedPtrWithName> getTlsCertificateConf
         continue;
       }
 
-      // A configured name takes precedence when the certificate is loaded, so the certificate does
-      // not need to be read to generate one.
+      // An inline certificate has no secret name. It is named when it is loaded, from its name
+      // field or from the certificate data that is loaded.
       providers.push_back(TlsCertificateConfigProviderSharedPtrWithName{
-          tls_certificate.name().empty()
-              ? unnamedCertificateName(tls_certificate,
-                                       factory_context.serverFactoryContext().api())
-              : tls_certificate.name(),
+          "",
           factory_context.serverFactoryContext().secretManager().createInlineTlsCertificateProvider(
               tls_certificate)});
     }
@@ -161,7 +121,7 @@ getCertificateValidationContextConfigProvider(
     const auto& validation_context = config.validation_context();
     if (validation_context.has_trusted_ca()) {
       const std::string hash_id =
-          generateCertificateHash(validation_context.trusted_ca().inline_bytes());
+          Utility::generateCertificateHash(validation_context.trusted_ca().inline_bytes());
       if (!hash_id.empty()) {
         absl::StrAppend(&ca_cert_id, "_", hash_id);
       }

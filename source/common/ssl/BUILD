@@ -19,6 +19,7 @@ envoy_cc_library(
         "//envoy/ssl/private_key:private_key_interface",
         "//source/common/common:empty_string",
         "//source/common/config:datasource_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/tls:utility_lib",
         "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
