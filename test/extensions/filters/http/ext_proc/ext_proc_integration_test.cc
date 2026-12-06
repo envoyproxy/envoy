@@ -4397,6 +4397,44 @@ TEST_P(ExtProcIntegrationTestUpstream, GetAndSetHeadersUpstream) {
   verifyDownstreamResponse(*response, 200);
 }
 
+// A request headers message larger than the side stream's 64 KiB buffer, sent before either the
+// processor or the upstream connection is established, raises a watermark on the upstream filter
+// chain before it has an upstream stream. The upstream codec filter applies it once the stream is
+// attached.
+TEST_P(ExtProcIntegrationTestUpstream, SideStreamWatermarkBeforeUpstreamConnected) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Side stream flow control is only implemented for Envoy gRPC";
+  }
+  proto_config_.mutable_processing_mode()->set_response_header_mode(ProcessingMode::SKIP);
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.mutable_max_request_headers_kb()->set_value(96); });
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+
+  auto response = sendDownstreamRequest([](Http::HeaderMap& headers) {
+    headers.addCopy(LowerCaseString("x-large"), std::string(70 * 1024, 'a'));
+  });
+
+  processRequestHeadersMessage(
+      *grpc_upstreams_[0], true, [](const HttpHeaders&, HeadersResponse& headers_resp) {
+        headers_resp.mutable_response()->mutable_header_mutation()->add_remove_headers("x-large");
+        return true;
+      });
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_THAT(upstream_request_->headers(), Not(ContainsHeader("x-large", _)));
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  upstream_request_->encodeData(100, true);
+
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_GE(test_server_->counter("cluster.cluster_0.upstream_flow_control_paused_reading_total")
+                ->value(),
+            1);
+}
+
 // Test the filter when configured, upon a grpc error, can retry the request and
 // get response back.
 TEST_P(ExtProcIntegrationTest, RetryOnResponseError) {

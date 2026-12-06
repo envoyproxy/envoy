@@ -40,12 +40,27 @@ UpstreamCodecFilter::ScopedEncodingTracker::~ScopedEncodingTracker() {
 
 void UpstreamCodecFilter::onBelowWriteBufferLowWatermark() {
   callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_resumed_reading_total_.inc();
-  callbacks_->upstreamCallbacks()->upstream()->readDisable(false);
+  // A deferred high has not reached the stream yet, so cancel it rather than resume the stream.
+  // The stream can already be attached here: filters ahead of this one get
+  // onUpstreamConnectionEstablished() first and may lower their watermark there.
+  if (deferred_read_disabling_count_ > 0) {
+    --deferred_read_disabling_count_;
+    return;
+  }
+  OptRef<GenericUpstream> upstream = callbacks_->upstreamCallbacks()->upstream();
+  if (upstream.has_value()) {
+    upstream->readDisable(false);
+  }
 }
 
 void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
   callbacks_->clusterInfo()->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
-  callbacks_->upstreamCallbacks()->upstream()->readDisable(true);
+  OptRef<GenericUpstream> upstream = callbacks_->upstreamCallbacks()->upstream();
+  if (!upstream.has_value()) {
+    ++deferred_read_disabling_count_;
+    return;
+  }
+  upstream->readDisable(true);
 }
 
 void UpstreamCodecFilter::onDestroy() {
@@ -63,6 +78,9 @@ void UpstreamCodecFilter::onDestroy() {
 }
 
 void UpstreamCodecFilter::onUpstreamConnectionEstablished() {
+  for (; deferred_read_disabling_count_ > 0; --deferred_read_disabling_count_) {
+    callbacks_->upstreamCallbacks()->upstream()->readDisable(true);
+  }
   if (latched_end_stream_.has_value()) {
     const bool end_stream = *latched_end_stream_;
     latched_end_stream_.reset();
