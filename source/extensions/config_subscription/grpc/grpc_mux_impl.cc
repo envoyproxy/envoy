@@ -7,6 +7,7 @@
 #include "source/common/config/utility.h"
 #include "source/common/memory/utils.h"
 #include "source/common/protobuf/protobuf.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/config_subscription/grpc/eds_resources_cache_impl.h"
 #include "source/extensions/config_subscription/grpc/xds_source_id.h"
 
@@ -69,6 +70,7 @@ GrpcMuxImpl::GrpcMuxImpl(GrpcMuxContext& grpc_mux_context)
                                           grpc_mux_context.rate_limit_settings_)),
       local_info_(grpc_mux_context.local_info_),
       skip_subsequent_node_(grpc_mux_context.skip_subsequent_node_),
+      reuse_unchanged_resources_(grpc_mux_context.reuse_unchanged_resources_),
       config_validators_(std::move(grpc_mux_context.config_validators_)),
       xds_config_tracker_(grpc_mux_context.xds_config_tracker_),
       xds_resources_delegate_(grpc_mux_context.xds_resources_delegate_),
@@ -429,10 +431,18 @@ void GrpcMuxImpl::onDiscoveryResponse(
                         resource.type_url(), type_url, message->DebugString()));
       }
 
-      auto decoded_resource = THROW_OR_RETURN_VALUE(
-          DecodedResourceImpl::fromResource(resource_decoder, resource, message->version_info(),
-                                            batch_arena),
-          DecodedResourceImplPtr);
+      DecodedResourcePtr decoded_resource;
+      if (reuse_unchanged_resources_) {
+        decoded_resource = THROW_OR_RETURN_VALUE(
+            api_state.decode_cache_.decode(resource_decoder, resource, message->version_info(),
+                                           batch_arena),
+            DecodedResourcePtr);
+      } else {
+        decoded_resource = THROW_OR_RETURN_VALUE(
+            DecodedResourceImpl::fromResource(resource_decoder, resource, message->version_info(),
+                                              batch_arena),
+            DecodedResourceImplPtr);
+      }
 
       if (!isHeartbeatResource(type_url, *decoded_resource)) {
         resources.emplace_back(std::move(decoded_resource));
@@ -441,6 +451,10 @@ void GrpcMuxImpl::onDiscoveryResponse(
 
     processDiscoveryResources(resources, api_state, type_url, message->version_info(),
                               /*call_delegate=*/true);
+    if (reuse_unchanged_resources_) {
+      // The response was accepted: it is the cache's reference from now on.
+      api_state.decode_cache_.endUpdate();
+    }
 
     // Processing point when resources are successfully ingested.
     if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
@@ -449,6 +463,7 @@ void GrpcMuxImpl::onDiscoveryResponse(
   }
   END_TRY
   CATCH(const EnvoyException& e, {
+    api_state.decode_cache_.abortUpdate();
     for (auto watch : api_state.watches_) {
       watch->callbacks_.onConfigUpdateFailed(
           Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, &e);
@@ -716,7 +731,8 @@ public:
         /*target_xds_authority_=*/Config::Utility::getGrpcControlPlane(ads_config).value_or(""),
         /*eds_resources_cache_=*/std::make_unique<EdsResourcesCacheImpl>(dispatcher),
         /*skip_subsequent_node_=*/ads_config.set_node_on_first_message_only(),
-        /*load_stats_reporter_factory_=*/load_stats_reporter_factory};
+        /*load_stats_reporter_factory_=*/load_stats_reporter_factory,
+        /*reuse_unchanged_resources_=*/ads_config.reuse_unchanged_resources()};
     return std::make_shared<Config::GrpcMuxImpl>(grpc_mux_context);
   }
 };

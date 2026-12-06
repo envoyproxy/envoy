@@ -531,7 +531,8 @@ GrpcMuxDelta::GrpcMuxDelta(GrpcMuxContext& grpc_mux_context)
                   grpc_mux_context) {}
 
 GrpcMuxSotw::GrpcMuxSotw(GrpcMuxContext& grpc_mux_context)
-    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(grpc_mux_context.dispatcher_),
+    : GrpcMuxImpl(std::make_unique<SotwSubscriptionStateFactory>(
+                      grpc_mux_context.dispatcher_, grpc_mux_context.reuse_unchanged_resources_),
                   grpc_mux_context) {}
 
 Config::GrpcMuxWatchPtr NullGrpcMuxImpl::addWatch(const std::string&,
@@ -640,7 +641,8 @@ public:
         /*target_xds_authority_=*/"",
         /*eds_resources_cache_=*/std::make_unique<EdsResourcesCacheImpl>(dispatcher),
         /*skip_subsequent_node_=*/ads_config.set_node_on_first_message_only(),
-        /*load_stats_reporter_factory_=*/load_stats_reporter_factory};
+        /*load_stats_reporter_factory_=*/load_stats_reporter_factory,
+        /*reuse_unchanged_resources_=*/ads_config.reuse_unchanged_resources()};
     return std::make_shared<GrpcMuxSotw>(grpc_mux_context);
   }
 };
