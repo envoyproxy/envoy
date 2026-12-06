@@ -7586,6 +7586,72 @@ BORINGSSL_TEST_P(SslSocketTest, DefaultClientMaxProtocolVersion) {
   testUtilV2(tls_v1_3_test_options);
 }
 
+// With TLS 1.2, the groups that a client offers are also the curves that it accepts in the key of
+// an ECDSA server certificate. The default curves include P-384, so a client with the default
+// curves connects to a server whose only certificate has an ECDSA P-384 key, and the key exchange
+// still uses the group that the server prefers. With
+// envoy.reloadable_features.p384_default_ecdh_curves disabled, the client doesn't offer P-384 and
+// the server has no certificate that it can use.
+BORINGSSL_TEST_P(SslSocketTest, DefaultClientCurvesAllowEcdsaP384ServerCertificate) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_key.pem"));
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* server_params =
+      tls_context.mutable_common_tls_context()->mutable_tls_params();
+  server_params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
+  server_params->add_ecdh_curves("P-256");
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+
+  TestUtilOptionsV2 test_options = createProtocolTestOptions(listener, client, version_, "TLSv1.2");
+  testUtilV2(test_options.setExpectedTlsGroup("P-256"));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+
+  TestUtilOptionsV2 error_test_options(listener, client, false, version_);
+  testUtilV2(error_test_options.setExpectedServerStats("ssl.connection_error")
+                 .setExpectedTransportFailureReasonContains("HANDSHAKE_FAILURE_ON_CLIENT_HELLO"));
+}
+
+// The default curves of a server include P-384, so a client that only offers P-384 can negotiate a
+// key exchange. With envoy.reloadable_features.p384_default_ecdh_curves disabled, the two sides
+// have no group in common.
+TEST_P(SslSocketTest, DefaultServerCurvesAllowP384OnlyClient) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  client.mutable_common_tls_context()->mutable_tls_params()->add_ecdh_curves("P-384");
+
+  TestUtilOptionsV2 test_options(listener, client, true, version_);
+  const std::string stats = "ssl.curves.P-384";
+  test_options.setExpectedServerStats(stats).setExpectedClientStats(stats);
+  test_options.setExpectedTlsGroup("P-384");
+  testUtilV2(test_options);
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+
+  TestUtilOptionsV2 error_test_options(listener, client, false, version_);
+  testUtilV2(error_test_options.setExpectedServerStats("ssl.connection_error"));
+}
+
 TEST_P(SslSocketTest, ALPN) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();

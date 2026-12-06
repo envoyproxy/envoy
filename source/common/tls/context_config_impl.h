@@ -97,6 +97,11 @@ protected:
                     const std::string& default_cipher_suites, const std::string& default_curves,
                     Server::Configuration::TransportSocketFactoryContext& factory_context,
                     absl::Status& creation_status);
+
+  // The DEFAULT_CURVES* constants of the client and server contexts end with P-384. This removes it
+  // when envoy.reloadable_features.p384_default_ecdh_curves is disabled.
+  static std::string maybeRemoveP384(const std::string& default_curves);
+
   Api::Api& api_;
   const Server::Options& options_;
   Singleton::Manager& singleton_manager_;
