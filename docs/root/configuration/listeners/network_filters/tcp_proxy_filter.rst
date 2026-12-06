@@ -212,6 +212,21 @@ TCP tunneling configuration can be used by setting :ref:`Tunneling Config <envoy
 Additionally, if tunneling was enabled for a TCP session by configuration, it can be dynamically disabled per connection,
 by setting a per-connection filter state object under the key ``envoy.tcp_proxy.disable_tunneling``. Refer to the implementation for more details.
 
+Draining before propagating an upstream reset
+---------------------------------------------
+
+By default, an upstream TCP reset closes the downstream connection immediately and can discard
+buffered response data. On Linux, set
+:ref:`upstream_reset_drain_timeout
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.upstream_reset_drain_timeout>`
+to give the proxy time to flush that data and wait for TCP acknowledgments before resetting the
+downstream connection. The timeout starts when the proxy detects the upstream reset. During the
+drain, the proxy discards new downstream input. If the timeout expires, the proxy resets the
+downstream connection even if some data remains pending.
+
+This option requires a Linux downstream TCP socket whose send queue Envoy can inspect. It does
+not apply to ``io_uring`` sockets or TCP proxy configurations with HTTP tunneling enabled.
+
 .. _config_network_filters_tcp_proxy_stats:
 
 Statistics
