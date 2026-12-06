@@ -1,0 +1,198 @@
+name: Envoy/CI badges
+
+permissions:
+  contents: read
+
+# Badges of main and each supported release branch, as shields.io endpoint badges: whether CI
+# passed on the newest commit of each which it has finished with, and how many of the commits it
+# ran on fully passed in the last 7 days and the last 30, eg
+# https://img.shields.io/endpoint?url=https://storage.googleapis.com/<bucket>/stats/badge/main/status.json
+# They are remade as each of the postsubmit workflows finishes. Those of release branches too:
+# their workflows run as main's, so which branch finished is not known, and all are remade.
+on:
+  workflow_run:
+    workflows:
+    - Envoy/Checks
+    - Envoy/macOS
+    - Envoy/Prechecks
+    - Envoy/Publish
+    - Envoy/Verify
+    - Mobile/Android
+    - Mobile/Checks
+    - Mobile/Docs
+    - Mobile/iOS
+    - Mobile/Perf
+    types:
+    - completed
+  workflow_dispatch:
+
+env:
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@fdb930b37539f566801bf8f833d9e81f48cf63ee  # actions-v0.4.41
+  # The release branches which are supported, newest first: as many as have releases supported.
+  RELEASES: 4
+
+concurrency:
+  # Only the newest matters.
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+
+jobs:
+  badges:
+    if: >-
+      github.repository == 'envoyproxy/envoy'
+      && (github.event_name == 'workflow_dispatch'
+          || github.event.workflow_run.repository.full_name == github.repository)
+    permissions:
+      checks: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - name: Make the badges
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        python3 - <<'PY'
+        import datetime
+        import json
+        import os
+        import pathlib
+        import re
+        import subprocess
+
+        OWNER, NAME = os.environ["GITHUB_REPOSITORY"].split("/")
+        # The postsubmit workflows report on each commit as a check suite of this app, `ci-envoy`,
+        # which the CI reports count too. A rerun updates it. It is by its id, as the app itself is
+        # not shown to this workflow's token.
+        APP_ID = 419860
+        NOT_GREEN = ("FAILURE", "CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED")
+        # How far back the pass rates go: the last 7 days, and the last 30.
+        PERIODS = {"week": 7, "month": 30}
+        QUERY = """
+        query($owner: String!, $name: String!, $ref: String!, $since: GitTimestamp!, $app: Int!, $cursor: String) {
+          repository(owner: $owner, name: $name) {
+            ref(qualifiedName: $ref) {
+              target {
+                ... on Commit {
+                  history(first: 100, since: $since, after: $cursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      oid
+                      committedDate
+                      checkSuites(first: 5, filterBy: {appId: $app}) { nodes { status conclusion } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+
+
+        def gh(*args):
+            return json.loads(subprocess.run(["gh", *args], capture_output=True, check=True, text=True).stdout)
+
+
+        def version(branch):
+            return tuple(int(n) for n in branch.removeprefix("release/v").split("."))
+
+
+        def commits(branch, since):
+            # Newest first, each with how CI went on it: None if it did not run, or has not finished.
+            cursor, seen = None, set()
+            while True:
+                args = ["api", "graphql", "-f", f"query={QUERY}", "-f", f"owner={OWNER}", "-f", f"name={NAME}",
+                        "-f", f"ref=refs/heads/{branch}", "-f", f"since={since}", "-F", f"app={APP_ID}"]
+                if cursor:
+                    args += ["-f", f"cursor={cursor}"]
+                history = gh(*args)["data"]["repository"]["ref"]["target"]["history"]
+                for node in history["nodes"]:
+                    if node["oid"] in seen:
+                        continue
+                    seen.add(node["oid"])
+                    suites = node["checkSuites"]["nodes"]
+                    done = suites and all(s["status"] == "COMPLETED" for s in suites)
+                    outcome = None
+                    if done:
+                        conclusions = [s["conclusion"] for s in suites]
+                        outcome = ("cancelled" if "CANCELLED" in conclusions
+                                   else "not green" if any(c in NOT_GREEN for c in conclusions)
+                                   else "green")
+                    yield node["oid"], node["committedDate"], outcome
+                if not history["pageInfo"]["hasNextPage"]:
+                    return
+                cursor = history["pageInfo"]["endCursor"]
+
+
+        def color(rate):
+            # The scale the reports and the site use: all, from 90%, from 80%, and below.
+            return "brightgreen" if rate >= 100 else "yellow" if rate >= 90 else "orange" if rate >= 80 else "red"
+
+
+        def write(branch, name, badge):
+            path = pathlib.Path("badge", branch, f"{name}.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"schemaVersion": 1, **badge}))
+
+
+        releases = sorted(
+            (b["name"] for b in gh("api", f"repos/{OWNER}/{NAME}/branches?per_page=100&protected=true")
+             if re.fullmatch(r"release/v\d+\.\d+", b["name"])),
+            key=version, reverse=True)
+        branches = ["main", *releases[:int(os.environ["RELEASES"])]]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        since = {name: (now - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                 for name, days in PERIODS.items()}
+
+        for branch in branches:
+            found = list(commits(branch, min(since.values())))
+            # Whether CI passed on the newest commit it has finished with. Those cancelled (as when a
+            # newer commit supersedes them) are passed over.
+            latest = next(((sha, outcome) for sha, _, outcome in found if outcome in ("green", "not green")), None)
+            if latest:
+                sha, outcome = latest
+                write(branch, "status", {
+                    "label": f"{branch} CI",
+                    "message": "passing" if outcome == "green" else "failing",
+                    "color": "brightgreen" if outcome == "green" else "red",
+                })
+                print(f"{branch} {sha[:10]}: {'passing' if outcome == 'green' else 'failing'}")
+            # How many of the commits CI ran on fully passed, as the reports count them.
+            for name, days in PERIODS.items():
+                ran = [outcome for _, date, outcome in found if date >= since[name] and outcome]
+                if not ran:
+                    continue
+                rate = ran.count("green") * 100 / len(ran)
+                write(branch, name, {
+                    "label": f"{branch} CI, last {days} days",
+                    "message": "100%" if rate == 100 else f"{rate:.1f}%",
+                    "color": color(rate),
+                })
+                print(f"{branch} last {days} days: {rate:.1f}% of {len(ran)}")
+        PY
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      run: |
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        # Short-lived in caches, as each is replaced in place.
+        gcloud storage cp --recursive \
+            --content-type=application/json \
+            --cache-control="public, max-age=60" \
+            badge "gs://${BUCKET}/stats/"
+        {
+            echo "### Badges"
+            echo
+            find badge -name '*.json' | sort | while read -r path; do
+                url="https://storage.googleapis.com/${BUCKET}/stats/${path}"
+                echo "- ![${path}](https://img.shields.io/endpoint?url=${url}) \`${url}\`"
+            done
+        } >> "${GITHUB_STEP_SUMMARY}"
