@@ -4,20 +4,48 @@ permissions:
   contents: read
 
 on:
+  schedule:
+  # The runs of the last day and a bit, every six hours. EngFlow keeps the XML for under three
+  # weeks, and a run which is in the bucket already is not collected again, so each run is tried
+  # a few times before its window has passed.
+  - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       since-hours:
-        description: Collect runs completed in the last N hours.
+        description: Collect runs created in the last N hours.
         type: number
-        default: 2
+        default: 30
+      until-hours:
+        description: End the window N hours ago rather than now.
+        type: number
+        default: 0
+      slice-hours:
+        description: >-
+          Split the window into jobs of N hours each (0 for one job). A day of runs takes a
+          job about an hour.
+        type: number
+        default: 6
+      max-parallel:
+        description: How many of the window's jobs to run at once.
+        type: string
+        default: "2"
+      collect-again-before:
+        description: >-
+          Collect runs created before this time (ISO 8601, UTC) again, even if they are in the
+          bucket.
+        type: string
+        default: ""
       workflows:
         description: Comma-separated workflow names to collect from.
         type: string
         default: Envoy/Checks,Envoy/Prechecks
-      datadog-service:
-        description: Datadog service name to upload test results under.
-        type: string
-        default: envoy-ci
+      upload:
+        description: Upload what is collected to the bucket.
+        type: boolean
+        default: false
+
+env:
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
 
 concurrency:
   group: ${{ github.workflow }}
@@ -25,15 +53,67 @@ concurrency:
 
 
 jobs:
+  slices:
+    # The window as fixed times, in slices, as the jobs for them do not all start at once.
+    if: >-
+      github.repository == 'envoyproxy/envoy'
+      || github.event_name == 'workflow_dispatch'
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      slices: ${{ steps.slices.outputs.slices }}
+      months: ${{ steps.slices.outputs.months }}
+    steps:
+    - id: slices
+      run: |
+        python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+        import datetime
+        import json
+        import os
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        since = now - datetime.timedelta(hours=float(os.environ["SINCE_HOURS"]))
+        until = now - datetime.timedelta(hours=float(os.environ["UNTIL_HOURS"]))
+        size = datetime.timedelta(hours=float(os.environ["SLICE_HOURS"])) or until - since
+        slices = []
+        # Oldest first, as the oldest results are the first to be dropped by EngFlow, which
+        # keeps the XML for under three weeks.
+        while since < until and len(slices) < 256:
+            end = min(until, since + size)
+            slices.append({"since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "until": end.strftime("%Y-%m-%dT%H:%M:%SZ")})
+            since = end
+        print(f"slices={json.dumps(slices)}")
+        # The months of the window, which are indexed again once it is uploaded.
+        months = sorted({s[k][:7] for s in slices for k in ("since", "until")})
+        print(f"months={' '.join(months)}")
+        EOF
+      env:
+        SINCE_HOURS: ${{ inputs.since-hours || 30 }}
+        UNTIL_HOURS: ${{ inputs.until-hours || 0 }}
+        SLICE_HOURS: ${{ inputs.slice-hours || 6 }}
+
   collect:
-    # Manually triggered, not run on each CI run, so collecting never slows CI down. Each run
-    # looks back over --since-hours and pulls the test.xml of every test the matched runs' Bazel
-    # invocations actually executed, from EngFlow.
+    # Not run on each CI run, so collecting never slows CI down. Each job takes a slice of the
+    # window and pulls the test.xml of every test the matched runs' Bazel invocations actually
+    # executed, from EngFlow.
+    needs: slices
+    if: needs.slices.outputs.slices != '[]'
+    name: collect (${{ matrix.slice.since }} to ${{ matrix.slice.until }})
     permissions:
       actions: read
       contents: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max-parallel || '2') }}
+      matrix:
+        slice: ${{ fromJSON(needs.slices.outputs.slices) }}
+    env:
+      # So that the step logs are timestamped as things happen.
+      PYTHONUNBUFFERED: "1"
     steps:
     - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
       with:
@@ -42,43 +122,96 @@ jobs:
       run: >-
         python3 ci/junit/collect.py
         --repo "${{ github.repository }}"
-        --since-hours "${{ inputs.since-hours || 2 }}"
+        --since "${{ matrix.slice.since }}"
+        --until "${{ matrix.slice.until }}"
         --workflows "${{ inputs.workflows || 'Envoy/Checks,Envoy/Prechecks' }}"
+        --bucket "${{ vars.GCS_ARTIFACT_BUCKET_POST }}"
+        --collect-again-before "${{ inputs.collect-again-before }}"
         --out junit
       env:
         GITHUB_TOKEN: ${{ github.token }}
+    - name: Pack it as it is kept
+      run: python3 ci/junit/pack.py --junit-dir junit --out runs
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
       with:
-        name: junit
-        path: junit
-        if-no-files-found: warn
-    - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5.0.0
+        name: junit-${{ strategy.job-index }}
+        path: runs
+        if-no-files-found: ignore
+        # Compressed already.
+        compression-level: 0
+        retention-days: 7
+
+  upload:
+    # Kept in the postsubmit artifact bucket, as `junit/runs/<day>/<run id>.*`, with an index of
+    # each month's runs as `junit/months/<month>.json` for the CI site to read, as EngFlow keeps
+    # the XML for under three weeks and GitHub keeps artifacts for not much longer. What is
+    # collected is uploaded also if some of the window could not be. Separate from collecting so
+    # that only this job sees the key.
+    needs:
+    - slices
+    - collect
+    if: >-
+      !cancelled()
+      && needs.collect.result != 'skipped'
+      && github.repository == 'envoyproxy/envoy'
+      && (github.event_name == 'schedule'
+          || inputs.upload)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
       with:
-        node-version: '22'
-    - name: Restore Datadog upload watermark
-      # Which run ids a previous dispatch already uploaded, so two overlapping --since-hours
-      # windows (e.g. re-running this manually before narrowing the window) don't re-upload the
-      # same run's results. The workflow-level concurrency group means these never run two at a
-      # time, so there's no concurrent writer to race against.
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        sparse-checkout: ci/junit
+        path: source
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
-        path: .datadog-watermark.json
-        key: datadog-watermark-${{ github.run_id }}
-        restore-keys: datadog-watermark-
-    - name: Upload JUnit XML to Datadog
-      # Best effort, same as collection above: a Datadog hiccup shouldn't fail the run.
-      continue-on-error: true
-      run: >-
-        python3 ci/junit/upload_datadog.py
-        --repo "${{ github.repository }}"
-        --service "${{ inputs.datadog-service || 'envoy-ci' }}"
-        --junit-dir junit
-        --watermark .datadog-watermark.json
+        pattern: junit-*
+        path: runs
+        merge-multiple: true
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
       env:
-        DD_API_KEY: ${{ secrets.DD_API_KEY }}
-    - name: Save Datadog upload watermark
-      if: always()
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-      with:
-        path: .datadog-watermark.json
-        key: datadog-watermark-${{ github.run_id }}
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        MONTHS: ${{ needs.slices.outputs.months }}
+      run: |
+        mkdir -p runs
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        URL="gs://${BUCKET}/junit/runs"
+        cd runs
+        shopt -s nullglob
+        for day in */; do
+            day="${day%/}"
+            archives=("${day}"/*.tar.gz)
+            # The archives first, as it is the JSON that says that a run is there.
+            if [[ ${#archives[@]} -gt 0 ]]; then
+                gcloud storage cp --content-type=application/gzip "${archives[@]}" "${URL}/${day}/"
+            fi
+            gcloud storage cp --content-type=application/json "${day}"/*.json "${URL}/${day}/"
+        done
+        # The index of each month of the window, of all of its runs that are kept, those of
+        # earlier collections too.
+        mkdir -p ../kept ../months
+        for month in ${MONTHS}; do
+            for day in $(gcloud storage ls "${URL}/" | grep -o "/${month}-[0-9][0-9]/$" | tr -d /); do
+                mkdir -p "../kept/${day}"
+                gcloud storage cp "${URL}/${day}/*.json" "../kept/${day}/"
+            done
+        done
+        python3 ../source/ci/junit/index.py --runs ../kept --out ../months
+        if compgen -G "../months/*.json" > /dev/null; then
+            gcloud storage cp --content-type=application/json --cache-control=no-cache \
+                ../months/*.json "gs://${BUCKET}/junit/months/"
+        fi
+        {
+            echo "### JUnit uploaded to \`${URL}\`"
+            echo
+            echo "$(find . -name '*.json' | wc -l) runs, $(find . -name '*.tar.gz' | wc -l) with XML,"
+            echo "$(du -sh . | cut -f1) in all"
+        } >> "${GITHUB_STEP_SUMMARY}"
