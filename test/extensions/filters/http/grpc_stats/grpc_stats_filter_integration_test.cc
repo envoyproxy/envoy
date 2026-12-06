@@ -1,3 +1,8 @@
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
+#include "envoy/extensions/filters/http/grpc_stats/v3/config.pb.h"
+#include "envoy/extensions/filters/http/upstream_codec/v3/upstream_codec.pb.h"
+#include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/thread_local_store.h"
 
@@ -129,6 +134,100 @@ TEST_P(GrpcStatsTagsIntegrationTest, StatsTagsAndNamesAreIdenticalInBothModes) {
   expect_stat("cluster.cluster_0.grpc.svcname.Method.success", "cluster.grpc.success", tags);
   expect_stat("cluster.cluster_0.grpc.svcname.Method.total", "cluster.grpc.total", tags);
   expect_stat("cluster.cluster_0.grpc.svcname.Method.0", "cluster.grpc.0", tags);
+}
+
+class GrpcStatsMirrorIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
+                                       public HttpIntegrationTest {
+public:
+  GrpcStatsMirrorIntegrationTest() : HttpIntegrationTest(Http::CodecType::HTTP2, GetParam()) {
+    setUpstreamProtocol(Http::CodecType::HTTP2);
+    autonomous_upstream_ = true;
+    setUpstreamCount(2);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, GrpcStatsMirrorIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(GrpcStatsMirrorIntegrationTest, RecordsMirroredTrafficForShadowCluster) {
+  config_helper_.prependFilter(R"yaml(
+            name: envoy.filters.http.grpc_stats
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.grpc_stats.v3.FilterConfig
+              stats_for_all_methods: true
+        )yaml");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* cluster = bootstrap.mutable_static_resources()->add_clusters();
+    cluster->CopyFrom(bootstrap.static_resources().clusters(0));
+    cluster->set_name("cluster_1");
+    ConfigHelper::setHttp2(*cluster);
+
+    auto& protocol_options_any = (*cluster->mutable_typed_extension_protocol_options())
+        ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"];
+    auto protocol_options =
+        MessageUtil::anyConvert<ConfigHelper::HttpProtocolOptions>(protocol_options_any);
+    auto* grpc_stats = protocol_options.add_http_filters();
+    grpc_stats->set_name("envoy.filters.http.grpc_stats");
+    envoy::extensions::filters::http::grpc_stats::v3::FilterConfig grpc_stats_config;
+    grpc_stats_config.mutable_stats_for_all_methods()->set_value(true);
+    std::ignore = grpc_stats->mutable_typed_config()->PackFrom(grpc_stats_config);
+
+    auto* upstream_codec = protocol_options.add_http_filters();
+    upstream_codec->set_name("envoy.filters.http.upstream_codec");
+    std::ignore = upstream_codec->mutable_typed_config()->PackFrom(
+        envoy::extensions::filters::http::upstream_codec::v3::UpstreamCodec::default_instance());
+    std::ignore = protocol_options_any.PackFrom(protocol_options);
+  });
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        hcm.mutable_route_config()
+            ->mutable_virtual_hosts(0)
+            ->mutable_routes(0)
+            ->mutable_route()
+            ->add_request_mirror_policies()
+            ->set_cluster("cluster_1");
+      });
+  initialize();
+
+  for (auto& upstream : fake_upstreams_) {
+    auto* autonomous_upstream = static_cast<AutonomousUpstream*>(upstream.get());
+    autonomous_upstream->setResponseHeaders(
+        std::make_unique<Http::TestResponseHeaderMapImpl>(Http::TestResponseHeaderMapImpl(
+            {{":status", "200"}, {"content-type", "application/grpc"}})));
+    autonomous_upstream->setResponseTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
+        Http::TestResponseTrailerMapImpl({{"grpc-status", "0"}})));
+  }
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  const Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
+                                                       {":path", "/svcname/Method"},
+                                                       {":scheme", "http"},
+                                                       {":authority", "sni.lyft.com"},
+                                                       {"content-type", "application/grpc"}};
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  test_server_->waitForCounter("cluster.cluster_1.grpc.svcname.Method.total", testing::Eq(1));
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.grpc.svcname.Method.total")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.grpc.svcname.Method.success")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_1.grpc.svcname.Method.total")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_1.grpc.svcname.Method.success")->value());
+
+  static_cast<AutonomousUpstream*>(fake_upstreams_[1].get())
+      ->setResponseTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
+          Http::TestResponseTrailerMapImpl({{"grpc-status", "7"}})));
+  auto second_response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  ASSERT_TRUE(second_response->waitForEndStream());
+  EXPECT_EQ("200", second_response->headers().getStatusValue());
+
+  test_server_->waitForCounter("cluster.cluster_1.grpc.svcname.Method.failure", testing::Eq(1));
+  EXPECT_EQ(2, test_server_->counter("cluster.cluster_0.grpc.svcname.Method.total")->value());
+  EXPECT_EQ(2, test_server_->counter("cluster.cluster_0.grpc.svcname.Method.success")->value());
+  EXPECT_EQ(2, test_server_->counter("cluster.cluster_1.grpc.svcname.Method.total")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_1.grpc.svcname.Method.success")->value());
 }
 
 } // namespace

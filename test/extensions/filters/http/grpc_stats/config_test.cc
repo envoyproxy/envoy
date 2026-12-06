@@ -71,6 +71,23 @@ protected:
   Stats::Scope& scope_{*stats_store_.rootScope()};
 };
 
+TEST_F(GrpcStatsFilterConfigTest, UpstreamFactoryCreatesFilter) {
+  auto* factory =
+      Registry::FactoryRegistry<Server::Configuration::UpstreamHttpFilterConfigFactory>::getFactory(
+          "envoy.filters.http.grpc_stats");
+  ASSERT_NE(nullptr, factory);
+
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
+  config_.mutable_stats_for_all_methods()->set_value(true);
+  auto callback =
+      Server::Configuration::createHttpFilterFactory(*factory, config_, "stats", context);
+  ASSERT_TRUE(callback.ok()) << callback.status();
+
+  Http::MockFilterChainFactoryCallbacks filter_callback;
+  EXPECT_CALL(filter_callback, addStreamFilter(_));
+  callback.value()(filter_callback);
+}
+
 TEST_F(GrpcStatsFilterConfigTest, StatsHttp2HeaderOnlyResponse) {
   config_.mutable_stats_for_all_methods()->set_value(true);
   initialize();
