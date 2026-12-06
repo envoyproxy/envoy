@@ -90,6 +90,12 @@ void setHealthFlag(Upstream::Host::HealthFlag flag, const Host& host, std::strin
   }
 }
 
+void markHostLoadUpdate(const HostDescription& host) {
+  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.restart_features.lrs_skip_idle_clusters")) {
+    host.cluster().hostLoadUpdates().mark();
+  }
+}
+
 } // namespace
 
 std::string HostUtility::healthFlagsToString(const Host& host) {
@@ -247,6 +253,36 @@ void HostUtility::forEachOrcaLoadReportRecipient(
       callback(*data);
     }
   }
+}
+
+// The host stat is updated first and the host load updates of the cluster are marked second, see
+// HostLoadUpdates.
+void HostUtility::chargeRequestIssued(const HostDescription& host) {
+  host.stats().rq_total_.inc();
+  host.stats().rq_active_.inc();
+  markHostLoadUpdate(host);
+}
+
+void HostUtility::chargeRequestSuccess(const HostDescription& host) {
+  host.stats().rq_success_.inc();
+  markHostLoadUpdate(host);
+}
+
+void HostUtility::chargeRequestError(const HostDescription& host) {
+  host.stats().rq_error_.inc();
+  markHostLoadUpdate(host);
+}
+
+uint64_t HostUtility::latchRequestIssued(const HostDescription& host) {
+  return host.stats().rq_total_.latch();
+}
+
+uint64_t HostUtility::latchRequestSuccess(const HostDescription& host) {
+  return host.stats().rq_success_.latch();
+}
+
+uint64_t HostUtility::latchRequestError(const HostDescription& host) {
+  return host.stats().rq_error_.latch();
 }
 
 } // namespace Upstream

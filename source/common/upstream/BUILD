@@ -325,6 +325,7 @@ envoy_cc_library(
     srcs = ["load_stats_reporter_impl.cc"],
     hdrs = ["load_stats_reporter_impl.h"],
     deps = [
+        ":host_utility_lib",
         "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:stats_macros",
@@ -489,6 +490,7 @@ envoy_cc_library(
         "//source/common/runtime:runtime_lib",
         "//source/common/stats:stats_matcher_lib",
         "//source/server:transport_socket_config_lib",
+        "@abseil-cpp//absl/synchronization",
     ],
 )
 
