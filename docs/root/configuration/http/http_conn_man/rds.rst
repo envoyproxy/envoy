@@ -19,3 +19,11 @@ Statistics
 RDS has a :ref:`statistics <subscription_statistics>` tree rooted at *http.<stat_prefix>.rds.<route_config_name>.*.
 Any ``:`` character in the ``route_config_name`` name gets replaced with ``_`` in the
 stats tree.
+
+In addition to the subscription statistics, RDS has the following statistics in the same tree:
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  config_reload_worker_complete, Counter, "Total config reloads that have been installed on every worker thread, after which new streams on any worker are routed using them. ``config_reload`` minus this value is the number of config reloads that are still being propagated to the workers."

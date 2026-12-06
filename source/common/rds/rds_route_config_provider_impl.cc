@@ -30,8 +30,10 @@ RdsRouteConfigProviderImpl::configInfo() const {
 }
 
 absl::Status RdsRouteConfigProviderImpl::onConfigUpdate() {
+  // Tell the subscription's tracker once every worker has installed this route configuration.
   tls_.runOnAllThreads([new_config = config_update_info_->parsedConfiguration()](
-                           OptRef<ThreadLocalConfig> tls) { tls->config_ = new_config; });
+                           OptRef<ThreadLocalConfig> tls) { tls->config_ = new_config; },
+                       subscription_->workerConfigUpdateTracker().completionCallback());
   return absl::OkStatus();
 }
 
