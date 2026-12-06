@@ -601,9 +601,72 @@ TEST_F(RedisSingleServerRequestTest, HPExpireTimeSuccess) {
   EXPECT_EQ(1UL, store_.counter("redis.foo.command.hpexpiretime.success").value());
 }
 
+TEST_F(RedisSingleServerRequestTest, HSetExSuccess) {
+  InSequence s;
+
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  // HSETEX key EX seconds FIELDS numfields field value [field value ...]
+  makeBulkStringArray(*request, {"hsetex", "hello", "ex", "10", "fields", "1", "field1", "value1"});
+  makeRequest("hello", std::move(request));
+  EXPECT_NE(nullptr, handle_);
+
+  time_system_.advanceTimeWait(std::chrono::milliseconds(10));
+  EXPECT_CALL(store_, deliverHistogramToSinks(
+                          Property(&Stats::Metric::name, "redis.foo.command.hsetex.latency"), 10));
+  respond();
+
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.hsetex.total").value());
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.hsetex.success").value());
+}
+
+TEST_F(RedisSingleServerRequestTest, HGetExSuccess) {
+  InSequence s;
+
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  // HGETEX key EX seconds FIELDS numfields field [field ...]
+  makeBulkStringArray(*request, {"hgetex", "hello", "ex", "10", "fields", "1", "field1"});
+  makeRequest("hello", std::move(request));
+  EXPECT_NE(nullptr, handle_);
+
+  time_system_.advanceTimeWait(std::chrono::milliseconds(10));
+  EXPECT_CALL(store_, deliverHistogramToSinks(
+                          Property(&Stats::Metric::name, "redis.foo.command.hgetex.latency"), 10));
+  respond();
+
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.hgetex.total").value());
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.hgetex.success").value());
+}
+
+TEST_F(RedisSingleServerRequestTest, HGetDelSuccess) {
+  InSequence s;
+
+  Common::Redis::RespValuePtr request{new Common::Redis::RespValue()};
+  // HGETDEL key FIELDS numfields field [field ...]
+  makeBulkStringArray(*request, {"hgetdel", "hello", "fields", "1", "field1"});
+  makeRequest("hello", std::move(request));
+  EXPECT_NE(nullptr, handle_);
+
+  time_system_.advanceTimeWait(std::chrono::milliseconds(10));
+  EXPECT_CALL(store_, deliverHistogramToSinks(
+                          Property(&Stats::Metric::name, "redis.foo.command.hgetdel.latency"), 10));
+  respond();
+
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.hgetdel.total").value());
+  EXPECT_EQ(1UL, store_.counter("redis.foo.command.hgetdel.success").value());
+}
+
 // Verify write classification: hexpire/hexpireat/hpexpire/hpexpireat/hpersist are write commands.
 TEST_F(RedisSingleServerRequestTest, HashFieldExpiryWriteCommandsClassification) {
   for (const auto* cmd : {"hexpire", "hexpireat", "hpexpire", "hpexpireat", "hpersist"}) {
+    EXPECT_FALSE(Common::Redis::SupportedCommands::isReadCommand(cmd))
+        << cmd << " should be classified as a write command";
+  }
+}
+
+TEST_F(RedisSingleServerRequestTest, HashFieldWriteCommandsClassification) {
+  for (const auto* cmd : {"hsetex", "hgetex", "hgetdel"}) {
+    EXPECT_TRUE(Common::Redis::SupportedCommands::isSupportedCommand(cmd))
+        << cmd << " should be natively supported";
     EXPECT_FALSE(Common::Redis::SupportedCommands::isReadCommand(cmd))
         << cmd << " should be classified as a write command";
   }
