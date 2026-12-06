@@ -2259,7 +2259,7 @@ TEST_P(TcpTunnelingIntegrationTest, DownstreamCloseWhileRequestBufferedOnUpstrea
   // The downstream client now closes while some request bytes are still buffered (blocked on
   // flow control). This is the trigger from the issue. Today, HttpUpstream::onDownstreamEvent
   // will immediately reset the stream here, dropping the buffered bytes.
-  tcp_client_->close();
+  tcp_client_->close(Network::ConnectionCloseType::Abort);
 
   // Let the upstream catch up on reading; if drain worked correctly, all previously-buffered
   // bytes should still be delivered once flow control opens back up.
