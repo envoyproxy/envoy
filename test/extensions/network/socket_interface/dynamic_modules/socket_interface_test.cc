@@ -1088,11 +1088,21 @@ TEST_F(DynamicModuleSocketInterfaceTest, DuplicateCopiesTheModuleState) {
   EXPECT_TRUE(listen_handle->close().ok());
 }
 
-TEST(DynamicModuleFailedSocketTest, SocketFailureIsABug) {
+TEST(DynamicModuleFailedSocketTest, FdExhaustionWarns) {
+  testing::NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  for (const int error : {EMFILE, ENFILE}) {
+    ON_CALL(os_sys_calls, socket(AF_INET, SOCK_STREAM, 0))
+        .WillByDefault(testing::Return(Api::SysCallSocketResult{INVALID_SOCKET, error}));
+    EXPECT_EQ(nullptr, makeFailedIoHandle(AF_INET, Network::Socket::Type::Stream, false));
+  }
+}
+
+TEST(DynamicModuleFailedSocketTest, OtherSocketFailureIsABug) {
   testing::NiceMock<Api::MockOsSysCalls> os_sys_calls;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
   ON_CALL(os_sys_calls, socket(AF_INET, SOCK_STREAM, 0))
-      .WillByDefault(testing::Return(Api::SysCallSocketResult{INVALID_SOCKET, EMFILE}));
+      .WillByDefault(testing::Return(Api::SysCallSocketResult{INVALID_SOCKET, EACCES}));
   EXPECT_ENVOY_BUG(
       EXPECT_EQ(nullptr, makeFailedIoHandle(AF_INET, Network::Socket::Type::Stream, false)),
       "socket(2) failed");

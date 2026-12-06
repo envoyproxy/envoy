@@ -21819,7 +21819,9 @@ typedef struct envoy_dynamic_module_type_socket_interface_io_slice {
  */
 typedef struct envoy_dynamic_module_type_socket_interface_address {
   // The IP address or, for an AF_UNIX socket, the path. An empty address means the module does not
-  // report one, and Envoy reads the address from the file descriptor.
+  // report one, and Envoy reads the address from the file descriptor. An IP address is in the
+  // listen socket's family, an IPv4 address in v4-mapped form (`::ffff:a.b.c.d`) on an IPv6 socket;
+  // an address in another family fails the connection.
   envoy_dynamic_module_type_module_buffer address;
   // The port of the address, or 0 for AF_UNIX sockets.
   uint32_t port;

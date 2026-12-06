@@ -273,6 +273,12 @@ Server::BootstrapExtensionCreationResult DynamicModuleSocketInterface::createBoo
   return absl::UnimplementedError(
       "The dynamic module socket interface is supported on POSIX platforms only");
 #else
+#if defined(__APPLE__) || defined(__ANDROID_API__)
+  if (Network::Address::forceV6()) {
+    return absl::UnimplementedError(
+        "The dynamic module socket interface is not supported with always_use_v6");
+  }
+#endif
   if (extension_ != nullptr) {
     return absl::InvalidArgumentError(
         absl::StrCat("Only one ", name(), " bootstrap extension can be configured"));

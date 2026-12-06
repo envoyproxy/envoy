@@ -190,7 +190,13 @@ Network::IoHandlePtr makeFailedIoHandle(int domain, Network::Socket::Type socket
   const int type = socket_type == Network::Socket::Type::Stream ? SOCK_STREAM : SOCK_DGRAM;
   const Api::SysCallSocketResult result = Api::OsSysCallsSingleton::get().socket(domain, type, 0);
   if (!SOCKET_VALID(result.return_value_)) {
-    IS_ENVOY_BUG(fmt::format("socket(2) failed, got error: {}", errorDetails(result.errno_)));
+    // As in the standard socket interface, running out of file descriptors is not an Envoy bug.
+    if (result.errno_ == EMFILE || result.errno_ == ENFILE) {
+      ENVOY_LOG_EVERY_POW_2_MISC(warn, "socket(2) failed, got error: {}",
+                                 errorDetails(result.errno_));
+    } else {
+      IS_ENVOY_BUG(fmt::format("socket(2) failed, got error: {}", errorDetails(result.errno_)));
+    }
     return nullptr;
   }
   return std::make_unique<FailedIoHandle>(result.return_value_, socket_v6only, domain, socket_type);

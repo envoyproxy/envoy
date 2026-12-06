@@ -202,7 +202,9 @@ pub trait SocketIo: Send {
   fn duplicate(&mut self) -> Option<(i64, Box<dyn SocketIo>)>;
 }
 
-/// An address the module reports for a connection it hands over.
+/// An address the module reports for a connection it hands over. An IP address is in the listen
+/// socket's family, an IPv4 address in v4-mapped form (`::ffff:a.b.c.d`) on an IPv6 socket; an
+/// address in another family fails the connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketAddress {
   /// The IP address or, for AF_UNIX, the path.
