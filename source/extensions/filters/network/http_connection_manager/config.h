@@ -34,6 +34,7 @@
 #include "source/common/http/http3/codec_stats.h"
 #include "source/common/json/json_loader.h"
 #include "source/common/local_reply/local_reply.h"
+#include "source/common/matcher/field_matcher.h"
 #include "source/common/network/cidr_range.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/filters/network/common/factory_base.h"
@@ -278,6 +279,8 @@ public:
 #endif
   }
   bool appendLocalOverload() const override { return append_local_overload_; }
+  bool isOverloadExempt(const Http::RequestHeaderMap& headers,
+                        const StreamInfo::StreamInfo& stream_info) const override;
   bool appendXForwardedPort() const override { return append_x_forwarded_port_; }
   bool addProxyProtocolConnectionState() const override {
     return add_proxy_protocol_connection_state_;
@@ -395,6 +398,7 @@ private:
   const std::unique_ptr<HttpConnectionManagerProto::ProxyStatusConfig> proxy_status_config_;
   const Http::HeaderValidatorFactoryPtr header_validator_factory_;
   const bool append_local_overload_;
+  Matcher::FieldMatcherPtr<Http::HttpMatchingData> overload_exemption_matcher_;
   const bool append_x_forwarded_port_;
   const bool add_proxy_protocol_connection_state_;
   const absl::flat_hash_set<uint32_t> https_destination_ports_;

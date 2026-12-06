@@ -74,6 +74,7 @@ envoy_cc_extension(
         "//source/common/http/http3:codec_stats_lib",
         "//source/common/json:json_loader_lib",
         "//source/common/local_reply:local_reply_lib",
+        "//source/common/matcher:field_matcher_lib",
         "//source/common/matcher:matcher_lib",
         "//source/common/network:cidr_range_lib",
         "//source/common/protobuf:utility_lib",
@@ -94,5 +95,6 @@ envoy_cc_extension(
         "@envoy_api//envoy/extensions/request_id/uuid/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/tracing/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/v3:pkg_cc_proto",
+        "@xds//xds/type/matcher/v3:pkg_cc_proto",
     ],
 )

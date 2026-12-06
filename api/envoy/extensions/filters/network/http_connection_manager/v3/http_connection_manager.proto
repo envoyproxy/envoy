@@ -39,7 +39,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // HTTP connection manager :ref:`configuration overview <config_http_conn_man>`.
 // [#extension: envoy.filters.network.http_connection_manager]
 
-// [#next-free-field: 64]
+// [#next-free-field: 65]
 message HttpConnectionManager {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.network.http_connection_manager.v2.HttpConnectionManager";
@@ -1101,6 +1101,25 @@ message HttpConnectionManager {
   // Append the :ref:`config_http_conn_man_headers_x-envoy-local-overloaded` HTTP header in the scenario where
   // the Overload Manager has been triggered.
   bool append_local_overload = 57;
+
+  // Requests matching this predicate are exempt from rejection by
+  // ``envoy.overload_actions.stop_accepting_requests`` and
+  // ``envoy.load_shed_points.http_connection_manager_decode_headers`` for this connection manager.
+  // If unset, no requests are exempt. Other overload actions and load shed points still apply,
+  // including connection rejection, codec creation shedding, keepalive disabling and timeout reduction.
+  // A listener with ``bypass_overload_manager`` enabled already bypasses these checks.
+  //
+  // The predicate is evaluated after decoding request headers and before running HTTP filters,
+  // when the overload action is active or the load shed point is configured. Only the
+  // ``direct_source_ip`` and ``request_headers`` matching inputs are supported. They can be combined
+  // with AND, OR and NOT predicates. Unsupported inputs cause configuration rejection.
+  // A predicate that cannot be evaluated with the available data does not grant an exemption.
+  //
+  // The direct source IP is the connected peer's address, unaffected by PROXY protocol or
+  // ``x-forwarded-for``. Request headers have not been sanitized by HTTP filters, so a header-only
+  // exemption should only be used when untrusted clients cannot supply the matching header.
+  // Consider requiring both a trusted direct source IP and a probe header.
+  xds.type.matcher.v3.Matcher.MatcherList.Predicate overload_exemption_matcher = 64;
 
   // Whether the HCM will add ProxyProtocolFilterState to the Connection lifetime filter state. Defaults to ``true``.
   // This should be set to ``false`` in cases where Envoy's view of the downstream address may not correspond to the
