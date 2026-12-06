@@ -789,17 +789,32 @@ TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRedirected) {
 TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRejectedIfGRPC) {
   // This test is slightly weird as it sends gRPC "request" over H/1 client of the
   // HttpConnectionManagerImplTest. However it is sufficient to test the behavior of path
-  // normalization as it is determined by the content type only.
+  // normalization as it is determined by the content type only. The POST method is used because
+  // only a POST request gets a gRPC-style local reply.
+  path_with_escaped_slashes_action_ = envoy::extensions::filters::network::http_connection_manager::
+      v3::HttpConnectionManager::UNESCAPE_AND_REDIRECT;
+  testPathNormalization(TestRequestHeaderMapImpl{{":authority", "host"},
+                                                 {":path", "/abc%2fdef"},
+                                                 {":method", "POST"},
+                                                 {"content-type", "application/grpc"}},
+                        TestResponseHeaderMapImpl{{":status", "200"},
+                                                  {"connection", "close"},
+                                                  {"grpc-status", "13"},
+                                                  {"content-type", "application/grpc"}});
+  EXPECT_EQ(1U, stats_.named_.downstream_rq_failed_path_normalization_.value());
+}
+
+// A GET with a gRPC content type is still rejected rather than redirected (the check keys on the
+// content type), but it is not a gRPC request, so the local reply is a plain 400
+// (https://github.com/envoyproxy/envoy/issues/48070).
+TEST_F(HttpConnectionManagerImplTest, PathWithEscapedSlashesRejectedIfGRPCContentTypeOnGet) {
   path_with_escaped_slashes_action_ = envoy::extensions::filters::network::http_connection_manager::
       v3::HttpConnectionManager::UNESCAPE_AND_REDIRECT;
   testPathNormalization(TestRequestHeaderMapImpl{{":authority", "host"},
                                                  {":path", "/abc%2fdef"},
                                                  {":method", "GET"},
                                                  {"content-type", "application/grpc"}},
-                        TestResponseHeaderMapImpl{{":status", "200"},
-                                                  {"connection", "close"},
-                                                  {"grpc-status", "13"},
-                                                  {"content-type", "application/grpc"}});
+                        TestResponseHeaderMapImpl{{":status", "400"}, {"connection", "close"}});
   EXPECT_EQ(1U, stats_.named_.downstream_rq_failed_path_normalization_.value());
 }
 
