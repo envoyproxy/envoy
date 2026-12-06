@@ -1,7 +1,6 @@
 import pathlib
 import re
 import sys
-import tarfile
 from functools import cached_property
 
 from frozendict import frozendict
@@ -170,7 +169,8 @@ class VersionHistories(runner.Runner):
 
     @cached_property
     def project(self) -> IProject:
-        return CustomProject(self.args.path, self.args.versions)
+        return CustomProject(
+            str(pathlib.Path(self.args.version_file).parent), self.args.versions)
 
     @cached_property
     def sections(self) -> frozendict:
@@ -178,7 +178,7 @@ class VersionHistories(runner.Runner):
 
     @cached_property
     def tpath(self) -> pathlib.Path:
-        return pathlib.Path(self.tempdir.name)
+        return pathlib.Path(self.args.output_dir)
 
     @cached_property
     def version_history_index_tpl(self):
@@ -194,24 +194,19 @@ class VersionHistories(runner.Runner):
 
     def add_arguments(self, parser) -> None:
         super().add_arguments(parser)
-        parser.add_argument("--path")
+        parser.add_argument("--version_file")
         parser.add_argument("--versions")
-        parser.add_argument("output_file")
+        parser.add_argument("output_dir")
 
     def minor_index_path(self, minor_version) -> pathlib.Path:
         return self.tpath.joinpath(f"v{minor_version.base_version}").joinpath(
             f"v{minor_version.base_version}.rst")
 
-    @runner.cleansup
     async def run(self) -> None:
+        self.tpath.mkdir(parents=True, exist_ok=True)
         await self.write_version_history_index()
         await self.write_version_histories()
         await self.write_version_history_minor_indeces()
-        self.write_tarball()
-
-    def write_tarball(self) -> None:
-        with tarfile.open(self.args.output_file, "w:gz") as tarball:
-            tarball.add(self.tpath, arcname="./")
 
     async def write_version_histories(self) -> None:
         for changelog_version in self.project.changelogs:

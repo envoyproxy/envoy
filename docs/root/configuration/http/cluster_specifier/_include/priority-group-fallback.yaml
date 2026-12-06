@@ -1,0 +1,98 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: llm_gateway
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/v1/messages"
+                route:
+                  inline_cluster_specifier_plugin:
+                    extension:
+                      name: envoy.router.cluster_specifier_plugin.priority_group
+                      typed_config:
+                        "@type":
+                          type.googleapis.com/envoy.extensions.router.cluster_specifiers.priority_group.v3.PriorityGroupClusterSpecifier
+                        priority_groups:
+                        - name: provider_a
+                          clusters:
+                          - cluster_name: provider_a_model_1
+                            weight: 80
+                          - cluster_name: provider_a_model_2
+                            weight: 20
+                        - name: provider_b
+                          clusters:
+                          - cluster_name: provider_b
+                            weight: 100
+                        - name: provider_c
+                          clusters:
+                          - cluster_name: provider_c
+                            weight: 100
+                  retry_policy:
+                    retry_on: 5xx,reset,connect-failure,retriable-status-codes
+                    retriable_status_codes: [429]
+                    num_retries: 2
+                    refresh_cluster_on_retry: true
+
+  clusters:
+  - name: provider_a_model_1
+    type: STATIC
+    load_assignment:
+      cluster_name: provider_a_model_1
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080
+  - name: provider_a_model_2
+    type: STATIC
+    load_assignment:
+      cluster_name: provider_a_model_2
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8081
+  - name: provider_b
+    type: STATIC
+    load_assignment:
+      cluster_name: provider_b
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8082
+  - name: provider_c
+    type: STATIC
+    load_assignment:
+      cluster_name: provider_c
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8083

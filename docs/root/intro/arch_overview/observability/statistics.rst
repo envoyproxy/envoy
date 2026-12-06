@@ -57,13 +57,8 @@ configure this behavior via :ref:`the Tag Specifier configuration <envoy_v3_api_
   restart is needed to switch the mode of every stat. For example, to fall back to extracting tags
   from the canonical string:
 
-  .. code-block:: yaml
-
-    layered_runtime:
-      layers:
-      - name: static_layer
-        static_layer:
-          envoy.restart_features.enable_stats_explicit_tags: false
+  .. yamlinclude:: _include/statistics-explicit-tags.yaml
+      :path: layered_runtime
 
 Envoy emits three types of values as statistics:
 

@@ -39,22 +39,14 @@ If ``response_headers_to_add`` sets a ``Retry-After`` header, the filter does no
 The header is not emitted for an upstream-generated 429 response, when rate limiting is not
 enforced, or when a custom status other than 429 is configured. The option is disabled by default.
 
-.. code-block:: yaml
-
-  stat_prefix: local_rate_limiter
-  token_bucket:
-    max_tokens: 100
-    tokens_per_fill: 100
-    fill_interval: 60s
-  filter_enabled:
-    default_value:
-      numerator: 100
-      denominator: HUNDRED
-  filter_enforced:
-    default_value:
-      numerator: 100
-      denominator: HUNDRED
-  enable_retry_after_header: true
+.. yamlinclude:: _include/local-rate-limit-retry-after.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
+       typed_config
+    :emphasize: enable_retry_after_header
 
 Sharing across a local cluster
 ------------------------------
@@ -83,32 +75,32 @@ Example configuration
 
 Example filter configuration for a globally set rate limiter (e.g.: all vhosts/routes share the same token bucket):
 
-.. literalinclude:: _include/local-rate-limit-global-configuration.yaml
-   :language: yaml
-   :lines: 13-37
-   :linenos:
-   :lineno-start: 13
-   :caption: :download:`local-rate-limit-global-configuration.yaml <_include/local-rate-limit-global-configuration.yaml>`
+.. yamlinclude:: _include/local-rate-limit-global-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
 
 
 Example filter configuration for a globally disabled rate limiter but enabled for a specific route:
 
-.. literalinclude:: _include/local-rate-limit-route-specific-configuration.yaml
-   :language: yaml
-   :lines: 13-17
-   :linenos:
-   :lineno-start: 13
-   :caption: :download:`local-rate-limit-route-specific-configuration.yaml <_include/local-rate-limit-route-specific-configuration.yaml>`
+.. yamlinclude:: _include/local-rate-limit-route-specific-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
 
 
 The route specific configuration:
 
-.. literalinclude:: _include/local-rate-limit-route-specific-configuration.yaml
-   :language: yaml
-   :lines: 21-53
-   :linenos:
-   :lineno-start: 21
-   :caption: :download:`local-rate-limit-route-specific-configuration.yaml <_include/local-rate-limit-route-specific-configuration.yaml>`
+.. yamlinclude:: _include/local-rate-limit-route-specific-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.route_config
 
 
 Note that if this filter is configured as globally disabled and there are no virtual host or route level
@@ -139,12 +131,12 @@ Note that global tokens are not sorted, so we suggest they should be larger than
 
 Example filter configuration using descriptors:
 
-.. literalinclude:: _include/local-rate-limit-with-descriptors.yaml
-   :language: yaml
-   :lines: 21-81
-   :linenos:
-   :lineno-start: 21
-   :caption: :download:`local-rate-limit-with-descriptors.yaml <_include/local-rate-limit-with-descriptors.yaml>`
+.. yamlinclude:: _include/local-rate-limit-with-descriptors.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.route_config
 
 In this example, requests are rate-limited for routes prefixed with "/foo" as follows.
 If requests come from a downstream service cluster "foo" for "/foo/bar"
@@ -168,20 +160,13 @@ The local rate limit filter ignores ``apply_on_stream_done`` on route and virtua
 
 Example using embedded ``rate_limits``:
 
-.. code-block:: yaml
-
-  rate_limits:
-  - actions:
-    - generic_key:
-        descriptor_key: usage
-        descriptor_value: service
-  - actions:
-    - generic_key:
-        descriptor_key: usage
-        descriptor_value: service
-    apply_on_stream_done: true
-    hits_addend:
-      format: "%RESP(x-usage)%"
+.. yamlinclude:: _include/local-rate-limit-stream-done.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
+       typed_config.rate_limits
 
 The first action enforces the budget and consumes one token on the request path. The second
 charges additional usage reported in the ``x-usage`` response header when the stream completes.

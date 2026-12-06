@@ -67,3 +67,24 @@ arch_alias_ext.alias(
     amd64 = "@envoy//bazel/platforms/rbe:linux_x64",
 )
 use_repo(arch_alias_ext, "clang_platform")
+
+# HACK: remove before merge. Tests the examples docs with `yamlinclude` (envoyproxy/examples, phlax:docs-yaml-include).
+git_override(
+    module_name = "envoy-examples",
+    commit = "f1b79d24b5c642efb1eccd948339d9f69c7cf6dd",
+    remote = "https://github.com/phlax/examples",
+)
+
+git_override(
+    module_name = "envoy-example-filter-cc",
+    commit = "f1b79d24b5c642efb1eccd948339d9f69c7cf6dd",
+    remote = "https://github.com/phlax/examples",
+    strip_prefix = "filter-cc",
+)
+
+git_override(
+    module_name = "envoy-example-wasm-cc",
+    commit = "f1b79d24b5c642efb1eccd948339d9f69c7cf6dd",
+    remote = "https://github.com/phlax/examples",
+    strip_prefix = "wasm-cc",
+)
