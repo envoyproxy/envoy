@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "envoy/common/optref.h"
@@ -258,6 +259,13 @@ public:
   virtual std::optional<SelectedPoolAndConnection>
   selectExistingConnection(LoadBalancerContext* context, const Host& host,
                            std::vector<uint8_t>& hash_key) PURE;
+
+  /**
+   * Invokes ``callback`` for any hosts owned locally by this worker's load balancer that are not
+   * tracked in the cluster's ``PrioritySet`` (e.g., worker-local original destination host caches),
+   * so cluster removal and explicit connection draining can drain their connection pools.
+   */
+  virtual void forEachLocalHost(const std::function<void(const HostSharedPtr&)>&) const {}
 };
 
 using LoadBalancerPtr = std::unique_ptr<LoadBalancer>;
