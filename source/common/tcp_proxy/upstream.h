@@ -372,6 +372,9 @@ public:
   bool downstreamResponseStarted() const override { return false; }
   bool downstreamEndStream() const override { return false; }
   uint32_t attemptCount() const override { return 0; }
+  // TCP tunneling does not handle an upstream HTTP filter local reply as a tunnel response yet.
+  // The local reply goes to the decoder filter callbacks of the TCP proxy filter instead.
+  bool routeUpstreamLocalReplyThroughFilterChain() const override { return false; }
   uint64_t tunnelResponseStatus() const { return tunnel_response_status_; }
 
 protected:

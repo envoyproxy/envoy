@@ -1318,7 +1318,8 @@ void FilterManager::sendLocalReply(
 
   // Stop filter chain iteration if local reply was sent while filter decoding or encoding callbacks
   // are running.
-  if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
+  if ((state_.filter_call_state_ & FilterCallState::IsDecodingMask) ||
+      state_.defer_local_reply_depth_ > 0) {
     state_.decoder_filter_chain_aborted_ = true;
   }
   if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
@@ -1367,9 +1368,10 @@ void FilterManager::sendLocalReply(
     // send local replies immediately rather than queuing them. This ensures proper handling of the
     // reversed connection flow and prevents potential issues with connection state and filter chain
     // processing.
-    if (!Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.reverse_conn_force_local_reply") &&
-        (state_.filter_call_state_ & FilterCallState::IsDecodingMask)) {
+    if (state_.defer_local_reply_depth_ > 0 ||
+        (!Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.reverse_conn_force_local_reply") &&
+         (state_.filter_call_state_ & FilterCallState::IsDecodingMask))) {
       prepareLocalReplyViaFilterChain(is_grpc_request, code, body, modify_headers, is_head_request,
                                       grpc_status, details);
     } else {
@@ -1431,6 +1433,9 @@ void FilterManager::prepareLocalReplyViaFilterChain(
 void FilterManager::executeLocalReplyIfPrepared() {
   if (!prepared_local_reply_ || streamDestroyedOrReset()) {
     prepared_local_reply_.reset();
+    return;
+  }
+  if (state_.defer_local_reply_depth_ > 0) {
     return;
   }
 
