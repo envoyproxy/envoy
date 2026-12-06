@@ -852,6 +852,7 @@ mapping_func_filegroup(
         "SSL_shutdown",
         "SSL_state_string_long",
         "SSL_state_string",
+        "SSL_used_hello_retry_request",
         "SSL_version",
         "SSL_write",
         "TLS_client_method",

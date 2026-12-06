@@ -1063,6 +1063,13 @@ public:
     return *this;
   }
 
+  // A stat that neither the server nor the client counts.
+  TestUtilOptionsV2& setNotExpectedStats(const std::string& not_expected_stats) {
+    not_expected_stats_ = not_expected_stats;
+    return *this;
+  }
+  const std::string& notExpectedStats() const { return not_expected_stats_; }
+
   TestUtilOptionsV2& setClientSession(const std::string& client_session) {
     client_session_ = client_session;
     return *this;
@@ -1160,6 +1167,7 @@ private:
   const envoy::config::listener::v3::Listener& listener_;
   const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& client_ctx_proto_;
   std::string expected_client_stats_;
+  std::string not_expected_stats_;
 
   std::string client_session_;
   std::string expected_cipher_suite_;
@@ -1395,6 +1403,13 @@ void testUtilV2(const TestUtilOptionsV2& options) {
             : 1UL;
     EXPECT_EQ(expected_client_count,
               client_stats_store.counter(options.expectedClientStats()).value());
+  }
+
+  if (!options.notExpectedStats().empty()) {
+    EXPECT_EQ(0UL, server_stats_store.counter(options.notExpectedStats()).value())
+        << options.notExpectedStats();
+    EXPECT_EQ(0UL, client_stats_store.counter(options.notExpectedStats()).value())
+        << options.notExpectedStats();
   }
 
   if (options.expectSuccess()) {
@@ -7938,6 +7953,62 @@ TEST_P(SslSocketTest, EcdhCurves) {
     client_params->clear_ecdh_curves();
     server_params->clear_cipher_suites();
   }
+}
+
+// A TLS 1.3 handshake needs a HelloRetryRequest when the client's first ClientHello has no key
+// share for the curve that the server picks. The client only sends a key share for its first curve
+// here, so a server that prefers the second curve asks for another one. Both sides count the retry
+// by the curve that was negotiated. OpenSSL doesn't tell whether a handshake used a
+// HelloRetryRequest.
+BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* server_params =
+      tls_context.mutable_common_tls_context()->mutable_tls_params();
+  server_params->add_ecdh_curves("P-384");
+  server_params->add_ecdh_curves("P-256");
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* client_params =
+      client.mutable_common_tls_context()->mutable_tls_params();
+  client_params->add_ecdh_curves("P-256");
+  client_params->add_ecdh_curves("P-384");
+
+  // The client sends a P-256 key share, and the server, which prefers P-384, asks for a P-384 one.
+  TestUtilOptionsV2 retry_test_options(listener, client, true, version_);
+  retry_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
+      .setExpectedTlsGroup("P-384")
+      .setExpectedServerStats("ssl.hello_retry_requests.P-384")
+      .setExpectedClientStats("ssl.hello_retry_requests.P-384");
+  testUtilV2(retry_test_options);
+
+  // TLS 1.2 has no key shares, so the server's choice needs no retry.
+  TestUtilOptionsV2 tls12_test_options(listener, client, true, version_);
+  tls12_test_options.setClientTlsVersion(TlsParameters::TLSv1_2)
+      .setExpectedTlsGroup("P-384")
+      .setExpectedServerStats("ssl.curves.P-384")
+      .setNotExpectedStats("ssl.hello_retry_requests.P-384");
+  testUtilV2(tls12_test_options);
+
+  // When the server prefers the client's first curve, the client's key share matches.
+  server_params->clear_ecdh_curves();
+  server_params->add_ecdh_curves("P-256");
+  server_params->add_ecdh_curves("P-384");
+  updateFilterChain(tls_context, *filter_chain);
+  TestUtilOptionsV2 match_test_options(listener, client, true, version_);
+  match_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
+      .setExpectedTlsGroup("P-256")
+      .setExpectedServerStats("ssl.curves.P-256")
+      .setNotExpectedStats("ssl.hello_retry_requests.P-256");
+  testUtilV2(match_test_options);
 }
 
 TEST_P(SslSocketTest, SignatureAlgorithms) {

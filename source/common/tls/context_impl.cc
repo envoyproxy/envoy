@@ -575,6 +575,13 @@ void ContextImpl::logHandshake(SSL* ssl) const {
   if (curve_id) {
     incCounter(builtin_stat_names_->ssl_curves_, builtin_stat_names_->ssl_curve_tag_name_,
                SSL_get_curve_name(curve_id), builtin_stat_names_->unknown_ssl_curve_);
+    // The first ClientHello had no key share for this group, so the server asked for one with a
+    // HelloRetryRequest, which costs a round trip.
+    if (SSL_used_hello_retry_request(ssl)) {
+      incCounter(builtin_stat_names_->ssl_hello_retry_requests_,
+                 builtin_stat_names_->ssl_curve_tag_name_, SSL_get_curve_name(curve_id),
+                 builtin_stat_names_->unknown_ssl_curve_);
+    }
   }
 
   const uint16_t sigalg_id = SSL_get_peer_signature_algorithm(ssl);
