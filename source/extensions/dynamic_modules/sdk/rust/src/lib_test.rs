@@ -358,6 +358,147 @@ fn test_envoy_dynamic_module_on_http_filter_config_scheduled() {
 }
 
 #[test]
+fn test_envoy_dynamic_module_on_http_filter_config_get_skipped_hooks() {
+  use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
+  // The default skips nothing, so a module that overrides nothing keeps every hook.
+  struct DefaultConfig;
+  impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for DefaultConfig {}
+  struct SkippingConfig;
+  impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for SkippingConfig {
+    fn skipped_hooks(&self) -> u64 {
+      Hook::RequestTrailers as u64 | Hook::StreamComplete as u64
+    }
+  }
+  struct PanickingConfig;
+  impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for PanickingConfig {
+    fn skipped_hooks(&self) -> u64 {
+      panic!("intentional panic in skipped_hooks");
+    }
+  }
+  struct EveryBitConfig;
+  impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for EveryBitConfig {
+    fn skipped_hooks(&self) -> u64 {
+      u64::MAX
+    }
+  }
+
+  let skipped_hooks =
+    |new_fn: NewHttpFilterConfigFunction<EnvoyHttpFilterConfigImpl, EnvoyHttpFilterImpl>| {
+      let config_ptr = envoy_dynamic_module_on_http_filter_config_new_impl(
+        &mut EnvoyHttpFilterConfigImpl {
+          raw_ptr: std::ptr::null_mut(),
+        },
+        "test_name",
+        b"test_config",
+        &new_fn,
+      );
+      let skipped_hooks =
+        unsafe { envoy_dynamic_module_on_http_filter_config_get_skipped_hooks(config_ptr) };
+      unsafe { envoy_dynamic_module_on_http_filter_config_destroy(config_ptr) };
+      skipped_hooks
+    };
+  assert_eq!(skipped_hooks(|_, _, _| Some(Box::new(DefaultConfig))), 0);
+  assert_eq!(
+    skipped_hooks(|_, _, _| Some(Box::new(SkippingConfig))),
+    Hook::RequestTrailers as u64 | Hook::StreamComplete as u64
+  );
+  // A panic skips nothing, which keeps every hook whatever the filters implement.
+  assert_eq!(skipped_hooks(|_, _, _| Some(Box::new(PanickingConfig))), 0);
+  // The value reaches Envoy as is, so a bit Envoy does not define makes it skip nothing there.
+  assert_eq!(
+    skipped_hooks(|_, _, _| Some(Box::new(EveryBitConfig))),
+    u64::MAX
+  );
+}
+
+#[test]
+fn test_assert_skipped_hooks_are_no_ops() {
+  use abi::envoy_dynamic_module_type_http_filter_skippable_hook as Hook;
+  const HOOKS: [Hook; 6] = [
+    Hook::RequestBody,
+    Hook::RequestTrailers,
+    Hook::ResponseHeaders,
+    Hook::ResponseBody,
+    Hook::ResponseTrailers,
+    Hook::StreamComplete,
+  ];
+
+  // A filter that keeps every default may skip every hook.
+  struct DefaultFilter;
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for DefaultFilter {}
+  assert_skipped_hooks_are_no_ops(
+    HOOKS.iter().fold(0, |hooks, hook| hooks | *hook as u64),
+    &DefaultFilter,
+  );
+
+  // Each hook of this filter stops iteration at the end of the stream or reads from Envoy.
+  struct ImplementedFilter;
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ImplementedFilter {
+    fn on_request_body(
+      &self,
+      _envoy_filter: &mut EHF,
+      end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_body_status {
+      if end_of_stream {
+        abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationAndBuffer
+      } else {
+        abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+      }
+    }
+    fn on_request_trailers(
+      &self,
+      envoy_filter: &mut EHF,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status {
+      let _ = envoy_filter.get_request_trailer_value("checksum");
+      abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue
+    }
+    fn on_response_headers(
+      &self,
+      _envoy_filter: &mut EHF,
+      end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_headers_status {
+      if end_of_stream {
+        abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration
+      } else {
+        abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
+      }
+    }
+    fn on_response_body(
+      &self,
+      _envoy_filter: &mut EHF,
+      end_of_stream: bool,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_body_status {
+      if end_of_stream {
+        abi::envoy_dynamic_module_type_on_http_filter_response_body_status::StopIterationAndBuffer
+      } else {
+        abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue
+      }
+    }
+    fn on_response_trailers(
+      &self,
+      envoy_filter: &mut EHF,
+    ) -> abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status {
+      let _ = envoy_filter.get_response_trailer_value("checksum");
+      abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue
+    }
+    fn on_stream_complete(&self, envoy_filter: &mut EHF) {
+      let _ = envoy_filter.get_response_trailer_value("checksum");
+    }
+  }
+  for hook in HOOKS {
+    let result = std::panic::catch_unwind(|| {
+      assert_skipped_hooks_are_no_ops(hook as u64, &ImplementedFilter);
+    });
+    assert!(
+      result.is_err(),
+      "{hook:?} is implemented, so skipping it must fail the check"
+    );
+  }
+  // The hooks a configuration does not skip may do anything.
+  assert_skipped_hooks_are_no_ops(0, &ImplementedFilter);
+}
+
+#[test]
 // This tests the round-trip of the envoy_dynamic_module_on_http_filter_new_impl and
 // envoy_dynamic_module_on_http_filter_destroy.
 fn test_envoy_dynamic_module_on_http_filter_new_destroy() {
@@ -7533,6 +7674,69 @@ fn test_catch_unwind_http_scheduled_after_poison_is_skipped() {
     result.is_ok(),
     "late on_scheduled should be skipped after CatchUnwind is poisoned",
   );
+}
+
+// A panic in a callout stream end hook or a downstream watermark hook schedules a stream reset,
+// since those hooks can run inside the stream's own teardown or write, so a configuration that
+// lets Envoy skip the later hooks still fails the stream closed. The scheduled event resets the
+// stream once.
+#[test]
+fn test_catch_unwind_http_event_hook_panic_schedules_the_reset() {
+  struct PanicFilter;
+  impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for PanicFilter {
+    fn on_http_stream_complete(&self, _envoy_filter: &mut EHF, _stream_handle: u64) {
+      panic!("intentional panic in on_http_stream_complete");
+    }
+    fn on_http_stream_reset(
+      &self,
+      _envoy_filter: &mut EHF,
+      _stream_handle: u64,
+      _reset_reason: abi::envoy_dynamic_module_type_http_stream_reset_reason,
+    ) {
+      panic!("intentional panic in on_http_stream_reset");
+    }
+    fn on_downstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_downstream_above_write_buffer_high_watermark");
+    }
+    fn on_downstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_downstream_below_write_buffer_low_watermark");
+    }
+  }
+
+  type Hook = fn(&CatchUnwind<PanicFilter>, &mut MockEnvoyHttpFilter);
+  let hooks: [Hook; 4] = [
+    |w, e| HttpFilter::on_http_stream_complete(w, e, 1),
+    |w, e| {
+      HttpFilter::on_http_stream_reset(
+        w,
+        e,
+        1,
+        abi::envoy_dynamic_module_type_http_stream_reset_reason::LocalReset,
+      )
+    },
+    |w, e| HttpFilter::on_downstream_above_write_buffer_high_watermark(w, e),
+    |w, e| HttpFilter::on_downstream_below_write_buffer_low_watermark(w, e),
+  ];
+  for hook in hooks {
+    let wrapper = CatchUnwind::new(PanicFilter);
+    let mut envoy_filter = MockEnvoyHttpFilter::default();
+    // The mock expects no reset yet, so a reset from inside the hook fails the test.
+    envoy_filter.expect_new_scheduler().times(1).returning(|| {
+      let mut scheduler = MockEnvoyHttpFilterScheduler::new();
+      scheduler.expect_commit().times(1).return_const(());
+      Box::new(scheduler)
+    });
+    hook(&wrapper, &mut envoy_filter);
+    // The wrapper is poisoned, so the same hook again neither calls the filter nor schedules.
+    hook(&wrapper, &mut envoy_filter);
+    envoy_filter.checkpoint();
+
+    envoy_filter.expect_reset_stream().times(1).return_const(());
+    HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+    // The reset runs once, and a later event on the poisoned wrapper is skipped.
+    HttpFilter::on_scheduled(&wrapper, &mut envoy_filter, 0);
+    envoy_filter.checkpoint();
+  }
 }
 
 // Regression test for CatchUnwind re-entrancy. Envoy can synchronously re-enter the same wrapper

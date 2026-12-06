@@ -315,6 +315,10 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   auto on_local_reply = dynamic_module->getFunctionPointer<OnHttpFilterLocalReplyType>(
       "envoy_dynamic_module_on_http_filter_local_reply");
 
+  auto on_config_get_skipped_hooks =
+      dynamic_module->getFunctionPointer<OnHttpConfigGetSkippedHooksType>(
+          "envoy_dynamic_module_on_http_filter_config_get_skipped_hooks");
+
   auto config = std::make_shared<DynamicModuleHttpFilterConfig>(
       filter_name, filter_config, metrics_namespace, std::move(dynamic_module), stats_scope,
       context, init_manager, load_shed_point_provider);
@@ -384,6 +388,49 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
       on_downstream_below_write_buffer_low_watermark.value();
   if (on_local_reply.ok()) {
     config->on_http_filter_local_reply_ = on_local_reply.value();
+  }
+  if (on_config_get_skipped_hooks.ok()) {
+    constexpr uint64_t skippable_hooks =
+        envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody |
+        envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers |
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders |
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody |
+        envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers |
+        envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete;
+    uint64_t skipped_hooks = (*on_config_get_skipped_hooks.value())(config->in_module_config_);
+    if ((skipped_hooks & ~skippable_hooks) != 0) {
+      // A bit this Envoy does not define may name a hook it would otherwise call, so a set that
+      // holds one skips nothing.
+      ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), warn,
+                          "dynamic module http filter config '{}' asks to skip the hooks {:#x}, "
+                          "which hold a bit this Envoy does not define, so it skips none",
+                          filter_name, skipped_hooks);
+      skipped_hooks = 0;
+    }
+    if (skipped_hooks != 0) {
+      // Once per configuration load, so an operator can see which hooks Envoy no longer calls.
+      ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
+                          "dynamic module http filter config '{}' skips the hooks {:#x}",
+                          filter_name, skipped_hooks);
+    }
+    if (skipped_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody) {
+      config->on_http_filter_request_body_ = nullptr;
+    }
+    if (skipped_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers) {
+      config->on_http_filter_request_trailers_ = nullptr;
+    }
+    if (skipped_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders) {
+      config->on_http_filter_response_headers_ = nullptr;
+    }
+    if (skipped_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody) {
+      config->on_http_filter_response_body_ = nullptr;
+    }
+    if (skipped_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers) {
+      config->on_http_filter_response_trailers_ = nullptr;
+    }
+    if (skipped_hooks & envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete) {
+      config->on_http_filter_stream_complete_ = nullptr;
+    }
   }
   return config;
 }

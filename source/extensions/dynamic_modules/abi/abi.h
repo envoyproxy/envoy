@@ -1205,6 +1205,21 @@ typedef enum envoy_dynamic_module_type_http_filter_stream_reset_reason {
   envoy_dynamic_module_type_http_filter_stream_reset_reason_LocalRefusedStreamReset,
 } envoy_dynamic_module_type_http_filter_stream_reset_reason;
 
+/**
+ * envoy_dynamic_module_type_http_filter_skippable_hook names a per-stream HTTP filter event hook
+ * that an HTTP filter configuration can ask Envoy to skip, through
+ * envoy_dynamic_module_on_http_filter_config_get_skipped_hooks. Each value is one bit, so a set of
+ * hooks is the bitwise OR of their values.
+ */
+typedef enum envoy_dynamic_module_type_http_filter_skippable_hook {
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestBody = 0x1,
+  envoy_dynamic_module_type_http_filter_skippable_hook_RequestTrailers = 0x2,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseHeaders = 0x4,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseBody = 0x8,
+  envoy_dynamic_module_type_http_filter_skippable_hook_ResponseTrailers = 0x10,
+  envoy_dynamic_module_type_http_filter_skippable_hook_StreamComplete = 0x20,
+} envoy_dynamic_module_type_http_filter_skippable_hook;
+
 // =============================================================================
 // HTTP Filter Event Hooks
 // =============================================================================
@@ -1235,6 +1250,42 @@ envoy_dynamic_module_on_http_filter_config_new(
  * corresponding Envoy HTTP filter configuration is being destroyed.
  */
 void envoy_dynamic_module_on_http_filter_config_destroy(
+    envoy_dynamic_module_type_http_filter_config_module_ptr filter_config_ptr);
+
+/**
+ * envoy_dynamic_module_on_http_filter_config_get_skipped_hooks is called by the main thread once,
+ * right after envoy_dynamic_module_on_http_filter_config_new returns a configuration, to ask which
+ * per-stream event hooks Envoy may skip for every HTTP filter created from that configuration. One
+ * module can serve many configurations, so each configuration answers for itself.
+ *
+ * Envoy does not call a skipped hook. It goes on with the stream as if the hook had returned
+ * Continue, so a configuration may only name a hook whose implementation always returns Continue
+ * and does nothing else. Naming any other hook silently drops its work, such as changing the
+ * response headers, reading or buffering a body, or the end of stream that the response headers,
+ * body and trailers hooks report. A configuration that skips
+ * envoy_dynamic_module_on_http_filter_stream_complete learns that the stream ended only from
+ * envoy_dynamic_module_on_http_filter_destroy. The module still exports every hook it lets Envoy
+ * skip, since Envoy resolves them when it loads the configuration.
+ *
+ * A skipped hook continues its direction as a hook that returns Continue does, so a filter that can
+ * stop a direction, such as one whose request headers hook waits for a callout, must not let Envoy
+ * skip that direction's later hooks. The set holds for every filter of the configuration, whatever
+ * per-route configuration the filter resolves.
+ *
+ * A module sets only the bits that its envoy_dynamic_module_type_http_filter_skippable_hook
+ * defines. Envoy treats a set that holds any bit it does not define as skipping nothing, and logs
+ * it when it loads the configuration. An older Envoy therefore calls every hook of a module that
+ * names a hook only a newer header makes skippable, and a module built before a hook became
+ * skippable never names it, so Envoy keeps calling that hook.
+ *
+ * This is optional. Without it, or when it returns 0, Envoy calls every hook.
+ *
+ * @param filter_config_ptr is the pointer to the in-module HTTP filter configuration created by
+ * envoy_dynamic_module_on_http_filter_config_new.
+ * @return the bitwise OR of the envoy_dynamic_module_type_http_filter_skippable_hook values of the
+ * hooks Envoy may skip.
+ */
+uint64_t envoy_dynamic_module_on_http_filter_config_get_skipped_hooks(
     envoy_dynamic_module_type_http_filter_config_module_ptr filter_config_ptr);
 
 /**
@@ -1298,7 +1349,8 @@ envoy_dynamic_module_on_http_filter_request_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_body is called when a new data frame of the HTTP
- * request body is received.
+ * request body is received. Envoy does not call it for a filter whose configuration skips it
+ * through envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1314,7 +1366,8 @@ envoy_dynamic_module_on_http_filter_request_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_request_trailers is called when the HTTP request trailers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration skips it through
+ * envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1330,7 +1383,8 @@ envoy_dynamic_module_on_http_filter_request_trailers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_headers is called when the HTTP response headers are
- * received.
+ * received. Envoy does not call it for a filter whose configuration skips it through
+ * envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1347,7 +1401,8 @@ envoy_dynamic_module_on_http_filter_response_headers(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_body is called when a new data frame of the HTTP
- * response body is received.
+ * response body is received. Envoy does not call it for a filter whose configuration skips it
+ * through envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1364,7 +1419,8 @@ envoy_dynamic_module_on_http_filter_response_body(
 
 /**
  * envoy_dynamic_module_on_http_filter_response_trailers is called when the HTTP response trailers
- * are received.
+ * are received. Envoy does not call it for a filter whose configuration skips it through
+ * envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -1381,6 +1437,8 @@ envoy_dynamic_module_on_http_filter_response_trailers(
 /**
  * envoy_dynamic_module_on_http_filter_stream_complete is called when the HTTP stream is complete.
  * This is called before envoy_dynamic_module_on_http_filter_destroy and access logs are flushed.
+ * Envoy does not call it for a filter whose configuration skips it through
+ * envoy_dynamic_module_on_http_filter_config_get_skipped_hooks.
  *
  * Unlike envoy_dynamic_module_on_http_filter_destroy, this can run while another event hook of the
  * same filter is on the stack, because a hook that ends the stream completes it inline.

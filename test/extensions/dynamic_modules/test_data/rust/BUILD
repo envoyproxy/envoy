@@ -48,6 +48,8 @@ test_program(name = "http")
 
 test_program(name = "http_integration_test")
 
+test_program(name = "http_skipped_hooks")
+
 test_program(name = "http_stream_callouts_test")
 
 test_program(name = "bootstrap_integration_test")
