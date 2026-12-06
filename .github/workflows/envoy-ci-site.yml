@@ -4,6 +4,9 @@ permissions:
   contents: read
 
 on:
+  push:  # TEST ONLY
+    branches:
+    - test-ci-site
   workflow_dispatch:
     inputs:
       toolshed-run:
@@ -19,7 +22,7 @@ env:
   CI_SITE_RELEASE: ""
   CI_SITE_VERSION: 0.1.0
   CI_SITE_SHA256: ""
-  TOOLSHED_RUN: ${{ inputs.toolshed-run }}
+  TOOLSHED_RUN: ${{ inputs.toolshed-run || '47675418321' }}  # TEST ONLY
 
 concurrency:
   group: ${{ github.workflow }}
