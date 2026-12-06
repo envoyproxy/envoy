@@ -2845,7 +2845,11 @@ message RateLimit {
   // requests based on the action with this field set to true. Users should ensure that the rate limit is enforced by the actions
   // applied on the request path, i.e. the ones with this field set to false.
   //
-  // Supported by HTTP global rate limiting. HTTP local rate limiting supports this only for the
+  // Supported by HTTP global rate limiting. For global rate limiting, stream-done descriptor
+  // actions and ``hits_addend`` format substitutions (such as ``%REQ()%``) see the request
+  // headers as they were when the rate limit filter processed the request, plus headers added
+  // by the rate limit service; later changes to the request headers by other filters are not
+  // reflected. HTTP local rate limiting supports this only for the
   // filter's embedded ``rate_limits``, including per-route ``typed_per_filter_config``, and ignores it
   // for route and virtual-host ``rate_limits``. Local completion charges matching descriptor buckets
   // in full, overdrawing them by up to one bucket of tokens when the usage exceeds the remaining
