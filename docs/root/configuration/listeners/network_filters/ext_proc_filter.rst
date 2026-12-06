@@ -20,12 +20,17 @@ messages.
 Processing model
 ----------------
 
-The filter can independently process read and write directions via
+The filter can independently process connection establishment, read, and write directions via
 :ref:`processing_mode <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.processing_mode>`:
 
+* ``process_new_connection: SEND`` sends
+  :ref:`NewConnection <envoy_v3_api_msg_service.network_ext_proc.v3.NewConnection>` details
+  (downstream remote/local addresses, SNI, ALPN), forwarded dynamic metadata, and configured
+  connection attributes to the processor upon connection establishment before payload forwarding
+  begins. ``NONE`` (default) skips this event.
 * ``process_read: STREAMED`` sends downstream->upstream data to the processor.
 * ``process_write: STREAMED`` sends upstream->downstream data to the processor.
-* ``SKIP`` bypasses processing for that direction.
+* ``SKIP`` bypasses read or write data processing for that direction.
 
 For each message:
 
@@ -41,6 +46,12 @@ The filter is fail-closed by default: if the gRPC stream cannot be opened or fai
 the connection. Set :ref:`failure_mode_allow <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.failure_mode_allow>`
 to ``true`` to fail-open and continue forwarding data without external processing in those failure
 cases.
+
+When ``process_new_connection: SEND`` is enabled, closing the gRPC stream before replying to the
+``new_connection`` request (even with gRPC status ``OK``) is treated as a failure and closes the
+downstream connection unless ``failure_mode_allow`` is ``true``. To allow traffic to proceed and
+end external processing, reply with ``connection_status: CONTINUE`` and
+``close_stream_to_ext_proc_server: true``.
 
 Use :ref:`message_timeout <envoy_v3_api_field_extensions.filters.network.ext_proc.v3.NetworkExternalProcessor.message_timeout>`
 to bound per-message synchronous processing latency (default: 200ms).
@@ -79,6 +90,7 @@ Example
           envoy_grpc:
             cluster_name: network-ext-proc
         processing_mode:
+          process_new_connection: SEND
           process_read: STREAMED
           process_write: STREAMED
         message_timeout: 0.2s
@@ -120,6 +132,7 @@ This filter outputs counters in the ``network_ext_proc.<stat_prefix>.`` namespac
   stream_msgs_received, Counter, Total number of messages received from the external processor.
   read_data_sent, Counter, Number of read-direction data frames sent for processing.
   write_data_sent, Counter, Number of write-direction data frames sent for processing.
+  new_connection_sent, Counter, Number of new connection events sent for processing.
   read_data_injected, Counter, Number of read-direction frames replaced with modified data.
   write_data_injected, Counter, Number of write-direction frames replaced with modified data.
   empty_response_received, Counter, Number of empty responses received.
