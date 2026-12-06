@@ -73,10 +73,14 @@ private:
 // A wrapper that chains multiple filters together and delegates calls to each in sequence.
 // For decoding, filters are called in order from first to last.
 // For encoding, filters are called in reverse order from last to first.
+//
+// Each filter in the chain gets its own callbacks. When a filter that stopped iteration resumes
+// it, iteration continues with the next filter in the chain, and the filter manager only continues
+// past the composite filter once every filter in the chain has let the stream through.
 class DelegatedFilterChain : public Http::StreamFilter {
 public:
-  explicit DelegatedFilterChain(std::vector<Http::StreamFilterSharedPtr> filters)
-      : filters_(std::move(filters)) {}
+  explicit DelegatedFilterChain(std::vector<Http::StreamFilterSharedPtr> filters);
+  ~DelegatedFilterChain() override;
 
   // Http::StreamDecoderFilter
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
@@ -102,7 +106,19 @@ public:
   void onStreamComplete() override;
 
 private:
+  struct DecodeDirection;
+  struct EncodeDirection;
+  template <class Direction> class Iteration;
+  template <class CallbacksType> class ForwardingCallbacks;
+  class DecoderCallbacks;
+  class EncoderCallbacks;
+
   std::vector<Http::StreamFilterSharedPtr> filters_;
+  const bool resume_iteration_;
+  std::unique_ptr<Iteration<DecodeDirection>> decode_iteration_;
+  std::unique_ptr<Iteration<EncodeDirection>> encode_iteration_;
+  std::vector<std::unique_ptr<DecoderCallbacks>> decoder_callbacks_;
+  std::vector<std::unique_ptr<EncoderCallbacks>> encoder_callbacks_;
 };
 
 class Filter : public Http::StreamFilter,
