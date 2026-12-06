@@ -30,7 +30,7 @@ EnvoyQuicProofSource::GetCertChain(const quic::QuicSocketAddress& server_address
     return nullptr;
   }
 
-  return getTlsCertAndFilterChain(*res, hostname, cert_matched_sni).cert_;
+  return getTlsCertAndFilterChain(*res, hostname, cert_matched_sni, /*count_selection=*/true).cert_;
 }
 
 void EnvoyQuicProofSource::signPayload(
@@ -44,8 +44,11 @@ void EnvoyQuicProofSource::signPayload(
     return;
   }
 
+  // This looks up the certificate that GetCertChain() selected again to find its private key, so it
+  // does not count another selection.
   CertWithFilterChain res =
-      getTlsCertAndFilterChain(*data, hostname, nullptr /* cert_matched_sni */);
+      getTlsCertAndFilterChain(*data, hostname, nullptr /* cert_matched_sni */,
+                               /*count_selection=*/false);
   if (res.private_key_ == nullptr) {
     ENVOY_LOG(warn, "No matching filter chain found for handshake.");
     callback->Run(false, "", nullptr);
@@ -74,10 +77,10 @@ void EnvoyQuicProofSource::signPayload(
 
 EnvoyQuicProofSource::CertWithFilterChain
 EnvoyQuicProofSource::getTlsCertAndFilterChain(const TransportSocketFactoryWithFilterChain& data,
-                                               const std::string& hostname,
-                                               bool* cert_matched_sni) {
-  auto [cert, key] =
-      data.transport_socket_factory_.getTlsCertificateAndKey(hostname, cert_matched_sni);
+                                               const std::string& hostname, bool* cert_matched_sni,
+                                               bool count_selection) {
+  auto [cert, key] = data.transport_socket_factory_.getTlsCertificateAndKey(
+      hostname, cert_matched_sni, count_selection);
   if (cert == nullptr || key == nullptr) {
     ENVOY_LOG(warn, "No certificate is configured in transport socket config.");
     return {};
