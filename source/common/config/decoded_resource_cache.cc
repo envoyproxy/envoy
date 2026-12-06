@@ -30,10 +30,11 @@ DecodedResourceCache::decode(OpaqueResourceDecoder& resource_decoder, const Prot
     ++hits_;
     return std::make_unique<CachedResource>(it->second, version);
   }
-  if (auto node = previous_.extract(key); !node.empty()) {
+  if (auto it = previous_.find(key); it != previous_.end()) {
+    // previous_ stays intact until endUpdate() so a rejected update can be dropped cleanly.
     ++hits_;
-    EntrySharedPtr entry = node.mapped();
-    current_.insert(std::move(node));
+    EntrySharedPtr entry = it->second;
+    current_.emplace(std::move(key), entry);
     return std::make_unique<CachedResource>(std::move(entry), version);
   }
 
@@ -50,9 +51,6 @@ DecodedResourceCache::decode(OpaqueResourceDecoder& resource_decoder, const Prot
     entry->message->CheckTypeAndMergeFrom(impl->resource());
     entry->name = impl->name();
     entry->aliases = impl->aliases();
-    if (resource.Is<envoy::service::discovery::v3::Resource>()) {
-      entry->own_version = impl->version();
-    }
     entry->ttl = impl->ttl();
     if (impl->metadata().has_value()) {
       entry->metadata = *impl->metadata();

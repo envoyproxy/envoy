@@ -1,4 +1,5 @@
 #include "envoy/config/cluster/v3/cluster.pb.h"
+#include "envoy/service/discovery/v3/discovery.pb.h"
 
 #include "source/common/config/decoded_resource_cache.h"
 
@@ -108,6 +109,27 @@ TEST_F(DecodedResourceCacheTest, AbortedUpdateKeepsThePreviousReference) {
   decode(clusterAny("a", 1), "v3");
   cache_.endUpdate();
   EXPECT_EQ(2, decodes_);
+  // A resource first seen in the aborted update was not kept.
+  decode(clusterAny("c", 1), "v4");
+  cache_.endUpdate();
+  EXPECT_EQ(3, decodes_);
+}
+
+TEST_F(DecodedResourceCacheTest, WrappedResourceReportsTheCurrentUpdateVersion) {
+  envoy::config::cluster::v3::Cluster cluster;
+  cluster.set_name("a");
+  envoy::service::discovery::v3::Resource wrapper;
+  wrapper.set_name("a");
+  wrapper.set_version("own");
+  EXPECT_TRUE(wrapper.mutable_resource()->PackFrom(cluster));
+  Protobuf::Any any;
+  ASSERT_TRUE(any.PackFrom(wrapper));
+
+  EXPECT_EQ("v1", decode(any, "v1")->version());
+  cache_.endUpdate();
+  DecodedResourcePtr again = decode(any, "v2");
+  EXPECT_EQ(1, cache_.hits());
+  EXPECT_EQ("v2", again->version());
 }
 
 TEST_F(DecodedResourceCacheTest, ReusedResourceOutlivesTheArenaItWasDecodedOn) {

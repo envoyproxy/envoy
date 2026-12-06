@@ -35,19 +35,15 @@ public:
                                             const std::string& version, Protobuf::Arena& arena);
 
   /**
-   * Ends an update: resources not seen in it are dropped. Call after a successful decode of
-   * every resource of the update.
+   * Ends an update: resources not seen in it are dropped. Call once the update has been fully
+   * accepted, so a rejected update never becomes the reference.
    */
   void endUpdate();
 
   /**
-   * Drops a partly decoded update (for example after a decode error). Entries it had taken over
-   * from the previous update go back, so that update stays the reference.
+   * Drops an update that was not accepted. The previous update stays the reference.
    */
-  void abortUpdate() {
-    previous_.merge(current_);
-    current_.clear();
-  }
+  void abortUpdate() { current_.clear(); }
 
   uint64_t hits() const { return hits_; }
   uint64_t misses() const { return misses_; }
@@ -57,8 +53,6 @@ private:
     std::unique_ptr<Protobuf::Message> message;
     std::string name;
     std::vector<std::string> aliases;
-    // Set when the resource carried its own version (a Resource wrapper).
-    std::optional<std::string> own_version;
     std::optional<std::chrono::milliseconds> ttl;
     std::optional<envoy::config::core::v3::Metadata> metadata;
   };
@@ -69,7 +63,7 @@ private:
   class CachedResource : public DecodedResource {
   public:
     CachedResource(EntrySharedPtr entry, const std::string& version)
-        : entry_(std::move(entry)), version_(entry_->own_version.value_or(version)) {}
+        : entry_(std::move(entry)), version_(version) {}
     const std::string& name() const override { return entry_->name; }
     const std::vector<std::string>& aliases() const override { return entry_->aliases; }
     const std::string& version() const override { return version_; }

@@ -86,14 +86,15 @@ void SotwSubscriptionState::handleGoodResponse(
       non_heartbeat_resources.push_back(std::move(decoded_resource));
     }
   }
-  if (reuse_unchanged_resources_) {
-    decode_cache_.endUpdate();
-    decoded_all = true;
-  }
 
   // TODO (dmitri-d) to eliminate decoding of resources twice consider expanding the interface to
   // support passing of decoded resources. This would also avoid a resource copy above.
   callbacks().onConfigUpdate(non_heartbeat_resources, message.version_info());
+  if (reuse_unchanged_resources_) {
+    // The response was accepted: it is the cache's reference from now on.
+    decode_cache_.endUpdate();
+    decoded_all = true;
+  }
   // Now that we're passed onConfigUpdate() without an exception thrown, we know we're good.
   last_good_version_info_ = message.version_info();
   last_good_nonce_ = message.nonce();

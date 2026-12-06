@@ -124,7 +124,8 @@ message ApiConfigSource {
   // copy instead of unpacking and validating the resource again. This lowers main thread time for
   // control planes that re-send unchanged resources on every update, at the cost of the memory
   // that holds the serialized bytes and decoded copy of every resource. Ignored for delta gRPC
-  // APIs.
+  // APIs. A reused resource is not validated again, so a runtime change that would now reject the
+  // same bytes (for example a deprecation override) takes effect when the resource changes.
   bool reuse_unchanged_resources = 10;
 }
 

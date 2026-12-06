@@ -449,12 +449,12 @@ void GrpcMuxImpl::onDiscoveryResponse(
       }
     }
 
-    if (reuse_unchanged_resources_) {
-      // Every resource decoded: this response is the cache's reference from now on.
-      api_state.decode_cache_.endUpdate();
-    }
     processDiscoveryResources(resources, api_state, type_url, message->version_info(),
                               /*call_delegate=*/true);
+    if (reuse_unchanged_resources_) {
+      // The response was accepted: it is the cache's reference from now on.
+      api_state.decode_cache_.endUpdate();
+    }
 
     // Processing point when resources are successfully ingested.
     if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
