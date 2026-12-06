@@ -1449,6 +1449,67 @@ TEST_F(Http2ConnPoolImplTest, IncreaseCapacityWithSettingsFrame) {
   CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
 }
 
+// A stream that queues while the only connection is busy is attached to it when a SETTINGS frame
+// raises the connection's stream limit.
+TEST_F(Http2ConnPoolImplTest, SettingsFrameIncreaseAttachesPendingStream) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(100);
+  // Allow one connection, so the pending stream can only go to the first one.
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+
+  expectClientsCreate(1);
+  ActiveTestRequest r1(*this, 0, false);
+  expectClientConnect(0, r1);
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 99 /*capacity*/);
+
+  // A limit of 1 makes the client busy, so the next stream queues.
+  NiceMock<MockReceivedSettings> settings;
+  settings.max_concurrent_streams_ = 1;
+  test_clients_[0].codec_client_->onSettings(settings);
+  ActiveTestRequest r2(*this, 0, false);
+  CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
+
+  // Raising the limit makes the client ready and attaches the queued stream.
+  expectStreamConnect(0, r2);
+  settings.max_concurrent_streams_ = 10;
+  test_clients_[0].codec_client_->onSettings(settings);
+  CHECK_STATE(2 /*active*/, 0 /*pending*/, 8 /*capacity*/);
+  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 1);
+
+  completeRequest(r1);
+  completeRequest(r2);
+  closeAllClients();
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+}
+
+// With the runtime guard off, the queued stream stays pending after the client becomes ready.
+TEST_F(Http2ConnPoolImplTest, SettingsFrameIncreaseLeavesPendingStreamWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http2_attach_pending_streams_on_settings", "false"}});
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(100);
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+
+  expectClientsCreate(1);
+  ActiveTestRequest r1(*this, 0, false);
+  expectClientConnect(0, r1);
+
+  NiceMock<MockReceivedSettings> settings;
+  settings.max_concurrent_streams_ = 1;
+  test_clients_[0].codec_client_->onSettings(settings);
+  ActiveTestRequest r2(*this, 0, false);
+  CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
+
+  settings.max_concurrent_streams_ = 10;
+  test_clients_[0].codec_client_->onSettings(settings);
+  CHECK_STATE(1 /*active*/, 1 /*pending*/, 9 /*capacity*/);
+  EXPECT_EQ(pool_->owningList(Envoy::ConnectionPool::ActiveClient::State::Ready).size(), 1);
+
+  r2.handle_->cancel(Envoy::ConnectionPool::CancelPolicy::Default);
+  completeRequest(r1);
+  closeAllClients();
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+}
+
 TEST_F(Http2ConnPoolImplTest, DisconnectWithNegativeCapacity) {
   cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(6);
   ON_CALL(*cluster_, perUpstreamPreconnectRatio).WillByDefault(Return(1));
