@@ -33,6 +33,8 @@ protected:
   // Creates a downstream connection presenting the client certificate selected by `options`.
   Network::ClientConnectionPtr
   makeDownstreamMtlsConnection(const Ssl::ClientSslTransportOptions& options);
+  void testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(
+      bool deferred_reset_waits_for_end_stream);
 
 private:
   // Keeps the TLS client transport socket factory alive for the connection it created.

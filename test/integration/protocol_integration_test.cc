@@ -5914,7 +5914,11 @@ TEST_P(ProtocolIntegrationTest, ServerHalfCloseWithErrorBeforeClient) {
 }
 
 // Same as above but with data sent after the error response.
-TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedResponseData) {
+void ProtocolIntegrationTest::testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(
+    bool deferred_reset_waits_for_end_stream) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_deferred_reset_waits_for_end_stream",
+      deferred_reset_waits_for_end_stream ? "true" : "false");
   constexpr uint32_t kStreamWindowSize = 64 * 1024;
   // Set buffer limit large enough to accommodate H/2 stream window
   config_helper_.setBufferLimits(kStreamWindowSize * 2, kStreamWindowSize * 2);
@@ -5950,6 +5954,12 @@ TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedR
       request_encoder_->getStream().readDisable(false);
       ASSERT_TRUE(codec_client_->waitForDisconnect());
     } else if (downstreamProtocol() == Http::CodecType::HTTP2) {
+      if (deferred_reset_waits_for_end_stream) {
+        // The deferred reset waits until the buffered response data has been sent.
+        request_encoder_->getStream().readDisable(false);
+        ASSERT_TRUE(response->waitForEndStream());
+        EXPECT_EQ(80 * 1024, response->body().length());
+      }
       ASSERT_TRUE(response->waitForReset());
     } else if (downstreamProtocol() == Http::CodecType::HTTP3) {
       // Unlike H/2, H/3 client codec only stops sending request upon STOP_SENDING frame but still
@@ -5976,6 +5986,15 @@ TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedR
     }
   }
   cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ProtocolIntegrationTest, ServerHalfCloseBeforeClientWithErrorAndBufferedResponseData) {
+  testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(true);
+}
+
+TEST_P(ProtocolIntegrationTest,
+       ServerHalfCloseBeforeClientWithErrorAndBufferedResponseDataLegacyDeferredReset) {
+  testServerHalfCloseBeforeClientWithErrorAndBufferedResponseData(false);
 }
 
 TEST_P(DownstreamProtocolIntegrationTest, DuplicatedSchemeHeaders) {
