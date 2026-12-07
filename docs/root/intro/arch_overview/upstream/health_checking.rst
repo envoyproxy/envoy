@@ -3,64 +3,174 @@
 Health checking
 ===============
 
-Active health checking can be :ref:`configured <config_cluster_manager_cluster_hc>` on a per
-upstream cluster basis. As described in the :ref:`service discovery
-<arch_overview_service_discovery>` section, active health checking and the EDS service discovery
-type go hand in hand. However, there are other scenarios where active health checking is desired
-even when using the other service discovery types. Envoy supports three different types of health
-checking along with various settings (check interval, failures required before marking a host
-unhealthy, successes required before marking a host healthy, etc.):
+With active health checking, Envoy sends a check to each host of a cluster on an interval, and
+marks each host healthy, degraded or unhealthy from the results. Load balancing then
+:ref:`prefers healthy hosts <arch_overview_load_balancing_types>`.
+
+Active health checking is :ref:`configured <config_cluster_manager_cluster_hc>` for each cluster,
+in its :ref:`health_checks <envoy_v3_api_field_config.cluster.v3.Cluster.health_checks>`. A cluster
+can have up to eight, with :ref:`different names <config_health_checkers_multi>`: a host is then
+unhealthy if any of them fails it. Without health checks, hosts are healthy unless
+:ref:`service discovery <arch_overview_service_discovery>` or outlier detection says otherwise.
+
+Envoy also has passive health checking, from the traffic itself, with :ref:`outlier detection
+<arch_overview_outlier_detection>`.
+
+When a host is healthy
+----------------------
+
+New hosts
+    Start unhealthy, and become healthy straight away if they pass their first check. If the first
+    check fails, they need :ref:`healthy_threshold
+    <envoy_v3_api_field_config.core.v3.HealthCheck.healthy_threshold>` passes in a row. With
+    :ref:`ignore_new_hosts_until_first_hc
+    <envoy_v3_api_field_config.cluster.v3.Cluster.CommonLbConfig.ignore_new_hosts_until_first_hc>`,
+    they are :ref:`excluded <arch_overview_load_balancing_excluded>` until they have been checked,
+    rather than counted as unhealthy: they do not count towards panic mode or priority spillover,
+    but can still get traffic in panic mode.
+
+    The hosts of :ref:`logical DNS <arch_overview_service_discovery_types_logical_dns>`,
+    :ref:`original destination <arch_overview_service_discovery_types_original_destination>` and
+    :ref:`dynamic forward proxy <arch_overview_http_dynamic_forward_proxy>` clusters are exceptions:
+    they start healthy, and can get traffic before they are checked. (Original destination load
+    balancing picks the requested host whatever its health.) So are endpoints with :ref:`disable_active_health_check
+    <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.disable_active_health_check>`,
+    which are not checked.
+Healthy hosts
+    Become unhealthy after :ref:`unhealthy_threshold
+    <envoy_v3_api_field_config.core.v3.HealthCheck.unhealthy_threshold>` failures in a row, if the
+    failures are network failures (the connection failed or was reset, or the check timed out) or
+    HTTP responses with :ref:`retriable statuses
+    <envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.retriable_statuses>`. Other
+    failures make the host unhealthy straight away, such as an HTTP response with another status
+    that is not expected, or a gRPC response that is not ``SERVING``.
+Unhealthy hosts
+    Become healthy after :ref:`healthy_threshold
+    <envoy_v3_api_field_config.core.v3.HealthCheck.healthy_threshold>` passes in a row.
+
+A host can also be :ref:`degraded <arch_overview_health_checking_degraded>`, by the HTTP health
+checker.
+
+Envoy combines the results with the health status from :ref:`EDS
+<envoy_v3_api_field_config.endpoint.v3.LbEndpoint.health_status>` and outlier detection: a host
+is unhealthy if any of them says so.
+
+When :ref:`EDS <arch_overview_service_discovery_types_eds>` or :ref:`strict DNS
+<arch_overview_service_discovery_types_strict_dns>` removes a host that is passing its health
+checks, and that EDS has not marked unhealthy, Envoy keeps it until it fails them, so that a host is not lost because of a stale
+or partial update. With
+:ref:`ignore_health_on_host_removal
+<envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`, Envoy removes it
+straight away.
 
 .. _extension_envoy.health_checkers.grpc:
 .. _extension_envoy.health_checkers.http:
 .. _extension_envoy.health_checkers.tcp:
 
-* **HTTP**: During HTTP health checking Envoy will send an HTTP request to the upstream host. By
-  default, it expects a 200 response if the host is healthy. Expected and retriable response codes are
-  :ref:`configurable <envoy_v3_api_msg_config.core.v3.HealthCheck.HttpHealthCheck>`. The
-  upstream host can return a non-expected or non-retriable status code (any non-200 code by default) if
-  it wants to immediately notify downstream hosts to no longer forward traffic to it.
-* **gRPC**: During gRPC health checking Envoy will send a gRPC request to the upstream host. By
-  default, it expects a 200 response if the host is healthy. gRPC health checks are configurable
-  :ref:`here <envoy_v3_api_msg_config.core.v3.HealthCheck.GrpcHealthCheck>`.
-* **L3/L4**: During L3/L4 health checking, Envoy will send a
-  :ref:`configurable <envoy_v3_api_msg_config.core.v3.HealthCheck.TcpHealthCheck>`
-  byte buffer to the
-  upstream host. It expects the byte buffer to be echoed in the response if the host is to be
-  considered healthy. Envoy also supports connect only L3/L4 health checking.
-* **Redis**: Envoy will send a Redis PING command and expect a PONG response. The upstream Redis
-  server can respond with anything other than PONG to cause an immediate active health check
-  failure. Optionally, Envoy can perform EXISTS on a user-specified key. If the key does not exist
-  it is considered a passing healthcheck. This allows the user to mark a Redis instance for
-  maintenance by setting the specified key to any value and waiting for traffic to drain. See
-  :ref:`redis_key <envoy_v3_api_msg_extensions.health_checkers.redis.v3.Redis>`.
-* **Thrift**: Envoy will send a Thrift request and expect a success response. The upstream host may
-  also respond with an exception to cause the health check to fail. See
-  :ref:`thrift <envoy_v3_api_msg_extensions.health_checkers.thrift.v3.Thrift>`.
+Health checkers
+---------------
 
-Health checks occur over the transport socket specified for the cluster. This implies that if a cluster is
-using a TLS-enabled transport socket, the health check will also occur over TLS. The
-:ref:`TLS options <envoy_v3_api_msg_config.core.v3.HealthCheck.TlsOptions>` used for health check connections
-can be specified, which is useful if the corresponding upstream is using ALPN-based
-:ref:`FilterChainMatch <envoy_v3_api_msg_config.listener.v3.FilterChainMatch>` with different protocols for
-health checks versus data connections.
+:ref:`HTTP <envoy_v3_api_msg_config.core.v3.HealthCheck.HttpHealthCheck>`
+    Sends an HTTP request. Passes on an :ref:`expected status
+    <envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.expected_statuses>`, ``200`` by
+    default, and optionally if the body contains the :ref:`expected bytes
+    <envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.receive>`. A host can fail
+    straight away by returning a status that is neither expected nor retriable.
+:ref:`gRPC <envoy_v3_api_msg_config.core.v3.HealthCheck.GrpcHealthCheck>`
+    Calls the `gRPC health checking service
+    <https://github.com/grpc/grpc/blob/master/doc/health-checking.md>`_. Passes if the call
+    succeeds, with the status ``SERVING``.
+:ref:`TCP <envoy_v3_api_msg_config.core.v3.HealthCheck.TcpHealthCheck>`
+    Connects, sends bytes, and passes if the response contains the :ref:`expected bytes
+    <config_cluster_manager_cluster_hc_tcp_health_checking>`. With no expected bytes, it passes if
+    it connects.
+:ref:`UDP <envoy_v3_api_msg_extensions.health_checkers.udp.v3.UdpHealthCheck>`
+    Sends a datagram, and passes if the response datagram is the expected bytes.
+:ref:`Redis <config_health_checkers_redis>`
+    Sends ``PING``, and passes on ``PONG``. Alternatively, sends ``EXISTS`` for a key, and passes if
+    the key does not exist: setting the key takes a host out of service, for maintenance. ``MOVED``
+    and ``ASK`` redirections pass, without following them. ``CLUSTERDOWN`` counts as a network
+    failure, towards the unhealthy threshold. Other responses make the host unhealthy straight
+    away.
+:ref:`Thrift <config_health_checkers_thrift>`
+    Calls a method, and passes if it succeeds. An exception or error makes the host unhealthy
+    straight away.
+:ref:`Dynamic modules <config_health_checkers_dynamic_modules>`
+    Checks with your own code.
+
+When checks are sent
+--------------------
+
+Each host is checked on its own timer. A check fails if it gets no response within its
+:ref:`timeout <envoy_v3_api_field_config.core.v3.HealthCheck.timeout>`. The next check is sent an
+interval after the previous one passed or failed, so with a timeout of 5 seconds and an interval
+of 10 seconds, checks that time out are 15 seconds apart. The interval depends on the health
+checker's own results, not on the host's health from EDS, outlier detection or other health
+checkers:
+
+.. list-table::
+  :header-rows: 1
+  :widths: 2 3
+
+  * - Setting
+    - Used
+  * - :ref:`interval <envoy_v3_api_field_config.core.v3.HealthCheck.interval>`
+    - For healthy hosts, and by default for all of the others.
+  * - :ref:`unhealthy_interval <envoy_v3_api_field_config.core.v3.HealthCheck.unhealthy_interval>`
+    - For unhealthy hosts.
+  * - :ref:`healthy_edge_interval <envoy_v3_api_field_config.core.v3.HealthCheck.healthy_edge_interval>`
+    - After a pass, while an unhealthy host is passing but has not yet reached the healthy
+      threshold.
+  * - :ref:`unhealthy_edge_interval <envoy_v3_api_field_config.core.v3.HealthCheck.unhealthy_edge_interval>`
+    - After a failure, while a healthy host is failing but has not yet reached the unhealthy
+      threshold.
+  * - :ref:`no_traffic_interval <envoy_v3_api_field_config.core.v3.HealthCheck.no_traffic_interval>`,
+      :ref:`no_traffic_healthy_interval <envoy_v3_api_field_config.core.v3.HealthCheck.no_traffic_healthy_interval>`
+    - Instead of the others, until the cluster has had traffic: the second, if it is set, after a
+      pass (including a degraded one) that leaves a host healthy, and the first (60 seconds by
+      default) otherwise. Redis checks count as traffic, so these are only used until the first
+      check.
+
+:ref:`initial_jitter <envoy_v3_api_field_config.core.v3.HealthCheck.initial_jitter>` spreads out the
+first checks, and :ref:`interval_jitter <envoy_v3_api_field_config.core.v3.HealthCheck.interval_jitter>`
+and :ref:`interval_jitter_percent <envoy_v3_api_field_config.core.v3.HealthCheck.interval_jitter_percent>`
+the others. The runtime keys ``health_check.min_interval`` and ``health_check.max_interval`` (in
+milliseconds) limit the interval, which does not include the time a check takes.
+
+Checks reuse their connection by default (:ref:`reuse_connection
+<envoy_v3_api_field_config.core.v3.HealthCheck.reuse_connection>`), except UDP checks, which use a
+new socket for each check, and TCP checks with no expected bytes, which close their connection.
+Dynamic module checks manage their own connections.
+
+Where checks are sent
+---------------------
+
+Checks are sent to the host's address, over the cluster's transport socket: so to a cluster that
+uses TLS, they are sent over TLS. (UDP checks are not: they are sent as plain datagrams. Nor are
+dynamic module checks, which do their own I/O.) HTTP, gRPC, TCP and Thrift checks can use:
+
+* other :ref:`TLS options <envoy_v3_api_msg_config.core.v3.HealthCheck.TlsOptions>`, such as ALPN
+  protocols, for an upstream that uses an ALPN-based :ref:`FilterChainMatch
+  <envoy_v3_api_msg_config.listener.v3.FilterChainMatch>` for health checks
+* another of the cluster's :ref:`transport sockets
+  <envoy_v3_api_field_config.core.v3.HealthCheck.transport_socket_match_criteria>`
 
 .. _arch_overview_per_cluster_health_check_config:
 
-Per cluster member health check config
---------------------------------------
+Each endpoint can also have a :ref:`health_check_config
+<envoy_v3_api_field_config.endpoint.v3.Endpoint.health_check_config>`, with:
 
-If active health checking is configured for an upstream cluster, a specific additional configuration
-for each registered member can be specified by setting the
-:ref:`HealthCheckConfig<envoy_v3_api_msg_config.endpoint.v3.Endpoint.HealthCheckConfig>`
-in the :ref:`Endpoint<envoy_v3_api_msg_config.endpoint.v3.Endpoint>` of an :ref:`LbEndpoint<envoy_v3_api_msg_config.endpoint.v3.LbEndpoint>`
-of each defined :ref:`LocalityLbEndpoints<envoy_v3_api_msg_config.endpoint.v3.LocalityLbEndpoints>` in a
-:ref:`ClusterLoadAssignment<envoy_v3_api_msg_config.endpoint.v3.ClusterLoadAssignment>`.
+* another :ref:`address <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>`
+  or :ref:`port <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>`,
+  for HTTP, gRPC, TCP, UDP and Thrift checks (Redis and dynamic module checks use the endpoint's
+  own address)
+* a :ref:`hostname <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.hostname>`,
+  for the host or authority of HTTP and gRPC checks
+* :ref:`disable_active_health_check
+  <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.disable_active_health_check>`,
+  to not check it, with any checker
 
-An example of setting up :ref:`health check config<envoy_v3_api_msg_config.endpoint.v3.Endpoint.HealthCheckConfig>`
-to set a :ref:`cluster member<envoy_v3_api_msg_config.endpoint.v3.Endpoint>`'s alternative health check
-:ref:`address<envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>` and
-:ref:`port<envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>` is:
+For example, to check an endpoint on another address and port:
 
 .. code-block:: yaml
 
@@ -79,118 +189,102 @@ to set a :ref:`cluster member<envoy_v3_api_msg_config.endpoint.v3.Endpoint>`'s a
               address: localhost
               port_value: 80
 
-.. _arch_overview_health_check_logging:
-
-Health check event logging
---------------------------
-
-A per-healthchecker log of ejection and addition events can optionally be produced by Envoy by
-specifying a log file path in :ref:`the HealthCheck config event_log_path <envoy_v3_api_field_config.core.v3.HealthCheck.event_log_path>`.
-The log is structured as JSON dumps of
-:ref:`HealthCheckEvent messages <envoy_v3_api_msg_data.core.v3.HealthCheckEvent>`.
-
-Note: :ref:`the HealthCheck config event_log_path <envoy_v3_api_field_config.core.v3.HealthCheck.event_log_path>` is deperated in favor of
-:ref:`HealthCheck event_logger extension <envoy_v3_api_field_config.core.v3.HealthCheck.event_logger>`.
-The :ref:`event_log_path <envoy_v3_api_field_extensions.health_check.event_sinks.file.v3.HealthCheckEventFileSink.event_log_path>` is used in the file sink extension for the JSON dumps.
-
-A new event sink extension catalog
-`envoy.health_check.event_sinks` is created, and APIs can be found :ref:`here <api_v3_health_check_event_sinks>`.
-
-Envoy can be configured to log all health check failure events by setting the :ref:`always_log_health_check_failures
-flag <envoy_v3_api_field_config.core.v3.HealthCheck.always_log_health_check_failures>` to true.
-
-Passive health checking
------------------------
-
-Envoy also supports passive health checking via :ref:`outlier detection
-<arch_overview_outlier_detection>`.
-
-Connection pool interactions
-----------------------------
-
-See :ref:`here <arch_overview_conn_pool_health_checking>` for more information.
-
-.. _arch_overview_health_checking_filter:
-
-HTTP health checking filter
----------------------------
-
-When an Envoy mesh is deployed with active health checking between clusters, a large amount of
-health checking traffic can be generated. Envoy includes an HTTP health checking filter that can be
-installed in a configured HTTP listener. This filter is capable of a few different modes of
-operation:
-
-* **No pass through**: In this mode, the health check request is never passed to the local service.
-  Envoy will respond with a 200 or a 503 depending on the current draining state of the server.
-* **No pass through, computed from upstream cluster health**: In this mode, the health checking
-  filter will return a 200 or a 503 depending on whether at least a :ref:`specified percentage
-  <envoy_v3_api_field_extensions.filters.http.health_check.v3.HealthCheck.cluster_min_healthy_percentages>`
-  of the servers are available (healthy + degraded) in one or more upstream clusters. (If the Envoy
-  server is in a draining state, though, it will respond with a 503 regardless of the upstream
-  cluster health.)
-* **Pass through**: In this mode, Envoy will pass every health check request to the local service.
-  The service is expected to return a 200 or a 503 depending on its health state.
-* **Pass through with caching**: In this mode, Envoy will pass health check requests to the local
-  service, but then cache the result for some period of time. Subsequent health check requests will
-  return the cached value up to the cache time. When the cache time is reached, the next health
-  check request will be passed to the local service. This is the recommended mode of operation when
-  operating a large mesh. Envoy uses persistent connections for health checking traffic and health
-  check requests have very little cost to Envoy itself. Thus, this mode of operation yields an
-  eventually consistent view of the health state of each upstream host without overwhelming the
-  local service with a large number of health check requests.
-
-Further reading:
-
-* Health check filter :ref:`configuration <config_http_filters_health_check>`.
-* :ref:`/healthcheck/fail <operations_admin_interface_healthcheck_fail>` admin endpoint.
-* :ref:`/healthcheck/ok <operations_admin_interface_healthcheck_ok>` admin endpoint.
-
 .. _arch_overview_health_checking_fast_failure:
 
-Active health checking fast failure
------------------------------------
+Failing a host straight away
+----------------------------
 
-When using active health checking along with passive health checking (:ref:`outlier detection
-<arch_overview_outlier_detection>`), it is common to use a long health checking interval to avoid a
-large amount of active health checking traffic. In this case, it is still useful to be able to
-quickly drain an upstream host when using the :ref:`/healthcheck/fail
-<operations_admin_interface_healthcheck_fail>` admin endpoint. To support this, the :ref:`router
-filter <config_http_filters_router>` *and* the HTTP active health checker will respond to the
-:ref:`x-envoy-immediate-health-check-fail
-<config_http_filters_router_x-envoy-immediate-health-check-fail>` header. If this header is set by
-an upstream host, Envoy will immediately mark the host as being failed for active health check and
-:ref:`excluded <arch_overview_load_balancing_excluded>` from load balancing. Note that this only
-occurs if the host's cluster has active health checking :ref:`configured
-<config_cluster_manager_cluster_hc>`. The :ref:`health checking filter
-<config_http_filters_health_check>` will automatically set this header if Envoy has been marked as
-failed via the :ref:`/healthcheck/fail <operations_admin_interface_healthcheck_fail>` admin
-endpoint.
+A host can fail itself straight away, by setting the :ref:`x-envoy-immediate-health-check-fail
+<config_http_filters_router_x-envoy-immediate-health-check-fail>` header in a response:
+
+* in any response through the :ref:`router <config_http_filters_router>`: Envoy fails the host's
+  active health check, and :ref:`excludes <arch_overview_load_balancing_excluded>` it from load
+  balancing
+* in a response to an HTTP health check that fails because of its status or body: Envoy marks the
+  host to be excluded from load balancing. If the status is retriable and the body (if one is
+  expected) matches, the host stays in load balancing until it reaches the unhealthy threshold.
+
+The host is included again when it is healthy again. This only applies to clusters with active
+health checking.
+
+This lets hosts be drained quickly, even with a long health check interval (for example when using
+outlier detection too). The :ref:`health checking filter <config_http_filters_health_check>` sets
+the header in each response, after the :ref:`/healthcheck/fail
+<operations_admin_interface_healthcheck_fail>` admin endpoint is called.
 
 .. _arch_overview_health_checking_identity:
 
 Health check identity
 ---------------------
 
-Just verifying that an upstream host responds to a particular health check URL does not necessarily
-mean that the upstream host is valid. For example, when using eventually consistent service
-discovery in a cloud auto scaling or container environment, it's possible for a host to go away and
-then come back with the same IP address, but as a different host type. One solution to this problem
-is having a different HTTP health checking URL for every service type. The downside of that approach
-is that overall configuration becomes more complicated as every health check URL is fully custom.
+A host can pass a health check, but not be the host it was: for example, when a host goes away,
+and another, of another service, comes back on the same IP address.
 
-The Envoy HTTP health checker supports the :ref:`service_name_matcher
-<envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.service_name_matcher>` option. If this option is set,
-the health checker additionally compares the value of the *x-envoy-upstream-healthchecked-cluster*
-response header to *service_name_matcher*. If the values do not match, the health check does not pass.
-The upstream health check filter appends *x-envoy-upstream-healthchecked-cluster* to the response headers.
-The appended value is determined by the :option:`--service-cluster` command line option.
+The HTTP health checker can check this, with :ref:`service_name_matcher
+<envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.service_name_matcher>`. It then
+fails hosts whose responses do not have a matching ``x-envoy-upstream-healthchecked-cluster`` header.
+The :ref:`health checking filter <config_http_filters_health_check>` sets this header in its
+responses to health checks, to the :option:`--service-cluster` of its Envoy.
 
 .. _arch_overview_health_checking_degraded:
 
 Degraded health
 ---------------
-When using the HTTP health checker, an upstream host can return ``x-envoy-degraded`` to inform the
-health checker that the host is degraded. See :ref:`here <arch_overview_load_balancing_degraded>` for
-how this affects load balancing.
 
+A host can tell the HTTP health checker that it is degraded, by setting the ``x-envoy-degraded``
+header in its responses to health checks. See :ref:`degraded hosts
+<arch_overview_load_balancing_degraded>` for how this affects load balancing.
 
+.. _arch_overview_health_checking_filter:
+
+HTTP health checking filter
+---------------------------
+
+When Envoys health check each other, there can be a lot of health checks. The :ref:`health checking
+filter <config_http_filters_health_check>` answers them, in an HTTP listener, in one of these modes:
+
+No pass through
+    Envoy responds itself: ``200``, or ``503`` if Envoy has been failed, such as with
+    :ref:`/healthcheck/fail <operations_admin_interface_healthcheck_fail>`.
+No pass through, from upstream cluster health
+    As above, but also ``503`` unless at least a :ref:`percentage
+    <envoy_v3_api_field_extensions.filters.http.health_check.v3.HealthCheck.cluster_min_healthy_percentages>`
+    of the hosts in each given cluster are healthy or degraded.
+Pass through
+    Envoy passes each health check to the local service, which responds ``200`` or ``503``.
+Pass through with caching
+    Envoy passes a health check to the local service, and responds to the others with its result
+    until the cache time has passed. This is the recommended mode for a large mesh: checks are
+    cheap for Envoy, which uses persistent connections for them, and the local service is not
+    overwhelmed.
+
+In every mode, once Envoy has been failed, such as with ``/healthcheck/fail``, the filter responds
+``503`` itself, without passing the check on or using a cached result. The :ref:`/healthcheck/ok
+<operations_admin_interface_healthcheck_ok>` admin endpoint reverses ``/healthcheck/fail``.
+
+.. _arch_overview_health_check_logging:
+
+Health check event logging
+--------------------------
+
+Envoy can log health check events, as :ref:`HealthCheckEvent
+<envoy_v3_api_msg_data.core.v3.HealthCheckEvent>` messages, to the :ref:`event sinks
+<api_v3_health_check_event_sinks>` in :ref:`event_logger
+<envoy_v3_api_field_config.core.v3.HealthCheck.event_logger>`, such as the :ref:`file sink
+<envoy_v3_api_msg_extensions.health_check.event_sinks.file.v3.HealthCheckEventFileSink>`, which
+writes them as JSON. (:ref:`event_log_path
+<envoy_v3_api_field_config.core.v3.HealthCheck.event_log_path>` is deprecated.)
+
+Each health checker logs when it finds a host unhealthy or healthy, or degraded or no longer
+degraded, and when a host fails its first check. These are its own results: another health checker,
+EDS or outlier detection can still keep the host unhealthy, and their changes are not logged here. To log every failure, or every pass, set
+:ref:`always_log_health_check_failures
+<envoy_v3_api_field_config.core.v3.HealthCheck.always_log_health_check_failures>` or
+:ref:`always_log_health_check_success
+<envoy_v3_api_field_config.core.v3.HealthCheck.always_log_health_check_success>`.
+
+See also
+--------
+
+* :ref:`Connection pools and health checking <arch_overview_conn_pool_health_checking>`
+* Health checking :ref:`statistics <config_cluster_manager_cluster_stats>`
