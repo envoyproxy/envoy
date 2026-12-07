@@ -708,7 +708,7 @@ TEST_F(RdsImplTest, VHDSandRDSupdateTogether) {
                        ->clusterName());
 }
 
-TEST_F(RdsImplTest, VhdsSkipInitialWarmingMarksReadyImmediately) {
+TEST_F(RdsImplTest, VhdsWaitForWarmOnInitFalseMarksReadyImmediately) {
   setup();
 
   const std::string response_json = R"EOF(
@@ -749,7 +749,7 @@ TEST_F(RdsImplTest, VhdsSkipInitialWarmingMarksReadyImmediately) {
             }
           }
         },
-        "skip_initial_warming": {}
+        "wait_for_warm_on_init": false
       }
     }
   ]
@@ -760,7 +760,7 @@ TEST_F(RdsImplTest, VhdsSkipInitialWarmingMarksReadyImmediately) {
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(response);
 
-  // With skip_initial_warming set, initialization marks ready immediately upon RDS update
+  // With wait_for_warm_on_init set to false, initialization marks ready immediately upon RDS update
   // without waiting for the initial VHDS update.
   EXPECT_CALL(init_watcher_, ready());
   EXPECT_OK(rds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response.version_info()));
