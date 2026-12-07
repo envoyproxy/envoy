@@ -25,7 +25,7 @@ public:
                         OpaqueResourceDecoderSharedPtr resource_decoder,
                         XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef xds_resources_delegate,
-                        const std::string& target_xds_authority);
+                        const std::string& target_xds_authority, bool explicit_wildcard_interest);
   ~SotwSubscriptionState() override;
 
   // Update which resources we're interested in subscribing to.
@@ -51,6 +51,10 @@ private:
   void handleGoodResponse(envoy::service::discovery::v3::DiscoveryResponse& message) override;
   void setResourceTtl(const DecodedResourceImpl& decoded_resource);
   bool isHeartbeatResource(const DecodedResource& resource, const std::string& version);
+  // Whether 'name' goes in requests and to the resources delegate.
+  bool isRequestedName(absl::string_view name) const;
+  // The names that go in requests and to the resources delegate. See isRequestedName().
+  absl::flat_hash_set<std::string> requestedNames() const;
 
   OpaqueResourceDecoderSharedPtr resource_decoder_;
 
@@ -65,7 +69,11 @@ private:
   // Starts true because we should send a request upon subscription start.
   bool update_pending_{true};
 
+  // The whole interest. With explicit_wildcard_interest_, a subscription to every resource is
+  // tracked as "*" here, but it is never sent: requests keep the legacy form, in which the wildcard
+  // is implied by not naming it.
   absl::flat_hash_set<std::string> names_tracked_;
+  const bool explicit_wildcard_interest_{false};
 };
 
 class SotwSubscriptionStateFactory : public SubscriptionStateFactory<SotwSubscriptionState> {
@@ -75,12 +83,12 @@ public:
   std::unique_ptr<SotwSubscriptionState>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
                         OpaqueResourceDecoderSharedPtr resource_decoder,
-                        XdsConfigTrackerOptRef xds_config_tracker,
+                        bool explicit_wildcard_interest, XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef xds_resources_delegate,
                         const std::string& target_xds_authority) override {
-    return std::make_unique<SotwSubscriptionState>(type_url, callbacks, dispatcher_,
-                                                   resource_decoder, xds_config_tracker,
-                                                   xds_resources_delegate, target_xds_authority);
+    return std::make_unique<SotwSubscriptionState>(
+        type_url, callbacks, dispatcher_, resource_decoder, xds_config_tracker,
+        xds_resources_delegate, target_xds_authority, explicit_wildcard_interest);
   }
 
 private:

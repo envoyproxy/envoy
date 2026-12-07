@@ -140,7 +140,7 @@ void MockStreamDecoderFilterCallbacks::sendLocalReply_(
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
   Utility::sendLocalReply(
-      stream_destroyed_,
+      [this]() { return stream_destroyed_; },
       Utility::EncodeFunctions{
           nullptr, nullptr,
           [this, modify_headers, details](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {

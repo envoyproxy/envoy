@@ -57,6 +57,12 @@ using ShadowPolicyPtr = std::shared_ptr<ShadowPolicy>;
 class RetryPolicy;
 } // namespace Router
 
+namespace Server {
+namespace Configuration {
+class ServerFactoryContext;
+} // namespace Configuration
+} // namespace Server
+
 namespace Upstream {
 
 /**
@@ -128,13 +134,44 @@ public:
   ~UpstreamLocalAddressSelectorFactory() override = default;
 
   /**
+   * DEPRECATED: override createLocalAddressSelectorWithConfig() instead.
    * @param cluster_name is set to the name of the cluster if ``bind_config`` is
    *   from cluster config. If the bind config from the cluster manager, the param
    *   is empty.
    */
   virtual absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
-  createLocalAddressSelector(std::vector<UpstreamLocalAddress> upstream_local_addresses,
-                             std::optional<std::string> cluster_name) const PURE;
+  createLocalAddressSelector(std::vector<UpstreamLocalAddress> /*upstream_local_addresses*/,
+                             std::optional<std::string> /*cluster_name*/) const {
+    return absl::UnimplementedError(fmt::format(
+        "local address selector {} must override createLocalAddressSelectorWithConfig()", name()));
+  }
+
+  /**
+   * Creates the local address selector of a cluster. Envoy always calls this one. The default
+   * ignores the config, the context and the stats scope, and calls createLocalAddressSelector().
+   * @param config is ``local_address_selector.typed_config`` unpacked into the message returned by
+   *   createEmptyConfigProto(). It is not unpacked if that message is ``google.protobuf.Empty``.
+   * @param context is the server factory context.
+   * @param stats_scope is the stats scope of the cluster that the selector is created for. It
+   *   outlives the selector.
+   * @param upstream_local_addresses are the addresses parsed from the bind config.
+   * @param cluster_name is the name of the cluster that the selector is created for.
+   * @param uses_bootstrap_bind_config is false if the bind config is the cluster's
+   *   ``upstream_bind_config``. Otherwise it is true, and the bind config, if any, is the
+   *   bootstrap's ``cluster_manager.upstream_bind_config``, which every cluster without its own
+   *   bind config shares.
+   */
+  virtual absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
+  createLocalAddressSelectorWithConfig(const Protobuf::Message& /*config*/,
+                                       Server::Configuration::ServerFactoryContext& /*context*/,
+                                       Stats::Scope& /*stats_scope*/,
+                                       std::vector<UpstreamLocalAddress> upstream_local_addresses,
+                                       absl::string_view cluster_name,
+                                       bool uses_bootstrap_bind_config) const {
+    return createLocalAddressSelector(
+        std::move(upstream_local_addresses),
+        uses_bootstrap_bind_config ? std::nullopt : std::make_optional(std::string(cluster_name)));
+  }
 
   std::string category() const override { return "envoy.upstream.local_address_selector"; }
 };

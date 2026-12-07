@@ -38,6 +38,7 @@
 #include "envoy/upstream/health_checker.h"
 #include "envoy/upstream/upstream.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/common/dns_utils.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/enum_to_int.h"
@@ -444,7 +445,9 @@ parseBindConfig(::Envoy::OptRef<const envoy::config::core::v3::BindConfig> bind_
 absl::StatusOr<Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
 createUpstreamLocalAddressSelector(
     const envoy::config::cluster::v3::Cluster& cluster_config,
-    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config) {
+    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config,
+    Server::Configuration::ServerFactoryContext& server_context,
+    ProtobufMessage::ValidationVisitor& validation_visitor, Stats::Scope& stats_scope) {
 
   // Use the cluster bind config if specified. This completely overrides the
   // bootstrap bind config when present.
@@ -527,8 +530,20 @@ createUpstreamLocalAddressSelector(
           buildClusterSocketOptions(cluster_config, bootstrap_bind_config.value_or(
                                                         envoy::config::core::v3::BindConfig{})));
   RETURN_IF_NOT_OK_REF(config_or_error.status());
-  auto selector_or_error = local_address_selector_factory->createLocalAddressSelector(
-      config_or_error.value(), cluster_name);
+
+  ProtobufTypes::MessagePtr selector_config =
+      local_address_selector_factory->createEmptyConfigProto();
+  RELEASE_ASSERT(selector_config != nullptr, "");
+  // Factories that declare google.protobuf.Empty take no config, and the typed_config was only
+  // used to look them up, so there is nothing to unpack.
+  if (local_address_selector_config != nullptr &&
+      selector_config->GetTypeName() != "google.protobuf.Empty") {
+    RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        local_address_selector_config->typed_config(), validation_visitor, *selector_config));
+  }
+  auto selector_or_error = local_address_selector_factory->createLocalAddressSelectorWithConfig(
+      *selector_config, server_context, stats_scope, config_or_error.value(), cluster_config.name(),
+      !cluster_config.has_upstream_bind_config());
   RETURN_IF_NOT_OK_REF(selector_or_error.status());
   return selector_or_error.value();
 }
@@ -1129,6 +1144,11 @@ void MainPrioritySetImpl::updateHosts(uint32_t priority, UpdateHostsParams&& upd
                                overprovisioning_factor);
 }
 
+void MainPrioritySetImpl::batchHostUpdate(BatchUpdateCb& callback) {
+  Cleanup cleanup([this]() { pending_cross_priority_hosts_added_.clear(); });
+  PrioritySetImpl::batchHostUpdate(callback);
+}
+
 HostLookupMapConstSharedPtr MainPrioritySetImpl::crossPriorityHostMap() const {
   // Check if the host set in the main thread PrioritySet has been updated. This is only pending
   // for the flat backing. The persistent backing publishes a snapshot on every update.
@@ -1165,11 +1185,21 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
       // from a higher priority value to a lower priority value.
       if (existing_host != nullptr && (*existing_host)->priority() == priority) {
         persistent_cross_priority_host_map_.erase(host_address);
+        if (!pending_cross_priority_hosts_added_.empty()) {
+          if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
+              pending != pending_cross_priority_hosts_added_.end()) {
+            persistent_cross_priority_host_map_.insert(host_address, std::move(pending->second));
+            pending_cross_priority_hosts_added_.erase(pending);
+          }
+        }
       }
     }
 
     for (const auto& host : hosts_added) {
-      persistent_cross_priority_host_map_.insert(addressToString(host->address()), host);
+      const auto host_address = addressToString(host->address());
+      if (!persistent_cross_priority_host_map_.insert(host_address, host) && batchUpdateActive()) {
+        pending_cross_priority_hosts_added_.try_emplace(host_address, host);
+      }
     }
 
     // Snapshots share structure with the map, so publishing one is O(1).
@@ -1193,13 +1223,24 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
       // the add operation was already executed and has already moved the metadata of the host
       // from a higher priority value to a lower priority value.
       if (existing_host->second->priority() == priority) {
-        mutable_cross_priority_host_map_->erase(host_address);
+        mutable_cross_priority_host_map_->erase(existing_host);
+        if (!pending_cross_priority_hosts_added_.empty()) {
+          if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
+              pending != pending_cross_priority_hosts_added_.end()) {
+            mutable_cross_priority_host_map_->emplace(host_address, std::move(pending->second));
+            pending_cross_priority_hosts_added_.erase(pending);
+          }
+        }
       }
     }
   }
 
   for (const auto& host : hosts_added) {
-    mutable_cross_priority_host_map_->insert({addressToString(host->address()), host});
+    const auto host_address = addressToString(host->address());
+    if (!mutable_cross_priority_host_map_->emplace(host_address, host).second &&
+        batchUpdateActive()) {
+      pending_cross_priority_hosts_added_.try_emplace(host_address, host);
+    }
   }
 }
 
@@ -1417,9 +1458,11 @@ ClusterInfoImpl::ClusterInfoImpl(
           factory_context.serverFactoryContext().clusterManager().clusterCircuitBreakersStatNames(),
           factory_context.serverFactoryContext().mainThreadDispatcher()),
       maintenance_mode_runtime_key_(absl::StrCat("upstream.maintenance_mode.", name_)),
-      upstream_local_address_selector_(
-          THROW_OR_RETURN_VALUE(createUpstreamLocalAddressSelector(config, bind_config),
-                                Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr)),
+      upstream_local_address_selector_(THROW_OR_RETURN_VALUE(
+          createUpstreamLocalAddressSelector(config, bind_config, server_context,
+                                             factory_context.messageValidationVisitor(),
+                                             *stats_scope_),
+          Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr)),
       upstream_config_(config.has_upstream_config()
                            ? std::make_unique<envoy::config::core::v3::TypedExtensionConfig>(
                                  config.upstream_config())
@@ -1525,8 +1568,7 @@ ClusterInfoImpl::ClusterInfoImpl(
   if (config.has_load_balancing_policy() ||
       config.lb_policy() == envoy::config::cluster::v3::Cluster::LOAD_BALANCING_POLICY_CONFIG) {
     // If load_balancing_policy is set we will use it directly, ignoring lb_policy.
-
-    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, server_context), creation_status);
+    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, upstream_context_), creation_status);
   } else {
     // If load_balancing_policy is not set, we will try to convert legacy lb_policy
     // to load_balancing_policy and use it.
@@ -1674,7 +1716,7 @@ ClusterInfoImpl::ClusterInfoImpl(
 // Configures the load balancer based on config.load_balancing_policy
 absl::Status
 ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                     Server::Configuration::ServerFactoryContext& context) {
+                                     Server::Configuration::UpstreamFactoryContext& context) {
   // Check if load_balancing_policy is set first.
   if (!config.has_load_balancing_policy()) {
     return absl::InvalidArgumentError("cluster: field load_balancing_policy need to be set");
@@ -1705,11 +1747,11 @@ ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& 
       // Load and validate the configuration.
       auto proto_message = factory->createEmptyConfigProto();
       RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-          policy.typed_extension_config().typed_config(), context.messageValidationVisitor(),
-          *proto_message));
+          policy.typed_extension_config().typed_config(),
+          context.serverFactoryContext().messageValidationVisitor(), *proto_message));
 
       load_balancer_factory_ = factory;
-      auto lb_config_or_error = factory->loadConfig(context, *proto_message);
+      auto lb_config_or_error = factory->createLoadBalancerConfig(context, *proto_message);
       RETURN_IF_NOT_OK_REF(lb_config_or_error.status());
       load_balancer_config_ = std::move(lb_config_or_error.value());
       break;
@@ -1864,9 +1906,24 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
   if (cluster.has_transport_socket_matcher()) {
     matcher = makeOptRefFromPtr(&cluster.transport_socket_matcher());
   }
+  // The cluster being replaced, if any, is still active while its successor is built on the main
+  // thread, so its unchanged transport socket factories can be reused.
+  const TransportSocketMatcherImpl* previous_matcher = nullptr;
+  uint64_t socket_reuse_key = 0;
+  if (!cluster.transport_socket_matches().empty() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")) {
+    socket_reuse_key = TransportSocketMatcherImpl::reuseKey(cluster);
+    OptRef<const Cluster> previous_cluster =
+        server_context.clusterManager().getActiveCluster(cluster.name());
+    if (previous_cluster.has_value()) {
+      previous_matcher = dynamic_cast<const TransportSocketMatcherImpl*>(
+          &previous_cluster->info()->transportSocketMatcher());
+    }
+  }
   auto socket_matcher_or_error = TransportSocketMatcherImpl::create(
       cluster.transport_socket_matches(), matcher, *transport_factory_context_,
-      socket_factory_or_error.value(), *stats_scope);
+      socket_factory_or_error.value(), *stats_scope, previous_matcher, socket_reuse_key);
   SET_AND_RETURN_IF_NOT_OK(socket_matcher_or_error.status(), creation_status);
   auto socket_matcher = std::move(*socket_matcher_or_error);
   const bool matcher_supports_alpn = socket_matcher->allMatchesSupportAlpn();

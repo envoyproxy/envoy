@@ -648,7 +648,7 @@ TEST_F(RefillRateControllerTest, MinBucketUtilizationInclusiveEndpointsZeroAndOn
     }
     time_system_.advanceTimeWait(std::chrono::milliseconds(10));
     controller.updateRefillRate();
-    EXPECT_NEAR(0.995, controller.lastBucketUtilization(), 1e-4);
+    EXPECT_DOUBLE_EQ(1.0, controller.lastBucketUtilization());
     EXPECT_DOUBLE_EQ(100.0, bucket.refillRate());
   }
 }

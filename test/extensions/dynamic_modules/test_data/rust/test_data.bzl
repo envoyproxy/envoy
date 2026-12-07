@@ -18,7 +18,9 @@ _RUSTC_FLAGS = select({
     "//conditions:default": ["-C", "link-args=-Wl,-undefined,dynamic_lookup"],
 })
 
-def test_program(name):
+def test_program(name, target_compatible_with = None):
+    """Builds a Rust test module, with target_compatible_with restricting its platforms."""
+    compat = {"target_compatible_with": target_compatible_with} if target_compatible_with else {}
     srcs = [name + ".rs"]
     if name + "_test.rs" in native.glob(["*.rs"]):
         srcs = srcs + [name + "_test.rs"]
@@ -33,6 +35,7 @@ def test_program(name):
             "//source/extensions/dynamic_modules/sdk/rust:envoy_proxy_dynamic_modules_rust_sdk",
         ],
         rustc_flags = _RUSTC_FLAGS,
+        **compat
     )
 
     _static_name = name + "_static"
@@ -43,6 +46,7 @@ def test_program(name):
         edition = "2021",
         crate_root = name + ".rs",
         rustc_flags = _RUSTC_FLAGS,
+        **compat
     )
 
     rust_clippy(
@@ -72,6 +76,7 @@ def test_program(name):
             "no_tsan",
             "nocoverage",
         ],
+        **compat
     )
 
     # On Windows, rust_shared_library also outputs the import library (and possibly a PDB),

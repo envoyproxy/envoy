@@ -225,9 +225,13 @@ HttpTcpBridge::HttpTcpBridge(Router::UpstreamToDownstream* upstream_request,
 }
 
 HttpTcpBridge::~HttpTcpBridge() {
-  // A terminal response is deferred until after the hook returns, so the bridge is never destroyed
-  // while a module hook still holds a borrow to it.
+  // A response send made during a hook is deferred until after the hook returns, so the bridge is
+  // never destroyed while a module hook still holds a borrow to it.
   ASSERT(!in_module_hook_);
+  // An apply loop that is running stops here, and a send the module makes from its destroy hook
+  // finds no downstream request and is dropped.
+  *alive_ = false;
+  upstream_request_ = nullptr;
   if (in_module_bridge_ != nullptr) {
     (*config_->on_bridge_destroy_)(in_module_bridge_);
     in_module_bridge_ = nullptr;
@@ -291,7 +295,7 @@ Envoy::Http::Status HttpTcpBridge::encodeHeaders(const Envoy::Http::RequestHeade
   (*config_->on_bridge_encode_headers_)(static_cast<void*>(this), in_module_bridge_, end_stream);
   in_module_hook_ = false;
 
-  applyPendingResponse();
+  applyPendingResponses();
   return Envoy::Http::okStatus();
 }
 
@@ -312,9 +316,9 @@ void HttpTcpBridge::encodeData(Buffer::Instance& data, bool end_stream) {
   (*config_->on_bridge_encode_data_)(static_cast<void*>(this), in_module_bridge_, end_stream);
   in_module_hook_ = false;
 
-  // A terminal response requested by the module is applied here, which may destroy this object. Do
-  // not access any member variables after this call.
-  applyPendingResponse();
+  // The responses the module sent are applied here, which may destroy this object. Do not access
+  // any member variables after this call.
+  applyPendingResponses();
 }
 
 void HttpTcpBridge::encodeTrailers(const Envoy::Http::RequestTrailerMap&) {
@@ -327,7 +331,7 @@ void HttpTcpBridge::encodeTrailers(const Envoy::Http::RequestTrailerMap&) {
   (*config_->on_bridge_encode_trailers_)(static_cast<void*>(this), in_module_bridge_);
   in_module_hook_ = false;
 
-  applyPendingResponse();
+  applyPendingResponses();
 }
 
 void HttpTcpBridge::readDisable(bool disable) {
@@ -365,9 +369,9 @@ void HttpTcpBridge::onUpstreamData(Buffer::Instance& data, bool end_stream) {
   (*config_->on_bridge_on_upstream_data_)(static_cast<void*>(this), in_module_bridge_, end_stream);
   in_module_hook_ = false;
 
-  // A terminal response requested by the module is applied here, which may destroy this object. Do
-  // not access any member variables after this call.
-  applyPendingResponse();
+  // The responses the module sent are applied here, which may destroy this object. Do not access
+  // any member variables after this call.
+  applyPendingResponses();
 }
 
 void HttpTcpBridge::onEvent(Network::ConnectionEvent event) {
@@ -462,28 +466,35 @@ void HttpTcpBridge::addUnsentUpstreamBytes(uint64_t length) {
   *unsent_upstream_bytes_ += length;
 }
 
+namespace {
+
+// The module's bytes live only for the duration of its callback, so a send copies them once, as the
+// inline path did, into the instance a later apply hands to the router.
+Buffer::InstancePtr copyOf(absl::string_view data) {
+  auto buffer = std::make_unique<Buffer::OwnedImpl>();
+  buffer->add(data);
+  return buffer;
+}
+
+} // namespace
+
 void HttpTcpBridge::sendResponse(uint32_t status_code,
                                  envoy_dynamic_module_type_module_http_header* headers_vector,
                                  size_t headers_vector_size, absl::string_view body) {
   if (upstream_request_ == nullptr) {
     return;
   }
-  auto headers = buildResponseHeaders(status_code, headers_vector, headers_vector_size);
-  // A complete response ends the stream. Defer it when a hook is on the stack so the reset it
-  // triggers cannot destroy this bridge under a live module borrow.
-  if (in_module_hook_) {
-    pending_response_ = PendingResponse::Response;
-    pending_headers_ = std::move(headers);
-    pending_body_.assign(body.data(), body.size());
-    return;
-  }
+  // A complete response is its headers, then its body when it has one. The router may reset the
+  // stream after the headers, so each is a send of its own.
+  queueResponse({PendingSend::Kind::Headers,
+                 body.empty(),
+                 buildResponseHeaders(status_code, headers_vector, headers_vector_size),
+                 nullptr,
+                 {}});
   if (!body.empty()) {
-    upstream_request_->decodeHeaders(std::move(headers), false);
-    Buffer::OwnedImpl body_buffer(body);
-    upstream_request_->decodeData(body_buffer, true);
-  } else {
-    upstream_request_->decodeHeaders(std::move(headers), true);
+    queueResponse({PendingSend::Kind::Data, true, nullptr, nullptr, copyOf(body)});
   }
+  applyResponsesUnlessInHook();
 }
 
 void HttpTcpBridge::sendResponseHeaders(
@@ -492,26 +503,20 @@ void HttpTcpBridge::sendResponseHeaders(
   if (upstream_request_ == nullptr) {
     return;
   }
-  auto headers = buildResponseHeaders(status_code, headers_vector, headers_vector_size);
-  if (in_module_hook_ && end_stream) {
-    pending_response_ = PendingResponse::Headers;
-    pending_headers_ = std::move(headers);
-    return;
-  }
-  upstream_request_->decodeHeaders(std::move(headers), end_stream);
+  queueResponse({PendingSend::Kind::Headers,
+                 end_stream,
+                 buildResponseHeaders(status_code, headers_vector, headers_vector_size),
+                 nullptr,
+                 {}});
+  applyResponsesUnlessInHook();
 }
 
 void HttpTcpBridge::sendResponseData(absl::string_view data, bool end_stream) {
   if (upstream_request_ == nullptr) {
     return;
   }
-  if (in_module_hook_ && end_stream) {
-    pending_response_ = PendingResponse::Data;
-    pending_body_.assign(data.data(), data.size());
-    return;
-  }
-  Buffer::OwnedImpl buffer(data);
-  upstream_request_->decodeData(buffer, end_stream);
+  queueResponse({PendingSend::Kind::Data, end_stream, nullptr, nullptr, copyOf(data)});
+  applyResponsesUnlessInHook();
 }
 
 void HttpTcpBridge::sendResponseTrailers(
@@ -529,46 +534,55 @@ void HttpTcpBridge::sendResponseTrailers(
       trailers->addCopy(Envoy::Http::LowerCaseString(key), value);
     }
   }
-  if (in_module_hook_) {
-    pending_response_ = PendingResponse::Trailers;
-    pending_trailers_ = std::move(trailers);
-    return;
-  }
-  upstream_request_->decodeTrailers(std::move(trailers));
+  queueResponse({PendingSend::Kind::Trailers, true, nullptr, std::move(trailers), {}});
+  applyResponsesUnlessInHook();
 }
 
-void HttpTcpBridge::applyPendingResponse() {
-  if (pending_response_ == PendingResponse::None || upstream_request_ == nullptr) {
+void HttpTcpBridge::queueResponse(PendingSend&& send) {
+  if (response_ended_) {
+    ENVOY_LOG(debug, "dynamic module bridge drops a response send made after the response ended");
     return;
   }
-  const PendingResponse kind = pending_response_;
-  pending_response_ = PendingResponse::None;
-  // Move the captured response into locals and capture the downstream handle, because applying a
-  // terminal response may reset the stream and destroy this bridge.
-  Router::UpstreamToDownstream* upstream_request = upstream_request_;
-  Envoy::Http::ResponseHeaderMapPtr headers = std::move(pending_headers_);
-  Envoy::Http::ResponseTrailerMapPtr trailers = std::move(pending_trailers_);
-  Buffer::OwnedImpl body_buffer(pending_body_);
-  switch (kind) {
-  case PendingResponse::Response:
-    if (!pending_body_.empty()) {
-      upstream_request->decodeHeaders(std::move(headers), false);
-      upstream_request->decodeData(body_buffer, true);
-    } else {
-      upstream_request->decodeHeaders(std::move(headers), true);
+  response_ended_ = send.end_stream;
+  pending_sends_.push_back(std::move(send));
+}
+
+void HttpTcpBridge::applyResponsesUnlessInHook() {
+  // A send made during a hook waits for the hook to return, since the router resets the stream and
+  // destroys this bridge when the response makes it retry.
+  if (!in_module_hook_) {
+    applyPendingResponses();
+  }
+}
+
+void HttpTcpBridge::applyPendingResponses() {
+  if (pending_sends_.empty()) {
+    return;
+  }
+  // Applying a send may destroy this bridge, and the token is all that tells afterwards.
+  const std::shared_ptr<bool> alive = alive_;
+  while (!pending_sends_.empty()) {
+    if (upstream_request_ == nullptr) {
+      pending_sends_.clear();
+      return;
     }
-    break;
-  case PendingResponse::Headers:
-    upstream_request->decodeHeaders(std::move(headers), true);
-    break;
-  case PendingResponse::Data:
-    upstream_request->decodeData(body_buffer, true);
-    break;
-  case PendingResponse::Trailers:
-    upstream_request->decodeTrailers(std::move(trailers));
-    break;
-  case PendingResponse::None:
-    break;
+    PendingSend send = std::move(pending_sends_.front());
+    pending_sends_.pop_front();
+    Router::UpstreamToDownstream& upstream_request = *upstream_request_;
+    switch (send.kind) {
+    case PendingSend::Kind::Headers:
+      upstream_request.decodeHeaders(std::move(send.headers), send.end_stream);
+      break;
+    case PendingSend::Kind::Data:
+      upstream_request.decodeData(*send.body, send.end_stream);
+      break;
+    case PendingSend::Kind::Trailers:
+      upstream_request.decodeTrailers(std::move(send.trailers));
+      break;
+    }
+    if (!*alive) {
+      return;
+    }
   }
 }
 
