@@ -46,22 +46,24 @@ message QuicDownstreamTransport {
   // to be false, because that field controls the underlying TLS session tickets.
   google.protobuf.BoolValue enable_resumption = 3;
 
-  // If true, the ``JA3`` fingerprint hash of the client is computed from the TLS ClientHello of the
-  // QUIC handshake, as the :ref:`TLS inspector <config_listener_filters_tls_inspector>` does for TCP
-  // connections, and made available as ``%TLS_JA3_FINGERPRINT%`` and to HTTP filters. The
-  // ClientHello is only seen after the filter chain is selected and the connection is created, so
-  // the fingerprint cannot be used to select a filter chain, and listener filters and the network
-  // filters' ``onNewConnection()`` callbacks run before it is available.
+  // If true, the `JA3 <https://github.com/salesforce/ja3>`__ fingerprint hash of the client is
+  // computed from the TLS ClientHello of the QUIC handshake, as the
+  // :ref:`TLS inspector <config_listener_filters_tls_inspector>` does for TCP connections, and made
+  // available as ``%TLS_JA3_FINGERPRINT%`` and to HTTP filters. The ClientHello is only seen after
+  // the filter chain is selected and the connection is created, so the fingerprint cannot be used
+  // to select a filter chain, and listener filters and the network filters' ``onNewConnection()``
+  // callbacks run before it is available.
   // Defaults to false.
   google.protobuf.BoolValue enable_ja3_fingerprinting = 4;
 
-  // If true, the ``JA4`` fingerprint of the client is computed from the TLS ClientHello of the QUIC
-  // handshake, as the :ref:`TLS inspector <config_listener_filters_tls_inspector>` does for TCP
-  // connections, and made available as ``%TLS_JA4_FINGERPRINT%`` and to HTTP filters. The
-  // fingerprint starts with ``q``, which identifies QUIC as the transport. The ClientHello is only
-  // seen after the filter chain is selected and the connection is created, so the fingerprint
-  // cannot be used to select a filter chain, and listener filters and the network filters'
-  // ``onNewConnection()`` callbacks run before it is available.
+  // If true, the `JA4 <https://github.com/FoxIO-LLC/ja4/blob/main/technical_details/JA4.md>`__
+  // fingerprint of the client is computed from the TLS ClientHello of the QUIC handshake, as the
+  // :ref:`TLS inspector <config_listener_filters_tls_inspector>` does for TCP connections, and made
+  // available as ``%TLS_JA4_FINGERPRINT%`` and to HTTP filters. The fingerprint starts with ``q``,
+  // which identifies QUIC as the transport. The ClientHello is only seen after the filter chain is
+  // selected and the connection is created, so the fingerprint cannot be used to select a filter
+  // chain, and listener filters and the network filters' ``onNewConnection()`` callbacks run before
+  // it is available.
   // Defaults to false.
   google.protobuf.BoolValue enable_ja4_fingerprinting = 5;
 }
