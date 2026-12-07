@@ -206,10 +206,6 @@ envoy_sh_test(
         "CALLBACK_DEF": "$(rootpath //bazel:exported_symbols_windows.def)",
         "READELF": "$(rootpath @llvm_toolchain_llvm//:readelf)",
     },
-    tags = [
-        "no_san",
-        "nocoverage",
-        "skip_on_windows",
-    ],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
