@@ -382,14 +382,15 @@ absl::flat_hash_map<std::string, uint64_t> ReverseTunnelAcceptorExtension::getCr
 void ReverseTunnelAcceptorExtension::updateConnectionStats(const std::string& node_id,
                                                            const std::string& cluster_id,
                                                            bool increment,
-                                                           bool tenant_isolation_enabled) {
+                                                           bool tenant_isolation_enabled,
+                                                           bool emit_detailed_stats) {
   // Update per-worker aggregate metrics.
   updatePerWorkerAggregateMetrics(node_id, cluster_id, increment);
 
-  // Check if reverse tunnel detailed stats are enabled via configuration flag.
-  // If detailed stats disabled, don't collect any stats and return early.
-  // Stats collection can consume significant memory when the number of nodes/clusters is high.
-  if (!enable_detailed_stats_) {
+  // Check if reverse tunnel detailed stats are enabled via configuration flag and allowed by the
+  // accepting filter. If disabled, skip per-node/per-cluster gauge creation to bound memory when
+  // high-churn ephemeral nodes connect.
+  if (!enable_detailed_stats_ || !emit_detailed_stats) {
     return;
   }
 

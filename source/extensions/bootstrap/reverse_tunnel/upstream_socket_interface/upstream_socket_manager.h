@@ -59,7 +59,7 @@ public:
                            absl::string_view tenant_id = {},
                            absl::string_view initiator_worker_id = {},
                            absl::string_view initiator_connection_id = {},
-                           bool counted_for_rebalancing = false);
+                           bool counted_for_rebalancing = false, bool skip_detailed_stats = false);
 
   /**
    * Returns true if a new reverse connection can be accepted for the given node, scoped by tenant
@@ -86,7 +86,8 @@ public:
                              const std::chrono::seconds& ping_interval,
                              absl::string_view tenant_id = {},
                              absl::string_view initiator_worker_id = {},
-                             absl::string_view initiator_connection_id = {});
+                             absl::string_view initiator_connection_id = {},
+                             bool skip_detailed_stats = false);
 
   /**
    * Get an available reverse connection socket.
@@ -260,6 +261,10 @@ private:
 
   // Idle sockets included in node_to_conn_count_map_. Listeners that skip rebalancing bypass it.
   absl::flat_hash_set<int> counted_idle_fds_;
+
+  // Sockets accepted by filters with `skip_detailed_stats` enabled; omitted from per-node/cluster
+  // gauges on both registration and close.
+  absl::flat_hash_set<int> skip_detailed_stats_fds_;
 
   // Map from file descriptor to cluster ID. An entry is added when a reverse tunnel is accepted
   // from a node and is removed when the socket dies.

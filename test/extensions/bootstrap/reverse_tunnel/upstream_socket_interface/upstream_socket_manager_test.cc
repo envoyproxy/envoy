@@ -2955,6 +2955,97 @@ TEST_F(TestUpstreamSocketManager, FindStartTimeReturnsValueIfFound) {
   EXPECT_EQ(*findStartTime(123), MonotonicTime(std::chrono::milliseconds(1000)));
 }
 
+TEST_F(TestUpstreamSocketManager, SkipDetailedStatsSuppressesPerNodeGauges) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+
+  socket_manager_->addConnectionSocket("steady-node", "steady-cluster", createMockSocket(201),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  socket_manager_->addConnectionSocket("eph-node-1", "eph-node-1", createMockSocket(202),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+
+  auto has_gauge = [&](const std::string& substr) {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(substr) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  EXPECT_TRUE(has_gauge("steady-node"));
+  EXPECT_TRUE(has_gauge("steady-cluster"));
+  EXPECT_FALSE(has_gauge("eph-node-1"));
+
+  // Closing the ephemeral socket still creates no detailed gauges.
+  socket_manager_->markSocketDead(202);
+  EXPECT_FALSE(has_gauge("eph-node-1"));
+  socket_manager_->markSocketDead(201);
+}
+
+TEST_F(TestUpstreamSocketManager, HandoffPreservesSkipDetailedStats) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+
+  Event::PostCb posted_cb;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { posted_cb = std::move(cb); });
+
+  setNodeConnCount(socket_manager_.get(), "eph-handoff", 1);
+  socket_manager_->handoffSocketToWorker("eph-handoff", "eph-handoff", createMockSocket(301),
+                                         std::chrono::seconds(10), "", "", "",
+                                         /*skip_detailed_stats=*/true);
+  ASSERT_TRUE(posted_cb != nullptr);
+  posted_cb();
+
+  for (const auto& gauge : stats_store_.gauges()) {
+    EXPECT_EQ(gauge->name().find("eph-handoff"), std::string::npos) << gauge->name();
+  }
+  socket_manager_->markSocketDead(301);
+  for (const auto& gauge : stats_store_.gauges()) {
+    EXPECT_EQ(gauge->name().find("eph-handoff"), std::string::npos) << gauge->name();
+  }
+}
+
+TEST_F(TestUpstreamSocketManager, SkipDetailedStatsCountsOnlyNormalSocketsOfANode) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+  const auto node_gauge = [&]() {
+    return TestUtility::findGauge(stats_store_, "test_scope.test_prefix.nodes.mixed-node")->value();
+  };
+
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(401),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(402),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(403),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  EXPECT_EQ(node_gauge(), 1);
+
+  // An idle skip socket closing leaves the normal socket's count.
+  socket_manager_->markSocketDead(401);
+  EXPECT_EQ(node_gauge(), 1);
+
+  // A skip socket closing after a request took it also leaves it, here 402 is taken first.
+  ASSERT_NE(socket_manager_->getConnectionSocket("mixed-node"), nullptr);
+  ASSERT_NE(socket_manager_->getConnectionSocket("mixed-node"), nullptr);
+  socket_manager_->markSocketDead(403);
+  EXPECT_EQ(node_gauge(), 1);
+
+  socket_manager_->markSocketDead(402);
+  EXPECT_EQ(node_gauge(), 0);
+}
+
 } // namespace ReverseConnection.
 } // namespace Bootstrap.
 } // namespace Extensions.
