@@ -16,5 +16,6 @@
    ocsp_staple_requests, Counter, Total TLS connections where the client requested an OCSP staple
    ciphers.<cipher>, Counter, Total successful TLS connections that used cipher <cipher>
    curves.<curve>, Counter, Total successful TLS connections that used ECDHE curve <curve>
-   sigalgs.<sigalg>, Counter, Total successful TLS connections that used signature algorithm <sigalg>
+   sigalgs.<sigalg>, Counter, Total successful TLS connections in which the peer signed with signature algorithm <sigalg>
+   local_sigalgs.<sigalg>, Counter, Total successful TLS connections in which Envoy signed with signature algorithm <sigalg>; resumed sessions are not counted
    versions.<version>, Counter, Total successful TLS connections that used protocol version <version>

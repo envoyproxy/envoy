@@ -1106,6 +1106,10 @@ WEAK_STUB(uint64_t, envoy_dynamic_module_callback_lb_get_host_stat, 0,
           envoy_dynamic_module_type_lb_envoy_ptr, uint32_t, size_t,
           envoy_dynamic_module_type_host_stat)
 
+WEAK_STUB(uint64_t, envoy_dynamic_module_callback_lb_get_healthy_host_stat, 0,
+          envoy_dynamic_module_type_lb_envoy_ptr, uint32_t, size_t,
+          envoy_dynamic_module_type_host_stat)
+
 WEAK_STUB(envoy_dynamic_module_type_metrics_result,
           envoy_dynamic_module_callback_lb_config_define_counter,
           envoy_dynamic_module_type_metrics_result_Success,
@@ -3941,6 +3945,16 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_resource_monitor_config_scheduler_r
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete,
                envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr)
+
+// ---------------------- Socket Interface callbacks ------------------------
+// These are weak symbols that provide default stub implementations. The actual implementations
+// are provided in the socket interface abi_impl.cc when the socket interface extension is used.
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_socket_interface_io_ready,
+               envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr, uint32_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_socket_interface_io_ready_delete,
+               envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr)
 
 #undef WEAK_STUB
 #undef WEAK_STUB_VOID

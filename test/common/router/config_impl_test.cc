@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "envoy/common/hashable.h"
@@ -4581,6 +4582,88 @@ virtual_hosts:
   EXPECT_EQ(
       "www2",
       config.route(genHeaders("www.lyft.com", "/foo", "GET"), 43)->routeEntry()->clusterName());
+}
+
+// Prefix, exact path and path separated prefix routes compare the path before their other
+// matchers, so a route whose path misses never reads its runtime fraction, and a route whose path
+// matches still lets the fraction decide.
+TEST_F(RouteMatcherTest, PathMatchRunsBeforeOtherMatchers) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: "www2"
+    domains: ["www.lyft.com"]
+    routes:
+      - match:
+          prefix: "/prefix"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "prefix_key"
+        route:
+          cluster: "prefix"
+      - match:
+          path: "/exact"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "path_key"
+        route:
+          cluster: "path"
+      - match:
+          path_separated_prefix: "/separated"
+          runtime_fraction:
+            default_value:
+              numerator: 50
+              denominator: MILLION
+            runtime_key: "separated_key"
+        route:
+          cluster: "separated"
+      - match:
+          prefix: "/"
+        route:
+          cluster: "default"
+  )EOF";
+
+  Runtime::MockSnapshot snapshot;
+  ON_CALL(factory_context_.runtime_loader_, snapshot()).WillByDefault(ReturnRef(snapshot));
+
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, false,
+                        creation_status_);
+
+  const auto fraction = testing::Matcher<const envoy::type::v3::FractionalPercent&>(_);
+  const auto route_keys = testing::AnyOf("prefix_key", "path_key", "separated_key");
+
+  // No route's path matches, so no route reads its fraction.
+  EXPECT_CALL(snapshot, featureEnabled(route_keys, fraction, _)).Times(0);
+  for (const std::string path : {"/other", "/exactly", "/separatedness", "/pre"}) {
+    EXPECT_EQ(
+        "default",
+        config.route(genHeaders("www.lyft.com", path, "GET"), 41)->routeEntry()->clusterName())
+        << path;
+  }
+  testing::Mock::VerifyAndClearExpectations(&snapshot);
+
+  // Only the route whose path matches reads its fraction, once per request, and the fraction
+  // still picks between that route and the fallback.
+  const std::vector<std::tuple<std::string, std::string, std::string>> cases = {
+      {"/prefix/foo", "prefix_key", "prefix"},
+      {"/exact", "path_key", "path"},
+      {"/separated/foo", "separated_key", "separated"},
+  };
+  for (const auto& [path, key, cluster] : cases) {
+    EXPECT_CALL(snapshot, featureEnabled(route_keys, fraction, _)).Times(0);
+    EXPECT_CALL(snapshot, featureEnabled(key, fraction, 41)).WillOnce(Return(true));
+    EXPECT_EQ(
+        cluster,
+        config.route(genHeaders("www.lyft.com", path, "GET"), 41)->routeEntry()->clusterName());
+    EXPECT_CALL(snapshot, featureEnabled(key, fraction, 43)).WillOnce(Return(false));
+    EXPECT_EQ(
+        "default",
+        config.route(genHeaders("www.lyft.com", path, "GET"), 43)->routeEntry()->clusterName());
+    testing::Mock::VerifyAndClearExpectations(&snapshot);
+  }
 }
 
 TEST_F(RouteMatcherTest, ClusterNotFound) {
