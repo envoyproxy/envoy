@@ -1,6 +1,7 @@
 #include "envoy/common/logger.h"
 #include "envoy/config/core/v3/extension.pb.h"
 
+#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/quic/server_codec_impl.h"
 #include "source/common/tls/cert_validator/default_validator.h"
@@ -196,7 +197,7 @@ public:
     BaseClientIntegrationTest::TearDown();
   }
 
-  void basicTest();
+  void basicTest(std::string* received_body = nullptr);
   void trickleTest(bool final_chunk_has_data);
   void explicitFlowControlWithCancels(uint32_t body_size = 1000, bool terminate_engine = false);
 
@@ -241,7 +242,7 @@ INSTANTIATE_TEST_SUITE_P(
                      testing::Bool()),
     ClientIntegrationTest::testParamsToString);
 
-void ClientIntegrationTest::basicTest() {
+void ClientIntegrationTest::basicTest(std::string* received_body) {
   if (getCodecType() != Http::CodecType::HTTP1) {
     EXPECT_CALL(helper_handle_->mock_helper(), isCleartextPermitted(_)).Times(0);
     if (!getUseWorkerThread()) {
@@ -254,8 +255,14 @@ void ClientIntegrationTest::basicTest() {
                                    std::to_string(request_data.length()));
 
   EnvoyStreamCallbacks stream_callbacks = createDefaultStreamCallbacks();
-  stream_callbacks.on_data_ = [this](const Buffer::Instance&, uint64_t, bool, envoy_stream_intel) {
+  stream_callbacks.on_data_ = [this, received_body](const Buffer::Instance& buffer, uint64_t length,
+                                                    bool, envoy_stream_intel) {
     cc_.on_data_calls_++;
+    if (received_body != nullptr && length > 0) {
+      const size_t offset = received_body->size();
+      received_body->resize(offset + length);
+      buffer.copyOut(0, length, received_body->data() + offset);
+    }
   };
 
   stream_ = createNewStream(std::move(stream_callbacks));
@@ -695,6 +702,83 @@ TEST_P(ClientIntegrationTest, LargeResponse) {
   } else {
     ASSERT_GE(cc_.on_complete_received_byte_count_, 32000);
   }
+}
+
+TEST_P(ClientIntegrationTest, Http3LargeResponseWithRecvMmsg) {
+  if (getCodecType() != Http::CodecType::HTTP3) {
+    return;
+  }
+
+  class CountingRecvMmsgOsSysCalls : public Api::OsSysCallsImpl {
+  public:
+    Api::SysCallIntResult recvmmsg(os_fd_t sockfd, struct mmsghdr* msgvec, unsigned int vlen,
+                                   int flags, struct timespec* timeout) override {
+      recvmmsg_calls_.fetch_add(1, std::memory_order_relaxed);
+      return Api::OsSysCallsImpl::recvmmsg(sockfd, msgvec, vlen, flags, timeout);
+    }
+
+    std::atomic<int> recvmmsg_calls_{0};
+  };
+
+  CountingRecvMmsgOsSysCalls sys_calls;
+  const bool supports_mmsg = sys_calls.supportsMmsg();
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
+
+  builder_.setQuicClientPreferGro(false);
+  builder_.addRuntimeGuard("disallow_quic_client_udp_mmsg", false);
+
+  initialize();
+  std::string data(1024 * 64, 'a');
+  reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())->setResponseBody(data);
+  std::string received_body;
+  basicTest(&received_body);
+  EXPECT_EQ(received_body.size(), data.size());
+  EXPECT_EQ(received_body, data);
+  EXPECT_EQ(cc_.on_error_calls_, 0);
+  if (supports_mmsg) {
+    EXPECT_GT(sys_calls.recvmmsg_calls_.load(std::memory_order_relaxed), 0);
+  }
+  // Stop engine and fake upstream threads before `injector` goes out of scope.
+  TearDown();
+}
+
+TEST_P(ClientIntegrationTest, Http3LargeResponseWithGroRecvMmsg) {
+  if (getCodecType() != Http::CodecType::HTTP3) {
+    return;
+  }
+
+  class CountingRecvMmsgOsSysCalls : public Api::OsSysCallsImpl {
+  public:
+    Api::SysCallIntResult recvmmsg(os_fd_t sockfd, struct mmsghdr* msgvec, unsigned int vlen,
+                                   int flags, struct timespec* timeout) override {
+      recvmmsg_calls_.fetch_add(1, std::memory_order_relaxed);
+      return Api::OsSysCallsImpl::recvmmsg(sockfd, msgvec, vlen, flags, timeout);
+    }
+
+    std::atomic<int> recvmmsg_calls_{0};
+  };
+
+  CountingRecvMmsgOsSysCalls sys_calls;
+  const bool supports_gro = sys_calls.supportsUdpGro();
+  const bool supports_mmsg = sys_calls.supportsMmsg();
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> injector(&sys_calls);
+
+  builder_.addRuntimeGuard("disallow_quic_client_udp_mmsg", false);
+  builder_.addRuntimeGuard("udp_gro_with_recvmmsg", true);
+
+  initialize();
+  std::string data(1024 * 64, 'a');
+  reinterpret_cast<AutonomousUpstream*>(fake_upstreams_.front().get())->setResponseBody(data);
+  std::string received_body;
+  basicTest(&received_body);
+  EXPECT_EQ(received_body.size(), data.size());
+  EXPECT_EQ(received_body, data);
+  EXPECT_EQ(cc_.on_error_calls_, 0);
+  if (supports_gro && supports_mmsg) {
+    EXPECT_GT(sys_calls.recvmmsg_calls_.load(std::memory_order_relaxed), 0);
+  }
+  // Stop engine and fake upstream threads before `injector` goes out of scope.
+  TearDown();
 }
 
 void ClientIntegrationTest::trickleTest(bool final_chunk_has_data) {

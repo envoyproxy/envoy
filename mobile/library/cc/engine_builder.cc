@@ -248,6 +248,11 @@ EngineBuilder& EngineBuilder::enableScone(bool enable) {
   return *this;
 }
 
+EngineBuilder& EngineBuilder::setQuicClientPreferGro(bool prefer_gro) {
+  quic_client_prefer_gro_ = prefer_gro;
+  return *this;
+}
+
 EngineBuilder& EngineBuilder::addQuicConnectionOption(std::string option) {
   quic_connection_options_.push_back(std::move(option));
   return *this;
@@ -933,6 +938,11 @@ std::unique_ptr<envoy::config::bootstrap::v3::Bootstrap> EngineBuilder::generate
 
     if (scone_enabled_) {
       quic_protocol_options->mutable_enable_scone()->set_value(true);
+    }
+
+    if (quic_client_prefer_gro_.has_value()) {
+      quic_protocol_options->mutable_client_udp_socket_config()->mutable_prefer_gro()->set_value(
+          *quic_client_prefer_gro_);
     }
 
     if (use_quic_platform_packet_writer_ || enable_quic_connection_migration_) {

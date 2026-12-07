@@ -46,6 +46,10 @@ createPersistentQuicInfoForCluster(Event::Dispatcher& dispatcher,
   }
   quic_info->max_packet_length_ =
       PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_config, max_packet_length, 0);
+  const Network::ResolvedUdpSocketConfig udp_socket_config(quic_config.client_udp_socket_config(),
+                                                           /*prefer_gro_default=*/true);
+  quic_info->prefer_gro_ = udp_socket_config.prefer_gro_;
+  quic_info->max_rx_datagram_size_ = udp_socket_config.max_rx_datagram_size_;
 
   uint32_t num_timeouts_to_trigger_port_migration =
       PROTOBUF_GET_WRAPPED_OR_DEFAULT(quic_config, num_timeouts_to_trigger_port_migration, 0);
@@ -115,8 +119,8 @@ std::unique_ptr<Network::ClientConnection> createQuicNetworkConnection(
     // itself.
   }
   QuicClientPacketWriterFactory::CreationResult creation_result =
-      info_impl->writer_factory_->createSocketAndQuicPacketWriter(server_addr, current_network,
-                                                                  local_addr, options);
+      info_impl->writer_factory_->createSocketAndQuicPacketWriter(
+          server_addr, current_network, local_addr, options, info_impl->prefer_gro_);
   auto* wrapper = new quic::QuicForceBlockablePacketWriter();
   // Owns the inner writer.
   wrapper->set_writer(creation_result.writer_.release());
@@ -124,7 +128,7 @@ std::unique_ptr<Network::ClientConnection> createQuicNetworkConnection(
       quic::QuicUtils::CreateRandomConnectionId(), info_impl->conn_helper_,
       info_impl->alarm_factory_, wrapper,
       /*owns_writer=*/true, quic_versions, dispatcher, std::move(creation_result.socket_),
-      generator);
+      generator, info_impl->prefer_gro_, info_impl->max_rx_datagram_size_);
   // Override the max packet length of the QUIC connection if the option value is not 0.
   if (info_impl->max_packet_length_ > 0) {
     connection->SetMaxPacketLength(info_impl->max_packet_length_);

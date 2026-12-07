@@ -251,7 +251,8 @@ Network::ConnectionSocketPtr createConnectionSocket(
     const Network::Address::InstanceConstSharedPtr& peer_addr,
     Network::Address::InstanceConstSharedPtr& local_addr,
     const Network::ConnectionSocket::OptionsSharedPtr& options, quic::QuicNetworkHandle network,
-    std::function<void(Network::ConnectionSocket&, quic::QuicNetworkHandle)> custom_bind_func) {
+    std::function<void(Network::ConnectionSocket&, quic::QuicNetworkHandle)> custom_bind_func,
+    bool prefer_gro) {
   ASSERT(peer_addr != nullptr);
   const auto netns = local_addr ? local_addr->networkNamespace() : std::nullopt;
   // NOTE: If changing the default cache size from 4 entries, make sure to profile it using
@@ -280,7 +281,7 @@ Network::ConnectionSocketPtr createConnectionSocket(
     connection_socket->addOptions(Network::SocketOptionFactory::buildRxQueueOverFlowOptions());
   }
   connection_socket->addOptions(Network::SocketOptionFactory::buildIpRecvTosOptions());
-  if (Api::OsSysCallsSingleton::get().supportsUdpGro()) {
+  if (prefer_gro && Api::OsSysCallsSingleton::get().supportsUdpGro()) {
     connection_socket->addOptions(Network::SocketOptionFactory::buildUdpGroOptions());
   }
   if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.udp_set_do_not_fragment")) {

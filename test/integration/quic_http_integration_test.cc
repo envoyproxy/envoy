@@ -2584,5 +2584,119 @@ TEST_P(QuicUpstreamAutoHostSniIntegrationTest, UsesConfiguredSniWithRuntimeGuard
   expectUpstreamSni("foo.lyft.com");
 }
 
+// Verifies that QUIC client connections (both downstream client and Envoy's upstream HTTP/3
+// client) leave `UDP_GRO` unset and use `recvmmsg()` end-to-end when
+// `QuicProtocolOptions.client_udp_socket_config.prefer_gro` is set to false and `recvmmsg()` is
+// allowed.
+TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWhenPreferGroDisabled) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.disallow_quic_client_udp_mmsg",
+                                    "false");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    ConfigHelper::HttpProtocolOptions protocol_options;
+    protocol_options.mutable_explicit_http_config()
+        ->mutable_http3_protocol_options()
+        ->mutable_quic_protocol_options()
+        ->mutable_client_udp_socket_config()
+        ->mutable_prefer_gro()
+        ->set_value(false);
+    ConfigHelper::setProtocolOptions(*bootstrap.mutable_static_resources()->mutable_clusters(0),
+                                     protocol_options);
+  });
+  initialize();
+  dynamic_cast<Quic::PersistentQuicInfoImpl&>(*quic_connection_persistent_info_).prefer_gro_ =
+      false;
+
+  const bool supports_mmsg = Api::OsSysCallsSingleton::get().supportsMmsg();
+  const bool supports_gro = Api::OsSysCallsSingleton::get().supportsUdpGro();
+  constexpr size_t kResponseSize = 64 * 1024;
+  auto run_request = [&]() {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    if (supports_gro) {
+      int sock_opt = -1;
+      socklen_t sock_len = sizeof(int);
+      EXPECT_EQ(0, quic_connection_->connectionSocket()
+                       ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                       .return_value_);
+      EXPECT_EQ(0, sock_opt);
+    }
+
+    auto response = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                  default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response->body().size());
+    EXPECT_EQ(std::string(kResponseSize, 'a'), response->body());
+
+    // Send a second request on the same connection to ensure steady-state reads continue working.
+    auto response2 = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                   default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response2->complete());
+    EXPECT_EQ("200", response2->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response2->body().size());
+    EXPECT_EQ(std::string(kResponseSize, 'a'), response2->body());
+
+    response.reset();
+    response2.reset();
+    codec_client_->close();
+  };
+
+  if (supports_mmsg) {
+    EXPECT_LOG_CONTAINS("trace", "starting recvmmsg with packets", run_request());
+  } else {
+    run_request();
+  }
+}
+
+// Verifies that QUIC client connections use `recvmmsg()` combined with `UDP_GRO` end-to-end when
+// `prefer_gro` is true (default), `recvmmsg()` is allowed, and
+// `envoy.reloadable_features.udp_gro_with_recvmmsg` is enabled.
+TEST_P(QuicHttpIntegrationTest, ClientUsesRecvMmsgWithGroWhenGuardEnabled) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.disallow_quic_client_udp_mmsg",
+                                    "false");
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.udp_gro_with_recvmmsg", "true");
+  initialize();
+
+  const bool supports_mmsg = Api::OsSysCallsSingleton::get().supportsMmsg();
+  const bool supports_gro = Api::OsSysCallsSingleton::get().supportsUdpGro();
+  constexpr size_t kResponseSize = 64 * 1024;
+  auto run_request = [&]() {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    if (supports_gro) {
+      int sock_opt = -1;
+      socklen_t sock_len = sizeof(int);
+      EXPECT_EQ(0, quic_connection_->connectionSocket()
+                       ->getSocketOption(SOL_UDP, UDP_GRO, &sock_opt, &sock_len)
+                       .return_value_);
+      EXPECT_EQ(1, sock_opt);
+    }
+
+    auto response = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                  default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response->body().size());
+    EXPECT_EQ(std::string(kResponseSize, 'a'), response->body());
+
+    auto response2 = sendRequestAndWaitForResponse(default_request_headers_, 0,
+                                                   default_response_headers_, kResponseSize);
+    EXPECT_TRUE(response2->complete());
+    EXPECT_EQ("200", response2->headers().getStatusValue());
+    EXPECT_EQ(kResponseSize, response2->body().size());
+    EXPECT_EQ(std::string(kResponseSize, 'a'), response2->body());
+
+    response.reset();
+    response2.reset();
+    codec_client_->close();
+  };
+
+  if (supports_gro && supports_mmsg) {
+    EXPECT_LOG_CONTAINS("trace", "starting gro recvmmsg with packets", run_request());
+  } else {
+    run_request();
+  }
+}
+
 } // namespace Quic
 } // namespace Envoy

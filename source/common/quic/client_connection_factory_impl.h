@@ -38,6 +38,8 @@ struct PersistentQuicInfoImpl : public Http::PersistentQuicInfo {
   // TODO(danzh): Add a config knob to configure connection migration.
   quic::QuicConnectionMigrationConfig migration_config_;
   QuicClientPacketWriterFactoryPtr writer_factory_;
+  bool prefer_gro_{true};
+  uint64_t max_rx_datagram_size_{Network::DEFAULT_UDP_MAX_DATAGRAM_SIZE};
 };
 
 std::unique_ptr<PersistentQuicInfoImpl>
