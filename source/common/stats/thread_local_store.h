@@ -3,7 +3,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <list>
 #include <memory>
 #include <string>
@@ -23,6 +22,7 @@
 #include "source/common/stats/tag_utility.h"
 #include "source/common/stats/utility.h"
 
+#include "absl/container/chunked_queue.h"
 #include "absl/container/flat_hash_map.h"
 #include "circllhist.h"
 
@@ -670,7 +670,7 @@ private:
       std::make_shared<std::atomic<bool>>(false)};
   std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
   // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
-  std::deque<ParentHistogramImpl*> main_thread_histograms_to_delete_;
+  absl::chunked_queue<ParentHistogramImpl*> main_thread_histograms_to_delete_;
   Event::SchedulableCallbackPtr next_hist_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because the

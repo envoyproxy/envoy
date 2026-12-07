@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <deque>
 #include <memory>
 #include <vector>
 
@@ -14,6 +13,7 @@
 #include "source/common/common/thread_synchronizer.h"
 #include "source/common/stats/metric_impl.h"
 
+#include "absl/container/chunked_queue.h"
 #include "absl/container/flat_hash_set.h"
 
 namespace Envoy {
@@ -198,7 +198,7 @@ private:
 
   // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
   // starving the main-thread event loop during large stat teardowns.
-  std::deque<Metric*> main_thread_delete_queue_;
+  absl::chunked_queue<Metric*> main_thread_delete_queue_;
   Event::SchedulableCallbackPtr next_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because

@@ -27,6 +27,7 @@ envoy_cc_library(
         "//source/common/common:thread_lib",
         "//source/common/common:thread_synchronizer_lib",
         "//source/common/common:utility_lib",
+        "@abseil-cpp//absl/container:chunked_queue",
     ],
 )
 
@@ -278,6 +279,7 @@ envoy_cc_library(
         ":tag_utility_lib",
         "//envoy/stats:stats_matcher_interface",
         "//envoy/thread_local:thread_local_interface",
+        "@abseil-cpp//absl/container:chunked_queue",
     ],
 )
 

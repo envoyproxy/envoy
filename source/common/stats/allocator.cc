@@ -614,7 +614,7 @@ void Allocator::shutdownThreading() {
   for (Metric* metric : stats_to_delete) {
     delete metric;
   }
-  std::deque<Metric*> remaining_stats;
+  absl::chunked_queue<Metric*> remaining_stats;
   remaining_stats.swap(main_thread_delete_queue_);
   for (Metric* metric : remaining_stats) {
     delete metric;
@@ -649,8 +649,8 @@ void Allocator::drainStatsToDelete() {
     }
     batch.swap(stats_to_delete_);
   }
-  if (!batch.empty()) {
-    main_thread_delete_queue_.insert(main_thread_delete_queue_.end(), batch.begin(), batch.end());
+  for (Metric* metric : batch) {
+    main_thread_delete_queue_.push_back(metric);
   }
   const size_t num_to_delete = std::min(main_thread_delete_queue_.size(), MaxDeletesPerChunk);
   for (size_t i = 0; i < num_to_delete; ++i) {
