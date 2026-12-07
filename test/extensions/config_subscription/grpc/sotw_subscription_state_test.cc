@@ -478,6 +478,41 @@ TEST_F(SotwSubscriptionStateTest, TypeUrlMismatch) {
   state_->handleResponse(response);
 }
 
+TEST_F(SotwSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatches) {
+  envoy::service::discovery::v3::DiscoveryResponse response;
+  response.set_version_info("version1");
+  response.set_nonce("nonce1");
+  response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_TRUE(response.add_resources()->PackFrom(resource("name1")));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .WillOnce(Throw(WatchUpdateException("name1: bad, name2: worse")));
+  // The WatchMap has already notified the failing watches.
+  EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _)).Times(0);
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  UpdateAck ack = state_->handleResponse(response);
+  EXPECT_EQ("nonce1", ack.nonce_);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("name1: bad, name2: worse", ack.error_detail_.message());
+  // The NACKed version must not become the last good version.
+  EXPECT_EQ("", getNextDiscoveryRequestAckless()->version_info());
+}
+
+TEST_F(SotwSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
+  envoy::service::discovery::v3::DiscoveryResponse response;
+  response.set_version_info("version1");
+  response.set_nonce("nonce1");
+  response.set_type_url(Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+  EXPECT_TRUE(response.add_resources()->PackFrom(resource("name1")));
+  EXPECT_CALL(callbacks_, onConfigUpdate(An<const std::vector<DecodedResourcePtr>&>(), _))
+      .WillOnce(Throw(EnvoyException("validator failed")));
+  EXPECT_CALL(callbacks_,
+              onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected, _));
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  UpdateAck ack = state_->handleResponse(response);
+  EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Internal, ack.error_detail_.code());
+  EXPECT_EQ("validator failed", ack.error_detail_.message());
+}
+
 } // namespace
 } // namespace Config
 } // namespace Envoy
