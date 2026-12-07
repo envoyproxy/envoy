@@ -36,6 +36,11 @@ if awk 'NF {exit 1}' "$workdir/expected"; then
     exit 1
 fi
 
+# Before the actual test, sanity-check that a non-callback symbol exists and is marked hidden.
+"$READELF" -sCW "$ABI_EXPORTS_TEST_BIN" \
+    | awk '/DynamicModuleHttpFilter::decodeHeaders/ && $7 != "UND"' | grep -q ' HIDDEN '
+
+# Now the real thing: collect the list of visible dynamic symbols.
 "$READELF" --dyn-syms -W "$ABI_EXPORTS_TEST_BIN" \
     | awk '$4 == "FUNC" && $7 != "UND" {print $8}' | sort -u > "$workdir/exported"
 
