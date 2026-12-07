@@ -23,9 +23,10 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // Configuration for the downstream reverse connection socket interface.
 // This interface initiates reverse connections to upstream Envoys and provides
 // them as socket connections for downstream requests.
-// [#next-free-field: 7]
+// [#next-free-field: 8]
 message DownstreamReverseConnectionSocketInterface {
   // HTTP handshake settings for initiator envoy initiated reverse tunnels.
+  // [#extension: envoy.reverse_tunnel.initiator_handshake.http1]
   // [#next-free-field: 6]
   message HttpHandshakeConfig {
     // Request path used when issuing the HTTP reverse-connection handshake. Defaults to
@@ -43,7 +44,8 @@ message DownstreamReverseConnectionSocketInterface {
 
     // Formatter extensions usable in ``additional_headers`` substitution. See the formatter
     // extensions documentation for details. When set, ``additional_headers`` values are evaluated
-    // as substitution format strings; when empty, the values are sent literally.
+    // as substitution format strings; when empty, the values are sent literally. Rejected when
+    // this message is the ``typed_config`` of ``custom_handshake``.
     // [#extension-category: envoy.formatter]
     repeated config.core.v3.TypedExtensionConfig formatters = 4;
 
@@ -67,6 +69,13 @@ message DownstreamReverseConnectionSocketInterface {
   // Optional HTTP handshake configuration. When unset, the initiator envoy uses the defaults
   // provided by ``HttpHandshakeConfig``.
   HttpHandshakeConfig http_handshake = 3;
+
+  // Handshake provided by an extension registered under the
+  // ``envoy.reverse_tunnel.initiator_handshake`` category. The extension receives ``typed_config``
+  // and supplies the handshake implementation, including the deadline for receiving the
+  // handshake response. Setting this field together with ``http_handshake`` is rejected.
+  // [#extension-category: envoy.reverse_tunnel.initiator_handshake]
+  config.core.v3.TypedExtensionConfig custom_handshake = 7;
 
   // Access log configuration for reverse tunnel initiator lifecycle events.
   // Logs are emitted on handshake success, handshake failure, connection draining, and

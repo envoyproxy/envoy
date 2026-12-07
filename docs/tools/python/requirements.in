@@ -1,19 +1,24 @@
 # Docs-specific dependencies
-envoy.docs.sphinx_runner>=0.3.2
-sphinx>=8.1.3,<9
+sphinx>=9.1.1,<10
 sphinxcontrib-applehelp>=1.0.8
 sphinxcontrib-devhelp>=1.0.6
 sphinxcontrib.googleanalytics
 sphinxcontrib-htmlhelp>=2.0.5
+sphinxcontrib-httpdomain>=2.0.0
+sphinxcontrib-jquery>=4.1
 sphinxcontrib-qthelp>=1.0.7
 sphinxcontrib-serializinghtml>=1.1.10
+sphinx-copybutton>=0.5.2
+sphinxext-rediraffe>=0.3.0
 sphinx-rtd-theme>=3.0.2
+sphinx-tabs>=3.5.0
 
 # Shared dependencies (also in main workspace)
 aio.run.runner
 envoy.base.utils>=0.6.12
 envoy.code.check>=0.6.10
-frozendict>=2.3.7
+frozendict>=2.5.1
 jinja2
 packaging
+protobuf>=7.37.0rc3
 pyyaml

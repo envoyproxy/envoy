@@ -41,7 +41,7 @@ void sendLocalReplyTestHelper(const bool& is_reset, StreamDecoderFilterCallbacks
   };
 
   Utility::sendLocalReply(
-      is_reset,
+      [&is_reset]() { return is_reset; },
       Utility::EncodeFunctions{nullptr, nullptr,
                                [&](ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
                                  callbacks.encodeHeaders(std::move(headers), end_stream, details);
@@ -1214,7 +1214,7 @@ TEST(HttpUtility, SendLocalGrpcReplyGrpcStatusPreserved) {
         EXPECT_EQ(headers.getGrpcMessageValue(), "large");
       });
   Utility::sendLocalReply(
-      is_reset, encode_functions,
+      [&is_reset]() { return is_reset; }, encode_functions,
       Utility::LocalReplyData{true, Http::Code::PayloadTooLarge, "large",
                               Grpc::Status::WellKnownGrpcStatus::InvalidArgument, false});
 }

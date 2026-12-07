@@ -609,11 +609,12 @@ bool ThreadLocalStoreImpl::checkAndRememberRejection(StatName name,
 
 template <class StatType>
 StatType& ThreadLocalStoreImpl::ScopeImpl::safeMakeStat(
-    StatName full_stat_name, StatName name_no_tags, std::optional<StatNameTagSpan> stat_name_tags,
+    const TagUtility::TagStatNameJoiner& joiner,
     StatNameHashMap<RefcountPtr<StatType>>& central_cache_map,
     StatsMatcher::FastResult fast_reject_result, StatNameStorageSet& central_rejected_stats,
     MakeStatFn<StatType> make_stat, StatRefMap<StatType>* tls_cache,
     StatNameHashSet* tls_rejected_stats, StatType& null_stat) {
+  const StatName full_stat_name = joiner.nameWithTags();
 
   if (tls_rejected_stats != nullptr &&
       tls_rejected_stats->find(full_stat_name) != tls_rejected_stats->end()) {
@@ -641,6 +642,7 @@ StatType& ThreadLocalStoreImpl::ScopeImpl::safeMakeStat(
     return null_stat;
   } else {
     // Stat creation here. Check limits.
+    const std::optional<StatNameTagSpan> stat_name_tags = joiner.effectiveTags();
     RefcountPtr<StatType> stat;
     if constexpr (std::is_same_v<StatType, Counter>) {
       if (limits_.max_counters.has_value() &&
@@ -672,7 +674,7 @@ StatType& ThreadLocalStoreImpl::ScopeImpl::safeMakeStat(
     }
     // The allocator keeps the tags a stat was created with, so extract only for a name it lacks.
     if (stat == nullptr) {
-      StatNameTagHelper tag_helper(parent_, name_no_tags, stat_name_tags);
+      StatNameTagHelper tag_helper(parent_, joiner.tagExtractedName(), stat_name_tags);
       stat = make_stat(parent_.alloc_, full_stat_name, tag_helper.tagExtractedName(),
                        tag_helper.statNameTags());
     }
@@ -765,8 +767,7 @@ Counter& ThreadLocalStoreImpl::ScopeImpl::getOrCreateCounterBase(
 
   const CentralCacheEntrySharedPtr& central_cache = centralCacheNoThreadAnalysis();
   return safeMakeStat<Counter>(
-      final_stat_name, joiner.tagExtractedName(), joiner.effectiveTags(), central_cache->counters_,
-      fast_reject_result, central_cache->rejected_stats_,
+      joiner, central_cache->counters_, fast_reject_result, central_cache->rejected_stats_,
       [](Allocator& allocator, StatName name, StatName tag_extracted_name, StatNameTagSpan tags)
           -> CounterSharedPtr { return allocator.makeCounter(name, tag_extracted_name, tags); },
       tls_cache, tls_rejected_stats, parent_.null_counter_);
@@ -783,7 +784,7 @@ void ThreadLocalStoreImpl::deliverHistogramToSinks(const Histogram& histogram, u
   }
 
   for (Sink& sink : timer_sinks_) {
-    sink.onHistogramComplete(histogram, value);
+    sink.onHistogramComplete(histogram, value, fixedTags());
   }
 }
 
@@ -863,8 +864,7 @@ ThreadLocalStoreImpl::ScopeImpl::getOrCreateGaugeBase(const TagUtility::TagStatN
 
   const CentralCacheEntrySharedPtr& central_cache = centralCacheNoThreadAnalysis();
   Gauge& gauge = safeMakeStat<Gauge>(
-      final_stat_name, joiner.tagExtractedName(), joiner.effectiveTags(), central_cache->gauges_,
-      fast_reject_result, central_cache->rejected_stats_,
+      joiner, central_cache->gauges_, fast_reject_result, central_cache->rejected_stats_,
       [import_mode](Allocator& allocator, StatName name, StatName tag_extracted_name,
                     StatNameTagSpan tags) -> GaugeSharedPtr {
         return allocator.makeGauge(name, tag_extracted_name, tags, import_mode);
@@ -940,33 +940,43 @@ Histogram& ThreadLocalStoreImpl::ScopeImpl::getOrCreateHistogramBase(
                                                effectiveMatcher())) {
     return parent_.null_histogram_;
   } else {
-    StatNameTagHelper tag_helper(parent_, joiner.tagExtractedName(), joiner.effectiveTags());
-
-    ConstSupportedBuckets* buckets = nullptr;
-    const auto string_stat_name = symbolTable().toString(final_stat_name);
-    buckets = &parent_.histogram_settings_->buckets(string_stat_name);
-    const auto bins = parent_.histogram_settings_->bins(string_stat_name);
-
     RefcountPtr<ParentHistogramImpl> stat;
-    {
+    if (!joiner.effectiveTags().has_value()) {
       Thread::LockGuard lock(parent_.hist_mutex_);
       auto iter = parent_.histogram_set_.find(final_stat_name);
       if (iter != parent_.histogram_set_.end()) {
         stat = RefcountPtr<ParentHistogramImpl>(*iter);
-      } else {
-        if (limits_.max_histograms.has_value() &&
-            central_cache->histograms_.size() >= limits_.max_histograms.value()) {
-          parent_.histograms_overflow_->inc();
-          return parent_.null_histogram_;
-        }
-        stat = new ParentHistogramImpl(final_stat_name, unit, parent_,
-                                       tag_helper.tagExtractedName(), tag_helper.statNameTags(),
-                                       *buckets, bins, parent_.next_histogram_id_++);
-        if (!parent_.shutting_down_) {
-          parent_.histogram_set_.insert(stat.get());
-          if (parent_.sink_predicates_.has_value() &&
-              parent_.sink_predicates_->includeHistogram(*stat)) {
-            parent_.sinked_histograms_.insert(stat.get());
+      }
+    }
+    if (stat == nullptr) {
+      StatNameTagHelper tag_helper(parent_, joiner.tagExtractedName(), joiner.effectiveTags());
+
+      ConstSupportedBuckets* buckets = nullptr;
+      const auto string_stat_name = symbolTable().toString(final_stat_name);
+      buckets = &parent_.histogram_settings_->buckets(string_stat_name);
+      const auto bins = parent_.histogram_settings_->bins(string_stat_name);
+
+      {
+        Thread::LockGuard lock(parent_.hist_mutex_);
+        // Supplied tags bypass the earlier probe, so check the registry here too.
+        auto iter = parent_.histogram_set_.find(final_stat_name);
+        if (iter != parent_.histogram_set_.end()) {
+          stat = RefcountPtr<ParentHistogramImpl>(*iter);
+        } else {
+          if (limits_.max_histograms.has_value() &&
+              central_cache->histograms_.size() >= limits_.max_histograms.value()) {
+            parent_.histograms_overflow_->inc();
+            return parent_.null_histogram_;
+          }
+          stat = new ParentHistogramImpl(final_stat_name, unit, parent_,
+                                         tag_helper.tagExtractedName(), tag_helper.statNameTags(),
+                                         *buckets, bins, parent_.next_histogram_id_++);
+          if (!parent_.shutting_down_) {
+            parent_.histogram_set_.insert(stat.get());
+            if (parent_.sink_predicates_.has_value() &&
+                parent_.sink_predicates_->includeHistogram(*stat)) {
+              parent_.sinked_histograms_.insert(stat.get());
+            }
           }
         }
       }
@@ -1031,8 +1041,7 @@ TextReadout& ThreadLocalStoreImpl::ScopeImpl::getOrCreateTextReadoutBase(
 
   const CentralCacheEntrySharedPtr& central_cache = centralCacheNoThreadAnalysis();
   return safeMakeStat<TextReadout>(
-      final_stat_name, joiner.tagExtractedName(), joiner.effectiveTags(),
-      central_cache->text_readouts_, fast_reject_result, central_cache->rejected_stats_,
+      joiner, central_cache->text_readouts_, fast_reject_result, central_cache->rejected_stats_,
       [](Allocator& allocator, StatName name, StatName tag_extracted_name,
          StatNameTagSpan tags) -> TextReadoutSharedPtr {
         return allocator.makeTextReadout(name, tag_extracted_name, tags);
@@ -1086,11 +1095,15 @@ Histogram& ThreadLocalStoreImpl::tlsHistogram(ParentHistogramImpl& parent, uint6
     }
   }
 
-  StatNameTagHelper tag_helper(*this, parent.statName(), std::nullopt);
+  StatNameTagVec tags;
+  parent.iterateTagStatNames([&tags](StatName name, StatName value) {
+    tags.emplace_back(name, value);
+    return true;
+  });
 
   TlsHistogramSharedPtr hist_tls_ptr(
-      new ThreadLocalHistogramImpl(parent.statName(), parent.unit(), tag_helper.tagExtractedName(),
-                                   tag_helper.statNameTags(), symbolTable(), parent.bins()));
+      new ThreadLocalHistogramImpl(parent.statName(), parent.unit(), parent.tagExtractedStatName(),
+                                   tags, symbolTable(), parent.bins()));
 
   parent.addTlsHistogram(hist_tls_ptr);
 
