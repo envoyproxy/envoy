@@ -644,9 +644,8 @@ TEST_P(MultiplexedUpstreamIntegrationTest, NoInitialStreams) {
       });
   initialize();
 
-  // This test flakes, rarely and so far only in CI: the client gets a 504, or no response, after
-  // the upstream has answered. If it fails, print the upstream cluster's stats, which say how many
-  // connections (and 0-RTT connections) were opened, and how the tries ended.
+  // If this test fails, print the upstream cluster's stats, which say how many connections (and
+  // 0-RTT connections) were opened, and how the tries ended.
   Cleanup print_stats_on_failure([this]() {
     if (!HasFailure() || test_server_ == nullptr) {
       return;
@@ -666,17 +665,26 @@ TEST_P(MultiplexedUpstreamIntegrationTest, NoInitialStreams) {
     }
   });
 
-  // Create the client connection and send a request.
+  // Create the client connection and send a request. With HTTP/2 the first try can go out before
+  // the upstream's SETTINGS arrive and be refused, and a retry can go to a second connection that
+  // the test never accepts, so HTTP/2 requests get a per-try timeout. That timer starts when a try
+  // gets a stream, so it has to outlast the test answering the stream below, which can take over
+  // 100ms in sanitizer builds: if it fires first, the try is reset before the answer arrives and
+  // every retry goes to a stream nothing answers. HTTP/3 learns the stream limit in the handshake,
+  // so its request waits in the pool and needs no per-try timeout.
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/test/long/url"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "sni.lyft.com"},
+                                                 {"x-forwarded-for", "10.0.0.1"},
+                                                 {"x-envoy-retry-on", "5xx"},
+                                                 {"x-envoy-max-retries", "100"}};
+  if (upstreamProtocol() == Http::CodecType::HTTP2) {
+    request_headers.addCopy("x-envoy-upstream-rq-per-try-timeout-ms",
+                            absl::StrCat(2000 * TIMEOUT_FACTOR));
+  }
   codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
-  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(
-      Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                     {":path", "/test/long/url"},
-                                     {":scheme", "http"},
-                                     {":authority", "sni.lyft.com"},
-                                     {"x-forwarded-for", "10.0.0.1"},
-                                     {"x-envoy-retry-on", "5xx"},
-                                     {"x-envoy-upstream-rq-per-try-timeout-ms", "100"},
-                                     {"x-envoy-max-retries", "100"}});
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
 
   // There should now be an upstream connection, but no upstream stream.
   ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));

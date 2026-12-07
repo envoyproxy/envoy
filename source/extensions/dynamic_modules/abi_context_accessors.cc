@@ -944,11 +944,9 @@ bool ContextAccessor::getFilterStateBytes(const StreamInfo::StreamInfo& stream_i
   return true;
 }
 
-StreamInfo::FilterState::Object::FieldType
-ContextAccessor::getFilterStateField(const StreamInfo::StreamInfo& stream_info,
-                                     envoy_dynamic_module_type_filter_state_source source,
-                                     envoy_dynamic_module_type_module_buffer key,
-                                     envoy_dynamic_module_type_module_buffer field) {
+StreamInfo::FilterState::Object::FieldType ContextAccessor::getFilterStateField(
+    const StreamInfo::StreamInfo& stream_info, envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field) {
   const StreamInfo::FilterState* filter_state = nullptr;
   switch (source) {
   case envoy_dynamic_module_type_filter_state_source_Stream:
