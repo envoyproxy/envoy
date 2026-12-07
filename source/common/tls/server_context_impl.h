@@ -76,13 +76,6 @@ public:
                            HMAC_CTX* hmac_ctx, int encrypt);
   bool hasSessionTicketKeys() const { return !session_ticket_keys_.empty(); }
 
-  /**
-   * Applies this context's key-exchange groups and compliance policy to a QUIC connection, whose
-   * SSL is created from the QUIC stack's own SSL_CTX. On failure the connection's handshake fails.
-   * @param ssl the connection to configure
-   */
-  absl::Status applyQuicTlsParams(SSL* ssl) const;
-
   // The session context id that scopes session resumption to this configuration, or empty when it
   // is not computed, for example when certificates are supplied dynamically by a selector.
   absl::Span<const uint8_t> sessionContextId() const {
@@ -108,8 +101,6 @@ private:
 
   Ssl::TlsCertificateSelectorPtr tls_certificate_selector_;
   const std::vector<Envoy::Ssl::ServerContextConfig::SessionTicketKey> session_ticket_keys_;
-  // The context-level key-exchange groups and compliance policy, applied per connection by QUIC.
-  const Ssl::TlsParams quic_tls_params_;
   std::optional<SessionContextID> session_context_id_;
 
 protected:

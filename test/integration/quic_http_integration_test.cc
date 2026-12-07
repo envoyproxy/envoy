@@ -1426,12 +1426,21 @@ TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesAppliedByEnvoyHandshaker) {
 
 // With ecdh_curves unset, the listener uses Envoy's default groups, which leave out P-384.
 TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesRejectP384OnlyClient) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.p384_default_ecdh_curves", "false");
   initialize();
   transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
   codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
   EXPECT_TRUE(codec_client_->disconnected());
   EXPECT_EQ(quic::QUIC_HANDSHAKE_FAILED,
             static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
+}
+
+TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesAcceptP384OnlyClient) {
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  initialize();
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
 }
 
 TEST_P(QuicHttpIntegrationTest, EcdhCurvesPerFilterChain) {

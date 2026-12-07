@@ -9,6 +9,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/server_context_config_impl.h"
 #include "source/common/tls/server_context_impl.h"
+#include "source/common/tls/utility.h"
 
 namespace Envoy {
 namespace Quic {
@@ -164,8 +165,9 @@ QuicServerTransportSocketFactory::QuicServerTransportSocketFactory(
     Ssl::ServerContextConfigPtr config, Envoy::Ssl::ContextManager& manager,
     absl::Status& creation_status)
     : QuicTransportSocketFactoryBase(scope, "server"), manager_(manager), stats_scope_(scope),
-      config_(std::move(config)), enable_early_data_(enable_early_data),
-      enable_resumption_(enable_resumption) {
+      config_(std::move(config)), tls_params_{.ecdh_curves = config_->ecdhCurves(),
+                                              .compliance_policy = config_->compliancePolicy()},
+      enable_early_data_(enable_early_data), enable_resumption_(enable_resumption) {
   auto ctx_or_error = createSslServerContext();
   SET_AND_RETURN_IF_NOT_OK(ctx_or_error.status(), creation_status);
   ssl_ctx_ = *ctx_or_error;
@@ -173,6 +175,12 @@ QuicServerTransportSocketFactory::QuicServerTransportSocketFactory(
 
 QuicServerTransportSocketFactory::~QuicServerTransportSocketFactory() {
   manager_.removeContext(ssl_ctx_);
+}
+
+absl::Status QuicServerTransportSocketFactory::applyTlsParams(SSL* ssl) const {
+  return Extensions::TransportSockets::Tls::Utility::applyTlsParamsToSslOrFailHandshake(
+      tls_params_, config_->capabilities().provides_ciphers_and_curves,
+      config_->capabilities().provides_sigalgs, ssl);
 }
 
 absl::StatusOr<Envoy::Ssl::ServerContextSharedPtr>

@@ -16,14 +16,11 @@ namespace {
 // Applies the matched filter chain's TLS parameters before the stream reads the ClientHello.
 std::unique_ptr<quic::QuicCryptoServerStreamBase>
 applyTlsParams(std::unique_ptr<quic::QuicCryptoServerStreamBase> stream,
-               const Ssl::ServerContext* context) {
-  if (context == nullptr ||
-      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_apply_tls_params")) {
+               const QuicServerTransportSocketFactory& factory) {
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_apply_tls_params")) {
     return stream;
   }
-  const absl::Status status =
-      static_cast<const Extensions::TransportSockets::Tls::ServerContextImpl*>(context)
-          ->applyQuicTlsParams(stream->GetSsl());
+  const absl::Status status = factory.applyTlsParams(stream->GetSsl());
   ENVOY_BUG(status.ok(), absl::StrCat("QUIC TLS parameters not applied: ", status.message()));
   return stream;
 }
@@ -53,12 +50,13 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
   // chain's context, so it is used whenever the chain requires or validates a client certificate.
   const bool validates_client_cert =
       factory.requiresClientCertificate() || factory.clientCertificateValidationConfigured();
-  Ssl::ServerContextSharedPtr pinned_ssl_ctx = factory.sslCtx();
   if (!ticket_support && !keylog_support && !validates_client_cert) {
     return applyTlsParams(
         quic::CreateCryptoServerStream(crypto_config, compressed_certs_cache, session, helper),
-        pinned_ssl_ctx.get());
+        factory);
   }
+
+  Ssl::ServerContextSharedPtr pinned_ssl_ctx = factory.sslCtx();
   bool disable_resumption = false;
   if (ticket_support) {
     const auto ticket_config = factory.getSessionTicketConfig();
@@ -74,10 +72,9 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
                          !server_ctx->hasSessionTicketKeys();
   }
 
-  Ssl::ServerContext* context = pinned_ssl_ctx.get();
   return applyTlsParams(std::make_unique<EnvoyTlsServerHandshaker>(
                             session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption),
-                        context);
+                        factory);
 }
 
 REGISTER_FACTORY(EnvoyQuicCryptoServerStreamFactoryImpl,
