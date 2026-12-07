@@ -178,6 +178,7 @@ private:
 
   // Selective extraction filtering helpers
   bool isPathInteresting(absl::string_view leaf = {}) const;
+  const std::string* findExactTargetPath(absl::string_view leaf = {}) const;
   void updateActiveTargetPaths();
 
   struct TargetPathInfo {
@@ -185,8 +186,6 @@ private:
     std::vector<std::string> segments;
   };
   std::vector<TargetPathInfo> active_target_paths_;
-  std::vector<TargetPathInfo> always_extract_paths_;
-  std::vector<TargetPathInfo> required_field_paths_;
 
   Protobuf::Struct temp_storage_;   // Store all fields temporarily
   Protobuf::Struct& root_metadata_; // Final filtered metadata
@@ -207,9 +206,9 @@ private:
   };
   std::vector<PathFrame> path_stack_;
 
-  // Track collected fields by discrete JSON key segments so literal '.'
-  // characters in key names cannot collide with nested target paths.
-  absl::flat_hash_set<std::vector<std::string>> collected_fields_;
+  // Track collected target paths (canonical dot-joined config strings, inserted
+  // only on exact segment-by-segment matches against active_target_paths_).
+  absl::flat_hash_set<std::string> collected_fields_;
   absl::flat_hash_set<std::string> extracted_fields_;
 
   // MCP state

@@ -282,11 +282,6 @@ McpFieldExtractor::McpFieldExtractor(Protobuf::Struct& metadata, const McpParser
   required_fields_needed_ = config_.getAlwaysExtract().size();
   fields_needed_ = required_fields_needed_;
 
-  always_extract_paths_.reserve(config_.getAlwaysExtract().size());
-  for (const auto& field : config_.getAlwaysExtract()) {
-    always_extract_paths_.push_back({field, absl::StrSplit(field, '.')});
-  }
-
   updateActiveTargetPaths();
 }
 
@@ -344,6 +339,32 @@ bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
     }
   }
   return false;
+}
+
+const std::string* McpFieldExtractor::findExactTargetPath(absl::string_view leaf) const {
+  const size_t prefix_len = current_path_segments_.size();
+  const size_t candidate_len = prefix_len + (leaf.empty() ? 0 : 1);
+  if (candidate_len == 0) {
+    return nullptr;
+  }
+  for (const auto& info : active_target_paths_) {
+    if (info.segments.size() != candidate_len) {
+      continue;
+    }
+    bool match = true;
+    for (size_t i = 0; i < candidate_len; ++i) {
+      const absl::string_view seg =
+          (i < prefix_len) ? absl::string_view(current_path_segments_[i]) : leaf;
+      if (seg != info.segments[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return &info.path;
+    }
+  }
+  return nullptr;
 }
 
 bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
@@ -439,8 +460,10 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
     // This enables extraction rules targeting object paths (e.g., "params.ref") to work
     // with streaming parsing, since objects themselves are not rendered as primitives.
     if (!current_path_segments_.empty() && context_stack_.top().struct_ptr != nullptr) {
-      if (collected_fields_.insert(current_path_segments_).second) {
-        fields_collected_count_++;
+      if (const std::string* exact_path = findExactTargetPath(); exact_path != nullptr) {
+        if (collected_fields_.insert(*exact_path).second) {
+          fields_collected_count_++;
+        }
       }
     }
 
@@ -641,12 +664,13 @@ void McpFieldExtractor::storeField(absl::string_view name, const Protobuf::Value
     }
   }
 
-  // Track new fields for field collection
+  // Track exact target matches for field collection without recording arbitrary
+  // descendants of object targets (e.g. deeply nested keys inside params._meta).
   if (!name.empty()) {
-    std::vector<std::string> full_path = current_path_segments_;
-    full_path.emplace_back(name);
-    if (collected_fields_.insert(std::move(full_path)).second) {
-      fields_collected_count_++;
+    if (const std::string* exact_path = findExactTargetPath(name); exact_path != nullptr) {
+      if (collected_fields_.insert(*exact_path).second) {
+        fields_collected_count_++;
+      }
     }
   }
 }
@@ -659,12 +683,6 @@ void McpFieldExtractor::updateFieldRequirements() {
   const auto& requirements = config_.getFieldRequirementsForMethod(method_);
   required_fields_ = requirements.required;
   optional_fields_ = requirements.optional;
-
-  required_field_paths_.clear();
-  required_field_paths_.reserve(required_fields_.size());
-  for (const auto& field : required_fields_) {
-    required_field_paths_.push_back({field, absl::StrSplit(field, '.')});
-  }
 
   required_fields_needed_ = config_.getAlwaysExtract().size() + required_fields_.size();
   fields_needed_ = required_fields_needed_ + optional_fields_.size();
@@ -686,15 +704,15 @@ void McpFieldExtractor::updateFieldRequirements() {
 bool McpFieldExtractor::requiredFieldsCollected() const {
   // Verify we actually have all required fields (not just the count)
   // Notifications don't have an 'id' field per JSON-RPC spec, so skip it for them
-  for (const auto& field : always_extract_paths_) {
-    if (is_notification_ && field.path == "id") {
+  for (const auto& field : config_.getAlwaysExtract()) {
+    if (is_notification_ && field == "id") {
       continue;
     }
     // Responses don't have a "method" field.
-    if (!has_method_ && (has_result_ || has_error_) && field.path == "method") {
+    if (!has_method_ && (has_result_ || has_error_) && field == "method") {
       continue;
     }
-    if (!collected_fields_.contains(field.segments)) {
+    if (!collected_fields_.contains(field)) {
       return false;
     }
   }
@@ -704,8 +722,8 @@ bool McpFieldExtractor::requiredFieldsCollected() const {
     return true;
   }
 
-  for (const auto& field : required_field_paths_) {
-    if (!collected_fields_.contains(field.segments)) {
+  for (const auto& field : required_fields_) {
+    if (!collected_fields_.contains(field)) {
       return false;
     }
   }
