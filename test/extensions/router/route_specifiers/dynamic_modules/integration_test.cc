@@ -241,10 +241,9 @@ headers:
 )EOF",
               *hcm.mutable_route_config()->mutable_virtual_hosts(0)->add_virtual_clusters());
         });
-    // The two IP versions run the server in the two stats modes, which it reads before the runtime
-    // loader exists.
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                  useExplicitStatsTags());
+    // The two IP versions run the server in the two stats modes.
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      useExplicitStatsTags() ? "true" : "false");
     setupTest(absl::StrCat(R"EOF(
 virtual_cluster_override:
   virtual_host_name: integration

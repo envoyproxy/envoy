@@ -74,11 +74,10 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, GrpcStatsTagsIntegrationTest,
 // are derived by the legacy tag-extraction rules (IPv4) or supplied explicitly (IPv6).
 TEST_P(GrpcStatsTagsIntegrationTest, StatsTagsAndNamesAreIdenticalInBothModes) {
   // Exercise both stats modes without doubling the test matrix: the two IP versions run the
-  // server in different modes. The mode is read during server initialization, before the runtime
-  // loader exists, so it has to be set directly rather than with addRuntimeOverride().
+  // server in different modes.
   const bool explicit_tags = GetParam() == Network::Address::IpVersion::v6;
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                explicit_tags);
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    explicit_tags ? "true" : "false");
   config_helper_.prependFilter(R"yaml(
             name: envoy.filters.http.grpc_stats
             typed_config:

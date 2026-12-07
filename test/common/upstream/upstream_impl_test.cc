@@ -60,6 +60,7 @@
 #include "test/mocks/upstream/transport_socket_match.h"
 #include "test/mocks/upstream/typed_load_balancer_factory.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
@@ -5341,6 +5342,83 @@ TEST_P(MainPrioritySetCrossPriorityHostMapTest, SameHostMovedToLowerPriorityIsNo
   EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
 }
 
+// Batch update that updates the hosts of the given priorities in order, with all the hosts healthy.
+class UpdateHostsInOrderBatch : public PrioritySet::BatchUpdateCb {
+public:
+  struct PriorityUpdate {
+    uint32_t priority;
+    HostVector hosts;
+    HostVector hosts_added;
+    HostVector hosts_removed;
+  };
+
+  UpdateHostsInOrderBatch(std::vector<PriorityUpdate> updates,
+                          HostsPerLocalitySharedPtr hosts_per_locality)
+      : updates_(std::move(updates)), hosts_per_locality_(std::move(hosts_per_locality)) {}
+
+  // PrioritySet::BatchUpdateCb
+  void batchUpdate(PrioritySet::HostUpdateCb& cb) override {
+    for (const PriorityUpdate& update : updates_) {
+      auto hosts = std::make_shared<const HostVector>(update.hosts);
+      cb.updateHosts(update.priority,
+                     updateHostsParams(hosts, hosts_per_locality_,
+                                       std::make_shared<const HealthyHostVector>(*hosts),
+                                       hosts_per_locality_),
+                     {}, update.hosts_added, update.hosts_removed, std::nullopt, std::nullopt);
+    }
+  }
+
+private:
+  const std::vector<PriorityUpdate> updates_;
+  const HostsPerLocalitySharedPtr hosts_per_locality_;
+};
+
+// Replacing a host with a new host instance at the same address in another priority during a batch
+// update preserves the new host regardless of priority update order.
+TEST_P(MainPrioritySetCrossPriorityHostMapTest,
+       ReplacedHostMovedAcrossPrioritiesInBatchIsNotEvicted) {
+  HostSharedPtr old_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  updateHosts(1, {old_p1}, {old_p1}, {});
+  EXPECT_EQ(old_p1, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Move 127.0.0.1:80 from priority 1 to priority 0 with a new Host instance, updating priority 0
+  // before priority 1.
+  HostSharedPtr new_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  UpdateHostsInOrderBatch move_to_p0({{0, {new_p0}, {new_p0}, {}}, {1, {}, {}, {old_p1}}},
+                                     hosts_per_locality_);
+  priority_set_.batchHostUpdate(move_to_p0);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(new_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  // Move 127.0.0.1:80 back from priority 0 to priority 1 with a new Host instance, updating
+  // priority 1 before priority 0 (as when healthy priorities update first).
+  HostSharedPtr new_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  UpdateHostsInOrderBatch move_to_p1({{1, {new_p1}, {new_p1}, {}}, {0, {}, {}, {new_p0}}},
+                                     hosts_per_locality_);
+  priority_set_.batchHostUpdate(move_to_p1);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(new_p1, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+}
+
+// A host added during a batch update at an address owned by a host of another priority that is not
+// removed in the same batch is not deferred beyond the batch: a later removal of the owning host
+// outside of a batch update erases the address, as without batch updates (see
+// FirstHostWinsAndRemovalIsPriorityGuarded).
+TEST_P(MainPrioritySetCrossPriorityHostMapTest, HostAddedAtOwnedAddressInBatchIsNotDeferred) {
+  HostSharedPtr host_p0 = makeHost("tcp://127.0.0.1:80", 0);
+  updateHosts(0, {host_p0}, {host_p0}, {});
+
+  // Add a new Host instance at the same address to priority 1, while priority 0 keeps its host.
+  HostSharedPtr host_p1 = makeHost("tcp://127.0.0.1:80", 1);
+  UpdateHostsInOrderBatch add_to_p1({{1, {host_p1}, {host_p1}, {}}}, hosts_per_locality_);
+  priority_set_.batchHostUpdate(add_to_p1);
+  EXPECT_EQ(1, priority_set_.crossPriorityHostMap()->size());
+  EXPECT_EQ(host_p0, priority_set_.crossPriorityHostMap()->findHost("127.0.0.1:80"));
+
+  updateHosts(0, {}, {}, {host_p0});
+  EXPECT_TRUE(priority_set_.crossPriorityHostMap()->empty());
+}
+
 // Selecting the persistent backing after a host was added is reported as a bug for both backings
 // and leaves the backing in use unchanged.
 TEST_P(MainPrioritySetCrossPriorityHostMapTest, SelectPersistentBackingAfterHostsAdded) {
@@ -8144,6 +8222,64 @@ TEST_F(StaticClusterImplTest, RingHashUsesEndpointHostnameForHashing) {
         .WillRepeatedly(Return(HashUtil::xxHash64("10.0.0.2:443_0")));
     EXPECT_EQ(hosts[1], lb->chooseHost(&context).host);
   }
+}
+
+TEST_P(StrictDnsClusterImplParamTest, WarnSkipDrainingOnResolutionWithoutSingleEndpoint) {
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_new_dns_implementation", GetParam()}});
+
+  constexpr absl::string_view yaml_template = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    cluster_type:
+      name: envoy.cluster.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        all_addresses_in_single_endpoint: {}
+        {}
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+        endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: foo.bar.com
+                    port_value: 443
+  )EOF";
+  Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                             false);
+
+  // Explicitly enabled on a strict DNS cluster: misconfiguration.
+  EXPECT_LOG_CONTAINS("warn", "skip_draining_on_resolution is set to true but only takes effect", {
+    auto cluster =
+        *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
+                                    yaml_template, false, "skip_draining_on_resolution: true")),
+                                factory_context, dns_resolver_);
+  });
+  // Unset defaults to true but is not a misconfiguration.
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(yaml_template, false, "")),
+                                    factory_context, dns_resolver_);
+      });
+  // Explicitly disabled on a strict DNS cluster.
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster = *createStrictDnsCluster(
+            parseClusterFromV3Yaml(
+                fmt::format(yaml_template, false, "skip_draining_on_resolution: false")),
+            factory_context, dns_resolver_);
+      });
+  // Explicitly enabled on a logical DNS cluster.
+  EXPECT_LOG_NOT_CONTAINS(
+      "warn", "skip_draining_on_resolution is set to true but only takes effect", {
+        auto cluster =
+            *createStrictDnsCluster(parseClusterFromV3Yaml(fmt::format(
+                                        yaml_template, true, "skip_draining_on_resolution: true")),
+                                    factory_context, dns_resolver_);
+      });
 }
 
 } // namespace

@@ -617,11 +617,7 @@ bool envoy_dynamic_module_callback_listener_filter_restore_local_address(
 
 void envoy_dynamic_module_callback_listener_filter_continue_filter_chain(
     envoy_dynamic_module_type_listener_filter_envoy_ptr filter_envoy_ptr, bool success) {
-  auto* filter = static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr);
-  auto* callbacks = filter->callbacks();
-  if (callbacks != nullptr) {
-    callbacks->continueFilterChain(success);
-  }
+  static_cast<DynamicModuleListenerFilter*>(filter_envoy_ptr)->continueFilterChain(success);
 }
 
 void envoy_dynamic_module_callback_listener_filter_use_original_dst(
