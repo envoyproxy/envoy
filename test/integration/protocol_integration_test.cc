@@ -2504,6 +2504,8 @@ void DownstreamProtocolIntegrationTest::testRejectedUnderscoreHeaders(bool enabl
                                      {":authority", "sni.lyft.com"},
                                      {"foo_bar", "baz"}});
 
+  // Index of the last access log entry. It is 1 when a second request is sent below.
+  uint32_t access_log_entry = 0;
   if (downstream_protocol_ == Http::CodecType::HTTP1 ||
       (use_universal_header_validator_ && enable_flag)) {
     if (downstream_protocol_ == Http::CodecType::HTTP1) {
@@ -2521,6 +2523,7 @@ void DownstreamProtocolIntegrationTest::testRejectedUnderscoreHeaders(bool enabl
       EXPECT_TRUE(next_response->complete());
       EXPECT_EQ("400", next_response->headers().getStatusValue());
       codec_client_->close();
+      access_log_entry = 1;
     }
     ASSERT_TRUE(response->complete());
     EXPECT_EQ("400", response->headers().getStatusValue());
@@ -2535,7 +2538,8 @@ void DownstreamProtocolIntegrationTest::testRejectedUnderscoreHeaders(bool enabl
                                                            : Http::StreamResetReason::RemoteReset),
               response->resetReason());
   }
-  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("unexpected_underscore"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_, access_log_entry),
+              HasSubstr("unexpected_underscore"));
 }
 
 TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresCauseRequestRejected) {
@@ -2544,6 +2548,48 @@ TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresCauseRequestReje
 
 TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresLegacyRejection) {
   testRejectedUnderscoreHeaders(/*enable_flag=*/false);
+}
+
+// The request body is still open when UHV rejects the headers. The client must receive the
+// complete 400 and be able to reuse the connection.
+TEST_P(DownstreamProtocolIntegrationTest, HeadersWithUnderscoresAndOpenBodyCauseRequestRejected) {
+  if (downstream_protocol_ == Http::CodecType::HTTP1 || !use_universal_header_validator_) {
+    return;
+  }
+  useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.http2_h3_send_400_for_underscored_headers", "true");
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        hcm.mutable_common_http_protocol_options()->set_headers_with_underscores_action(
+            envoy::config::core::v3::HttpProtocolOptions::REJECT_REQUEST);
+      });
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto send_request = [&]() {
+    // Send headers without END_STREAM so the request body stays open.
+    auto encoder_decoder =
+        codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                   {":path", "/test/long/url"},
+                                                                   {":scheme", "http"},
+                                                                   {":authority", "sni.lyft.com"},
+                                                                   {"foo_bar", "baz"}});
+    return std::move(encoder_decoder.second);
+  };
+
+  auto response = send_request();
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("400", response->headers().getStatusValue());
+
+  auto next_response = send_request();
+  ASSERT_TRUE(next_response->waitForEndStream());
+  EXPECT_TRUE(next_response->complete());
+  EXPECT_EQ("400", next_response->headers().getStatusValue());
+
+  codec_client_->close();
+  EXPECT_THAT(waitForAccessLog(access_log_name_, 1), HasSubstr("unexpected_underscore"));
 }
 
 void DownstreamProtocolIntegrationTest::testRejectedTrailers(bool underscore, bool enable_flag,
@@ -2604,6 +2650,8 @@ void DownstreamProtocolIntegrationTest::testRejectedTrailers(bool underscore, bo
     expect_local_reply = false;
   }
 #endif
+  // Index of the last access log entry. It is 1 when a second request is sent below.
+  uint32_t access_log_entry = 0;
   if (expect_local_reply) {
     if (downstream_protocol_ == Http::CodecType::HTTP1) {
       ASSERT_TRUE(codec_client_->waitForDisconnect());
@@ -2615,6 +2663,7 @@ void DownstreamProtocolIntegrationTest::testRejectedTrailers(bool underscore, bo
       EXPECT_TRUE(next_response->complete());
       EXPECT_EQ("400", next_response->headers().getStatusValue());
       codec_client_->close();
+      access_log_entry = 1;
     }
     ASSERT_TRUE(response->complete());
     EXPECT_EQ("400", response->headers().getStatusValue());
@@ -2634,9 +2683,10 @@ void DownstreamProtocolIntegrationTest::testRejectedTrailers(bool underscore, bo
     }
   }
   if (underscore) {
-    EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("unexpected_underscore"));
+    EXPECT_THAT(waitForAccessLog(access_log_name_, access_log_entry),
+                HasSubstr("unexpected_underscore"));
   } else if (!use_universal_header_validator_ && downstream_protocol_ != Http::CodecType::HTTP3) {
-    EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("DPE"));
+    EXPECT_THAT(waitForAccessLog(access_log_name_, access_log_entry), HasSubstr("DPE"));
   }
 }
 
