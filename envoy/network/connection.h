@@ -433,7 +433,9 @@ public:
    * Bytes written before this call belong to the clear-text phase. Before the first switch the
    * connection writes any of them that are still buffered, so this call can write to the socket,
    * run connection callbacks such as bytes-sent and write buffer watermark callbacks, and close
-   * the connection before it returns.
+   * the connection before it returns. Bytes that a write filter still holds after returning
+   * StopIteration are not in the connection's buffer, so they are not written before the switch
+   * and are encrypted when the filter injects them later.
    *
    * The call can return false when:
    * - the connection is not open, including when it was closed during the call. This is final.
@@ -443,7 +445,9 @@ public:
    * - this connection's write filter chain still holds bytes. The caller may try again after the
    *   write returns.
    * - the switch is requested again from a callback that runs during the call.
-   * - the underlying transport socket does not support the switch.
+   * - the underlying transport socket refuses the switch, for example because it does not support
+   *   it or, for starttls, because its clear-text socket is still reading or writing. The caller
+   *   may try again in the second case.
    *
    * @return true means that secure transport is active when this call returns, whether this call
    * or an earlier one started it. False means that no switch happened, so bytes written after it

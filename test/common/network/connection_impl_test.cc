@@ -4256,6 +4256,8 @@ TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhileOuterWriteFil
   EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
     Buffer::OwnedImpl empty;
     connection_->write(empty, false);
+    // The outer iteration holds its bytes again once the nested write has returned.
+    EXPECT_FALSE(connection_->startSecureTransport());
     return FilterStatus::Continue;
   });
   EXPECT_CALL(*filter, onWrite(BufferString(""), false)).WillOnce([this] {
@@ -4269,6 +4271,24 @@ TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhileOuterWriteFil
   EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
       .WillOnce(Invoke(simulateSuccessfulWrite));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+}
+
+// After the first switch, bytes in the write filter chain belong to the secure phase, so a request
+// from a write filter that holds bytes is not refused.
+TEST_F(MockTransportConnectionImplTest, SecureTransportFromWriteFilterWithBytesAfterSwitch) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(2).WillRepeatedly(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+
+  EXPECT_CALL(*filter, onWrite(BufferString("secure"), false)).WillOnce([this] {
+    EXPECT_TRUE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  Buffer::OwnedImpl secure("secure");
+  connection_->write(secure, false);
 }
 
 // A write filter that consumed its bytes leaves nothing to send in clear-text, so it can switch.
