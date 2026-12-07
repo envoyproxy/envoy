@@ -1188,6 +1188,24 @@ TEST_F(MultiConnectionBaseImplTest, StartSecureTransportRefusedWithDeferredWrite
   EXPECT_TRUE(impl_->startSecureTransport());
 }
 
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportAgainWithDeferredWrites) {
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).WillOnce(Return(true));
+  timeOutAndStartNextAttempt();
+
+  Buffer::OwnedImpl data("secure");
+  impl_->write(data, false);
+  EXPECT_EQ(0, data.length());
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_CALL(*createdConnections()[1], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+}
+
 TEST_F(MultiConnectionBaseImplTest, StartSecureTransportWithDeferredWritesAndGuardOff) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(

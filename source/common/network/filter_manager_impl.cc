@@ -7,6 +7,8 @@
 #include "source/common/common/assert.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/cleanup/cleanup.h"
+
 namespace Envoy {
 namespace Network {
 
@@ -203,6 +205,11 @@ FilterStatus FilterManagerImpl::onWrite(ActiveWriteFilter* filter,
 
   for (; entry != downstream_filters_.end(); entry++) {
     StreamBuffer write_buffer = buffer_source.getWriteBuffer();
+    const ActiveWriteBuffer active{write_buffer.buffer, active_write_buffer_};
+    active_write_buffer_ = &active;
+    absl::Cleanup restore_active_write_buffer = [this, &active] {
+      active_write_buffer_ = active.outer_;
+    };
     FilterStatus status = (*entry)->filter_->onWrite(write_buffer.buffer, write_buffer.end_stream);
     if (status == FilterStatus::StopIteration || connection_.state() != Connection::State::Open) {
       return FilterStatus::StopIteration;
@@ -212,6 +219,15 @@ FilterStatus FilterManagerImpl::onWrite(ActiveWriteFilter* filter,
   // Report the final bytes written to the wire
   connection_.streamInfo().addBytesSent(buffer_source.getWriteBuffer().buffer.length());
   return FilterStatus::Continue;
+}
+
+bool FilterManagerImpl::writeFilterChainHoldsBytes() const {
+  for (auto* active = active_write_buffer_; active != nullptr; active = active->outer_) {
+    if (active->buffer_.length() > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void FilterManagerImpl::onResumeWriting(ActiveWriteFilter* filter,

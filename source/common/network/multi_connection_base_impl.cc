@@ -315,7 +315,7 @@ absl::string_view MultiConnectionBaseImpl::localCloseReason() const {
 
 bool MultiConnectionBaseImpl::startSecureTransport() {
   if (!connect_finished_) {
-    if (post_connect_state_.write_buffer_.has_value() &&
+    if (!secure_transport_started_ && post_connect_state_.write_buffer_.has_value() &&
         post_connect_state_.write_buffer_.value()->length() > 0 &&
         Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
@@ -329,6 +329,9 @@ bool MultiConnectionBaseImpl::startSecureTransport() {
     if (!connection->startSecureTransport()) {
       ret = false;
     }
+  }
+  if (ret) {
+    secure_transport_started_ = true;
   }
   return ret;
 }

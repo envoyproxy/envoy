@@ -189,6 +189,7 @@ envoy_cc_library(
         "//source/common/common:assert_lib",
         "//source/common/common:linked_object",
         "//source/common/runtime:runtime_lib",
+        "@abseil-cpp//absl/cleanup",
     ],
 )
 

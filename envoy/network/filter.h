@@ -226,9 +226,9 @@ public:
    * it is the only transport socket type which can be programmatically converted from non-secure
    * mode to secure mode.
    *
-   * The upstream connection first writes the clear-text bytes it still buffers, which can run its
-   * callbacks and close it, and returns false when it cannot switch. See
-   * Network::Connection::startSecureTransport() for when that happens.
+   * Before the first switch, the upstream connection writes any buffered clear-text bytes, which
+   * can run its callbacks and close it. See Network::Connection::startSecureTransport() for the
+   * return value and refusal cases.
    */
   virtual bool startUpstreamSecureTransport() PURE;
 
@@ -303,9 +303,8 @@ public:
    * non-terminal filters should not implement startUpstreamSecureTransport.
    *
    * A filter that switches an upstream connection returns the result of its
-   * Network::Connection::startSecureTransport(), which first writes the clear-text bytes still
-   * buffered, can run connection callbacks and close the connection, and returns false when the
-   * connection cannot switch.
+   * Network::Connection::startSecureTransport(). Before the first switch, writing buffered
+   * clear-text bytes can run connection callbacks and close the connection.
    */
   virtual bool startUpstreamSecureTransport() { return false; }
 };

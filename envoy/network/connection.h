@@ -440,11 +440,14 @@ public:
    * - the clear-text bytes could not all be written: the socket is not ready to take them, the
    *   connection is still connecting, or the call came from one of this connection's own write
    *   callbacks. The bytes stay queued, and the caller may try again once they are written.
+   * - this connection's write filter chain still holds bytes. The caller may try again after the
+   *   write returns.
    * - the switch is requested again from a callback that runs during the call.
    * - the underlying transport socket does not support the switch.
    *
-   * @return true if this call started secure transport. False means that no switch happened, so
-   * bytes written after it are not protected unless secure transport was already active.
+   * @return true means that secure transport is active when this call returns, whether this call
+   * or an earlier one started it. False means that no switch happened, so bytes written after it
+   * are not protected unless secure transport was already active.
    */
   virtual bool startSecureTransport() PURE;
 

@@ -603,10 +603,14 @@ void ConnectionImpl::write(Buffer::Instance& data, bool end_stream, bool through
     // NOTE: This is kind of a hack, but currently we don't support restart/continue on the write
     //       path, so we just pass around the buffer passed to us in this function. If we ever
     //       support buffer/restart/continue on the write path this needs to get more complicated.
+    // A nested write must leave the outer filter iteration's buffer and end stream intact.
+    auto* outer_write_buffer = current_write_buffer_;
+    const bool outer_write_end_stream = current_write_end_stream_;
     current_write_buffer_ = &data;
     current_write_end_stream_ = end_stream;
     FilterStatus status = filter_manager_.onWrite();
-    current_write_buffer_ = nullptr;
+    current_write_buffer_ = outer_write_buffer;
+    current_write_end_stream_ = outer_write_end_stream;
 
     if (FilterStatus::StopIteration == status) {
       return;
@@ -1058,6 +1062,14 @@ bool ConnectionImpl::startSecureTransport() {
   // write and sends it on a later event loop iteration, so bytes still buffered here would be
   // encrypted and sent after the handshake. Write them first, through the clear-text socket.
   if (!secure_transport_started_) {
+    if (filter_manager_.writeFilterChainHoldsBytes()) {
+      ENVOY_CONN_LOG(debug,
+                     "secure transport not started: the write filter chain still holds clear-text "
+                     "bytes",
+                     *this);
+      return false;
+    }
+
     if (flushing_before_secure_transport_) {
       ENVOY_CONN_LOG(debug,
                      "secure transport not started: requested again by a callback run while the "

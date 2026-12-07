@@ -4188,6 +4188,125 @@ TEST_F(MockTransportConnectionImplTest, SecureTransportWritesBufferedClearTextFi
   testing::Mock::VerifyAndClearExpectations(transport_socket_);
 }
 
+// A write filter requests the switch while its bytes are still in the filter chain. They reach
+// the write buffer only after the chain returns, so the switch is refused and they stay
+// clear-text.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromWriteFilterWithBytes) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// The same refusal applies to bytes that a filter injects back into the write filter chain.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromInjectedWriteWithBytes) {
+  initializeConnection();
+  auto injecting_filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  auto switching_filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(switching_filter);
+  connection_->addWriteFilter(injecting_filter);
+
+  EXPECT_CALL(*injecting_filter, onWrite(BufferString("clear-text"), false))
+      .WillOnce([&](Buffer::Instance& buffer, bool end_stream) {
+        Buffer::OwnedImpl injected;
+        injected.move(buffer);
+        injecting_filter->write_callbacks_->injectWriteDataToFilterChain(injected, end_stream);
+        return FilterStatus::StopIteration;
+      });
+  EXPECT_CALL(*switching_filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// A nested write with no bytes does not hide the bytes that the outer filter iteration holds.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhileOuterWriteFilterHoldsBytes) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    Buffer::OwnedImpl empty;
+    connection_->write(empty, false);
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*filter, onWrite(BufferString(""), false)).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+}
+
+// A write filter that consumed its bytes leaves nothing to send in clear-text, so it can switch.
+TEST_F(MockTransportConnectionImplTest, SecureTransportAllowedAfterWriteFilterDrainsBytes) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false))
+      .WillOnce([this](Buffer::Instance& buffer, bool) {
+        buffer.drain(buffer.length());
+        EXPECT_TRUE(connection_->startSecureTransport());
+        return FilterStatus::Continue;
+      });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+}
+
+// With the runtime guard off, a request from a write filter goes to the transport socket as before.
+TEST_F(MockTransportConnectionImplTest,
+       SecureTransportDelegatedFromWriteFilterWithRuntimeGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    EXPECT_TRUE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+}
+
 // When the socket takes only part of the clear-text bytes, the switch is refused so that the rest
 // is not encrypted. A later call succeeds once the rest can be written.
 TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedAfterPartialWrite) {
@@ -4326,6 +4445,29 @@ TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromWriteCallbackW
   EXPECT_EQ(Connection::State::Open, connection_->state());
   // The close in the fixture's destructor writes what is left.
   testing::Mock::VerifyAndClearExpectations(transport_socket_);
+}
+
+// A low watermark callback runs inside the transport socket's write, with bytes still buffered.
+// The switch is refused without writing from inside that write.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromLowWatermarkDuringWrite) {
+  initializeConnection();
+  connection_->setBufferLimits(8);
+  Buffer::OwnedImpl clear_text("clear-text");
+  EXPECT_CALL(callbacks_, onAboveWriteBufferHighWatermark());
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(callbacks_, onBelowWriteBufferLowWatermark()).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+  });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce([](Buffer::Instance& buffer, bool) {
+        // Fall below the low watermark without emptying the buffer.
+        buffer.drain(7);
+        return IoResult{PostIoAction::KeepOpen, 7, false};
+      });
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  connection_->close(ConnectionCloseType::Abort);
 }
 
 TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedAfterNestedWrite) {
