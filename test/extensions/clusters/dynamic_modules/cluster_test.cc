@@ -3641,6 +3641,12 @@ TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesSurvivesSetOfTheSam
     ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
         context_ptr, key_buf, second_buf));
     EXPECT_FALSE(first_object.expired());
+    EXPECT_EQ(1U, clusterLbReplacedFilterStateSizeForTest());
+    // A nested callback does not release what the outer one keeps.
+    {
+      ClusterLbFilterStateScratchGuard nested;
+    }
+    EXPECT_FALSE(first_object.expired());
     // The first buffer still reads the first value, which an ASAN build checks for a freed read.
     EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
 
@@ -3690,8 +3696,32 @@ TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesSurvivesTypedSetOfT
   EXPECT_TRUE(first_object.expired());
 }
 
-// A set outside host selection, such as from an async completion, keeps the replaced object until
-// the next host selection callback on the thread starts.
+// A set that fails replaces nothing, so it keeps nothing alive.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTypedFailedSetKeepsNothing) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+
+  ClusterLbFilterStateScratchGuard guard;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, value_buf));
+  // No ObjectFactory is registered for the key, so the typed set fails and the value stays.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      context_ptr, key_buf, value_buf));
+  EXPECT_EQ(0U, clusterLbReplacedFilterStateSizeForTest());
+  envoy_dynamic_module_type_envoy_buffer result;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+  EXPECT_EQ(value, absl::string_view(result.ptr, result.length));
+}
+
+// A set outside host selection, such as from a worker callback that resumes an async selection,
+// keeps the replaced object until the next host selection callback on the thread starts.
 TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateBytesOutsideHostSelectionKeepsReplaced) {
   NiceMock<Upstream::MockLoadBalancerContext> context;
   NiceMock<StreamInfo::MockStreamInfo> stream_info;
@@ -3716,7 +3746,9 @@ TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateBytesOutsideHostSelectio
   EXPECT_FALSE(first_object.expired());
   EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
 
-  { ClusterLbFilterStateScratchGuard guard; }
+  {
+    ClusterLbFilterStateScratchGuard guard;
+  }
   EXPECT_TRUE(first_object.expired());
 }
 

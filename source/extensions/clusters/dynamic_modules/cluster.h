@@ -566,8 +566,9 @@ private:
 
 /**
  * Bounds the lifetime of the filter state views returned by the cluster load balancer callbacks.
- * The serialized values are cleared when the outermost host selection callback returns so a module
- * can hold several views during a single callback. The backing storage lives in abi_impl.cc.
+ * The serialized values and the filter state objects that the module's own sets replaced are
+ * released when the outermost host selection callback returns, so a module can hold several views
+ * during a single callback. The backing storage lives in abi_impl.cc.
  */
 class ClusterLbFilterStateScratchGuard {
 public:
@@ -577,9 +578,13 @@ public:
   ClusterLbFilterStateScratchGuard& operator=(const ClusterLbFilterStateScratchGuard&) = delete;
 };
 
-// Returns the number of retained cluster load balancer filter state values on this thread. Test
+// Returns the number of serialized cluster load balancer filter state values on this thread. Test
 // only.
 size_t clusterLbFilterStateScratchSizeForTest();
+
+// Returns the number of replaced cluster load balancer filter state objects that this thread keeps
+// alive. Test only.
+size_t clusterLbReplacedFilterStateSizeForTest();
 
 /**
  * Load balancer that delegates to the dynamic module.

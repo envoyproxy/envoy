@@ -219,19 +219,23 @@ thread_local std::deque<std::string> cluster_lb_filter_state_scratch;
 thread_local uint32_t cluster_lb_hook_depth = 0;
 
 // Setting a key replaces the object that holds its value, and the module can still hold a buffer
-// that get_filter_state_bytes returned into that object. The setters keep each replaced object
-// here, and the depth counter releases them with the scratch, so that buffer stays valid for the
-// host selection callback without the getter copying the value.
+// that get_filter_state_bytes returned into that object. The Rust SDK cannot rule that out at
+// compile time, since its context handle is Copy and a completion can build a second one. So the
+// setters keep each object a set replaced here, and the depth counter releases them with the
+// scratch, which keeps that buffer valid for the host selection callback without the getter
+// copying the value.
 thread_local std::vector<std::shared_ptr<Envoy::StreamInfo::FilterState::Object>>
     cluster_lb_replaced_filter_state;
 
-void keepReplacedFilterState(Envoy::StreamInfo::StreamInfo& stream_info, absl::string_view key) {
+std::shared_ptr<Envoy::StreamInfo::FilterState::Object>
+filterStateToReplace(Envoy::StreamInfo::StreamInfo& stream_info, absl::string_view key) {
   const auto& filter_state = stream_info.filterState();
-  if (filter_state == nullptr) {
-    return;
-  }
-  auto replaced = filter_state->getDataSharedMutableGeneric(key);
-  if (replaced != nullptr) {
+  return filter_state != nullptr ? filter_state->getDataSharedMutableGeneric(key) : nullptr;
+}
+
+void keepReplacedFilterState(bool set,
+                             std::shared_ptr<Envoy::StreamInfo::FilterState::Object> replaced) {
+  if (set && replaced != nullptr) {
     cluster_lb_replaced_filter_state.push_back(std::move(replaced));
   }
 }
@@ -255,6 +259,7 @@ ClusterLbFilterStateScratchGuard::~ClusterLbFilterStateScratchGuard() {
   }
 }
 size_t clusterLbFilterStateScratchSizeForTest() { return cluster_lb_filter_state_scratch.size(); }
+size_t clusterLbReplacedFilterStateSizeForTest() { return cluster_lb_replaced_filter_state.size(); }
 } // namespace DynamicModules
 } // namespace Clusters
 } // namespace Extensions
@@ -1123,11 +1128,13 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
                         "stream info is not available");
     return false;
   }
-  keepReplacedFilterState(*stream_info, absl::string_view(key.ptr, key.length));
-  return ContextAccessor::setFilterStateBytes(
-      *stream_info, absl::string_view(key.ptr, key.length),
-      absl::string_view(value.ptr, value.length),
+  const absl::string_view key_view(key.ptr, key.length);
+  auto replaced = filterStateToReplace(*stream_info, key_view);
+  const bool set = ContextAccessor::setFilterStateBytes(
+      *stream_info, key_view, absl::string_view(value.ptr, value.length),
       Envoy::StreamInfo::FilterState::LifeSpan::FilterChain);
+  keepReplacedFilterState(set, std::move(replaced));
+  return set;
 }
 
 bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
@@ -1143,11 +1150,13 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
     return false;
   }
 
-  keepReplacedFilterState(*stream_info, absl::string_view(key.ptr, key.length));
-  return ContextAccessor::setFilterStateTyped(
-      *stream_info, absl::string_view(key.ptr, key.length),
-      absl::string_view(value.ptr, value.length),
+  const absl::string_view key_view(key.ptr, key.length);
+  auto replaced = filterStateToReplace(*stream_info, key_view);
+  const bool set = ContextAccessor::setFilterStateTyped(
+      *stream_info, key_view, absl::string_view(value.ptr, value.length),
       Envoy::StreamInfo::FilterState::LifeSpan::FilterChain);
+  keepReplacedFilterState(set, std::move(replaced));
+  return set;
 }
 
 uint64_t envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
