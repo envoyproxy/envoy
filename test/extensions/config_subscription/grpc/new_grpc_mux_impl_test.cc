@@ -74,6 +74,12 @@ public:
         {{"envoy.restart_features.xds_failover_support", using_xds_failover_ ? "true" : "false"}});
   }
 
+  // Read when the mux is created, so call this before setup().
+  void disableExplicitWildcardInterest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.xds_explicit_wildcard_interest", "false"}});
+  }
+
   void setup() {
     auto backoff_strategy = std::make_unique<JitteredExponentialBackOffStrategy>(
         SubscriptionFactory::RetryInitialDelayMs, SubscriptionFactory::RetryMaxDelayMs, random_);
@@ -115,6 +121,7 @@ public:
     std::map<std::string, std::string> initial_resource_versions;
     Grpc::MockAsyncStream* async_stream = nullptr;
     bool with_node = true;
+    bool ignore_ordering = false;
   };
 
   void expectSendMessage(const ExpectedMessage& expected_message) {
@@ -138,8 +145,14 @@ public:
       error_detail->set_code(expected_message.error_code);
       error_detail->set_message(expected_message.error_message);
     }
-    EXPECT_CALL(expected_message.async_stream ? *expected_message.async_stream : async_stream_,
-                sendMessageRaw_(Grpc::ProtoBufferEq(expected_request), false));
+    auto& stream = expected_message.async_stream ? *expected_message.async_stream : async_stream_;
+    if (expected_message.ignore_ordering) {
+      EXPECT_CALL(
+          stream,
+          sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_request), false));
+      return;
+    }
+    EXPECT_CALL(stream, sendMessageRaw_(Grpc::ProtoBufferEq(expected_request), false));
   }
 
   void remoteClose() {
@@ -280,6 +293,140 @@ INSTANTIATE_TEST_SUITE_P(NewGrpcMuxImplTest, NewGrpcMuxImplTest,
                                                              LegacyOrUnified::Unified}),
                                           testing::Bool()));
 
+TEST_P(NewGrpcMuxImplTest, WildcardAndNamedWatchBeforeStartNamesWildcard) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux tracks the wildcard explicitly.";
+  }
+  setup();
+  InSequence s;
+  auto wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  auto x_sub = grpc_mux_->addWatch("foo", {"x"}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage(
+      {.type_url = "foo", .resource_names_subscribe = {"*", "x"}, .ignore_ordering = true});
+  grpc_mux_->start();
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"x"}});
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+}
+
+TEST_P(NewGrpcMuxImplTest, LegacyWildcardAndNamedWatchBeforeStartDropsWildcard) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux tracks the wildcard explicitly.";
+  }
+  disableExplicitWildcardInterest();
+  setup();
+  InSequence s;
+  auto wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  auto x_sub = grpc_mux_->addWatch("foo", {"x"}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo", .resource_names_subscribe = {"x"}});
+  grpc_mux_->start();
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"x"}});
+}
+
+TEST_P(NewGrpcMuxImplTest, WildcardWatchRemovedAndAddedAgainOnSameStream) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux tracks the wildcard explicitly.";
+  }
+  Event::MockTimer* grpc_stream_retry_timer{new Event::MockTimer()};
+  Event::MockTimer* ttl_mgr_timer{new NiceMock<Event::MockTimer>()};
+  Event::TimerCb grpc_stream_retry_timer_cb;
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillOnce(
+          testing::DoAll(SaveArg<0>(&grpc_stream_retry_timer_cb), Return(grpc_stream_retry_timer)))
+      .WillRepeatedly(Return(ttl_mgr_timer));
+  setup();
+  InSequence s;
+  auto wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo"});
+  grpc_mux_->start();
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+  wildcard_sub.reset();
+  expectSendMessage({.type_url = "foo", .resource_names_subscribe = {"*"}});
+  wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+  wildcard_sub.reset();
+
+  // No request is sent after the reconnect.
+  EXPECT_CALL(*grpc_stream_retry_timer, enableTimer(_, _)).WillOnce(grpc_stream_retry_timer_cb);
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _)).Times(0);
+  remoteClose();
+  testing::Mock::VerifyAndClearExpectations(&async_stream_);
+
+  // Adding it back on the new stream sends the legacy wildcard.
+  expectSendMessage({.type_url = "foo"});
+  wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+}
+
+TEST_P(NewGrpcMuxImplTest, WildcardUnsubscribedOnlyWhenLastWildcardWatchIsRemoved) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux tracks the wildcard explicitly.";
+  }
+  setup();
+  InSequence s;
+  auto wildcard_sub1 = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  auto wildcard_sub2 = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo"});
+  grpc_mux_->start();
+
+  // The other wildcard watch still holds the wildcard.
+  {
+    EXPECT_CALL(async_stream_, sendMessageRaw_(_, _)).Times(0);
+    wildcard_sub1.reset();
+    testing::Mock::VerifyAndClearExpectations(&async_stream_);
+  }
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+  wildcard_sub2.reset();
+}
+
+TEST_P(NewGrpcMuxImplTest, LegacyWildcardWatchRemovedKeepsServerWildcard) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux tracks the wildcard explicitly.";
+  }
+  disableExplicitWildcardInterest();
+  Event::MockTimer* grpc_stream_retry_timer{new Event::MockTimer()};
+  Event::MockTimer* ttl_mgr_timer{new NiceMock<Event::MockTimer>()};
+  Event::TimerCb grpc_stream_retry_timer_cb;
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillOnce(
+          testing::DoAll(SaveArg<0>(&grpc_stream_retry_timer_cb), Return(grpc_stream_retry_timer)))
+      .WillRepeatedly(Return(ttl_mgr_timer));
+  setup();
+  InSequence s;
+  auto wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo"});
+  grpc_mux_->start();
+
+  // Removing and re-adding the wildcard watch sends nothing.
+  {
+    EXPECT_CALL(async_stream_, sendMessageRaw_(_, _)).Times(0);
+    wildcard_sub.reset();
+    wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+    wildcard_sub.reset();
+    testing::Mock::VerifyAndClearExpectations(&async_stream_);
+  }
+
+  // The reconnect sends an empty request (the legacy wildcard).
+  EXPECT_CALL(*grpc_stream_retry_timer, enableTimer(_, _)).WillOnce(grpc_stream_retry_timer_cb);
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo"});
+  remoteClose();
+}
+
 // Validate behavior when dynamic context parameters are updated.
 TEST_P(NewGrpcMuxImplTest, DynamicContextParameters) {
   setup();
@@ -299,6 +446,10 @@ TEST_P(NewGrpcMuxImplTest, DynamicContextParameters) {
   expectSendMessage({.type_url = "bar"});
   EXPECT_OK(local_info_.context_provider_.update_cb_handler_.runCallbacks("bar"));
 
+  // The unified mux records the wildcard watch as "*". bar_sub is destroyed before foo_sub.
+  if (isUnifiedMuxTest()) {
+    expectSendMessage({.type_url = "bar", .resource_names_unsubscribe = {"*"}});
+  }
   expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"x", "y"}});
 }
 
@@ -457,7 +608,11 @@ TEST_P(NewGrpcMuxImplTest, ReconnectionResetsWildcardSubscription) {
         {.type_url = type_url, .initial_resource_versions = {{"x", "1000"}, {"y", "2000"}}});
   }
   remoteClose();
-  // Destruction of wildcard will not issue unsubscribe requests for the resources.
+  // Destruction of wildcard will not issue unsubscribe requests for the resources. The unified mux
+  // unsubscribes from "*".
+  if (isUnifiedMuxTest()) {
+    expectSendMessage({.type_url = type_url, .resource_names_unsubscribe = {"*"}});
+  }
 }
 
 // Test that we simply ignore a message for an unknown type_url, with no ill effects.
@@ -941,7 +1096,13 @@ TEST_P(NewGrpcMuxImplTest, MuxDynamicReplacementWhenConnected) {
   EXPECT_FALSE(factory_called);
   grpc_mux_->maybeCreateLoadStatsReporter();
   EXPECT_TRUE(factory_called);
-  // Ending test, removing subscriptions for type_url_foo.
+  // Ending test, removing subscriptions. The unified mux unsubscribes bar_sub (destroyed first)
+  // from "*".
+  if (isUnifiedMuxTest()) {
+    expectSendMessage({.type_url = "type_url_bar",
+                       .resource_names_unsubscribe = {"*"},
+                       .async_stream = &replaced_async_stream_});
+  }
   expectSendMessage({.type_url = "type_url_foo",
                      .resource_names_unsubscribe = {"x", "y"},
                      .async_stream = &replaced_async_stream_});

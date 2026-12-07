@@ -166,6 +166,13 @@ envoy.extensions.network.socket_interface.sockmap:
   status: wip
   type_urls:
   - envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
+envoy.extensions.network.socket_interface.dynamic_modules:
+  categories:
+  - envoy.bootstrap
+  security_posture: requires_trusted_downstream_and_upstream
+  status: alpha
+  type_urls:
+  - envoy.extensions.network.socket_interface.dynamic_modules.v3.DynamicModuleSocketInterface
 envoy.clusters.aggregate:
   categories:
   - envoy.clusters
@@ -729,6 +736,13 @@ envoy.filters.http.on_demand:
   type_urls:
   - envoy.extensions.filters.http.on_demand.v3.OnDemand
   - envoy.extensions.filters.http.on_demand.v3.PerRouteConfig
+envoy.filters.http.orca_reporter:
+  categories:
+  - envoy.filters.http
+  security_posture: robust_to_untrusted_downstream
+  status: wip
+  type_urls:
+  - envoy.extensions.filters.http.orca_reporter.v3.OrcaReporter
 envoy.filters.http.original_src:
   categories:
   - envoy.filters.http

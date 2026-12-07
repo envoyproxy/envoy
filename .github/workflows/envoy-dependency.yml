@@ -51,14 +51,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
-  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@1ac3f342177258d405ca485648babbc6085df849  # actions-v0.4.38
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_5: &ts-docker-shas envoyproxy/toolshed/actions/docker/shas@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_6: &ts-pr envoyproxy/toolshed/actions/github/pr@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_7: &ts-upload-diff envoyproxy/toolshed/actions/upload/diff@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   COMMITTER_NAME: dependency-envoy[bot]
   COMMITTER_EMAIL: 148525496+dependency-envoy[bot]@users.noreply.github.com
 
@@ -269,7 +269,7 @@ jobs:
             # Source of truth: the latest `docker-v*` GitHub release in
             # envoyproxy/toolshed. Strip only the `docker-` prefix - the
             # published images keep the leading `v`, eg
-            # `envoyproxy/envoy-build:ci-v0.2.6`.
+            # `envoyproxy/envoy-build:ci-v0.2.8`.
             CONTAINER_TAG=$(
                 gh api -H "Accept: application/vnd.github+json" \
                     --paginate \
@@ -282,7 +282,7 @@ jobs:
             echo "ERROR: Could not determine build image tag from envoyproxy/toolshed releases" >&2
             exit 1
         fi
-        # Normalize: accept `docker-v0.2.6`, `v0.2.6` or `0.1.4` from inputs.version
+        # Normalize: accept `docker-v0.2.8`, `v0.2.8` or `0.1.4` from inputs.version
         CONTAINER_TAG="${CONTAINER_TAG#docker-}"
         [[ "$CONTAINER_TAG" == v* ]] || CONTAINER_TAG="v${CONTAINER_TAG}"
         echo "tag=${CONTAINER_TAG}" >> "$GITHUB_OUTPUT"

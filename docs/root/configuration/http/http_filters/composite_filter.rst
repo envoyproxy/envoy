@@ -44,8 +44,12 @@ string ``huge fault``, a 10s latency is injected while if the header contains ``
 latency is injected. If the header is absent or contains a different value, no filter is
 instantiated.
 
-.. literalinclude:: _include/composite.yaml
-    :language: yaml
+.. yamlinclude:: _include/composite.yaml
+    :path:
+       static_resources.listeners[name=listener1]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=composite]
 
 Filter Chain Delegation
 ~~~~~~~~~~~~~~~~~~~~~~~~
