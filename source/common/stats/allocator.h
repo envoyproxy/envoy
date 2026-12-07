@@ -43,6 +43,12 @@ public:
    */
   void shutdownThreading();
 
+  // Indicate that the server or store is shutting down. This disables debug
+  // assertions that stats are only destroyed on the main thread, as that
+  // guarantee is not needed during teardown.
+  void setShuttingDown();
+  bool shuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
+
   /**
    * Finds an existing stat by its full name without creating one. Stats marked for deletion are
    * skipped. These take the allocator's lock, so never call them from a forEach functor or a sink
@@ -167,6 +173,25 @@ private:
 
   Thread::ThreadSynchronizer sync_;
 
+  bool enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
+                                     std::shared_ptr<std::atomic<bool>>& post_alive)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void postDrainStatsToDelete(Event::Dispatcher& dispatcher,
+                              std::shared_ptr<std::atomic<bool>> alive);
+  void drainStatsToDelete();
+
+  // Deferred main-thread deletion state. Must be declared before deleted_*_ so
+  // these fields remain alive while deleted_*_ destructors call decRefCount().
+  Event::Dispatcher* main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_){nullptr};
+  std::atomic<bool> shutting_down_{false};
+  bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
+  std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
+  std::vector<Metric*> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
+
+  // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
+  // starving the main-thread event loop during large stat teardowns.
+  std::vector<Metric*> main_thread_delete_queue_;
+
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the
   // stats are held by reference in code that expects them to be there, we
@@ -175,26 +200,12 @@ private:
   // It seems like it would be better to have each client that expects a stat
   // to exist to hold it as (e.g.) a CounterSharedPtr rather than a Counter&
   // but that would be fairly complex to change.
-  bool enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
-                                     std::shared_ptr<std::atomic<bool>>& post_alive)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-  void postDrainStatsToDelete(Event::Dispatcher& dispatcher,
-                              std::shared_ptr<std::atomic<bool>> alive);
-  void drainStatsToDelete();
-
+  //
+  // Must be declared last so these vectors are destroyed before the stat sets,
+  // mutex, and deferred-deletion state accessed by decRefCount().
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);
-
-  Event::Dispatcher* main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_){nullptr};
-  bool shutting_down_ ABSL_GUARDED_BY(mutex_){false};
-  bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
-  std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
-  std::vector<Metric*> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
-
-  // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
-  // starving the main-thread event loop during large stat teardowns.
-  std::vector<Metric*> main_thread_delete_queue_;
 };
 
 } // namespace Stats

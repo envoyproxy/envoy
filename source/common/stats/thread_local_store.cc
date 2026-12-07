@@ -435,6 +435,7 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
   // If we are shutting down we no longer perform cache flushes as workers may be shutting down
   // at the same time.
   if (!shutting_down_) {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
     // Perform a cache flush on all threads.
 
     // Capture all the pending scope ids in a local, clearing the list held in
@@ -1142,6 +1143,9 @@ ParentHistogramImpl::ParentHistogramImpl(StatName name, Histogram::Unit unit,
       cumulative_statistics_(cumulative_histogram_, unit, supported_buckets), id_(id) {}
 
 ParentHistogramImpl::~ParentHistogramImpl() {
+  if (!shutting_down_ && !thread_local_store_.shuttingDown()) {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+  }
   ASSERT(ref_count_ == 0);
   MetricImpl::clear(thread_local_store_.symbolTable());
   hist_free(interval_histogram_);

@@ -79,6 +79,13 @@ public:
         alloc_(alloc) {}
 
   ~StatsSharedImpl() override {
+    // Ensure stats are destructed on the main thread when not shutting down.
+    // Otherwise stats held by raw pointer during main-thread operations such as
+    // stats sinks or admin endpoints can race destruction.
+    if (!alloc_.shuttingDown()) {
+      ASSERT_IS_MAIN_OR_TEST_THREAD();
+    }
+
     // MetricImpl must be explicitly cleared() before destruction, otherwise it
     // will not be able to access the SymbolTable& to free the symbols. An RAII
     // alternative would be to store the SymbolTable reference in the
@@ -562,10 +569,12 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
   sinked_text_readouts_.erase(text_readout.get());
 }
 
+void Allocator::setShuttingDown() { shutting_down_.store(true, std::memory_order_release); }
+
 void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
   Thread::LockGuard lock(mutex_);
   main_thread_dispatcher_ = &main_thread_dispatcher;
-  shutting_down_ = false;
+  shutting_down_.store(false, std::memory_order_release);
   drain_posted_ = false;
   drain_alive_ = std::make_shared<std::atomic<bool>>(true);
 }
@@ -574,7 +583,7 @@ void Allocator::shutdownThreading() {
   std::vector<Metric*> stats_to_delete;
   {
     Thread::LockGuard lock(mutex_);
-    shutting_down_ = true;
+    shutting_down_.store(true, std::memory_order_release);
     main_thread_dispatcher_ = nullptr;
     drain_posted_ = false;
     if (drain_alive_ != nullptr) {
@@ -595,7 +604,7 @@ void Allocator::shutdownThreading() {
 
 bool Allocator::enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
                                               std::shared_ptr<std::atomic<bool>>& post_alive) {
-  if (main_thread_dispatcher_ == nullptr || shutting_down_) {
+  if (main_thread_dispatcher_ == nullptr || shuttingDown()) {
     return false;
   }
   stats_to_delete_.push_back(metric);
@@ -621,7 +630,7 @@ void Allocator::drainStatsToDelete() {
   std::vector<Metric*> batch;
   {
     Thread::LockGuard lock(mutex_);
-    if (shutting_down_) {
+    if (shuttingDown()) {
       return;
     }
     batch.swap(stats_to_delete_);
@@ -650,7 +659,7 @@ void Allocator::drainStatsToDelete() {
     std::shared_ptr<std::atomic<bool>> post_alive;
     {
       Thread::LockGuard lock(mutex_);
-      if (!shutting_down_ && !drain_posted_ && main_thread_dispatcher_ != nullptr) {
+      if (!shuttingDown() && !drain_posted_ && main_thread_dispatcher_ != nullptr) {
         drain_posted_ = true;
         post_dispatcher = main_thread_dispatcher_;
         post_alive = drain_alive_;

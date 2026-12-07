@@ -239,6 +239,7 @@ public:
   const StatNameSet& wellKnownTags() const { return *well_known_tags_; }
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
+  bool shuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
@@ -653,6 +654,20 @@ private:
   StatSet<ParentHistogramImpl> histogram_set_ ABSL_GUARDED_BY(hist_mutex_);
   StatSet<ParentHistogramImpl> sinked_histograms_ ABSL_GUARDED_BY(hist_mutex_);
 
+  // Histograms IDs that are queued for cross-scope release. Because there
+  // can be a large number of histograms, all of which are released at once,
+  // (e.g. when a scope is deleted), it is likely more efficient to batch their
+  // cleanup, which would otherwise entail a post() per histogram per thread.
+  // Declared before deleted_histograms_ so these fields remain alive while
+  // deleted_histograms_ destructors call decHistogramRefCount().
+  std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
+
+  bool hist_drain_posted_ ABSL_GUARDED_BY(hist_mutex_){false};
+  std::shared_ptr<std::atomic<bool>> hist_drain_alive_ ABSL_GUARDED_BY(hist_mutex_);
+  std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
+  // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
+  std::vector<ParentHistogramImpl*> main_thread_histograms_to_delete_;
+
   // Retain storage for deleted stats; these are no longer in maps because the
   // matcher-pattern was established after they were created. Since the stats
   // are held by reference in code that expects them to be there, we can't
@@ -669,18 +684,6 @@ private:
   // which would otherwise entail a post() per scope per thread.
   std::vector<uint64_t> scopes_to_cleanup_ ABSL_GUARDED_BY(lock_);
   std::vector<CentralCacheEntrySharedPtr> central_cache_entries_to_cleanup_ ABSL_GUARDED_BY(lock_);
-
-  // Histograms IDs that are queued for cross-scope release. Because there
-  // can be a large number of histograms, all of which are released at once,
-  // (e.g. when a scope is deleted), it is likely more efficient to batch their
-  // cleanup, which would otherwise entail a post() per histogram per thread.
-  std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
-
-  bool hist_drain_posted_ ABSL_GUARDED_BY(hist_mutex_){false};
-  std::shared_ptr<std::atomic<bool>> hist_drain_alive_ ABSL_GUARDED_BY(hist_mutex_);
-  std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
-  // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
-  std::vector<ParentHistogramImpl*> main_thread_histograms_to_delete_;
 
   CounterSharedPtr counters_overflow_;
   CounterSharedPtr gauges_overflow_;

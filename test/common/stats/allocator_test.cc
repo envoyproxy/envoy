@@ -6,6 +6,7 @@
 
 #include "envoy/stats/sink.h"
 
+#include "source/common/common/thread.h"
 #include "source/common/stats/allocator.h"
 
 #include "test/common/stats/stat_test_utility.h"
@@ -148,6 +149,12 @@ TEST_F(AllocatorTest, RefCountDecAllocRaceOrganic) {
   absl::Notification go;
   for (uint32_t i = 0; i < num_threads; ++i) {
     threads.push_back(thread_factory.createThread([&]() {
+      // This test exercises bare Allocator ref-count races without threading
+      // initialized (no main-thread deferred deletion). Register each worker as
+      // a main thread to bypass the main-thread-only destruction assertion.
+      // See https://github.com/envoyproxy/envoy/pull/43958 and
+      // https://github.com/envoyproxy/envoy/issues/43836 for context.
+      Thread::MainThread main_thread;
       go.WaitForNotification();
       for (uint32_t i = 0; i < iters; ++i) {
         alloc_.makeCounter(counter_name, StatName(), {});
@@ -178,6 +185,9 @@ TEST_F(AllocatorTest, RefCountDecAllocRaceSynchronized) {
   alloc_.sync().enable();
   alloc_.sync().waitOn(Allocator::DecrementToZeroSyncPoint);
   Thread::ThreadPtr thread = thread_factory.createThread([&]() {
+    // Exercises bare Allocator synchronous 1->0 destruction without threading
+    // initialized; bypass the main-thread-only destruction assertion here.
+    Thread::MainThread main_thread;
     CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
     counter->inc();
     counter->reset(); // Blocks in thread synchronizer waiting on DecrementToZeroSyncPoint
@@ -210,6 +220,7 @@ TEST_F(AllocatorTest, RefCountNonFinalReleaseChurn) {
   absl::Notification go;
   for (uint32_t i = 0; i < num_threads; ++i) {
     threads.push_back(thread_factory.createThread([&, i]() {
+      Thread::MainThread main_thread;
       go.WaitForNotification();
       for (uint32_t iter = 0; iter < iters; ++iter) {
         if (i % 2 == 0) {
@@ -255,6 +266,9 @@ TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
     std::vector<Thread::ThreadPtr> threads;
     for (uint32_t i = 0; i < num_threads; ++i) {
       threads.push_back(thread_factory.createThread([copy = counter, &go]() mutable {
+        // Exercises bare Allocator synchronous cross-thread final release
+        // without threading initialized; bypass the main-thread assertion here.
+        Thread::MainThread main_thread;
         go.WaitForNotification();
         copy->inc();
         copy.reset(); // One of these releases is the final one.
