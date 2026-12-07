@@ -40,7 +40,8 @@ public:
    * Create a particular transport socket factory implementation.
    * @param config const Protobuf::Message& supplies the config message for the transport socket
    *        implementation.
-   * @param context TransportSocketFactoryContext& supplies the transport socket's context.
+   * @param context TransportSocketFactoryContext& supplies the transport socket's context. Its
+   *        init manager is only valid during this call.
    * @return absl::StatusOr<Network::UpstreamTransportSocketFactoryPtr> the transport socket factory
    * instance or error status. The returned TransportSocketFactoryPtr should not be nullptr.
    *
