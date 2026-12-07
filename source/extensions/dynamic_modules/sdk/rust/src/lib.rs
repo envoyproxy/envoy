@@ -2053,7 +2053,7 @@ pub static NEW_CLUSTER_CONFIG_FUNCTION: OnceLock<NewClusterConfigFunction> = Onc
 /// impl ClusterLb for MyClusterLb {
 ///   fn choose_host(
 ///     &mut self,
-///     _context: Option<&dyn ClusterLbContext>,
+///     _context: Option<&mut dyn ClusterLbContext>,
 ///     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
 ///   ) -> HostSelectionResult {
 ///     HostSelectionResult::NoHost

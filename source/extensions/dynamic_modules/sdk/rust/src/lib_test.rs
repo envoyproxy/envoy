@@ -9412,7 +9412,7 @@ fn test_cluster_lb_choose_host_with_context() {
   impl cluster::ClusterLb for TestClusterLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       let ctx = context.expect("context should be Some");
@@ -9431,7 +9431,7 @@ fn test_cluster_lb_choose_host_with_context() {
   let mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
 
   let mut lb = TestClusterLb;
-  let result = lb.choose_host(Some(&mock_ctx), Box::new(mock_completion));
+  let result = lb.choose_host(Some(&mut mock_ctx), Box::new(mock_completion));
   match result {
     cluster::HostSelectionResult::Selected(host) => assert_eq!(host, 0x1234 as *mut _),
     _ => panic!("Expected Selected"),
@@ -9444,7 +9444,7 @@ fn test_cluster_lb_choose_host_without_context() {
   impl cluster::ClusterLb for TestClusterLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       assert!(context.is_none());
@@ -9480,7 +9480,7 @@ fn test_cluster_lb_choose_host_async_pending() {
   impl cluster::ClusterLb for TestAsyncLb {
     fn choose_host(
       &mut self,
-      _context: Option<&dyn cluster::ClusterLbContext>,
+      _context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       cluster::HostSelectionResult::AsyncPending(Box::new(TestAsyncHandle {
@@ -9511,7 +9511,7 @@ fn test_cluster_lb_context_full_workflow() {
   impl cluster::ClusterLb for SniBasedLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       let ctx = match context {
@@ -9560,7 +9560,7 @@ fn test_cluster_lb_context_full_workflow() {
 
   let mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
   let mut lb = SniBasedLb;
-  let result = lb.choose_host(Some(&mock_ctx), Box::new(mock_completion));
+  let result = lb.choose_host(Some(&mut mock_ctx), Box::new(mock_completion));
   match result {
     cluster::HostSelectionResult::Selected(host) => assert_eq!(host, 0xABCD as *mut _),
     _ => panic!("Expected Selected"),
@@ -9615,7 +9615,7 @@ fn test_async_host_selection_with_stored_completion() {
   impl cluster::ClusterLb for DnsResolvingLb {
     fn choose_host(
       &mut self,
-      _context: Option<&dyn cluster::ClusterLbContext>,
+      _context: Option<&mut dyn cluster::ClusterLbContext>,
       async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       self.pending_completion = Some(async_completion);

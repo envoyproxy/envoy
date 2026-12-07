@@ -13361,9 +13361,8 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_downstream_connection_
  * @return true if the operation is successful, false otherwise.
  *
  * Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- * is guaranteed to be valid for the duration of the current host-selection callback, also when the
- * module sets the same key again during it. Call this and the filter state setters only on the
- * thread that runs host selection for the request.
+ * is guaranteed to be valid until the end of the current host-selection callback unless the module
+ * sets the same key again.
  */
 bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
