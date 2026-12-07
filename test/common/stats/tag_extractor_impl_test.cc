@@ -230,6 +230,17 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   regex_tester.testRegex("listener.admin.ssl.ciphers.AES256-SHA", "listener.admin.ssl.ciphers",
                          {cipher_name});
 
+  // HelloRetryRequests, by curve
+  Tag curve_name;
+  curve_name.name_ = tag_names.SSL_CURVE;
+  curve_name.value_ = "P-384";
+
+  listener_address.value_ = "127.0.0.1_0";
+  regex_tester.testRegex("listener.127.0.0.1_0.ssl.hello_retry_requests.P-384",
+                         "listener.ssl.hello_retry_requests", {listener_address, curve_name});
+  regex_tester.testRegex("cluster.ratelimit.ssl.hello_retry_requests.P-384",
+                         "cluster.ssl.hello_retry_requests", {cluster_tag, curve_name});
+
   // Mongo
   Tag mongo_prefix;
   mongo_prefix.name_ = tag_names.MONGO_PREFIX;

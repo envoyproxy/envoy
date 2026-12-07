@@ -64,6 +64,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
@@ -1063,12 +1064,16 @@ public:
     return *this;
   }
 
-  // A stat that neither the server nor the client counts.
-  TestUtilOptionsV2& setNotExpectedStats(const std::string& not_expected_stats) {
-    not_expected_stats_ = not_expected_stats;
+  // On both the server and the client, the counters whose names start with `stat_prefix` sum to
+  // `expected_sum`, so a counter with an unexpected name under the prefix is caught too.
+  TestUtilOptionsV2& setExpectedStatPrefixSum(const std::string& stat_prefix,
+                                              uint64_t expected_sum) {
+    expected_stat_prefix_ = stat_prefix;
+    expected_stat_prefix_sum_ = expected_sum;
     return *this;
   }
-  const std::string& notExpectedStats() const { return not_expected_stats_; }
+  const std::string& expectedStatPrefix() const { return expected_stat_prefix_; }
+  uint64_t expectedStatPrefixSum() const { return expected_stat_prefix_sum_; }
 
   TestUtilOptionsV2& setClientSession(const std::string& client_session) {
     client_session_ = client_session;
@@ -1167,7 +1172,8 @@ private:
   const envoy::config::listener::v3::Listener& listener_;
   const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& client_ctx_proto_;
   std::string expected_client_stats_;
-  std::string not_expected_stats_;
+  std::string expected_stat_prefix_;
+  uint64_t expected_stat_prefix_sum_{};
 
   std::string client_session_;
   std::string expected_cipher_suite_;
@@ -1405,11 +1411,16 @@ void testUtilV2(const TestUtilOptionsV2& options) {
               client_stats_store.counter(options.expectedClientStats()).value());
   }
 
-  if (!options.notExpectedStats().empty()) {
-    EXPECT_EQ(0UL, server_stats_store.counter(options.notExpectedStats()).value())
-        << options.notExpectedStats();
-    EXPECT_EQ(0UL, client_stats_store.counter(options.notExpectedStats()).value())
-        << options.notExpectedStats();
+  if (!options.expectedStatPrefix().empty()) {
+    for (Stats::TestUtil::TestStore* store : {&server_stats_store, &client_stats_store}) {
+      uint64_t sum = 0;
+      for (const Stats::CounterSharedPtr& counter : store->counters()) {
+        if (absl::StartsWith(counter->name(), options.expectedStatPrefix())) {
+          sum += counter->value();
+        }
+      }
+      EXPECT_EQ(options.expectedStatPrefixSum(), sum) << options.expectedStatPrefix();
+    }
   }
 
   if (options.expectSuccess()) {
@@ -7958,8 +7969,8 @@ TEST_P(SslSocketTest, EcdhCurves) {
 // A TLS 1.3 handshake needs a HelloRetryRequest when the client's first ClientHello has no key
 // share for the curve that the server picks. The client only sends a key share for its first curve
 // here, so a server that prefers the second curve asks for another one. Both sides count the retry
-// by the curve that was negotiated. OpenSSL doesn't tell whether a handshake used a
-// HelloRetryRequest.
+// by the curve that was negotiated, and nothing else under ssl.hello_retry_requests. OpenSSL
+// doesn't tell whether a handshake used a HelloRetryRequest.
 BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
@@ -7983,11 +7994,13 @@ BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
   client_params->add_ecdh_curves("P-384");
 
   // The client sends a P-256 key share, and the server, which prefers P-384, asks for a P-384 one.
+  const std::string hello_retry_requests = "ssl.hello_retry_requests.";
   TestUtilOptionsV2 retry_test_options(listener, client, true, version_);
   retry_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
       .setExpectedTlsGroup("P-384")
       .setExpectedServerStats("ssl.hello_retry_requests.P-384")
-      .setExpectedClientStats("ssl.hello_retry_requests.P-384");
+      .setExpectedClientStats("ssl.hello_retry_requests.P-384")
+      .setExpectedStatPrefixSum(hello_retry_requests, 1);
   testUtilV2(retry_test_options);
 
   // TLS 1.2 has no key shares, so the server's choice needs no retry.
@@ -7995,7 +8008,7 @@ BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
   tls12_test_options.setClientTlsVersion(TlsParameters::TLSv1_2)
       .setExpectedTlsGroup("P-384")
       .setExpectedServerStats("ssl.curves.P-384")
-      .setNotExpectedStats("ssl.hello_retry_requests.P-384");
+      .setExpectedStatPrefixSum(hello_retry_requests, 0);
   testUtilV2(tls12_test_options);
 
   // When the server prefers the client's first curve, the client's key share matches.
@@ -8007,7 +8020,7 @@ BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
   match_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
       .setExpectedTlsGroup("P-256")
       .setExpectedServerStats("ssl.curves.P-256")
-      .setNotExpectedStats("ssl.hello_retry_requests.P-256");
+      .setExpectedStatPrefixSum(hello_retry_requests, 0);
   testUtilV2(match_test_options);
 }
 

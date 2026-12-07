@@ -16,7 +16,7 @@
    ocsp_staple_requests, Counter, Total TLS connections where the client requested an OCSP staple
    ciphers.<cipher>, Counter, Total successful TLS connections that used cipher <cipher>
    curves.<curve>, Counter, Total successful TLS connections that used ECDHE curve <curve>
-   hello_retry_requests.<curve>, Counter, Total successful TLS 1.3 connections that used ECDHE curve <curve> after a HelloRetryRequest because the first ClientHello had no key share for it; not counted in builds that use OpenSSL
+   hello_retry_requests.<curve>, Counter, "Total successful TLS 1.3 connections that used ECDHE curve <curve> after a HelloRetryRequest, which Envoy sent as a server or received as a client. Envoy sends one when the first ClientHello had no key share for <curve>; a server can also send one to ask only for a cookie. Not counted in builds that use OpenSSL"
    sigalgs.<sigalg>, Counter, Total successful TLS connections in which the peer signed with signature algorithm <sigalg>
    local_sigalgs.<sigalg>, Counter, Total successful TLS connections in which Envoy signed with signature algorithm <sigalg>; resumed sessions are not counted
    versions.<version>, Counter, Total successful TLS connections that used protocol version <version>
