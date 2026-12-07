@@ -3,84 +3,120 @@
 TLS
 ===
 
-Envoy supports both :ref:`TLS termination <envoy_v3_api_field_config.listener.v3.FilterChain.transport_socket>` in listeners as well as
-:ref:`TLS origination <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket>` when making connections to upstream
-clusters. Support is sufficient for Envoy to perform standard edge proxy duties for modern web
-services as well as to initiate connections with external services that have advanced TLS
-requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
+Envoy can terminate TLS from downstream clients, and originate TLS to upstream servers:
 
-* **Configurable ciphers**: Each TLS listener and client can specify the ciphers that it supports.
-* **Client certificates**: Upstream/client connections can present a client certificate in addition
-  to server certificate verification.
-* **Certificate verification and pinning**: Certificate verification options include basic chain
-  verification, subject name verification, and hash pinning.
-* **Certificate revocation**: Envoy can check peer certificates against a certificate revocation list
-  (CRL) if one is :ref:`provided <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.crl>`.
-* **ALPN**: TLS listeners support ALPN. The HTTP connection manager uses this information (in
-  addition to protocol inference) to determine whether a client is speaking HTTP/1.1 or HTTP/2.
-* **SNI**: SNI is supported for both server (listener) and client (upstream) connections.
-* **Session resumption**: Server connections support resuming previous sessions via TLS session
-  tickets (see `RFC 5077 <https://www.ietf.org/rfc/rfc5077.txt>`_). Resumption can be performed
-  across hot restarts and between parallel Envoy instances (typically useful in a front proxy
-  configuration).
-* **BoringSSL private key methods**: TLS private key operations (signing and decrypting) can be
-  performed asynchronously from :ref:`an extension <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.PrivateKeyProvider>`. This allows extending Envoy to support various key
-  management schemes (such as TPM) and TLS acceleration. This mechanism uses
-  `BoringSSL private key method interface <https://github.com/google/boringssl/blob/c0b4c72b6d4c6f4828a373ec454bd646390017d4/include/openssl/ssl.h#L1169>`_.
-* **OCSP Stapling**: Online Certificate Stapling Protocol responses may be stapled to certificates.
+Terminating TLS
+    A :ref:`DownstreamTlsContext <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>`
+    in the :ref:`transport socket <envoy_v3_api_field_config.listener.v3.FilterChain.transport_socket>`
+    of a listener's filter chain.
+Originating TLS
+    An :ref:`UpstreamTlsContext <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>`
+    in the :ref:`transport socket <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket>`
+    of a cluster.
 
-Underlying implementation
--------------------------
+Both have a :ref:`CommonTlsContext <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CommonTlsContext>`,
+with:
 
-Currently Envoy is written to use `BoringSSL <https://boringssl.googlesource.com/boringssl>`_ as the
-default TLS provider.
+Certificates
+    The certificates that Envoy presents. A downstream context can have several, and Envoy
+    :ref:`selects one <arch_overview_ssl_cert_select>` for each connection. An upstream context
+    can have one, which it presents as a client certificate, for mutual TLS (or, with a certificate
+    selector, :ref:`several <arch_overview_ssl_cert_select>`). Without one, Envoy only verifies the
+    server.
+Verification
+    How Envoy verifies the peer's certificate: its chain to trusted CAs, its subject alternative
+    names (SANs), hashes of the certificate or its public key, and certificate revocation lists.
+    It is :ref:`not enabled by default <arch_overview_ssl_enabling_verification>`.
+Parameters
+    The :ref:`TLS versions, cipher suites, groups and signature algorithms
+    <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.TlsParameters>`. By default, TLS 1.2
+    and 1.3.
+ALPN
+    The :ref:`protocols <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.alpn_protocols>`
+    offered or accepted. The HTTP connection manager uses the negotiated protocol to choose between
+    HTTP/1.1 and HTTP/2.
 
-`OpenSSL <https://openssl.org>`_ can also be used as an alternative, when Envoy is built using
-the ``--config=openssl`` Bazel option. OpenSSL libraries are not statically linked into the main Envoy executable;
-they must be present at runtime and are loaded dynamically. HTTP/3 (QUIC) is not available with OpenSSL builds.
-OpenSSL builds are not currently covered by the :repo:`Envoy security policy <SECURITY.md>`.
+Also:
+
+SNI
+    Downstream, the SNI selects the :ref:`filter chain
+    <envoy_v3_api_field_config.listener.v3.FilterChainMatch.server_names>` and the certificate.
+    Upstream, Envoy sends the :ref:`configured SNI
+    <envoy_v3_api_field_extensions.transport_sockets.tls.v3.UpstreamTlsContext.sni>`, or with
+    :ref:`auto_host_sni <envoy_v3_api_field_extensions.transport_sockets.tls.v3.UpstreamTlsContext.auto_host_sni>`,
+    the upstream host's name.
+Session resumption
+    Downstream, Envoy issues session tickets (`RFC 5077 <https://www.ietf.org/rfc/rfc5077.txt>`_).
+    With :ref:`configured keys <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.session_ticket_keys>`,
+    sessions can be resumed across hot restarts and on other Envoy instances; without them, only on
+    the same instance. For TLS 1.2, it also keeps a session cache. Upstream, Envoy keeps
+    :ref:`session keys <envoy_v3_api_field_extensions.transport_sockets.tls.v3.UpstreamTlsContext.max_session_keys>`
+    (one by default) to resume sessions.
+Secrets from SDS
+    Certificates, trusted CAs and session ticket keys can be :ref:`fetched and rotated
+    <arch_overview_ssl_sds>` with SDS.
+OCSP stapling
+    Downstream, Envoy can :ref:`staple OCSP responses <arch_overview_ssl_ocsp_stapling>` to its
+    certificates.
+Private key providers
+    Private key operations (signing and decrypting) can be done asynchronously by :ref:`an extension
+    <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.PrivateKeyProvider>`, for keys in
+    hardware such as a TPM, or for TLS acceleration. They use the `BoringSSL private key method
+    interface <https://github.com/google/boringssl/blob/c0b4c72b6d4c6f4828a373ec454bd646390017d4/include/openssl/ssl.h#L1169>`_.
+Extensions
+    :ref:`Certificate validators <arch_overview_ssl_custom_validator>`, :ref:`certificate selectors
+    <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_tls_certificate_selector>`
+    and :ref:`handshakers <arch_overview_ssl_custom_handshaker>`.
+
+TLS stats are listed for :ref:`listeners <config_listener_stats_tls>` and :ref:`clusters
+<config_cluster_manager_cluster_stats_tls>`. :ref:`Errors <arch_overview_ssl_trouble_shooting>`
+can be written to access logs.
+
+TLS libraries
+-------------
+
+Envoy uses `BoringSSL <https://boringssl.googlesource.com/boringssl>`_ by default.
+
+It can be built with `OpenSSL <https://openssl.org>`_ instead, with the ``--config=openssl`` Bazel
+option. OpenSSL (3.5 or later) is not linked into Envoy: it is loaded at runtime. HTTP/3 is not
+available, and OpenSSL builds are not covered by the :repo:`Envoy security policy <SECURITY.md>`.
+
+See :repo:`bazel/SSL.md` for the build options.
 
 .. _arch_overview_ssl_fips:
 
-FIPS 140-2
-----------
+FIPS
+^^^^
 
-BoringSSL can be built in a
-`FIPS-compliant mode <https://boringssl.googlesource.com/boringssl/+/main/crypto/fipsmodule/FIPS.md>`_,
-following the build instructions from the `Security Policy for BoringCrypto module
-<https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp3678.pdf>`_,
-using ``--config=boringssl-fips`` Bazel option. Currently, the BoringSSL/FIPS build will only work Linux-x86_64.
+BoringSSL can be built in its
+`FIPS mode <https://boringssl.googlesource.com/boringssl/+/main/crypto/fipsmodule/FIPS.md>`_, with
+the ``--config=boringssl-fips`` Bazel option. The Envoy project supports and tests this build on
+Linux x86_64. Its :option:`--version` output shows ``BoringSSL-FIPS``. In FIPS mode, the default
+cipher suites and groups are FIPS approved ones.
 
-When Envoy has been built for FIPS, you should see ``BoringSSL-FIPS``
-in the :option:`--version` output. When built with OpenSSL, the output will show ``OpenSSL``.
+OpenSSL builds use FIPS mode if OpenSSL, or the operating system, is configured for it.
 
-It's important to note that while using FIPS-compliant module is necessary for FIPS compliance,
-it's not sufficient by itself, and depending on the context, additional steps might be necessary.
-The extra requirements may include using only approved algorithms and/or using only private keys
-generated by a module operating in FIPS-approved mode. For more information, please refer to the
-`Security Policy for BoringCrypto module
-<https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp3678.pdf>`_
-and/or an `accredited CMVP laboratory <https://csrc.nist.gov/projects/testing-laboratories>`_.
+A FIPS module is needed for FIPS compliance, but is not enough by itself. You may also need, for
+example, to use only approved algorithms, or only private keys generated by a module in FIPS mode.
+See the security policy of the module, or an `accredited CMVP laboratory
+<https://csrc.nist.gov/projects/testing-laboratories>`_.
 
 .. _arch_overview_ssl_pqc:
 
-Post-Quantum Cryptography (PQC)
--------------------------------
+Post-quantum key exchange
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Envoy's BoringSSL backend supports post-quantum key exchange via **X25519MLKEM768**, a hybrid
-key exchange that combines the classical X25519 elliptic-curve Diffie-Hellman with the ML-KEM-768
-(formerly CRYSTALS-Kyber) post-quantum key encapsulation mechanism. This provides
-protection against "harvest now, decrypt later" attacks by quantum computers while maintaining
-compatibility with existing infrastructure through the hybrid construction.
+With BoringSSL, the default groups of both downstream and upstream contexts start with
+**X25519MLKEM768**: a hybrid of X25519 and the post-quantum ML-KEM-768. It protects against
+"harvest now, decrypt later" attacks by quantum computers. Peers that do not support it fall back
+to X25519, P-256 or P-384 (P-256 or P-384 in FIPS mode).
 
-X25519MLKEM768 is included in the default ECDH curves for both downstream and upstream TLS
-connections (including FIPS builds). Peers that do not support ML-KEM will gracefully fall back to
-X25519, P-256 or P-384 via standard TLS group negotiation.
+It adds about 1 KB to the ``ClientHello`` and ``ServerHello``, which can add packets to the
+handshake.
 
-To disable post-quantum key exchange, set the runtime flag
-``envoy.reloadable_features.pqc_default_ecdh_curves`` to ``false``, or explicitly configure
-the ``ecdh_curves`` field in
-:ref:`TlsParameters <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.TlsParameters>`:
+To turn it off, set the runtime flag ``envoy.reloadable_features.pqc_default_ecdh_curves`` to
+``false``, or set the :ref:`ecdh_curves
+<envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.ecdh_curves>`. For example:
 
 .. yamlinclude:: _include/ssl-pqc.yaml
    :path:
@@ -89,23 +125,37 @@ the ``ecdh_curves`` field in
       transport_socket
    :emphasize: typed_config.common_tls_context.tls_params.ecdh_curves
 
-
-Performance considerations
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-X25519MLKEM768 adds approximately 1 KB to the TLS ``ClientHello`` and ``ServerHello``. This may increase
-the number of packets sent in each direction of the handshake which may affect performance.
-
 .. _arch_overview_ssl_enabling_verification:
 
 Enabling certificate verification
 ---------------------------------
 
-Certificate verification of both upstream and downstream connections is not enabled unless the
-validation context specifies one or more trusted authority certificates.
+Envoy does not verify the peer's certificate unless the :ref:`validation context
+<envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CertificateValidationContext>` says how:
 
-Example configuration
-^^^^^^^^^^^^^^^^^^^^^
+:ref:`trusted_ca <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.trusted_ca>`
+    Verifies that the certificate chains to one of these CAs. It does not check whose certificate
+    it is: for that, add SAN matching.
+:ref:`match_typed_subject_alt_names <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.match_typed_subject_alt_names>`
+    Verifies that the certificate has a matching SAN. Upstream,
+    :ref:`auto_sni_san_validation <envoy_v3_api_field_extensions.transport_sockets.tls.v3.UpstreamTlsContext.auto_sni_san_validation>`
+    matches the SNI sent instead.
+:ref:`verify_certificate_hash <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.verify_certificate_hash>`, :ref:`verify_certificate_spki <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.verify_certificate_spki>`
+    Pins the certificate, or its public key, by hash.
+:ref:`crl <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.crl>`
+    Rejects revoked certificates.
+
+SAN matching and CRLs need ``trusted_ca``: without it, the configuration is rejected. Only the
+hash pins can be used without it.
+
+Downstream, with only ``trusted_ca``, Envoy asks clients for a certificate, but accepts connections
+without one, unless
+:ref:`require_client_certificate <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.require_client_certificate>`
+is set. With SAN matching or pins, it requires one.
+
+For example, a listener that verifies client certificates against a CA, and a cluster that
+verifies the upstream's certificate against the system CAs, and that it is for ``foo``, as cURL
+would:
 
 .. yamlinclude:: _include/ssl.yaml
     :path: static_resources
@@ -113,185 +163,165 @@ Example configuration
        listeners[name=listener_0].filter_chains[0].transport_socket
        clusters[name=some_service].transport_socket
 
-*/etc/ssl/certs/ca-certificates.crt* is the default path for the system CA bundle on Debian systems.
-:ref:`trusted_ca <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.trusted_ca>` along with
-:ref:`match_typed_subject_alt_names <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.match_typed_subject_alt_names>`
-makes Envoy verify the server identity of *127.0.0.1:1234* as "foo" in the same way as e.g. cURL
-does on standard Debian installations. Common paths for system CA bundles on Linux and BSD are:
+``/etc/ssl/certs/ca-certificates.crt`` is the system CA bundle on Debian. Elsewhere, it is usually
+one of:
 
-* /etc/ssl/certs/ca-certificates.crt (Debian/Ubuntu/Gentoo etc.)
-* /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (CentOS/RHEL 7)
-* /etc/pki/tls/certs/ca-bundle.crt (Fedora/RHEL 6)
-* /etc/ssl/ca-bundle.pem (OpenSUSE)
-* /usr/local/etc/ssl/cert.pem (FreeBSD)
-* /etc/ssl/cert.pem (OpenBSD)
+* ``/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`` (CentOS/RHEL 7)
+* ``/etc/pki/tls/certs/ca-bundle.crt`` (Fedora/RHEL 6)
+* ``/etc/ssl/ca-bundle.pem`` (OpenSUSE)
+* ``/usr/local/etc/ssl/cert.pem`` (FreeBSD)
+* ``/etc/ssl/cert.pem`` (OpenBSD)
 
-See the reference for :ref:`UpstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>` and
-:ref:`DownstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` for other TLS options.
+.. _arch_overview_ssl_custom_validator:
 
-.. attention::
+Custom certificate validators
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-  If only :ref:`trusted_ca <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.trusted_ca>` is
-  specified, Envoy will verify the certificate chain of the presented certificate, but not its
-  subject name, hash, etc. Other validation context configuration is typically required depending
-  on the deployment.
-
-Custom Certificate Validator
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-The configuration explained above is used by the "default" certificate validator.
-Envoy also supports custom validators in ``envoy.tls.cert_validator`` extension category which can be
-configured on :ref:`CertificateValidationContext <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CertificateValidationContext>`.
-
-For example, Envoy can be configured to verify peer certificates following the `SPIFFE <https://github.com/spiffe/spiffe>`_ specification
-with multiple trust bundles in a single listener or cluster.
-For more detail, please refer to :ref:`the documentation of custom_validator_config field<envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.custom_validator_config>`.
+The options above are those of the default validator. A :ref:`custom validator
+<envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.custom_validator_config>`
+(in the ``envoy.tls.cert_validator`` extension category) can replace it: for example, to verify
+`SPIFFE <https://github.com/spiffe/spiffe>`_ certificates, with a trust bundle for each trust
+domain.
 
 .. _arch_overview_ssl_cert_select:
 
 Certificate selection
 ---------------------
 
-:ref:`DownstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` support multiple TLS
-certificates. These may be a mix of RSA and ECDSA certificates for multiple server name patterns.
+A downstream context can have several certificates, RSA and ECDSA (P-256, P-384 or P-521), for
+different server names. A :ref:`certificate selector
+<envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_tls_certificate_selector>`
+can replace the default selection, described here.
 
-Certificate config/loading rules:
+The server names of a certificate are its DNS SANs, or if it has no SANs, its subject common name.
+A wildcard name, such as ``*.example.com``, matches one label: ``test.example.com``, but not
+``a.test.example.com``. If several certificates of the same key type have the same name, the first
+is used for it. Static and SDS certificates cannot be mixed in one context.
 
-* DNS SANs or Subject Common Name is extracted as server name pattern to match SNI during handshake. Subject Common Name is not used if DNS SANs are present in the certificate.
-* FQDN like "test.example.com" and wildcard like "\*.example.com" are valid at the same time, which will be loaded
-  as two different server name patterns.
-* If multiple certificates of a particular type (RSA or ECDSA) are specified for the same name or name pattern, the first one loaded is used for that name.
-* Non-P-256, P-384 or P-521 server ECDSA certificates are rejected.
-* Static and SDS certificates may not be mixed in a given :ref:`DownstreamTlsContext
-  <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>`.
+For each connection, Envoy looks for a certificate:
 
-Certificate selection rules:
+1. That exactly matches the SNI.
+2. If there is none, that matches the SNI with a wildcard.
+3. If there is no SNI, or (with :ref:`full_scan_certs_on_sni_mismatch
+   <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`)
+   no certificate matched it, of all of the certificates.
 
-* If the client supports SNI, e.g. SNI is "test.example.com", it looks for a cert that exactly matches to the SNI.
-  If the certificate adheres to the OCSP policy and matches to key type, it is selected for handshake.
-  If the certificate adheres to the OCSP policy, but key type is RSA while client is ECDSA capable, it is marked as
-  as the candidate and continues searching until a cert is selected with perfect match or certs exhausted.
-  Candidate will be selected for handshake if there is no perfect match.
-* If the client supports SNI, but no cert is selected from certs that exactly matches to SNI, it matches on wildcard server name.
-  e.g. if SNI is "test.example.com", a certificate with "test.example.com" will be preferred over "\*.example.com". And wildcard
-  matching only works for 1 level of depth, so "\*.com" will not be a match for "test.example.com".
-  Afterwards, it execuates OCSP and key type checking on each cert which is the same as what happens after exact SNI matching.
-* If no cert is selected from certs that matches wildcard name, the candidate cert is selected for handshake if it is present.
-  If there is no candidate, check :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`,
-  go to full scan all certificates if it is enabled, otherwise pick the first certificate for handshake.
-* If the client does not provide SNI at all, go to full scan no matter :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`
-  is false or true.
-* Full scan execuates OCSP and key type checking on each cert which is the same as described above in exact SNI matching.
-  It falls back to the first cert in the whole list if there is no cert selected.
-* Currently only two kinds of key type are supported, RSA or ECDSA. If the client supports P-256, P-384 or P-521 ECDSA, the P-256, P-384 or P-521 ECDSA certificate
-  is preferred over RSA. The certificate that it falls back to might result in a failed handshake. For instance, a client only supports
-  RSA certificates and the certificate only support ECDSA.
-* The final selected certificate must adhere to the OCSP policy. If no such certificate is found, the connection is refused.
+At each step, a certificate is chosen if it suits the client's key type, and its :ref:`OCSP
+<arch_overview_ssl_ocsp_stapling>` response suits the staple policy. Clients that support ECDSA
+get an ECDSA certificate with a curve they support, or if there is none, an RSA certificate.
+
+If no certificate suits, Envoy uses the first certificate. This may fail the handshake, for
+example for a client that only supports RSA, when the certificate is ECDSA. If the client asked
+for an OCSP staple, and the certificate fails the OCSP policy, the connection is refused.
 
 .. note::
-  With the support of SNI-based certificate selection, it allows configuring large number of certificates for multiple hostnames.
-  :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`
-  is introduced to determine if we continue full scan on SNI mismatch when the client provides SNI. SNI mismatch contains two cases in this context, one is there is no cert that matches to SNI,
-  another one is there are certs matches to SNI while OCSP policy fails on those certs. The :ref:`full_scan_certs_on_sni_mismatch <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.full_scan_certs_on_sni_mismatch>`
-  defaults to false, so full scan is disabled by default. If full scan is enabled, it will look for the cert from the whole cert list on SNI mismatch,
-  this could be a problem for a potential DoS attack because of O(n) complexity.
 
+  ``full_scan_certs_on_sni_mismatch`` is off by default: a full scan for each connection is O(n) in
+  the number of certificates, which a client could use for denial of service.
 
-Only a single TLS certificate is supported today for :ref:`UpstreamTlsContexts
-<envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>`.
+An upstream context can have only one certificate, unless it has a certificate selector, and
+:ref:`max_session_keys <envoy_v3_api_field_extensions.transport_sockets.tls.v3.UpstreamTlsContext.max_session_keys>`
+is ``0``, which turns off session resumption.
+
+.. _arch_overview_ssl_sds:
 
 Secret discovery service (SDS)
 ------------------------------
 
-TLS certificates can be specified in the static resource or can be fetched remotely.
-Certificate rotation is supported for static resources by sourcing :ref:`SDS configuration from the filesystem <xds_certificate_rotation>` or by pushing updates from the SDS server.
-Please see :ref:`SDS <config_secret_discovery_service>` for details.
+Certificates, keys and trusted CAs can be in the configuration, or be SDS secrets, fetched from an
+:ref:`SDS <config_secret_discovery_service>` server, or from :ref:`files that Envoy watches
+<xds_certificate_rotation>`. SDS secrets are rotated when they change. Secrets in the
+configuration, including those read from files it names, are only reloaded with the
+configuration.
 
 .. _arch_overview_ssl_ocsp_stapling:
 
-OCSP Stapling
+OCSP stapling
 -------------
 
-:ref:`DownstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>` support
-stapling an Online Certificate Status Protocol (OCSP) response to a TLS certificate during the handshake. The
-``ocsp_staple`` field allows the operator to supply a pre-computed OCSP response per-certificate in the context.
-A single response may not pertain to multiple certificates. If provided, OCSP responses must be valid and
-affirm the certificate has not been revoked. Expired OCSP responses are accepted, but may cause downstream
-connection errors depending on the OCSP staple policy.
+A downstream context can staple an Online Certificate Status Protocol (OCSP) response to each of
+its certificates, from the certificate's :ref:`ocsp_staple
+<envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsCertificate.ocsp_staple>`. The response
+must be for that certificate, and say that it has not been revoked.
 
-:ref:`DownstreamTlsContexts <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.DownstreamTlsContext>`
-support an ``ocsp_staple_policy`` field to control whether Envoy should stop using a certificate or
-continue without stapling when its associated OCSP response is missing or expired.
-Certificates marked as `must-staple <https://tools.ietf.org/html/rfc7633>`_ require a
-valid OCSP response regardless of the OCSP staple policy. In practice, a must-staple certificate causes
-cEnvoy to behave as if the OCSP staple policy is :ref:`MUST_STAPLE<envoy_v3_api_enum_value_extensions.transport_sockets.tls.v3.DownstreamTlsContext.OcspStaplePolicy.MUST_STAPLE>`.
-Envoy will not use a must-staple certificate for new connections after its OCSP response expires.
+Envoy staples it for clients that ask for it, with the ``status_request`` extension. The
+:ref:`staple policy <envoy_v3_api_field_extensions.transport_sockets.tls.v3.DownstreamTlsContext.ocsp_staple_policy>`
+says what Envoy does when the response is missing or expired:
 
-OCSP responses are never stapled to TLS requests that do not indicate support for OCSP stapling
-via the ``status_request`` extension.
+:ref:`LENIENT_STAPLING <envoy_v3_api_enum_value_extensions.transport_sockets.tls.v3.DownstreamTlsContext.OcspStaplePolicy.LENIENT_STAPLING>` (the default)
+    Uses the certificate without a staple.
+:ref:`STRICT_STAPLING <envoy_v3_api_enum_value_extensions.transport_sockets.tls.v3.DownstreamTlsContext.OcspStaplePolicy.STRICT_STAPLING>`
+    Uses the certificate without a staple if the response is missing, but not if it has expired.
+:ref:`MUST_STAPLE <envoy_v3_api_enum_value_extensions.transport_sockets.tls.v3.DownstreamTlsContext.OcspStaplePolicy.MUST_STAPLE>`
+    A missing response is a configuration error. An expired one stops the certificate being used.
 
-OCSP responses are ignored for :ref:`UpstreamTlsContexts
-<envoy_v3_api_msg_extensions.transport_sockets.tls.v3.UpstreamTlsContext>`.
+`Must-staple <https://tools.ietf.org/html/rfc7633>`_ certificates always use ``MUST_STAPLE``.
+
+Upstream contexts ignore OCSP responses.
 
 .. _arch_overview_ssl_auth_filter:
 
 Authentication filter
 ---------------------
 
-Envoy provides a network filter that performs TLS client authentication via principals fetched from
-a REST VPN service. This filter matches the presented client certificate hash against the principal
-list to determine whether the connection should be allowed or not. Optional IP allowlisting can
-also be configured. This functionality can be used to build edge proxy VPN support for web
-infrastructure.
-
-Client TLS authentication filter :ref:`configuration reference
-<config_network_filters_client_ssl_auth>`.
+The :ref:`client TLS authentication filter <config_network_filters_client_ssl_auth>` allows
+connections whose client certificate hash is in a list of principals, fetched from a REST
+service, or whose address is in an IP allowlist. It can be used to build VPN-like access to web
+services at the edge.
 
 .. _arch_overview_ssl_custom_handshaker:
 
 Custom handshaker extension
 ---------------------------
 
-The :ref:`CommonTlsContext <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_handshaker>`
-has a ``custom_handshaker`` extension which can be used to override SSL handshake
-behavior entirely. This is useful for implementing any TLS behavior which is
-difficult to express with callbacks. It is not necessary to write a custom
-handshaker to use private key methods, see the
-:ref:`private key method interface <arch_overview_ssl>` described above.
+A :ref:`custom handshaker <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_handshaker>`
+can replace the TLS handshake, for behavior that is hard to express with callbacks. It is not
+needed to use private key providers.
 
-To avoid reimplementing all of the `Ssl::ConnectionInfo <https://github.com/envoyproxy/envoy/blob/64bd6311bcc8f5b18ce44997ae22ff07ecccfe04/include/envoy/ssl/connection.h#L19>`_ interface, a custom
-implementation might choose to extend
-`Envoy::Extensions::TransportSockets::Tls::SslHandshakerImpl <https://github.com/envoyproxy/envoy/blob/64bd6311bcc8f5b18ce44997ae22ff07ecccfe04/source/extensions/transport_sockets/tls/ssl_handshaker.h#L40>`_.
+A custom handshaker can extend :repo:`SslHandshakerImpl <source/common/tls/ssl_handshaker.h>`, to
+reuse its implementation of :repo:`Ssl::ConnectionInfo <envoy/ssl/connection.h>`. It declares
+which TLS features it handles in its :repo:`HandshakerCapabilities <envoy/ssl/handshaker.h>`, and
+the default handshaker handles the rest.
 
-Custom handshakers need to explicitly declare via `HandshakerCapabilities <https://github.com/envoyproxy/envoy/blob/64bd6311bcc8f5b18ce44997ae22ff07ecccfe04/include/envoy/ssl/handshaker.h#L68-L89>`_
-which TLS features they are responsible for. The default Envoy handshaker will
-manage the remainder.
-
-A useful example handshaker, named ``SslHandshakerImplForTest``, lives in
-`this test <https://github.com/envoyproxy/envoy/blob/64bd6311bcc8f5b18ce44997ae22ff07ecccfe04/test/extensions/transport_sockets/tls/handshaker_test.cc#L174-L184>`_
-and demonstrates special-case ``SSL_ERROR`` handling and callbacks.
+``SslHandshakerImplForTest``, in :repo:`test/common/tls/handshaker_test.cc`, is an example, with
+special-case ``SSL_ERROR`` handling and callbacks.
 
 .. _arch_overview_ssl_trouble_shooting:
 
-Trouble shooting
-----------------
+Troubleshooting
+---------------
 
-When Envoy originates TLS when making connections to upstream clusters, any errors will be logged into
-:ref:`UPSTREAM_TRANSPORT_FAILURE_REASON<config_access_log_format_upstream_transport_failure_reason>` field or
-:ref:`AccessLogCommon.upstream_transport_failure_reason<envoy_v3_api_field_data.accesslog.v3.AccessLogCommon.upstream_transport_failure_reason>` field.
+TLS errors are in access logs:
 
-When Envoy listener gets connection and perform TLS with downstream, any errors will be logged into
-:ref:`DOWNSTREAM_TRANSPORT_FAILURE_REASON<config_access_log_format_downstream_transport_failure_reason>` field or
-:ref:`AccessLogCommon.downstream_transport_failure_reason<envoy_v3_api_field_data.accesslog.v3.AccessLogCommon.downstream_transport_failure_reason>` field.
+Upstream
+    :ref:`UPSTREAM_TRANSPORT_FAILURE_REASON <config_access_log_format_upstream_transport_failure_reason>`,
+    or :ref:`upstream_transport_failure_reason <envoy_v3_api_field_data.accesslog.v3.AccessLogCommon.upstream_transport_failure_reason>`
+    for gRPC access logs.
+Downstream
+    :ref:`DOWNSTREAM_TRANSPORT_FAILURE_REASON <config_access_log_format_downstream_transport_failure_reason>`,
+    or :ref:`downstream_transport_failure_reason <envoy_v3_api_field_data.accesslog.v3.AccessLogCommon.downstream_transport_failure_reason>`
+    for gRPC access logs, in listener access logs.
 
-Common errors are:
+Common errors are below. Most of the ``ALERT`` errors are alerts from the peer, about Envoy's
+certificate or configuration.
 
-* ``Secret is not supplied by SDS``: Envoy is still waiting SDS to deliver key/cert or root CA.
-* ``SSLV3_ALERT_CERTIFICATE_EXPIRED``: Peer certificate is expired and not allowed in config.
-* ``SSLV3_ALERT_CERTIFICATE_UNKNOWN``: Peer certificate is not in config specified SPKI.
-* ``SSLV3_ALERT_HANDSHAKE_FAILURE``: Handshake failed, usually due to upstream requires client certificate but not presented.
-* ``TLSV1_ALERT_PROTOCOL_VERSION``: TLS protocol version mismatch.
-* ``TLSV1_ALERT_UNKNOWN_CA``: Peer certificate CA is not in trusted CA.
+``Secret is not supplied by SDS``
+    Envoy is waiting for SDS to send the certificate, key or trusted CA.
+``SSLV3_ALERT_CERTIFICATE_EXPIRED``
+    The certificate has expired.
+``SSLV3_ALERT_CERTIFICATE_UNKNOWN``
+    The certificate was not accepted, for example because its SANs did not match. Envoy sends this
+    alert when it rejects a certificate.
+``TLSV1_ALERT_BAD_CERTIFICATE_HASH_VALUE``
+    The certificate does not match the configured hashes. Envoy sends this alert when a
+    certificate fails ``verify_certificate_hash`` or ``verify_certificate_spki``.
+``SSLV3_ALERT_HANDSHAKE_FAILURE``
+    The handshake failed, often because the upstream requires a client certificate, and none was
+    sent.
+``TLSV1_ALERT_PROTOCOL_VERSION``
+    The peers have no TLS version in common.
+``TLSV1_ALERT_UNKNOWN_CA``
+    The peer does not trust the CA of the certificate.
 
-More detailed list of error that can be raised by BoringSSL can be found
-`here <https://github.com/google/boringssl/blob/main/crypto/err/ssl.errordata>`_
+See the `BoringSSL errors <https://github.com/google/boringssl/blob/main/crypto/err/ssl.errordata>`_
+for others.
