@@ -177,6 +177,8 @@ private:
   void validateRequiredFields();
 
   // Selective extraction filtering helpers
+  bool matchesTargetPrefix(const std::vector<std::string>& target_segments, absl::string_view leaf,
+                           size_t len) const;
   bool isPathInteresting(absl::string_view leaf = {}) const;
   const std::string* findExactTargetPath(absl::string_view leaf = {}) const;
   void updateActiveTargetPaths();

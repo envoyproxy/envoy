@@ -313,24 +313,25 @@ void McpFieldExtractor::updateActiveTargetPaths() {
   }
 }
 
-bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
+bool McpFieldExtractor::matchesTargetPrefix(const std::vector<std::string>& target_segments,
+                                            absl::string_view leaf, size_t len) const {
   const size_t prefix_len = current_path_segments_.size();
-  const size_t candidate_len = prefix_len + (leaf.empty() ? 0 : 1);
-  if (candidate_len == 0) {
-    return true;
+  for (size_t i = 0; i < len; ++i) {
+    const absl::string_view seg =
+        (i < prefix_len) ? absl::string_view(current_path_segments_[i]) : leaf;
+    if (seg != target_segments[i]) {
+      return false;
+    }
   }
+  return true;
+}
+
+bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
+  const size_t candidate_len = current_path_segments_.size() + (leaf.empty() ? 0 : 1);
+  ASSERT(candidate_len > 0);
   for (const auto& info : active_target_paths_) {
     const size_t min_len = std::min(candidate_len, info.segments.size());
-    bool match = true;
-    for (size_t i = 0; i < min_len; ++i) {
-      const absl::string_view seg =
-          (i < prefix_len) ? absl::string_view(current_path_segments_[i]) : leaf;
-      if (seg != info.segments[i]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
+    if (matchesTargetPrefix(info.segments, leaf, min_len)) {
       // Matches exact target (candidate_len == target_len), ancestor/prefix of a target
       // (candidate_len < target_len, e.g. ["params"] for ["params", "name"]), or child/descendant
       // of an object target (candidate_len > target_len, e.g. ["params", "ref", "type"] for
@@ -342,25 +343,11 @@ bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
 }
 
 const std::string* McpFieldExtractor::findExactTargetPath(absl::string_view leaf) const {
-  const size_t prefix_len = current_path_segments_.size();
-  const size_t candidate_len = prefix_len + (leaf.empty() ? 0 : 1);
-  if (candidate_len == 0) {
-    return nullptr;
-  }
+  const size_t candidate_len = current_path_segments_.size() + (leaf.empty() ? 0 : 1);
+  ASSERT(candidate_len > 0);
   for (const auto& info : active_target_paths_) {
-    if (info.segments.size() != candidate_len) {
-      continue;
-    }
-    bool match = true;
-    for (size_t i = 0; i < candidate_len; ++i) {
-      const absl::string_view seg =
-          (i < prefix_len) ? absl::string_view(current_path_segments_[i]) : leaf;
-      if (seg != info.segments[i]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
+    if (info.segments.size() == candidate_len &&
+        matchesTargetPrefix(info.segments, leaf, candidate_len)) {
       return &info.path;
     }
   }
@@ -429,7 +416,8 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
   scope_key_sets_.emplace_back();
 
   auto* parent = context_stack_.top().struct_ptr;
-  bool should_create_node = (depth_ == 1) || (parent != nullptr && isPathInteresting());
+  bool should_create_node =
+      (depth_ == 1) || (parent != nullptr && !name.empty() && isPathInteresting());
 
   if (parent && !name.empty() && should_create_node) {
     auto& field = (*parent->mutable_fields())[std::string(name)];
@@ -655,22 +643,18 @@ McpFieldExtractor* McpFieldExtractor::RenderBytes(absl::string_view name, absl::
 }
 
 void McpFieldExtractor::storeField(absl::string_view name, const Protobuf::Value& value) {
-  // Store in nested structure in temp storage
-  if (!context_stack_.empty() && context_stack_.top().struct_ptr) {
-    auto* current = context_stack_.top().struct_ptr;
+  ASSERT(!name.empty());
+  ASSERT(!context_stack_.empty() && context_stack_.top().struct_ptr != nullptr);
 
-    if (!name.empty()) {
-      (*current->mutable_fields())[std::string(name)] = value;
-    }
-  }
+  // Store in nested structure in temp storage
+  auto* current = context_stack_.top().struct_ptr;
+  (*current->mutable_fields())[std::string(name)] = value;
 
   // Track exact target matches for field collection without recording arbitrary
   // descendants of object targets (e.g. deeply nested keys inside params._meta).
-  if (!name.empty()) {
-    if (const std::string* exact_path = findExactTargetPath(name); exact_path != nullptr) {
-      if (collected_fields_.insert(*exact_path).second) {
-        fields_collected_count_++;
-      }
+  if (const std::string* exact_path = findExactTargetPath(name); exact_path != nullptr) {
+    if (collected_fields_.insert(*exact_path).second) {
+      fields_collected_count_++;
     }
   }
 }

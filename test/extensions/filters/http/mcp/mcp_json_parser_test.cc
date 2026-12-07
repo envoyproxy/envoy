@@ -2480,6 +2480,24 @@ TEST_F(McpJsonParserTest, RequiredFieldsCollectedForNotificationsAndResponses) {
   }
 }
 
+TEST_F(McpJsonParserTest, EmptyScalarKeyDoesNotPrematurelyCollectObjectTarget) {
+  // An empty scalar key inside an open object target (params.ref) must not mark
+  // params.ref collected before the ref object closes.
+  McpJsonParser parser(config_);
+  ASSERT_OK(parser.parse(
+      R"({"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"":"x")"));
+  EXPECT_FALSE(parser.hasAllRequiredFields());
+
+  ASSERT_OK(parser.parse(R"(,"type":"ref/prompt"}}})"));
+  EXPECT_TRUE(parser.isValidMcpRequest());
+  EXPECT_TRUE(parser.hasAllRequiredFields());
+  EXPECT_THAT(parser.getNestedValue("params.ref.type"), Pointee(IsStructValueString("ref/prompt")));
+  const auto* ref = parser.getNestedValue("params.ref");
+  ASSERT_NE(ref, nullptr);
+  ASSERT_TRUE(ref->has_struct_value());
+  EXPECT_FALSE(ref->struct_value().fields().contains(""));
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters
