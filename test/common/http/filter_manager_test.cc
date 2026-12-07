@@ -210,6 +210,48 @@ TEST_F(FilterManagerTest, LowWatermarkWithoutHighWatermark) {
   filter_manager_->destroyFilters();
 }
 
+TEST_F(FilterManagerTest, AddWatermarkCallbacksDuringWatermarkCallbackIsEnvoyBug) {
+  initialize();
+  auto decoder_filter = std::make_shared<NiceMock<MockStreamDecoderFilter>>();
+  EXPECT_CALL(filter_factory_, createFilterChain(_))
+      .WillOnce([&](FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.setFilterConfigName("");
+        createDecoderFilterFactoryCb(decoder_filter)(callbacks);
+        return true;
+      });
+  filter_manager_->createDownstreamFilterChain();
+
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_cb1;
+  StrictMock<MockDownstreamWatermarkCallbacks> downstream_cb2;
+  decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_cb1);
+
+  EXPECT_CALL(downstream_cb1, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+    EXPECT_ENVOY_BUG(
+        decoder_filter->callbacks_->addDownstreamWatermarkCallbacks(downstream_cb2),
+        "Adding watermark callbacks from within a watermark callback is not supported");
+  });
+  filter_manager_->callHighWatermarkCallbacks();
+  EXPECT_CALL(downstream_cb1, onBelowWriteBufferLowWatermark());
+  filter_manager_->callLowWatermarkCallbacks();
+  decoder_filter->callbacks_->removeDownstreamWatermarkCallbacks(downstream_cb1);
+
+  StrictMock<MockUpstreamWatermarkCallbacks> upstream_cb1;
+  StrictMock<MockUpstreamWatermarkCallbacks> upstream_cb2;
+  decoder_filter->callbacks_->addUpstreamWatermarkCallbacks(upstream_cb1);
+
+  EXPECT_CALL(upstream_cb1, onAboveWriteBufferHighWatermark()).WillOnce([&]() {
+    EXPECT_ENVOY_BUG(
+        decoder_filter->callbacks_->addUpstreamWatermarkCallbacks(upstream_cb2),
+        "Adding watermark callbacks from within a watermark callback is not supported");
+  });
+  filter_manager_->callUpstreamHighWatermarkCallbacks();
+  EXPECT_CALL(upstream_cb1, onBelowWriteBufferLowWatermark());
+  filter_manager_->callUpstreamLowWatermarkCallbacks();
+  decoder_filter->callbacks_->removeUpstreamWatermarkCallbacks(upstream_cb1);
+
+  filter_manager_->destroyFilters();
+}
+
 TEST_F(FilterManagerTest, RequestHeadersOrResponseHeadersAccess) {
   initialize();
 

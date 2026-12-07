@@ -888,6 +888,8 @@ public:
    *
    * Immediately after subscribing, the filter will get a high watermark callback for each
    * outstanding backed up buffer.
+   *
+   * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
    */
   virtual void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
@@ -912,6 +914,8 @@ public:
    *
    * Immediately after subscribing, the filter will get a high watermark callback for each
    * outstanding high watermark.
+   *
+   * It is not safe to call this from under the stack of an UpstreamWatermarkCallbacks callback.
    */
   virtual void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& callbacks) PURE;
 

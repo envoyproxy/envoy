@@ -945,7 +945,7 @@ public:
   /**
    * @return bool whether any above high watermark triggers are currently active
    */
-  bool aboveHighWatermark() { return high_watermark_count_ != 0; }
+  bool aboveHighWatermark() { return watermark_callbacks_.depth() != 0; }
 
   // Pass on downstream watermark callbacks to watermark subscribers (e.g. the router filter on the
   // downstream filter manager, or UpstreamCodecFilter and subscribed upstream filters on an
@@ -959,7 +959,7 @@ public:
   // own pause/resume in step with the upstream.
   void callUpstreamHighWatermarkCallbacks();
   void callUpstreamLowWatermarkCallbacks();
-  uint32_t upstreamHighWatermarkCount() const { return upstream_high_watermark_count_; }
+  uint32_t upstreamHighWatermarkCount() const { return upstream_watermark_callbacks_.depth(); }
 
   void requestHeadersInitialized() {
     if (Http::Headers::get().MethodValues.Head ==
@@ -1461,106 +1461,140 @@ private:
   Buffer::InstancePtr buffered_response_data_;
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
-  // Reentrancy-safe watermark callback list: removals during fanout tombstone the slot instead of
-  // invalidating iteration, and per-subscriber delivered depth prevents nested high/low updates
-  // from inverting callback order (e.g. delivering a low before a high to a later subscriber).
-  template <typename Callback> struct WatermarkCallbackList {
-    struct Entry {
-      Callback* cb{nullptr};
-      uint32_t delivered_depth{0};
-    };
 
-    void add(Callback& cb, const uint32_t& target_depth) {
-      ASSERT(find(cb) == callbacks_.end());
-      callbacks_.push_back(Entry{&cb, 0});
-      sync(target_depth);
+  // Reentrancy-safe watermark callback list. Owns the current watermark depth and tracks each
+  // subscriber's delivered depth so nested high/low updates cannot invert callback order (e.g.
+  // delivering a low before a high to a later subscriber), while clearing removed slots during
+  // fanout instead of erasing them mid-iteration.
+  template <typename Callback> class WatermarkCallbackList {
+  public:
+    uint32_t depth() const { return depth_; }
+
+    void onHighWatermark() {
+      ++depth_;
+      sync();
     }
 
-    void remove(Callback& cb, bool allow_empty) {
-      auto it = find(cb);
-      if (it != callbacks_.end()) {
-        if (syncing_) {
-          it->cb = nullptr;
-          has_tombstones_ = true;
-        } else {
-          callbacks_.erase(it);
-        }
-      } else {
-        ASSERT(allow_empty && std::all_of(callbacks_.begin(), callbacks_.end(),
-                                          [](const Entry& e) { return e.cb == nullptr; }));
-      }
-    }
-
-    // Converge every live subscriber's delivered_depth to target_depth by stepping each one
-    // high/low callback per pass. target_depth is taken by reference so the loop observes
-    // reentrant watermark changes triggered inside callbacks.
-    //
-    // Only the outermost sync() drives callbacks: reentrant calls (from nested high/low updates or
-    // add()) just set dirty_ and return. That prevents an earlier subscriber lowering a watermark
-    // inside its high callback from delivering a low before a high to a later subscriber.
-    //
-    // Iteration indexes callbacks_ directly so push_back() during add() cannot invalidate it, and
-    // any slots tombstoned by remove() during fanout are compacted once the loop exits.
-    void sync(const uint32_t& target_depth) {
-      if (syncing_) {
-        dirty_ = true;
+    void onLowWatermark() {
+      ASSERT(depth_ > 0);
+      if (depth_ == 0) [[unlikely]] {
         return;
       }
-      syncing_ = true;
-      do {
-        dirty_ = false;
-        for (size_t i = 0; i < callbacks_.size(); ++i) {
-          Callback* cb = callbacks_[i].cb;
-          if (cb == nullptr) {
-            continue;
-          }
-          if (callbacks_[i].delivered_depth < target_depth) {
-            ++callbacks_[i].delivered_depth;
-            cb->onAboveWriteBufferHighWatermark();
-            if (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != target_depth) {
-              dirty_ = true;
-            }
-          } else if (callbacks_[i].delivered_depth > target_depth) {
-            --callbacks_[i].delivered_depth;
-            cb->onBelowWriteBufferLowWatermark();
-            if (callbacks_[i].cb != nullptr && callbacks_[i].delivered_depth != target_depth) {
-              dirty_ = true;
-            }
-          }
-        }
-      } while (dirty_);
-      if (has_tombstones_) {
-        callbacks_.erase(std::remove_if(callbacks_.begin(), callbacks_.end(),
-                                        [](const Entry& e) { return e.cb == nullptr; }),
-                         callbacks_.end());
-        has_tombstones_ = false;
-      }
-      syncing_ = false;
+      --depth_;
+      sync();
     }
+
+    // Registers a subscriber at depth 0 and catches it up to the current depth_.
+    // Must not be called from under an active watermark callback.
+    void add(Callback& cb) {
+      if (syncing_) [[unlikely]] {
+        IS_ENVOY_BUG("Adding watermark callbacks from within a watermark callback is not "
+                     "supported");
+        return;
+      }
+      ASSERT(find(cb) == callbacks_.end());
+      callbacks_.push_back(Entry{&cb, 0});
+      if (depth_ > 0) {
+        sync();
+      }
+    }
+
+    // Unregisters a subscriber. Marks the slot null while sync() is active so the active loop
+    // never sees shifted indices; sync() compacts null slots once it finishes.
+    // `callback`: callback to remove from the list.
+    // `allow_empty`: if true, allows for calling `remove` even if every entry in `this` is nulled.
+    void remove(Callback& cb, bool allow_empty) {
+      auto it = find(cb);
+      if (it == callbacks_.end()) {
+        ASSERT(allow_empty && std::all_of(callbacks_.begin(), callbacks_.end(),
+                                          [](const Entry& e) { return e.cb == nullptr; }));
+        return;
+      }
+      if (syncing_) {
+        // We can't just erase because we are currently iterating through the list of
+        // callbacks. Mark the callback as null.
+        it->cb = nullptr;
+      } else {
+        callbacks_.erase(it);
+      }
+    }
+
+  private:
+    struct Entry {
+      // Null once cleared by remove() during an active sync(); compacted when sync() exits.
+      Callback* cb;
+      // Net high-watermark callbacks delivered to cb (highs minus lows). Starts at 0 on add() and
+      // converges toward depth_ in sync(), so cb never receives a low before a matching high even
+      // if another subscriber lowers depth_ mid-fanout.
+      uint32_t delivered_depth;
+    };
 
     auto find(Callback& cb) {
       return std::find_if(callbacks_.begin(), callbacks_.end(),
                           [&cb](const Entry& e) { return e.cb == &cb; });
     }
 
-    absl::InlinedVector<Entry, 4> callbacks_;
+    // Converges every live subscriber's delivered_depth to depth_; i.e. at the end of this
+    // function call, every `Entry` has `delivered_depth == depth_`.
+    //
+    // Only the outermost sync() triggers callbacks: nested onHighWatermark() or onLowWatermark()
+    // calls update depth_ and return immediately so the outermost loop delivers callbacks in
+    // order. That prevents an earlier subscriber that lowers depth_ inside its high callback from
+    // delivering a low before a matching high to a later subscriber.
+    //
+    // Because add() rejects reentrant calls while syncing_ is true and remove() only marks slots
+    // null instead of erasing them, callbacks_ never resizes or reallocates during the loop.
+    //
+    // Loop invariant: on starting index i, every live subscriber in [0..i-1] has
+    // delivered_depth == depth_before. The inner loop steps subscriber i all the way to depth_,
+    // updating delivered_depth before invoking each callback so any nested change sees it as
+    // already delivered.
+    //
+    // If depth_ is unchanged after subscriber i converges (or i == 0), all live subscribers in
+    // [0..i] match depth_ and iteration advances linearly (single O(S) pass for normal updates,
+    // O(S + D) for mid-stream add() catch-up). Only when i > 0 and a callback changed depth_ do
+    // earlier entries [0..i-1] lag behind, restarting from 0.
+    void sync() {
+      if (syncing_ || callbacks_.empty()) {
+        return;
+      }
+      syncing_ = true;
+      size_t i = 0;
+      while (i < callbacks_.size()) {
+        Entry& entry = callbacks_[i];
+        const uint32_t depth_before = depth_;
+        while (entry.cb != nullptr && entry.delivered_depth != depth_) {
+          if (entry.delivered_depth < depth_) {
+            ++entry.delivered_depth;
+            entry.cb->onAboveWriteBufferHighWatermark();
+          } else {
+            --entry.delivered_depth;
+            entry.cb->onBelowWriteBufferLowWatermark();
+          }
+        }
+        // Restart from 0 only if a callback changed depth_ and earlier subscribers [0..i-1] exist
+        // to reconcile against the new depth_.
+        i = (i > 0 && depth_ != depth_before) ? 0 : i + 1;
+      }
+      // Compact any entries marked null by remove() during fanout before re-enabling direct
+      // erasures.
+      callbacks_.erase(std::remove_if(callbacks_.begin(), callbacks_.end(),
+                                      [](const Entry& e) { return e.cb == nullptr; }),
+                       callbacks_.end());
+      syncing_ = false;
+    }
+
+    absl::InlinedVector<Entry, 2> callbacks_;
+    // Current outstanding high-watermark count for this direction.
+    uint32_t depth_{0};
     // True while the outermost sync() is running; suppresses nested fanout and tells remove() to
-    // tombstone entries instead of erasing them mid-iteration.
+    // mark slots null instead of erasing them mid-iteration.
     bool syncing_{false};
-    // Set when sync() is re-entered (nested watermark update or add()) or when a subscriber still
-    // needs more steps to reach target_depth (e.g. multi-level catch-up on add()), triggering
-    // another pass before sync() exits.
-    bool dirty_{false};
-    // True if remove() tombstoned at least one slot during sync(), so compaction only runs when
-    // needed.
-    bool has_tombstones_{false};
   };
 
-  uint32_t high_watermark_count_{0};
   WatermarkCallbackList<DownstreamWatermarkCallbacks> watermark_callbacks_;
-  // Upstream-request watermark subscribers and the count of outstanding high watermarks, so a
-  // filter subscribing mid-stream is brought up to the current back-pressure state.
-  uint32_t upstream_high_watermark_count_{0};
+  // Upstream-request watermark subscribers and the outstanding high-watermark depth, so a filter
+  // subscribing mid-stream is brought up to the current back-pressure state.
   WatermarkCallbackList<UpstreamWatermarkCallbacks> upstream_watermark_callbacks_;
   Network::Socket::OptionsSharedPtr upstream_options_;
   Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;

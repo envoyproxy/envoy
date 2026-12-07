@@ -2098,30 +2098,23 @@ bool FilterManager::handleDataIfStopAll(ActiveStreamFilterBase& filter, Buffer::
   return false;
 }
 
-void FilterManager::callHighWatermarkCallbacks() {
-  ++high_watermark_count_;
-  watermark_callbacks_.sync(high_watermark_count_);
-}
+void FilterManager::callHighWatermarkCallbacks() { watermark_callbacks_.onHighWatermark(); }
 
 void FilterManager::callLowWatermarkCallbacks() {
-  if (high_watermark_count_ == 0) {
+  if (watermark_callbacks_.depth() == 0) [[unlikely]] {
     IS_ENVOY_BUG("HTTP filter manager low watermark callback without a preceding high watermark "
                  "callback");
     return;
   }
-  --high_watermark_count_;
-  watermark_callbacks_.sync(high_watermark_count_);
+  watermark_callbacks_.onLowWatermark();
 }
 
 void FilterManager::callUpstreamHighWatermarkCallbacks() {
-  ++upstream_high_watermark_count_;
-  upstream_watermark_callbacks_.sync(upstream_high_watermark_count_);
+  upstream_watermark_callbacks_.onHighWatermark();
 }
 
 void FilterManager::callUpstreamLowWatermarkCallbacks() {
-  ASSERT(upstream_high_watermark_count_ > 0);
-  --upstream_high_watermark_count_;
-  upstream_watermark_callbacks_.sync(upstream_high_watermark_count_);
+  upstream_watermark_callbacks_.onLowWatermark();
 }
 
 void FilterManager::setBufferLimit(uint64_t new_limit) {
@@ -2255,7 +2248,7 @@ void ActiveStreamDecoderFilter::addDownstreamWatermarkCallbacks(
     DownstreamWatermarkCallbacks& watermark_callbacks) {
   // This is called at most once per subscriber; expect the same callbacks not to be registered
   // twice.
-  parent_.watermark_callbacks_.add(watermark_callbacks, parent_.high_watermark_count_);
+  parent_.watermark_callbacks_.add(watermark_callbacks);
 }
 
 void ActiveStreamDecoderFilter::removeDownstreamWatermarkCallbacks(
@@ -2265,8 +2258,7 @@ void ActiveStreamDecoderFilter::removeDownstreamWatermarkCallbacks(
 
 void ActiveStreamDecoderFilter::addUpstreamWatermarkCallbacks(
     UpstreamWatermarkCallbacks& watermark_callbacks) {
-  parent_.upstream_watermark_callbacks_.add(watermark_callbacks,
-                                            parent_.upstream_high_watermark_count_);
+  parent_.upstream_watermark_callbacks_.add(watermark_callbacks);
 }
 
 void ActiveStreamDecoderFilter::removeUpstreamWatermarkCallbacks(
