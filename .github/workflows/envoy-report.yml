@@ -1,0 +1,248 @@
+name: Envoy/CI report
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+  # Sundays, for the week (Sunday to Sunday, midnight UTC) which just ended. It is posted, and
+  # not kept: what it has is in the report of its month.
+  - cron: '1 2 * * 0'
+  # Sundays, for this month so far. It is posted, and kept, so that there is a year to date.
+  - cron: '31 2 * * 0'
+  # The 1st, for the month which just ended. It is posted, and kept.
+  - cron: '1 3 1 * *'
+  # Sundays, for this year so far, once this month is in. It is neither posted nor kept: it is
+  # the summary and the artifact of the run. A year is of the months which were kept, and its
+  # summary says which were not: there are none from before there were reports.
+  - cron: '31 3 * * 0'
+  # New Year's Day, for the year which just ended, once its last month is in. It is posted, and
+  # kept.
+  - cron: '1 5 1 1 *'
+  workflow_dispatch:
+    inputs:
+      period:
+        description: Period to report on.
+        type: choice
+        default: week
+        options:
+        - week
+        - month
+        - year
+      date:
+        description: Any date (YYYY-MM-DD) in the period. Defaults to the last complete one.
+        type: string
+      branches:
+        description: >-
+          Comma-separated branches or patterns to report on. A year has the branches its months do.
+        type: string
+        default: main,release/v*
+      repo:
+        description: Repository to report on. Defaults to this one.
+        type: string
+      upload:
+        description: Upload the report data to GCS.
+        type: boolean
+        default: false
+      slack:
+        description: Post the report to Slack.
+        type: boolean
+        default: false
+      slack-channel:
+        description: Slack channel to post to.
+        type: string
+        default: '#envoy-ci'
+
+env:
+  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  # Where the report data is kept within the postsubmit artifact bucket
+  PREFIX: stats
+  PERIOD: >-
+    ${{ inputs.period
+        || ((github.event.schedule == '31 2 * * 0' || github.event.schedule == '1 3 1 * *') && 'month')
+        || ((github.event.schedule == '31 3 * * 0' || github.event.schedule == '1 5 1 1 *') && 'year')
+        || 'week' }}
+  # Those which are for the month or the year so far, and not for the last which ended
+  TO_DATE: ${{ github.event.schedule == '31 2 * * 0' || github.event.schedule == '31 3 * * 0' }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+
+jobs:
+  months:
+    # A year is compiled from the monthly reports which were uploaded, as GitHub does not keep
+    # a year of checks. Separate from the report so that only this job sees the key.
+    if: >-
+      (github.repository == 'envoyproxy/envoy'
+       || github.event_name == 'workflow_dispatch')
+      && (github.event.schedule
+          || !contains(github.actor, '[bot]'))
+      && (inputs.period == 'year'
+          || github.event.schedule == '31 3 * * 0'
+          || github.event.schedule == '1 5 1 1 *')
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Download the monthly reports
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      run: |
+        mkdir months
+        gcloud storage cp "gs://${BUCKET}/${PREFIX}/month/*.json" months/
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      with:
+        name: ci-report-months
+        path: months
+        retention-days: 1
+
+  postsubmit:
+    # Pass/fail rate of postsubmit CI per workflow, from the checks on each pushed commit. The
+    # summary is for reading, the JSON artifact is for collecting over time.
+    needs: months
+    if: >-
+      !cancelled()
+      && needs.months.result != 'failure'
+      && (github.repository == 'envoyproxy/envoy'
+          || github.event_name == 'workflow_dispatch')
+      && (github.event.schedule
+          || !contains(github.actor, '[bot]'))
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      frame: ${{ steps.report.outputs.frame }}
+      slack: ${{ steps.report.outputs.slack }}
+    env:
+      REPO: ${{ inputs.repo || github.repository }}
+      SLACK_CHANNEL: ${{ inputs.slack-channel || '#envoy-ci' }}
+    steps:
+    # A week or a month is fetched from GitHub, and a year compiled from the reports of its
+    # months. All of it is the toolshed's: its `ci/checks` jq module says what to fetch and
+    # makes the report of it.
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      if: env.PERIOD == 'year'
+      with:
+        name: ci-report-months
+        path: months
+    # Without a date the report is for the last period which ended.
+    - id: date
+      if: env.TO_DATE == 'true'
+      run: echo "value=$(date -u +%F)" >> "${GITHUB_OUTPUT}"
+    - id: report
+      uses: *ts-envoy-ci-report
+      with:
+        period: ${{ env.PERIOD }}
+        date: ${{ inputs.date || steps.date.outputs.value }}
+        branches: ${{ inputs.branches || 'main,release/v*' }}
+        repo: ${{ env.REPO }}
+        months: months
+        slack-channel: ${{ env.SLACK_CHANNEL }}
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      with:
+        name: ci-report-${{ steps.report.outputs.frame }}
+        path: ci-report.json
+        retention-days: 90
+
+  upload:
+    # GitHub keeps neither artifacts nor checks for a year, so the data is kept in the
+    # postsubmit artifact bucket for compiling longer reports. Separate from the report so that
+    # only this job sees the key.
+    needs: postsubmit
+    # Without a status function this is skipped whenever `months` was. The months are kept,
+    # and the years which have ended.
+    if: >-
+      !cancelled()
+      && needs.postsubmit.result == 'success'
+      && (github.event.schedule == '31 2 * * 0'
+          || github.event.schedule == '1 3 1 * *'
+          || github.event.schedule == '1 5 1 1 *'
+          || inputs.upload)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: ci-report-${{ needs.postsubmit.outputs.frame }}
+    - name: Validate the destination
+      id: destination
+      env:
+        FRAME: ${{ needs.postsubmit.outputs.frame }}
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        BRANCHES: ${{ inputs.branches || 'main,release/v*' }}
+        REPO: ${{ inputs.repo || github.repository }}
+      run: |
+        # What is kept is what the year is compiled from, so only whole reports are, and here
+        # only this repository's. Elsewhere, eg a staging repository, has its own bucket.
+        if [[ "$BRANCHES" != "main,release/v*" ]]; then
+            echo "::error::Only reports of the default branches are uploaded (${BRANCHES})"
+            exit 1
+        fi
+        if [[ "$GITHUB_REPOSITORY" == "envoyproxy/envoy" && "$REPO" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::Only reports of this repository are uploaded (${REPO})"
+            exit 1
+        fi
+        # `week-2026-11-15` -> `week/2026-11-15.json`
+        if ! [[ "$FRAME" =~ ^(week-[0-9]{4}-[0-9]{2}-[0-9]{2}|month-[0-9]{4}-[0-9]{2}|year-[0-9]{4})$ ]]; then
+            echo "::error::Unexpected report name (${FRAME})"
+            exit 1
+        fi
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        # A week is in the report of its month, and a year so far is not the year: a month so
+        # far is kept, as the year so far is compiled from it.
+        KEPT="$(python3 -c '
+        import json
+        report = json.load(open("ci-report.json"))
+        period = report["period"]
+        print(period == "month" or (period == "year" and report["complete"] is True))')"
+        if [[ "$KEPT" != "True" ]]; then
+            echo "::error::Only months, and years which have ended, are uploaded (${FRAME})"
+            exit 1
+        fi
+        echo "url=gs://${BUCKET}/${PREFIX}/${FRAME%%-*}/${FRAME#*-}.json" >> "${GITHUB_OUTPUT}"
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      env:
+        URL: ${{ steps.destination.outputs.url }}
+      run: |
+        gcloud storage cp --content-type=application/json ci-report.json "${URL}"
+        echo "Uploaded to \`${URL}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+  slack:
+    # Separate from the report so that only this job sees the Slack token.
+    needs: postsubmit
+    if: >-
+      !cancelled()
+      && needs.postsubmit.result == 'success'
+      && ((github.event_name == 'schedule'
+           && github.event.schedule != '31 3 * * 0')
+          || inputs.slack)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d  # v4.0.0
+      with:
+        # Without this a message which Slack refuses, eg for its token or channel, is not a failure.
+        errors: true
+        method: chat.postMessage
+        token: ${{ secrets.SLACK_BOT_TOKEN }}
+        payload: ${{ needs.postsubmit.outputs.slack }}
