@@ -1427,6 +1427,22 @@ TEST_P(RedisProxyWithCommandStatsIntegrationTest, MGETRequestAndResponse) {
 }
 
 TEST_P(RedisProxyIntegrationTest, KEYSRequestAndResponse) {
+  // shardSize() now returns the true host count for generic clusters, so with
+  // two endpoints KEYS fans out to both hosts and merges the replies. This
+  // test covers the single-host round-trip, so restrict cluster_0 to one
+  // endpoint.
+  config_helper_.skipPortUsageValidation();
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+      if (cluster.name() == "cluster_0") {
+        auto* endpoints = cluster.mutable_load_assignment()->mutable_endpoints(0);
+        while (endpoints->lb_endpoints_size() > 1) {
+          endpoints->mutable_lb_endpoints()->RemoveLast();
+        }
+      }
+    }
+  });
+
   initialize();
   std::string request = makeBulkStringArray({"keys", "*"});
   std::string upstream_response = "*2\r\n$4\r\nbar1\r\n$4\r\nbar2\r\n";
