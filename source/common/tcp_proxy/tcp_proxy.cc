@@ -1024,8 +1024,6 @@ TunnelingConfigHelperImpl::TunnelingConfigHelperImpl(
     Server::Configuration::FactoryContext& context)
     : header_parser_(buildTunnelingHeaderParser(config_message.tunneling_config(), context)),
       propagate_response_headers_(config_message.tunneling_config().propagate_response_headers()),
-      propagate_response_headers_to_internal_connection_(
-          config_message.tunneling_config().propagate_response_headers_to_internal_connection()),
       propagate_response_trailers_(config_message.tunneling_config().propagate_response_trailers()),
       post_path_(config_message.tunneling_config().post_path()),
       route_stat_name_storage_("tcpproxy_tunneling", context.scope().symbolTable()),
@@ -1084,20 +1082,20 @@ std::string TunnelingConfigHelperImpl::host(const StreamInfo::StreamInfo& stream
 void TunnelingConfigHelperImpl::propagateResponseHeaders(
     Http::ResponseHeaderMapPtr&& headers, const StreamInfo::FilterStateSharedPtr& filter_state,
     bool tunnel_established) const {
-  auto* tunnel_state =
-      propagate_response_headers_to_internal_connection_ && tunnel_established
-          ? filter_state->getDataMutable<StreamInfo::InternalConnectionTunnelState>(
-                StreamInfo::InternalConnectionTunnelState::serverKey())
-          : nullptr;
-  if (!propagate_response_headers_ && tunnel_state == nullptr) {
+  if (!propagate_response_headers_) {
     return;
   }
   auto response = std::make_shared<TunnelResponseHeaders>(std::move(headers));
-  if (propagate_response_headers_) {
-    filter_state->setData(TunnelResponseHeaders::key(), response,
-                          StreamInfo::FilterState::LifeSpan::Connection);
+  filter_state->setData(TunnelResponseHeaders::key(), response,
+                        StreamInfo::FilterState::LifeSpan::Connection);
+  // On an internal listener, an established tunnel's headers also go to the connection's tunnel
+  // state, where requests using the internal connection read them.
+  if (!tunnel_established) {
+    return;
   }
-  if (tunnel_state != nullptr) {
+  if (auto* tunnel_state = filter_state->getDataMutable<StreamInfo::InternalConnectionTunnelState>(
+          StreamInfo::InternalConnectionTunnelState::serverKey());
+      tunnel_state != nullptr) {
     tunnel_state->setResponseHeaders(std::move(response));
   }
 }

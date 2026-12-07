@@ -54,8 +54,8 @@ public:
   // namespace. If empty, the default key "tunnel_request_id" is used.
   virtual const std::string& requestIDMetadataKey() const PURE;
 
-  // Save HTTP response headers to the downstream filter state and, when tunnel_established is
-  // true, to the tunnel state of an internal connection, as the tunneling config enables.
+  // Save HTTP response headers to the downstream filter state, as the tunneling config enables,
+  // and, when tunnel_established is true, to the tunnel state of an internal connection.
   // tunnel_established indicates whether these headers accepted a tunnel that remains open for
   // application traffic.
   virtual void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,

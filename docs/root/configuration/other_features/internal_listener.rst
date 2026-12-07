@@ -77,11 +77,11 @@ When an internal listener's TCP proxy tunnels over HTTP CONNECT, the CONNECT res
 that TCP proxy. It is separate from the application HTTP responses seen by the HTTP connection
 manager that sends requests through the internal listener. To make the tunnel response headers
 available to those requests, enable
-:ref:`propagate_response_headers_to_internal_connection
-<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers_to_internal_connection>`
-in the internal TCP proxy's tunneling config. The option defaults to false and is independent of
 :ref:`propagate_response_headers
-<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers>`.
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers>`
+in the internal TCP proxy's tunneling config. On an internal listener, this saves the headers both
+in the TCP proxy's own connection filter state, as on any listener, and in the tunnel state of the
+internal connection described below.
 
 For example, if the tunnel proxy reports its destination in ``x-destination-ip``, an access log of
 the outer HTTP connection manager can use::
@@ -98,13 +98,13 @@ the same object under a key only the TCP proxy reads, so access logs on the inte
 find an empty copy of it.
 
 Before the tunnel is established, or if the header is missing or repeated, the field is absent.
-Rejected responses and responses that immediately end the tunnel are not saved. No application
-HTTP headers are added or changed, and the ``propagate_response_headers`` filter state object is
-unchanged.
+Rejected responses and responses that immediately end the tunnel are not saved in the tunnel state,
+although the ``envoy.tcp_proxy.propagate_response_headers`` object still records them as before. No
+application HTTP headers are added or changed.
 
 Each internal connection created through the internal listener installs this object whether or not a
-TCP proxy enables the option. It is part of an allocation the connection already makes, and adds one
-filter state entry on each side of the connection.
+TCP proxy enables ``propagate_response_headers``. It is part of an allocation the connection already
+makes, and adds one filter state entry on each side of the connection.
 
 Examples
 --------

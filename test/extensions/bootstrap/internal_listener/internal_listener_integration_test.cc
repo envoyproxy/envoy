@@ -788,8 +788,7 @@ public:
       proxy.set_stat_prefix("tunnel");
       proxy.set_cluster("cluster_0");
       proxy.mutable_tunneling_config()->set_hostname("customer.example:80");
-      proxy.mutable_tunneling_config()->set_propagate_response_headers_to_internal_connection(
-          publish);
+      proxy.mutable_tunneling_config()->set_propagate_response_headers(publish);
       ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(proxy));
     });
     config_helper_.addConfigModifier(
