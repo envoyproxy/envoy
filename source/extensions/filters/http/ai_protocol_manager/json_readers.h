@@ -115,6 +115,16 @@ constexpr absl::string_view Messages = "messages";
 constexpr absl::string_view Input = "input";
 constexpr absl::string_view Contents = "contents";
 constexpr absl::string_view Tools = "tools";
+constexpr absl::string_view ResponseFormat = "response_format";
+constexpr absl::string_view Modalities = "modalities";
+constexpr absl::string_view Text = "text";
+constexpr absl::string_view Format = "format";
+constexpr absl::string_view OutputConfig = "output_config";
+constexpr absl::string_view OutputFormat = "output_format";
+constexpr absl::string_view ResponseMimeType = "responseMimeType";
+constexpr absl::string_view ResponseMimeTypeSnake = "response_mime_type";
+constexpr absl::string_view ResponseModalities = "responseModalities";
+constexpr absl::string_view ResponseModalitiesSnake = "response_modalities";
 } // namespace Keys
 
 } // namespace AiProtocolManager

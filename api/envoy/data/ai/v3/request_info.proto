@@ -24,7 +24,7 @@ option (xds.annotations.v3.file_status).work_in_progress = true;
 // client-declared and unverified, apart from ``estimated_input_tokens``, which Envoy computes.
 // A value the client sent that Envoy cannot use, such as one of the wrong type, out of range,
 // or a string over 256 bytes, is ignored.
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message RequestInfo {
   // The route's declared wire API. When unspecified, only ``model`` and ``stream`` are read.
   type.ai.v3.LLMProtocol input_llm_protocol = 1;
@@ -49,4 +49,9 @@ message RequestInfo {
   // is configured: ``ceil(tokens_per_byte * request payload bytes)``. A size heuristic, not a
   // tokenizer result, and independent of the wire API.
   google.protobuf.UInt64Value estimated_input_tokens = 7;
+
+  // The requested output type, normalized to OpenTelemetry GenAI semantic convention values
+  // (``text``, ``json``, ``image``, ``speech``). Empty when the request does not explicitly
+  // declare an output format or modality, or when the declared value is unrecognized or unusable.
+  string output_type = 8;
 }
