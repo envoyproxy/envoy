@@ -134,6 +134,7 @@ public:
   void setShuttingDown(bool shutting_down) { shutting_down_ = shutting_down; }
   bool shuttingDown() const { return shutting_down_; }
   std::optional<uint32_t> bins() const { return bins_; }
+  uint64_t id() const { return id_; }
 
 private:
   bool usedLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(merge_lock_);
@@ -238,7 +239,6 @@ public:
   const StatNameSet& wellKnownTags() const { return *well_known_tags_; }
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
-  void releaseHistogramCrossThread(uint64_t histogram_id);
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
@@ -595,7 +595,9 @@ private:
 
   std::string getTagsForName(const std::string& name, TagVector& tags) const;
   void clearScopesFromCaches();
-  void clearHistogramsFromCaches();
+  void postDrainHistogramsToDelete(Event::Dispatcher& dispatcher,
+                                   std::shared_ptr<std::atomic<bool>> alive);
+  void drainHistogramsToDelete();
   void releaseScopeCrossThread(ScopeImpl* scope);
   void mergeInternal(PostMergeCb merge_cb);
   bool slowRejects(StatsMatcher::FastResult fast_reject_result, StatName name) const;
@@ -673,6 +675,12 @@ private:
   // (e.g. when a scope is deleted), it is likely more efficient to batch their
   // cleanup, which would otherwise entail a post() per histogram per thread.
   std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
+
+  bool hist_drain_posted_ ABSL_GUARDED_BY(hist_mutex_){false};
+  std::shared_ptr<std::atomic<bool>> hist_drain_alive_ ABSL_GUARDED_BY(hist_mutex_);
+  std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
+  // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
+  std::vector<ParentHistogramImpl*> main_thread_histograms_to_delete_;
 
   CounterSharedPtr counters_overflow_;
   CounterSharedPtr gauges_overflow_;

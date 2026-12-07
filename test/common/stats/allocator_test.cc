@@ -1,21 +1,27 @@
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "envoy/stats/sink.h"
 
 #include "source/common/stats/allocator.h"
 
 #include "test/common/stats/stat_test_utility.h"
+#include "test/mocks/event/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/thread_factory_for_test.h"
+#include "test/test_common/utility.h"
 
 #include "absl/synchronization/notification.h"
 #include "gmock/gmock-matchers.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::_;
 using testing::Contains;
+using testing::NiceMock;
 
 namespace Envoy {
 namespace Stats {
@@ -763,6 +769,298 @@ TEST_F(AllocatorTest, ForEachSinkedTextReadout) {
       [&num_iterations](TextReadout&) { ++num_iterations; });
   EXPECT_EQ(num_sinked_text_readouts, 0);
   EXPECT_EQ(num_iterations, 0);
+}
+
+// Wrapper Counter subclass mirroring test/integration/server.h's NotifyingCounter,
+// verifying that deferred deletion destroys the outer wrapper pointer rather than
+// the inner CounterImpl, and recording which thread ran the destructor.
+class TrackingCounter : public Counter {
+public:
+  TrackingCounter(Counter* inner, std::atomic<uint32_t>& destroyed_count,
+                  std::atomic<std::thread::id>& destroyed_thread)
+      : inner_(inner), destroyed_count_(destroyed_count), destroyed_thread_(destroyed_thread) {}
+  ~TrackingCounter() override {
+    destroyed_thread_.store(std::this_thread::get_id());
+    destroyed_count_.fetch_add(1);
+  }
+
+  std::string name() const override { return inner_->name(); }
+  StatName statName() const override { return inner_->statName(); }
+  TagVector tags() const override { return inner_->tags(); }
+  std::string tagExtractedName() const override { return inner_->tagExtractedName(); }
+  StatName tagExtractedStatName() const override { return inner_->tagExtractedStatName(); }
+  void iterateTagStatNames(const TagStatNameIterFn& fn) const override {
+    inner_->iterateTagStatNames(fn);
+  }
+  bool used() const override { return inner_->used(); }
+  void markUnused() override { inner_->markUnused(); }
+  bool hidden() const override { return inner_->hidden(); }
+  bool noTagExtraction() const override { return inner_->noTagExtraction(); }
+  void markAsNoTagExtraction() override { inner_->markAsNoTagExtraction(); }
+  SymbolTable& symbolTable() override { return inner_->symbolTable(); }
+  const SymbolTable& constSymbolTable() const override { return inner_->constSymbolTable(); }
+  void incRefCount() override { inner_->incRefCount(); }
+  bool decRefCount() override { return inner_->decRefCount(); }
+  uint32_t use_count() const override { return inner_->use_count(); }
+  void add(uint64_t amount) override { inner_->add(amount); }
+  void inc() override { inner_->inc(); }
+  uint64_t latch() override { return inner_->latch(); }
+  void reset() override { inner_->reset(); }
+  uint64_t value() const override { return inner_->value(); }
+
+private:
+  std::unique_ptr<Counter> inner_;
+  std::atomic<uint32_t>& destroyed_count_;
+  std::atomic<std::thread::id>& destroyed_thread_;
+};
+
+class TrackingAllocator : public Allocator {
+public:
+  TrackingAllocator(SymbolTable& symbol_table, std::atomic<uint32_t>& destroyed_count,
+                    std::atomic<std::thread::id>& destroyed_thread)
+      : Allocator(symbol_table), destroyed_count_(destroyed_count),
+        destroyed_thread_(destroyed_thread) {}
+
+protected:
+  Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
+                               StatNameTagSpan stat_name_tags) override {
+    return new TrackingCounter(
+        Allocator::makeCounterInternal(name, tag_extracted_name, stat_name_tags), destroyed_count_,
+        destroyed_thread_);
+  }
+
+private:
+  std::atomic<uint32_t>& destroyed_count_;
+  std::atomic<std::thread::id>& destroyed_thread_;
+};
+
+TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  std::deque<Event::PostCb> posted_callbacks;
+  ON_CALL(dispatcher, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+
+  alloc_.initializeThreading(dispatcher);
+
+  StatNameManagedStorage c_name("deferred.counter", symbol_table_);
+  StatNameManagedStorage g_name("deferred.gauge", symbol_table_);
+  StatNameManagedStorage t_name("deferred.text", symbol_table_);
+  const uint64_t symbols_before_stats = symbol_table_.numSymbols();
+
+  CounterSharedPtr c1 = alloc_.makeCounter(c_name.statName(), c_name.statName(), {});
+  GaugeSharedPtr g1 =
+      alloc_.makeGauge(g_name.statName(), g_name.statName(), {}, Gauge::ImportMode::Accumulate);
+  TextReadoutSharedPtr t1 = alloc_.makeTextReadout(t_name.statName(), t_name.statName(), {});
+  c1->add(42);
+  g1->set(7);
+  t1->set("hello");
+
+  const Counter* c1_raw = c1.get();
+  const Gauge* g1_raw = g1.get();
+  const TextReadout* t1_raw = t1.get();
+
+  c1.reset();
+  g1.reset();
+  t1.reset();
+
+  // All three drops coalesce into a single posted main-thread drain callback.
+  EXPECT_EQ(1, posted_callbacks.size());
+  EXPECT_EQ(nullptr, alloc_.findCounter(c_name.statName()));
+  EXPECT_EQ(nullptr, alloc_.findGauge(g_name.statName()));
+  EXPECT_EQ(nullptr, alloc_.findTextReadout(t_name.statName()));
+
+  // Raw pointers remain valid and readable until the main-thread drain runs.
+  EXPECT_EQ(42, c1_raw->value());
+  EXPECT_EQ(7, g1_raw->value());
+  EXPECT_EQ("hello", t1_raw->value());
+
+  // Re-creating a counter with the same StatName while c1 is queued yields a fresh object.
+  CounterSharedPtr c2 = alloc_.makeCounter(c_name.statName(), c_name.statName(), {});
+  EXPECT_NE(c1_raw, c2.get());
+  EXPECT_EQ(0, c2->value());
+  c2->add(99);
+
+  // Run the posted drain: c1, g1, t1 are deleted; c2 remains alive.
+  ASSERT_EQ(1, posted_callbacks.size());
+  auto cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  cb();
+  EXPECT_TRUE(posted_callbacks.empty());
+  EXPECT_EQ(99, c2->value());
+
+  // Drop c2 and drain; all stat-owned symbol references are freed.
+  c2.reset();
+  ASSERT_EQ(1, posted_callbacks.size());
+  cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  cb();
+  EXPECT_TRUE(posted_callbacks.empty());
+  EXPECT_EQ(symbols_before_stats, symbol_table_.numSymbols());
+
+  alloc_.shutdownThreading();
+}
+
+TEST_F(AllocatorTest, DeferredDeleteChunkedAndShutdown) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  std::deque<Event::PostCb> posted_callbacks;
+  ON_CALL(dispatcher, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+
+  std::atomic<uint32_t> destroyed_count{0};
+  std::atomic<std::thread::id> destroyed_thread{};
+  TrackingAllocator tracking_alloc(symbol_table_, destroyed_count, destroyed_thread);
+  tracking_alloc.initializeThreading(dispatcher);
+
+  constexpr size_t TotalStats = Allocator::MaxDeletesPerChunk * 2 + 500;
+  std::vector<CounterSharedPtr> counters;
+  counters.reserve(TotalStats);
+  for (size_t i = 0; i < TotalStats; ++i) {
+    StatName name = makeStat(absl::StrCat("chunked.counter.", i));
+    counters.push_back(tracking_alloc.makeCounter(name, name, {}));
+  }
+  counters.clear();
+
+  // All 2,500 deletions coalesce into one post; none are destroyed yet.
+  EXPECT_EQ(1, posted_callbacks.size());
+  EXPECT_EQ(0, destroyed_count.load());
+
+  // First tick deletes exactly MaxDeletesPerChunk (1,000) stats and re-posts.
+  auto cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  cb();
+  EXPECT_EQ(Allocator::MaxDeletesPerChunk, destroyed_count.load());
+  EXPECT_EQ(std::this_thread::get_id(), destroyed_thread.load());
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  // Second tick deletes another MaxDeletesPerChunk (1,000) stats and re-posts for the last 500.
+  cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  cb();
+  EXPECT_EQ(Allocator::MaxDeletesPerChunk * 2, destroyed_count.load());
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  // Enqueue 100 more stats while 500 remain in main_thread_delete_queue_, so both
+  // stats_to_delete_ and main_thread_delete_queue_ are non-empty at shutdownThreading().
+  constexpr size_t ExtraStats = 100;
+  for (size_t i = 0; i < ExtraStats; ++i) {
+    StatName name = makeStat(absl::StrCat("chunked.extra.", i));
+    tracking_alloc.makeCounter(name, name, {});
+  }
+  // A drain callback is already posted, so no extra post is issued.
+  EXPECT_EQ(1, posted_callbacks.size());
+
+  // shutdownThreading() synchronously deletes all remaining 600 stats.
+  tracking_alloc.shutdownThreading();
+  EXPECT_EQ(TotalStats + ExtraStats, destroyed_count.load());
+
+  // Running a stale posted callback after shutdownThreading() must be a safe no-op.
+  ASSERT_EQ(1, posted_callbacks.size());
+  cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  cb();
+  EXPECT_EQ(TotalStats + ExtraStats, destroyed_count.load());
+}
+
+TEST_F(AllocatorTest, DeferredDeleteRunsOnMainThreadAndKeepsRawPtrValid) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+  const std::thread::id main_thread_id = std::this_thread::get_id();
+
+  std::atomic<uint32_t> destroyed_count{0};
+  std::atomic<std::thread::id> destroyed_thread{};
+  TrackingAllocator tracking_alloc(symbol_table_, destroyed_count, destroyed_thread);
+  tracking_alloc.initializeThreading(*main_dispatcher);
+
+  StatName name = makeStat("cross_thread.counter");
+  CounterSharedPtr worker_counter = tracking_alloc.makeCounter(name, name, {});
+  worker_counter->add(123);
+
+  const Counter* raw_counter = nullptr;
+  tracking_alloc.forEachCounter(nullptr, [&](Counter& c) { raw_counter = &c; });
+  ASSERT_NE(nullptr, raw_counter);
+
+  // Hand the sole reference to a worker thread and wait for the worker to drop it.
+  absl::Notification worker_dropped;
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  Thread::ThreadPtr worker =
+      thread_factory.createThread([counter = std::move(worker_counter), &worker_dropped]() mutable {
+        counter.reset();
+        worker_dropped.Notify();
+      });
+  worker_dropped.WaitForNotification();
+  worker->join();
+
+  // The stat is already gone from the allocator map, but has not been deleted yet
+  // because the main dispatcher has not yielded to run posted callbacks.
+  EXPECT_EQ(nullptr, tracking_alloc.findCounter(name));
+  EXPECT_EQ(0, destroyed_count.load());
+  EXPECT_EQ(123, raw_counter->value());
+
+  // Pumping the main dispatcher executes the destructor on the main thread.
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(1, destroyed_count.load());
+  EXPECT_EQ(main_thread_id, destroyed_thread.load());
+
+  tracking_alloc.shutdownThreading();
+}
+
+TEST_F(AllocatorTest, DeferredDeleteCrossThreadChurn) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+  alloc_.initializeThreading(*main_dispatcher);
+
+  constexpr uint32_t NumThreads = 8;
+  constexpr uint32_t Iters = 1000;
+  std::vector<StatName> counter_names;
+  std::vector<StatName> gauge_names;
+  std::vector<StatName> text_names;
+  for (uint32_t i = 0; i < 16; ++i) {
+    counter_names.push_back(makeStat(absl::StrCat("churn.counter.", i)));
+    gauge_names.push_back(makeStat(absl::StrCat("churn.gauge.", i)));
+    text_names.push_back(makeStat(absl::StrCat("churn.text.", i)));
+  }
+
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  std::atomic<uint32_t> finished_threads{0};
+  absl::Notification go;
+  std::vector<Thread::ThreadPtr> threads;
+  for (uint32_t t = 0; t < NumThreads; ++t) {
+    threads.push_back(thread_factory.createThread([&, t]() {
+      go.WaitForNotification();
+      for (uint32_t i = 0; i < Iters; ++i) {
+        const size_t idx = (i + t) % counter_names.size();
+        auto c = alloc_.makeCounter(counter_names[idx], counter_names[idx], {});
+        c->inc();
+        auto g =
+            alloc_.makeGauge(gauge_names[idx], gauge_names[idx], {}, Gauge::ImportMode::Accumulate);
+        g->set(i);
+        auto tr = alloc_.makeTextReadout(text_names[idx], text_names[idx], {});
+        tr->set("v");
+      }
+      finished_threads.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  go.Notify();
+  while (finished_threads.load(std::memory_order_acquire) < NumThreads) {
+    // Capture raw pointers in a non-yielding main-thread frame and read them
+    // without taking RefcountPtrs; deferred deletion keeps them valid until
+    // main_dispatcher->run() executes below.
+    std::vector<const Counter*> raw_counters;
+    alloc_.forEachCounter(nullptr, [&](Counter& c) { raw_counters.push_back(&c); });
+    for (const Counter* c : raw_counters) {
+      EXPECT_GE(c->value(), 0);
+    }
+    main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  }
+
+  for (auto& thread : threads) {
+    thread->join();
+  }
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  alloc_.shutdownThreading();
 }
 
 } // namespace

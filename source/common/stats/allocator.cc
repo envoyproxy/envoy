@@ -25,8 +25,11 @@ namespace Stats {
 const char Allocator::DecrementToZeroSyncPoint[] = "decrement-zero";
 
 Allocator::~Allocator() {
+  shutdownThreading();
   ASSERT(counters_.empty());
   ASSERT(gauges_.empty());
+  ASSERT(stats_to_delete_.empty());
+  ASSERT(main_thread_delete_queue_.empty());
 
 #ifndef NDEBUG
   // Move deleted stats into the sets for the ASSERTs in removeFromSetLockHeld to function.
@@ -101,11 +104,21 @@ public:
     }
     // Another thread may call incRefCount at this point. The lock path still does the right thing
     // because the stat is not freed if ref_count_ is not 0.
-    Thread::LockGuard lock(alloc_.mutex_);
-    if (--ref_count_ == 0) {
+    Event::Dispatcher* post_dispatcher = nullptr;
+    std::shared_ptr<std::atomic<bool>> post_alive;
+    {
+      Thread::LockGuard lock(alloc_.mutex_);
+      if (--ref_count_ != 0) {
+        return false;
+      }
       alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
-      removeFromSetLockHeld();
-      return true;
+      Metric* metric = removeFromSetLockHeld();
+      if (!alloc_.enqueueDeferredDeleteLockHeld(metric, post_dispatcher, post_alive)) {
+        return true;
+      }
+    }
+    if (post_dispatcher != nullptr) {
+      alloc_.postDrainStatsToDelete(*post_dispatcher, std::move(post_alive));
     }
     return false;
   }
@@ -114,9 +127,11 @@ public:
   /**
    * We must atomically remove the counter/gauges from the allocator's sets when
    * our ref-count decrement hits zero. The counters and gauges are held in
-   * distinct sets so we virtualize this removal helper.
+   * distinct sets so we virtualize this removal helper. Returns the owning
+   * Metric* stored in the allocator's set (which may wrap `this`, e.g. in test
+   * subclasses overriding makeCounterInternal).
    */
-  virtual void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) PURE;
+  virtual Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) PURE;
 
 protected:
   Allocator& alloc_;
@@ -142,10 +157,17 @@ public:
               StatNameTagSpan stat_name_tags)
       : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
 
-  void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
-    const size_t count = alloc_.counters_.erase(statName());
-    ASSERT(count == 1);
+  Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
+    auto iter = alloc_.counters_.find(statName());
+    ASSERT(iter != alloc_.counters_.end());
+    if (iter != alloc_.counters_.end()) {
+      Counter* counter = *iter;
+      alloc_.counters_.erase(iter);
+      alloc_.sinked_counters_.erase(counter);
+      return counter;
+    }
     alloc_.sinked_counters_.erase(this);
+    return this;
   }
 
   // Stats::Counter
@@ -191,10 +213,17 @@ public:
     }
   }
 
-  void removeFromSetLockHeld() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) {
-    const size_t count = alloc_.gauges_.erase(statName());
-    ASSERT(count == 1);
+  Metric* removeFromSetLockHeld() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) {
+    auto iter = alloc_.gauges_.find(statName());
+    ASSERT(iter != alloc_.gauges_.end());
+    if (iter != alloc_.gauges_.end()) {
+      Gauge* gauge = *iter;
+      alloc_.gauges_.erase(iter);
+      alloc_.sinked_gauges_.erase(gauge);
+      return gauge;
+    }
     alloc_.sinked_gauges_.erase(this);
+    return this;
   }
 
   // Stats::Gauge
@@ -273,10 +302,17 @@ public:
                   StatNameTagSpan stat_name_tags)
       : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
 
-  void removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
-    const size_t count = alloc_.text_readouts_.erase(statName());
-    ASSERT(count == 1);
+  Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
+    auto iter = alloc_.text_readouts_.find(statName());
+    ASSERT(iter != alloc_.text_readouts_.end());
+    if (iter != alloc_.text_readouts_.end()) {
+      TextReadout* text_readout = *iter;
+      alloc_.text_readouts_.erase(iter);
+      alloc_.sinked_text_readouts_.erase(text_readout);
+      return text_readout;
+    }
     alloc_.sinked_text_readouts_.erase(this);
+    return this;
   }
 
   // Stats::TextReadout
@@ -524,6 +560,106 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
   deleted_text_readouts_.emplace_back(*iter);
   text_readouts_.erase(iter);
   sinked_text_readouts_.erase(text_readout.get());
+}
+
+void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
+  Thread::LockGuard lock(mutex_);
+  main_thread_dispatcher_ = &main_thread_dispatcher;
+  shutting_down_ = false;
+  drain_posted_ = false;
+  drain_alive_ = std::make_shared<std::atomic<bool>>(true);
+}
+
+void Allocator::shutdownThreading() {
+  std::vector<Metric*> stats_to_delete;
+  {
+    Thread::LockGuard lock(mutex_);
+    shutting_down_ = true;
+    main_thread_dispatcher_ = nullptr;
+    drain_posted_ = false;
+    if (drain_alive_ != nullptr) {
+      drain_alive_->store(false, std::memory_order_release);
+      drain_alive_.reset();
+    }
+    stats_to_delete.swap(stats_to_delete_);
+  }
+  for (Metric* metric : stats_to_delete) {
+    delete metric;
+  }
+  std::vector<Metric*> remaining_stats;
+  remaining_stats.swap(main_thread_delete_queue_);
+  for (Metric* metric : remaining_stats) {
+    delete metric;
+  }
+}
+
+bool Allocator::enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
+                                              std::shared_ptr<std::atomic<bool>>& post_alive) {
+  if (main_thread_dispatcher_ == nullptr || shutting_down_) {
+    return false;
+  }
+  stats_to_delete_.push_back(metric);
+  if (!drain_posted_) {
+    drain_posted_ = true;
+    post_dispatcher = main_thread_dispatcher_;
+    post_alive = drain_alive_;
+  }
+  return true;
+}
+
+void Allocator::postDrainStatsToDelete(Event::Dispatcher& dispatcher,
+                                       std::shared_ptr<std::atomic<bool>> alive) {
+  dispatcher.post([this, alive = std::move(alive)]() {
+    if (alive->load(std::memory_order_acquire)) {
+      drainStatsToDelete();
+    }
+  });
+}
+
+void Allocator::drainStatsToDelete() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  std::vector<Metric*> batch;
+  {
+    Thread::LockGuard lock(mutex_);
+    if (shutting_down_) {
+      return;
+    }
+    batch.swap(stats_to_delete_);
+    drain_posted_ = false;
+  }
+  if (!batch.empty()) {
+    if (main_thread_delete_queue_.empty()) {
+      main_thread_delete_queue_.swap(batch);
+    } else {
+      main_thread_delete_queue_.insert(main_thread_delete_queue_.end(), batch.begin(), batch.end());
+    }
+  }
+  std::vector<Metric*> to_delete;
+  if (main_thread_delete_queue_.size() <= MaxDeletesPerChunk) {
+    to_delete.swap(main_thread_delete_queue_);
+  } else {
+    const size_t new_size = main_thread_delete_queue_.size() - MaxDeletesPerChunk;
+    to_delete.assign(main_thread_delete_queue_.begin() + new_size, main_thread_delete_queue_.end());
+    main_thread_delete_queue_.resize(new_size);
+  }
+  for (Metric* metric : to_delete) {
+    delete metric;
+  }
+  if (!main_thread_delete_queue_.empty()) {
+    Event::Dispatcher* post_dispatcher = nullptr;
+    std::shared_ptr<std::atomic<bool>> post_alive;
+    {
+      Thread::LockGuard lock(mutex_);
+      if (!shutting_down_ && !drain_posted_ && main_thread_dispatcher_ != nullptr) {
+        drain_posted_ = true;
+        post_dispatcher = main_thread_dispatcher_;
+        post_alive = drain_alive_;
+      }
+    }
+    if (post_dispatcher != nullptr) {
+      postDrainStatsToDelete(*post_dispatcher, std::move(post_alive));
+    }
+  }
 }
 
 } // namespace Stats

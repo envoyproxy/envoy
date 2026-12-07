@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <vector>
 
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
 
@@ -20,9 +23,25 @@ namespace Stats {
 class Allocator {
 public:
   static const char DecrementToZeroSyncPoint[];
+  static constexpr size_t MaxDeletesPerChunk = 1000;
 
   Allocator(SymbolTable& symbol_table) : symbol_table_(symbol_table) {}
   virtual ~Allocator();
+
+  /**
+   * Initializes main-thread deferred deletion of stats. Once called, final 1->0
+   * stat destructions are queued onto the main thread dispatcher rather than
+   * executing on the thread that drops the last reference.
+   */
+  void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
+
+  /**
+   * Disables deferred deletion and synchronously drains any stats already
+   * queued for main-thread deletion. Must be called on the main thread after
+   * worker threads have stopped (or in single-threaded tests) and before
+   * destroying the Allocator.
+   */
+  void shutdownThreading();
 
   /**
    * Finds an existing stat by its full name without creating one. Stats marked for deletion are
@@ -156,9 +175,26 @@ private:
   // It seems like it would be better to have each client that expects a stat
   // to exist to hold it as (e.g.) a CounterSharedPtr rather than a Counter&
   // but that would be fairly complex to change.
+  bool enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
+                                     std::shared_ptr<std::atomic<bool>>& post_alive)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void postDrainStatsToDelete(Event::Dispatcher& dispatcher,
+                              std::shared_ptr<std::atomic<bool>> alive);
+  void drainStatsToDelete();
+
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);
+
+  Event::Dispatcher* main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_){nullptr};
+  bool shutting_down_ ABSL_GUARDED_BY(mutex_){false};
+  bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
+  std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
+  std::vector<Metric*> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
+
+  // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
+  // starving the main-thread event loop during large stat teardowns.
+  std::vector<Metric*> main_thread_delete_queue_;
 };
 
 } // namespace Stats

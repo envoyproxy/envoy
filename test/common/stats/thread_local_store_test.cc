@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <random>
@@ -744,6 +745,7 @@ TEST_F(StatsThreadLocalStoreTest, ScopeDelete) {
   EXPECT_EQ(1UL, store_->counters().size());
 
   EXPECT_EQ(1L, c1.use_count());
+  EXPECT_CALL(main_thread_dispatcher_, post(_));
   c1.reset();
   // Removing the counter from the local variable, should now remove it from the
   // allocator.
@@ -2585,9 +2587,7 @@ TEST(ThreadLocalStoreThreadTest, ConstructDestruct) {
   ThreadLocalStoreImpl store(alloc);
 
   store.initializeThreading(*dispatcher, tls);
-  {
-    ScopeSharedPtr scope1 = store.createScope("scope1.");
-  }
+  { ScopeSharedPtr scope1 = store.createScope("scope1."); }
   tls.shutdownGlobalThreading();
   store.shutdownThreading();
   tls.shutdownThread();
@@ -3707,6 +3707,144 @@ TEST_F(ThreadLocalStoreExplicitTagsTest, TagStatCreationMatrixOnTaggedScope) {
   EXPECT_EQ("cluster.foo.tx.with.method.get", c4.name());
   EXPECT_EQ("cluster.tx", c4.tagExtractedName());
   ASSERT_EQ(2, c4.tags().size());
+}
+
+TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
+  std::deque<Event::PostCb> posted_callbacks;
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  constexpr size_t TotalHistograms = Allocator::MaxDeletesPerChunk * 2 + 250;
+  {
+    ScopeSharedPtr temp_scope = store_->createScope("temp.");
+    for (size_t i = 0; i < TotalHistograms; ++i) {
+      temp_scope->histogramFromString(absl::StrCat("h", i), Histogram::Unit::Unspecified);
+    }
+    EXPECT_EQ(TotalHistograms, store_->histograms().size());
+  }
+
+  // First posted callback clears scopes from TLS caches, dropping central_cache_
+  // references to all histograms and posting a single coalesced histogram delete drain.
+  ASSERT_EQ(1, posted_callbacks.size());
+  auto clear_scopes_cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  clear_scopes_cb();
+
+  // Histograms are removed from histogram_set_ immediately, but their destruction
+  // is deferred to the main-thread drain callback.
+  EXPECT_EQ(0, store_->histograms().size());
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  // Re-creating a histogram with the same name while the old one is queued succeeds.
+  Histogram& recreated = scope_.histogramFromString("temp.h0", Histogram::Unit::Unspecified);
+  EXPECT_EQ(1, store_->histograms().size());
+  EXPECT_EQ("temp.h0", recreated.name());
+
+  // Tick 1 clears all 2,250 histogram IDs from TLS caches, deletes MaxDeletesPerChunk (1,000)
+  // ParentHistogramImpls, and posts one callback for the remainder.
+  auto drain_cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  drain_cb();
+  EXPECT_EQ(1, posted_callbacks.size());
+
+  // Capture any stale callbacks before shutdownThreading(), then shut down.
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+
+  // Running stale callbacks after shutdownThreading() must be a safe no-op.
+  while (!posted_callbacks.empty()) {
+    auto stale_cb = std::move(posted_callbacks.front());
+    posted_callbacks.pop_front();
+    stale_cb();
+  }
+}
+
+TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
+  ScopeSharedPtr temp_scope = store_->createScope("deferred_mt.");
+  runOnMainBlocking([&]() {
+    Counter& c = temp_scope->counterFromString("c");
+    c.add(77);
+    Gauge& g = temp_scope->gaugeFromString("g", Gauge::ImportMode::Accumulate);
+    g.set(88);
+    TextReadout& t = temp_scope->textReadoutFromString("t");
+    t.set("alive");
+    Histogram& h = temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    h.recordValue(99);
+  });
+  mergeHistograms();
+
+  // Grab sole SharedPtrs and release the scope so only the worker holds the stats.
+  CounterSharedPtr c_ptr = TestUtility::findCounter(*store_, "deferred_mt.c");
+  GaugeSharedPtr g_ptr = store_->gauges()[0];
+  TextReadoutSharedPtr t_ptr = store_->textReadouts()[0];
+  ParentHistogramSharedPtr h_ptr = store_->histograms()[0];
+  temp_scope.reset();
+  // Drain the scope cleanup across all worker threads so only the local SharedPtrs remain.
+  mainDispatchBlock();
+  tlsBlock();
+  mainDispatchBlock();
+
+  // On the main thread, capture raw pointers without holding RefcountPtrs, let a worker
+  // drop the final references while the main thread has not yielded, and verify all raw
+  // pointers remain valid and readable until the main thread yields back to the dispatcher.
+  runOnMainBlocking([&]() {
+    const Counter* raw_c = nullptr;
+    const Gauge* raw_g = nullptr;
+    const TextReadout* raw_t = nullptr;
+    const ParentHistogram* raw_h = nullptr;
+    store_->forEachCounter(nullptr, [&](Counter& stat) {
+      if (stat.name() == "deferred_mt.c") {
+        raw_c = &stat;
+      }
+    });
+    store_->forEachGauge(nullptr, [&](Gauge& stat) {
+      if (stat.name() == "deferred_mt.g") {
+        raw_g = &stat;
+      }
+    });
+    store_->forEachTextReadout(nullptr, [&](TextReadout& stat) {
+      if (stat.name() == "deferred_mt.t") {
+        raw_t = &stat;
+      }
+    });
+    store_->forEachHistogram(nullptr, [&](ParentHistogram& stat) {
+      if (stat.name() == "deferred_mt.h") {
+        raw_h = &stat;
+      }
+    });
+    ASSERT_NE(nullptr, raw_c);
+    ASSERT_NE(nullptr, raw_g);
+    ASSERT_NE(nullptr, raw_t);
+    ASSERT_NE(nullptr, raw_h);
+
+    {
+      BlockingBarrier worker_released(1);
+      thread_dispatchers_[0]->post([&]() {
+        c_ptr.reset();
+        g_ptr.reset();
+        t_ptr.reset();
+        h_ptr.reset();
+        worker_released.decrementCount();
+      });
+    }
+
+    // Removed from the store immediately, yet raw pointers stay valid until main yields.
+    EXPECT_EQ(nullptr, TestUtility::findCounter(*store_, "deferred_mt.c"));
+    EXPECT_EQ(77, raw_c->value());
+    EXPECT_EQ(88, raw_g->value());
+    EXPECT_EQ("alive", raw_t->value());
+    EXPECT_TRUE(raw_h->used());
+  });
+
+  // Yielding back to the main dispatcher drains all deferred deletions cleanly.
+  mainDispatchBlock();
+  EXPECT_EQ(0, store_->counters().size());
+  EXPECT_EQ(0, store_->gauges().size());
+  EXPECT_EQ(0, store_->textReadouts().size());
+  EXPECT_EQ(0, store_->histograms().size());
 }
 
 } // namespace Stats

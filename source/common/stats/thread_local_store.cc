@@ -60,6 +60,8 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
   ASSERT(histograms_to_cleanup_.empty());
+  ASSERT(histograms_to_delete_.empty());
+  ASSERT(main_thread_histograms_to_delete_.empty());
 }
 
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
@@ -276,6 +278,12 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
                                                ThreadLocal::Instance& tls) {
   threading_ever_initialized_ = true;
   main_thread_dispatcher_ = &main_thread_dispatcher;
+  alloc_.initializeThreading(main_thread_dispatcher);
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    hist_drain_posted_ = false;
+    hist_drain_alive_ = std::make_shared<std::atomic<bool>>(true);
+  }
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -286,6 +294,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
   // This will block both future cache fills as well as cache flushes.
   shutting_down_ = true;
   ASSERT(!tls_.has_value() || tls_->isShutdown());
+  alloc_.shutdownThreading();
 
   // We can't call runOnAllThreads here as global threading has already been shutdown. It is okay
   // to simply clear the scopes and central cache entries here as they will be cleaned up during
@@ -296,13 +305,30 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     central_cache_entries_to_cleanup_.clear();
   }
 
-  Thread::LockGuard lock(hist_mutex_);
-  for (ParentHistogramImpl* histogram : histogram_set_) {
-    histogram->setShuttingDown(true);
+  std::vector<ParentHistogramImpl*> histograms_to_delete;
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    for (ParentHistogramImpl* histogram : histogram_set_) {
+      histogram->setShuttingDown(true);
+    }
+    histogram_set_.clear();
+    sinked_histograms_.clear();
+    histograms_to_cleanup_.clear();
+    if (hist_drain_alive_ != nullptr) {
+      hist_drain_alive_->store(false, std::memory_order_release);
+      hist_drain_alive_.reset();
+    }
+    hist_drain_posted_ = false;
+    histograms_to_delete.swap(histograms_to_delete_);
   }
-  histogram_set_.clear();
-  sinked_histograms_.clear();
-  histograms_to_cleanup_.clear();
+  for (ParentHistogramImpl* histogram : histograms_to_delete) {
+    delete histogram;
+  }
+  std::vector<ParentHistogramImpl*> remaining_histograms;
+  remaining_histograms.swap(main_thread_histograms_to_delete_);
+  for (ParentHistogramImpl* histogram : remaining_histograms) {
+    delete histogram;
+  }
 }
 
 void ThreadLocalStoreImpl::mergeHistograms(PostMergeCb merge_complete_cb) {
@@ -385,29 +411,6 @@ void ThreadLocalStoreImpl::releaseScopeCrossThread(ScopeImpl* scope) {
   }
 }
 
-void ThreadLocalStoreImpl::releaseHistogramCrossThread(uint64_t histogram_id) {
-  // This can happen from any thread. We post() back to the main thread which will initiate the
-  // cache flush operation.
-  if (!shutting_down_ && main_thread_dispatcher_) {
-    // It's possible that many different histograms will be deleted at the same
-    // time, before the main thread gets a chance to run
-    // clearHistogramsFromCaches. If a new histogram is deleted before that
-    // post runs, we add it to our list of histograms to clear, and there's no
-    // need to issue another post.
-    bool need_post = false;
-    {
-      Thread::LockGuard lock(hist_mutex_);
-      if (!shutting_down_) {
-        need_post = histograms_to_cleanup_.empty();
-        histograms_to_cleanup_.push_back(histogram_id);
-      }
-    }
-    if (need_post) {
-      main_thread_dispatcher_->post([this]() { clearHistogramsFromCaches(); });
-    }
-  }
-}
-
 ThreadLocalStoreImpl::TlsCacheEntry&
 ThreadLocalStoreImpl::TlsCache::insertScope(uint64_t scope_id) {
   return scope_cache_[scope_id];
@@ -452,23 +455,6 @@ void ThreadLocalStoreImpl::clearScopesFromCaches() {
     tls_cache_->runOnAllThreads(
         [scope_ids](OptRef<TlsCache> tls_cache) { tls_cache->eraseScopes(*scope_ids); },
         [central_caches]() { /* Holds onto central_caches until all tls caches are clear */ });
-  }
-}
-
-void ThreadLocalStoreImpl::clearHistogramsFromCaches() {
-  // If we are shutting down we no longer perform cache flushes as workers may be shutting down
-  // at the same time.
-  if (!shutting_down_) {
-    // Move the histograms pending cleanup into a local variable. Future histogram deletions will be
-    // batched until the next time this function is called.
-    auto histograms = std::make_shared<std::vector<uint64_t>>();
-    {
-      Thread::LockGuard lock(hist_mutex_);
-      histograms->swap(histograms_to_cleanup_);
-    }
-
-    tls_cache_->runOnAllThreads(
-        [histograms](OptRef<TlsCache> tls_cache) { tls_cache->eraseHistograms(*histograms); });
   }
 }
 
@@ -1156,7 +1142,6 @@ ParentHistogramImpl::ParentHistogramImpl(StatName name, Histogram::Unit unit,
       cumulative_statistics_(cumulative_histogram_, unit, supported_buckets), id_(id) {}
 
 ParentHistogramImpl::~ParentHistogramImpl() {
-  thread_local_store_.releaseHistogramCrossThread(id_);
   ASSERT(ref_count_ == 0);
   MetricImpl::clear(thread_local_store_.symbolTable());
   hist_free(interval_histogram_);
@@ -1200,17 +1185,100 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
   // same name'd stat after we decrement it, and we'll wind up with a
   // dtor/update race. To avoid this we must hold the lock until the stat is
   // removed from the map.
-  Thread::LockGuard lock(hist_mutex_);
-  ASSERT(ref_count >= 1);
-  if (--ref_count == 0) {
-    if (!shutting_down_) {
-      const size_t count = histogram_set_.erase(hist.statName());
-      ASSERT(shutting_down_ || count == 1);
-      sinked_histograms_.erase(&hist);
+  Event::Dispatcher* post_dispatcher = nullptr;
+  std::shared_ptr<std::atomic<bool>> post_alive;
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    ASSERT(ref_count >= 1);
+    if (--ref_count != 0) {
+      return false;
     }
-    return true;
+    if (shutting_down_) {
+      return true;
+    }
+    const size_t count = histogram_set_.erase(hist.statName());
+    ASSERT(shutting_down_ || count == 1);
+    sinked_histograms_.erase(&hist);
+    if (main_thread_dispatcher_ == nullptr) {
+      return true;
+    }
+    histograms_to_cleanup_.push_back(hist.id());
+    histograms_to_delete_.push_back(&hist);
+    if (!hist_drain_posted_) {
+      hist_drain_posted_ = true;
+      post_dispatcher = main_thread_dispatcher_;
+      post_alive = hist_drain_alive_;
+    }
+  }
+  if (post_dispatcher != nullptr) {
+    postDrainHistogramsToDelete(*post_dispatcher, std::move(post_alive));
   }
   return false;
+}
+
+void ThreadLocalStoreImpl::postDrainHistogramsToDelete(Event::Dispatcher& dispatcher,
+                                                       std::shared_ptr<std::atomic<bool>> alive) {
+  dispatcher.post([this, alive = std::move(alive)]() {
+    if (alive->load(std::memory_order_acquire)) {
+      drainHistogramsToDelete();
+    }
+  });
+}
+
+void ThreadLocalStoreImpl::drainHistogramsToDelete() {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  auto histogram_ids = std::make_shared<std::vector<uint64_t>>();
+  std::vector<ParentHistogramImpl*> batch;
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    if (shutting_down_) {
+      return;
+    }
+    histogram_ids->swap(histograms_to_cleanup_);
+    batch.swap(histograms_to_delete_);
+    hist_drain_posted_ = false;
+  }
+  if (!histogram_ids->empty() && tls_cache_ != nullptr) {
+    tls_cache_->runOnAllThreads([histogram_ids](OptRef<TlsCache> tls_cache) {
+      tls_cache->eraseHistograms(*histogram_ids);
+    });
+  }
+  if (!batch.empty()) {
+    if (main_thread_histograms_to_delete_.empty()) {
+      main_thread_histograms_to_delete_.swap(batch);
+    } else {
+      main_thread_histograms_to_delete_.insert(main_thread_histograms_to_delete_.end(),
+                                               batch.begin(), batch.end());
+    }
+  }
+  std::vector<ParentHistogramImpl*> to_delete;
+  if (main_thread_histograms_to_delete_.size() <= Allocator::MaxDeletesPerChunk) {
+    to_delete.swap(main_thread_histograms_to_delete_);
+  } else {
+    const size_t new_size =
+        main_thread_histograms_to_delete_.size() - Allocator::MaxDeletesPerChunk;
+    to_delete.assign(main_thread_histograms_to_delete_.begin() + new_size,
+                     main_thread_histograms_to_delete_.end());
+    main_thread_histograms_to_delete_.resize(new_size);
+  }
+  for (ParentHistogramImpl* histogram : to_delete) {
+    delete histogram;
+  }
+  if (!main_thread_histograms_to_delete_.empty()) {
+    Event::Dispatcher* post_dispatcher = nullptr;
+    std::shared_ptr<std::atomic<bool>> post_alive;
+    {
+      Thread::LockGuard lock(hist_mutex_);
+      if (!shutting_down_ && !hist_drain_posted_ && main_thread_dispatcher_ != nullptr) {
+        hist_drain_posted_ = true;
+        post_dispatcher = main_thread_dispatcher_;
+        post_alive = hist_drain_alive_;
+      }
+    }
+    if (post_dispatcher != nullptr) {
+      postDrainHistogramsToDelete(*post_dispatcher, std::move(post_alive));
+    }
+  }
 }
 
 SymbolTable& ParentHistogramImpl::symbolTable() { return thread_local_store_.symbolTable(); }
