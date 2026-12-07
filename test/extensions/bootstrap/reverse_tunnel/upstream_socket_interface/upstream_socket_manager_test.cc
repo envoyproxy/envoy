@@ -130,6 +130,14 @@ protected:
            socket_manager_->fd_to_ping_send_timer_map_.end();
   }
 
+  bool verifyFDToPingIntervalMap(int fd) {
+    return socket_manager_->fd_to_ping_interval_map_.contains(fd);
+  }
+  size_t getFDToPingIntervalMapSize() { return socket_manager_->fd_to_ping_interval_map_.size(); }
+  std::chrono::milliseconds pingIntervalFor(int fd) {
+    return socket_manager_->fd_to_ping_interval_map_.at(fd);
+  }
+
   bool verifyFDToSocketItMap(int fd) {
     return socket_manager_->fd_to_socket_it_map_.find(fd) !=
            socket_manager_->fd_to_socket_it_map_.end();
@@ -2953,6 +2961,152 @@ TEST_F(TestUpstreamSocketManager, FindStartTimeReturnsValueIfFound) {
   socket_manager_->addConnectionSocket(node_id, cluster_id, std::move(socket), ping_interval);
   EXPECT_EQ(findStartTime(123).has_value(), true);
   EXPECT_EQ(*findStartTime(123), MonotonicTime(std::chrono::milliseconds(1000)));
+}
+
+TEST_F(TestUpstreamSocketManager, HandoffKeepsThePingInterval) {
+  Event::PostCb posted_cb;
+  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { posted_cb = std::move(cb); });
+
+  setNodeConnCount(socket_manager_.get(), "handoff-node", 1);
+  socket_manager_->handoffSocketToWorker("handoff-node", "handoff-cluster", createMockSocket(311),
+                                         std::chrono::milliseconds(500));
+  ASSERT_TRUE(posted_cb != nullptr);
+  posted_cb();
+
+  EXPECT_EQ(pingIntervalFor(311), std::chrono::milliseconds(500));
+}
+
+TEST_F(TestUpstreamSocketManager, PerConnectionPingIntervalHonoredAcrossDifferentFilters) {
+  std::vector<NiceMock<Event::MockTimer>*> timers;
+  std::vector<std::chrono::milliseconds> enabled_durations;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillRepeatedly([&](Event::TimerCb) {
+    auto* timer = new NiceMock<Event::MockTimer>();
+    ON_CALL(*timer, enableTimer(_, _))
+        .WillByDefault([&](const std::chrono::milliseconds d, const ScopeTrackedObject*) {
+          enabled_durations.push_back(d);
+        });
+    timers.push_back(timer);
+    return timer;
+  });
+
+  // First socket uses a 2s ping interval; second uses 20s on the same worker.
+  socket_manager_->addConnectionSocket("node-fast", "cluster-fast", createMockSocket(101),
+                                       std::chrono::seconds(2));
+  ASSERT_EQ(enabled_durations.size(), 1);
+  EXPECT_GE(enabled_durations[0], std::chrono::milliseconds(2000));
+  EXPECT_LE(enabled_durations[0], std::chrono::milliseconds(2300));
+
+  socket_manager_->addConnectionSocket("node-slow", "cluster-slow", createMockSocket(102),
+                                       std::chrono::seconds(20));
+  ASSERT_EQ(enabled_durations.size(), 2);
+  EXPECT_GE(enabled_durations[1], std::chrono::milliseconds(20000));
+  EXPECT_LE(enabled_durations[1], std::chrono::milliseconds(23000));
+
+  EXPECT_TRUE(verifyFDToPingIntervalMap(101));
+  EXPECT_TRUE(verifyFDToPingIntervalMap(102));
+  EXPECT_EQ(getFDToPingIntervalMapSize(), 2);
+
+  // Sending pings arms each socket response timeout at half of its own ping interval.
+  auto* io1 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-fast").front()->ioHandle());
+  auto* io2 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-slow").front()->ioHandle());
+  EXPECT_CALL(*io1, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+  EXPECT_CALL(*io2, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+
+  socket_manager_->sendPingForConnection(101);
+  ASSERT_EQ(enabled_durations.size(), 3);
+  EXPECT_EQ(enabled_durations[2], std::chrono::milliseconds(1000));
+
+  socket_manager_->sendPingForConnection(102);
+  ASSERT_EQ(enabled_durations.size(), 4);
+  EXPECT_EQ(enabled_durations[3], std::chrono::milliseconds(10000));
+
+  // Receiving RPING responses re-arms each send timer with its own interval.
+  auto respond = [&](int fd) {
+    auto mock_io = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*mock_io, fdDoNotUse()).WillRepeatedly(Return(fd));
+    EXPECT_CALL(*mock_io, read(_, _)).WillOnce([](Buffer::Instance& buf, std::optional<uint64_t>) {
+      buf.add("RPING");
+      return Api::IoCallUint64Result{5, Api::IoError::none()};
+    });
+    socket_manager_->onPingResponse(*mock_io);
+  };
+
+  respond(101);
+  ASSERT_EQ(enabled_durations.size(), 5);
+  EXPECT_GE(enabled_durations[4], std::chrono::milliseconds(2000));
+  EXPECT_LE(enabled_durations[4], std::chrono::milliseconds(2300));
+
+  respond(102);
+  ASSERT_EQ(enabled_durations.size(), 6);
+  EXPECT_GE(enabled_durations[5], std::chrono::milliseconds(20000));
+  EXPECT_LE(enabled_durations[5], std::chrono::milliseconds(23000));
+
+  // Cleanup on getConnectionSocket and markSocketDead removes the per-fd interval entry.
+  EXPECT_NE(socket_manager_->getConnectionSocket("node-fast"), nullptr);
+  EXPECT_FALSE(verifyFDToPingIntervalMap(101));
+  EXPECT_TRUE(verifyFDToPingIntervalMap(102));
+
+  socket_manager_->markSocketDead(102);
+  EXPECT_FALSE(verifyFDToPingIntervalMap(102));
+  EXPECT_EQ(getFDToPingIntervalMapSize(), 0);
+}
+
+TEST_F(TestUpstreamSocketManager, ShortAndSubSecondPingIntervalsPreserveMillisecondTimeouts) {
+  std::vector<std::chrono::milliseconds> enabled_durations;
+  EXPECT_CALL(dispatcher_, createTimer_(_)).WillRepeatedly([&](Event::TimerCb) {
+    auto* timer = new NiceMock<Event::MockTimer>();
+    ON_CALL(*timer, enableTimer(_, _))
+        .WillByDefault([&](const std::chrono::milliseconds d, const ScopeTrackedObject*) {
+          enabled_durations.push_back(d);
+        });
+    return timer;
+  });
+
+  // 500ms sub-second interval and 1s interval must not truncate to 0ms timeouts.
+  socket_manager_->addConnectionSocket("node-500ms", "cluster-a", createMockSocket(201),
+                                       std::chrono::milliseconds(500));
+  ASSERT_EQ(enabled_durations.size(), 1);
+  EXPECT_GE(enabled_durations[0], std::chrono::milliseconds(500));
+  EXPECT_LE(enabled_durations[0], std::chrono::milliseconds(575));
+
+  socket_manager_->addConnectionSocket("node-1s", "cluster-b", createMockSocket(202),
+                                       std::chrono::seconds(1));
+  ASSERT_EQ(enabled_durations.size(), 2);
+  EXPECT_GE(enabled_durations[1], std::chrono::milliseconds(1000));
+  EXPECT_LE(enabled_durations[1], std::chrono::milliseconds(1150));
+
+  auto* io1 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-500ms").front()->ioHandle());
+  auto* io2 = dynamic_cast<NiceMock<Network::MockIoHandle>*>(
+      &getSocketsForNode("node-1s").front()->ioHandle());
+  EXPECT_CALL(*io1, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+  EXPECT_CALL(*io2, write(_)).WillOnce([](Buffer::Instance& b) {
+    const uint64_t n = b.length();
+    b.drain(n);
+    return Api::IoCallUint64Result{n, Api::IoError::none()};
+  });
+
+  socket_manager_->sendPingForConnection(201);
+  ASSERT_EQ(enabled_durations.size(), 3);
+  EXPECT_EQ(enabled_durations[2], std::chrono::milliseconds(250));
+
+  socket_manager_->sendPingForConnection(202);
+  ASSERT_EQ(enabled_durations.size(), 4);
+  EXPECT_EQ(enabled_durations[3], std::chrono::milliseconds(500));
 }
 
 } // namespace ReverseConnection.

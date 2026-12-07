@@ -55,7 +55,7 @@ public:
    */
   void addConnectionSocket(const std::string& node_id, const std::string& cluster_id,
                            Network::ConnectionSocketPtr socket,
-                           const std::chrono::seconds& ping_interval, bool rebalanced = true,
+                           const std::chrono::milliseconds& ping_interval, bool rebalanced = true,
                            absl::string_view tenant_id = {},
                            absl::string_view initiator_worker_id = {},
                            absl::string_view initiator_connection_id = {},
@@ -83,7 +83,7 @@ public:
    */
   void handoffSocketToWorker(const std::string& node_id, const std::string& cluster_id,
                              Network::ConnectionSocketPtr socket,
-                             const std::chrono::seconds& ping_interval,
+                             const std::chrono::milliseconds& ping_interval,
                              absl::string_view tenant_id = {},
                              absl::string_view initiator_worker_id = {},
                              absl::string_view initiator_connection_id = {});
@@ -217,9 +217,10 @@ private:
 
   /**
    * Compute the ping interval in milliseconds with 15% jitter applied.
+   * @param ping_interval the base ping interval for the connection.
    * @return jittered interval in milliseconds.
    */
-  uint64_t pingIntervalWithJitterMs();
+  uint64_t pingIntervalWithJitterMs(std::chrono::milliseconds ping_interval);
 
   /**
    * Re-arm the per-connection ping send timer for the given fd with jitter.
@@ -308,7 +309,8 @@ private:
   static constexpr uint32_t kDefaultMissThreshold = 3;
   uint32_t miss_threshold_{kDefaultMissThreshold};
 
-  std::chrono::seconds ping_interval_{0};
+  // Per-connection ping keepalive interval for idle sockets.
+  absl::flat_hash_map<int, std::chrono::milliseconds> fd_to_ping_interval_map_;
 
   // Per node counter for total active FDs.
   absl::flat_hash_map<std::string, uint32_t> node_to_active_fd_count_;
