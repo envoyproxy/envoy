@@ -1,5 +1,7 @@
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
+#include <algorithm>
+
 #include "source/common/common/assert.h"
 
 #include "absl/strings/str_join.h"
@@ -280,6 +282,11 @@ McpFieldExtractor::McpFieldExtractor(Protobuf::Struct& metadata, const McpParser
   required_fields_needed_ = config_.getAlwaysExtract().size();
   fields_needed_ = required_fields_needed_;
 
+  always_extract_paths_.reserve(config_.getAlwaysExtract().size());
+  for (const auto& field : config_.getAlwaysExtract()) {
+    always_extract_paths_.push_back({field, absl::StrSplit(field, '.')});
+  }
+
   updateActiveTargetPaths();
 }
 
@@ -305,28 +312,38 @@ void McpFieldExtractor::updateActiveTargetPaths() {
     }
   }
 
+  active_target_paths_.reserve(paths.size());
   for (const auto& p : paths) {
-    active_target_paths_.push_back({p, absl::StrCat(p, ".")});
+    active_target_paths_.push_back({p, absl::StrSplit(p, '.')});
   }
 }
 
-bool McpFieldExtractor::isPathInteresting(absl::string_view path) const {
-  if (path.empty()) {
+bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
+  const size_t prefix_len = current_path_segments_.size();
+  const size_t candidate_len = prefix_len + (leaf.empty() ? 0 : 1);
+  if (candidate_len == 0) {
     return true;
   }
   for (const auto& info : active_target_paths_) {
-    // 1. Exact match
-    if (path == info.path) {
-      return true;
+    const size_t target_len = info.segments.size();
+    if (target_len == 0) {
+      continue;
     }
-    // 2. Ancestor/prefix of a target path (e.g. path is "params" and target is "params.name")
-    if (absl::StartsWith(info.path, path) && info.path.size() > path.size() &&
-        info.path[path.size()] == '.') {
-      return true;
+    const size_t min_len = std::min(candidate_len, target_len);
+    bool match = true;
+    for (size_t i = 0; i < min_len; ++i) {
+      const absl::string_view seg =
+          (i < prefix_len) ? absl::string_view(current_path_segments_[i]) : leaf;
+      if (seg != info.segments[i]) {
+        match = false;
+        break;
+      }
     }
-    // 3. Child/descendant of an object target path (e.g. path is "params.ref.type" and target is
-    // "params.ref")
-    if (absl::StartsWith(path, info.path_dot)) {
+    if (match) {
+      // Matches exact target (candidate_len == target_len), ancestor/prefix of a target
+      // (candidate_len < target_len, e.g. ["params"] for ["params", "name"]), or child/descendant
+      // of an object target (candidate_len > target_len, e.g. ["params", "ref", "type"] for
+      // ["params", "ref"]).
       return true;
     }
   }
@@ -340,7 +357,7 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   auto& current_scope = scope_key_sets_.back();
   if (!current_scope.insert(std::string(name)).second) {
     has_duplicate_keys_ = true;
-    ENVOY_LOG(debug, "duplicate JSON key detected: '{}' at path '{}'", name, current_path_cache_);
+    ENVOY_LOG(debug, "duplicate JSON key detected: '{}' at path '{}'", name, formatCurrentPath());
     return true;
   }
   return false;
@@ -359,18 +376,15 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
   depth_++;
   // Push for every object, empty key included, so EndObject always pops the
   // matching frame. Otherwise `{"":{}}` would pop its parent's path segment.
-  path_stack_.push_back({current_path_cache_.size()});
+  path_stack_.push_back({current_path_segments_.size()});
 
   bool is_duplicate = false;
   if (!name.empty()) {
     // Check for duplicate key in the parent scope before entering this object
     is_duplicate = checkDuplicateKey(name);
 
-    // Update cached path
-    if (!current_path_cache_.empty()) {
-      current_path_cache_ += ".";
-    }
-    current_path_cache_ += name;
+    // Update current path segments
+    current_path_segments_.emplace_back(name);
 
     // Track when we enter the "params" object (direct child of root)
     if (depth_ == 2 && name == "params") {
@@ -397,8 +411,7 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
   scope_key_sets_.emplace_back();
 
   auto* parent = context_stack_.top().struct_ptr;
-  bool should_create_node =
-      (depth_ == 1) || (parent != nullptr && isPathInteresting(current_path_cache_));
+  bool should_create_node = (depth_ == 1) || (parent != nullptr && isPathInteresting());
 
   if (parent && !name.empty() && should_create_node) {
     auto& field = (*parent->mutable_fields())[std::string(name)];
@@ -428,8 +441,8 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
     // Before updating path, mark object path as collected for field tracking.
     // This enables extraction rules targeting object paths (e.g., "params.ref") to work
     // with streaming parsing, since objects themselves are not rendered as primitives.
-    if (!current_path_cache_.empty() && context_stack_.top().struct_ptr != nullptr) {
-      if (collected_fields_.insert(current_path_cache_).second) {
+    if (!current_path_segments_.empty() && context_stack_.top().struct_ptr != nullptr) {
+      if (collected_fields_.insert(current_path_segments_).second) {
         fields_collected_count_++;
       }
     }
@@ -448,7 +461,7 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
 
     if (!path_stack_.empty()) {
       // Restore the path to what it was before this object's StartObject.
-      current_path_cache_.resize(path_stack_.back().cache_size_before);
+      current_path_segments_.resize(path_stack_.back().segments_size_before);
       path_stack_.pop_back();
     }
     if (context_stack_.size() > 1) {
@@ -480,19 +493,13 @@ McpFieldExtractor* McpFieldExtractor::EndList() {
   return this;
 }
 
-std::string McpFieldExtractor::buildFullPath(absl::string_view name) const {
-  std::string full_path;
+std::string McpFieldExtractor::formatCurrentPath(absl::string_view name) const {
+  std::string full_path = absl::StrJoin(current_path_segments_, ".");
   if (!name.empty()) {
-    if (!current_path_cache_.empty()) {
-      full_path.reserve(current_path_cache_.size() + 1 + name.size());
-      full_path = current_path_cache_;
-      full_path += ".";
-      full_path += name;
-    } else {
-      full_path = name;
+    if (!full_path.empty()) {
+      full_path += '.';
     }
-  } else {
-    full_path = current_path_cache_;
+    full_path.append(name.data(), name.size());
   }
   return full_path;
 }
@@ -506,8 +513,8 @@ McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
   // Check for duplicate key in current scope
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-  ENVOY_LOG_MISC(debug, "render string name {} path {}, value {}", name, full_path, value);
+  ENVOY_LOG_MISC(debug, "render string name {} path {}, value {}", name, formatCurrentPath(name),
+                 value);
 
   // Check top-level fields for method/response detection
   if (depth_ == 1) {
@@ -532,11 +539,11 @@ McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
     }
   }
 
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     // Store in temp storage
     Protobuf::Value proto_value;
     proto_value.set_string_value(value);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -549,12 +556,10 @@ McpFieldExtractor* McpFieldExtractor::RenderBool(absl::string_view name, bool va
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_bool_value(value);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -575,12 +580,10 @@ McpFieldExtractor* McpFieldExtractor::RenderInt64(absl::string_view name, int64_
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_number_value(static_cast<double>(value));
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -593,12 +596,10 @@ McpFieldExtractor* McpFieldExtractor::RenderUint64(absl::string_view name, uint6
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_number_value(static_cast<double>(value));
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -611,12 +612,10 @@ McpFieldExtractor* McpFieldExtractor::RenderDouble(absl::string_view name, doubl
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_number_value(value);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -633,12 +632,10 @@ McpFieldExtractor* McpFieldExtractor::RenderNull(absl::string_view name) {
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_null_value(Protobuf::NULL_VALUE);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -648,8 +645,7 @@ McpFieldExtractor* McpFieldExtractor::RenderBytes(absl::string_view name, absl::
   return RenderString(name, value);
 }
 
-void McpFieldExtractor::storeField(const std::string& path, absl::string_view name,
-                                   const Protobuf::Value& value) {
+void McpFieldExtractor::storeField(absl::string_view name, const Protobuf::Value& value) {
   // Store in nested structure in temp storage
   if (!context_stack_.empty() && context_stack_.top().struct_ptr) {
     auto* current = context_stack_.top().struct_ptr;
@@ -660,8 +656,12 @@ void McpFieldExtractor::storeField(const std::string& path, absl::string_view na
   }
 
   // Track new fields for field collection
-  if (collected_fields_.insert(path).second) {
-    fields_collected_count_++;
+  if (!name.empty()) {
+    std::vector<std::string> full_path = current_path_segments_;
+    full_path.emplace_back(name);
+    if (collected_fields_.insert(std::move(full_path)).second) {
+      fields_collected_count_++;
+    }
   }
 }
 
@@ -673,6 +673,12 @@ void McpFieldExtractor::updateFieldRequirements() {
   const auto& requirements = config_.getFieldRequirementsForMethod(method_);
   required_fields_ = requirements.required;
   optional_fields_ = requirements.optional;
+
+  required_field_paths_.clear();
+  required_field_paths_.reserve(required_fields_.size());
+  for (const auto& field : required_fields_) {
+    required_field_paths_.push_back({field, absl::StrSplit(field, '.')});
+  }
 
   required_fields_needed_ = config_.getAlwaysExtract().size() + required_fields_.size();
   fields_needed_ = required_fields_needed_ + optional_fields_.size();
@@ -694,15 +700,15 @@ void McpFieldExtractor::updateFieldRequirements() {
 bool McpFieldExtractor::requiredFieldsCollected() const {
   // Verify we actually have all required fields (not just the count)
   // Notifications don't have an 'id' field per JSON-RPC spec, so skip it for them
-  for (const auto& field : config_.getAlwaysExtract()) {
-    if (is_notification_ && field == "id") {
+  for (const auto& field : always_extract_paths_) {
+    if (is_notification_ && field.path == "id") {
       continue;
     }
     // Responses don't have a "method" field.
-    if (!has_method_ && (has_result_ || has_error_) && field == "method") {
+    if (!has_method_ && (has_result_ || has_error_) && field.path == "method") {
       continue;
     }
-    if (!collected_fields_.contains(field)) {
+    if (!collected_fields_.contains(field.segments)) {
       return false;
     }
   }
@@ -712,8 +718,8 @@ bool McpFieldExtractor::requiredFieldsCollected() const {
     return true;
   }
 
-  for (const auto& field : required_fields_) {
-    if (!collected_fields_.contains(field)) {
+  for (const auto& field : required_field_paths_) {
+    if (!collected_fields_.contains(field.segments)) {
       return false;
     }
   }

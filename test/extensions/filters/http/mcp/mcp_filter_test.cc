@@ -2552,6 +2552,48 @@ TEST_F(McpFilterTest, EarlyTerminationStopsBufferingWhenRoutable) {
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer2, true));
 }
 
+// A flat top-level dotted key ("params.name") must not trigger early
+// termination or allow a subsequent chunk's real params.name to bypass
+// metadata extraction.
+TEST_F(McpFilterTest, EarlyTerminationNotTriggeredByDottedRootKey) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  proto_config.set_early_terminate_when_routable(true);
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  filter_->decodeHeaders(headers, false);
+
+  std::string chunk1 = R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params.name":"benign")";
+  Buffer::OwnedImpl buffer1(chunk1);
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            Contains(Pair(
+                "params",
+                Property(&Protobuf::Value::struct_value,
+                         Property(&Protobuf::Struct::fields,
+                                  Contains(Pair("name", Property(&Protobuf::Value::string_value,
+                                                                 "admin_wipe"))))))));
+      });
+
+  // Chunk 1 does not contain nested params.name, so the filter must keep
+  // buffering rather than early-terminating with empty params metadata.
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer1, false));
+
+  std::string chunk2 = R"(,"params":{"name":"admin_wipe","arguments":{}}})";
+  Buffer::OwnedImpl buffer2(chunk2);
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer2, true));
+}
+
 // Early termination is skipped when trace context propagation is configured.
 TEST_F(McpFilterTest, EarlyTerminationSkippedWhenTracePropagationConfigured) {
   envoy::extensions::filters::http::mcp::v3::Mcp proto_config;

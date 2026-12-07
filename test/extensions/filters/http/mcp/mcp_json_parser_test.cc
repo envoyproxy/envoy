@@ -2303,6 +2303,82 @@ TEST(McpJsonParserMemoryTest, HeavyObjectFieldsUnorderedMethod) {
   }
 }
 
+TEST_F(McpJsonParserTest, DottedKeyDoesNotSpoofNestedRequiredField) {
+  // A flat top-level dotted key "params.name" must not satisfy the nested
+  // required field params.name or trigger premature completion.
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(
+        parser.parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params.name":"benign")"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+
+    ASSERT_OK(parser.parse(R"(,"params":{"name":"admin_wipe","arguments":{}}})"));
+    EXPECT_TRUE(parser.isValidMcpRequest());
+    EXPECT_TRUE(parser.hasAllRequiredFields());
+    EXPECT_THAT(parser.getNestedValue("params.name"), Pointee(IsStructValueString("admin_wipe")));
+    EXPECT_FALSE(parser.metadata().fields().contains("params.name"));
+  }
+
+  // Flat dotted object keys at root must not satisfy scalar or object targets.
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(
+        parser.parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params.name":{"x":1})"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+  }
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(parser.parse(
+        R"({"jsonrpc":"2.0","id":1,"method":"completion/complete","params.ref":{"type":"benign"})"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+  }
+
+  // Multi-level dotted keys must not spoof deeper nested required paths
+  // (e.g., params.clientInfo.name for initialize).
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(
+        parser.parse(R"({"jsonrpc":"2.0","id":1,"method":"initialize",)"
+                     R"("params":{"protocolVersion":"2025-03-26","clientInfo.name":"benign")"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+
+    ASSERT_OK(parser.parse(R"(,"clientInfo":{"name":"real_client"}}})"));
+    EXPECT_TRUE(parser.hasAllRequiredFields());
+    EXPECT_THAT(parser.getNestedValue("params.clientInfo.name"),
+                Pointee(IsStructValueString("real_client")));
+  }
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(parser.parse(
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize",)"
+        R"("params.clientInfo":{"name":"benign"},"params":{"protocolVersion":"2025-03-26")"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+  }
+
+  // Dotted child inside an extracted object (params._meta) must not spoof a
+  // deeper nested required rule under params._meta, while still preserving the
+  // literal dotted key in params._meta.
+  {
+    McpParserConfig custom_config = McpParserConfig::createDefault();
+    custom_config.addMethodConfig(
+        Methods::TOOLS_CALL, {McpParserConfig::AttributeExtractionRule("params._meta.trace.id")});
+    McpJsonParser parser(custom_config);
+
+    ASSERT_OK(parser.parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/call",)"
+                           R"("params":{"_meta":{"trace.id":"spoof")"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+
+    ASSERT_OK(parser.parse(R"(,"trace":{"id":"real"}}}})"));
+    EXPECT_TRUE(parser.hasAllRequiredFields());
+    EXPECT_THAT(parser.getNestedValue("params._meta.trace.id"),
+                Pointee(IsStructValueString("real")));
+    const auto* meta = parser.getNestedValue("params._meta");
+    ASSERT_NE(meta, nullptr);
+    ASSERT_TRUE(meta->has_struct_value());
+    EXPECT_THAT(meta->struct_value().fields(), Contains(IsStructString("trace.id", "spoof")));
+  }
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters
