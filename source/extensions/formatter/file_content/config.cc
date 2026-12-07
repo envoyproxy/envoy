@@ -89,11 +89,12 @@ public:
     ASSERT_IS_MAIN_OR_TEST_THREAD();
 
     envoy::config::core::v3::DataSource source;
-    // Split subcommand on ':' to extract filename and optional watch directory,
-    // preserving Windows drive prefixes such as "C:\" or "C:/".
+    // Split subcommand on ':' to extract filename and optional watch directory.
     // Format: /path/to/file or /path/to/file:/path/to/watch
     auto find_delimiter = [subcommand](size_t start) -> size_t {
       size_t pos = start;
+#ifdef WIN32
+      // Preserve Windows drive prefixes such as "C:\" or "C:/".
       if (pos + 2 < subcommand.size()) {
         const char drive = subcommand[pos];
         const bool is_ascii_alpha =
@@ -103,6 +104,7 @@ public:
           pos += 2;
         }
       }
+#endif
       return subcommand.find(':', pos);
     };
 

@@ -268,15 +268,26 @@ TEST_F(FileContentFormatterTest, WindowsDrivePrefixesAndColonValidation) {
     EXPECT_EQ(content, *result);
   };
 
-  expect_parsed(R"(C:\dir\file.txt:D:\watch)", R"(C:\dir\file.txt)", R"(D:\watch)", "win-bs");
-  expect_parsed("c:/dir/file.txt:d:/watch", "c:/dir/file.txt", "d:/watch", "win-fs");
-  expect_parsed(R"(C:\dir\only.txt)", R"(C:\dir\only.txt)", "", "win-single");
   // Drive-letter colon without a path separator is treated as a normal delimiter.
   expect_parsed("C:relative", "C", "relative", "rel-token");
 
-  for (absl::string_view invalid :
-       {":/watch", "/path:", R"(C:\dir\file.txt:)", "/a:/b:/c", R"(C:\dir\file.txt:D:\watch:extra)",
-        R"(C:relative:D:\watch)", R"(C:\dir\file.txt:D:relative)"}) {
+#ifdef WIN32
+  expect_parsed(R"(C:\dir\file.txt:D:\watch)", R"(C:\dir\file.txt)", R"(D:\watch)", "win-bs");
+  expect_parsed("c:/dir/file.txt:d:/watch", "c:/dir/file.txt", "d:/watch", "win-fs");
+  expect_parsed(R"(C:\dir\only.txt)", R"(C:\dir\only.txt)", "", "win-single");
+
+  for (absl::string_view invalid : {R"(C:\dir\file.txt:)", R"(C:\dir\file.txt:D:\watch:extra)",
+                                    R"(C:relative:D:\watch)", R"(C:\dir\file.txt:D:relative)"}) {
+    EXPECT_THROW_WITH_REGEX(parser->parse("FILE_CONTENT", invalid, std::nullopt).value(),
+                            EnvoyException, "FILE_CONTENT: expected format");
+  }
+#else
+  // On non-Windows platforms, a single-letter relative filename with an absolute watch directory
+  // must still split on ':' rather than being treated as a Windows drive prefix.
+  expect_parsed("a:/watch", "a", "/watch", "posix-rel");
+#endif
+
+  for (absl::string_view invalid : {":/watch", "/path:", "/a:/b:/c", "/a::/b"}) {
     EXPECT_THROW_WITH_REGEX(parser->parse("FILE_CONTENT", invalid, std::nullopt).value(),
                             EnvoyException, "FILE_CONTENT: expected format");
   }
