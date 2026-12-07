@@ -72,12 +72,12 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   new_route_config->CheckTypeAndMergeFrom(rc);
   uint64_t new_vhds_config_hash = 0ul;
   if (new_route_config->has_vhds()) {
-    // Exclude skip_initial_warming from the subscription hash: vhds_configuration_changed only
+    // Exclude wait_for_warm_on_init from the subscription hash: vhds_configuration_changed only
     // gates post-initialization subscription replacement, where initial warming has already
     // completed.
-    auto* skip_initial_warming = new_route_config->mutable_vhds()->release_skip_initial_warming();
+    auto* wait_for_warm_on_init = new_route_config->mutable_vhds()->release_wait_for_warm_on_init();
     new_vhds_config_hash = MessageUtil::hash(new_route_config->vhds());
-    new_route_config->mutable_vhds()->set_allocated_skip_initial_warming(skip_initial_warming);
+    new_route_config->mutable_vhds()->set_allocated_wait_for_warm_on_init(wait_for_warm_on_init);
   }
   std::unique_ptr<VirtualHostMap> rds_virtual_hosts;
   if (new_route_config->has_vhds()) {

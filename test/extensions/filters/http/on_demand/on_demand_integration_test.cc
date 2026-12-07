@@ -1250,11 +1250,11 @@ TEST_P(OnDemandVhdsWithBodyIntegrationTest, VhdsOnDemandUpdateWithBody) {
   cleanupUpstreamAndDownstream();
 }
 
-class OnDemandVhdsSkipInitialWarmingIntegrationTest : public VhdsIntegrationTest {
+class OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest : public VhdsIntegrationTest {
 public:
   const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
     envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
-    config.mutable_vhds()->mutable_skip_initial_warming();
+    config.mutable_vhds()->mutable_wait_for_warm_on_init()->set_value(false);
     return config;
   }
 
@@ -1269,10 +1269,10 @@ public:
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, OnDemandVhdsSkipInitialWarmingIntegrationTest,
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest,
                          VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
 
-TEST_P(OnDemandVhdsSkipInitialWarmingIntegrationTest,
+TEST_P(OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest,
        OnDemandDiscoveryWorksWhileInitialVhdsPending) {
   initialize();
 

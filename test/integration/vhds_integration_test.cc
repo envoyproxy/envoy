@@ -214,25 +214,26 @@ TEST_P(VhdsIntegrationTest, InitialVhdsBlocksListenerWarmingWithRdsRouteConfig) 
   ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
-class VhdsSkipInitialWarmingIntegrationTest : public VhdsIntegrationTest {
+class VhdsWaitForWarmOnInitFalseIntegrationTest : public VhdsIntegrationTest {
 public:
-  VhdsSkipInitialWarmingIntegrationTest() { useRdsWithVhosts(); }
+  VhdsWaitForWarmOnInitFalseIntegrationTest() { useRdsWithVhosts(); }
 
   const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
     envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
-    config.mutable_vhds()->mutable_skip_initial_warming();
+    config.mutable_vhds()->mutable_wait_for_warm_on_init()->set_value(false);
     return config;
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsSkipInitialWarmingIntegrationTest,
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsWaitForWarmOnInitFalseIntegrationTest,
                          VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
 
-TEST_P(VhdsSkipInitialWarmingIntegrationTest, SkipInitialWarmingAllowsTrafficBeforeVhdsResponse) {
+TEST_P(VhdsWaitForWarmOnInitFalseIntegrationTest,
+       WaitForWarmOnInitFalseAllowsTrafficBeforeVhdsResponse) {
   initializeUpToInitialVhdsRequest();
 
-  // With skip_initial_warming set, listener warming completes before vhds_stream_ sends any
-  // DeltaDiscoveryResponse.
+  // With wait_for_warm_on_init set to false, listener warming completes before vhds_stream_ sends
+  // any DeltaDiscoveryResponse.
   waitForListenerToServe();
 
   // Static virtual host serves 200 immediately while the initial VHDS request is still pending.
