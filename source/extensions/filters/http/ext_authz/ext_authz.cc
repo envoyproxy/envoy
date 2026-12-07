@@ -14,6 +14,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/common/processing_effect/processing_effect.h"
 
 #include "absl/strings/ascii.h"
@@ -275,6 +276,16 @@ FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3
           config.allowed_headers(), true, factory_context);
     }
   }
+
+  // A per-route HTTP service override must use the request header allowlist of an HTTP
+  // authorization server, which always includes the default HTTP headers, even when the
+  // filter-level service is gRPC.
+  if (config.has_http_service()) {
+    http_allowed_headers_matcher_ = allowed_headers_matcher_;
+  } else {
+    http_allowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
+        config.allowed_headers(), true, factory_context);
+  }
   if (config.has_disallowed_headers()) {
     disallowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
         config.disallowed_headers(), false, factory_context);
@@ -426,6 +437,7 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
 
   // Check if we need to use a per-route service override (gRPC or HTTP).
   Filters::Common::ExtAuthz::Client* client_to_use = client_.get();
+  bool use_http_allowed_headers = false;
   if (most_specific_per_route_config != nullptr) {
     if (most_specific_per_route_config->grpcService().has_value()) {
       const auto& config_with_hash_key = most_specific_per_route_config->grpcService().value();
@@ -453,6 +465,8 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
       per_route_client_ = createPerRouteHttpClient(http_service);
       if (per_route_client_ != nullptr) {
         client_to_use = per_route_client_.get();
+        use_http_allowed_headers = Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.ext_authz_per_route_http_default_allowed_headers");
         ENVOY_STREAM_LOG(debug, "ext_authz filter: successfully created per-route HTTP client.",
                          *decoder_callbacks_);
       } else {
@@ -488,7 +502,9 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
       decoder_callbacks_, headers, std::move(context_extensions), std::move(metadata_context),
       std::move(route_metadata_context), check_request_, max_request_bytes_, config_->packAsBytes(),
       config_->headersAsBytes(), config_->includePeerCertificate(), config_->includeTLSSession(),
-      config_->destinationLabels(), config_->allowedHeadersMatcher(),
+      config_->destinationLabels(),
+      use_http_allowed_headers ? config_->httpAllowedHeadersMatcher()
+                               : config_->allowedHeadersMatcher(),
       config_->disallowedHeadersMatcher());
 
   ENVOY_STREAM_LOG(trace, "ext_authz filter calling authorization server.", *decoder_callbacks_);

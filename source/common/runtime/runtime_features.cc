@@ -94,6 +94,9 @@ RUNTIME_GUARD(envoy_reloadable_features_enable_new_dns_implementation);
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_enable_lrs_server_self_ads);
 RUNTIME_GUARD(envoy_reloadable_features_enable_new_query_param_present_match_behavior);
 RUNTIME_GUARD(envoy_reloadable_features_enable_send_rst_on_user_space_socket);
+// A per-route ext_authz HTTP service override uses the HTTP default request header allowlist even
+// when the filter-level service is gRPC. Disable to send it the filter-level allowlist instead.
+RUNTIME_GUARD(envoy_reloadable_features_ext_authz_per_route_http_default_allowed_headers);
 // Ignore the automated "remove this flag" issue: never remove this before 2027/10. Confirm with
 // @yanjunxiang-google before removing.
 RUNTIME_GUARD(envoy_reloadable_features_ext_proc_fail_close_spurious_resp);

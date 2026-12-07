@@ -298,6 +298,11 @@ public:
     return allowed_headers_matcher_;
   }
 
+  // The request header allowlist to use when a per-route HTTP service override is in effect.
+  const Filters::Common::ExtAuthz::MatcherSharedPtr& httpAllowedHeadersMatcher() const {
+    return http_allowed_headers_matcher_;
+  }
+
   const Filters::Common::ExtAuthz::MatcherSharedPtr& disallowedHeadersMatcher() const {
     return disallowed_headers_matcher_;
   }
@@ -390,6 +395,7 @@ private:
   ExtAuthzFilterStats stats_;
 
   Filters::Common::ExtAuthz::MatcherSharedPtr allowed_headers_matcher_;
+  Filters::Common::ExtAuthz::MatcherSharedPtr http_allowed_headers_matcher_;
   Filters::Common::ExtAuthz::MatcherSharedPtr disallowed_headers_matcher_;
 
 public:
