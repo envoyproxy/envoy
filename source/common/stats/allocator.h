@@ -32,7 +32,7 @@ public:
 
   /**
    * Initializes main-thread deferred deletion of stats. Once called, final 1->0
-   * stat destructions are queued onto the main thread dispatcher rather than
+   * stat destruction is queued onto the main thread dispatcher rather than
    * executing on the thread that drops the last reference.
    */
   void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
