@@ -143,8 +143,8 @@ const char* __attribute__((weak)) envoy_dynamic_modules_abi_version =
 #include <stdint.h>
 #endif
 
-// ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT should be attached to functions provided by dynamic modules
-// that are called by Envoy. The functions must be defined at global scope (not within a namespace).
+// ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT should be attached to the callbacks that Envoy implements
+// and modules call. Their definitions must be at global scope (not within a namespace).
 #if !defined(_WIN32)
 // Exported functions are marked always visible so they can be found during load.
 #define ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT __attribute__((visibility("default")))
@@ -11630,7 +11630,6 @@ bool envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(
  * envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update is called when a watched runtime
  * key gets a new boolean value, or becomes unset after having one.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
@@ -11640,7 +11639,6 @@ void envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update(
  * envoy_dynamic_module_on_bootstrap_extension_runtime_int_update is called when a watched runtime
  * key gets a new non-negative integer value, or becomes unset after having one.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_runtime_int_update(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
@@ -11651,7 +11649,6 @@ void envoy_dynamic_module_on_bootstrap_extension_runtime_int_update(
  * runtime key gets a new number that is not a non-negative integer, or becomes unset after having
  * one.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_runtime_number_update(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
@@ -11662,7 +11659,6 @@ void envoy_dynamic_module_on_bootstrap_extension_runtime_number_update(
  * runtime key gets a new string value, or becomes unset after having one. The value is owned by
  * Envoy and valid only for the duration of the call.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_runtime_string_update(
     envoy_dynamic_module_type_bootstrap_extension_envoy_ptr extension_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_module_ptr extension_module_ptr,
@@ -11710,7 +11706,6 @@ bool envoy_dynamic_module_callback_bootstrap_extension_enable_runtime_update(
  * @param event_id is the ID passed to
  * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_worker_event(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
@@ -11731,7 +11726,6 @@ void envoy_dynamic_module_on_bootstrap_extension_worker_event(
  * @param event_id is the ID passed to
  * envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_run_on_all_workers_done(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,
@@ -11799,7 +11793,6 @@ bool envoy_dynamic_module_callback_bootstrap_extension_run_on_all_workers(
  * @param error_details describes the problem when the status is Failed or OwnershipLost, and is
  * empty otherwise. It is owned by Envoy and valid only during this call.
  */
-ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 void envoy_dynamic_module_on_bootstrap_extension_cluster_writer_update_done(
     envoy_dynamic_module_type_bootstrap_extension_config_envoy_ptr extension_config_envoy_ptr,
     envoy_dynamic_module_type_bootstrap_extension_config_module_ptr extension_config_module_ptr,

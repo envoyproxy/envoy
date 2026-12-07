@@ -8,7 +8,8 @@
 # //tools/windows:gen_dynamic_modules_exports extracts from abi.h.
 #
 # A failure means the callback's declaration in abi.h is missing its
-# ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT annotation.
+# ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT annotation or is defined inside a namespace (not at global
+# scope).
 
 set -euo pipefail
 : "${CALLBACK_DEF:?}" "${ABI_EXPORTS_TEST_BIN:?}"
