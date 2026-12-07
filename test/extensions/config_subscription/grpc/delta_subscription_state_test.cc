@@ -199,6 +199,7 @@ TEST_F(DeltaSubscriptionStateTestBlank, SubscriptionPendingTest) {
   // We should send a request, because our interest changed (we are not interested in foo and in
   // wildcard resource any more).
   EXPECT_FALSE(subscriptionUpdatePending());
+  EXPECT_CALL(*ttl_timer_, disableTimer());
   updateSubscriptionInterest({}, {WildcardStr, "foo"});
   EXPECT_TRUE(subscriptionUpdatePending());
   getNextRequestAckless();
@@ -229,6 +230,7 @@ TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank, SubscriptionPendingTest) {
   getNextRequestAckless();
 
   EXPECT_FALSE(subscriptionUpdatePending());
+  EXPECT_CALL(*ttl_timer_, disableTimer());
   updateSubscriptionInterest({}, {WildcardStr, "foo"});
   EXPECT_TRUE(subscriptionUpdatePending());
   getNextRequestAckless();
@@ -638,6 +640,46 @@ TEST_F(DeltaSubscriptionStateTestBlank, AmbiguousResourceTTL) {
   ttl_timer_->invokeCallback();
 }
 
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingWildcardDropsTtlsOfWildcardResources) {
+  Event::SimulatedTimeSystem time_system;
+  time_system.setSystemTime(std::chrono::milliseconds(0));
+
+  updateSubscriptionInterest({WildcardStr, "bar"}, {});
+  getNextRequestAckless();
+  Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+  const std::vector<std::pair<std::string, int64_t>> ttls = {{"wild1", 1}, {"bar", 2}};
+  for (const auto& [name, ttl_s] : ttls) {
+    auto* resource = resources.Add();
+    resource->set_name(name);
+    resource->set_version("1");
+    resource->mutable_resource();
+    resource->mutable_ttl()->set_seconds(ttl_s);
+  }
+  {
+    EXPECT_CALL(*ttl_timer_, enabled());
+    EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(1000), _));
+    deliverDiscoveryResponse(resources, {}, "debug1", "nonce1");
+  }
+
+  // Only the TTL of bar is left.
+  EXPECT_CALL(*ttl_timer_, enabled());
+  EXPECT_CALL(*ttl_timer_, enableTimer(std::chrono::milliseconds(2000), _));
+  updateSubscriptionInterest({}, {WildcardStr});
+  getNextRequestAckless();
+  updateSubscriptionInterest({WildcardStr}, {});
+  getNextRequestAckless();
+
+  // wild1 doesn't expire, so a new wildcard watch doesn't get an empty update.
+  EXPECT_CALL(callbacks_, onConfigUpdate(_, _, _))
+      .WillOnce([](const auto& added, const auto& removed, const auto&) {
+        EXPECT_TRUE(added.empty());
+        EXPECT_THAT(removed, testing::ElementsAre("bar"));
+      });
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  time_system.setSystemTime(std::chrono::seconds(2));
+  ttl_timer_->invokeCallback();
+}
+
 // Checks that we ignore resources that we haven't asked for.
 TEST_F(DeltaSubscriptionStateTestBlank, IgnoreSuperfluousResources) {
   updateSubscriptionInterest({"foo", "bar"}, {});
@@ -679,10 +721,20 @@ protected:
   }
 };
 
-class DeltaSubscriptionStateTest : public DeltaSubscriptionStateTestWithResources {
+// The parameter is whether the owner passes a wildcard watch as "*" (the unified mux) or as no
+// names (the legacy delta mux).
+class DeltaSubscriptionStateTest : public DeltaSubscriptionStateTestWithResources,
+                                   public testing::WithParamInterface<bool> {
 public:
-  DeltaSubscriptionStateTest() : DeltaSubscriptionStateTestWithResources(TypeUrl) {}
+  DeltaSubscriptionStateTest()
+      : DeltaSubscriptionStateTestWithResources(TypeUrl, {"name1", "name2", "name3"},
+                                                /*explicit_wildcard_interest=*/GetParam()) {}
 };
+
+INSTANTIATE_TEST_SUITE_P(ExplicitOrLegacyWildcard, DeltaSubscriptionStateTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "ExplicitWildcard" : "LegacyWildcard";
+                         });
 
 // Delta subscription state of a wildcard subscription request. The parameter is whether the owner
 // passes the wildcard watch as "*" (the unified mux) or as no names (the legacy delta mux); the
@@ -704,7 +756,7 @@ INSTANTIATE_TEST_SUITE_P(ExplicitOrLegacyWildcard, WildcardDeltaSubscriptionStat
                          });
 
 // Basic gaining/losing interest in resources should lead to subscription updates.
-TEST_F(DeltaSubscriptionStateTest, SubscribeAndUnsubscribe) {
+TEST_P(DeltaSubscriptionStateTest, SubscribeAndUnsubscribe) {
   {
     updateSubscriptionInterest({"name4"}, {"name1"});
     auto cur_request = getNextRequestAckless();
@@ -720,7 +772,7 @@ TEST_F(DeltaSubscriptionStateTest, SubscribeAndUnsubscribe) {
 }
 
 // Resources has no subscriptions should not be tracked.
-TEST_F(DeltaSubscriptionStateTest, NewPushDoesntAddUntrackedResources) {
+TEST_P(DeltaSubscriptionStateTest, NewPushDoesntAddUntrackedResources) {
   { // Add "name4", "name5", "name6" and remove "name1", "name2", "name3".
     updateSubscriptionInterest({"name4", "name5", "name6"}, {"name1", "name2", "name3"});
     auto cur_request = getNextRequestAckless();
@@ -771,7 +823,7 @@ TEST_F(DeltaSubscriptionStateTest, NewPushDoesntAddUntrackedResources) {
 // again. So, we *should* send a request "re-"subscribing. This means that the server needs to
 // interpret the resource_names_subscribe field as "send these resources even if you think Envoy
 // already has them".
-TEST_F(DeltaSubscriptionStateTest, RemoveThenAdd) {
+TEST_P(DeltaSubscriptionStateTest, RemoveThenAdd) {
   updateSubscriptionInterest({}, {"name3"});
   updateSubscriptionInterest({"name3"}, {});
   auto cur_request = getNextRequestAckless();
@@ -787,7 +839,7 @@ TEST_F(DeltaSubscriptionStateTest, RemoveThenAdd) {
 // This test is just here to illustrate that this behavior exists, not to enforce that it
 // should be like this. What *is* important: the server must happily and cleanly ignore
 // "unsubscribe from [resource name I have never before referred to]" requests.
-TEST_F(DeltaSubscriptionStateTest, AddThenRemove) {
+TEST_P(DeltaSubscriptionStateTest, AddThenRemove) {
   updateSubscriptionInterest({"name4"}, {});
   updateSubscriptionInterest({}, {"name4"});
   auto cur_request = getNextRequestAckless();
@@ -796,7 +848,7 @@ TEST_F(DeltaSubscriptionStateTest, AddThenRemove) {
 }
 
 // add/remove/add == add.
-TEST_F(DeltaSubscriptionStateTest, AddRemoveAdd) {
+TEST_P(DeltaSubscriptionStateTest, AddRemoveAdd) {
   updateSubscriptionInterest({"name4"}, {});
   updateSubscriptionInterest({}, {"name4"});
   updateSubscriptionInterest({"name4"}, {});
@@ -806,7 +858,7 @@ TEST_F(DeltaSubscriptionStateTest, AddRemoveAdd) {
 }
 
 // remove/add/remove == remove.
-TEST_F(DeltaSubscriptionStateTest, RemoveAddRemove) {
+TEST_P(DeltaSubscriptionStateTest, RemoveAddRemove) {
   updateSubscriptionInterest({}, {"name3"});
   updateSubscriptionInterest({"name3"}, {});
   updateSubscriptionInterest({}, {"name3"});
@@ -817,7 +869,7 @@ TEST_F(DeltaSubscriptionStateTest, RemoveAddRemove) {
 
 // Starts with 1,2,3. 4 is added/removed/added. In those same updates, 1,2,3 are
 // removed/added/removed. End result should be 4 added and 1,2,3 removed.
-TEST_F(DeltaSubscriptionStateTest, BothAddAndRemove) {
+TEST_P(DeltaSubscriptionStateTest, BothAddAndRemove) {
   updateSubscriptionInterest({"name4"}, {"name1", "name2", "name3"});
   updateSubscriptionInterest({"name1", "name2", "name3"}, {"name4"});
   updateSubscriptionInterest({"name4"}, {"name1", "name2", "name3"});
@@ -827,7 +879,7 @@ TEST_F(DeltaSubscriptionStateTest, BothAddAndRemove) {
               UnorderedElementsAre("name1", "name2", "name3"));
 }
 
-TEST_F(DeltaSubscriptionStateTest, CumulativeUpdates) {
+TEST_P(DeltaSubscriptionStateTest, CumulativeUpdates) {
   updateSubscriptionInterest({"name4"}, {});
   updateSubscriptionInterest({"name5"}, {});
   auto cur_request = getNextRequestAckless();
@@ -837,7 +889,7 @@ TEST_F(DeltaSubscriptionStateTest, CumulativeUpdates) {
 
 // Verifies that a sequence of good and bad responses from the server all get the appropriate
 // ACKs/NACKs from Envoy.
-TEST_F(DeltaSubscriptionStateTest, AckGenerated) {
+TEST_P(DeltaSubscriptionStateTest, AckGenerated) {
   // The xDS server's first response includes items for name1 and 2, but not 3.
   {
     Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added_resources =
@@ -898,7 +950,7 @@ TEST_F(DeltaSubscriptionStateTest, AckGenerated) {
 // 1) resources we have a version of are present in the map,
 // 2) resources we are interested in but don't have are not present, and
 // 3) resources we have lost interest in are not present.
-TEST_F(DeltaSubscriptionStateTest, ResourceGoneLeadsToBlankInitialVersion) {
+TEST_P(DeltaSubscriptionStateTest, ResourceGoneLeadsToBlankInitialVersion) {
   {
     // The xDS server's first update includes items for name1 and 2, but not 3.
     Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
@@ -959,7 +1011,7 @@ TEST_F(DeltaSubscriptionStateTest, ResourceGoneLeadsToBlankInitialVersion) {
 // in between the last request of the last stream and the first request of the new stream, Envoy
 // lost interest in a resource. The unsubscription implicitly takes effect by simply saying
 // nothing about the resource in the newly reconnected stream.
-TEST_F(DeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnect) {
+TEST_P(DeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnect) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   EXPECT_CALL(*ttl_timer_, disableTimer());
@@ -981,7 +1033,7 @@ TEST_F(DeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnect) {
 
 // Check that switching into wildcard subscription after initial
 // request switches us into the explicit wildcard mode.
-TEST_F(DeltaSubscriptionStateTest, SwitchIntoWildcardMode) {
+TEST_P(DeltaSubscriptionStateTest, SwitchIntoWildcardMode) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
   // We call deliverDiscoveryResponse twice in this test.
@@ -1069,7 +1121,8 @@ TEST_P(WildcardDeltaSubscriptionStateTest, SubscribeAndUnsubscribeAfterReconnect
 TEST_P(WildcardDeltaSubscriptionStateTest, CancellingImplicitWildcardSubscription) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
-  EXPECT_CALL(*ttl_timer_, disableTimer());
+  // Once for the response and once for unsubscribing from the wildcard.
+  EXPECT_CALL(*ttl_timer_, disableTimer()).Times(2);
   deliverDiscoveryResponse(add1_2, {}, "debugversion1");
 
   updateSubscriptionInterest({"name3"}, {WildcardStr});
@@ -1094,7 +1147,8 @@ TEST_P(WildcardDeltaSubscriptionStateTest, CancellingImplicitWildcardSubscriptio
 TEST_P(WildcardDeltaSubscriptionStateTest, CancellingExplicitWildcardSubscription) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> add1_2 =
       populateRepeatedResource({{"name1", "version1A"}, {"name2", "version2A"}});
-  EXPECT_CALL(*ttl_timer_, disableTimer());
+  // Once for the response and once for unsubscribing from the wildcard.
+  EXPECT_CALL(*ttl_timer_, disableTimer()).Times(2);
   deliverDiscoveryResponse(add1_2, {}, "debugversion1");
   // switch to explicit wildcard subscription
   updateSubscriptionInterest({"name3"}, {});
@@ -1240,7 +1294,7 @@ TEST_P(WildcardDeltaSubscriptionStateTest, AllResourcesFromServerAreTrackedInWil
 }
 
 // initial_resource_versions should not be present on messages after the first in a stream.
-TEST_F(DeltaSubscriptionStateTest, InitialVersionMapFirstMessageOnly) {
+TEST_P(DeltaSubscriptionStateTest, InitialVersionMapFirstMessageOnly) {
   // First, verify that the first message of a new stream sends initial versions.
   {
     // The xDS server's first update gives us all three resources.
@@ -1272,7 +1326,7 @@ TEST_F(DeltaSubscriptionStateTest, InitialVersionMapFirstMessageOnly) {
   }
 }
 
-TEST_F(DeltaSubscriptionStateTest, CheckUpdatePending) {
+TEST_P(DeltaSubscriptionStateTest, CheckUpdatePending) {
   // Note that the test fixture ctor causes the first request to be "sent", so we start in the
   // middle of a stream, with our initially interested resources having been requested already.
   EXPECT_FALSE(subscriptionUpdatePending());
@@ -1289,7 +1343,7 @@ TEST_F(DeltaSubscriptionStateTest, CheckUpdatePending) {
 // The next three tests test that duplicate resource names (whether additions or removals) cause
 // DeltaSubscriptionState to reject the update without even trying to hand it to the consuming
 // API's onConfigUpdate().
-TEST_F(DeltaSubscriptionStateTest, DuplicatedAdd) {
+TEST_P(DeltaSubscriptionStateTest, DuplicatedAdd) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> additions =
       populateRepeatedResource({{"name1", "version1A"}, {"name1", "sdfsdfsdfds"}});
   UpdateAck ack = deliverDiscoveryResponse(additions, {}, "debugversion1", std::nullopt, false);
@@ -1297,7 +1351,7 @@ TEST_F(DeltaSubscriptionStateTest, DuplicatedAdd) {
             ack.error_detail_.message());
 }
 
-TEST_F(DeltaSubscriptionStateTest, DuplicatedRemove) {
+TEST_P(DeltaSubscriptionStateTest, DuplicatedRemove) {
   Protobuf::RepeatedPtrField<std::string> removals;
   *removals.Add() = "name1";
   *removals.Add() = "name1";
@@ -1306,7 +1360,7 @@ TEST_F(DeltaSubscriptionStateTest, DuplicatedRemove) {
             ack.error_detail_.message());
 }
 
-TEST_F(DeltaSubscriptionStateTest, AddedAndRemoved) {
+TEST_P(DeltaSubscriptionStateTest, AddedAndRemoved) {
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> additions =
       populateRepeatedResource({{"name1", "version1A"}});
   Protobuf::RepeatedPtrField<std::string> removals;
@@ -1317,7 +1371,7 @@ TEST_F(DeltaSubscriptionStateTest, AddedAndRemoved) {
             ack.error_detail_.message());
 }
 
-TEST_F(DeltaSubscriptionStateTest, ResourceTTL) {
+TEST_P(DeltaSubscriptionStateTest, ResourceTTL) {
   Event::SimulatedTimeSystem time_system;
   time_system.setSystemTime(std::chrono::milliseconds(0));
 
@@ -1384,7 +1438,7 @@ TEST_F(DeltaSubscriptionStateTest, ResourceTTL) {
 
 // Validates that when both heartbeat and non-heartbeat resources are sent, only
 // the non-heartbeat resources are processed.
-TEST_F(DeltaSubscriptionStateTest, HeartbeatResourcesNotProcessed) {
+TEST_P(DeltaSubscriptionStateTest, HeartbeatResourcesNotProcessed) {
   Event::SimulatedTimeSystem time_system;
   time_system.setSystemTime(std::chrono::milliseconds(0));
 
@@ -1465,7 +1519,7 @@ TEST_F(DeltaSubscriptionStateTest, HeartbeatResourcesNotProcessed) {
   }
 }
 
-TEST_F(DeltaSubscriptionStateTest, TypeUrlMismatch) {
+TEST_P(DeltaSubscriptionStateTest, TypeUrlMismatch) {
   envoy::service::discovery::v3::DeltaDiscoveryResponse message;
 
   Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> additions;
@@ -1493,7 +1547,7 @@ TEST_F(DeltaSubscriptionStateTest, TypeUrlMismatch) {
 
 // Verifies that an update that is NACKed doesn't update the tracked
 // versions of the registered resources.
-TEST_F(DeltaSubscriptionStateTest, NoVersionUpdateOnNack) {
+TEST_P(DeltaSubscriptionStateTest, NoVersionUpdateOnNack) {
   // The xDS server's first response includes items for name1 and 2, but not 3.
   {
     Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> added_resources =

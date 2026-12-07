@@ -85,6 +85,8 @@ private:
   OptRef<const ResourceState> getRequestedResourceState(absl::string_view resource_name) const;
 
   bool isInitialRequestForLegacyWildcard();
+  // Drops the TTLs of the resources that came from the wildcard subscription.
+  void clearTtlsOfWildcardResources();
   // subscriptionUpdatePending() when explicit_wildcard_interest_ is false.
   bool legacySubscriptionUpdatePending() const;
 

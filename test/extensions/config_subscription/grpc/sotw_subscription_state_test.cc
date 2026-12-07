@@ -455,6 +455,8 @@ TEST_F(ExplicitWildcardSotwSubscriptionStateTest,
   state_->handleEstablishmentFailure();
   EXPECT_THAT(xds_resources_delegate_->requestedNames(),
               UnorderedElementsAre("name1", "name2", "name3"));
+  // All the sent names were found, so the next request carries their version.
+  EXPECT_EQ(getNextDiscoveryRequestAckless()->version_info(), RESOURCE_VERSION);
 }
 
 TEST_F(ExplicitWildcardSotwSubscriptionStateTest,

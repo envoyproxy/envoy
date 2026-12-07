@@ -87,8 +87,20 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
   // If we unsubscribe from wildcard resource, drop all the resources that came from wildcard from
   // cache.
   if (cur_removed.contains(Wildcard)) {
+    clearTtlsOfWildcardResources();
     wildcard_resource_state_.clear();
     ambiguous_resource_state_.clear();
+  }
+}
+
+void DeltaSubscriptionState::clearTtlsOfWildcardResources() {
+  // A TTL left behind would later fire an empty update for a resource we no longer track.
+  const auto scoped_update = ttl_.scopedTtlUpdate();
+  for (const auto& [name, _] : wildcard_resource_state_) {
+    ttl_.clear(name);
+  }
+  for (const auto& [name, _] : ambiguous_resource_state_) {
+    ttl_.clear(name);
   }
 }
 

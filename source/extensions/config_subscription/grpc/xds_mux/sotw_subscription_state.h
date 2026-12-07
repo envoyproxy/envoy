@@ -25,8 +25,7 @@ public:
                         OpaqueResourceDecoderSharedPtr resource_decoder,
                         XdsConfigTrackerOptRef xds_config_tracker,
                         XdsResourcesDelegateOptRef xds_resources_delegate,
-                        const std::string& target_xds_authority,
-                        bool explicit_wildcard_interest = false);
+                        const std::string& target_xds_authority, bool explicit_wildcard_interest);
   ~SotwSubscriptionState() override;
 
   // Update which resources we're interested in subscribing to.

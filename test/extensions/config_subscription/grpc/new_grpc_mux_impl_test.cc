@@ -367,6 +367,30 @@ TEST_P(NewGrpcMuxImplTest, WildcardWatchRemovedAndAddedAgainOnSameStream) {
   expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
 }
 
+TEST_P(NewGrpcMuxImplTest, WildcardUnsubscribedOnlyWhenLastWildcardWatchIsRemoved) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux tracks the wildcard explicitly.";
+  }
+  setup();
+  InSequence s;
+  auto wildcard_sub1 = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  auto wildcard_sub2 = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo"});
+  grpc_mux_->start();
+
+  // The other wildcard watch still holds the wildcard.
+  {
+    EXPECT_CALL(async_stream_, sendMessageRaw_(_, _)).Times(0);
+    wildcard_sub1.reset();
+    testing::Mock::VerifyAndClearExpectations(&async_stream_);
+  }
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+  wildcard_sub2.reset();
+}
+
 TEST_P(NewGrpcMuxImplTest, LegacyWildcardWatchRemovedKeepsServerWildcard) {
   if (!isUnifiedMuxTest()) {
     delete async_client_;
