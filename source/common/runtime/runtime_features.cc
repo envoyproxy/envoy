@@ -293,6 +293,9 @@ RUNTIME_GUARD(envoy_restart_features_defer_worker_routing_init);
 RUNTIME_GUARD(envoy_restart_features_enable_stats_explicit_tags);
 RUNTIME_GUARD(envoy_restart_features_freeze_restart_features);
 RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
+// The unified xDS mux tracks a subscription to every resource of a type as the "*" wildcard
+// instead of an empty interest. Read when each unified xDS mux is created.
+RUNTIME_GUARD(envoy_restart_features_xds_explicit_wildcard_interest);
 // Begin false flags. Most of them should come with a TODO to flip true.
 
 // Opt in to reverse-tunnel listener drain handling and responder exclusion of draining nodes.
