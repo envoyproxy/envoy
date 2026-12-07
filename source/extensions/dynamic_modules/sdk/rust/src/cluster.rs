@@ -399,6 +399,19 @@ pub trait ClusterLbContext {
   /// `ObjectFactory`, so a built-in Envoy filter that reads the key as a typed object can consume
   /// it. The value is stored with FilterChain life span.
   ///
+  /// Like [`ClusterLbContext::set_filter_state_bytes`], this takes `&mut self`, since setting a key
+  /// frees the value that [`ClusterLbContext::get_filter_state_bytes`] returned for it:
+  ///
+  /// ```compile_fail,E0502
+  /// use envoy_proxy_dynamic_modules_rust_sdk::cluster::ClusterLbContext;
+  ///
+  /// fn use_a_view_after_the_typed_setter(context: &mut dyn ClusterLbContext) {
+  ///   let view = context.get_filter_state_bytes(b"key");
+  ///   context.set_filter_state_typed(b"key", b"new value");
+  ///   drop(view);
+  /// }
+  /// ```
+  ///
   /// Returns true on success, false if the request has no stream info, no `ObjectFactory` is
   /// registered for the key, or the factory fails to create the object.
   fn set_filter_state_typed(&mut self, key: &[u8], value: &[u8]) -> bool;
@@ -2659,8 +2672,9 @@ impl EnvoyAsyncHostSelectionComplete for EnvoyAsyncHostSelectionCompleteImpl {
 
 /// A view over a request's load-balancing context, valid only while the source it was obtained
 /// from is alive. Owns its handles like [`crate::EnvoyBuffer`]; the lifetime ties validity to that
-/// source rather than to any Rust-owned storage.
-#[derive(Clone, Copy)]
+/// source rather than to any Rust-owned storage. It is neither `Clone` nor `Copy`, since a second
+/// handle to the same context could free a filter state value that a view from the first still
+/// reads.
 pub struct ClusterLbContextRef<'a> {
   raw_context: abi::envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
   raw_lb: abi::envoy_dynamic_module_type_cluster_lb_envoy_ptr,
