@@ -24,7 +24,8 @@ void AdminFilter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& 
     return;
   }
   // Stop producing chunks while the client has not drained the response buffered so far.
-  // Registering replays a high watermark that is already raised, so the response may start paused.
+  // If the downstream is already above its high watermark, registering immediately calls
+  // onAboveWriteBufferHighWatermark(), so the response may start paused.
   watermark_callbacks_registered_ = true;
   decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
 }
@@ -130,8 +131,10 @@ void AdminFilter::onComplete() {
     }
     return;
   }
-  // The response may start paused by a replayed high watermark; the low watermark schedules the
-  // first chunk then.
+  // The write buffer is shared by the whole connection, so it may already be above its high
+  // watermark before this response starts, e.g. with a previous response on the same HTTP/1
+  // connection or another HTTP/2 stream's response still not drained. The low watermark schedules
+  // the first chunk then.
   if (paused()) {
     return;
   }

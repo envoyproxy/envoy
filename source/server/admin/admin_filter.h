@@ -89,11 +89,8 @@ private:
   bool paused() const { return above_high_watermark_count_ > 0; }
 
   const Admin& admin_;
-  // Latched at construction so the runtime guard is not re-read for every request chunk.
-  const bool yield_between_chunks_;
   Http::RequestHeaderMap* request_headers_{};
   std::list<std::function<void()>> on_destroy_callbacks_;
-  bool end_stream_on_complete_ = true;
 
   // The request whose response is still being streamed, if any.
   Admin::RequestPtr request_;
@@ -101,6 +98,9 @@ private:
   // The stream and the connection may each be above their high watermark, see
   // Http::DownstreamWatermarkCallbacks.
   uint32_t above_high_watermark_count_{0};
+  // Latched at construction so the runtime guard is not re-read for every request chunk.
+  const bool yield_between_chunks_;
+  bool end_stream_on_complete_ = true;
   // Set once this filter has registered for downstream watermark callbacks, which is done only when
   // yielding between chunks and the admin connection has a buffer limit.
   bool watermark_callbacks_registered_{false};

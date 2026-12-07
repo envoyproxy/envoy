@@ -1009,6 +1009,8 @@ public:
   OptRef<absl::Notification> iteration_done_;
 };
 
+// Runs each test once per downstream protocol, HTTP/1 and HTTP/2. Admin has no upstream, so the
+// upstream protocol is unused.
 INSTANTIATE_TEST_SUITE_P(Protocols, AdminFlowControlIntegrationTest,
                          testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
                              {Http::CodecType::HTTP1, Http::CodecType::HTTP2},
@@ -1053,8 +1055,8 @@ TEST_P(AdminFlowControlIntegrationTest, NoBufferLimitProducesWholeResponse) {
 TEST_P(AdminFlowControlIntegrationTest, RequestBodyNotLimitedByBufferLimit) {
   initializeWithBufferLimit(BufferLimit);
   codec_client_ = makeHttpConnection(lookupPort("admin"));
-  // 65536 bytes crosses the clamped HTTP/2 stream window only with the END_STREAM frame. 1 MiB is
-  // far larger than both the buffer limit and that window.
+  // 1 MiB is far larger than the buffer limit. On HTTP/2, 65536 bytes also crosses the clamped
+  // stream window only with the END_STREAM frame.
   for (const uint64_t body_size : {65536u, 1024u * 1024u}) {
     IntegrationStreamDecoderPtr response =
         codec_client_->makeRequestWithBody(Http::TestRequestHeaderMapImpl{{":method", "POST"},

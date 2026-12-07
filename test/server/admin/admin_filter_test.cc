@@ -112,6 +112,13 @@ public:
     EXPECT_CALL(callbacks_, encodeData(BufferString(std::string(data)), end_stream));
   }
 
+  // The filter takes ownership of the returned callback from createSchedulableCallback() and frees
+  // it when the filter is destroyed.
+  NiceMock<Event::MockSchedulableCallback>*
+  expectNextChunkCallback(testing::MockFunction<void()>* destroy_cb = nullptr) {
+    return new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_, destroy_cb);
+  }
+
   // The guard is latched when the filter is created.
   AdminFilter& createYieldingFilter() {
     scoped_runtime_.mergeValues(
@@ -133,7 +140,7 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, AdminFilterChunkedTest,
 TEST_P(AdminFilterChunkedTest, YieldsToEventLoopBetweenChunks) {
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(3);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
   expectData("0", false);
@@ -155,7 +162,7 @@ TEST_P(AdminFilterChunkedTest, DestroyCancelsRemainingChunks) {
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(3);
   testing::MockFunction<void()> cb_destroyed;
-  new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_, &cb_destroyed);
+  expectNextChunkCallback(&cb_destroyed);
 
   expectData("0", false);
   filter.decodeHeaders(request_headers_, true);
@@ -222,7 +229,7 @@ TEST_P(AdminFilterFlowControlTest, PausesOnHighWatermarkAndResumesOnLowWatermark
   EXPECT_CALL(callbacks_, setBufferLimit(0));
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(3);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   // The first chunk fills the downstream write buffer.
   EXPECT_CALL(callbacks_, encodeData(BufferString("0"), false))
@@ -267,7 +274,7 @@ TEST_P(AdminFilterFlowControlTest, HighWatermarkWhileScheduledStopsNextChunk) {
   setBufferLimit(1024);
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(3);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   expectData("0", false);
   filter.decodeHeaders(request_headers_, true);
@@ -291,7 +298,7 @@ TEST_P(AdminFilterFlowControlTest, WaitsForEveryLowWatermark) {
   setBufferLimit(1024);
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(2);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   // Both the stream and the connection go above their high watermark.
   EXPECT_CALL(callbacks_, encodeData(BufferString("0"), false))
@@ -321,7 +328,7 @@ TEST_P(AdminFilterFlowControlTest, StartsPausedWhenAlreadyAboveHighWatermark) {
       });
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(2);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
   EXPECT_CALL(callbacks_, encodeData(_, _)).Times(0);
@@ -358,7 +365,7 @@ TEST_P(AdminFilterFlowControlTest, NoBufferLimitSkipsFlowControl) {
   EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_)).Times(0);
   AdminFilter& filter = createYieldingFilter();
   expectCountingRequest(2);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   expectData("0", false);
   filter.decodeHeaders(request_headers_, true);
@@ -376,7 +383,7 @@ TEST_P(AdminFilterFlowControlTest, LowWatermarkDuringLastChunkDoesNotEncodeAgain
   // The stream stays open after the last chunk, as with tap or hystrix.
   filter.setEndStreamOnComplete(false);
   expectCountingRequest(1);
-  auto* next_chunk_cb = new NiceMock<Event::MockSchedulableCallback>(&callbacks_.dispatcher_);
+  auto* next_chunk_cb = expectNextChunkCallback();
 
   // The last chunk goes above and back below inline, which schedules a callback.
   EXPECT_CALL(callbacks_, encodeData(BufferString("0"), false))
