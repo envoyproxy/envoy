@@ -52,9 +52,11 @@ Envoy for the foreseeable future. You should have domain expertise and be extrem
   forward. To reiterate, it is *not* the responsibility of the on-call maintainer to answer all
   questions and do all reviews, but it is their responsibility to make sure that everything is
   being actively covered by someone.
-* The on-call rotation is tracked at Opsgenie. The calendar is visible
-[here](https://calendar.google.com/calendar/embed?src=d6glc0l5rc3v235q9l2j29dgovh3dn48%40import.calendar.google.com&ctz=America%2FNew_York)
-or you can subscribe to the iCal feed [here](webcal://kubernetes.app.opsgenie.com/webapi/webcal/getRecentSchedule?webcalToken=39dd1a892faa8d0d689f889b9d09ae787355ddff894396546726a5a02bac5b26&scheduleId=a3505963-c064-4c97-8865-947dfcb06060)
+* The on-call rotation is kept in [`tools/oncall/rotation.yaml`](tools/oncall/rotation.yaml), and
+  is changed there (see its [README](tools/oncall/README.md)). Who is on-call, and who will be, is
+  shown [here](https://storage.googleapis.com/envoy-cncf-postsubmit/ci/index.html#/oncall), or you can
+  subscribe to the iCal feed
+  [here](https://storage.googleapis.com/envoy-cncf-postsubmit/oncall/rotation.ics).
 
 ## When does a maintainer lose maintainer status
 
