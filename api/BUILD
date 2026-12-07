@@ -400,6 +400,7 @@ proto_library(
         "//envoy/extensions/matching/common_inputs/network/v3:pkg",
         "//envoy/extensions/matching/common_inputs/ssl/v3:pkg",
         "//envoy/extensions/matching/common_inputs/stats/v3:pkg",
+        "//envoy/extensions/matching/common_inputs/transport_socket/v3:pkg",
         "//envoy/extensions/matching/http/dynamic_modules/v3:pkg",
         "//envoy/extensions/matching/input_matchers/consistent_hashing/v3:pkg",
         "//envoy/extensions/matching/input_matchers/dynamic_modules/v3:pkg",
