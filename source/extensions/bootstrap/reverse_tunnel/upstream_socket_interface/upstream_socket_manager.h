@@ -68,7 +68,8 @@ public:
    * @param tenant_id the tenant ID to check.
    * @return true if a new reverse connection can be accepted, false otherwise.
    */
-  bool canAcceptConnection(absl::string_view node_id, absl::string_view tenant_id) const;
+  bool canAcceptConnection(absl::string_view node_id, absl::string_view tenant_id,
+                           uint32_t max_connections_override = 0) const;
 
   /**
    * Hand off a socket to this socket manager's dispatcher.

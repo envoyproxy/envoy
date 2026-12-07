@@ -155,6 +155,7 @@ private:
   // Whether this filter enforces the per-node concurrent connection cap (owned by the upstream
   // socket interface bootstrap extension) before completing a reverse tunnel handshake.
   const bool enable_connection_limit_{false};
+  const uint32_t max_connections_per_node_{0};
 
   // JWT handshake authentication (experimental). nullptr when `jwt_validator` is not set.
   const JwtHandshakeValidatorPtr jwt_validator_;
