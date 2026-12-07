@@ -70,7 +70,7 @@ downstream_tls_context:
         filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"
 )EOF");
 
-  EXPECT_LOG_CONTAINS("warn", "do not apply a compliance policy's signature algorithm",
+  EXPECT_LOG_CONTAINS("warn", "restrictions on server signature algorithms",
                       verifyQuicServerTransportSocketFactory(yaml, true));
 }
 

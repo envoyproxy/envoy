@@ -215,7 +215,7 @@ message TlsParameters {
   // The policies are applied last during configuration and may override the other TLS
   // parameters, or any previous policy.
   //
-  // QUIC (HTTP/3) listeners do not apply a policy's signature algorithm restrictions yet.
+  // QUIC (HTTP/3) listeners do not apply a policy's server signature algorithm restrictions yet.
   repeated CompliancePolicy compliance_policies = 6 [(validate.rules).repeated = {max_items: 1}];
 }
 
