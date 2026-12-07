@@ -318,6 +318,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     hist_drain_posted_ = false;
     histograms_to_delete.swap(histograms_to_delete_);
   }
+  next_hist_drain_cb_.reset();
   for (ParentHistogramImpl* histogram : histograms_to_delete) {
     delete histogram;
   }
@@ -1234,7 +1235,6 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
     }
     histogram_ids->swap(histograms_to_cleanup_);
     batch.swap(histograms_to_delete_);
-    hist_drain_posted_ = false;
   }
   if (!histogram_ids->empty() && tls_cache_ != nullptr) {
     tls_cache_->runOnAllThreads([histogram_ids](OptRef<TlsCache> tls_cache) {
@@ -1262,18 +1262,28 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
   for (ParentHistogramImpl* histogram : to_delete) {
     delete histogram;
   }
-  if (!main_thread_histograms_to_delete_.empty()) {
-    OptRef<Event::Dispatcher> post_dispatcher;
-    {
-      Thread::LockGuard lock(hist_mutex_);
-      if (!shutting_down_ && !hist_drain_posted_ && main_thread_dispatcher_.has_value()) {
-        hist_drain_posted_ = true;
-        post_dispatcher = main_thread_dispatcher_;
-      }
+  OptRef<Event::Dispatcher> next_iteration_dispatcher;
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    if (shutting_down_) {
+      return;
     }
-    if (post_dispatcher.has_value()) {
-      postDrainHistogramsToDelete(post_dispatcher.ref());
+    if (!main_thread_histograms_to_delete_.empty() || !histograms_to_delete_.empty()) {
+      // Keep hist_drain_posted_ == true so workers do not post same-iteration
+      // callbacks while yielding to the next event-loop iteration.
+      next_iteration_dispatcher = main_thread_dispatcher_;
+    } else {
+      hist_drain_posted_ = false;
     }
+  }
+  if (next_iteration_dispatcher.has_value()) {
+    if (next_hist_drain_cb_ == nullptr) {
+      next_hist_drain_cb_ = next_iteration_dispatcher->createSchedulableCallback(
+          [this]() { drainHistogramsToDelete(); });
+    }
+    // Schedule for the next event-loop iteration so main-thread I/O and timers
+    // can run between deletion chunks.
+    next_hist_drain_cb_->scheduleCallbackNextIteration();
   }
 }
 

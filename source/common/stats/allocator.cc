@@ -23,6 +23,7 @@ namespace Envoy {
 namespace Stats {
 
 const char Allocator::DecrementToZeroSyncPoint[] = "decrement-zero";
+const char Allocator::PostDrainSyncPoint[] = "post-drain";
 
 Allocator::~Allocator() {
   shutdownThreading();
@@ -111,31 +112,37 @@ public:
     }
     // Another thread may call incRefCount at this point. The lock path still does the right thing
     // because the stat is not freed if ref_count_ is not 0.
+    // Cache alloc_ on the stack before enqueueing: once alloc.mutex_ is
+    // released, the main thread (via drainStatsToDelete() or shutdownThreading(),
+    // which runs before workers stop in InstanceBase::terminate()) can delete
+    // `this` before postDrainStatsToDelete() runs.
+    Allocator& alloc = alloc_;
     OptRef<Event::Dispatcher> post_dispatcher;
     {
-      Thread::LockGuard lock(alloc_.mutex_);
+      Thread::LockGuard lock(alloc.mutex_);
       if (--ref_count_ != 0) {
         return false;
       }
-      alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
+      alloc.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
       Metric* metric = removeFromSetLockHeld();
       // Once the ref-count reaches zero and the stat is removed from the active
       // set, there are three cases to handle:
       // 1. Deferred deletion is disabled (before initializeThreading() or after
       //    shutdownThreading()): return true so RefcountPtr deletes the stat
-      //    synchronously after releasing alloc_.mutex_.
+      //    synchronously after releasing alloc.mutex_.
       // 2. Deferred deletion is enabled and a main-thread drain is already
       //    posted: enqueue the stat and return false without posting again.
       // 3. Deferred deletion is enabled and no drain is posted: enqueue the
       //    stat, capture the main-thread dispatcher, post the drain callback
-      //    after releasing alloc_.mutex_, and return false.
-      if (!alloc_.isDeferredDeleteEnabledLockHeld()) {
+      //    after releasing alloc.mutex_, and return false.
+      if (!alloc.isDeferredDeleteEnabledLockHeld()) {
         return true;
       }
-      post_dispatcher = alloc_.enqueueDeferredDeleteLockHeld(metric);
+      post_dispatcher = alloc.enqueueDeferredDeleteLockHeld(metric);
     }
     if (post_dispatcher.has_value()) {
-      alloc_.postDrainStatsToDelete(post_dispatcher.ref());
+      alloc.sync().syncPoint(Allocator::PostDrainSyncPoint);
+      alloc.postDrainStatsToDelete(post_dispatcher.ref());
     }
     return false;
   }
@@ -599,6 +606,7 @@ void Allocator::shutdownThreading() {
     drain_alive_->store(false, std::memory_order_release);
     stats_to_delete.swap(stats_to_delete_);
   }
+  next_drain_cb_.reset();
   for (Metric* metric : stats_to_delete) {
     delete metric;
   }
@@ -636,7 +644,6 @@ void Allocator::drainStatsToDelete() {
       return;
     }
     batch.swap(stats_to_delete_);
-    drain_posted_ = false;
   }
   if (!batch.empty()) {
     if (main_thread_delete_queue_.empty()) {
@@ -656,18 +663,28 @@ void Allocator::drainStatsToDelete() {
   for (Metric* metric : to_delete) {
     delete metric;
   }
-  if (!main_thread_delete_queue_.empty()) {
-    OptRef<Event::Dispatcher> post_dispatcher;
-    {
-      Thread::LockGuard lock(mutex_);
-      if (isDeferredDeleteEnabledLockHeld() && !drain_posted_) {
-        drain_posted_ = true;
-        post_dispatcher = main_thread_dispatcher_;
-      }
+  OptRef<Event::Dispatcher> next_iteration_dispatcher;
+  {
+    Thread::LockGuard lock(mutex_);
+    if (shuttingDown()) {
+      return;
     }
-    if (post_dispatcher.has_value()) {
-      postDrainStatsToDelete(post_dispatcher.ref());
+    if (!main_thread_delete_queue_.empty() || !stats_to_delete_.empty()) {
+      // Keep drain_posted_ == true so workers do not post same-iteration
+      // callbacks while yielding to the next event-loop iteration.
+      next_iteration_dispatcher = main_thread_dispatcher_;
+    } else {
+      drain_posted_ = false;
     }
+  }
+  if (next_iteration_dispatcher.has_value()) {
+    if (next_drain_cb_ == nullptr) {
+      next_drain_cb_ =
+          next_iteration_dispatcher->createSchedulableCallback([this]() { drainStatsToDelete(); });
+    }
+    // Schedule for the next event-loop iteration so main-thread I/O and timers
+    // can run between deletion chunks.
+    next_drain_cb_->scheduleCallbackNextIteration();
   }
 }
 

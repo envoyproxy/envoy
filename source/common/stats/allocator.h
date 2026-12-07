@@ -24,6 +24,7 @@ namespace Stats {
 class Allocator {
 public:
   static const char DecrementToZeroSyncPoint[];
+  static const char PostDrainSyncPoint[];
   static constexpr size_t MaxDeletesPerChunk = 1000;
 
   Allocator(SymbolTable& symbol_table) : symbol_table_(symbol_table) {}
@@ -196,6 +197,7 @@ private:
   // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
   // starving the main-thread event loop during large stat teardowns.
   std::vector<Metric*> main_thread_delete_queue_;
+  Event::SchedulableCallbackPtr next_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the

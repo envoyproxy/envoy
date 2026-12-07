@@ -937,44 +937,115 @@ TEST_F(AllocatorTest, DeferredDeleteChunkedAndShutdown) {
   counters.clear();
 
   // All 2,500 deletions coalesce into one post; none are destroyed yet.
-  EXPECT_EQ(1, posted_callbacks.size());
+  ASSERT_EQ(1, posted_callbacks.size());
   EXPECT_EQ(0, destroyed_count.load());
 
-  // First tick deletes exactly MaxDeletesPerChunk (1,000) stats and re-posts.
-  auto cb = std::move(posted_callbacks.front());
+  // First tick deletes exactly MaxDeletesPerChunk (1,000) stats and schedules
+  // the continuation for the next event-loop iteration rather than posting.
+  auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher);
+  EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration()).Times(2);
+  auto drain_cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
-  cb();
+  drain_cb();
   EXPECT_EQ(Allocator::MaxDeletesPerChunk, destroyed_count.load());
   EXPECT_EQ(std::this_thread::get_id(), destroyed_thread.load());
-  ASSERT_EQ(1, posted_callbacks.size());
+  EXPECT_TRUE(posted_callbacks.empty());
+  EXPECT_TRUE(next_drain_cb->enabled_);
 
-  // Second tick deletes another MaxDeletesPerChunk (1,000) stats and re-posts for the last 500.
-  cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  cb();
+  // Second tick runs the continuation callback, deletes another 1,000 stats,
+  // and schedules one more next-iteration continuation for the last 500.
+  next_drain_cb->invokeCallback();
   EXPECT_EQ(Allocator::MaxDeletesPerChunk * 2, destroyed_count.load());
-  ASSERT_EQ(1, posted_callbacks.size());
+  EXPECT_TRUE(posted_callbacks.empty());
+  EXPECT_TRUE(next_drain_cb->enabled_);
 
   // Enqueue 100 more stats while 500 remain in main_thread_delete_queue_, so both
   // stats_to_delete_ and main_thread_delete_queue_ are non-empty at shutdownThreading().
+  // Because drain_posted_ stays true while yielding, no same-iteration post is issued.
   constexpr size_t ExtraStats = 100;
   for (size_t i = 0; i < ExtraStats; ++i) {
     StatName name = makeStat(absl::StrCat("chunked.extra.", i));
     tracking_alloc.makeCounter(name, name, {});
   }
-  // A drain callback is already posted, so no extra post is issued.
-  EXPECT_EQ(1, posted_callbacks.size());
+  EXPECT_TRUE(posted_callbacks.empty());
 
-  // shutdownThreading() synchronously deletes all remaining 600 stats.
+  // shutdownThreading() cancels/destroys the schedulable callback and
+  // synchronously deletes all remaining 600 stats.
   tracking_alloc.shutdownThreading();
   EXPECT_EQ(TotalStats + ExtraStats, destroyed_count.load());
 
   // Running a stale posted callback after shutdownThreading() must be a safe no-op.
-  ASSERT_EQ(1, posted_callbacks.size());
-  cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  cb();
+  drain_cb();
   EXPECT_EQ(TotalStats + ExtraStats, destroyed_count.load());
+}
+
+TEST_F(AllocatorTest, DeferredDeleteChunkedYieldsToEventLoop) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+
+  std::atomic<uint32_t> destroyed_count{0};
+  std::atomic<std::thread::id> destroyed_thread{};
+  TrackingAllocator tracking_alloc(symbol_table_, destroyed_count, destroyed_thread);
+  tracking_alloc.initializeThreading(*main_dispatcher);
+
+  constexpr size_t TotalStats = Allocator::MaxDeletesPerChunk * 3 + 500;
+  std::vector<CounterSharedPtr> counters;
+  counters.reserve(TotalStats);
+  for (size_t i = 0; i < TotalStats; ++i) {
+    StatName name = makeStat(absl::StrCat("yield.counter.", i));
+    counters.push_back(tracking_alloc.makeCounter(name, name, {}));
+  }
+  counters.clear();
+
+  // Enable a 0ms timer during iteration 1's post() phase. Because continuation
+  // chunks use scheduleCallbackNextIteration() rather than post(), the timer
+  // must fire on iteration 2 (after at most 2 chunks) instead of being starved
+  // until all 3,500 stats are deleted in iteration 1.
+  uint32_t destroyed_when_timer_fired = 0;
+  bool timer_fired = false;
+  Event::TimerPtr timer = main_dispatcher->createTimer([&]() {
+    timer_fired = true;
+    destroyed_when_timer_fired = destroyed_count.load();
+  });
+  main_dispatcher->post([&]() { timer->enableTimer(std::chrono::milliseconds(0)); });
+
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_TRUE(timer_fired);
+  EXPECT_LE(destroyed_when_timer_fired, Allocator::MaxDeletesPerChunk * 2);
+  EXPECT_EQ(TotalStats, destroyed_count.load());
+
+  tracking_alloc.shutdownThreading();
+}
+
+TEST_F(AllocatorTest, DeferredDeleteShutdownInterleaving) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+  alloc_.initializeThreading(*main_dispatcher);
+
+  StatName name = makeStat("shutdown_race.counter");
+  CounterSharedPtr worker_counter = alloc_.makeCounter(name, name, {});
+
+  alloc_.sync().enable();
+  alloc_.sync().waitOn(Allocator::PostDrainSyncPoint);
+
+  // Pass by reference (rather than capturing CounterSharedPtr by value in a
+  // copyable std::function) so ref_count_ stays strictly 1 and the worker
+  // deterministically performs the 1->0 release.
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  Thread::ThreadPtr worker = thread_factory.createThread([&]() { worker_counter.reset(); });
+
+  // Wait until the worker has enqueued the stat and released alloc_.mutex_,
+  // right before posting the drain callback.
+  alloc_.sync().barrierOn(Allocator::PostDrainSyncPoint);
+
+  // Main thread shuts down and frees the enqueued stat while the worker is
+  // preempted before postDrainStatsToDelete().
+  alloc_.shutdownThreading();
+  alloc_.sync().signal(Allocator::PostDrainSyncPoint);
+  worker->join();
+
+  // Pumping the stale callback posted after shutdownThreading() must be a no-op.
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
 }
 
 TEST_F(AllocatorTest, DeferredDeleteRunsOnMainThreadAndKeepsRawPtrValid) {
@@ -996,13 +1067,13 @@ TEST_F(AllocatorTest, DeferredDeleteRunsOnMainThreadAndKeepsRawPtrValid) {
   ASSERT_NE(nullptr, raw_counter);
 
   // Hand the sole reference to a worker thread and wait for the worker to drop it.
+  // Capture by reference so std::function copying does not bump ref_count_.
   absl::Notification worker_dropped;
   Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
-  Thread::ThreadPtr worker =
-      thread_factory.createThread([counter = std::move(worker_counter), &worker_dropped]() mutable {
-        counter.reset();
-        worker_dropped.Notify();
-      });
+  Thread::ThreadPtr worker = thread_factory.createThread([&]() {
+    worker_counter.reset();
+    worker_dropped.Notify();
+  });
   worker_dropped.WaitForNotification();
   worker->join();
 

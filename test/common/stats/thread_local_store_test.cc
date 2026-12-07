@@ -2587,9 +2587,7 @@ TEST(ThreadLocalStoreThreadTest, ConstructDestruct) {
   ThreadLocalStoreImpl store(alloc);
 
   store.initializeThreading(*dispatcher, tls);
-  {
-    ScopeSharedPtr scope1 = store.createScope("scope1.");
-  }
+  { ScopeSharedPtr scope1 = store.createScope("scope1."); }
   tls.shutdownGlobalThreading();
   store.shutdownThreading();
   tls.shutdownThread();
@@ -3745,23 +3743,29 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   EXPECT_EQ("temp.h0", recreated.name());
 
   // Tick 1 clears all 2,250 histogram IDs from TLS caches, deletes MaxDeletesPerChunk (1,000)
-  // ParentHistogramImpls, and posts one callback for the remainder.
+  // ParentHistogramImpls, and schedules the continuation for the next event-loop iteration
+  // (rather than posting a same-iteration callback).
+  auto* next_hist_cb = new NiceMock<Event::MockSchedulableCallback>(&main_thread_dispatcher_);
+  EXPECT_CALL(*next_hist_cb, scheduleCallbackNextIteration()).Times(2);
   auto drain_cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
   drain_cb();
-  EXPECT_EQ(1, posted_callbacks.size());
+  EXPECT_TRUE(posted_callbacks.empty());
+  EXPECT_TRUE(next_hist_cb->enabled_);
 
-  // Capture any stale callbacks before shutdownThreading(), then shut down.
+  // Tick 2 runs the continuation callback, deletes the next 1,000 histograms, and schedules
+  // one more next-iteration continuation for the remaining 250.
+  next_hist_cb->invokeCallback();
+  EXPECT_TRUE(posted_callbacks.empty());
+  EXPECT_TRUE(next_hist_cb->enabled_);
+
+  // Shutdown cancels/destroys the schedulable callback and synchronously drains the rest.
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
   tls_.shutdownThread();
 
-  // Running stale callbacks after shutdownThreading() must be a safe no-op.
-  while (!posted_callbacks.empty()) {
-    auto stale_cb = std::move(posted_callbacks.front());
-    posted_callbacks.pop_front();
-    stale_cb();
-  }
+  // Running a stale posted callback after shutdownThreading() must be a safe no-op.
+  drain_cb();
 }
 
 TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {

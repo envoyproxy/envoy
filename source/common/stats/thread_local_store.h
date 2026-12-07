@@ -667,6 +667,7 @@ private:
   std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
   // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
   std::vector<ParentHistogramImpl*> main_thread_histograms_to_delete_;
+  Event::SchedulableCallbackPtr next_hist_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because the
   // matcher-pattern was established after they were created. Since the stats
