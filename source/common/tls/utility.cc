@@ -869,9 +869,6 @@ absl::Status Utility::applyTlsParamsToSsl(const Ssl::TlsParams& params,
 absl::Status Utility::applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
                                                          bool provides_ciphers_and_curves,
                                                          bool provides_sigalgs, SSL* ssl) {
-  if (ssl == nullptr) {
-    return absl::InvalidArgumentError("Connection has no SSL");
-  }
   const absl::Status status =
       applyTlsParamsToSsl(params, provides_ciphers_and_curves, provides_sigalgs, ssl);
   if (!status.ok()) {

@@ -597,9 +597,6 @@ TEST(UtilityTest, ApplyTlsParamsToSslOrFailHandshake) {
               HasStatusMessage(testing::HasSubstr("Failed to set ECDH curves")));
   EXPECT_EQ(TLS1_3_VERSION, SSL_get_min_proto_version(ssl.get()));
   EXPECT_EQ(TLS1_2_VERSION, SSL_get_max_proto_version(ssl.get()));
-
-  EXPECT_THAT(Utility::applyTlsParamsToSslOrFailHandshake(Ssl::TlsParams{}, false, false, nullptr),
-              HasStatusMessage("Connection has no SSL"));
 }
 
 // Looks up `pem` in `cache`, parsing it as a CRL blob on a miss.
