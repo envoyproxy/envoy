@@ -351,8 +351,8 @@ Policy extraction
 
 A client may send a routing or policy block alongside the prompt that the typed
 record has no field for, and that a consumer which never sees the body — an
-external processor running on request headers, a CEL matcher, a route's
-``metadata_match`` — still needs. :ref:`extraction
+external processor running on request headers, or a CEL matcher in a later
+filter — still needs. :ref:`extraction
 <envoy_v3_api_field_extensions.http.ai_filters.request_info.v3.RequestInfo.extraction>`
 copies such values, arrays and objects included, out of the parsed body into
 **untyped** dynamic metadata. The filter copies; it does not interpret.
@@ -414,9 +414,12 @@ to access logs, so what one request may copy is bounded by :ref:`limits
   ``max_depth`` below the path, 8, 1 to 32
   ``max_string_bytes`` per string or key, 256, 1 to 64KiB
 
-Bytes are charged as the value is walked — string and key bytes plus a small
-per-node overhead — so an oversized value costs no more than the limit before
-it is abandoned. A value over any limit is dropped whole rather than truncated,
+Bytes are charged as the value is walked — string and key bytes plus 8 bytes
+per JSON node — so an oversized value costs no more than the limit before it is
+abandoned, and a bare string needs a cap 8 bytes above its length.
+``max_total_bytes`` bounds every value as well as their sum, so
+``max_value_bytes`` may not exceed it; a config that does is rejected. A value
+over any limit is dropped whole rather than truncated,
 so a consumer never acts on half a policy; it is counted by
 ``request_info.extraction_dropped``. A value Envoy cannot represent as
 metadata — a string the manager offloaded past :ref:`inline_string_threshold_bytes

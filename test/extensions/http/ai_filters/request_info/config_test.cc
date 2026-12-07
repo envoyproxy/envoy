@@ -135,6 +135,25 @@ TEST(RequestInfoConfigTest, ExtractionIsOptionalAndCompiles) {
   EXPECT_EQ(custom.extraction()->limits.max_string_bytes, 1024);
 }
 
+TEST(RequestInfoConfigTest, RejectsPerValueCapAboveTotalCap) {
+  RequestInfoFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  NiceMock<Stats::MockIsolatedStatsStore> stats_store;
+  envoy::extensions::http::ai_filters::request_info::v3::RequestInfo proto;
+  proto.mutable_extraction()->add_rules()->add_path("settings");
+
+  // Raising only the per-value cap past the default total would never take effect.
+  proto.mutable_extraction()->mutable_limits()->mutable_max_value_bytes()->set_value(65536);
+  const auto rejected = factory.createAiFilterFactory(proto, context, *stats_store.rootScope());
+  EXPECT_FALSE(rejected.ok());
+  EXPECT_THAT(
+      std::string(rejected.status().message()),
+      testing::HasSubstr("max_value_bytes (65536) must not exceed max_total_bytes (16384)"));
+
+  proto.mutable_extraction()->mutable_limits()->mutable_max_total_bytes()->set_value(65536);
+  EXPECT_TRUE(factory.createAiFilterFactory(proto, context, *stats_store.rootScope()).ok());
+}
+
 // The extraction namespace follows the typed one unless set.
 TEST(RequestInfoConfigTest, ExtractionNamespaceFollowsTypedNamespace) {
   NiceMock<Stats::MockIsolatedStatsStore> stats_store;

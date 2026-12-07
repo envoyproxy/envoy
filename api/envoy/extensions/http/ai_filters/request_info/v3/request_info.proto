@@ -46,11 +46,14 @@ message RequestInfo {
       items {string {min_len: 1 max_len: 128}}
     }];
 
-    // Metadata key. Defaults to ``path`` joined with ``.``. When several rules share a key,
-    // the first one that finds a value wins, which allows fallbacks between field spellings.
+    // Metadata key. Defaults to ``path`` joined with ``.``, written as one flat key (``"a.b"``),
+    // not as nested objects. When several rules share a key, the first one that finds a value
+    // wins, which allows fallbacks between field spellings.
     string key = 2 [(validate.rules).string = {max_len: 128}];
 
-    // Written when the path is missing or ``null``. Unset: nothing is written.
+    // Written when the path is missing or ``null``. Unset: nothing is written. When several
+    // rules share a key, it is written only if none of them finds a value, and the first
+    // ``on_missing`` among them wins.
     google.protobuf.Value on_missing = 3;
   }
 
@@ -58,12 +61,16 @@ message RequestInfo {
   // kept for the stream, sent to external processors, and written to access logs. A value over
   // any cap is dropped whole rather than truncated, so a consumer never acts on half a policy;
   // it is counted by ``request_info.extraction_dropped``. The request itself is unaffected.
+  //
+  // Byte caps count the copied strings and keys plus 8 bytes per JSON node, so a bare string
+  // needs a cap 8 bytes above its length.
   message ExtractionLimits {
-    // Max bytes one rule may copy. Defaults to 4KiB.
+    // Max bytes one rule may copy. Defaults to 4KiB. Must not exceed ``max_total_bytes``,
+    // which bounds every value as well.
     google.protobuf.UInt32Value max_value_bytes = 1
         [(validate.rules).uint32 = {lte: 1048576 gte: 64}];
 
-    // Max bytes all rules may copy for one request. Defaults to 16KiB.
+    // Max bytes all rules together may copy for one request. Defaults to 16KiB.
     google.protobuf.UInt32Value max_total_bytes = 2
         [(validate.rules).uint32 = {lte: 4194304 gte: 64}];
 
@@ -82,7 +89,8 @@ message RequestInfo {
   message Extraction {
     // Namespace to write to. Defaults to the filter's ``metadata_namespace``, so consumers find
     // the typed record and the copied values under one name. Keys already present are left
-    // alone.
+    // alone. Extraction is skipped, whatever this is set to, when an earlier request info filter
+    // already published the typed record for the stream.
     string metadata_namespace = 1;
 
     // Rules, applied in order.

@@ -4,4 +4,4 @@ Added :ref:`extraction
 configurable JSON paths whose values, arrays and objects included, are copied out of the parsed
 request body into untyped dynamic metadata under configurable per-stream byte, depth and string
 limits, so consumers that never see the body (an external processor running on request headers, a
-CEL matcher, a route's ``metadata_match``) can act on a policy the client sent alongside the prompt.
+CEL matcher in a later filter) can act on a policy the client sent alongside the prompt.
