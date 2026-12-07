@@ -61,7 +61,7 @@ TEST(UdpOverUdsStatsdSinkTest, InitWithPipeAddress) {
   snapshot.counters_.push_back({1, counter});
 
   // Flush before the server is running. This will fail.
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
 
   // Start the server.
   Network::SocketImpl sock(Network::Socket::Type::Datagram, uds_address, nullptr, {});
@@ -69,7 +69,7 @@ TEST(UdpOverUdsStatsdSinkTest, InitWithPipeAddress) {
   sock.bind(uds_address);
 
   // Do the flush which should have somewhere to write now.
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   Buffer::OwnedImpl receive_buffer;
   sock.ioHandle().read(receive_buffer, 32);
   EXPECT_EQ("envoy.test_counter:1|c", receive_buffer.toString());
@@ -111,7 +111,7 @@ TEST_P(UdpStatsdSinkTest, InitWithIpAddress) {
   host_gauge_snap.setName("test_host_gauge");
   snapshot.host_gauges_.push_back(host_gauge_snap);
 
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   {
     Network::UdpRecvData data;
     server.recv(data);
@@ -135,7 +135,7 @@ TEST_P(UdpStatsdSinkTest, InitWithIpAddress) {
 
   NiceMock<Stats::MockHistogram> timer;
   timer.name_ = "test_timer";
-  sink.onHistogramComplete(timer, 5);
+  sink.onHistogramComplete(timer, 5, {});
   Network::UdpRecvData data3;
   server.recv(data3);
   EXPECT_EQ("envoy.test_timer:5|ms", data3.buffer_->toString());
@@ -183,7 +183,7 @@ TEST_P(UdpStatsdSinkWithTagsTest, InitWithIpAddress) {
   host_gauge_snap.setTags(tags);
   snapshot.host_gauges_.push_back(host_gauge_snap);
 
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   {
     Network::UdpRecvData data;
     server.recv(data);
@@ -208,7 +208,7 @@ TEST_P(UdpStatsdSinkWithTagsTest, InitWithIpAddress) {
   NiceMock<Stats::MockHistogram> timer;
   timer.name_ = "test_timer";
   timer.setTags(tags);
-  sink.onHistogramComplete(timer, 5);
+  sink.onHistogramComplete(timer, 5, {});
   Network::UdpRecvData data3;
   server.recv(data3);
   EXPECT_EQ("envoy.test_timer:5|ms|#node:test", data3.buffer_->toString());
@@ -230,7 +230,7 @@ TEST(UdpStatsdSinkTest, CheckActualStats) {
   snapshot.counters_.push_back({1, counter});
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 1);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter:1|c");
   counter.used_ = false;
@@ -242,7 +242,7 @@ TEST(UdpStatsdSinkTest, CheckActualStats) {
   snapshot.gauges_.push_back(gauge);
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 2);
   EXPECT_EQ(writer_ptr->buffer_writes.at(1), "envoy.test_gauge:1|g");
 
@@ -250,7 +250,7 @@ TEST(UdpStatsdSinkTest, CheckActualStats) {
   timer.name_ = "test_timer";
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.test_timer:5|ms"));
-  sink.onHistogramComplete(timer, 5);
+  sink.onHistogramComplete(timer, 5, {});
 
   tls_.shutdownThread();
 }
@@ -272,7 +272,7 @@ TEST(UdpStatsdSinkTest, CheckMetricLargerThanBuffer) {
   // Expect the metric to skip the buffer
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.test_counter:1|c"));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   counter.used_ = false;
 
   NiceMock<Stats::MockGauge> gauge;
@@ -284,7 +284,7 @@ TEST(UdpStatsdSinkTest, CheckMetricLargerThanBuffer) {
   // Expect the metric to skip the buffer
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.test_gauge:1|g"));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
 
   tls_.shutdownThread();
 }
@@ -311,7 +311,7 @@ TEST(UdpStatsdSinkTest, CheckBufferedWritesWithinBufferSize) {
 
   // Expect both metrics to be present in single write
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 1);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter:1|c\nenvoy.test_gauge:1|g");
 
@@ -347,7 +347,7 @@ TEST(UdpStatsdSinkTest, CheckBufferedWritesExceedingBufferSize) {
   // Expect both metrics to be present in single write
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_))
       .Times(2);
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 2);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter_1:1|c\nenvoy.test_counter_2:1|c");
   EXPECT_EQ(writer_ptr->buffer_writes.at(1), "envoy.test_gauge:1|g");
@@ -369,7 +369,7 @@ TEST(UdpStatsdSinkTest, CheckActualStatsWithCustomPrefix) {
   snapshot.counters_.push_back({1, counter});
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 1);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "test_prefix.test_counter:1|c");
   counter.used_ = false;
@@ -390,11 +390,11 @@ TEST(UdpStatsdSinkTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.items:1|ms"));
-  sink.onHistogramComplete(items, 1);
+  sink.onHistogramComplete(items, 1, {});
   // Unscaled samples keep their integer representation however large they are.
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.items:1234567|ms"));
-  sink.onHistogramComplete(items, 1234567);
+  sink.onHistogramComplete(items, 1234567, {});
 
   NiceMock<Stats::MockHistogram> information;
   information.name_ = "information";
@@ -402,10 +402,10 @@ TEST(UdpStatsdSinkTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.information:2|ms"));
-  sink.onHistogramComplete(information, 2);
+  sink.onHistogramComplete(information, 2, {});
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.information:2097152|ms"));
-  sink.onHistogramComplete(information, 2097152);
+  sink.onHistogramComplete(information, 2097152, {});
 
   NiceMock<Stats::MockHistogram> duration_micro;
   duration_micro.name_ = "duration";
@@ -414,14 +414,14 @@ TEST(UdpStatsdSinkTest, SiSuffix) {
   // Microseconds are scaled to milliseconds.
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:0.003|ms"));
-  sink.onHistogramComplete(duration_micro, 3);
+  sink.onHistogramComplete(duration_micro, 3, {});
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:1.5|ms"));
-  sink.onHistogramComplete(duration_micro, 1500);
+  sink.onHistogramComplete(duration_micro, 1500, {});
   // Large scaled samples keep full precision and never use scientific notation.
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:1234567.891|ms"));
-  sink.onHistogramComplete(duration_micro, 1234567891);
+  sink.onHistogramComplete(duration_micro, 1234567891, {});
 
   NiceMock<Stats::MockHistogram> duration_nano;
   duration_nano.name_ = "duration";
@@ -430,10 +430,10 @@ TEST(UdpStatsdSinkTest, SiSuffix) {
   // Nanoseconds are scaled to milliseconds without losing the sub-microsecond part.
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:0.0407|ms"));
-  sink.onHistogramComplete(duration_nano, 40700);
+  sink.onHistogramComplete(duration_nano, 40700, {});
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:3.943277|ms"));
-  sink.onHistogramComplete(duration_nano, 3943277);
+  sink.onHistogramComplete(duration_nano, 3943277, {});
 
   NiceMock<Stats::MockHistogram> duration_milli;
   duration_milli.name_ = "duration";
@@ -441,7 +441,7 @@ TEST(UdpStatsdSinkTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:4|ms"));
-  sink.onHistogramComplete(duration_milli, 4);
+  sink.onHistogramComplete(duration_milli, 4, {});
 
   tls_.shutdownThread();
 }
@@ -458,7 +458,7 @@ TEST(UdpStatsdSinkTest, HistogramUnitScalingOffByDefault) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:1500|ms"));
-  sink.onHistogramComplete(duration_micro, 1500);
+  sink.onHistogramComplete(duration_micro, 1500, {});
 
   NiceMock<Stats::MockHistogram> duration_nano;
   duration_nano.name_ = "duration";
@@ -466,7 +466,7 @@ TEST(UdpStatsdSinkTest, HistogramUnitScalingOffByDefault) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:40700|ms"));
-  sink.onHistogramComplete(duration_nano, 40700);
+  sink.onHistogramComplete(duration_nano, 40700, {});
 
   tls_.shutdownThread();
 }
@@ -483,7 +483,7 @@ TEST(UdpStatsdSinkTest, ScaledPercent) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.items:0.5|h"));
-  sink.onHistogramComplete(items, Stats::Histogram::PercentScale / 2);
+  sink.onHistogramComplete(items, Stats::Histogram::PercentScale / 2, {});
 
   tls_.shutdownThread();
 }
@@ -504,7 +504,7 @@ TEST(UdpStatsdSinkWithTagsTest, CheckActualStats) {
   snapshot.counters_.push_back({1, counter});
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 1);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter:1|c|#key1:value1,key2:value2");
   counter.used_ = false;
@@ -517,7 +517,7 @@ TEST(UdpStatsdSinkWithTagsTest, CheckActualStats) {
   snapshot.gauges_.push_back(gauge);
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 2);
   EXPECT_EQ(writer_ptr->buffer_writes.at(1), "envoy.test_gauge:1|g|#key1:value1,key2:value2");
 
@@ -526,7 +526,60 @@ TEST(UdpStatsdSinkWithTagsTest, CheckActualStats) {
   timer.setTags(tags);
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.test_timer:5|ms|#key1:value1,key2:value2"));
-  sink.onHistogramComplete(timer, 5);
+  sink.onHistogramComplete(timer, 5, {});
+
+  tls_.shutdownThread();
+}
+
+TEST(UdpStatsdSinkWithTagsTest, FixedTags) {
+  NiceMock<Stats::MockMetricSnapshot> snapshot;
+  auto writer_ptr = std::make_shared<NiceMock<MockWriter>>();
+  writer_ptr->delegateBufferFake();
+  NiceMock<ThreadLocal::MockInstance> tls_;
+  UdpStatsdSink sink(tls_, writer_ptr, true, getDefaultPrefix(), 1024);
+
+  const Stats::TagVector fixed_tags{{"key1", "fixed1"}, {"zone", "a"}};
+
+  // The metric's own key1 tag takes precedence over the fixed key1 tag.
+  NiceMock<Stats::MockCounter> counter;
+  counter.name_ = "test_counter";
+  counter.used_ = true;
+  counter.latch_ = 1;
+  counter.setTags(Stats::TagVector{{"key1", "value1"}});
+  snapshot.counters_.push_back({1, counter});
+
+  Stats::PrimitiveCounter host_counter;
+  host_counter.add(3);
+  Stats::PrimitiveCounterSnapshot host_counter_snap(host_counter);
+  host_counter_snap.setName("test_host_counter");
+  host_counter_snap.setTagExtractedName("test_host_counter");
+  snapshot.host_counters_.push_back(host_counter_snap);
+
+  sink.flush(snapshot, fixed_tags);
+  ASSERT_EQ(writer_ptr->buffer_writes.size(), 1);
+  EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter:1|c|#zone:a,key1:value1\n"
+                                             "envoy.test_host_counter:3|c|#key1:fixed1,zone:a");
+
+  NiceMock<Stats::MockHistogram> timer;
+  timer.name_ = "test_timer";
+  EXPECT_CALL(*writer_ptr, write("envoy.test_timer:5|ms|#key1:fixed1,zone:a"));
+  sink.onHistogramComplete(timer, 5, fixed_tags);
+
+  tls_.shutdownThread();
+}
+
+TEST(UdpStatsdSinkTest, FixedTagsIgnoredWithoutTagSupport) {
+  NiceMock<Stats::MockMetricSnapshot> snapshot;
+  auto writer_ptr = std::make_shared<NiceMock<MockWriter>>();
+  NiceMock<ThreadLocal::MockInstance> tls_;
+  UdpStatsdSink sink(tls_, writer_ptr, false);
+
+  const Stats::TagVector fixed_tags{{"zone", "a"}};
+
+  NiceMock<Stats::MockHistogram> timer;
+  timer.name_ = "test_timer";
+  EXPECT_CALL(*writer_ptr, write("envoy.test_timer:5|ms"));
+  sink.onHistogramComplete(timer, 5, fixed_tags);
 
   tls_.shutdownThread();
 }
@@ -547,7 +600,7 @@ TEST(UdpStatsdSinkWithTagsTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.items:1|ms|#key1:value1,key2:value2"));
-  sink.onHistogramComplete(items, 1);
+  sink.onHistogramComplete(items, 1, {});
 
   NiceMock<Stats::MockHistogram> information;
   information.name_ = "information";
@@ -556,7 +609,7 @@ TEST(UdpStatsdSinkWithTagsTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.information:2|ms|#key1:value1,key2:value2"));
-  sink.onHistogramComplete(information, 2);
+  sink.onHistogramComplete(information, 2, {});
 
   NiceMock<Stats::MockHistogram> duration_micro;
   duration_micro.name_ = "duration";
@@ -565,7 +618,7 @@ TEST(UdpStatsdSinkWithTagsTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:0.003|ms|#key1:value1,key2:value2"));
-  sink.onHistogramComplete(duration_micro, 3);
+  sink.onHistogramComplete(duration_micro, 3, {});
 
   NiceMock<Stats::MockHistogram> duration_nano;
   duration_nano.name_ = "duration";
@@ -574,7 +627,7 @@ TEST(UdpStatsdSinkWithTagsTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:0.0407|ms|#key1:value1,key2:value2"));
-  sink.onHistogramComplete(duration_nano, 40700);
+  sink.onHistogramComplete(duration_nano, 40700, {});
 
   NiceMock<Stats::MockHistogram> duration_milli;
   duration_milli.name_ = "duration";
@@ -583,7 +636,7 @@ TEST(UdpStatsdSinkWithTagsTest, SiSuffix) {
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.duration:4|ms|#key1:value1,key2:value2"));
-  sink.onHistogramComplete(duration_milli, 4);
+  sink.onHistogramComplete(duration_milli, 4, {});
 
   tls_.shutdownThread();
 }
@@ -604,7 +657,7 @@ TEST(UdpStatsdSinkWithTagsTest, GraphiteTagSyntax) {
   snapshot.counters_.push_back({1, counter});
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 1);
   EXPECT_EQ(writer_ptr->buffer_writes.at(0), "envoy.test_counter;key1=value1;key2=value2:1|c");
   counter.used_ = false;
@@ -617,7 +670,7 @@ TEST(UdpStatsdSinkWithTagsTest, GraphiteTagSyntax) {
   snapshot.gauges_.push_back(gauge);
 
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr), writeBuffer(_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(writer_ptr->buffer_writes.size(), 2);
   EXPECT_EQ(writer_ptr->buffer_writes.at(1), "envoy.test_gauge;key1=value1;key2=value2:1|g");
 
@@ -626,7 +679,7 @@ TEST(UdpStatsdSinkWithTagsTest, GraphiteTagSyntax) {
   timer.setTags(tags);
   EXPECT_CALL(*std::dynamic_pointer_cast<NiceMock<MockWriter>>(writer_ptr),
               write("envoy.test_timer;key1=value1;key2=value2:5|ms"));
-  sink.onHistogramComplete(timer, 5);
+  sink.onHistogramComplete(timer, 5, {});
 
   tls_.shutdownThread();
 }

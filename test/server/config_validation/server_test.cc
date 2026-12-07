@@ -2,8 +2,14 @@
 #include <vector>
 
 #include "envoy/common/logger.h"
+#include "envoy/config/core/v3/config_source.pb.h"
+#include "envoy/config/listener/v3/listener.pb.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/filter_config.h"
 
+#include "source/common/config/decoded_resource_impl.h"
+#include "source/common/protobuf/protobuf.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/extensions/listener_managers/validation_listener_manager/validation_listener_manager.h"
 #include "source/server/admin/admin_filter.h"
 #include "source/server/config_validation/server.h"
@@ -13,16 +19,21 @@
 #include "test/integration/server.h"
 #include "test/mocks/common.h"
 #include "test/mocks/network/mocks.h"
+#include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/bootstrap_extension_factory.h"
+#include "test/mocks/server/instance.h"
+#include "test/mocks/server/listener_factory_context.h"
 #include "test/mocks/server/options.h"
 #include "test/mocks/stats/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/file_system_for_test.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_time.h"
 
 using testing::HasSubstr;
+using testing::NiceMock;
 using testing::Return;
 
 namespace Envoy {
@@ -223,6 +234,38 @@ TEST_P(ValidationServerTest, DummyMethodsTest) {
   listener_component_factory.getTcpListenerConfigProviderManager();
 }
 
+// The LDS of the validation listener component factory names a nameless listener with the random
+// generator of the server.
+TEST(ValidationListenerComponentFactoryTest, LdsNamesListenersWithTheServerRandomGenerator) {
+  testing::NiceMock<MockInstance> server;
+  ValidationListenerComponentFactory listener_component_factory(server);
+  envoy::config::core::v3::ConfigSource lds_config;
+  lds_config.mutable_ads();
+  LdsApiPtr lds_api = listener_component_factory.createLdsApi(lds_config, nullptr);
+  ASSERT_NE(nullptr, lds_api);
+
+  EXPECT_CALL(server.api_.random_, uuid()).WillOnce(Return("generated_name"));
+  Protobuf::RepeatedPtrField<Protobuf::Any> resources;
+  std::ignore = resources.Add()->PackFrom(envoy::config::listener::v3::Listener());
+  absl::StatusOr<std::unique_ptr<Config::DecodedResourcesWrapper>> decoded_resources =
+      Config::DecodedResourcesWrapper::create(
+          *server.cluster_manager_.subscription_factory_.resource_decoder_, resources, "");
+  ASSERT_OK(decoded_resources);
+  EXPECT_EQ("generated_name", Protobuf::DynamicCastMessage<envoy::config::listener::v3::Listener>(
+                                  (*decoded_resources)->refvec_[0].get().resource())
+                                  .name());
+}
+
+TEST(ValidationListenerComponentFactoryTest, CreatesQuicListenerFilters) {
+  testing::NiceMock<MockInstance> server;
+  ValidationListenerComponentFactory listener_component_factory(server);
+  testing::NiceMock<Configuration::MockListenerFactoryContext> context;
+  absl::StatusOr<Filter::QuicListenerFilterFactoriesList> filter_factories =
+      listener_component_factory.createQuicListenerFilterFactoryList({}, context);
+  ASSERT_OK(filter_factories);
+  EXPECT_TRUE(filter_factories->empty());
+}
+
 class TestObject : public ProcessObject {
 public:
   void setFlag(bool value) { boolean_flag_ = value; }
@@ -320,6 +363,51 @@ TEST_P(RuntimeFeatureValidationServerTest, ValidRuntimeLoader) {
                           [](Event::PostCb) { FAIL(); });
   server.setSinkPredicates(std::make_unique<testing::NiceMock<Stats::MockSinkPredicates>>());
   server.shutdown();
+}
+
+TEST_P(RuntimeFeatureValidationServerTest, ValidExtensibleRuntime) {
+  NiceMock<ExtensibleRuntime::MockProviderFactory> mock_factory;
+  EXPECT_CALL(mock_factory, createEmptyConfigProto()).WillRepeatedly([]() {
+    return std::make_unique<test::common::config::DummyConfig>();
+  });
+  EXPECT_CALL(mock_factory, name()).WillRepeatedly(Return("envoy.extensible_runtime.test"));
+
+  EXPECT_CALL(mock_factory, createProvider(_)).WillOnce([](const Protobuf::Message& config) {
+    const auto* proto =
+        Envoy::Protobuf::DynamicCastMessage<test::common::config::DummyConfig>(&config);
+    EXPECT_NE(nullptr, proto);
+    EXPECT_EQ(proto->a(), "foo");
+    auto mock_provider = std::make_unique<NiceMock<ExtensibleRuntime::MockProvider>>();
+    EXPECT_CALL(*mock_provider,
+                runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"))
+        .WillOnce(Return(true));
+    return mock_provider;
+  });
+
+  Registry::InjectFactory<ExtensibleRuntime::ProviderFactory> registered_factory(mock_factory);
+
+  options_.config_yaml_ = R"EOF(
+layered_runtime:
+  extensible_runtime:
+    name: envoy.extensible_runtime.test
+    typed_config:
+      "@type": type.googleapis.com/test.common.config.DummyConfig
+      a: foo
+  )EOF";
+
+  Thread::MutexBasicLockable access_log_lock;
+  Stats::IsolatedStoreImpl stats_store;
+  DangerousDeprecatedTestTime time_system;
+  ValidationInstance server(options_, time_system.timeSystem(),
+                            Network::Address::InstanceConstSharedPtr(), stats_store,
+                            access_log_lock, component_factory_, Thread::threadFactoryForTest(),
+                            Filesystem::fileSystemForTest());
+  EXPECT_TRUE(
+      ExtensibleRuntime::runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"));
+  server.shutdown();
+  EXPECT_EQ(nullptr, ExtensibleRuntime::ProviderSingleton::getExisting());
+  EXPECT_FALSE(
+      ExtensibleRuntime::runtimeFeatureEnabled("envoy.reloadable_features.test_feature_false"));
 }
 
 // Test the admin handler stubs used in validation
@@ -486,6 +574,39 @@ TEST_P(BootstrapExtensionValidationServerTest, BootstrapExtensionsCreatedDuringV
                             Network::Address::InstanceConstSharedPtr(), stats_store,
                             access_log_lock, component_factory_, Thread::threadFactoryForTest(),
                             Filesystem::fileSystemForTest());
+  server.shutdown();
+}
+
+// Verify that the runtime exists when bootstrap extensions are created, so that an extension can
+// watch runtime keys while it is created.
+TEST_P(BootstrapExtensionValidationServerTest, BootstrapExtensionCanUseRuntimeWhenCreated) {
+  testing::NiceMock<Configuration::MockBootstrapExtensionFactory> mock_factory;
+  EXPECT_CALL(mock_factory, createEmptyConfigProto()).WillRepeatedly([]() {
+    return std::make_unique<test::common::config::DummyConfig>();
+  });
+  EXPECT_CALL(mock_factory, name()).WillRepeatedly(Return("envoy_test.bootstrap.foo"));
+
+  Common::CallbackHandlePtr update_handle;
+  EXPECT_CALL(mock_factory, createBootstrapExtension(_, _))
+      .WillOnce(
+          [&](const Protobuf::Message&,
+              Configuration::ServerFactoryContext& context) -> BootstrapExtensionCreationResult {
+            update_handle = context.runtime().addUpdateCallback([]() {});
+            EXPECT_NE(nullptr, context.runtime().threadsafeSnapshot());
+            return BootstrapExtensionPtr{std::make_unique<MockBootstrapExtension>()};
+          });
+
+  Registry::InjectFactory<Configuration::BootstrapExtensionFactory> registered_factory(
+      mock_factory);
+
+  Thread::MutexBasicLockable access_log_lock;
+  Stats::IsolatedStoreImpl stats_store;
+  DangerousDeprecatedTestTime time_system;
+  ValidationInstance server(options_, time_system.timeSystem(),
+                            Network::Address::InstanceConstSharedPtr(), stats_store,
+                            access_log_lock, component_factory_, Thread::threadFactoryForTest(),
+                            Filesystem::fileSystemForTest());
+  EXPECT_NE(nullptr, update_handle);
   server.shutdown();
 }
 

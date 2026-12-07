@@ -62,6 +62,7 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
  */
 #define ALL_TCP_PROXY_STATS(COUNTER, GAUGE)                                                        \
   COUNTER(downstream_cx_drain_close)                                                               \
+  COUNTER(downstream_cx_closed_without_data)                                                       \
   COUNTER(downstream_cx_no_route)                                                                  \
   COUNTER(downstream_cx_overload_close)                                                            \
   COUNTER(downstream_cx_rx_bytes_total)                                                            \
@@ -181,9 +182,9 @@ public:
   }
 
   const Envoy::Router::FilterConfig& routerFilterConfig() const override { return router_config_; }
-  void
-  propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
-                           const StreamInfo::FilterStateSharedPtr& filter_state) const override;
+  void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
+                                const StreamInfo::FilterStateSharedPtr& filter_state,
+                                bool tunnel_established) const override;
   void
   propagateResponseTrailers(Http::ResponseTrailerMapPtr&& trailers,
                             const StreamInfo::FilterStateSharedPtr& filter_state) const override;

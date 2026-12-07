@@ -10,6 +10,8 @@
 #include "source/common/matcher/exact_map_matcher.h"
 #include "source/common/matcher/matcher.h"
 #include "source/common/matcher/prefix_map_matcher.h"
+#include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/filter_state_impl.h"
 
 #include "xds/type/matcher/v3/matcher.pb.h"
@@ -34,11 +36,12 @@ absl::StatusOr<std::unique_ptr<TransportSocketMatcherImpl>> TransportSocketMatch
         socket_matches,
     OptRef<const xds::type::matcher::v3::Matcher> transport_socket_matcher,
     Server::Configuration::TransportSocketFactoryContext& factory_context,
-    Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope) {
+    Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
+    const TransportSocketMatcherImpl* previous, uint64_t reuse_key) {
   absl::Status creation_status = absl::OkStatus();
-  auto ret = std::unique_ptr<TransportSocketMatcherImpl>(
-      new TransportSocketMatcherImpl(socket_matches, transport_socket_matcher, factory_context,
-                                     default_factory, stats_scope, creation_status));
+  auto ret = std::unique_ptr<TransportSocketMatcherImpl>(new TransportSocketMatcherImpl(
+      socket_matches, transport_socket_matcher, factory_context, default_factory, stats_scope,
+      previous, reuse_key, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
@@ -50,8 +53,11 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
     Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
     absl::Status& creation_status)
     : stats_scope_(stats_scope),
+      reuse_factories_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")),
+      reuse_key_(0),
       default_match_("default", std::move(default_factory), generateStats("default")) {
-  setupLegacySocketMatches(socket_matches, factory_context, creation_status);
+  setupLegacySocketMatches(socket_matches, factory_context, nullptr, creation_status);
 }
 
 TransportSocketMatcherImpl::TransportSocketMatcherImpl(
@@ -60,20 +66,84 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
     OptRef<const xds::type::matcher::v3::Matcher> transport_socket_matcher,
     Server::Configuration::TransportSocketFactoryContext& factory_context,
     Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
-    absl::Status& creation_status)
+    const TransportSocketMatcherImpl* previous, uint64_t reuse_key, absl::Status& creation_status)
     : stats_scope_(stats_scope),
+      reuse_factories_(Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")),
+      reuse_key_(reuse_key),
       default_match_("default", std::move(default_factory), generateStats("default")) {
+  if (previous != nullptr && previous->reuse_key_ != reuse_key_) {
+    previous = nullptr;
+  }
+  if (reuse_factories_ && !socket_matches.empty()) {
+    reuse_stats_.emplace(
+        TransportSocketReuseStats{ALL_TRANSPORT_SOCKET_REUSE_STATS(POOL_COUNTER(stats_scope_))});
+  }
   if (transport_socket_matcher.has_value()) {
     setupTransportSocketMatcher(transport_socket_matcher.value(), socket_matches, factory_context,
-                                creation_status);
+                                previous, creation_status);
   } else {
-    setupLegacySocketMatches(socket_matches, factory_context, creation_status);
+    setupLegacySocketMatches(socket_matches, factory_context, previous, creation_status);
   }
 }
 
 TransportSocketMatchStats
 TransportSocketMatcherImpl::generateStats(const std::string& prefix) const {
   return {ALL_TRANSPORT_SOCKET_MATCH_STATS(POOL_COUNTER_PREFIX(stats_scope_, prefix))};
+}
+
+uint64_t TransportSocketMatcherImpl::reuseKey(const envoy::config::cluster::v3::Cluster& cluster) {
+  envoy::config::cluster::v3::Cluster rest = cluster;
+  rest.clear_transport_socket_matches();
+  rest.clear_transport_socket_matcher();
+  rest.clear_load_assignment();
+  return MessageUtil::hash(rest);
+}
+
+absl::StatusOr<TransportSocketMatcherImpl::SharedTransportSocketFactory>
+TransportSocketMatcherImpl::createMatchFactory(
+    const envoy::config::cluster::v3::Cluster::TransportSocketMatch& socket_match,
+    Server::Configuration::TransportSocketFactoryContext& factory_context,
+    const TransportSocketMatcherImpl* previous) {
+  const auto& socket_config = socket_match.transport_socket();
+  const std::string& name = socket_match.name();
+  const bool reusable = reuse_factories_ && !name.empty();
+  if (reusable && previous != nullptr) {
+    const auto it = previous->reusable_factories_.find(name);
+    if (it != previous->reusable_factories_.end() &&
+        Protobuf::util::MessageDifferencer::Equals(it->second->config, socket_config)) {
+      reusable_factories_[name] = it->second;
+      ASSERT(reuse_stats_.has_value());
+      reuse_stats_->transport_socket_match_reused_.inc();
+      return SharedTransportSocketFactory(it->second, it->second->factory.get());
+    }
+  }
+
+  std::shared_ptr<ReusableFactory> entry;
+  Server::Configuration::TransportSocketFactoryContext* context = &factory_context;
+  if (reusable) {
+    entry = std::make_shared<ReusableFactory>();
+    entry->config = socket_config;
+    entry->scope = stats_scope_.createScope("");
+    entry->context = std::make_unique<Server::GenericFactoryContextImpl>(
+        factory_context.serverFactoryContext(), *entry->scope,
+        factory_context.messageValidationVisitor(), factory_context.initManager());
+    context = entry->context.get();
+  }
+
+  auto& config_factory = Config::Utility::getAndCheckFactory<
+      Server::Configuration::UpstreamTransportSocketConfigFactory>(socket_config);
+  ProtobufTypes::MessagePtr message = Config::Utility::translateToFactoryConfig(
+      socket_config, context->messageValidationVisitor(), config_factory);
+  auto factory_or_error = config_factory.createTransportSocketFactory(*message, *context);
+  RETURN_IF_NOT_OK(factory_or_error.status());
+  if (!reusable) {
+    return SharedTransportSocketFactory(std::move(factory_or_error.value()));
+  }
+  entry->factory = std::move(factory_or_error.value());
+  auto* raw_factory = entry->factory.get();
+  reusable_factories_[name] = entry;
+  return SharedTransportSocketFactory(std::move(entry), raw_factory);
 }
 
 TransportSocketMatcher::MatchData TransportSocketMatcherImpl::resolve(
@@ -112,14 +182,9 @@ void TransportSocketMatcherImpl::setupLegacySocketMatches(
     const Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch>&
         socket_matches,
     Server::Configuration::TransportSocketFactoryContext& factory_context,
-    absl::Status& creation_status) {
+    const TransportSocketMatcherImpl* previous, absl::Status& creation_status) {
   for (const auto& socket_match : socket_matches) {
-    const auto& socket_config = socket_match.transport_socket();
-    auto& config_factory = Config::Utility::getAndCheckFactory<
-        Server::Configuration::UpstreamTransportSocketConfigFactory>(socket_config);
-    ProtobufTypes::MessagePtr message = Config::Utility::translateToFactoryConfig(
-        socket_config, factory_context.messageValidationVisitor(), config_factory);
-    auto factory_or_error = config_factory.createTransportSocketFactory(*message, factory_context);
+    auto factory_or_error = createMatchFactory(socket_match, factory_context, previous);
     SET_AND_RETURN_IF_NOT_OK(factory_or_error.status(), creation_status);
     FactoryMatch factory_match(socket_match.name(), std::move(factory_or_error.value()),
                                generateStats(absl::StrCat(socket_match.name(), ".")));
@@ -184,7 +249,7 @@ void TransportSocketMatcherImpl::setupTransportSocketMatcher(
     const Protobuf::RepeatedPtrField<envoy::config::cluster::v3::Cluster::TransportSocketMatch>&
         socket_matches,
     Server::Configuration::TransportSocketFactoryContext& factory_context,
-    absl::Status& creation_status) {
+    const TransportSocketMatcherImpl* previous, absl::Status& creation_status) {
   // Build the transport socket factories by name only if using matcher-based selection.
   for (const auto& socket_match : socket_matches) {
     if (socket_match.name().empty()) {
@@ -193,12 +258,7 @@ void TransportSocketMatcherImpl::setupTransportSocketMatcher(
       return;
     }
 
-    const auto& socket_config = socket_match.transport_socket();
-    auto& config_factory = Config::Utility::getAndCheckFactory<
-        Server::Configuration::UpstreamTransportSocketConfigFactory>(socket_config);
-    ProtobufTypes::MessagePtr message = Config::Utility::translateToFactoryConfig(
-        socket_config, factory_context.messageValidationVisitor(), config_factory);
-    auto factory_or_error = config_factory.createTransportSocketFactory(*message, factory_context);
+    auto factory_or_error = createMatchFactory(socket_match, factory_context, previous);
     SET_AND_RETURN_IF_NOT_OK(factory_or_error.status(), creation_status);
 
     const std::string& socket_name = socket_match.name();

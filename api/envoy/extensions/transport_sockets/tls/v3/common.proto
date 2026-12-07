@@ -163,14 +163,18 @@ message TlsParameters {
   //
   // .. code-block:: none
   //
+  //   X25519MLKEM768
   //   X25519
   //   P-256
+  //   P-384
   //
-  // In builds using :ref:`BoringSSL FIPS <arch_overview_ssl_fips>`, the default curve is:
+  // In builds using :ref:`BoringSSL FIPS <arch_overview_ssl_fips>`, the default curves are:
   //
   // .. code-block:: none
   //
+  //   X25519MLKEM768
   //   P-256
+  //   P-384
   repeated string ecdh_curves = 4;
 
   // If specified, the TLS connection will only support the specified signature algorithms.
