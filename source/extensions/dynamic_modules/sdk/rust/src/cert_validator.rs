@@ -90,7 +90,7 @@ impl EnvoyCertValidator {
   /// ```
   ///
   /// Returns true if the operation was successful, false otherwise (e.g. no connection
-  /// context available or the key already exists and is read-only).
+  /// context available).
   pub fn set_filter_state(&mut self, key: &[u8], value: &[u8]) -> bool {
     unsafe {
       abi::envoy_dynamic_module_callback_cert_validator_set_filter_state(

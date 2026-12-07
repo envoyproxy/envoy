@@ -15704,7 +15704,7 @@ unsafe extern "C" {
  @param key is the key string owned by the module.
  @param value is the value string owned by the module.
  @return true if the operation was successful, false otherwise (e.g. no connection context
- available or the key already exists and is read-only).*/
+ available).*/
     pub fn envoy_dynamic_module_callback_cert_validator_set_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
