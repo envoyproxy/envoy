@@ -2379,6 +2379,37 @@ TEST_F(McpJsonParserTest, DottedKeyDoesNotSpoofNestedRequiredField) {
   }
 }
 
+TEST_F(McpJsonParserTest, RequiredFieldsCollectedForNotificationsAndResponses) {
+  // Incomplete envelope before jsonrpc/method arrives.
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(parser.parse(R"({"id":1)"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+  }
+
+  // Request with method and params.name, but missing required always-extract field "id".
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(
+        parser.parse(R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"test_tool"})"));
+    EXPECT_FALSE(parser.hasAllRequiredFields());
+  }
+
+  // Notification does not require "id".
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(parser.parse(R"({"jsonrpc":"2.0","method":"notifications/initialized")"));
+    EXPECT_TRUE(parser.hasAllRequiredFields());
+  }
+
+  // JSON-RPC response does not require "method".
+  {
+    McpJsonParser parser(config_);
+    ASSERT_OK(parser.parse(R"({"jsonrpc":"2.0","id":1,"result":{"tools":[]})"));
+    EXPECT_TRUE(parser.hasAllRequiredFields());
+  }
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters

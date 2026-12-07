@@ -325,11 +325,7 @@ bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
     return true;
   }
   for (const auto& info : active_target_paths_) {
-    const size_t target_len = info.segments.size();
-    if (target_len == 0) {
-      continue;
-    }
-    const size_t min_len = std::min(candidate_len, target_len);
+    const size_t min_len = std::min(candidate_len, info.segments.size());
     bool match = true;
     for (size_t i = 0; i < min_len; ++i) {
       const absl::string_view seg =
@@ -357,7 +353,8 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   auto& current_scope = scope_key_sets_.back();
   if (!current_scope.insert(std::string(name)).second) {
     has_duplicate_keys_ = true;
-    ENVOY_LOG(debug, "duplicate JSON key detected: '{}' at path '{}'", name, formatCurrentPath());
+    ENVOY_LOG(debug, "duplicate JSON key detected: '{}' at path '{}'", name,
+              absl::StrJoin(current_path_segments_, "."));
     return true;
   }
   return false;
@@ -493,17 +490,6 @@ McpFieldExtractor* McpFieldExtractor::EndList() {
   return this;
 }
 
-std::string McpFieldExtractor::formatCurrentPath(absl::string_view name) const {
-  std::string full_path = absl::StrJoin(current_path_segments_, ".");
-  if (!name.empty()) {
-    if (!full_path.empty()) {
-      full_path += '.';
-    }
-    full_path.append(name.data(), name.size());
-  }
-  return full_path;
-}
-
 McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
                                                    absl::string_view value) {
   if (can_stop_parsing_ || array_depth_ > 0) {
@@ -513,8 +499,8 @@ McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
   // Check for duplicate key in current scope
   checkDuplicateKey(name);
 
-  ENVOY_LOG_MISC(debug, "render string name {} path {}, value {}", name, formatCurrentPath(name),
-                 value);
+  ENVOY_LOG_MISC(debug, "render string name {} parent path {}, value {}", name,
+                 absl::StrJoin(current_path_segments_, "."), value);
 
   // Check top-level fields for method/response detection
   if (depth_ == 1) {

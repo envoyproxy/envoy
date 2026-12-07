@@ -176,9 +176,6 @@ private:
   // Validate required fields
   void validateRequiredFields();
 
-  // Format current path (with optional leaf key) for debug logging.
-  std::string formatCurrentPath(absl::string_view name = {}) const;
-
   // Selective extraction filtering helpers
   bool isPathInteresting(absl::string_view leaf = {}) const;
   void updateActiveTargetPaths();
