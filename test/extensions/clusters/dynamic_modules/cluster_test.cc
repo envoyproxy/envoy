@@ -3591,6 +3591,167 @@ TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesFound) {
   EXPECT_EQ("v", absl::string_view(result.ptr, result.length));
 }
 
+// get_filter_state_bytes returns the buffer of the stored value, not a copy of it.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesReturnsTheStoredBuffer) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k", std::make_unique<Router::StringAccessorImpl>("v"));
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+
+  ClusterLbFilterStateScratchGuard guard;
+  envoy_dynamic_module_type_envoy_buffer result;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+  const absl::string_view stored =
+      stream_info.filter_state_->getDataReadOnly<Router::StringAccessor>("k")->asString();
+  EXPECT_EQ(stored.data(), result.ptr);
+  EXPECT_EQ(stored.size(), result.length);
+  EXPECT_EQ(0U, clusterLbFilterStateScratchSizeForTest());
+}
+
+// Setting a key replaces the object that holds its value. The setter keeps the replaced object
+// alive until the outermost host selection callback returns, so a buffer the module read from it
+// stays valid and unchanged.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesSurvivesSetOfTheSameKey) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string first(64, 'a');
+  std::string second(64, 'b');
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer first_buf = {first.data(), first.size()};
+  envoy_dynamic_module_type_module_buffer second_buf = {second.data(), second.size()};
+
+  std::weak_ptr<StreamInfo::FilterState::Object> first_object;
+  {
+    ClusterLbFilterStateScratchGuard guard;
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+        context_ptr, key_buf, first_buf));
+    envoy_dynamic_module_type_envoy_buffer view;
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+        context_ptr, key_buf, &view));
+    EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+    first_object = stream_info.filter_state_->getDataSharedMutableGeneric(key);
+
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+        context_ptr, key_buf, second_buf));
+    EXPECT_FALSE(first_object.expired());
+    EXPECT_EQ(1U, clusterLbReplacedFilterStateSizeForTest());
+    // A nested callback does not release what the outer one keeps.
+    {
+      ClusterLbFilterStateScratchGuard nested;
+    }
+    EXPECT_FALSE(first_object.expired());
+    // The first buffer still reads the first value, which an ASAN build checks for a freed read.
+    EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+
+    envoy_dynamic_module_type_envoy_buffer latest;
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+        context_ptr, key_buf, &latest));
+    EXPECT_EQ(second, absl::string_view(latest.ptr, latest.length));
+    EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+  }
+  // The guard releases the replaced object when the callback returns.
+  EXPECT_TRUE(first_object.expired());
+}
+
+// A typed set of the same key keeps the replaced object alive in the same way.
+TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateBytesSurvivesTypedSetOfTheSameKey) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "envoy.test.cluster_set_typed_object";
+  std::string first(64, 'a');
+  std::string second(64, 'b');
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer first_buf = {first.data(), first.size()};
+  envoy_dynamic_module_type_module_buffer second_buf = {second.data(), second.size()};
+
+  std::weak_ptr<StreamInfo::FilterState::Object> first_object;
+  {
+    ClusterLbFilterStateScratchGuard guard;
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+        context_ptr, key_buf, first_buf));
+    envoy_dynamic_module_type_envoy_buffer view;
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+        context_ptr, key_buf, &view));
+    first_object = stream_info.filter_state_->getDataSharedMutableGeneric(key);
+
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+        context_ptr, key_buf, second_buf));
+    EXPECT_FALSE(first_object.expired());
+    EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+
+    envoy_dynamic_module_type_envoy_buffer latest;
+    ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+        context_ptr, key_buf, &latest));
+    EXPECT_EQ(second, absl::string_view(latest.ptr, latest.length));
+  }
+  EXPECT_TRUE(first_object.expired());
+}
+
+// A set that fails replaces nothing, so it keeps nothing alive.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateTypedFailedSetKeepsNothing) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string value = "v";
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer value_buf = {value.data(), value.size()};
+
+  ClusterLbFilterStateScratchGuard guard;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, value_buf));
+  // No ObjectFactory is registered for the key, so the typed set fails and the value stays.
+  EXPECT_FALSE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
+      context_ptr, key_buf, value_buf));
+  EXPECT_EQ(0U, clusterLbReplacedFilterStateSizeForTest());
+  envoy_dynamic_module_type_envoy_buffer result;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &result));
+  EXPECT_EQ(value, absl::string_view(result.ptr, result.length));
+}
+
+// A set outside host selection, such as from a worker callback that resumes an async selection,
+// keeps the replaced object until the next host selection callback on the thread starts.
+TEST_F(DynamicModuleClusterTest, LbContextSetFilterStateBytesOutsideHostSelectionKeepsReplaced) {
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  std::string key = "k";
+  std::string first(64, 'a');
+  std::string second(64, 'b');
+  envoy_dynamic_module_type_module_buffer key_buf = {key.data(), key.size()};
+  envoy_dynamic_module_type_module_buffer first_buf = {first.data(), first.size()};
+  envoy_dynamic_module_type_module_buffer second_buf = {second.data(), second.size()};
+
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, first_buf));
+  envoy_dynamic_module_type_envoy_buffer view;
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
+      context_ptr, key_buf, &view));
+  std::weak_ptr<StreamInfo::FilterState::Object> first_object =
+      stream_info.filter_state_->getDataSharedMutableGeneric(key);
+  ASSERT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
+      context_ptr, key_buf, second_buf));
+  EXPECT_FALSE(first_object.expired());
+  EXPECT_EQ(first, absl::string_view(view.ptr, view.length));
+
+  {
+    ClusterLbFilterStateScratchGuard guard;
+  }
+  EXPECT_TRUE(first_object.expired());
+}
+
 // Test get_filter_state_typed with nullptr context.
 TEST_F(DynamicModuleClusterTest, LbContextGetFilterStateTypedNullContext) {
   std::string key = "k";

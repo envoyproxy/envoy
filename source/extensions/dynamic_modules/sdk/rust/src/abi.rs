@@ -13803,7 +13803,9 @@ unsafe extern "C" {
  @return true if the operation is successful, false otherwise.
 
  Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- is guaranteed to be valid for the duration of the current host-selection callback.*/
+ is guaranteed to be valid for the duration of the current host-selection callback, also when the
+ module sets the same key again during it. Call this and the filter state setters only on the
+ thread that runs host selection for the request.*/
     pub fn envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
         context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -15718,7 +15720,8 @@ unsafe extern "C" {
 
  @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  @param key is the key string owned by the module.
- @param value_out is the output buffer where the value owned by Envoy will be stored.
+ @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ is valid until the module sets the same key again or the hook returns.
  @return true if the value was found, false otherwise.*/
     pub fn envoy_dynamic_module_callback_cert_validator_get_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
