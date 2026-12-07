@@ -120,9 +120,33 @@ void UdpUpstream::onSocketReadReady() {
   const Api::IoErrorPtr result = Network::Utility::readPacketsFromSocket(
       socket_->ioHandle(), *socket_->connectionInfoProvider().localAddress(), *this,
       dispatcher_.timeSource(), /*allow_gro=*/true, /*allow_mmsg=*/true, packets_dropped);
+
+  // Delivering a packet downstream may reset the stream, which closes the socket and may destroy
+  // this object, so the packets are only delivered after the socket read loop is done.
+  std::vector<Buffer::InstancePtr> packets;
+  packets.swap(received_packets_);
+  const std::shared_ptr<bool> alive = alive_;
+  for (Buffer::InstancePtr& packet : packets) {
+    if (!*alive || upstream_to_downstream_ == nullptr) {
+      return;
+    }
+    std::string data = packet->toString();
+    quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
+    quiche::QuicheBuffer serialized_capsule = SerializeCapsule(
+        quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
+
+    Buffer::OwnedImpl capsule_data(serialized_capsule.AsStringView());
+    bytes_meter_->addWireBytesReceived(capsule_data.length());
+    upstream_to_downstream_->decodeData(capsule_data, /*end_stream=*/false);
+  }
+  if (!*alive || upstream_to_downstream_ == nullptr) {
+    return;
+  }
+  // Reuses the allocated capacity for the next read event.
+  packets.clear();
+  received_packets_.swap(packets);
   if (result == nullptr) {
     socket_->ioHandle().activateFileEvents(Event::FileReadyType::Read);
-    return;
   }
 }
 
@@ -132,15 +156,7 @@ void UdpUpstream::processPacket(Network::Address::InstanceConstSharedPtr /*local
                                 Network::Address::InstanceConstSharedPtr /*peer_address*/,
                                 Buffer::InstancePtr buffer, MonotonicTime /*receive_time*/,
                                 uint8_t /*tos*/, Buffer::OwnedImpl /*saved_cmsg*/) {
-  std::string data = buffer->toString();
-  quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
-  quiche::QuicheBuffer serialized_capsule =
-      SerializeCapsule(quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
-
-  Buffer::InstancePtr capsule_data = std::make_unique<Buffer::OwnedImpl>();
-  capsule_data->add(serialized_capsule.AsStringView());
-  bytes_meter_->addWireBytesReceived(capsule_data->length());
-  upstream_to_downstream_->decodeData(*capsule_data, /*end_stream=*/false);
+  received_packets_.push_back(std::move(buffer));
 }
 
 bool UdpUpstream::OnCapsule(const quiche::Capsule& capsule) {
@@ -173,6 +189,9 @@ bool UdpUpstream::OnCapsule(const quiche::Capsule& capsule) {
 }
 
 void UdpUpstream::OnCapsuleParseFailure(absl::string_view error_message) {
+  if (upstream_to_downstream_ == nullptr) {
+    return;
+  }
   upstream_to_downstream_->onResetStream(Envoy::Http::StreamResetReason::ProtocolError,
                                          error_message);
 }
