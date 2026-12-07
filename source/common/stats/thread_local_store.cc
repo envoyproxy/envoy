@@ -277,12 +277,12 @@ std::vector<ParentHistogramSharedPtr> ThreadLocalStoreImpl::histograms() const {
 void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_dispatcher,
                                                ThreadLocal::Instance& tls) {
   threading_ever_initialized_ = true;
-  main_thread_dispatcher_ = &main_thread_dispatcher;
+  main_thread_dispatcher_ = main_thread_dispatcher;
   alloc_.initializeThreading(main_thread_dispatcher);
   {
     Thread::LockGuard lock(hist_mutex_);
     hist_drain_posted_ = false;
-    hist_drain_alive_ = std::make_shared<std::atomic<bool>>(true);
+    hist_drain_alive_->store(true, std::memory_order_release);
   }
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
@@ -314,10 +314,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     histogram_set_.clear();
     sinked_histograms_.clear();
     histograms_to_cleanup_.clear();
-    if (hist_drain_alive_ != nullptr) {
-      hist_drain_alive_->store(false, std::memory_order_release);
-      hist_drain_alive_.reset();
-    }
+    hist_drain_alive_->store(false, std::memory_order_release);
     hist_drain_posted_ = false;
     histograms_to_delete.swap(histograms_to_delete_);
   }
@@ -1189,8 +1186,7 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
   // same name'd stat after we decrement it, and we'll wind up with a
   // dtor/update race. To avoid this we must hold the lock until the stat is
   // removed from the map.
-  Event::Dispatcher* post_dispatcher = nullptr;
-  std::shared_ptr<std::atomic<bool>> post_alive;
+  OptRef<Event::Dispatcher> post_dispatcher;
   {
     Thread::LockGuard lock(hist_mutex_);
     ASSERT(ref_count >= 1);
@@ -1203,7 +1199,7 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
     const size_t count = histogram_set_.erase(hist.statName());
     ASSERT(shutting_down_ || count == 1);
     sinked_histograms_.erase(&hist);
-    if (main_thread_dispatcher_ == nullptr) {
+    if (!main_thread_dispatcher_.has_value()) {
       return true;
     }
     histograms_to_cleanup_.push_back(hist.id());
@@ -1211,18 +1207,16 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
     if (!hist_drain_posted_) {
       hist_drain_posted_ = true;
       post_dispatcher = main_thread_dispatcher_;
-      post_alive = hist_drain_alive_;
     }
   }
-  if (post_dispatcher != nullptr) {
-    postDrainHistogramsToDelete(*post_dispatcher, std::move(post_alive));
+  if (post_dispatcher.has_value()) {
+    postDrainHistogramsToDelete(post_dispatcher.ref());
   }
   return false;
 }
 
-void ThreadLocalStoreImpl::postDrainHistogramsToDelete(Event::Dispatcher& dispatcher,
-                                                       std::shared_ptr<std::atomic<bool>> alive) {
-  dispatcher.post([this, alive = std::move(alive)]() {
+void ThreadLocalStoreImpl::postDrainHistogramsToDelete(Event::Dispatcher& dispatcher) {
+  dispatcher.post([this, alive = hist_drain_alive_]() {
     if (alive->load(std::memory_order_acquire)) {
       drainHistogramsToDelete();
     }
@@ -1269,18 +1263,16 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
     delete histogram;
   }
   if (!main_thread_histograms_to_delete_.empty()) {
-    Event::Dispatcher* post_dispatcher = nullptr;
-    std::shared_ptr<std::atomic<bool>> post_alive;
+    OptRef<Event::Dispatcher> post_dispatcher;
     {
       Thread::LockGuard lock(hist_mutex_);
-      if (!shutting_down_ && !hist_drain_posted_ && main_thread_dispatcher_ != nullptr) {
+      if (!shutting_down_ && !hist_drain_posted_ && main_thread_dispatcher_.has_value()) {
         hist_drain_posted_ = true;
         post_dispatcher = main_thread_dispatcher_;
-        post_alive = hist_drain_alive_;
       }
     }
-    if (post_dispatcher != nullptr) {
-      postDrainHistogramsToDelete(*post_dispatcher, std::move(post_alive));
+    if (post_dispatcher.has_value()) {
+      postDrainHistogramsToDelete(post_dispatcher.ref());
     }
   }
 }

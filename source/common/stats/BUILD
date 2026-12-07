@@ -18,6 +18,7 @@ envoy_cc_library(
     deps = [
         ":metric_impl_lib",
         ":stat_merger_lib",
+        "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:sink_interface",
         "//source/common/common:assert_lib",

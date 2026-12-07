@@ -111,8 +111,7 @@ public:
     }
     // Another thread may call incRefCount at this point. The lock path still does the right thing
     // because the stat is not freed if ref_count_ is not 0.
-    Event::Dispatcher* post_dispatcher = nullptr;
-    std::shared_ptr<std::atomic<bool>> post_alive;
+    OptRef<Event::Dispatcher> post_dispatcher;
     {
       Thread::LockGuard lock(alloc_.mutex_);
       if (--ref_count_ != 0) {
@@ -120,12 +119,23 @@ public:
       }
       alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
       Metric* metric = removeFromSetLockHeld();
-      if (!alloc_.enqueueDeferredDeleteLockHeld(metric, post_dispatcher, post_alive)) {
+      // Once the ref-count reaches zero and the stat is removed from the active
+      // set, there are three cases to handle:
+      // 1. Deferred deletion is disabled (before initializeThreading() or after
+      //    shutdownThreading()): return true so RefcountPtr deletes the stat
+      //    synchronously after releasing alloc_.mutex_.
+      // 2. Deferred deletion is enabled and a main-thread drain is already
+      //    posted: enqueue the stat and return false without posting again.
+      // 3. Deferred deletion is enabled and no drain is posted: enqueue the
+      //    stat, capture the main-thread dispatcher, post the drain callback
+      //    after releasing alloc_.mutex_, and return false.
+      if (!alloc_.isDeferredDeleteEnabledLockHeld()) {
         return true;
       }
+      post_dispatcher = alloc_.enqueueDeferredDeleteLockHeld(metric);
     }
-    if (post_dispatcher != nullptr) {
-      alloc_.postDrainStatsToDelete(*post_dispatcher, std::move(post_alive));
+    if (post_dispatcher.has_value()) {
+      alloc_.postDrainStatsToDelete(post_dispatcher.ref());
     }
     return false;
   }
@@ -573,10 +583,10 @@ void Allocator::setShuttingDown() { shutting_down_.store(true, std::memory_order
 
 void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
   Thread::LockGuard lock(mutex_);
-  main_thread_dispatcher_ = &main_thread_dispatcher;
+  main_thread_dispatcher_ = main_thread_dispatcher;
   shutting_down_.store(false, std::memory_order_release);
   drain_posted_ = false;
-  drain_alive_ = std::make_shared<std::atomic<bool>>(true);
+  drain_alive_->store(true, std::memory_order_release);
 }
 
 void Allocator::shutdownThreading() {
@@ -584,12 +594,9 @@ void Allocator::shutdownThreading() {
   {
     Thread::LockGuard lock(mutex_);
     shutting_down_.store(true, std::memory_order_release);
-    main_thread_dispatcher_ = nullptr;
+    main_thread_dispatcher_.reset();
     drain_posted_ = false;
-    if (drain_alive_ != nullptr) {
-      drain_alive_->store(false, std::memory_order_release);
-      drain_alive_.reset();
-    }
+    drain_alive_->store(false, std::memory_order_release);
     stats_to_delete.swap(stats_to_delete_);
   }
   for (Metric* metric : stats_to_delete) {
@@ -602,23 +609,18 @@ void Allocator::shutdownThreading() {
   }
 }
 
-bool Allocator::enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
-                                              std::shared_ptr<std::atomic<bool>>& post_alive) {
-  if (main_thread_dispatcher_ == nullptr || shuttingDown()) {
-    return false;
-  }
+OptRef<Event::Dispatcher> Allocator::enqueueDeferredDeleteLockHeld(Metric* metric) {
+  ASSERT(isDeferredDeleteEnabledLockHeld());
   stats_to_delete_.push_back(metric);
   if (!drain_posted_) {
     drain_posted_ = true;
-    post_dispatcher = main_thread_dispatcher_;
-    post_alive = drain_alive_;
+    return main_thread_dispatcher_;
   }
-  return true;
+  return std::nullopt;
 }
 
-void Allocator::postDrainStatsToDelete(Event::Dispatcher& dispatcher,
-                                       std::shared_ptr<std::atomic<bool>> alive) {
-  dispatcher.post([this, alive = std::move(alive)]() {
+void Allocator::postDrainStatsToDelete(Event::Dispatcher& dispatcher) {
+  dispatcher.post([this, alive = drain_alive_]() {
     if (alive->load(std::memory_order_acquire)) {
       drainStatsToDelete();
     }
@@ -655,18 +657,16 @@ void Allocator::drainStatsToDelete() {
     delete metric;
   }
   if (!main_thread_delete_queue_.empty()) {
-    Event::Dispatcher* post_dispatcher = nullptr;
-    std::shared_ptr<std::atomic<bool>> post_alive;
+    OptRef<Event::Dispatcher> post_dispatcher;
     {
       Thread::LockGuard lock(mutex_);
-      if (!shuttingDown() && !drain_posted_ && main_thread_dispatcher_ != nullptr) {
+      if (isDeferredDeleteEnabledLockHeld() && !drain_posted_) {
         drain_posted_ = true;
         post_dispatcher = main_thread_dispatcher_;
-        post_alive = drain_alive_;
       }
     }
-    if (post_dispatcher != nullptr) {
-      postDrainStatsToDelete(*post_dispatcher, std::move(post_alive));
+    if (post_dispatcher.has_value()) {
+      postDrainStatsToDelete(post_dispatcher.ref());
     }
   }
 }

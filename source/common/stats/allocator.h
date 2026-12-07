@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 
+#include "envoy/common/optref.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
@@ -173,19 +174,23 @@ private:
 
   Thread::ThreadSynchronizer sync_;
 
-  bool enqueueDeferredDeleteLockHeld(Metric* metric, Event::Dispatcher*& post_dispatcher,
-                                     std::shared_ptr<std::atomic<bool>>& post_alive)
+  bool isDeferredDeleteEnabledLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    return main_thread_dispatcher_.has_value() && !shuttingDown();
+  }
+  // Enqueues `metric` for main-thread deletion. Returns the main-thread
+  // dispatcher if the caller must post a drain callback after releasing
+  // `mutex_`, or std::nullopt if a drain callback is already pending.
+  OptRef<Event::Dispatcher> enqueueDeferredDeleteLockHeld(Metric* metric)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-  void postDrainStatsToDelete(Event::Dispatcher& dispatcher,
-                              std::shared_ptr<std::atomic<bool>> alive);
+  void postDrainStatsToDelete(Event::Dispatcher& dispatcher);
   void drainStatsToDelete();
 
   // Deferred main-thread deletion state. Must be declared before deleted_*_ so
   // these fields remain alive while deleted_*_ destructors call decRefCount().
-  Event::Dispatcher* main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_){nullptr};
+  OptRef<Event::Dispatcher> main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_);
   std::atomic<bool> shutting_down_{false};
   bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
-  std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
+  const std::shared_ptr<std::atomic<bool>> drain_alive_{std::make_shared<std::atomic<bool>>(false)};
   std::vector<Metric*> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
 
   // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid

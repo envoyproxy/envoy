@@ -596,8 +596,7 @@ private:
 
   std::string getTagsForName(const std::string& name, TagVector& tags) const;
   void clearScopesFromCaches();
-  void postDrainHistogramsToDelete(Event::Dispatcher& dispatcher,
-                                   std::shared_ptr<std::atomic<bool>> alive);
+  void postDrainHistogramsToDelete(Event::Dispatcher& dispatcher);
   void drainHistogramsToDelete();
   void releaseScopeCrossThread(ScopeImpl* scope);
   void mergeInternal(PostMergeCb merge_cb);
@@ -618,7 +617,7 @@ private:
 
   OptRef<SinkPredicates> sink_predicates_;
   Allocator& alloc_;
-  Event::Dispatcher* main_thread_dispatcher_{};
+  OptRef<Event::Dispatcher> main_thread_dispatcher_;
   using TlsCacheSlot = ThreadLocal::TypedSlotPtr<TlsCache>;
   ThreadLocal::TypedSlotPtr<TlsCache> tls_cache_;
   mutable Thread::MutexBasicLockable lock_;
@@ -663,7 +662,8 @@ private:
   std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
 
   bool hist_drain_posted_ ABSL_GUARDED_BY(hist_mutex_){false};
-  std::shared_ptr<std::atomic<bool>> hist_drain_alive_ ABSL_GUARDED_BY(hist_mutex_);
+  const std::shared_ptr<std::atomic<bool>> hist_drain_alive_{
+      std::make_shared<std::atomic<bool>>(false)};
   std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
   // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
   std::vector<ParentHistogramImpl*> main_thread_histograms_to_delete_;
