@@ -2715,6 +2715,44 @@ TEST_F(McpJsonParserTest, RewriteTraceparentWithAssortedJsonSyntax) {
   EXPECT_EQ(buffer.toString(), absl::StrReplaceAll(kJson, {{"00f067aa0ba902b7", kNewParentId}}));
 }
 
+TEST_F(McpJsonParserTest, RewriteTraceparentWithDepth) {
+  static constexpr absl::string_view kJson =
+      R"({
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "id": 1,
+    "params": {
+      "_meta": {
+        "inner_container": [],
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      }
+    }
+  })";
+  static constexpr absl::string_view kExpectedJson =
+      R"({
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "id": 1,
+    "params": {
+      "_meta": {
+        "inner_container": [],
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-21b6bcb2a5588606-01"
+      ,"tracestate":"rojo=123"}
+    }
+  })";
+  static constexpr absl::string_view kNewParentId = "21b6bcb2a5588606";
+
+  EXPECT_OK(parser_->parse(kJson));
+  ASSERT_OK(parser_->finishParse());
+
+  Buffer::OwnedImpl buffer;
+  buffer.add(kJson);
+
+  ASSERT_OK(
+      McpJsonParser::rewriteTraceContext(buffer, kNewParentId, /*new_tracestate=*/"rojo=123"));
+  EXPECT_EQ(buffer.toString(), kExpectedJson);
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters

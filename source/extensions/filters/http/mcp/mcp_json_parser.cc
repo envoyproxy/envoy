@@ -86,13 +86,7 @@ public:
       }
     }
   }
-  absl::Status onKey(absl::string_view, int, size_t token_start) override {
-    if (cursor_.matchesPatternPath(meta_path_)) {
-      capturing_meta_ = true;
-      current_meta_start_ = token_start;
-    }
-    return absl::OkStatus();
-  }
+  absl::Status onKey(absl::string_view, int, size_t) override { return absl::OkStatus(); }
   absl::Status onNumber(absl::string_view, absl::string_view, int, size_t, size_t) override {
     return absl::OkStatus();
   }
@@ -100,11 +94,16 @@ public:
     return absl::OkStatus();
   }
   void onNull(absl::string_view, int, size_t, size_t) override {}
-  void onContainerOpen(absl::string_view, bool, int, size_t) override {}
-  void onContainerClose(int, size_t token_end) override {
-    if (capturing_meta_) {
-      capturing_meta_ = false;
-      if (token_end > current_meta_start_) {
+  void onContainerOpen(absl::string_view, bool is_dict, int depth, size_t token_start) override {
+    if (is_dict && cursor_.matchesContainerPatternPath(meta_path_)) {
+      meta_depth_ = depth;
+      current_meta_start_ = token_start;
+    }
+  }
+  void onContainerClose(int depth, size_t token_end) override {
+    if (meta_depth_.has_value() && depth == *meta_depth_) {
+      meta_depth_.reset();
+      if (token_end >= current_meta_start_ + 2) {
         meta_range_ = ByteRange{current_meta_start_ + 1, token_end - 1};
       }
     }
@@ -114,7 +113,8 @@ private:
   Json::Wuffs::WuffsJsonCursor cursor_;
   std::vector<Json::Wuffs::WuffsJsonCursor::PatternSegment> meta_path_, traceparent_path_,
       tracestate_path_;
-  bool capturing_meta_{false}, capturing_traceparent_{false}, capturing_tracestate_{false};
+  std::optional<int> meta_depth_;
+  bool capturing_traceparent_{false}, capturing_tracestate_{false};
   size_t current_meta_start_{0}, current_start_{0};
   std::optional<ByteRange> meta_range_, traceparent_range_, tracestate_range_;
 };
