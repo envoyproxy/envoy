@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "envoy/registry/registry.h"
 
@@ -209,13 +211,30 @@ bool addHosts(envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uin
   return true;
 }
 
-// Host selection runs serially per worker thread, so a thread local deque gives each filter state
-// value that a getter copies a stable address for the duration of the host selection callback. A
-// deque is
+// Host selection runs serially per worker thread, so a thread local deque gives each serialized
+// filter state value a stable address for the duration of the host selection callback. A deque is
 // used because it never relocates existing elements. The depth counter clears the storage when the
 // outermost callback is entered and again when it returns.
 thread_local std::deque<std::string> cluster_lb_filter_state_scratch;
 thread_local uint32_t cluster_lb_hook_depth = 0;
+
+// Setting a key replaces the object that holds its value, and the module can still hold a buffer
+// that get_filter_state_bytes returned into that object. The setters keep each replaced object
+// here, and the depth counter releases them with the scratch, so that buffer stays valid for the
+// host selection callback without the getter copying the value.
+thread_local std::vector<std::shared_ptr<Envoy::StreamInfo::FilterState::Object>>
+    cluster_lb_replaced_filter_state;
+
+void keepReplacedFilterState(Envoy::StreamInfo::StreamInfo& stream_info, absl::string_view key) {
+  const auto& filter_state = stream_info.filterState();
+  if (filter_state == nullptr) {
+    return;
+  }
+  auto replaced = filter_state->getDataSharedMutableGeneric(key);
+  if (replaced != nullptr) {
+    cluster_lb_replaced_filter_state.push_back(std::move(replaced));
+  }
+}
 
 } // namespace
 
@@ -226,11 +245,13 @@ namespace DynamicModules {
 ClusterLbFilterStateScratchGuard::ClusterLbFilterStateScratchGuard() {
   if (++cluster_lb_hook_depth == 1) {
     cluster_lb_filter_state_scratch.clear();
+    cluster_lb_replaced_filter_state.clear();
   }
 }
 ClusterLbFilterStateScratchGuard::~ClusterLbFilterStateScratchGuard() {
   if (--cluster_lb_hook_depth == 0) {
     cluster_lb_filter_state_scratch.clear();
+    cluster_lb_replaced_filter_state.clear();
   }
 }
 size_t clusterLbFilterStateScratchSizeForTest() { return cluster_lb_filter_state_scratch.size(); }
@@ -1047,12 +1068,8 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
                         "key '{}' not found in filter state", key_view);
     return false;
   }
-  // Copy the value, since setting the same key replaces the object that owns it and frees it while
-  // the module may still hold the buffer. ClusterLbFilterStateScratchGuard clears the copy when the
-  // host selection callback returns, as it does for the typed getter.
-  const absl::string_view value = filter_state->asString();
-  const std::string& stored = cluster_lb_filter_state_scratch.emplace_back(value);
-  *result = {const_cast<char*>(stored.data()), stored.size()};
+  absl::string_view str = filter_state->asString();
+  *result = {const_cast<char*>(str.data()), str.size()};
   return true;
 }
 
@@ -1106,6 +1123,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
                         "stream info is not available");
     return false;
   }
+  keepReplacedFilterState(*stream_info, absl::string_view(key.ptr, key.length));
   return ContextAccessor::setFilterStateBytes(
       *stream_info, absl::string_view(key.ptr, key.length),
       absl::string_view(value.ptr, value.length),
@@ -1125,6 +1143,7 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
     return false;
   }
 
+  keepReplacedFilterState(*stream_info, absl::string_view(key.ptr, key.length));
   return ContextAccessor::setFilterStateTyped(
       *stream_info, absl::string_view(key.ptr, key.length),
       absl::string_view(value.ptr, value.length),
