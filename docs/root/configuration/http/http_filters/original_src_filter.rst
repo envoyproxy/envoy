@@ -65,13 +65,9 @@ Example HTTP configuration
 The following example configures Envoy to use the original source for all connections made on port
 8888. All upstream packets are marked with 123.
 
-.. code-block:: yaml
-
-  http_filters:
-    - name: envoy.filters.http.original_src
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.original_src.v3.OriginalSrc
-        mark: 123
-    - name: envoy.filters.http.router
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+.. yamlinclude:: _include/original-src-filter.yaml
+    :path: static_resources.listeners[name=listener_0]
+    :emphasize:
+       address
+       filter_chains[0].filters[name=envoy.filters.network.http_connection_manager]
+          typed_config.http_filters[name=envoy.filters.http.original_src]

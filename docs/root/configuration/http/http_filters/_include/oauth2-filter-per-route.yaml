@@ -1,0 +1,171 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          http_filters:
+          - name: envoy.filters.http.oauth2
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            virtual_hosts:
+            - name: service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/foo"
+                route:
+                  cluster: local_service
+                typed_per_filter_config:
+                  envoy.filters.http.oauth2:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute
+                    config:
+                      token_endpoint:
+                        cluster: google_oauth2
+                        uri: https://oauth2.googleapis.com/token
+                        timeout: 3s
+                      authorization_endpoint: https://accounts.google.com/o/oauth2/v2/auth
+                      redirect_uri: "%REQ(x-forwarded-proto)%://%REQ(:authority)%/foo/callback"
+                      redirect_path_matcher:
+                        path:
+                          exact: /foo/callback
+                      signout_path:
+                        path:
+                          exact: /foo/signout
+                      cookie_configs:
+                        bearer_token_cookie_config:
+                          path: "/foo"
+                        oauth_hmac_cookie_config:
+                          path: "/foo"
+                        oauth_expires_cookie_config:
+                          path: "/foo"
+                        id_token_cookie_config:
+                          path: "/foo"
+                        refresh_token_cookie_config:
+                          path: "/foo"
+                        oauth_nonce_cookie_config:
+                          path: "/foo"
+                        code_verifier_cookie_config:
+                          path: "/foo"
+                      credentials:
+                        client_id: foo
+                        cookie_names:
+                          bearer_token: FooBearerToken
+                          oauth_hmac: FooOauthHMAC
+                          oauth_expires: FooOauthExpires
+                          id_token: FooIdToken
+                          refresh_token: FooRefreshToken
+                          oauth_nonce: FooOauthNonce
+                          code_verifier: FooCodeVerifier
+                        token_secret:
+                          name: foo_client_secret
+                        hmac_secret:
+                          name: hmac
+                      auth_scopes:
+                      - openid
+                      - email
+              - match:
+                  prefix: "/bar"
+                route:
+                  cluster: local_service
+                typed_per_filter_config:
+                  envoy.filters.http.oauth2:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute
+                    config:
+                      token_endpoint:
+                        cluster: google_oauth2
+                        uri: https://oauth2.googleapis.com/token
+                        timeout: 3s
+                      authorization_endpoint: https://accounts.google.com/o/oauth2/v2/auth
+                      redirect_uri: "%REQ(x-forwarded-proto)%://%REQ(:authority)%/bar/callback"
+                      redirect_path_matcher:
+                        path:
+                          exact: /bar/callback
+                      signout_path:
+                        path:
+                          exact: /bar/signout
+                      cookie_configs:
+                        bearer_token_cookie_config:
+                          path: "/bar"
+                        oauth_hmac_cookie_config:
+                          path: "/bar"
+                        oauth_expires_cookie_config:
+                          path: "/bar"
+                        id_token_cookie_config:
+                          path: "/bar"
+                        refresh_token_cookie_config:
+                          path: "/bar"
+                        oauth_nonce_cookie_config:
+                          path: "/bar"
+                        code_verifier_cookie_config:
+                          path: "/bar"
+                      credentials:
+                        client_id: bar
+                        cookie_names:
+                          bearer_token: BarBearerToken
+                          oauth_hmac: BarOauthHMAC
+                          oauth_expires: BarOauthExpires
+                          id_token: BarIdToken
+                          refresh_token: BarRefreshToken
+                          oauth_nonce: BarOauthNonce
+                          code_verifier: BarCodeVerifier
+                        token_secret:
+                          name: bar_client_secret
+                        hmac_secret:
+                          name: hmac
+                      auth_scopes:
+                      - openid
+                      - email
+  secrets:
+  - name: foo_client_secret
+    generic_secret:
+      secret:
+        inline_string: <Your foo client secret here>
+  - name: bar_client_secret
+    generic_secret:
+      secret:
+        inline_string: <Your bar client secret here>
+  - name: hmac
+    generic_secret:
+      secret:
+        inline_string: <Your hmac secret here>
+  clusters:
+  - name: local_service
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: local_service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: service
+                port_value: 8080
+  - name: google_oauth2
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_ONLY
+    load_assignment:
+      cluster_name: google_oauth2
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: oauth2.googleapis.com
+                port_value: 443
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: oauth2.googleapis.com

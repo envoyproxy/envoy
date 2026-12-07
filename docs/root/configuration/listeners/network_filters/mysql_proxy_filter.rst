@@ -31,19 +31,8 @@ Configuration
 The MySQL proxy filter should be chained with the TCP proxy filter as shown
 in the configuration snippet below:
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.mysql_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.mysql_proxy.v3.MySQLProxy
-        stat_prefix: mysql
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: ...
+.. yamlinclude:: _include/mysql-proxy-filter.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
 
 
 .. _config_network_filters_mysql_proxy_stats:
@@ -93,36 +82,6 @@ database. The following configuration snippet shows an example RBAC filter
 configuration that denies SQL queries with _update_ statements to the
 _catalog_ table in the _productdb_ database.
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.mysql_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.mysql_proxy.v3.MySQLProxy
-        stat_prefix: mysql
-    - name: envoy.filters.network.rbac
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC
-        stat_prefix: rbac
-        rules:
-          action: DENY
-          policies:
-            "product-viewer":
-              permissions:
-              - metadata:
-                  filter: envoy.filters.network.mysql_proxy
-                  path:
-                  - key: catalog.productdb
-                  value:
-                    list_match:
-                      one_of:
-                        string_match:
-                          exact: update
-              principals:
-              - any: true
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: mysql
+.. yamlinclude:: _include/mysql-proxy-filter-rbac.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
+    :emphasize: [0].filters[name=envoy.filters.network.rbac]

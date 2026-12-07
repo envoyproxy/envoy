@@ -23,7 +23,6 @@ static_resources:
                 route:
                   cluster: origin
           http_filters:
-          # session-affinity-header-filter-start
           - name: envoy.filters.http.ext_proc
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
@@ -33,7 +32,6 @@ static_resources:
                 initial_metadata:
                 - key: x-session-id
                   value: "%REQ(x-session-id)%"
-          # session-affinity-header-filter-end
           - name: envoy.filters.http.router
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -48,7 +46,6 @@ static_resources:
               socket_address:
                 address: 127.0.0.1
                 port_value: 8080
-  # session-affinity-header-cluster-start
   - name: ext_proc_cluster
     lb_policy: RING_HASH
     typed_extension_protocol_options:
@@ -73,4 +70,3 @@ static_resources:
               socket_address:
                 address: 127.0.0.1
                 port_value: 50052
-# session-affinity-header-cluster-end

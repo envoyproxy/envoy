@@ -66,14 +66,9 @@ The format for the substitution formatting can be found in the :ref:`access logg
 
 Example usage:
 
-.. code-block:: yaml
-
-  name: envoy.filters.network.ratelimit
-  domain: foo
-  descriptors:
-  - entries:
-   - key: remote_address
-     value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
-   - key: foo
-     value: bar
-  stat_prefix: name
+.. yamlinclude:: _include/rate-limit-filter-network.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.ratelimit]
+    :emphasize: typed_config.descriptors

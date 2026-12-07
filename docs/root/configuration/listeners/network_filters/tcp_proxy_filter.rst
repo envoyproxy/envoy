@@ -91,15 +91,11 @@ This field is **independent** of ``upstream_connect_mode``. You can enable early
 
 Example configuration:
 
-.. code-block:: yaml
-
-  name: envoy.filters.network.tcp_proxy
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-    stat_prefix: tcp
-    cluster: upstream_cluster
-    upstream_connect_mode: ON_DOWNSTREAM_DATA
-    max_early_data_bytes: 8192
+.. yamlinclude:: _include/tcp-proxy-filter-early-data.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.tcp_proxy]
 
 .. attention::
 
@@ -163,20 +159,11 @@ Each TLV entry specifies a type (0x00-0xFF) and either a static value or a dynam
 
 Example configuration with static and dynamic TLVs:
 
-.. code-block:: yaml
-
-  name: envoy.filters.network.tcp_proxy
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-    stat_prefix: tcp
-    cluster: upstream_cluster
-    proxy_protocol_tlvs:
-      - type: 0xE0
-        value: "static_value"
-      - type: 0xE1
-        format_string:
-          text_format_source:
-            inline_string: "%DYNAMIC_METADATA(envoy.some_filter:some_key)%"
+.. yamlinclude:: _include/tcp-proxy-filter-proxy-protocol-tlvs.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.tcp_proxy]
 
 Merging TLVs with Existing PROXY Protocol State
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

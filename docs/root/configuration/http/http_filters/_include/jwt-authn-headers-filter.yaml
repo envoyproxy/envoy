@@ -50,6 +50,11 @@ static_resources:
                       cluster: example_jwks_cluster
                       timeout: 1s
                     cache_duration: 300s
+              rules:
+              - match:
+                  prefix: /
+                requires:
+                  provider_name: provider_name1
           - name: envoy.filters.http.router
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

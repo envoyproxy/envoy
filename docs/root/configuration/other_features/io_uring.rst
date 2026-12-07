@@ -22,11 +22,8 @@ To enable io_uring in Envoy, the Linux kernel must be at least version 5.11.
 Example Configuration
 ---------------------
 
-.. literalinclude:: _include/io_uring.yaml
-    :language: yaml
-    :linenos:
-    :lines: 44-49
-    :caption: :download:`io_uring.yaml <_include/io_uring.yaml>`
+.. yamlinclude:: _include/io_uring.yaml
+    :path: bootstrap_extensions
 
 In this configuration, io_uring is enabled in the bootstrap extension, and the default socket
 interface is explicitly defined. As a result, Envoy initializes a socket interface with io_uring

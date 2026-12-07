@@ -1,0 +1,82 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          http_filters:
+          # Global filter owned by the platform team. Always runs first.
+          - name: envoy.filters.http.rbac
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+              rules:
+                action: ALLOW
+                policies:
+                  all:
+                    permissions:
+                    - any: true
+                    principals:
+                    - any: true
+          # Extension point left for the application team. No default chain is configured here, so
+          # routes that do not set a per-route config simply pass through.
+          - name: envoy.filters.http.filter_chain
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfig
+          # Global filter owned by the platform team. Always runs after the route level chain.
+          - name: envoy.filters.http.header_mutation
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+              mutations:
+                request_mutations:
+                - append:
+                    header:
+                      key: x-global-tag
+                      value: "true"
+                    append_action: APPEND_IF_EXISTS_OR_ADD
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: /api/
+                route:
+                  cluster: api_cluster
+                typed_per_filter_config:
+                  envoy.filters.http.filter_chain:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.filter_chain.v3.FilterChainConfigPerRoute
+                    filter_chain:
+                      filters:
+                      - name: add-api-tag
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                          mutations:
+                            request_mutations:
+                            - append:
+                                header:
+                                  key: x-api-tag
+                                  value: "true"
+                                append_action: APPEND_IF_EXISTS_OR_ADD
+  clusters:
+  - name: api_cluster
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: api_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: api_cluster
+                port_value: 8080

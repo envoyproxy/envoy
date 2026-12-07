@@ -15,33 +15,8 @@ accepting requests when heap memory usage reaches 95% (configured via
 TCP connections when memory usage reaches 95% (configured via
 ``envoy.load_shed_points.tcp_listener_accept``).
 
-.. code-block:: yaml
-
-   refresh_interval:
-     seconds: 0
-     nanos: 250000000
-   resource_monitors:
-     - name: "envoy.resource_monitors.fixed_heap"
-       typed_config:
-         "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
-         max_heap_size_bytes: 2147483648
-   actions:
-     - name: "envoy.overload_actions.disable_http_keepalive"
-       triggers:
-         - name: "envoy.resource_monitors.fixed_heap"
-           threshold:
-             value: 0.92
-     - name: "envoy.overload_actions.stop_accepting_requests"
-       triggers:
-         - name: "envoy.resource_monitors.fixed_heap"
-           threshold:
-             value: 0.95
-    loadshed_points:
-      - name: "envoy.load_shed_points.tcp_listener_accept"
-        triggers:
-          - name: "envoy.resource_monitors.fixed_heap"
-            threshold:
-              value: 0.95
+.. yamlinclude:: _include/overload-manager-fixed-heap.yaml
+    :path: overload_manager
 
 Resource monitors
 -----------------
@@ -68,24 +43,13 @@ When no memory limit is set in cgroup (indicated by -1 in v1 or "max" in v2), th
 
 Example configuration:
 
-.. code-block:: yaml
-
-   resource_monitors:
-     - name: "envoy.resource_monitors.cgroup_memory"
-       typed_config:
-         "@type": type.googleapis.com/envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig
-         max_memory_bytes: 1073741824  # 1GB
+.. yamlinclude:: _include/overload-manager-cgroup-memory.yaml
+    :path: overload_manager.resource_monitors
 
 This can be combined with actions to shed load when memory pressure increases:
 
-.. code-block:: yaml
-
-   actions:
-     - name: "envoy.overload_actions.stop_accepting_requests"
-       triggers:
-         - name: "envoy.resource_monitors.cgroup_memory"
-           threshold:
-             value: 0.95  # Trigger at 95% memory utilization
+.. yamlinclude:: _include/overload-manager-cgroup-memory.yaml
+    :path: overload_manager.actions
 
 .. _config_overload_manager_dynamic_modules:
 
@@ -249,12 +213,10 @@ The action can be optionally configured with
 
 Example configuration:
 
-.. literalinclude:: _include/shrink_heap_overload.yaml
-    :language: yaml
-    :lines: 45-53
-    :emphasize-lines: 2-5
-    :linenos:
-    :caption: :download:`shrink_heap_overload.yaml <_include/shrink_heap_overload.yaml>`
+.. yamlinclude:: _include/shrink_heap_overload.yaml
+    :path:
+       overload_manager.actions[name=envoy.overload_actions.shrink_heap]
+    :emphasize: typed_config
 
 If no ``typed_config`` is provided, the action will use default values.
 
@@ -368,19 +330,9 @@ value.
 
 As an example, here is a single overload action entry that enables timeout reduction:
 
-.. code-block:: yaml
-
-  name: "envoy.overload_actions.reduce_timeouts"
-  triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      scaled:
-        scaling_threshold: 0.85
-        saturation_threshold: 0.95
-  typed_config:
-    "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
-    timer_scale_factors:
-      - timer: HTTP_DOWNSTREAM_CONNECTION_IDLE
-        min_timeout: 2s
+.. yamlinclude:: _include/overload-manager-reduce-timeouts.yaml
+    :path:
+       overload_manager.actions[name=envoy.overload_actions.reduce_timeouts]
 
 It configures the overload manager to change the amount of time that HTTP connections are allowed
 to remain idle before being closed in response to heap size. When the heap usage is less than 85%,
@@ -422,38 +374,13 @@ Timers created with an explicit minimum instead of a timer type always use the l
 ``envoy.overload_actions.reduce_timeouts`` action. If only named instances are configured, these
 timers remain unscaled.
 
-.. code-block:: yaml
-
-  actions:
-    - name: "fixed_heap_timeouts"
-      triggers:
-        - name: "envoy.resource_monitors.fixed_heap"
-          scaled:
-            scaling_threshold: 0.85
-            saturation_threshold: 0.95
-      typed_config:
-        "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
-        timer_scale_factors:
-          - timer: HTTP_DOWNSTREAM_STREAM_IDLE
-            min_timeout: 2s
-          - timer: HTTP_DOWNSTREAM_CONNECTION_MAX
-            min_timeout: 1s
-    - name: "custom_resource_timeouts"
-      triggers:
-        - name: "envoy.resource_monitors.custom_resource"
-          scaled:
-            scaling_threshold: 0.7
-            saturation_threshold: 0.9
-      typed_config:
-        "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
-        timer_scale_factors:
-          - timer: HTTP_DOWNSTREAM_CONNECTION_IDLE
-            min_timeout: 1s
+.. yamlinclude:: _include/overload-manager-named-reduce-timeouts.yaml
+    :path: overload_manager.actions
 
 In this configuration ``HTTP_DOWNSTREAM_STREAM_IDLE`` and ``HTTP_DOWNSTREAM_CONNECTION_MAX`` are
 driven by ``fixed_heap``, while ``HTTP_DOWNSTREAM_CONNECTION_IDLE`` is independently driven by
-``custom_resource``. Each action exposes ``active`` and ``scale_percent`` stats under its configured
-name, for example ``overload.custom_resource_timeouts.scale_percent``.
+``cgroup_memory``. Each action exposes ``active`` and ``scale_percent`` stats under its configured
+name, for example ``overload.cgroup_memory_timeouts.scale_percent``.
 
 .. _config_overload_manager_limiting_connections:
 
@@ -463,13 +390,8 @@ Limiting Active Connections
 To limit the total number of active downstream connections allowed across all
 listeners configure :ref:`downstream connections monitor <envoy_v3_api_msg_extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig>` in Overload Manager:
 
-.. code-block:: yaml
-
-   resource_monitors:
-     - name: "envoy.resource_monitors.global_downstream_max_connections"
-       typed_config:
-         "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
-         max_active_downstream_connections: 1000
+.. yamlinclude:: _include/overload-manager-downstream-connections.yaml
+    :path: overload_manager.resource_monitors
 
 :ref:`Downstream connections monitor <envoy_v3_api_msg_extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig>` does not
 support runtime updates for the configured value of :ref:`max_active_downstream_connections
@@ -519,21 +441,14 @@ configured via :ref:`buffer_factory_config
 To understand the memory class scheme in detail see :ref:`minimum_account_to_track_power_of_two
 <envoy_v3_api_field_config.overload.v3.BufferFactoryConfig.minimum_account_to_track_power_of_two>`
 
-As an example, here is a partial Overload Manager configuration with minimum
+As an example, here is an Overload Manager configuration with minimum
 threshold for tracking and a single overload action entry that resets streams:
 
-.. code-block:: yaml
-
-  buffer_factory_config:
-    minimum_account_to_track_power_of_two: 20
-  actions:
-    name: "envoy.overload_actions.reset_high_memory_stream"
-    triggers:
-      - name: "envoy.resource_monitors.fixed_heap"
-        scaled:
-          scaling_threshold: 0.85
-          saturation_threshold: 0.95
-  ...
+.. yamlinclude:: _include/overload-manager-reset-streams.yaml
+    :path: overload_manager
+    :emphasize:
+       buffer_factory_config
+       actions[name=envoy.overload_actions.reset_high_memory_stream]
 
 We will only track streams using >=
 :math:`2^{minimum\_account\_to\_track\_power\_of\_two}` worth of allocated memory in
@@ -607,12 +522,9 @@ workload. This supports monitoring both HOST CPU Utilization and K8s Container C
 By default it's using ``mode: HOST``, to trigger overload actions on Container CPU usage,
 use ``mode: CONTAINER`` to set the calculation strategy to evaluate Container CPU stats.
 
-.. literalinclude:: _include/cpu_utilization_monitor_overload.yaml
-    :language: yaml
-    :lines: 43-55
-    :emphasize-lines: 3-13
-    :linenos:
-    :caption: :download:`cpu_utilization_monitor_overload.yaml <_include/cpu_utilization_monitor_overload.yaml>`
+.. yamlinclude:: _include/cpu_utilization_monitor_overload.yaml
+    :path: overload_manager
+    :emphasize: resource_monitors
 
 Loadshedding in K8s environment
 -------------------------------
@@ -628,12 +540,9 @@ that saturate the container's allocated CPU resources. When combined with the ``
 resource monitor, this overload action can effectively reduce Container CPU pressure by rejecting new requests at a minimal
 computational cost.
 
-.. literalinclude:: _include/container_cpu_utilization_monitor_overload.yaml
-    :language: yaml
-    :lines: 1-14
-    :emphasize-lines: 3-14
-    :linenos:
-    :caption: :download:`container_cpu_utilization_monitor_overload.yaml <_include/container_cpu_utilization_monitor_overload.yaml>`
+.. yamlinclude:: _include/container_cpu_utilization_monitor_overload.yaml
+    :path: overload_manager
+    :emphasize: resource_monitors
 
 
 Statistics

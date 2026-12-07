@@ -41,27 +41,8 @@ fault aborts.
 Example
 -------
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.fault
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.fault.v3.NetworkFault
-        stat_prefix: my_tcp_fault
-        abort:
-          percentage:
-            numerator: 5
-            denominator: HUNDRED
-          dry_run: true
-        # Written only when an abort is enforced (dry_run: false).
-        filter_metadata:
-          experiment_name: "my_experiment"
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: destination
-        cluster: some_service
+.. yamlinclude:: _include/fault-filter-network.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
 
 .. _config_network_filters_fault_injection_runtime:
 

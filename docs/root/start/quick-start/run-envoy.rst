@@ -130,13 +130,8 @@ This option can only be specified once.
 
 Save the following snippet to ``envoy-override.yaml``:
 
-.. code-block:: yaml
-
-   admin:
-     address:
-       socket_address:
-         address: 127.0.0.1
-         port_value: 9902
+.. yamlinclude:: _include/envoy-override.yaml
+    :path: admin
 
 .. warning::
 
@@ -286,12 +281,12 @@ The :download:`demo configuration <_include/envoy-demo.yaml>` is configured with
 :ref:`listener <envoy_v3_api_file_envoy/config/listener/v3/listener.proto>` that logs access
 to ``/dev/stdout``:
 
-.. literalinclude:: _include/envoy-demo.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 12
-   :lines: 12-22
-   :emphasize-lines: 4-7
+.. yamlinclude:: _include/envoy-demo.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.access_log
 
 The default configuration in the Envoy Docker container also logs access in this way.
 
@@ -316,13 +311,10 @@ This may be the case when using Docker on a non-linux host (see here for more in
 
 You can disable IPv6 by setting the ``dns_lookup_family`` to ``V4_ONLY`` in your configuration as follows:
 
-.. literalinclude:: _include/envoy-demo.yaml
-   :language: yaml
-   :linenos:
-   :lineno-start: 34
-   :lines: 34-46
-   :emphasize-lines: 5
-   :caption: :download:`envoy-demo.yaml <_include/envoy-demo.yaml>`
+.. yamlinclude:: _include/envoy-demo.yaml
+   :path:
+      static_resources.clusters[name=service_envoyproxy_io]
+      dns_lookup_family
 
 Debugging Envoy
 ---------------

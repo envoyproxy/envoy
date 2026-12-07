@@ -46,12 +46,9 @@ The initiator Envoy (downstream) requires the following configuration components
 Downstream socket interface
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 8-12
-    :linenos:
-    :lineno-start: 8
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path:
+       bootstrap_extensions[name=envoy.bootstrap.reverse_tunnel.downstream_socket_interface]
 
 This extension enables the initiator Envoy to establish and maintain reverse tunnel connections to the responder Envoy.
 
@@ -65,12 +62,8 @@ identity metadata for the local Envoy instance. The listener's address field use
 format to specify connection parameters, and its route configuration defines which downstream services
 are reachable through the reverse tunnel.
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 33-66
-    :linenos:
-    :lineno-start: 33
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: static_resources.listeners[name=reverse_conn_listener]
 
 The special ``rc://`` address format encodes connection and identity metadata:
 
@@ -108,12 +101,8 @@ The identifiers serve the following purposes:
 
 The ``downstream-service`` cluster in the example refers to the service behind the initiator Envoy that will be accessed via reverse tunnels from services behind the responder Envoy.
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 85-96
-    :linenos:
-    :lineno-start: 85
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: static_resources.clusters[name=downstream-service]
 
 Upstream cluster
 ~~~~~~~~~~~~~~~~~
@@ -122,12 +111,8 @@ Each upstream Envoy to which reverse tunnels should be established requires a cl
 This cluster can be defined statically in the bootstrap configuration or added dynamically via the
 :ref:`Cluster Discovery Service (CDS) <config_cluster_manager_cds>`.
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 70-81
-    :linenos:
-    :lineno-start: 70
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: static_resources.clusters[name=upstream-cluster]
 
 Multiple cluster support
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -136,25 +121,8 @@ To establish reverse tunnels to multiple upstream clusters simultaneously, use t
 field on the listener. Each address in this list specifies an additional upstream cluster and the number
 of connections to establish to each of its resolved endpoints.
 
-.. code-block:: yaml
-
-  name: multi_cluster_listener
-  address:
-    socket_address:
-      address: "rc://node-1:downstream-cluster:tenant-a@cluster-a:2"
-      port_value: 0
-  additional_addresses:
-  - address:
-      socket_address:
-        address: "rc://node-1:downstream-cluster:tenant-a@cluster-b:3"
-        port_value: 0
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: dynamic_cluster
+.. yamlinclude:: _include/reverse-tunnel-initiator.yaml
+    :path: static_resources.listeners[name=multi_cluster_listener]
 
 This configuration establishes:
 
@@ -166,30 +134,13 @@ This configuration establishes:
 TLS configuration
 ~~~~~~~~~~~~~~~~~
 
-For secure reverse tunnel establishment, configure a TLS transport socket on the upstream cluster.
-The example below shows mutual TLS (mTLS) configuration with certificate pinning:
+For secure reverse tunnel establishment, configure a TLS transport socket on each upstream cluster
+the listener connects to. The example below shows mutual TLS (mTLS) configuration with certificate
+pinning on ``cluster-a`` (``cluster-b`` is configured the same way):
 
-.. code-block:: yaml
-
-  name: upstream-cluster
-  type: STRICT_DNS
-  connect_timeout: 30s
-  transport_socket:
-    name: envoy.transport_sockets.tls
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-      common_tls_context:
-        tls_certificates:
-        - certificate_chain:
-            filename: "/etc/ssl/certs/client-cert.pem"
-          private_key:
-            filename: "/etc/ssl/private/client-key.pem"
-        validation_context:
-          filename: "/etc/ssl/certs/ca-cert.pem"
-          verify_certificate_spki:
-          - "NdQcW/8B5PcygH/5tnDNXeA2WS/2JzV3K1PKz7xQlKo="
-        alpn_protocols: ["h2", "http/1.1"]
-      sni: upstream-envoy.example.com
+.. yamlinclude:: _include/reverse-tunnel-initiator.yaml
+    :path: static_resources.clusters[name=cluster-a]
+    :emphasize: transport_socket
 
 This configuration provides mutual TLS authentication between the initiator and responder Envoys.
 The client certificate authenticates the initiator, while the server certificate and SPKI pinning
@@ -208,24 +159,17 @@ The responder Envoy (upstream) requires the following configuration components t
 Upstream socket interface
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 8-12
-    :linenos:
-    :lineno-start: 8
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path:
+       bootstrap_extensions[name=envoy.bootstrap.reverse_tunnel.upstream_socket_interface]
 
 This extension enables the responder Envoy to accept and manage incoming reverse tunnel connections from initiator Envoys.
 
 Tenant isolation can be enabled at the bootstrap level by setting ``enable_tenant_isolation: true`` in the
 upstream socket interface configuration:
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy-tenant-isolation.yaml
-    :language: yaml
-    :lines: 7-13
-    :linenos:
-    :lineno-start: 7
-    :caption: :download:`responder-envoy-tenant-isolation.yaml </_configs/reverse_connection/responder-envoy-tenant-isolation.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy-tenant-isolation.yaml
+    :path: bootstrap_extensions
 
 When tenant isolation is enabled, Envoy scopes cached reverse tunnel sockets by tenant. The socket interface
 concatenates the tenant identifier with the node and cluster identifiers using the ``:`` delimiter (for example
@@ -241,12 +185,8 @@ reverse-tunnel-owned code. Configure the ``access_log`` field on
 ``envoy.bootstrap.reverse_tunnel.upstream_socket_interface`` to log tunnel setup, socket handoff,
 tunnel close, and post-handoff HTTP/2 keepalive timeout events:
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 7-24
-    :linenos:
-    :lineno-start: 7
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: bootstrap_extensions
 
 The lifecycle logger emits the following event names:
 
@@ -345,12 +285,8 @@ The ``envoy.filters.network.reverse_tunnel`` network filter implements the rever
 protocol. It validates incoming connection requests and accepts or rejects them based on the handshake
 parameters.
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 29-40
-    :linenos:
-    :lineno-start: 29
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: static_resources.listeners[name=rev_conn_api_listener]
 
 .. _config_reverse_connection_cluster:
 
@@ -382,24 +318,18 @@ automatically constructs tenant-scoped identifiers using the formatted tenant ID
 To observe post-handoff upstream connection events such as HTTP/2 keepalive timeout, add the reverse
 tunnel lifecycle upstream network filter to the reverse connection cluster:
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 104-110
-    :linenos:
-    :lineno-start: 104
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path:
+       static_resources.clusters[name=reverse_connection_cluster]
+       filters
 
 This filter copies the reverse-tunnel identifiers into the handed-off upstream connection's filter
 state and emits exactly one ``http2_keepalive_timeout`` access-log event when the upstream
 connection closes locally with ``http2_ping_timeout``. The subsequent ``tunnel_closed`` record
 reuses the same close reason.
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 103-128
-    :linenos:
-    :lineno-start: 103
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: static_resources.clusters
 
 The reverse connection cluster configuration includes several key fields:
 
@@ -463,12 +393,8 @@ An egress listener on the upstream Envoy accepts data requests and routes them t
 cluster. This listener typically includes header processing logic to extract or compute the ``host_id``
 that identifies the target downstream node for each request.
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 42-100
-    :linenos:
-    :lineno-start: 42
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: static_resources.listeners[name=egress_listener]
 
 The example above demonstrates using a :ref:`Lua filter <config_http_filters_lua>` to implement flexible
 header-based routing logic. This is one of several approaches for computing the ``host_id`` from request
@@ -596,12 +522,8 @@ Initiator access logging
 The initiator (downstream) Envoy can be configured to log reverse tunnel lifecycle events by adding
 an ``access_log`` field to the downstream socket interface bootstrap extension:
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 7-28
-    :linenos:
-    :lineno-start: 7
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: bootstrap_extensions
 
 Any :ref:`access log <arch_overview_access_logs>` type supported by Envoy (file, stdout, gRPC, etc.)
 can be used. The access log configuration follows the same format as access logs in other Envoy

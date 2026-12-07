@@ -50,22 +50,19 @@ Filter ordering
 ---------------
 
 Filter ordering in the :ref:`http_filters <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.http_filters>`
-field matters. If filters are configured in the following order (and assuming all three filters are
-decoder/encoder filters):
+field matters. If filters are configured in the following order, where ``A`` and ``B`` are
+decoder/encoder filters and ``C`` is the terminal router filter, which is a decoder filter only:
 
-.. code-block:: yaml
-
-  http_filters:
-    - A
-    - B
-    # The last configured filter has to be a terminal filter, as determined by the
-    # NamedHttpFilterConfigFactory::isTerminalFilterByProto(config, context) function. This is most likely the router
-    # filter.
-    - C
+.. yamlinclude:: _include/http-filters-ordering.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
 
 The connection manager will invoke decoder filters in the order: ``A``, ``B``, ``C``.
 On the other hand, the connection manager will invoke encoder filters in the **reverse**
-order: ``C``, ``B``, ``A``.
+order: ``B``, ``A`` (``C`` would come first if it were also an encoder filter).
 
 Conditional filter configuration
 --------------------------------
@@ -159,13 +156,15 @@ The key of the per filter config map should match the :ref:`filter config name
 
 For example, given following HTTP filter config:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: custom-filter-name-for-lua # Custom name be used as filter config name
-    typed_config: { ... }
-  - name: envoy.filters.http.buffer # Canonical name be used as filter config name
-    typed_config: { ... }
+.. yamlinclude:: _include/http-filters-names.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=custom-filter-name-for-lua].name
+       [name=envoy.filters.http.buffer].name
 
 The ``custom-filter-name-for-lua`` and ``envoy.filters.http.buffer`` will be used as the key to lookup
 related per filter config.
@@ -234,23 +233,26 @@ per filter config map in the route configuration. See the
 
 For example, given following HTTP filter config:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: buffer
-    typed_config: { ... }
-  - name: lua
-    typed_config: { ... }
+.. yamlinclude:: _include/http-filters-route-disable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=buffer]
+       [name=lua]
 
 Both the ``buffer`` and ``lua`` filters are enabled by default. If we want to disable the ``buffer`` filter
 for a specific route, we can set the per filter config map in the route configuration:
 
-.. code-block:: yaml
-
-  typed_per_filter_config:
-    buffer:
-      "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
-      disabled: true
+.. yamlinclude:: _include/http-filters-route-disable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].typed_per_filter_config
 
 In addition, we can set a filter to be disabled by default by setting the :ref:`disabled field
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpFilter.disabled>`
@@ -258,25 +260,26 @@ in the HttpFilter configuration and then enable it for specific routes if needed
 
 For example, given following HTTP filter config:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: buffer
-    typed_config: { ... }
-    disabled: true
-  - name: lua
-    typed_config: { ... }
-    disabled: true
+.. yamlinclude:: _include/http-filters-route-enable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=buffer].disabled
+       [name=lua].disabled
 
 Both the ``buffer`` and ``lua`` filters are disabled by default. If we want to enable one of them
 for a specific route, we can set per filter config map in the route configuration:
 
-.. code-block:: yaml
-
-  typed_per_filter_config:
-    lua:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute
-      name: my_lua_script
+.. yamlinclude:: _include/http-filters-route-enable.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].typed_per_filter_config
 
 
 Legitimate route-specific configuration for filter (like the above ``lua`` filter) is valid way to

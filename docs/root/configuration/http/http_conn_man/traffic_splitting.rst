@@ -35,26 +35,12 @@ example configuration, where two versions ``helloworld_v1`` and
 ``helloworld_v2`` of a service named ``helloworld`` are declared in the
 Envoy configuration file.
 
-.. code-block:: yaml
-
-  virtual_hosts:
-     - name: www2
-       domains:
-       - '*'
-       routes:
-         - match:
-             prefix: /
-             runtime_fraction:
-               default_value:
-                 numerator: 50
-                 denominator: HUNDRED
-               runtime_key: routing.traffic_shift.helloworld
-           route:
-             cluster: helloworld_v1
-         - match:
-             prefix: /
-           route:
-             cluster: helloworld_v2
+.. yamlinclude:: _include/traffic-splitting-shift.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts
 
 
 Envoy matches routes with a :ref:`first match <config_http_conn_man_route_table_route_matching>` policy.
@@ -99,24 +85,12 @@ configuration block in a route can be used to specify multiple upstream clusters
 along with weights that indicate the **percentage** of traffic to be sent
 to each upstream cluster.
 
-.. code-block:: yaml
-
-  virtual_hosts:
-     - name: www2
-       domains:
-       - '*'
-       routes:
-         - match: { prefix: / }
-           route:
-             weighted_clusters:
-               runtime_key_prefix: routing.traffic_split.helloworld
-               clusters:
-                 - name: helloworld_v1
-                   weight: 33
-                 - name: helloworld_v2
-                   weight: 33
-                 - name: helloworld_v3
-                   weight: 34
+.. yamlinclude:: _include/traffic-splitting-split.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts
 
 
 The sum of the weights needs to be greater than 0. In the V2 API, the
