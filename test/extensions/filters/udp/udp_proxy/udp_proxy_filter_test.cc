@@ -41,10 +41,12 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::AllOf;
 using testing::AtLeast;
 using testing::ByMove;
 using testing::DoAll;
 using testing::DoDefault;
+using testing::Field;
 using testing::InSequence;
 using testing::Return;
 using testing::ReturnNew;
@@ -3253,6 +3255,18 @@ TEST_F(TunnelingConnectionPoolImplTest, InvalidPool) {
 TEST_F(TunnelingConnectionPoolImplTest, OnNewStream) {
   setup();
   EXPECT_CALL(cluster_.conn_pool_, newStream(_, _, _));
+  createNewStream();
+}
+
+// An HTTP/3 upstream pool hits an ENVOY_BUG unless the stream is allowed to use HTTP/3.
+TEST_F(TunnelingConnectionPoolImplTest, NewStreamAllowsHttp3) {
+  setup();
+  EXPECT_CALL(
+      cluster_.conn_pool_,
+      newStream(_, _,
+                AllOf(Field(&Http::ConnectionPool::Instance::StreamOptions::can_use_http3_, true),
+                      Field(&Http::ConnectionPool::Instance::StreamOptions::can_send_early_data_,
+                            false))));
   createNewStream();
 }
 
