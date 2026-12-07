@@ -1833,6 +1833,7 @@ TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, PrefixGlobOverlapAndUnsu
   }
 
   // Unsubscribing ns1/* clears ns1/a (ambiguous under ns1) while preserving ns2/b under ns2/*.
+  EXPECT_CALL(*ttl_timer_, disableTimer()); // TTLs of the dropped resources are cleared.
   state_->updateSubscriptionInterest({}, {"ns1/*"});
   {
     auto req = state_->getNextRequestAckless();
@@ -1856,6 +1857,7 @@ TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest, PrefixGlobOverlapAndUnsu
     EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre(WildcardStr));
     EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns2/b", "v2")));
   }
+  EXPECT_CALL(*ttl_timer_, disableTimer());
   state_->updateSubscriptionInterest({}, {WildcardStr});
   state_->getNextRequestAckless();
   state_->markStreamFresh(true);
@@ -1950,6 +1952,7 @@ TEST_F(SubscriptionSelectorsDeltaSubscriptionStateTest,
   state_->getNextRequestAckless();
 
   // Removing "*" keeps only what ns1/* still covers.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
   state_->updateSubscriptionInterest({}, {WildcardStr});
   {
     auto req = state_->getNextRequestAckless();
