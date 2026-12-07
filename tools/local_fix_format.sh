@@ -80,7 +80,7 @@ format_some () {
               --clang_format_path "$CLANG_FORMAT_BIN" \
               --buildozer_path "$BUILDOZER_BIN" \
               --buildifier_path "$BUILDIFIER_BIN" fix "$arg"
-          # ./tools/spelling/check_spelling_pedantic.py fix "$arg"
+          ./tools/spelling/check_spelling_pedantic.py fix "$arg"
       done
     fi
 }
