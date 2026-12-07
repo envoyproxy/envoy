@@ -39,32 +39,30 @@ with a matching
 
 For example, the filter can copy a session header into the gRPC request:
 
-.. literalinclude:: /_configs/repo/ext-proc-session-affinity-header.yaml
-   :language: yaml
-   :start-after: session-affinity-header-filter-start
-   :end-before: session-affinity-header-filter-end
-   :caption: :download:`ext-proc-session-affinity-header.yaml </_configs/repo/ext-proc-session-affinity-header.yaml>`
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-header.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.ext_proc]
 
 The external processor cluster can then hash the copied header:
 
-.. literalinclude:: /_configs/repo/ext-proc-session-affinity-header.yaml
-   :language: yaml
-   :start-after: session-affinity-header-cluster-start
-   :end-before: session-affinity-header-cluster-end
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-header.yaml
+   :path: static_resources.clusters[name=ext_proc_cluster]
 
 Passive cookie affinity can be configured in the same way by copying the downstream ``cookie``
 header into the gRPC initial metadata and selecting the cookie by name in the cluster hash policy:
 
-.. literalinclude:: /_configs/repo/ext-proc-session-affinity-cookie.yaml
-   :language: yaml
-   :start-after: session-affinity-cookie-filter-start
-   :end-before: session-affinity-cookie-filter-end
-   :caption: :download:`ext-proc-session-affinity-cookie.yaml </_configs/repo/ext-proc-session-affinity-cookie.yaml>`
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-cookie.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.ext_proc]
 
-.. literalinclude:: /_configs/repo/ext-proc-session-affinity-cookie.yaml
-   :language: yaml
-   :start-after: session-affinity-cookie-cluster-start
-   :end-before: session-affinity-cookie-cluster-end
+.. yamlinclude:: /_configs/repo/ext-proc-session-affinity-cookie.yaml
+   :path: static_resources.clusters[name=ext_proc_cluster]
 
 The cluster must use a hash-based load balancer such as ``RING_HASH`` or ``MAGLEV``. Cookie
 affinity must be passive: generated cookies cannot be propagated from the external processor

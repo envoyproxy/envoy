@@ -88,48 +88,48 @@ Basic Static Metadata
 
 A simple configuration that adds static metadata to the ``envoy.lb`` namespace:
 
-.. literalinclude:: _include/set-metadata-basic-static.yaml
-    :language: yaml
-    :lines: 29-39
-    :lineno-start: 29
-    :linenos:
-    :caption: :download:`set-metadata-basic-static.yaml <_include/set-metadata-basic-static.yaml>`
+.. yamlinclude:: _include/set-metadata-basic-static.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.set_metadata]
 
 Multiple Metadata Entries
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Configuration with multiple metadata entries targeting different namespaces:
 
-.. literalinclude:: _include/set-metadata-multiple-entries.yaml
-    :language: yaml
-    :lines: 29-44
-    :lineno-start: 29
-    :linenos:
-    :caption: :download:`set-metadata-multiple-entries.yaml <_include/set-metadata-multiple-entries.yaml>`
+.. yamlinclude:: _include/set-metadata-multiple-entries.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.set_metadata]
 
 Typed Metadata Configuration
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Configuration using typed metadata with ``google.protobuf.Any``:
 
-.. literalinclude:: _include/set-metadata-typed-configuration.yaml
-    :language: yaml
-    :lines: 29-39
-    :lineno-start: 29
-    :linenos:
-    :caption: :download:`set-metadata-typed-configuration.yaml <_include/set-metadata-typed-configuration.yaml>`
+.. yamlinclude:: _include/set-metadata-typed-configuration.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.set_metadata]
 
 Overwrite Control
 ^^^^^^^^^^^^^^^^^
 
 Configuration demonstrating overwrite control behavior:
 
-.. literalinclude:: _include/set-metadata-overwrite-control.yaml
-    :language: yaml
-    :lines: 29-49
-    :lineno-start: 29
-    :linenos:
-    :caption: :download:`set-metadata-overwrite-control.yaml <_include/set-metadata-overwrite-control.yaml>`
+.. yamlinclude:: _include/set-metadata-overwrite-control.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.set_metadata]
 
 .. note::
 

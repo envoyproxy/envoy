@@ -67,12 +67,13 @@ configuration enables a rate limit quota filter with 3 buckets. Note that bucket
 
 3.  Bucket id ``name: default-rate-limit-quota`` for all other requests. Until RLQS assigns a quota, 1K RPS quota is applied.
 
-.. literalinclude:: _include/rate-limit-quota-filter-configuration.yaml
-   :language: yaml
-   :lines: 28-96
-   :linenos:
-   :lineno-start: 28
-   :caption: :download:`rate-limit-quota-filter-configuration.yaml <_include/rate-limit-quota-filter-configuration.yaml>`
+.. yamlinclude:: _include/rate-limit-quota-filter-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=http]
+      typed_config.http_filters[name=envoy.filters.http.rate_limit_quota]
+      typed_config
 
 Rate Limit Quota Override
 -------------------------

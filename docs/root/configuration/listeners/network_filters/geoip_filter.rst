@@ -39,10 +39,11 @@ Example
 
 A sample filter configuration:
 
-.. literalinclude:: _include/geoip-network-filter.yaml
-    :language: yaml
-    :linenos:
-    :caption: geoip-network-filter.yaml
+.. yamlinclude:: _include/geoip-network-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.geoip]
 
 Dynamic Client IP Override
 --------------------------

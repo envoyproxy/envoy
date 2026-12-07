@@ -166,6 +166,13 @@ envoy.extensions.network.socket_interface.sockmap:
   status: wip
   type_urls:
   - envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
+envoy.extensions.network.socket_interface.dynamic_modules:
+  categories:
+  - envoy.bootstrap
+  security_posture: requires_trusted_downstream_and_upstream
+  status: alpha
+  type_urls:
+  - envoy.extensions.network.socket_interface.dynamic_modules.v3.DynamicModuleSocketInterface
 envoy.clusters.aggregate:
   categories:
   - envoy.clusters
@@ -729,6 +736,13 @@ envoy.filters.http.on_demand:
   type_urls:
   - envoy.extensions.filters.http.on_demand.v3.OnDemand
   - envoy.extensions.filters.http.on_demand.v3.PerRouteConfig
+envoy.filters.http.orca_reporter:
+  categories:
+  - envoy.filters.http
+  security_posture: robust_to_untrusted_downstream
+  status: wip
+  type_urls:
+  - envoy.extensions.filters.http.orca_reporter.v3.OrcaReporter
 envoy.filters.http.original_src:
   categories:
   - envoy.filters.http
@@ -1528,6 +1542,20 @@ envoy.regex_engines.google_re2:
   status: stable
   type_urls:
   - envoy.extensions.regex_engines.v3.GoogleRE2
+envoy.reverse_tunnel.initiator_handshake.http1:
+  categories:
+  - envoy.reverse_tunnel.initiator_handshake
+  security_posture: unknown
+  status: wip
+  type_urls:
+  - envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface.HttpHandshakeConfig
+envoy.reverse_tunnel.responder_handshake.http1:
+  categories:
+  - envoy.reverse_tunnel.responder_handshake
+  security_posture: unknown
+  status: alpha
+  type_urls:
+  - envoy.extensions.filters.network.reverse_tunnel.v3.HttpHandshakeConfig
 envoy.request_id.uuid:
   categories:
   - envoy.request_id

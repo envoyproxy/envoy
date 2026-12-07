@@ -346,6 +346,92 @@ TEST_F(ClusterManagerImplTest, AdsClusterStartsMuxOnlyOnce) {
   EXPECT_EQ(0, factory_.stats_.counter("cluster_manager.cluster_modified").value());
 }
 
+// A CDS update that adds one transport socket match keeps the factories of unchanged matches.
+TEST_F(ClusterManagerImplTest, ClusterUpdateReusesUnchangedTransportSocketFactories) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  create(defaultConfig());
+
+  const std::string cluster_yaml = R"EOF(
+    name: cluster_1
+    connect_timeout: 0.250s
+    type: static
+    lb_policy: round_robin
+    transport_socket_matches:
+{}
+    load_assignment:
+      cluster_name: cluster_1
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  const std::string match_yaml = R"EOF(
+    - name: "{0}"
+      match:
+        pod: "{0}"
+      transport_socket:
+        name: envoy.transport_sockets.raw_buffer
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+)EOF";
+  auto resolve = [this](const std::string& pod) {
+    envoy::config::core::v3::Metadata metadata;
+    TestUtility::loadFromYaml(
+        fmt::format("filter_metadata: {{ envoy.transport_socket_match: {{ pod: \"{}\" }} }}", pod),
+        metadata);
+    return &cluster_manager_->clusters()
+                .active_clusters_.find("cluster_1")
+                ->second.get()
+                .info()
+                ->transportSocketMatcher()
+                .resolve(&metadata, nullptr)
+                .factory_;
+  };
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      parseClusterFromV3Yaml(
+          fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a"))),
+      "v1"));
+  const auto* factory_a = resolve("a");
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      parseClusterFromV3Yaml(
+          fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                      fmt::format(fmt::runtime(match_yaml), "b"))),
+      "v2"));
+  EXPECT_EQ(1, factory_.stats_.counter("cluster_manager.cluster_modified").value());
+  EXPECT_EQ(factory_a, resolve("a"));
+  EXPECT_NE(factory_a, resolve("b"));
+
+  // An endpoint change keeps the match factories.
+  envoy::config::cluster::v3::Cluster v3 = parseClusterFromV3Yaml(
+      fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                  fmt::format(fmt::runtime(match_yaml), "b")));
+  v3.mutable_load_assignment()
+      ->mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_port_value(11002);
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v3, "v3"));
+  EXPECT_EQ(factory_a, resolve("a"));
+
+  // Any other change rebuilds them. The previous version is kept alive so its factory's address
+  // cannot be reused.
+  ClusterInfoConstSharedPtr v3_info =
+      cluster_manager_->clusters().active_clusters_.find("cluster_1")->second.get().info();
+  envoy::config::cluster::v3::Cluster v4 = v3;
+  v4.set_alt_stat_name("renamed");
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v4, "v4"));
+  EXPECT_NE(factory_a, resolve("a"));
+}
+
 TEST_F(ClusterManagerImplTest, NoSdsConfig) {
   const std::string yaml = R"EOF(
 static_resources:

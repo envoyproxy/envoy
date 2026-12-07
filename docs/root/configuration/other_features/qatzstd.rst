@@ -13,8 +13,12 @@ Example configuration
 
 An example for Qatzstd compressor configuration is:
 
-.. literalinclude:: _include/qatzstd.yaml
-    :language: yaml
+.. yamlinclude:: _include/qatzstd.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.compressor]
 
 
 How it works

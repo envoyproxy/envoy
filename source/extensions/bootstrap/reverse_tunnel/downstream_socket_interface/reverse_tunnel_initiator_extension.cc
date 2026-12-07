@@ -15,6 +15,7 @@
 #include "source/common/access_log/access_log_impl.h"
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/logger.h"
+#include "source/common/config/utility.h"
 #include "source/common/formatter/substitution_format_string.h"
 #include "source/common/formatter/substitution_formatter.h"
 #include "source/common/http/headers.h"
@@ -73,21 +74,32 @@ ReverseTunnelInitiatorExtension::ReverseTunnelInitiatorExtension(
       PROTOBUF_GET_MS_OR_DEFAULT(config, max_reconnect_backoff, kDefaultMaxReconnectBackoffMs);
   maintain_interval_ms_ = PROTOBUF_GET_MS_OR_DEFAULT(
       config, maintain_interval, ReverseConnectionUtility::kDefaultMaintainIntervalMs);
-  // Deadline for receiving the handshake response. Defaults to 15s.
-  handshake_timeout_ms_ =
-      PROTOBUF_GET_MS_OR_DEFAULT(config.http_handshake(), handshake_timeout, 15000);
-  Http1InitiatorFraming framing;
-  if (config.has_http_handshake() && !config.http_handshake().request_path().empty()) {
-    framing.request_path = config.http_handshake().request_path();
-  }
-  if (config.has_http_handshake()) {
-    additional_headers_ = {config.http_handshake().additional_headers().begin(),
-                           config.http_handshake().additional_headers().end()};
-    framing.additional_headers = additional_headers_;
-    framing.use_http_upgrade = config.http_handshake().use_http_upgrade();
-    // The formatters that evaluate these headers are built in onServerInitialized(), once the
-    // worker threads are registered with the ThreadLocal system that provider-backed formatters
-    // depend on.
+  if (config.has_custom_handshake()) {
+    // A custom handshake owns its framing; the response deadline comes from its configurator.
+    handshake_configurator_ = returnOrThrow(createCustomHandshakeConfigurator(config));
+    handshake_timeout_ms_ = handshake_configurator_->handshakeTimeout().count();
+  } else {
+    // Deadline for receiving the handshake response. Defaults to 15s.
+    handshake_timeout_ms_ =
+        PROTOBUF_GET_MS_OR_DEFAULT(config.http_handshake(), handshake_timeout, 15000);
+    Http1InitiatorFraming framing;
+    if (config.has_http_handshake() && !config.http_handshake().request_path().empty()) {
+      framing.request_path = config.http_handshake().request_path();
+    }
+    if (config.has_http_handshake()) {
+      additional_headers_ = {config.http_handshake().additional_headers().begin(),
+                             config.http_handshake().additional_headers().end()};
+      framing.additional_headers = additional_headers_;
+      framing.use_http_upgrade = config.http_handshake().use_http_upgrade();
+      // The formatters that evaluate these headers are built in onServerInitialized(), once the
+      // worker threads are registered with the ThreadLocal system that provider-backed formatters
+      // depend on.
+    }
+    // HTTP/1 is the built-in handshake; it is selected here, before any socket can be created,
+    // and carried on the socket config so every dial negotiates the same protocol.
+    framing.formatted_headers = handshake_headers_;
+    handshake_configurator_ = std::make_shared<Http1HandshakeConfigurator>(
+        std::move(framing), std::chrono::milliseconds(handshake_timeout_ms_));
   }
   // Instantiate access loggers from config.
   Server::GenericFactoryContextImpl generic_context(context, context.scope(),
@@ -100,11 +112,36 @@ ReverseTunnelInitiatorExtension::ReverseTunnelInitiatorExtension(
             "ReverseTunnelInitiatorExtension: creating downstream reverse connection "
             "socket interface with stat_prefix: {}, access_logs: {}",
             stat_prefix_, access_logs_.size());
+}
 
-  // HTTP/1 is the only built-in handshake; it is selected here, before any socket can be created,
-  // and carried on the socket config so every dial negotiates the same protocol.
-  framing.formatted_headers = handshake_headers_;
-  handshake_configurator_ = std::make_shared<Http1HandshakeConfigurator>(std::move(framing));
+absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
+ReverseTunnelInitiatorExtension::createCustomHandshakeConfigurator(
+    const envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+        DownstreamReverseConnectionSocketInterface& config) {
+  if (config.has_http_handshake()) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: custom_handshake cannot be set together with http_handshake");
+  }
+  auto& factory = Config::Utility::getAndCheckFactory<InitiatorHandshakeConfiguratorFactory>(
+      config.custom_handshake());
+  auto typed_config = Config::Utility::translateAnyToFactoryConfig(
+      config.custom_handshake().typed_config(), context_.messageValidationVisitor(), factory);
+  auto configurator = factory.createConfigurator(*typed_config, context_);
+  if (!configurator.ok()) {
+    return configurator.status();
+  }
+  if (configurator.value() == nullptr) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: the custom initiator handshake returned no configurator");
+  }
+  // Same range as http_handshake.handshake_timeout.
+  const std::chrono::milliseconds timeout = configurator.value()->handshakeTimeout();
+  if (timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::seconds(300)) {
+    return absl::InvalidArgumentError(fmt::format(
+        "reverse_tunnel: the custom initiator handshake timeout must be in (0s, 300s], got {}ms",
+        timeout.count()));
+  }
+  return configurator;
 }
 
 void ReverseTunnelInitiatorExtension::emitAccessLog(
@@ -546,6 +583,12 @@ void ReverseTunnelInitiatorExtension::activeTunnels(
 
         auto index = local->index();
         if (!index.has_value()) {
+          return;
+        }
+        if (index.value() >= active_tunnels.size()) {
+          IS_ENVOY_BUG(fmt::format("reverse_tunnel: worker index {} out of range for "
+                                   "active_tunnels size {}",
+                                   index.value(), active_tunnels.size()));
           return;
         }
         local->activeTunnels(active_tunnels[index.value()]);

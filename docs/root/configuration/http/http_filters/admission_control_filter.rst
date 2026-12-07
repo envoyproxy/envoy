@@ -80,12 +80,13 @@ Example Configuration
 An example filter configuration can be found below. Not all fields are required and many of the
 fields can be overridden via runtime settings.
 
-.. literalinclude:: _include/admission-control-filter.yaml
-    :language: yaml
-    :lines: 11-58
-    :emphasize-lines: 5-36
-    :linenos:
-    :caption: :download:`admission-control-filter.yaml <_include/admission-control-filter.yaml>`
+.. yamlinclude:: _include/admission-control-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize: http_filters[name=envoy.filters.http.admission_control]
 
 The above configuration can be understood as follows:
 

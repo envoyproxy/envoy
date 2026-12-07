@@ -4,6 +4,8 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
+    "envoy_extension_cc_benchmark_binary",
     "envoy_extension_cc_test",
 )
 
@@ -42,6 +44,37 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/clusters/reverse_connection/v3:pkg_cc_proto",
     ],
+)
+
+envoy_extension_cc_benchmark_binary(
+    name = "reverse_connection_cluster_speed_test",
+    srcs = ["reverse_connection_cluster_speed_test.cc"],
+    extension_names = ["envoy.clusters.reverse_connection"],
+    rbe_pool = {"build": "linux_x64_small"},
+    tags = ["skip_on_windows"],
+    deps = [
+        "//source/common/formatter:formatter_extension_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface:reverse_tunnel_acceptor_lib",
+        "//source/extensions/clusters/reverse_connection:reverse_connection_lib",
+        "//source/extensions/load_balancing_policies/cluster_provided:config",
+        "//test/common/upstream:utility_lib",
+        "//test/mocks/network:network_mocks",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/mocks/thread_local:thread_local_mocks",
+        "//test/test_common:utility_lib",
+        "@benchmark",
+        "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/clusters/reverse_connection/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_benchmark_test(
+    name = "reverse_connection_cluster_speed_test_benchmark_test",
+    benchmark_binary = "reverse_connection_cluster_speed_test",
+    extension_names = ["envoy.clusters.reverse_connection"],
+    tags = ["skip_on_windows"],
 )
 
 envoy_extension_cc_test(

@@ -57,26 +57,27 @@ Configuration
 
 A prebuilt Golang HTTP filter  ``my_plugin.so`` might be configured as follows:
 
-.. literalinclude:: /_configs/go/golang.yaml
-   :language: yaml
-   :linenos:
-   :lines: 16-23
-   :lineno-start: 16
-   :emphasize-lines: 2-7
-   :caption: :download:`golang.yaml </_configs/go/golang.yaml>`
+.. yamlinclude:: /_configs/go/golang.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[0]
 
 An :ref:`HttpConnectionManager
 <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager>` can
 have multiple Go plugins in its :ref:`http_filters
 <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.http_filters>`:
 
-.. literalinclude:: /_configs/go/golang.yaml
-   :language: yaml
-   :linenos:
-   :lines: 16-33
-   :lineno-start: 16
-   :emphasize-lines: 2-7, 9-14
-   :caption: :download:`golang.yaml </_configs/go/golang.yaml>`
+.. yamlinclude:: /_configs/go/golang.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters
+   :emphasize:
+      [0]
+      [2]
 
 This can be useful if, for example, you have one plugin that provides authentication, and another
 that provides connection limiting.
@@ -88,13 +89,13 @@ Envoy's Go plugins can specify and use their own configuration.
 
 Below is a very simple example of how such a plugin might be configured in Envoy:
 
-.. literalinclude:: /_configs/go/golang-with-config.yaml
-   :language: yaml
-   :linenos:
-   :lines: 17-27
-   :lineno-start: 17
-   :emphasize-lines: 7-10
-   :caption: :download:`golang-with-config.yaml </_configs/go/golang-with-config.yaml>`
+.. yamlinclude:: /_configs/go/golang-with-config.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.golang]
+      typed_config.plugin_config
 
 See the :repo:`StreamFilter API <contrib/golang/common/go/api/filter.go>`
 for more information about how the plugin's configuration data can be accessed.
@@ -105,13 +106,15 @@ Per-route plugin configuration
 Go plugins can be configured on a
 :ref:`per-route <envoy_v3_api_field_config.route.v3.Route.typed_per_filter_config>` basis, as in the example below:
 
-.. literalinclude:: /_configs/go/golang-with-per-route-config.yaml
-   :language: yaml
-   :linenos:
-   :lines: 16-44
-   :lineno-start: 16
-   :emphasize-lines: 2-7, 21-29
-   :caption: :download:`golang-with-per-route-config.yaml </_configs/go/golang-with-per-route-config.yaml>`
+.. yamlinclude:: /_configs/go/golang-with-per-route-config.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config
+   :emphasize:
+      http_filters[name=envoy.filters.http.golang]
+      route_config.typed_per_filter_config
 
 Per-virtualhost plugin configuration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -119,12 +122,17 @@ Per-virtualhost plugin configuration
 Go plugins can also be configured on a
 :ref:`per-virtualhost <envoy_v3_api_field_config.route.v3.VirtualHost.typed_per_filter_config>`  basis:
 
-.. literalinclude:: /_configs/go/golang-with-per-virtualhost-config.yaml
-   :language: yaml
-   :linenos:
-   :lines: 16-44
-   :emphasize-lines: 2-7, 21-29
-   :caption: :download:`golang-with-per-virtualhost-config.yaml </_configs/go/golang-with-per-virtualhost-config.yaml>`
+.. yamlinclude:: /_configs/go/golang-with-per-virtualhost-config.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config
+   :emphasize:
+      http_filters[name=envoy.filters.http.golang]
+      route_config.virtual_hosts[name=service_0]
+         routes[0]
+         typed_per_filter_config
 
 Complete example
 ----------------

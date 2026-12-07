@@ -21,12 +21,8 @@ gRPC streaming endpoints
 See :repo:`cds.proto <api/envoy/service/cluster/v3/cds.proto>` for the service definition. This is used by Envoy
 as a client when
 
-.. literalinclude:: _include/xds_api/dynamic-resources.yaml
-   :language: yaml
-   :lines: 12-19
-   :linenos:
-   :lineno-start: 12
-   :caption: :download:`xds-api-cds-demo.yaml <_include/xds_api/dynamic-resources.yaml>`
+.. yamlinclude:: _include/xds_api/dynamic-resources.yaml
+   :path: dynamic_resources.cds_config
 
 is set in the :ref:`dynamic_resources
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.dynamic_resources>` of the :ref:`Bootstrap
@@ -57,12 +53,8 @@ See :repo:`lds.proto
 <api/envoy/service/listener/v3/lds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. literalinclude:: _include/xds_api/dynamic-resources.yaml
-   :language: yaml
-   :lines: 20-27
-   :linenos:
-   :lineno-start: 20
-   :caption: :download:`xds-api-lds-demo.yaml <_include/xds_api/dynamic-resources.yaml>`
+.. yamlinclude:: _include/xds_api/dynamic-resources.yaml
+   :path: dynamic_resources.lds_config
 
 is set in the :ref:`dynamic_resources
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.dynamic_resources>` of the :ref:`Bootstrap
@@ -117,12 +109,13 @@ See :repo:`sds.proto
 <api/envoy/service/secret/v3/sds.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. literalinclude:: _include/xds_api/oauth-sds-example.yaml
-   :language: yaml
-   :lines: 48-57
-   :linenos:
-   :lineno-start: 48
-   :caption: :download:`oauth-sds-example.yaml <_include/xds_api/oauth-sds-example.yaml>`
+.. yamlinclude:: _include/xds_api/oauth-sds-example.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.oauth2]
+      typed_config.config.credentials.token_secret
 
 is set inside a :ref:`SdsSecretConfig <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.SdsSecretConfig>` message. This message
 is used in various places such as the :ref:`CommonTlsContext <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CommonTlsContext>`.
@@ -262,12 +255,8 @@ See :repo:`discovery.proto
 <api/envoy/service/discovery/v3/discovery.proto>`
 for the service definition. This is used by Envoy as a client when
 
-.. literalinclude:: _include/xds_api/dynamic-resources.yaml
-   :language: yaml
-   :lines: 6-11
-   :linenos:
-   :lineno-start: 6
-   :caption: :download:`xds-api-ads-demo.yaml <_include/xds_api/dynamic-resources.yaml>`
+.. yamlinclude:: _include/xds_api/dynamic-resources.yaml
+   :path: dynamic_resources.ads_config
 
 is set in the :ref:`dynamic_resources
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.dynamic_resources>` of the :ref:`Bootstrap

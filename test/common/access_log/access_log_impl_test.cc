@@ -137,9 +137,9 @@ typed_config:
   response_trailers_.addCopy("trailer-x", "trailer2");
 
   log->log(formatter_context_, stream_info_);
-  EXPECT_EQ("[1999-01-01T00:00:00.000Z] \"GET cookie1set-cookiecookie2 HTTP/1.1\" 0 "
-            "respCookie1cookierespCookie2 application/json trailer1trailer-xtrailer2\n",
-            output_);
+  EXPECT_EQ("[1999-01-01T00:00:00.000Z] \"GET cookie1,cookie2 HTTP/1.1\" 0 "
+            "respCookie1,respCookie2 application/json trailer1,trailer2\n",
+            output_.value());
 }
 
 TEST_F(AccessLogImplTest, DownstreamDisconnect) {

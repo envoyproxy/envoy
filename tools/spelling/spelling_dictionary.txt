@@ -1787,6 +1787,12 @@ cgroupv1
 cgroupv2
 cgroupsv1
 cgroupsv2
+cgroups
+cgroupfs
+kubelet
+kubepods
+systemd
+burstable
 usage_usec
 usec
 nsec
@@ -1806,6 +1812,8 @@ ztunnel
 UID
 UIDs
 configurability
+configurator
+configurators
 WDS
 OIDC
 Bredband
@@ -1865,3 +1873,4 @@ vendored
 reparent
 reparents
 reparenting
+EMFILE
