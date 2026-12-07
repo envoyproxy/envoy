@@ -3770,6 +3770,115 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   drain_cb();
 }
 
+// Regression test for shutdownThreading() racing with a worker releasing the final
+// ParentHistogramImpl reference while alloc_.shutdownThreading() is draining stats.
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
+  class HookedCounter : public Counter {
+  public:
+    HookedCounter(Counter* inner, std::function<void()> on_destroy)
+        : inner_(inner), on_destroy_(std::move(on_destroy)) {}
+    ~HookedCounter() override {
+      if (on_destroy_) {
+        on_destroy_();
+      }
+    }
+    std::string name() const override { return inner_->name(); }
+    StatName statName() const override { return inner_->statName(); }
+    TagVector tags() const override { return inner_->tags(); }
+    std::string tagExtractedName() const override { return inner_->tagExtractedName(); }
+    StatName tagExtractedStatName() const override { return inner_->tagExtractedStatName(); }
+    void iterateTagStatNames(const TagStatNameIterFn& fn) const override {
+      inner_->iterateTagStatNames(fn);
+    }
+    bool used() const override { return inner_->used(); }
+    void markUnused() override { inner_->markUnused(); }
+    bool hidden() const override { return inner_->hidden(); }
+    bool noTagExtraction() const override { return inner_->noTagExtraction(); }
+    void markAsNoTagExtraction() override { inner_->markAsNoTagExtraction(); }
+    SymbolTable& symbolTable() override { return inner_->symbolTable(); }
+    const SymbolTable& constSymbolTable() const override { return inner_->constSymbolTable(); }
+    void incRefCount() override { inner_->incRefCount(); }
+    bool decRefCount() override { return inner_->decRefCount(); }
+    uint32_t use_count() const override { return inner_->use_count(); }
+    void add(uint64_t amount) override { inner_->add(amount); }
+    void inc() override { inner_->inc(); }
+    uint64_t latch() override { return inner_->latch(); }
+    void reset() override { inner_->reset(); }
+    uint64_t value() const override { return inner_->value(); }
+
+  private:
+    std::unique_ptr<Counter> inner_;
+    std::function<void()> on_destroy_;
+  };
+
+  class HookedAllocator : public Allocator {
+  public:
+    HookedAllocator(SymbolTable& symbol_table, std::function<void()>& on_destroy)
+        : Allocator(symbol_table), on_destroy_(on_destroy) {}
+
+  protected:
+    Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
+                                 StatNameTagSpan stat_name_tags) override {
+      return new HookedCounter(
+          Allocator::makeCounterInternal(name, tag_extracted_name, stat_name_tags), [this]() {
+            if (on_destroy_) {
+              on_destroy_();
+            }
+          });
+    }
+
+  private:
+    std::function<void()>& on_destroy_;
+  };
+
+  std::function<void()> on_counter_destroy;
+  HookedAllocator hooked_alloc(symbol_table_, on_counter_destroy);
+  NiceMock<Event::MockDispatcher> dispatcher;
+  NiceMock<ThreadLocal::MockInstance> local_tls;
+  ThreadLocalStoreImpl local_store(hooked_alloc);
+  std::deque<Event::PostCb> posted_callbacks;
+  ON_CALL(dispatcher, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+  local_store.initializeThreading(dispatcher, local_tls);
+
+  // Create a counter and histogram in a temporary scope, keep a sole reference
+  // to the histogram, and release the scope so the counter is queued for deferred
+  // deletion while the histogram remains registered in histogram_set_.
+  ParentHistogramSharedPtr sole_histogram;
+  {
+    ScopeSharedPtr temp_scope = local_store.createScope("race.");
+    temp_scope->counterFromString("c");
+    temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    ASSERT_EQ(1, local_store.histograms().size());
+    sole_histogram = local_store.histograms()[0];
+  }
+  // Run scope cache cleanup so only sole_histogram keeps the histogram alive and
+  // the counter enters hooked_alloc's stats_to_delete_ queue.
+  ASSERT_EQ(1, posted_callbacks.size());
+  auto clear_scopes_cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+  clear_scopes_cb();
+
+  // During hooked_alloc.shutdownThreading(), when the queued counter is deleted,
+  // release sole_histogram on a worker thread (simulating a worker still running
+  // during InstanceBase::terminate()).
+  bool worker_released = false;
+  on_counter_destroy = [&]() {
+    if (sole_histogram != nullptr) {
+      Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+      Thread::ThreadPtr worker = thread_factory.createThread([&]() { sole_histogram.reset(); });
+      worker->join();
+      worker_released = true;
+    }
+  };
+
+  local_tls.shutdownGlobalThreading();
+  local_store.shutdownThreading();
+  local_tls.shutdownThread();
+  EXPECT_TRUE(worker_released);
+}
+
 TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
   ScopeSharedPtr temp_scope = store_->createScope("deferred_mt.");
   runOnMainBlocking([&]() {

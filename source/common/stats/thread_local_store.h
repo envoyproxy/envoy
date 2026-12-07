@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
 #include <string>
@@ -239,7 +240,10 @@ public:
   const StatNameSet& wellKnownTags() const { return *well_known_tags_; }
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
-  bool shuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
+  bool deferredDeleteActive() const {
+    return threading_ever_initialized_.load(std::memory_order_acquire) &&
+           !shutting_down_.load(std::memory_order_acquire);
+  }
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
@@ -666,7 +670,7 @@ private:
       std::make_shared<std::atomic<bool>>(false)};
   std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
   // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
-  std::vector<ParentHistogramImpl*> main_thread_histograms_to_delete_;
+  std::deque<ParentHistogramImpl*> main_thread_histograms_to_delete_;
   Event::SchedulableCallbackPtr next_hist_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because the

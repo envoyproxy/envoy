@@ -291,9 +291,27 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 }
 
 void ThreadLocalStoreImpl::shutdownThreading() {
-  // This will block both future cache fills as well as cache flushes.
-  shutting_down_ = true;
   ASSERT(!tls_.has_value() || tls_->isShutdown());
+
+  std::vector<ParentHistogramImpl*> histograms_to_delete;
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
+    // so a worker releasing the final reference to a ParentHistogramImpl cannot
+    // observe shutting_down_ == true, skip erasing from histogram_set_, and free
+    // the histogram before the loop below marks it as shutting down.
+    shutting_down_ = true;
+    for (ParentHistogramImpl* histogram : histogram_set_) {
+      histogram->setShuttingDown(true);
+    }
+    histogram_set_.clear();
+    sinked_histograms_.clear();
+    histograms_to_cleanup_.clear();
+    hist_drain_alive_->store(false, std::memory_order_release);
+    hist_drain_posted_ = false;
+    histograms_to_delete.swap(histograms_to_delete_);
+  }
+
   alloc_.shutdownThreading();
 
   // We can't call runOnAllThreads here as global threading has already been shutdown. It is okay
@@ -305,24 +323,11 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     central_cache_entries_to_cleanup_.clear();
   }
 
-  std::vector<ParentHistogramImpl*> histograms_to_delete;
-  {
-    Thread::LockGuard lock(hist_mutex_);
-    for (ParentHistogramImpl* histogram : histogram_set_) {
-      histogram->setShuttingDown(true);
-    }
-    histogram_set_.clear();
-    sinked_histograms_.clear();
-    histograms_to_cleanup_.clear();
-    hist_drain_alive_->store(false, std::memory_order_release);
-    hist_drain_posted_ = false;
-    histograms_to_delete.swap(histograms_to_delete_);
-  }
   next_hist_drain_cb_.reset();
   for (ParentHistogramImpl* histogram : histograms_to_delete) {
     delete histogram;
   }
-  std::vector<ParentHistogramImpl*> remaining_histograms;
+  std::deque<ParentHistogramImpl*> remaining_histograms;
   remaining_histograms.swap(main_thread_histograms_to_delete_);
   for (ParentHistogramImpl* histogram : remaining_histograms) {
     delete histogram;
@@ -1141,7 +1146,7 @@ ParentHistogramImpl::ParentHistogramImpl(StatName name, Histogram::Unit unit,
       cumulative_statistics_(cumulative_histogram_, unit, supported_buckets), id_(id) {}
 
 ParentHistogramImpl::~ParentHistogramImpl() {
-  if (!shutting_down_ && !thread_local_store_.shuttingDown()) {
+  if (!shutting_down_ && thread_local_store_.deferredDeleteActive()) {
     ASSERT_IS_MAIN_OR_TEST_THREAD();
   }
   ASSERT(ref_count_ == 0);
@@ -1242,24 +1247,14 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
     });
   }
   if (!batch.empty()) {
-    if (main_thread_histograms_to_delete_.empty()) {
-      main_thread_histograms_to_delete_.swap(batch);
-    } else {
-      main_thread_histograms_to_delete_.insert(main_thread_histograms_to_delete_.end(),
-                                               batch.begin(), batch.end());
-    }
+    main_thread_histograms_to_delete_.insert(main_thread_histograms_to_delete_.end(), batch.begin(),
+                                             batch.end());
   }
-  std::vector<ParentHistogramImpl*> to_delete;
-  if (main_thread_histograms_to_delete_.size() <= Allocator::MaxDeletesPerChunk) {
-    to_delete.swap(main_thread_histograms_to_delete_);
-  } else {
-    const size_t new_size =
-        main_thread_histograms_to_delete_.size() - Allocator::MaxDeletesPerChunk;
-    to_delete.assign(main_thread_histograms_to_delete_.begin() + new_size,
-                     main_thread_histograms_to_delete_.end());
-    main_thread_histograms_to_delete_.resize(new_size);
-  }
-  for (ParentHistogramImpl* histogram : to_delete) {
+  const size_t num_to_delete =
+      std::min(main_thread_histograms_to_delete_.size(), Allocator::MaxDeletesPerChunk);
+  for (size_t i = 0; i < num_to_delete; ++i) {
+    ParentHistogramImpl* histogram = main_thread_histograms_to_delete_.front();
+    main_thread_histograms_to_delete_.pop_front();
     delete histogram;
   }
   OptRef<Event::Dispatcher> next_iteration_dispatcher;

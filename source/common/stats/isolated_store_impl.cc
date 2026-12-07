@@ -78,7 +78,7 @@ ConstScopeSharedPtr IsolatedStoreImpl::constRootScope() const {
   return const_cast<IsolatedStoreImpl*>(this)->rootScope();
 }
 
-IsolatedStoreImpl::~IsolatedStoreImpl() { alloc_.setShuttingDown(); }
+IsolatedStoreImpl::~IsolatedStoreImpl() = default;
 
 ScopeSharedPtr IsolatedScopeImpl::createScopeWithTaggedName(
     absl::string_view base_name, TagStringViewSpan name_tags, absl::string_view tagged_name,

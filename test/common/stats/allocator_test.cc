@@ -6,7 +6,6 @@
 
 #include "envoy/stats/sink.h"
 
-#include "source/common/common/thread.h"
 #include "source/common/stats/allocator.h"
 
 #include "test/common/stats/stat_test_utility.h"
@@ -149,12 +148,6 @@ TEST_F(AllocatorTest, RefCountDecAllocRaceOrganic) {
   absl::Notification go;
   for (uint32_t i = 0; i < num_threads; ++i) {
     threads.push_back(thread_factory.createThread([&]() {
-      // This test exercises bare Allocator ref-count races without threading
-      // initialized (no main-thread deferred deletion). Register each worker as
-      // a main thread to bypass the main-thread-only destruction assertion.
-      // See https://github.com/envoyproxy/envoy/pull/43958 and
-      // https://github.com/envoyproxy/envoy/issues/43836 for context.
-      Thread::MainThread main_thread;
       go.WaitForNotification();
       for (uint32_t i = 0; i < iters; ++i) {
         alloc_.makeCounter(counter_name, StatName(), {});
@@ -185,9 +178,6 @@ TEST_F(AllocatorTest, RefCountDecAllocRaceSynchronized) {
   alloc_.sync().enable();
   alloc_.sync().waitOn(Allocator::DecrementToZeroSyncPoint);
   Thread::ThreadPtr thread = thread_factory.createThread([&]() {
-    // Exercises bare Allocator synchronous 1->0 destruction without threading
-    // initialized; bypass the main-thread-only destruction assertion here.
-    Thread::MainThread main_thread;
     CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
     counter->inc();
     counter->reset(); // Blocks in thread synchronizer waiting on DecrementToZeroSyncPoint
@@ -220,7 +210,6 @@ TEST_F(AllocatorTest, RefCountNonFinalReleaseChurn) {
   absl::Notification go;
   for (uint32_t i = 0; i < num_threads; ++i) {
     threads.push_back(thread_factory.createThread([&, i]() {
-      Thread::MainThread main_thread;
       go.WaitForNotification();
       for (uint32_t iter = 0; iter < iters; ++iter) {
         if (i % 2 == 0) {
@@ -266,9 +255,6 @@ TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
     std::vector<Thread::ThreadPtr> threads;
     for (uint32_t i = 0; i < num_threads; ++i) {
       threads.push_back(thread_factory.createThread([copy = counter, &go]() mutable {
-        // Exercises bare Allocator synchronous cross-thread final release
-        // without threading initialized; bypass the main-thread assertion here.
-        Thread::MainThread main_thread;
         go.WaitForNotification();
         copy->inc();
         copy.reset(); // One of these releases is the final one.
@@ -791,9 +777,14 @@ TEST_F(AllocatorTest, ForEachSinkedTextReadout) {
 class TrackingCounter : public Counter {
 public:
   TrackingCounter(Counter* inner, std::atomic<uint32_t>& destroyed_count,
-                  std::atomic<std::thread::id>& destroyed_thread)
-      : inner_(inner), destroyed_count_(destroyed_count), destroyed_thread_(destroyed_thread) {}
+                  std::atomic<std::thread::id>& destroyed_thread,
+                  std::vector<std::string>* destroyed_names = nullptr)
+      : inner_(inner), destroyed_count_(destroyed_count), destroyed_thread_(destroyed_thread),
+        destroyed_names_(destroyed_names) {}
   ~TrackingCounter() override {
+    if (destroyed_names_ != nullptr) {
+      destroyed_names_->push_back(inner_->name());
+    }
     destroyed_thread_.store(std::this_thread::get_id());
     destroyed_count_.fetch_add(1);
   }
@@ -826,26 +817,29 @@ private:
   std::unique_ptr<Counter> inner_;
   std::atomic<uint32_t>& destroyed_count_;
   std::atomic<std::thread::id>& destroyed_thread_;
+  std::vector<std::string>* destroyed_names_;
 };
 
 class TrackingAllocator : public Allocator {
 public:
   TrackingAllocator(SymbolTable& symbol_table, std::atomic<uint32_t>& destroyed_count,
-                    std::atomic<std::thread::id>& destroyed_thread)
+                    std::atomic<std::thread::id>& destroyed_thread,
+                    std::vector<std::string>* destroyed_names = nullptr)
       : Allocator(symbol_table), destroyed_count_(destroyed_count),
-        destroyed_thread_(destroyed_thread) {}
+        destroyed_thread_(destroyed_thread), destroyed_names_(destroyed_names) {}
 
 protected:
   Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
                                StatNameTagSpan stat_name_tags) override {
     return new TrackingCounter(
         Allocator::makeCounterInternal(name, tag_extracted_name, stat_name_tags), destroyed_count_,
-        destroyed_thread_);
+        destroyed_thread_, destroyed_names_);
   }
 
 private:
   std::atomic<uint32_t>& destroyed_count_;
   std::atomic<std::thread::id>& destroyed_thread_;
+  std::vector<std::string>* destroyed_names_;
 };
 
 TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
@@ -977,6 +971,58 @@ TEST_F(AllocatorTest, DeferredDeleteChunkedAndShutdown) {
   // Running a stale posted callback after shutdownThreading() must be a safe no-op.
   drain_cb();
   EXPECT_EQ(TotalStats + ExtraStats, destroyed_count.load());
+}
+
+TEST_F(AllocatorTest, DeferredDeleteChunkedFifoOrder) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  std::deque<Event::PostCb> posted_callbacks;
+  ON_CALL(dispatcher, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+
+  std::atomic<uint32_t> destroyed_count{0};
+  std::atomic<std::thread::id> destroyed_thread{};
+  std::vector<std::string> destroyed_names;
+  TrackingAllocator tracking_alloc(symbol_table_, destroyed_count, destroyed_thread,
+                                   &destroyed_names);
+  tracking_alloc.initializeThreading(dispatcher);
+
+  // Enqueue 1,500 stats in batch 1 (MaxDeletesPerChunk + 500) in ascending index order.
+  constexpr size_t Batch1Size = Allocator::MaxDeletesPerChunk + 500;
+  for (size_t i = 0; i < Batch1Size; ++i) {
+    StatName name = makeStat(absl::StrCat("batch1.", i));
+    tracking_alloc.makeCounter(name, name, {});
+  }
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher);
+  auto drain_cb = std::move(posted_callbacks.front());
+  posted_callbacks.pop_front();
+
+  // Tick 1 deletes the oldest 1,000 entries (batch1.0 .. batch1.999).
+  drain_cb();
+  ASSERT_EQ(Allocator::MaxDeletesPerChunk, destroyed_names.size());
+  EXPECT_EQ("batch1.0", destroyed_names.front());
+  EXPECT_EQ(absl::StrCat("batch1.", Allocator::MaxDeletesPerChunk - 1), destroyed_names.back());
+
+  // Enqueue 1,200 newer stats (> MaxDeletesPerChunk) while 500 batch1 stats remain.
+  constexpr size_t Batch2Size = Allocator::MaxDeletesPerChunk + 200;
+  for (size_t i = 0; i < Batch2Size; ++i) {
+    StatName name = makeStat(absl::StrCat("batch2.", i));
+    tracking_alloc.makeCounter(name, name, {});
+  }
+
+  // Tick 2 must drain the remaining 500 batch1 stats first (FIFO), followed by the
+  // oldest 500 batch2 stats, rather than starving batch1 behind batch2.
+  next_drain_cb->invokeCallback();
+  ASSERT_EQ(Allocator::MaxDeletesPerChunk * 2, destroyed_names.size());
+  EXPECT_EQ(absl::StrCat("batch1.", Allocator::MaxDeletesPerChunk),
+            destroyed_names[Allocator::MaxDeletesPerChunk]);
+  EXPECT_EQ(absl::StrCat("batch1.", Batch1Size - 1), destroyed_names[Batch1Size - 1]);
+  EXPECT_EQ("batch2.0", destroyed_names[Batch1Size]);
+
+  tracking_alloc.shutdownThreading();
+  EXPECT_EQ(Batch1Size + Batch2Size, destroyed_count.load());
 }
 
 TEST_F(AllocatorTest, DeferredDeleteChunkedYieldsToEventLoop) {

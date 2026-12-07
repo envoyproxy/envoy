@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -45,11 +46,12 @@ public:
    */
   void shutdownThreading();
 
-  // Indicate that the server or store is shutting down. This disables debug
-  // assertions that stats are only destroyed on the main thread, as that
-  // guarantee is not needed during teardown.
-  void setShuttingDown();
-  bool shuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
+  // Returns true while main-thread deferred deletion is active (between
+  // initializeThreading() and shutdownThreading()). Used to enforce debug
+  // assertions that stats are only destroyed on the main thread during that phase.
+  bool deferredDeleteActive() const {
+    return deferred_delete_active_.load(std::memory_order_acquire);
+  }
 
   /**
    * Finds an existing stat by its full name without creating one. Stats marked for deletion are
@@ -176,7 +178,7 @@ private:
   Thread::ThreadSynchronizer sync_;
 
   bool isDeferredDeleteEnabledLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    return main_thread_dispatcher_.has_value() && !shuttingDown();
+    return main_thread_dispatcher_.has_value() && deferredDeleteActive();
   }
   // Enqueues `metric` for main-thread deletion. Returns the main-thread
   // dispatcher if the caller must post a drain callback after releasing
@@ -189,14 +191,14 @@ private:
   // Deferred main-thread deletion state. Must be declared before deleted_*_ so
   // these fields remain alive while deleted_*_ destructors call decRefCount().
   OptRef<Event::Dispatcher> main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_);
-  std::atomic<bool> shutting_down_{false};
+  std::atomic<bool> deferred_delete_active_{false};
   bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
   const std::shared_ptr<std::atomic<bool>> drain_alive_{std::make_shared<std::atomic<bool>>(false)};
   std::vector<Metric*> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
 
   // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
   // starving the main-thread event loop during large stat teardowns.
-  std::vector<Metric*> main_thread_delete_queue_;
+  std::deque<Metric*> main_thread_delete_queue_;
   Event::SchedulableCallbackPtr next_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because

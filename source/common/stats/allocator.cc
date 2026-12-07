@@ -80,10 +80,10 @@ public:
         alloc_(alloc) {}
 
   ~StatsSharedImpl() override {
-    // Ensure stats are destructed on the main thread when not shutting down.
-    // Otherwise stats held by raw pointer during main-thread operations such as
-    // stats sinks or admin endpoints can race destruction.
-    if (!alloc_.shuttingDown()) {
+    // Ensure stats are destructed on the main thread while deferred deletion is
+    // active. Otherwise stats held by raw pointer during main-thread operations
+    // such as stats sinks or admin endpoints can race destruction.
+    if (alloc_.deferredDeleteActive()) {
       ASSERT_IS_MAIN_OR_TEST_THREAD();
     }
 
@@ -592,12 +592,10 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
   sinked_text_readouts_.erase(text_readout.get());
 }
 
-void Allocator::setShuttingDown() { shutting_down_.store(true, std::memory_order_release); }
-
 void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
   Thread::LockGuard lock(mutex_);
   main_thread_dispatcher_ = main_thread_dispatcher;
-  shutting_down_.store(false, std::memory_order_release);
+  deferred_delete_active_.store(true, std::memory_order_release);
   drain_posted_ = false;
   drain_alive_->store(true, std::memory_order_release);
 }
@@ -606,7 +604,7 @@ void Allocator::shutdownThreading() {
   std::vector<Metric*> stats_to_delete;
   {
     Thread::LockGuard lock(mutex_);
-    shutting_down_.store(true, std::memory_order_release);
+    deferred_delete_active_.store(false, std::memory_order_release);
     main_thread_dispatcher_.reset();
     drain_posted_ = false;
     drain_alive_->store(false, std::memory_order_release);
@@ -616,7 +614,7 @@ void Allocator::shutdownThreading() {
   for (Metric* metric : stats_to_delete) {
     delete metric;
   }
-  std::vector<Metric*> remaining_stats;
+  std::deque<Metric*> remaining_stats;
   remaining_stats.swap(main_thread_delete_queue_);
   for (Metric* metric : remaining_stats) {
     delete metric;
@@ -646,33 +644,24 @@ void Allocator::drainStatsToDelete() {
   std::vector<Metric*> batch;
   {
     Thread::LockGuard lock(mutex_);
-    if (shuttingDown()) {
+    if (!deferredDeleteActive()) {
       return;
     }
     batch.swap(stats_to_delete_);
   }
   if (!batch.empty()) {
-    if (main_thread_delete_queue_.empty()) {
-      main_thread_delete_queue_.swap(batch);
-    } else {
-      main_thread_delete_queue_.insert(main_thread_delete_queue_.end(), batch.begin(), batch.end());
-    }
+    main_thread_delete_queue_.insert(main_thread_delete_queue_.end(), batch.begin(), batch.end());
   }
-  std::vector<Metric*> to_delete;
-  if (main_thread_delete_queue_.size() <= MaxDeletesPerChunk) {
-    to_delete.swap(main_thread_delete_queue_);
-  } else {
-    const size_t new_size = main_thread_delete_queue_.size() - MaxDeletesPerChunk;
-    to_delete.assign(main_thread_delete_queue_.begin() + new_size, main_thread_delete_queue_.end());
-    main_thread_delete_queue_.resize(new_size);
-  }
-  for (Metric* metric : to_delete) {
+  const size_t num_to_delete = std::min(main_thread_delete_queue_.size(), MaxDeletesPerChunk);
+  for (size_t i = 0; i < num_to_delete; ++i) {
+    Metric* metric = main_thread_delete_queue_.front();
+    main_thread_delete_queue_.pop_front();
     delete metric;
   }
   OptRef<Event::Dispatcher> next_iteration_dispatcher;
   {
     Thread::LockGuard lock(mutex_);
-    if (shuttingDown()) {
+    if (!deferredDeleteActive()) {
       return;
     }
     if (!main_thread_delete_queue_.empty() || !stats_to_delete_.empty()) {
