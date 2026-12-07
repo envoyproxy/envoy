@@ -16,6 +16,7 @@ envoy_cc_test(
     name = "allocator_test",
     srcs = ["allocator_test.cc"],
     deps = [
+        "//source/common/common:thread_lib",
         "//source/common/stats:allocator_lib",
         "//test/mocks/event:event_mocks",
         "//test/test_common:logging_lib",
