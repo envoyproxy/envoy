@@ -1236,6 +1236,11 @@ bool envoy_dynamic_module_callback_http_append_body(
     if (filter->decoder_callbacks_ == nullptr) {
       return false;
     }
+    // Adding data outside a data callback, or past the buffer limit, makes the filter manager send
+    // a local reply.
+    if (filter->streamControlBlocked("append_body")) {
+      return false;
+    }
     if (auto buffer = filter->decoder_callbacks_->decodingBuffer(); buffer != nullptr) {
       filter->decoder_callbacks_->modifyDecodingBuffer(
           [data_view](Buffer::Instance& buffer) { buffer.add(data_view); });
@@ -1255,6 +1260,11 @@ bool envoy_dynamic_module_callback_http_append_body(
   }
   case envoy_dynamic_module_type_http_body_type_BufferedResponseBody: {
     if (filter->encoder_callbacks_ == nullptr) {
+      return false;
+    }
+    // Adding data outside a data callback, or past the buffer limit, makes the filter manager send
+    // a local reply.
+    if (filter->streamControlBlocked("append_body")) {
       return false;
     }
     if (auto buffer = filter->encoder_callbacks_->encodingBuffer(); buffer != nullptr) {
@@ -3145,7 +3155,7 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
     envoy_dynamic_module_type_http_filter_stream_reset_reason reason,
     envoy_dynamic_module_type_module_buffer details) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  if (filter->decoder_callbacks_ == nullptr || filter->streamControlBlocked("reset_stream")) {
     return;
   }
   Http::StreamResetReason envoy_reason;
@@ -3170,7 +3180,10 @@ void envoy_dynamic_module_callback_http_filter_reset_stream(
 void envoy_dynamic_module_callback_http_filter_send_go_away_and_close(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr, bool graceful) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  // A graceful go away only starts a drain. An immediate one closes the connection, which resets
+  // every stream on it, the one whose hook is running included.
+  if (filter->decoder_callbacks_ == nullptr ||
+      (!graceful && filter->streamControlBlocked("send_go_away"))) {
     return;
   }
   filter->decoder_callbacks_->sendGoAwayAndClose(graceful);
@@ -3180,7 +3193,7 @@ bool envoy_dynamic_module_callback_http_filter_recreate_stream(
     envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
     envoy_dynamic_module_type_module_http_header* headers, size_t headers_size) {
   auto* filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
-  if (filter->decoder_callbacks_ == nullptr) {
+  if (filter->decoder_callbacks_ == nullptr || filter->streamControlBlocked("recreate_stream")) {
     return false;
   }
 

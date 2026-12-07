@@ -1,5 +1,6 @@
 #include "source/server/server.h"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
@@ -18,6 +19,7 @@
 #include "envoy/event/timer.h"
 #include "envoy/network/dns.h"
 #include "envoy/registry/registry.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/instance.h"
 #include "envoy/server/options.h"
@@ -45,6 +47,7 @@
 #include "source/common/network/socket_interface_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/breaking_changes.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_impl.h"
 #include "source/common/runtime/runtime_keys.h"
 #include "source/common/signal/fatal_error_handler.h"
@@ -138,6 +141,8 @@ InstanceBase::~InstanceBase() {
   ENVOY_LOG(debug, "destroyed listener manager");
   dispatcher_->shutdown();
   ENVOY_LOG(debug, "shut down dispatcher");
+
+  ExtensibleRuntime::ProviderSingleton::clear();
 
 #ifdef ENVOY_PERFETTO
   if (tracing_session_ != nullptr) {
@@ -246,7 +251,7 @@ void InstanceUtil::flushMetricsToSinks(const std::list<Stats::SinkPtr>& sinks, S
   //       done so this should not be removed.
   MetricSnapshotImpl snapshot(store, cm, time_source);
   for (const auto& sink : sinks) {
-    sink->flush(snapshot);
+    sink->flush(snapshot, store.fixedTags());
   }
 }
 
@@ -384,6 +389,29 @@ registerCustomInlineHeadersFromBootstrap(const envoy::config::bootstrap::v3::Boo
   return absl::OkStatus();
 }
 
+// The runtime guard enabling the explicit stats tags is needed before the runtime loader is
+// created, so it can ONLY be overridden by the static layers of the bootstrap, which are parsed
+// here as the runtime loader parses them; disk, admin and RTDS layers have no effect on it. As in
+// the runtime loader, a later layer overrides an earlier one and a value that is not a boolean
+// leaves the guard at its default.
+bool statsExplicitTagsEnabled(const envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+  constexpr absl::string_view key = "envoy.restart_features.enable_stats_explicit_tags";
+  const bool default_value = Runtime::runtimeFeatureEnabled(key);
+  bool enabled = default_value;
+  for (const auto& layer : bootstrap.layered_runtime().layers()) {
+    if (!layer.has_static_layer()) {
+      continue;
+    }
+    absl::Status status;
+    const Runtime::ProtoLayer proto_layer(layer.name(), layer.static_layer(), status);
+    const auto it = proto_layer.values().find(key);
+    if (status.ok() && it != proto_layer.values().end()) {
+      enabled = it->second.bool_value_.value_or(default_value);
+    }
+  }
+  return enabled;
+}
+
 } // namespace
 
 absl::Status InstanceUtil::loadBootstrapConfig(
@@ -499,16 +527,23 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // rules.
   // To keep the backwards compatibility, we only enable the explicit-tags logic if the user
   // has not specified any custom tags extraction rules and has not disabled the use of default
-  // tags.
+  // tags. Fixed value tags are added at export time and extract nothing, so they are allowed.
+  const bool stats_explicit_tags_guard = statsExplicitTagsEnabled(bootstrap_);
   {
     const auto& stats_config = bootstrap_.stats_config();
     const bool use_all_default_tags =
         !stats_config.has_use_all_default_tags() || stats_config.use_all_default_tags().value();
-    if (stats_config.stats_tags().empty() && use_all_default_tags &&
-        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.enable_stats_explicit_tags")) {
+    const bool only_fixed_tags = std::ranges::all_of(
+        stats_config.stats_tags(), [](const envoy::config::metrics::v3::TagSpecifier& tag) {
+          return tag.tag_value_case() == envoy::config::metrics::v3::TagSpecifier::kFixedValue;
+        });
+    const bool explicit_tags = only_fixed_tags && use_all_default_tags && stats_explicit_tags_guard;
+    if (explicit_tags) {
       stats_store_.setUseExplicitTags(true);
       http_context_.setUseExplicitTags(true);
     }
+    // Later runtime layers may still change the guard, so this is where the mode in use is shown.
+    ENVOY_LOG(info, "stats tags mode: {}", explicit_tags ? "explicit tags" : "tag extraction");
   }
 
   if (bootstrap_.has_application_log_config()) {
@@ -688,8 +723,10 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
 
   OptRef<Server::ConfigTracker> config_tracker;
 #ifdef ENVOY_ADMIN_FUNCTIONALITY
-  auto admin_impl = std::make_shared<AdminImpl>(initial_config.admin().profilePath(), *this,
-                                                initial_config.admin().ignoreGlobalConnLimit());
+  const Configuration::Admin& admin_config = initial_config.admin();
+  auto admin_impl = std::make_shared<AdminImpl>(admin_config.profilePath(), *this,
+                                                admin_config.ignoreGlobalConnLimit(),
+                                                admin_config.perConnectionBufferLimitBytes());
 
   for (const auto& allowlisted_path : bootstrap_.admin().allow_paths()) {
     admin_impl->addAllowlistedPath(
@@ -707,6 +744,27 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
   // runtime keys (e.g. RuntimeUInt64).
   runtime_ = component_factory.createRuntime(*this, initial_config);
   validation_context_.setRuntime(runtime());
+  if (Runtime::runtimeFeatureEnabled("envoy.restart_features.enable_stats_explicit_tags") !=
+      stats_explicit_tags_guard) {
+    ENVOY_LOG(error,
+              "envoy.restart_features.enable_stats_explicit_tags can only be set in a static "
+              "layer of the bootstrap; the value set in other runtime layers is ignored and the "
+              "stats tags mode is chosen by the static layers");
+  }
+
+  if (bootstrap_.layered_runtime().has_extensible_runtime()) {
+    const auto& extensible_runtime = bootstrap_.layered_runtime().extensible_runtime();
+    auto& factory =
+        Config::Utility::getAndCheckFactory<ExtensibleRuntime::ProviderFactory>(extensible_runtime);
+    auto config = Config::Utility::translateAnyToFactoryConfig(
+        extensible_runtime.typed_config(), messageValidationContext().staticValidationVisitor(),
+        factory);
+    extensible_runtime_ = factory.createProvider(*config);
+    if (extensible_runtime_ != nullptr) {
+      ExtensibleRuntime::ProviderSingleton::clear();
+      ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
+    }
+  }
 
   // The subscription selectors are only implemented by the unified xDS mux. Check the client
   // feature rather than the bootstrap field: it is what every xDS component reads, and it may also

@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
+#include "envoy/runtime/extensible_runtime.h"
 
 #include "source/common/common/utility.h"
 #include "source/common/config/utility.h"
@@ -11,6 +12,7 @@
 #include "source/common/listener_manager/listener_info_impl.h"
 #include "source/common/local_info/local_info_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/tls/context_manager_impl.h"
@@ -145,6 +147,20 @@ void ValidationInstance::initialize(const Options& options,
             "Component factory should not return nullptr from createRuntime()");
   validation_context_.setRuntime(runtime());
 
+  if (bootstrap_.layered_runtime().has_extensible_runtime()) {
+    const auto& extensible_runtime = bootstrap_.layered_runtime().extensible_runtime();
+    auto& factory =
+        Config::Utility::getAndCheckFactory<ExtensibleRuntime::ProviderFactory>(extensible_runtime);
+    auto config = Config::Utility::translateAnyToFactoryConfig(
+        extensible_runtime.typed_config(), messageValidationContext().staticValidationVisitor(),
+        factory);
+    extensible_runtime_ = factory.createProvider(*config);
+    if (extensible_runtime_ != nullptr) {
+      ExtensibleRuntime::ProviderSingleton::clear();
+      ExtensibleRuntime::ProviderSingleton::initialize(extensible_runtime_.get());
+    }
+  }
+
   // The subscription selectors are only implemented by the unified xDS mux. Check the client
   // feature rather than the bootstrap field: it is what every xDS component reads, and it may also
   // be set directly in node.client_features.
@@ -171,7 +187,6 @@ void ValidationInstance::initialize(const Options& options,
     THROW_IF_NOT_OK_REF(extension_or_error.status());
     bootstrap_extensions_.push_back(std::move(extension_or_error.value()));
   }
-
   overload_manager_ = THROW_OR_RETURN_VALUE(
       OverloadManagerImpl::create(
           dispatcher(), *stats().rootScope(), threadLocal(), bootstrap_.overload_manager(),
@@ -223,6 +238,7 @@ void ValidationInstance::shutdown() {
   }
   thread_local_.shutdownThread();
   dispatcher_->shutdown();
+  ExtensibleRuntime::ProviderSingleton::clear();
 }
 
 Network::DnsResolverSharedPtr ValidationInstance::dnsResolver() {

@@ -116,9 +116,18 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
         }
       } else {
         // Nothing covers the resources under the prefix any more, so drop their versions. This
-        // includes the ambiguous ones, which were only ambiguous because of this glob.
-        absl::erase_if(ambiguous_resource_state_, [prefix](const auto& entry) {
-          return Utility::resourceNamespace(entry.first) == prefix;
+        // includes the ambiguous ones, which were only ambiguous because of this glob. A TTL left
+        // behind would later fire an empty update for a resource we no longer track.
+        const auto scoped_update = ttl_.scopedTtlUpdate();
+        for (const auto& [name, _] : bucket_it->second) {
+          ttl_.clear(name);
+        }
+        absl::erase_if(ambiguous_resource_state_, [this, prefix](const auto& entry) {
+          if (Utility::resourceNamespace(entry.first) != prefix) {
+            return false;
+          }
+          ttl_.clear(entry.first);
+          return true;
         });
       }
       prefix_glob_resource_state_.erase(bucket_it);
@@ -129,22 +138,25 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
   // prefix move to the glob's bucket (this is where the resources received via "*" before the glob
   // was added finally move), and ambiguous ones under such a prefix stay ambiguous.
   if (cur_removed.contains(Wildcard)) {
-    // Empty unless the subscription selectors are enabled.
-    if (prefix_glob_resource_state_.empty()) {
-      // Nothing else covers any resource, so drop them all.
-      wildcard_resource_state_.clear();
-      ambiguous_resource_state_.clear();
-    } else {
-      for (auto& [name, version] : wildcard_resource_state_) {
-        if (auto bucket_it = prefix_glob_resource_state_.find(Utility::resourceNamespace(name));
-            bucket_it != prefix_glob_resource_state_.end()) {
-          bucket_it->second.insert_or_assign(name, std::move(version));
-        }
+    // A TTL left behind would later fire an empty update for a resource we no longer track.
+    const auto scoped_update = ttl_.scopedTtlUpdate();
+    for (auto& [name, version] : wildcard_resource_state_) {
+      // prefix_glob_resource_state_ is empty unless the subscription selectors are enabled.
+      if (auto bucket_it = prefix_glob_resource_state_.find(Utility::resourceNamespace(name));
+          bucket_it != prefix_glob_resource_state_.end()) {
+        bucket_it->second.insert_or_assign(name, std::move(version));
+      } else {
+        ttl_.clear(name);
       }
-      wildcard_resource_state_.clear();
-      absl::erase_if(ambiguous_resource_state_,
-                     [this](const auto& entry) { return !isCoveredByPrefixGlob(entry.first); });
     }
+    wildcard_resource_state_.clear();
+    absl::erase_if(ambiguous_resource_state_, [this](const auto& entry) {
+      if (isCoveredByPrefixGlob(entry.first)) {
+        return false;
+      }
+      ttl_.clear(entry.first);
+      return true;
+    });
   }
 }
 
@@ -281,6 +293,11 @@ void DeltaSubscriptionState::handleGoodResponse(
 
   auto non_heartbeat_resources_span = absl::MakeConstSpan(
       message.resources().data(), last_non_heartbeat - message.resources().begin());
+  // TODO(wbpcode): if some watches applied their resources but others rejected theirs (a
+  // WatchUpdateException, or LDS/CDS applying the valid resources and returning an error), the
+  // throw below skips the version and TTL bookkeeping for the applied resources too. That leaves
+  // stale versions in initial_resource_versions, keeps stale TTL timers, and NACKs later
+  // heartbeats. Record state for the resources that weren't rejected before propagating the error.
   callbacks().onConfigUpdate(non_heartbeat_resources_span, message.removed_resources(),
                              message.system_version_info());
 

@@ -20,11 +20,13 @@ class SotwSubscriptionState
                                    envoy::service::discovery::v3::DiscoveryRequest> {
 public:
   // Note that, outside of tests, we expect callbacks to always be a WatchMap.
-  SotwSubscriptionState(
-      std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
-      OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
-      XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
-      bool explicit_wildcard_interest = false, bool enable_subscription_selectors = false);
+  SotwSubscriptionState(std::string type_url, UntypedConfigUpdateCallbacks& callbacks,
+                        Event::Dispatcher& dispatcher,
+                        OpaqueResourceDecoderSharedPtr resource_decoder,
+                        XdsConfigTrackerOptRef xds_config_tracker,
+                        XdsResourcesDelegateOptRef xds_resources_delegate,
+                        const std::string& target_xds_authority, bool explicit_wildcard_interest,
+                        bool enable_subscription_selectors = false);
   ~SotwSubscriptionState() override;
 
   // Update which resources we're interested in subscribing to.

@@ -5,9 +5,9 @@
 #include <utility>
 #include <vector>
 
-#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/thread_local_store.h"
 
+#include "test/config/utility.h"
 #include "test/integration/server.h"
 
 #include "gtest/gtest.h"
@@ -23,17 +23,11 @@ namespace TestUtil {
 // the explicit-tags mode and v6 in the legacy mode.
 
 /**
- * Sets the explicit-tags stats mode. The mode is read during server initialization, before the
- * runtime loader exists, so it has to be set directly rather than with a runtime override, and
- * before the test server is created.
- *
- * NOTE: this sets process-global state that is never reset, so the mode leaks into whatever tests
- * run after it in the same test binary. A fixture that creates a server without calling this runs
- * in the mode the previous test left behind, which is harmless only as long as it asserts nothing
- * that differs between the modes (flat stat names are identical in both).
+ * Sets the explicit-tags stats mode. It has to be called before the test server is created.
  */
-inline void setExplicitStatsTags(bool enable) {
-  Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags", enable);
+inline void setExplicitStatsTags(ConfigHelper& config_helper, bool enable) {
+  config_helper.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                   enable ? "true" : "false");
 }
 
 /**
