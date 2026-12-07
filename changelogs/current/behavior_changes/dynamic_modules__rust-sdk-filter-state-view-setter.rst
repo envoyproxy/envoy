@@ -11,5 +11,6 @@ set, or another borrow of the context such as a header it then stores in filter 
 value first. The cluster ABI documentation promised that the value
 ``envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes`` returns stays valid for
 the whole host selection callback, which Envoy never kept across a set of the same key, so it now
-says the value is valid until the module sets the same key again, consistent with the HTTP filter,
-and the cert validator getter's documentation says the same. Envoy's behavior does not change.
+says the value is valid until the module sets the same key again. The cert validator getter's
+documentation now says the same, and its setter's no longer names a read-only key, which filter
+state does not have. Envoy's behavior does not change.
