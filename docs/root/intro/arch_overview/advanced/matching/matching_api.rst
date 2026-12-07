@@ -121,10 +121,19 @@ Connections
     - TCP
     - UDP
     - HTTP
-  * - :ref:`Destination IP <extension_envoy.matching.inputs.destination_ip>`,
-      :ref:`destination port <extension_envoy.matching.inputs.destination_port>`,
-      :ref:`source IP <extension_envoy.matching.inputs.source_ip>`,
-      :ref:`source port <extension_envoy.matching.inputs.source_port>`
+  * - :ref:`Destination IP <extension_envoy.matching.inputs.destination_ip>`
+    - Yes
+    - Yes
+    - Yes
+  * - :ref:`Destination port <extension_envoy.matching.inputs.destination_port>`
+    - Yes
+    - Yes
+    - Yes
+  * - :ref:`Source IP <extension_envoy.matching.inputs.source_ip>`
+    - Yes
+    - Yes
+    - Yes
+  * - :ref:`Source port <extension_envoy.matching.inputs.source_port>`
     - Yes
     - Yes
     - Yes
@@ -132,15 +141,27 @@ Connections
     - Yes
     - Yes
     - Yes
-  * - :ref:`Direct source IP <extension_envoy.matching.inputs.direct_source_ip>`,
-      :ref:`source type <extension_envoy.matching.inputs.source_type>`,
-      :ref:`server name <extension_envoy.matching.inputs.server_name>`,
-      :ref:`filter state <extension_envoy.matching.inputs.filter_state>`
+  * - :ref:`Direct source IP <extension_envoy.matching.inputs.direct_source_ip>`
     - Yes
     - No
     - Yes
-  * - :ref:`Transport protocol <extension_envoy.matching.inputs.transport_protocol>`,
-      :ref:`application protocol <extension_envoy.matching.inputs.application_protocol>`
+  * - :ref:`Source type <extension_envoy.matching.inputs.source_type>`
+    - Yes
+    - No
+    - Yes
+  * - :ref:`Server name <extension_envoy.matching.inputs.server_name>`
+    - Yes
+    - No
+    - Yes
+  * - :ref:`Filter state <extension_envoy.matching.inputs.filter_state>`
+    - Yes
+    - No
+    - Yes
+  * - :ref:`Transport protocol <extension_envoy.matching.inputs.transport_protocol>`
+    - Yes
+    - No
+    - No
+  * - :ref:`Application protocol <extension_envoy.matching.inputs.application_protocol>`
     - Yes
     - No
     - No
