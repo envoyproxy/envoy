@@ -53,6 +53,9 @@ GITHUB_API = "https://api.github.com"
 GCS_API = "https://storage.googleapis.com/storage/v1"
 # Where in the bucket the runs are kept, as `<prefix>/<day the run was created>/<run id>.json`.
 BUCKET_PREFIX = "junit/runs"
+# EngFlow keeps an invocation for under three weeks. Of a run older than this, an invocation with
+# no profile may have been one that tested something, that has gone, rather than one that did not.
+ENGFLOW_KEEPS = datetime.timedelta(days=14)
 INVOCATION_RE = re.compile(rb"mordenite\.cluster\.engflow\.com/invocation/([0-9a-f-]{36})")
 # The `GetTarget` response also lists the test binary and logs; `test.xml` files are far smaller.
 MAX_XML_BYTES = 20 * 1024 * 1024
@@ -572,11 +575,14 @@ def run_meta(repo, run, job_names, token):
 
 
 def _utc(text):
-    # An ISO 8601 time, as UTC if it does not say, or None if there is none.
+    # An ISO 8601 time, in UTC (as UTC if it does not say), or None if there is none. In UTC, as
+    # the GitHub listing and the days of the bucket are.
     if not text:
         return None
     when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+    if not when.tzinfo:
+        return when.replace(tzinfo=datetime.timezone.utc)
+    return when.astimezone(datetime.timezone.utc)
 
 
 def main():
@@ -678,13 +684,16 @@ def main():
                 incomplete.add(run["id"])
             return []
         found = []
+        old = _utc(run["created_at"]) < datetime.datetime.now(datetime.timezone.utc) - ENGFLOW_KEEPS
         for invocation in dict.fromkeys(m.decode() for m in INVOCATION_RE.findall(log)):
             try:
                 labels = executed_tests(invocation)
             except urllib.error.HTTPError as e:
                 # An invocation that did not build or test anything, such as a query, has no
-                # profile.
-                if e.code != 404:
+                # profile. Nor has one that EngFlow no longer keeps, so of a run that may be older
+                # than that, it is not known which, and the run is kept as partial, which does not
+                # replace one that is complete in the bucket.
+                if e.code != 404 or old:
                     print(f"  {job['name']} {invocation}: no trace ({e})")
                     incomplete.add(run["id"])
                 continue

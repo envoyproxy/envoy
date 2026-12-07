@@ -220,25 +220,31 @@ jobs:
                     rm -f "$partial" "${day}/${id}.tar.gz"
                 fi
             done
-            # A run collected again in full, in which no tests were executed, as when it was
-            # rerun, has no archive, and that of before is not of it.
+            # A run collected again in which no XML was found, as when it was rerun with nothing
+            # executed, or its invocations are no longer kept, is left as it was: the archive in
+            # the bucket may be the only copy left, so it is never replaced with nothing.
             for json in "${day}"/*.json; do
                 id="$(basename "$json" .json)"
                 if [[ "$id" == *.partial ]]; then
                     continue
                 fi
                 if [[ ! -f "${day}/${id}.tar.gz" ]] && there "${id}.tar.gz"; then
-                    gcloud storage rm "${URL}/${day}/${id}.tar.gz"
+                    echo "${day}/${id}: nothing collected again, so the archive in the bucket is kept"
+                    rm -f "$json"
                 fi
             done
             archives=("${day}"/*.tar.gz)
-            # The archives first, as it is the JSON that says that a run is there.
+            # The archives first, as it is the JSON that says that a run is there. Not cached, as
+            # a run collected again replaces them in place, and the index of the month says what
+            # they are now.
             if [[ ${#archives[@]} -gt 0 ]]; then
-                gcloud storage cp --content-type=application/gzip "${archives[@]}" "${URL}/${day}/"
+                gcloud storage cp --content-type=application/gzip --cache-control=no-cache \
+                    "${archives[@]}" "${URL}/${day}/"
             fi
             jsons=("${day}"/*.json)
             if [[ ${#jsons[@]} -gt 0 ]]; then
-                gcloud storage cp --content-type=application/json "${jsons[@]}" "${URL}/${day}/"
+                gcloud storage cp --content-type=application/json --cache-control=no-cache \
+                    "${jsons[@]}" "${URL}/${day}/"
             fi
             # Partial collections of runs which are complete now, as of this one or of one
             # before, removed once the complete one is there.

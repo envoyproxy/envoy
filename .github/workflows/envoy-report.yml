@@ -22,10 +22,14 @@ on:
   # Every 15 minutes, the data the CI site and the badges are of is kept current: this month so
   # far, its badges, and the JUnit XML of the runs of the last few hours. Nothing is posted. Off
   # the hour, as GitHub is busiest on it.
-  - cron: '7,22,37,52 * * * *'
-  # Every six hours, as above, but with the jobs of every failed run fetched again, in case one
-  # was rerun, and the JUnit XML of the last day and a bit, in case a run was missed.
-  - cron: '23 */6 * * *'
+  - cron: '7,37,52 * * * *'
+  - cron: '22 1-5,7-11,13-17,19-23 * * *'
+  # Every six hours, in place of the run at :22, as above, but with the jobs of every failed run
+  # fetched again, in case one was rerun, and the JUnit XML of the last day and a bit, in case a
+  # run was missed. In its place, rather than beside it, as runs share concurrency groups, in which
+  # one that is queued replaces one that is waiting: a full run queued a minute after a quick one
+  # would wait behind it, and be replaced by the next.
+  - cron: '22 */6 * * *'
   workflow_dispatch:
     inputs:
       period:
@@ -154,8 +158,9 @@ jobs:
           || github.event_name == 'workflow_dispatch')
       && (github.event.schedule
           || !contains(github.actor, '[bot]'))
-      && github.event.schedule != '7,22,37,52 * * * *'
-      && github.event.schedule != '23 */6 * * *'
+      && github.event.schedule != '7,37,52 * * * *'
+      && github.event.schedule != '22 1-5,7-11,13-17,19-23 * * *'
+      && github.event.schedule != '22 */6 * * *'
       && !inputs.live
     permissions:
       actions: read
@@ -299,8 +304,9 @@ jobs:
     # not the requests for all of them every 15 minutes.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,22,37,52 * * * *'
-          || github.event.schedule == '23 */6 * * *'
+      && (github.event.schedule == '7,37,52 * * * *'
+          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
+          || github.event.schedule == '22 */6 * * *'
           || inputs.live)
     concurrency:
       group: ${{ github.workflow }}-live
@@ -318,7 +324,7 @@ jobs:
       run: echo "value=$(date -u +%Y-%m)" >> "${GITHUB_OUTPUT}"
     - name: Fetch the jobs which are known
       # Not every six hours, when they are all fetched again, in case a run was rerun.
-      if: github.event.schedule != '23 */6 * * *'
+      if: github.event.schedule != '22 */6 * * *'
       env:
         BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
         MONTH: ${{ steps.month.outputs.value }}
@@ -440,8 +446,9 @@ jobs:
     # six, as a day of runs takes a job about an hour.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,22,37,52 * * * *'
-          || github.event.schedule == '23 */6 * * *'
+      && (github.event.schedule == '7,37,52 * * * *'
+          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
+          || github.event.schedule == '22 */6 * * *'
           || inputs.live)
     concurrency:
       # One at a time, as they upload to the same place.
@@ -453,9 +460,9 @@ jobs:
     uses: ./.github/workflows/_junit.yml
     with:
       # The numbers a dispatch is given are strings, which these are not.
-      since-hours: ${{ github.event.schedule == '23 */6 * * *' && 30 || fromJSON(inputs.junit-since-hours || '3') }}
+      since-hours: ${{ github.event.schedule == '22 */6 * * *' && 30 || fromJSON(inputs.junit-since-hours || '3') }}
       until-hours: ${{ fromJSON(inputs.junit-until-hours || '0') }}
-      slice-hours: ${{ (github.event.schedule == '23 */6 * * *' || fromJSON(inputs.junit-since-hours || '0') > 6) && 6 || 0 }}
+      slice-hours: ${{ (github.event.schedule == '22 */6 * * *' || fromJSON(inputs.junit-since-hours || '0') > 6) && 6 || 0 }}
       collect-again-before: ${{ inputs.junit-collect-again-before }}
       upload: true
     secrets:
@@ -467,8 +474,9 @@ jobs:
     # a run of the toolshed's CI, to try it out, in `ci-preview/`.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,22,37,52 * * * *'
-          || github.event.schedule == '23 */6 * * *'
+      && (github.event.schedule == '7,37,52 * * * *'
+          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
+          || github.event.schedule == '22 */6 * * *'
           || inputs.live)
     concurrency:
       group: ${{ github.workflow }}-site
