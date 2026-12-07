@@ -763,13 +763,13 @@ public:
     }
   }
 
-  bool done() const override { return next_ == families_.size(); }
+  bool done() const override { return next_group_index_ == families_.size(); }
 
   uint64_t renderNext(Buffer::Instance& response,
                       const PrometheusStatsFormatter::OutputFormat& output_format,
                       const Stats::CustomStatNamespaces& custom_namespaces) override {
     ASSERT(!done());
-    auto& [name, group] = families_[next_++];
+    auto& [name, group] = families_[next_group_index_++];
     const std::optional<std::string> prefixed_tag_extracted_name =
         PrometheusStatsFormatter::metricName(symbol_table_->toString(name), custom_namespaces);
     if (!prefixed_tag_extracted_name.has_value()) {
@@ -796,7 +796,7 @@ private:
   const bool sort_;
   const Stats::SymbolTable* symbol_table_{};
   std::vector<Family> families_;
-  size_t next_{0};
+  size_t next_group_index_{0};
 };
 
 // Same as StatFamilies, but for the per-endpoint primitive metric snapshots, which are owned here.
@@ -823,13 +823,13 @@ public:
     }
   }
 
-  bool done() const override { return next_ == families_.size(); }
+  bool done() const override { return next_group_index_ == families_.size(); }
 
   uint64_t renderNext(Buffer::Instance& response,
                       const PrometheusStatsFormatter::OutputFormat& output_format,
                       const Stats::CustomStatNamespaces& custom_namespaces) override {
     ASSERT(!done());
-    auto& [name, group] = families_[next_++];
+    auto& [name, group] = families_[next_group_index_++];
     const std::optional<std::string> prefixed_tag_extracted_name =
         PrometheusStatsFormatter::metricName(std::move(name), custom_namespaces);
     if (!prefixed_tag_extracted_name.has_value()) {
@@ -857,7 +857,7 @@ private:
   // Owns the snapshots which the groups point into. It is not modified after construction.
   std::vector<SnapshotType> metrics_;
   std::vector<Family> families_;
-  size_t next_{0};
+  size_t next_group_index_{0};
 };
 
 // Determine the format based on Accept header, using first-match priority.

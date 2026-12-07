@@ -236,6 +236,8 @@ envoy_cc_benchmark_binary(
         "//source/common/stats:tag_producer_lib",
         "//source/common/stats:thread_local_store_lib",
         "//source/server/admin:admin_lib",
+        "//source/server/admin:prometheus_stats_lib",
+        "//source/server/admin:stats_request_lib",
         "//test/common/stats:real_thread_test_base",
         "//test/mocks/upstream:cluster_manager_mocks",
         "//test/test_common:test_time_lib",
