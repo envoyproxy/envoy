@@ -83,6 +83,8 @@ jobs:
   container:
     secrets:
       dockerhub-write-token: ${{ secrets.dockerhub-write-token }}
+    # What its job which pushes may have, and only if it is trusted: the one which is not is a
+    # dry run, which reads.
     permissions:
       actions: read
       contents: read

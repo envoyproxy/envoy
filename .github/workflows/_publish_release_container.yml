@@ -56,13 +56,17 @@ env:
   _TS_2: &ts-oci-collector envoyproxy/toolshed/actions/oci/collector@0cb5caaf44027104e4b14026a084609656e5fe97  # actions-v0.4.39
 
 jobs:
+  # Two jobs of the same steps, as the permissions of a job cannot depend on whether it is trusted:
+  # only a trusted one has a token which can write packages, as it logs in to ghcr with it. One
+  # which is not is given what a pull request built, and does not push.
   push-manifests:
-    name: Create manifests (${{ (! inputs.trusted || (inputs.target-branch != 'main' && inputs.dev)) && 'dry run' || 'push' }})
+    name: Create manifests (${{ (inputs.target-branch != 'main' && inputs.dev) && 'dry run' || 'push' }})
+    if: inputs.trusted
     runs-on: ${{ inputs.runs-on }}
     permissions:
       contents: read
       packages: write
-    steps:
+    steps: &manifest-steps
     - uses: *ts-diskspace
     - name: Generate manifest configuration (dev)
       id: dev-config
@@ -234,3 +238,12 @@ jobs:
         dockerhub-password: ${{ inputs.trusted && secrets.dockerhub-write-token || '' }}
         ghcr-username: ${{ inputs.trusted && github.actor || '' }}
         ghcr-token: ${{ inputs.trusted && github.token || '' }}
+
+  dry-run-manifests:
+    name: Create manifests (dry run, untrusted)
+    if: ${{ ! inputs.trusted }}
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+      packages: read
+    steps: *manifest-steps
