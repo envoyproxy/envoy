@@ -1491,6 +1491,16 @@ private:
       }
     }
 
+    // Converge every live subscriber's delivered_depth to target_depth by stepping each one
+    // high/low callback per pass. target_depth is taken by reference so the loop observes
+    // reentrant watermark changes triggered inside callbacks.
+    //
+    // Only the outermost sync() drives callbacks: reentrant calls (from nested high/low updates or
+    // add()) just set dirty_ and return. That prevents an earlier subscriber lowering a watermark
+    // inside its high callback from delivering a low before a high to a later subscriber.
+    //
+    // Iteration indexes callbacks_ directly so push_back() during add() cannot invalidate it, and
+    // any slots tombstoned by remove() during fanout are compacted once the loop exits.
     void sync(const uint32_t& target_depth) {
       if (syncing_) {
         dirty_ = true;
@@ -1534,8 +1544,15 @@ private:
     }
 
     absl::InlinedVector<Entry, 4> callbacks_;
+    // True while the outermost sync() is running; suppresses nested fanout and tells remove() to
+    // tombstone entries instead of erasing them mid-iteration.
     bool syncing_{false};
+    // Set when sync() is re-entered (nested watermark update or add()) or when a subscriber still
+    // needs more steps to reach target_depth (e.g. multi-level catch-up on add()), triggering
+    // another pass before sync() exits.
     bool dirty_{false};
+    // True if remove() tombstoned at least one slot during sync(), so compaction only runs when
+    // needed.
     bool has_tombstones_{false};
   };
 

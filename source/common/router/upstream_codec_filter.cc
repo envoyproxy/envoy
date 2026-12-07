@@ -39,10 +39,15 @@ UpstreamCodecFilter::ScopedEncodingTracker::~ScopedEncodingTracker() {
 }
 
 void UpstreamCodecFilter::onBelowWriteBufferLowWatermark() {
+  // Absorb lows matching highs that arrived while no upstream stream existed (pre-onPoolReady or
+  // post-clearRequestEncoder) first, so they do not decrement upstream_read_disable_count_ and
+  // prematurely resume upstream reads that are still paused by another active high watermark.
   if (unapplied_high_watermarks_ > 0) {
     --unapplied_high_watermarks_;
     return;
   }
+  // Skip if the upstream stream has already been cleared (e.g. during reset/teardown) or no
+  // readDisable(true) is currently applied, avoiding null dereferences and unmatched resumes.
   auto upstream = callbacks_->upstreamCallbacks()->upstream();
   if (!upstream.has_value() || upstream_read_disable_count_ == 0) {
     return;
@@ -57,11 +62,17 @@ void UpstreamCodecFilter::onBelowWriteBufferLowWatermark() {
 }
 
 void UpstreamCodecFilter::onAboveWriteBufferHighWatermark() {
+  // Upstream encoder filters can raise a high watermark before onPoolReady() attaches the upstream
+  // stream (or after clearRequestEncoder() clears it). Record it as unapplied so its matching low
+  // is absorbed later instead of unwinding an active readDisable(true).
   auto upstream = callbacks_->upstreamCallbacks()->upstream();
   if (!upstream.has_value()) {
     ++unapplied_high_watermarks_;
     return;
   }
+  // UpstreamCodecFilter is the sole owner of upstream->readDisable() and these stats so downstream
+  // backpressure and upstream encoder backpressure compose without double-pausing or
+  // double-counting.
   if (const auto cluster_info = callbacks_->clusterInfo()) {
     cluster_info->trafficStats()->upstream_flow_control_paused_reading_total_.inc();
   }

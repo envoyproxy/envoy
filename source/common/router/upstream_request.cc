@@ -829,6 +829,13 @@ void UpstreamRequest::DownstreamWatermarkManager::onBelowWriteBufferLowWatermark
 }
 
 void UpstreamRequest::syncUpstreamWatermarkDepth() {
+  // Converge UpstreamFilterManager's upstream watermark depth to downstream_data_disabled_ rather
+  // than forwarding a single high/low edge. Because disable/enableDataFromDownstreamForFlowControl
+  // updates downstream_data_disabled_ before notifying the downstream filter manager, a downstream
+  // callback may reentrantly toggle the opposite watermark or trigger cleanUp(). Stepping toward
+  // the current target keeps subscribed upstream filters balanced across reentrancy, and checking
+  // !cleaned_up_ suppresses fanout during cleanUp() -> destroyFilters() so filters unwinding their
+  // own watermarks in onDestroy() cannot notify sibling filters or underflow the count.
   while (!cleaned_up_ &&
          filter_manager_->upstreamHighWatermarkCount() < downstream_data_disabled_) {
     filter_manager_->callUpstreamHighWatermarkCallbacks();

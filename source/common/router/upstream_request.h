@@ -202,6 +202,8 @@ private:
   void onPerTryIdleTimeout();
   void upstreamLog(AccessLog::AccessLogType access_log_type);
   void resetUpstreamLogFlushTimer();
+  // Converges filter_manager_->upstreamHighWatermarkCount() to downstream_data_disabled_ while
+  // active, keeping subscribed upstream filters in sync across reentrant callbacks and teardown.
   void syncUpstreamWatermarkDepth();
 
   RouterFilterInterface& parent_;
