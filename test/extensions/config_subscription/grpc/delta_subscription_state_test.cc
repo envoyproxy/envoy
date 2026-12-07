@@ -1545,7 +1545,7 @@ TEST_P(DeltaSubscriptionStateTest, TypeUrlMismatch) {
   handleResponse(message);
 }
 
-TEST_F(DeltaSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatches) {
+TEST_P(DeltaSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatches) {
   envoy::service::discovery::v3::DeltaDiscoveryResponse message;
   *message.mutable_resources() = populateRepeatedResource({{"name1", "version1A"}});
   message.set_system_version_info("debug1");
@@ -1560,7 +1560,7 @@ TEST_F(DeltaSubscriptionStateTest, WatchUpdateErrorNacksWithoutNotifyingAllWatch
   EXPECT_EQ("name1: bad, name2: worse", ack.error_detail_.message());
 }
 
-TEST_F(DeltaSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
+TEST_P(DeltaSubscriptionStateTest, ResponseErrorNacksAndNotifiesAllWatches) {
   envoy::service::discovery::v3::DeltaDiscoveryResponse message;
   *message.mutable_resources() = populateRepeatedResource({{"name1", "version1A"}});
   message.set_system_version_info("debug1");
