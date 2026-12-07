@@ -2125,8 +2125,9 @@ TEST_P(TcpProxyTest, UpstreamFlushReceiveUpstreamDataWhenRstGuardDisabled) {
   upstream_callbacks_->onUpstreamData(buffer, false);
 }
 
-// Tests that destroying UpstreamDrainManager with an active drain resets the upstream connection.
-TEST_P(TcpProxyTest, UpstreamFlushDrainManagerDestructionResetsConnection) {
+// Tests that destroying UpstreamDrainManager with an active drain does not reset the upstream
+// connection.
+TEST_P(TcpProxyTest, UpstreamFlushDrainManagerDestructionUsesNoFlush) {
   setup(1);
   raiseEventUpstreamConnected(0);
 
@@ -2139,7 +2140,7 @@ TEST_P(TcpProxyTest, UpstreamFlushDrainManagerDestructionResetsConnection) {
 
   EXPECT_EQ(1U, config_->stats().upstream_flush_active_.value());
 
-  EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::AbortReset));
+  EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::NoFlush));
   EXPECT_CALL(filter_callbacks_.connection_.dispatcher_, clearDeferredDeleteList());
   factory_context_.server_factory_context_.thread_local_.shutdownThread();
 }
