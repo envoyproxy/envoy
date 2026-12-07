@@ -741,8 +741,9 @@ public:
     filters.push_back(std::move(filter));
     FilterManager manager(std::move(filters));
     absl::Status status = absl::UnknownError("request did not complete");
+    JsonWithExtBuf doc = receive();
     manager.startRequest(
-        receive(), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
+        std::move(doc), &writer_, payload_reader_.get(), *dispatcher_, stream_info_,
         [&status](absl::Status s) { status = std::move(s); }, &headers_,
         /*local_reply_fn=*/nullptr, always_serialize);
     drain();
