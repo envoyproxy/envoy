@@ -61,7 +61,6 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(central_cache_entries_to_cleanup_.empty());
   ASSERT(histograms_to_cleanup_.empty());
   ASSERT(histograms_to_delete_.empty());
-  ASSERT(main_thread_histograms_to_delete_.empty());
 }
 
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
@@ -293,7 +292,7 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 void ThreadLocalStoreImpl::shutdownThreading() {
   ASSERT(!tls_.has_value() || tls_->isShutdown());
 
-  std::vector<ParentHistogramImpl*> histograms_to_delete;
+  absl::chunked_queue<std::vector<ParentHistogramImpl*>> histograms_to_delete;
   {
     Thread::LockGuard lock(hist_mutex_);
     // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
@@ -324,13 +323,10 @@ void ThreadLocalStoreImpl::shutdownThreading() {
   }
 
   next_hist_drain_cb_.reset();
-  for (ParentHistogramImpl* histogram : histograms_to_delete) {
-    delete histogram;
-  }
-  absl::chunked_queue<ParentHistogramImpl*> remaining_histograms;
-  remaining_histograms.swap(main_thread_histograms_to_delete_);
-  for (ParentHistogramImpl* histogram : remaining_histograms) {
-    delete histogram;
+  for (const std::vector<ParentHistogramImpl*>& batch : histograms_to_delete) {
+    for (ParentHistogramImpl* histogram : batch) {
+      delete histogram;
+    }
   }
 }
 
@@ -1209,7 +1205,11 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
       return true;
     }
     histograms_to_cleanup_.push_back(hist.id());
-    histograms_to_delete_.push_back(&hist);
+    if (histograms_to_delete_.empty() ||
+        histograms_to_delete_.back().size() >= Allocator::MaxDeletesPerChunk) {
+      histograms_to_delete_.emplace_back();
+    }
+    histograms_to_delete_.back().push_back(&hist);
     if (!hist_drain_posted_) {
       hist_drain_posted_ = true;
       post_dispatcher = main_thread_dispatcher_;
@@ -1239,7 +1239,10 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
       return;
     }
     histogram_ids->swap(histograms_to_cleanup_);
-    batch.swap(histograms_to_delete_);
+    if (!histograms_to_delete_.empty()) {
+      batch = std::move(histograms_to_delete_.front());
+      histograms_to_delete_.pop_front();
+    }
   }
   if (!histogram_ids->empty() && tls_cache_ != nullptr) {
     tls_cache_->runOnAllThreads([histogram_ids](OptRef<TlsCache> tls_cache) {
@@ -1247,13 +1250,6 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
     });
   }
   for (ParentHistogramImpl* histogram : batch) {
-    main_thread_histograms_to_delete_.push_back(histogram);
-  }
-  const size_t num_to_delete =
-      std::min(main_thread_histograms_to_delete_.size(), Allocator::MaxDeletesPerChunk);
-  for (size_t i = 0; i < num_to_delete; ++i) {
-    ParentHistogramImpl* histogram = main_thread_histograms_to_delete_.front();
-    main_thread_histograms_to_delete_.pop_front();
     delete histogram;
   }
   OptRef<Event::Dispatcher> next_iteration_dispatcher;
@@ -1262,7 +1258,7 @@ void ThreadLocalStoreImpl::drainHistogramsToDelete() {
     if (shutting_down_) {
       return;
     }
-    if (!main_thread_histograms_to_delete_.empty() || !histograms_to_delete_.empty()) {
+    if (!histograms_to_delete_.empty()) {
       // Keep hist_drain_posted_ == true so workers do not post same-iteration
       // callbacks while yielding to the next event-loop iteration.
       next_iteration_dispatcher = main_thread_dispatcher_;

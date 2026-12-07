@@ -30,7 +30,6 @@ Allocator::~Allocator() {
   ASSERT(counters_.empty());
   ASSERT(gauges_.empty());
   ASSERT(stats_to_delete_.empty());
-  ASSERT(main_thread_delete_queue_.empty());
 
 #ifndef NDEBUG
   // Move deleted stats into the sets for the ASSERTs in removeFromSetLockHeld to function.
@@ -601,7 +600,7 @@ void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
 }
 
 void Allocator::shutdownThreading() {
-  std::vector<Metric*> stats_to_delete;
+  absl::chunked_queue<std::vector<Metric*>> stats_to_delete;
   {
     Thread::LockGuard lock(mutex_);
     deferred_delete_active_.store(false, std::memory_order_release);
@@ -611,19 +610,19 @@ void Allocator::shutdownThreading() {
     stats_to_delete.swap(stats_to_delete_);
   }
   next_drain_cb_.reset();
-  for (Metric* metric : stats_to_delete) {
-    delete metric;
-  }
-  absl::chunked_queue<Metric*> remaining_stats;
-  remaining_stats.swap(main_thread_delete_queue_);
-  for (Metric* metric : remaining_stats) {
-    delete metric;
+  for (const std::vector<Metric*>& batch : stats_to_delete) {
+    for (Metric* metric : batch) {
+      delete metric;
+    }
   }
 }
 
 OptRef<Event::Dispatcher> Allocator::enqueueDeferredDeleteLockHeld(Metric* metric) {
   ASSERT(isDeferredDeleteEnabledLockHeld());
-  stats_to_delete_.push_back(metric);
+  if (stats_to_delete_.empty() || stats_to_delete_.back().size() >= MaxDeletesPerChunk) {
+    stats_to_delete_.emplace_back();
+  }
+  stats_to_delete_.back().push_back(metric);
   if (!drain_posted_) {
     drain_posted_ = true;
     return main_thread_dispatcher_;
@@ -647,15 +646,12 @@ void Allocator::drainStatsToDelete() {
     if (!deferredDeleteActive()) {
       return;
     }
-    batch.swap(stats_to_delete_);
+    if (!stats_to_delete_.empty()) {
+      batch = std::move(stats_to_delete_.front());
+      stats_to_delete_.pop_front();
+    }
   }
   for (Metric* metric : batch) {
-    main_thread_delete_queue_.push_back(metric);
-  }
-  const size_t num_to_delete = std::min(main_thread_delete_queue_.size(), MaxDeletesPerChunk);
-  for (size_t i = 0; i < num_to_delete; ++i) {
-    Metric* metric = main_thread_delete_queue_.front();
-    main_thread_delete_queue_.pop_front();
     delete metric;
   }
   OptRef<Event::Dispatcher> next_iteration_dispatcher;
@@ -664,7 +660,7 @@ void Allocator::drainStatsToDelete() {
     if (!deferredDeleteActive()) {
       return;
     }
-    if (!main_thread_delete_queue_.empty() || !stats_to_delete_.empty()) {
+    if (!stats_to_delete_.empty()) {
       // Keep drain_posted_ == true so workers do not post same-iteration
       // callbacks while yielding to the next event-loop iteration.
       next_iteration_dispatcher = main_thread_dispatcher_;

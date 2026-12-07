@@ -668,9 +668,10 @@ private:
   bool hist_drain_posted_ ABSL_GUARDED_BY(hist_mutex_){false};
   const std::shared_ptr<std::atomic<bool>> hist_drain_alive_{
       std::make_shared<std::atomic<bool>>(false)};
-  std::vector<ParentHistogramImpl*> histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
-  // Main-thread-only queue drained in chunks of Allocator::MaxDeletesPerChunk.
-  absl::chunked_queue<ParentHistogramImpl*> main_thread_histograms_to_delete_;
+  // FIFO queue of histogram deletion chunks (each capped at Allocator::MaxDeletesPerChunk),
+  // drained one chunk per main-thread event-loop iteration.
+  absl::chunked_queue<std::vector<ParentHistogramImpl*>>
+      histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
   Event::SchedulableCallbackPtr next_hist_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because the

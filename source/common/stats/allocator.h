@@ -194,11 +194,9 @@ private:
   std::atomic<bool> deferred_delete_active_{false};
   bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
   const std::shared_ptr<std::atomic<bool>> drain_alive_{std::make_shared<std::atomic<bool>>(false)};
-  std::vector<Metric*> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
-
-  // Main-thread-only queue drained in chunks of MaxDeletesPerChunk to avoid
-  // starving the main-thread event loop during large stat teardowns.
-  absl::chunked_queue<Metric*> main_thread_delete_queue_;
+  // FIFO queue of deletion chunks (each capped at MaxDeletesPerChunk) drained
+  // one chunk per main-thread event-loop iteration to avoid starving I/O and timers.
+  absl::chunked_queue<std::vector<Metric*>> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
   Event::SchedulableCallbackPtr next_drain_cb_;
 
   // Retain storage for deleted stats; these are no longer in maps because
