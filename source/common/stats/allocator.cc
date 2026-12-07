@@ -115,15 +115,16 @@ public:
     // Cache alloc_ on the stack before enqueueing: once alloc.mutex_ is
     // released, the main thread (via drainStatsToDelete() or shutdownThreading(),
     // which runs before workers stop in InstanceBase::terminate()) can delete
-    // `this` before postDrainStatsToDelete() runs.
+    // `this` before postDrainStatsToDelete() runs. Without grabbing the stack reference
+    // to alloc, AllocatorTest.DeferredDeleteShutdownInterleaving fails under asan.
     Allocator& alloc = alloc_;
     OptRef<Event::Dispatcher> post_dispatcher;
     {
-      Thread::LockGuard lock(alloc.mutex_);
+      Thread::LockGuard lock(alloc_.mutex_);
       if (--ref_count_ != 0) {
         return false;
       }
-      alloc.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
+      alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
       Metric* metric = removeFromSetLockHeld();
       // Once the ref-count reaches zero and the stat is removed from the active
       // set, there are three cases to handle:
@@ -135,11 +136,16 @@ public:
       // 3. Deferred deletion is enabled and no drain is posted: enqueue the
       //    stat, capture the main-thread dispatcher, post the drain callback
       //    after releasing alloc.mutex_, and return false.
-      if (!alloc.isDeferredDeleteEnabledLockHeld()) {
+      if (!alloc_.isDeferredDeleteEnabledLockHeld()) {
         return true;
       }
-      post_dispatcher = alloc.enqueueDeferredDeleteLockHeld(metric);
+      post_dispatcher = alloc_.enqueueDeferredDeleteLockHeld(metric);
     }
+
+    // During a shutdown, it's possible 'this' has already been deleted so
+    // we use a local reference to alloc rather than alloc_ after releasing
+    // the lock.
+
     if (post_dispatcher.has_value()) {
       alloc.sync().syncPoint(Allocator::PostDrainSyncPoint);
       alloc.postDrainStatsToDelete(post_dispatcher.ref());
