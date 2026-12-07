@@ -30,11 +30,11 @@ Slow clients hold streams or connections open
     :ref:`transport_socket_connect_timeout <envoy_v3_api_field_config.listener.v3.FilterChain.transport_socket_connect_timeout>`
     for TLS handshakes.
 Idle connections are closed too soon, or kept open too long
-    HTTP connections close after an
-    :ref:`idle_timeout <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.idle_timeout>` of an
-    hour without requests, and TCP proxy connections after an
-    :ref:`idle_timeout <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.idle_timeout>`
-    of an hour without traffic.
+    An HTTP connection is closed when it has had no requests for its
+    :ref:`idle_timeout <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.idle_timeout>`, and a
+    TCP proxy connection when it has had no traffic for its
+    :ref:`idle_timeout <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.idle_timeout>`.
+    Both are an hour by default.
 Clients stick to one Envoy of a pool, or to old upstream addresses
     Set :ref:`max_connection_duration <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.max_connection_duration>`,
     so that connections are drained and reopened.
