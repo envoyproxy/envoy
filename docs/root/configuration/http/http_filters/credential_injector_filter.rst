@@ -31,33 +31,25 @@ Generic credential injector
 
 Here is an example configuration with Generic credential, which injects an HTTP Basic Auth credential into the proxied requests.
 
-.. literalinclude:: _include/credential-injector-generic-filter.yaml
-    :language: yaml
-    :lines: 29-39
-    :linenos:
-    :lineno-start: 29
-    :caption: :download:`credential-injector-filter.yaml <_include/credential-injector-generic-filter.yaml>`
+.. yamlinclude:: _include/credential-injector-generic-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.credential_injector]
 
 
 Credential which is being used to inject a ``Basic Auth`` credential into the proxied requests:
 
-.. literalinclude:: _include/credential-injector-generic-filter.yaml
-    :language: yaml
-    :lines: 57-60
-    :linenos:
-    :lineno-start: 57
-    :caption: :download:`credential-injector-filter.yaml <_include/credential-injector-generic-filter.yaml>`
+.. yamlinclude:: _include/credential-injector-generic-filter.yaml
+    :path: static_resources.secrets[name=credential]
 
 It can also be configured to inject a ``Bearer`` token into the proxied requests.
 
 Credential for ``Bearer`` token:
 
-.. literalinclude:: _include/credential-injector-generic-filter.yaml
-    :language: yaml
-    :lines: 61-64
-    :linenos:
-    :lineno-start: 61
-    :caption: :download:`credential-injector-filter.yaml <_include/credential-injector-generic-filter.yaml>`
+.. yamlinclude:: _include/credential-injector-generic-filter.yaml
+    :path: static_resources.secrets[name=credential-bearer]
 
 Using header_value_prefix
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -94,12 +86,12 @@ OAuth2 credential injector (client credential grant)
 
 Here is an example configuration with OAuth2 client credential injector, which injects an OAuth2 token into the proxied requests.
 
-.. literalinclude:: _include/credential-injector-oauth2-filter.yaml
-    :language: yaml
-    :lines: 25-39
-    :linenos:
-    :lineno-start: 25
-    :caption: :download:`credential-injector-filter.yaml <_include/credential-injector-oauth2-filter.yaml>`
+.. yamlinclude:: _include/credential-injector-oauth2-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.credential_injector]
 
 Statistics
 ----------

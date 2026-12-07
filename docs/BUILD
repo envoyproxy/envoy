@@ -240,6 +240,7 @@ SPHINX_EXEC_PROPERTIES = envoy_exec_properties(
 
 # Sphinx, and the theme and the extensions that `conf.py` uses.
 SPHINX_DEPS = [
+    "@envoy_toolshed//sphinx/ext:yaml_include",
     requirement("pyyaml"),
     requirement("sphinx"),
     requirement("sphinx-copybutton"),

@@ -105,13 +105,16 @@ and use the first value found for key ``x-foo-key`` as the scope key.
 Specifically, if the ``Addr`` header value is ``foo=1;x-foo-key=bar;x-bar-key=something-else``, then ``bar``
 will be computed as the scope key to look up for corresponding route configuration.
 
-.. literalinclude:: /_configs/route/route-scope.yaml
-    :language: yaml
-    :lines: 11-46
-    :emphasize-lines: 12-18, 24-25
-    :linenos:
-    :lineno-start: 11
-    :caption: :download:`route-scope.yaml </_configs/route/route-scope.yaml>`
+.. yamlinclude:: /_configs/route/route-scope.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.scoped_routes
+    :emphasize:
+       scope_key_builder.fragments
+       scoped_route_configurations_list.scoped_route_configurations[name=scoped_route_0]
+          key.fragments
 
 For a key to match a :ref:`ScopedRouteConfiguration <envoy_v3_api_msg_config.route.v3.ScopedRouteConfiguration>`,
 the number of fragments in the computed key has to match that of the
@@ -274,13 +277,13 @@ do this for ``:authority`` in some cases).
 To use the generic matching tree, specify a matcher on a virtual host with a :ref:`Route <envoy_v3_api_msg_config.route.v3.Route>`
 or :ref:`RouteList <envoy_v3_api_msg_config.route.v3.RouteList>` as the action:
 
-.. literalinclude:: /_configs/route/route-match-tree.yaml
-    :language: yaml
-    :lines: 11-83
-    :emphasize-lines: 14-71
-    :linenos:
-    :lineno-start: 11
-    :caption: :download:`route-scope.yaml </_configs/route/route-match-tree.yaml>`
+.. yamlinclude:: /_configs/route/route-match-tree.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       matcher
 
 This allows resolving the same ``Route`` proto message used for the ``routes``-based routing using the additional
 matching flexibility provided by the generic matching framework.

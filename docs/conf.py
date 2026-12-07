@@ -170,6 +170,7 @@ extensions = [
     'sphinxext.rediraffe',
     'sphinxcontrib.httpdomain',
     'sphinxcontrib.jquery',
+    'yaml_include',
 ]
 
 release_level = _config('release_level')
