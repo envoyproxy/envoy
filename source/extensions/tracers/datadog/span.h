@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 
 #include "envoy/common/time.h"
 #include "envoy/tracing/trace_driver.h"
@@ -31,7 +32,13 @@ namespace Datadog {
  */
 class Span : public Tracing::Span {
 public:
-  explicit Span(datadog::tracing::Span&& span, bool use_local_decision = false);
+  /**
+   * @param service_name_override name of the tag whose value also sets the
+   * span's service name, or empty to disable. Copied, because a span may
+   * outlive the tracer that created it.
+   */
+  explicit Span(datadog::tracing::Span&& span, bool use_local_decision = false,
+                absl::string_view service_name_override = {});
 
   const datadog::tracing::Optional<datadog::tracing::Span>& impl() const;
 
@@ -55,6 +62,7 @@ public:
 private:
   datadog::tracing::Optional<datadog::tracing::Span> span_;
   const bool use_local_decision_{false};
+  const std::string service_name_override_;
 };
 
 } // namespace Datadog
