@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,6 @@
 #include "source/server/generic_factory_context.h"
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/types/optional.h"
 #include "xds/type/matcher/v3/matcher.pb.h"
 
 namespace Envoy {
@@ -203,7 +203,7 @@ private:
   // Populated only when reuse_factories_ is true. Keyed by match name.
   absl::flat_hash_map<std::string, ReusableFactorySharedPtr> reusable_factories_;
   // Set only when reuse_factories_ is true and the cluster has matches.
-  absl::optional<TransportSocketReuseStats> reuse_stats_;
+  std::optional<TransportSocketReuseStats> reuse_stats_;
   FactoryMatch default_match_;
   std::vector<FactoryMatch> matches_;
 
