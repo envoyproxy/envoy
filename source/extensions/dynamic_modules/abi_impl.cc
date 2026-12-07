@@ -1863,7 +1863,7 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_fie
           envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
 
-WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_number, false,
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_int, false,
           envoy_dynamic_module_type_access_logger_envoy_ptr,
           envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
           envoy_dynamic_module_type_module_buffer, int64_t*)

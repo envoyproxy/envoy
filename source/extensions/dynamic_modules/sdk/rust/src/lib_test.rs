@@ -17388,7 +17388,7 @@ pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_f
 }
 
 #[no_mangle]
-pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
   logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
   source: abi::envoy_dynamic_module_type_filter_state_source,
   key: abi::envoy_dynamic_module_type_module_buffer,
@@ -17407,7 +17407,7 @@ pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_f
 
 #[test]
 fn test_access_logger_filter_state_fields() {
-  use abi::envoy_dynamic_module_type_filter_state_source::{Downstream, Upstream};
+  use abi::envoy_dynamic_module_type_filter_state_source::{Stream, Upstream};
   let key = "connection.state";
   for ip in ["192.0.2.7", "2001:db8::7", ""] {
     let mut value = ip.to_owned();
@@ -17422,13 +17422,13 @@ fn test_access_logger_filter_state_fields() {
     assert_eq!(value.as_ptr(), result.as_slice().as_ptr());
     assert_eq!(
       Some(8443),
-      ctx.get_filter_state_field_number(Upstream, key, "port")
+      ctx.get_filter_state_field_int(Upstream, key, "port")
     );
     assert!(ctx
       .get_filter_state_field_string(Upstream, key, "port")
       .is_none());
     assert!(ctx
-      .get_filter_state_field_number(Upstream, key, "ip")
+      .get_filter_state_field_int(Upstream, key, "ip")
       .is_none());
     assert!(ctx
       .get_filter_state_field_string(Upstream, key, "missing")
@@ -17437,10 +17437,10 @@ fn test_access_logger_filter_state_fields() {
       .get_filter_state_field_string(Upstream, "missing", "ip")
       .is_none());
     assert!(ctx
-      .get_filter_state_field_string(Downstream, key, "ip")
+      .get_filter_state_field_string(Stream, key, "ip")
       .is_none());
     assert!(ctx
-      .get_filter_state_field_number(Downstream, key, "port")
+      .get_filter_state_field_int(Stream, key, "port")
       .is_none());
   }
 }

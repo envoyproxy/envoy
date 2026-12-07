@@ -9476,8 +9476,18 @@ unsafe extern "C" {
  envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.*/
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum envoy_dynamic_module_type_filter_state_source {
-    Downstream = 0,
+    /** The filter state of the stream being logged. For a downstream access log, this is the
+ downstream request's filter state. For a router upstream log, the logged stream is the upstream
+ request, so this is that request's own filter state.*/
+    Stream = 0,
+    /** The filter state of the connection used by the logged stream's selected upstream attempt. It is
+ empty until that attempt's connection is ready, so an attempt that never reached that point
+ reads nothing.*/
     Upstream = 1,
+    /** Not a source. Pins the type to a stable 32 bit size and widens its value range, so that a
+ source a newer ABI defines can be held and rejected by an Envoy that does not know it without
+ undefined behavior.*/
+    Sentinel = 2147483647,
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
@@ -9489,10 +9499,10 @@ unsafe extern "C" {
  @param key is the filter state object key.
  @param field is the field name understood by that object.
  @param result receives the borrowed string, or an empty buffer when this returns false.
- @return true if the field holds a string. False if the source has no filter state, which for
- the upstream source includes a stream without a selected upstream connection, if no object is
- stored under the key, if the object does not support field access, if the object has no value
- for the field, or if the field holds a number.*/
+ @return true if the field holds a string. False if the source is not one this Envoy knows, if the
+ source has no filter state, which for the upstream source includes a stream without a selected
+ upstream connection, if no object is stored under the key, if the object does not support field
+ access, if the object has no value for the field, or if the field holds a number.*/
     pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         source: envoy_dynamic_module_type_filter_state_source,
@@ -9513,7 +9523,7 @@ unsafe extern "C" {
  @return true if the field holds an integer. False in the same cases as
  envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
  field returns false and an integer field returns true.*/
-    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         source: envoy_dynamic_module_type_filter_state_source,
         key: envoy_dynamic_module_type_module_buffer,

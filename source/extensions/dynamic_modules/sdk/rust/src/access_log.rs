@@ -1281,7 +1281,7 @@ impl LogContext {
   ///
   /// Returns `None` in the same cases as [`Self::get_filter_state_field_string`], except that a
   /// string field returns `None` and an integer field returns its value.
-  pub fn get_filter_state_field_number(
+  pub fn get_filter_state_field_int(
     &self,
     source: abi::envoy_dynamic_module_type_filter_state_source,
     key: &str,
@@ -1289,7 +1289,7 @@ impl LogContext {
   ) -> Option<i64> {
     let mut result: i64 = 0;
     if unsafe {
-      abi::envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+      abi::envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
         self.envoy_ptr,
         source,
         abi::envoy_dynamic_module_type_module_buffer {

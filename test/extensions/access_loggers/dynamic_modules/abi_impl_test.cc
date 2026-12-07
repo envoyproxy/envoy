@@ -924,13 +924,24 @@ TEST_F(DynamicModuleAccessLogAbiTest, ReadsSelectedUpstreamConnectionStateAtLogT
   second_connection.reset();
   EXPECT_TRUE(read());
 
+  // The integer getter reads the same selected connection's state.
+  int64_t port = 0;
+  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Upstream, Key, PortField, &port));
+  EXPECT_EQ(8443, port);
+  // The stream's own filter state has no such object, so the upstream source is what was read.
+  port = 0;
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, PortField, &port));
+  EXPECT_EQ(0, port);
+
   // The stream's own filter state is a different source.
   EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
-      env_ptr, envoy_dynamic_module_type_filter_state_source_Downstream, Key, IpField, &result));
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, IpField, &result));
   EXPECT_EQ(nullptr, result.ptr);
 }
 
-TEST_F(DynamicModuleAccessLogAbiTest, ReadsDownstreamFilterStateFields) {
+TEST_F(DynamicModuleAccessLogAbiTest, ReadsStreamFilterStateFields) {
   Formatter::Context log_context(nullptr, nullptr, nullptr);
   void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
   stream_info_.filterState()->setData(std::string(Key.ptr, Key.length),
@@ -938,11 +949,11 @@ TEST_F(DynamicModuleAccessLogAbiTest, ReadsDownstreamFilterStateFields) {
                                       StreamInfo::FilterState::FilterChain);
   envoy_dynamic_module_type_envoy_buffer result{"stale", 5};
   EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
-      env_ptr, envoy_dynamic_module_type_filter_state_source_Downstream, Key, IpField, &result));
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, IpField, &result));
   EXPECT_EQ("192.0.2.9", absl::string_view(result.ptr, result.length));
   int64_t number = 0;
-  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
-      env_ptr, envoy_dynamic_module_type_filter_state_source_Downstream, Key, PortField, &number));
+  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+      env_ptr, envoy_dynamic_module_type_filter_state_source_Stream, Key, PortField, &number));
   EXPECT_EQ(8443, number);
 }
 
@@ -961,7 +972,7 @@ TEST_F(DynamicModuleAccessLogAbiTest, FilterStateFieldFalseCases) {
         env_ptr, upstream, Key, field, &result));
     EXPECT_EQ(nullptr, result.ptr);
     EXPECT_EQ(0, result.length);
-    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
         env_ptr, upstream, Key, field, &number));
     EXPECT_EQ(7, number);
   };
@@ -982,9 +993,26 @@ TEST_F(DynamicModuleAccessLogAbiTest, FilterStateFieldFalseCases) {
   EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
       env_ptr, upstream, Key, PortField, &result));
   EXPECT_EQ(nullptr, result.ptr);
-  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_number(
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
       env_ptr, upstream, Key, IpField, &number));
   EXPECT_EQ(7, number);
+
+  // A source this Envoy does not know, such as one a newer ABI defines, reads nothing from either
+  // filter state even though both hold the object.
+  stream_info_.filterState()->setData(std::string(Key.ptr, Key.length),
+                                      std::make_shared<FieldObject>("192.0.2.2"),
+                                      StreamInfo::FilterState::FilterChain);
+  for (const auto unknown : {static_cast<envoy_dynamic_module_type_filter_state_source>(2),
+                             envoy_dynamic_module_type_filter_state_source_Sentinel}) {
+    result = {"stale", 5};
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        env_ptr, unknown, Key, IpField, &result));
+    EXPECT_EQ(nullptr, result.ptr);
+    EXPECT_EQ(0, result.length);
+    EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        env_ptr, unknown, Key, PortField, &number));
+    EXPECT_EQ(7, number);
+  }
 }
 
 TEST_F(DynamicModuleAccessLogAbiTest, GetFilterStateAlwaysFalse) {

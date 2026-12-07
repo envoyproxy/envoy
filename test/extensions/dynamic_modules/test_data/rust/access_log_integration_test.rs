@@ -194,8 +194,8 @@ impl AccessLogger for TestAccessLogger {
       "test_key",
       "test_field",
     );
-    let _fs_number = ctx.get_filter_state_field_number(
-      abi::envoy_dynamic_module_type_filter_state_source::Downstream,
+    let _fs_number = ctx.get_filter_state_field_int(
+      abi::envoy_dynamic_module_type_filter_state_source::Stream,
       "test_key",
       "test_field",
     );
