@@ -286,6 +286,21 @@ absl::Status applyCompliancePolicyToSsl(
     SSL* ssl);
 
 /**
+ * Applies params to a single connection. Fields a custom handshaker provides (per the two
+ * capability flags) are skipped, and the compliance policy is applied last.
+ */
+absl::Status applyTlsParamsToSsl(const Ssl::TlsParams& params, bool provides_ciphers_and_curves,
+                                 bool provides_sigalgs, SSL* ssl);
+
+/**
+ * Like applyTlsParamsToSsl, for a connection that must not fall back to the TLS library's defaults:
+ * if params cannot be applied, the connection's handshake is made to fail.
+ */
+absl::Status applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
+                                                bool provides_ciphers_and_curves,
+                                                bool provides_sigalgs, SSL* ssl);
+
+/**
  * The subset of certificate-level params that Envoy is responsible for applying. Fields a custom
  * handshaker owns (per its capabilities) are returned empty so callers skip them rather than
  * overwriting the handshaker's configuration. The references alias params, which must outlive them.
