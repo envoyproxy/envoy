@@ -56,7 +56,10 @@ public:
  *
  * If it returns a AsyncHostSelectionHandle handle, the load balancer guarantees an
  * eventual call to LoadBalancerContext::onAsyncHostSelection unless
- * AsyncHostSelectionHandle::cancel is called.
+ * AsyncHostSelectionHandle::cancel is called. The load balancer may keep the context it was given
+ * until then, so the caller keeps the context valid until onAsyncHostSelection runs or it calls
+ * cancel. A load balancer that wraps the context for a child load balancer keeps its wrapper alive
+ * for as long as the handle it returns.
  */
 struct HostSelectionResponse {
   HostSelectionResponse(HostConstSharedPtr host,

@@ -11,6 +11,27 @@ namespace Envoy {
 namespace Extensions {
 namespace Clusters {
 namespace Aggregate {
+namespace {
+
+// Owns the context a child cluster keeps for an asynchronous host selection, together with the
+// child's handle, so the context outlives every call the child can make on it.
+class AggregateAsyncHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
+public:
+  AggregateAsyncHostSelectionHandle(std::unique_ptr<AggregateLoadBalancerContext> context,
+                                    std::unique_ptr<Upstream::AsyncHostSelectionHandle> child)
+      : context_(std::move(context)), child_(std::move(child)) {}
+
+  // Upstream::AsyncHostSelectionHandle
+  void cancel() override { child_->cancel(); }
+
+private:
+  // Declared before the child's handle so that it is destroyed after it, since the child's handle
+  // may still refer to the context.
+  std::unique_ptr<AggregateLoadBalancerContext> context_;
+  std::unique_ptr<Upstream::AsyncHostSelectionHandle> child_;
+};
+
+} // namespace
 
 Cluster::Cluster(const envoy::config::cluster::v3::Cluster& cluster,
                  const envoy::extensions::clusters::aggregate::v3::ClusterConfig& config,
@@ -162,13 +183,21 @@ AggregateClusterLoadBalancer::LoadBalancerImpl::chooseHost(Upstream::LoadBalance
       choosePriority(random_.random(), priority_loads->healthy_priority_load_,
                      priority_loads->degraded_priority_load_);
 
-  AggregateLoadBalancerContext aggregate_context(
+  // A child that selects its host asynchronously keeps this context until the selection completes,
+  // so it lives on the heap and the returned handle owns it.
+  auto aggregate_context = std::make_unique<AggregateLoadBalancerContext>(
       context, priority_pair.second,
       priority_context_.priority_to_cluster_[priority_pair.first].first);
 
   Upstream::ThreadLocalCluster* cluster =
       priority_context_.priority_to_cluster_[priority_pair.first].second;
-  return cluster->loadBalancer().chooseHost(&aggregate_context);
+  Upstream::HostSelectionResponse response =
+      cluster->loadBalancer().chooseHost(aggregate_context.get());
+  if (response.cancelable != nullptr) {
+    response.cancelable = std::make_unique<AggregateAsyncHostSelectionHandle>(
+        std::move(aggregate_context), std::move(response.cancelable));
+  }
+  return response;
 }
 
 Upstream::HostSelectionResponse
