@@ -9,6 +9,7 @@
 #include "envoy/http/codes.h"
 #include "envoy/network/transport_socket.h"
 #include "envoy/router/router.h"
+#include "envoy/server/upstream_factory_context.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/upstream/types.h"
 #include "envoy/upstream/upstream.h"
@@ -400,6 +401,21 @@ public:
   virtual absl::StatusOr<LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext& factory_context,
              const Protobuf::Message& config) PURE;
+
+  /**
+   * Validates and creates a load balancer config from typed proto config and upstream factory
+   * context. An init target added to the cluster's init manager holds its warming. Composite
+   * policies still load their child through loadConfig.
+   *
+   * @param factory_context supplies the cluster's upstream factory context.
+   * @param config supplies the typed proto config of the load balancer.
+   * @return LoadBalancerConfigPtr a new load balancer config or error.
+   */
+  virtual absl::StatusOr<LoadBalancerConfigPtr>
+  createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& factory_context,
+                           const Protobuf::Message& config) {
+    return loadConfig(factory_context.serverFactoryContext(), config);
+  }
 
   /**
    * This method is used to validate and create load balancer config from legacy proto config.

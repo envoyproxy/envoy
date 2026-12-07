@@ -725,7 +725,7 @@ TEST_F(GrpcMuxFailoverTest, CloseStreamWhenConnectedToFailover) {
 
 // Validates that the failover stream is not established from the callback of
 // the primary stream that observes the second failure, but once the timer expires.
-TEST_F(GrpcMuxFailoverTest, FailoverEstablishedOnTimerAfterPrimaryTwoFailures) {
+TEST_F(GrpcMuxFailoverTest, FailoverNotEstablishedUntilTimerAfterPrimaryTwoFailures) {
   connectingToPrimary();
 
   EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));
@@ -744,7 +744,7 @@ TEST_F(GrpcMuxFailoverTest, FailoverEstablishedOnTimerAfterPrimaryTwoFailures) {
 
 // Validates that a call to establishNewStream before the timer expires
 // disables the timer and establishes the failover stream.
-TEST_F(GrpcMuxFailoverTest, EstablishNewStreamBeforeFailoverConnectTimer) {
+TEST_F(GrpcMuxFailoverTest, EstablishNewStreamBeforeTimerDisablesTimerAndConnectsToFailover) {
   connectingToPrimary();
 
   EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));
@@ -762,7 +762,7 @@ TEST_F(GrpcMuxFailoverTest, EstablishNewStreamBeforeFailoverConnectTimer) {
 
 // Validates that closing the stream before the timer expires disables the
 // timer, so that the failover stream is not established after it.
-TEST_F(GrpcMuxFailoverTest, CloseStreamBeforeFailoverConnectTimer) {
+TEST_F(GrpcMuxFailoverTest, CloseStreamBeforeTimerDisablesTimerAndDoesNotConnectToFailover) {
   connectingToPrimary();
 
   EXPECT_CALL(grpc_mux_callbacks_, onEstablishmentFailure(true));

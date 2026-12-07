@@ -1568,8 +1568,7 @@ ClusterInfoImpl::ClusterInfoImpl(
   if (config.has_load_balancing_policy() ||
       config.lb_policy() == envoy::config::cluster::v3::Cluster::LOAD_BALANCING_POLICY_CONFIG) {
     // If load_balancing_policy is set we will use it directly, ignoring lb_policy.
-
-    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, server_context), creation_status);
+    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, upstream_context_), creation_status);
   } else {
     // If load_balancing_policy is not set, we will try to convert legacy lb_policy
     // to load_balancing_policy and use it.
@@ -1717,7 +1716,7 @@ ClusterInfoImpl::ClusterInfoImpl(
 // Configures the load balancer based on config.load_balancing_policy
 absl::Status
 ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                     Server::Configuration::ServerFactoryContext& context) {
+                                     Server::Configuration::UpstreamFactoryContext& context) {
   // Check if load_balancing_policy is set first.
   if (!config.has_load_balancing_policy()) {
     return absl::InvalidArgumentError("cluster: field load_balancing_policy need to be set");
@@ -1748,11 +1747,11 @@ ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& 
       // Load and validate the configuration.
       auto proto_message = factory->createEmptyConfigProto();
       RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-          policy.typed_extension_config().typed_config(), context.messageValidationVisitor(),
-          *proto_message));
+          policy.typed_extension_config().typed_config(),
+          context.serverFactoryContext().messageValidationVisitor(), *proto_message));
 
       load_balancer_factory_ = factory;
-      auto lb_config_or_error = factory->loadConfig(context, *proto_message);
+      auto lb_config_or_error = factory->createLoadBalancerConfig(context, *proto_message);
       RETURN_IF_NOT_OK_REF(lb_config_or_error.status());
       load_balancer_config_ = std::move(lb_config_or_error.value());
       break;
@@ -1907,9 +1906,24 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
   if (cluster.has_transport_socket_matcher()) {
     matcher = makeOptRefFromPtr(&cluster.transport_socket_matcher());
   }
+  // The cluster being replaced, if any, is still active while its successor is built on the main
+  // thread, so its unchanged transport socket factories can be reused.
+  const TransportSocketMatcherImpl* previous_matcher = nullptr;
+  uint64_t socket_reuse_key = 0;
+  if (!cluster.transport_socket_matches().empty() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")) {
+    socket_reuse_key = TransportSocketMatcherImpl::reuseKey(cluster);
+    OptRef<const Cluster> previous_cluster =
+        server_context.clusterManager().getActiveCluster(cluster.name());
+    if (previous_cluster.has_value()) {
+      previous_matcher = dynamic_cast<const TransportSocketMatcherImpl*>(
+          &previous_cluster->info()->transportSocketMatcher());
+    }
+  }
   auto socket_matcher_or_error = TransportSocketMatcherImpl::create(
       cluster.transport_socket_matches(), matcher, *transport_factory_context_,
-      socket_factory_or_error.value(), *stats_scope);
+      socket_factory_or_error.value(), *stats_scope, previous_matcher, socket_reuse_key);
   SET_AND_RETURN_IF_NOT_OK(socket_matcher_or_error.status(), creation_status);
   auto socket_matcher = std::move(*socket_matcher_or_error);
   const bool matcher_supports_alpn = socket_matcher->allMatchesSupportAlpn();
