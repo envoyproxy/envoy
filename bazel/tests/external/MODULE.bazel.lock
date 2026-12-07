@@ -8999,10 +8999,6 @@
             "https://files.pythonhosted.org/packages/ff/6c/387b0e4f756a282831c1d9fc6aeb6c51ca4507ca202767c8de15ce9b12e2/charset_normalizer-3.5.2-cp37-abi3-musllinux_1_2_ppc64le.whl": "sha256:9b7f416ff0978e2f2249330527f0ad6fa02f4932e6199692d3b52da2048c19e4",
             "https://files.pythonhosted.org/packages/ff/ac/21d5c6b972285c5f095ff78afdc99f3539e3985dfcf7ff1cfbe9e772f529/charset_normalizer-3.5.2-cp310-cp310-musllinux_1_2_s390x.whl": "sha256:50e3adfb96fc189eb27b1cf62d3b598b89b4bb0420d93a3d3e42e137409011be"
           },
-          "colorama": {
-            "https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl": "sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
-            "https://files.pythonhosted.org/packages/d8/53/6f443c9a4a8358a93a6792e2acffb9d9d5cb0a5cfd8802644b7b1c9a02e4/colorama-0.4.6.tar.gz": "sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44"
-          },
           "coloredlogs": {
             "https://files.pythonhosted.org/packages/a7/06/3d6badcf13db419e25b07041d9c7b4a2c331d3f4e7134445ec5df57714cd/coloredlogs-15.0.1-py2.py3-none-any.whl": "sha256:612ee75c546f53e92e70049c9dbfcc18c935a2b9a53b66085ce9ef6a6e5c0934",
             "https://files.pythonhosted.org/packages/cc/c7/eed8f27100517e8c0e6b923d5f0845d0cb99763da6fdee00478f91db7325/coloredlogs-15.0.1.tar.gz": "sha256:7c991aa71a4577af2f82600d8f8f3a89f936baeaf9b50a9c197da014e5bf16b0"
@@ -9155,10 +9151,6 @@
           "envoy-docker-utils": {
             "https://files.pythonhosted.org/packages/ad/29/a9f62e03e25a836c42c8bfbcb114e8f37a779ebc8d94522dd3c8aa3a2275/envoy_docker_utils-0.1.1-py3-none-any.whl": "sha256:2375ae633783c07652f42c86e2db190cb34f4d0486468b8a475cf3417a8d67b5",
             "https://files.pythonhosted.org/packages/b2/ed/7b7d370490d0d28a385eb33c74462301b1e81a9ffd84634b24200ff2f618/envoy_docker_utils-0.1.1.tar.gz": "sha256:9c3df7ca912972f17469661f56b29cd7785705bf2176606dbfded283dab85f4d"
-          },
-          "envoy-docs-sphinx-runner": {
-            "https://files.pythonhosted.org/packages/3f/04/47dbdfecdb676d3cd7633e2de01f096705d932a8f2a33ae0592857f398a6/envoy_docs_sphinx_runner-0.3.2.tar.gz": "sha256:76ca59da2237b6aabc453ed067808aa7d603913e1de0ad8b2db3dddee99190be",
-            "https://files.pythonhosted.org/packages/ea/9b/f2b88220e0aa05d15a9853ee1d9052a1973995d9b64d9e62ddcf37255aa4/envoy_docs_sphinx_runner-0.3.2-py3-none-any.whl": "sha256:fb66b380809bf910e45c904477510c0ccb2c808f65ff7a8794d9c65ab3d3bbae"
           },
           "envoy-github-release": {
             "https://files.pythonhosted.org/packages/09/ef/a3d1770a04cfe43bc4f0072d9ee185dc5e9a9b5b752eb1ed7b57bfd80398/envoy_github_release-0.1.2.tar.gz": "sha256:30f31f1767112719c098b1ea3cdb610fd60719944a1e9c23e94d219c12a626d9",
