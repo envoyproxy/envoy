@@ -4,7 +4,7 @@ sphinxcontrib-applehelp>=1.0.8
 sphinxcontrib-devhelp>=1.0.6
 sphinxcontrib.googleanalytics
 sphinxcontrib-htmlhelp>=2.0.5
-sphinxcontrib-httpdomain>=2.0.0
+sphinxcontrib-httpdomain>=2.2.1
 sphinxcontrib-jquery>=4.1
 sphinxcontrib-qthelp>=1.0.7
 sphinxcontrib-serializinghtml>=1.1.10

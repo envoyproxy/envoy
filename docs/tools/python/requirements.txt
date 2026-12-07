@@ -34,7 +34,7 @@ aio-run-runner==0.4.1 \
     --hash=sha256:03c2978e4c7e1d02a55e25b0c081603d7900387bcce4fe80b8e8af8f3284e05b \
     --hash=sha256:43c80688c50ba3a528d88635fee5653b9f0f40fc4a036e1aeaddf8ada3794d2e
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   aio-run-checker
     #   envoy-base-utils
 aiohappyeyeballs==2.6.1 \
@@ -503,12 +503,12 @@ envoy-base-utils==0.6.12 \
     --hash=sha256:8b860c9d88493f1eb1044cc48fa9ae953cd31d9da77102d05e9c6af65ff14eae \
     --hash=sha256:d2ab511a1f6f59f7319c6dc6b70088bad139be2165466ed9ce6932b0c96faa02
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   envoy-code-check
 envoy-code-check==0.6.10 \
     --hash=sha256:4d76314c019af45d23d7fe004a76e24e8f009040a5743a4a82db2de066a08eb6 \
     --hash=sha256:f0357c197427b2e5c88ddade4a9abef1a35bf86d90ce2b522acdde2288085ff7
-    # via -r tools/python/requirements.in
+    # via -r requirements.in
 flake8==7.3.0 \
     --hash=sha256:b9696257b9ce8beb888cdbe31cf885c90d31928fe202be0889a7cdafad32f01e \
     --hash=sha256:fe044858146b9fc69b551a4b490d69cf960fcb78ad1edcb84e7fbb1b4a8e3872
@@ -571,7 +571,7 @@ frozendict==2.5.1 \
     --hash=sha256:fec61966881770afbb3bfd3ce8566a2b42941a8a45ef622501e2599bb61e3790 \
     --hash=sha256:ff31f60c91b8fa91ff1bc8d802f94be3a2386b5250ba19622f06eec9bdabb8f7
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   aio-run-runner
     #   envoy-base-utils
 frozenlist==1.8.0 \
@@ -730,7 +730,7 @@ jinja2==3.1.6 \
     --hash=sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d \
     --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   envoy-base-utils
     #   sphinx
 markupsafe==3.0.3 \
@@ -1084,7 +1084,7 @@ packaging==26.3 \
     --hash=sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   aio-api-github
     #   envoy-base-utils
     #   envoy-code-check
@@ -1237,7 +1237,7 @@ protobuf==7.37.0rc3 \
     --hash=sha256:e4f07716fb26c8225135454c2f7a969744b77a622ca21d25c7d956e0b931a8d2 \
     --hash=sha256:f0736da2239abd73bc862483dddd99a612c8cca135b0628d112316c24e30dceb
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   envoy-base-utils
 pycodestyle==2.14.0 \
     --hash=sha256:c4b5b517d278089ff9d0abdec919cd97262a3367449ea1c8b49b91529167b783 \
@@ -1342,7 +1342,7 @@ pyyaml==6.0.3 \
     --hash=sha256:fa160448684b4e94d80416c0fa4aac48967a969efe22931448d853ada8baf926 \
     --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   aio-core
     #   envoy-base-utils
     #   yamllint
@@ -1362,7 +1362,7 @@ sphinx==9.1.1 \
     --hash=sha256:48b627f02908f22c601b3ba9c7b17265b4f315dd05c8bc64cd4da41183f44fbc \
     --hash=sha256:f8b60013ce25017be41a509e5c2d265bc1918410061315c36b809c7f335646c0
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx-copybutton
     #   sphinx-rtd-theme
     #   sphinx-tabs
@@ -1373,46 +1373,46 @@ sphinx==9.1.1 \
 sphinx-copybutton==0.5.2 \
     --hash=sha256:4cf17c82fb9646d1bc9ca92ac280813a3b605d8c421225fd9913154103ee1fbd \
     --hash=sha256:fb543fd386d917746c9a2c50360c7905b605726b9355cd26e9974857afeae06e
-    # via -r tools/python/requirements.in
+    # via -r requirements.in
 sphinx-rtd-theme==3.1.0 \
     --hash=sha256:1785824ae8e6632060490f67cf3a72d404a85d2d9fc26bce3619944de5682b89 \
     --hash=sha256:b44276f2c276e909239a4f6c955aa667aaafeb78597923b1c60babc76db78e4c
-    # via -r tools/python/requirements.in
+    # via -r requirements.in
 sphinx-tabs==3.5.0 \
     --hash=sha256:154be49de4d5c8249ea08c5d9bf88ca8f9c31e00a178305a93cbc33e000339e5 \
     --hash=sha256:91dba1187e4c35fd37380a56ac228bbd54c6c649b2351829f3bf033718277537
-    # via -r tools/python/requirements.in
+    # via -r requirements.in
 sphinxcontrib-applehelp==2.0.0 \
     --hash=sha256:2f29ef331735ce958efa4734873f084941970894c6090408b079c61b2e1c06d1 \
     --hash=sha256:4cd3f0ec4ac5dd9c17ec65e9ab272c9b867ea77425228e68ecf08d6b28ddbdb5
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx
 sphinxcontrib-devhelp==2.0.0 \
     --hash=sha256:411f5d96d445d1d73bb5d52133377b4248ec79db5c793ce7dbe59e074b4dd1ad \
     --hash=sha256:aefb8b83854e4b0998877524d1029fd3e6879210422ee3780459e28a1f03a8a2
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx
 sphinxcontrib-googleanalytics==0.6 \
     --hash=sha256:9264640a9a0449a088cadaca6794946e60059345752221dae2c6ad986723d3d4 \
     --hash=sha256:dc8740342331ff523b5eda8f5d1ea6176acfa86bbd195e8d67f642db8f2b22c7
-    # via -r tools/python/requirements.in
+    # via -r requirements.in
 sphinxcontrib-htmlhelp==2.1.0 \
     --hash=sha256:166759820b47002d22914d64a075ce08f4c46818e17cfc9470a9786b759b19f8 \
     --hash=sha256:c9e2916ace8aad64cc13a0d233ee22317f2b9025b9cf3295249fa985cc7082e9
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx
-sphinxcontrib-httpdomain==2.0.0 \
-    --hash=sha256:9e4e8733bf41ee4d9d5f9eb4dbf3cc2c22a665221ba42c5c3ae181b98af8855d \
-    --hash=sha256:e968775c9994f8139cb6ff91e1f6a8557396a2cc08073997eed10d9b39f96df3
-    # via -r tools/python/requirements.in
+sphinxcontrib-httpdomain==2.2.1 \
+    --hash=sha256:0ac1e32cd49360967d89132fd56ab68e2347614d99d10683596747e0dcc1d2d9 \
+    --hash=sha256:a2710c982476974288cb41044acf26334468aa85e73015e87a1294c62d93f114
+    # via -r requirements.in
 sphinxcontrib-jquery==4.1 \
     --hash=sha256:1620739f04e36a2c779f1a131a2dfd49b2fd07351bf1968ced074365933abc7a \
     --hash=sha256:f936030d7d0147dd026a4f2b5a57343d233f1fc7b363f68b3d4f1cb0993878ae
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx-rtd-theme
 sphinxcontrib-jsmath==1.0.1 \
     --hash=sha256:2ec2eaebfb78f3f2078e73666b1415417a116cc848b72e5172e596c871103178 \
@@ -1422,18 +1422,18 @@ sphinxcontrib-qthelp==2.0.0 \
     --hash=sha256:4fe7d0ac8fc171045be623aba3e2a8f613f8682731f9153bb2e40ece16b9bbab \
     --hash=sha256:b18a828cdba941ccd6ee8445dbe72ffa3ef8cbe7505d8cd1fa0d42d3f2d5f3eb
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx
 sphinxcontrib-serializinghtml==2.0.0 \
     --hash=sha256:6e2cb0eef194e10c27ec0023bfeb25badbbb5868244cf5bc5bdc04e4464bf331 \
     --hash=sha256:e9d912827f872c029017a53f0ef2180b327c3f7fd23c87229f7a8e8b70031d4d
     # via
-    #   -r tools/python/requirements.in
+    #   -r requirements.in
     #   sphinx
 sphinxext-rediraffe==0.3.0 \
     --hash=sha256:f319b3ccb7c3c3b6f63ffa6fd3eeb171b6d272df55075a9e84364394f391f507 \
     --hash=sha256:f4220beafa99c99177488276b8e4fcf61fbeeec4253c1e4aae841a18c475330c
-    # via -r tools/python/requirements.in
+    # via -r requirements.in
 trycast==1.3.0 \
     --hash=sha256:09ba60415234b033bb80756db154056e95519edc35f4973a267c63e9e0d848c9 \
     --hash=sha256:e02f15c4e375b3b958017ba111a51dc0587756536f0228f4385e9548b69fae84
