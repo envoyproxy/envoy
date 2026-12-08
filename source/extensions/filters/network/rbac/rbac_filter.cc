@@ -5,6 +5,7 @@
 #include "envoy/network/connection.h"
 
 #include "source/common/network/matching/inputs.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/ssl/matching/inputs.h"
 #include "source/extensions/filters/network/well_known_names.h"
 
@@ -63,7 +64,7 @@ absl::Status ActionValidationVisitor::performDataInputValidation(
 RoleBasedAccessControlFilterConfig::RoleBasedAccessControlFilterConfig(
     const envoy::extensions::filters::network::rbac::v3::RBAC& proto_config, Stats::Scope& scope,
     Server::Configuration::ServerFactoryContext& context,
-    ProtobufMessage::ValidationVisitor& validation_visitor)
+    ProtobufMessage::ValidationVisitor& validation_visitor, bool is_quic)
     : stats_(Filters::Common::RBAC::generateStats(proto_config.stat_prefix(), "",
                                                   proto_config.shadow_rules_stat_prefix(),
                                                   /*http_filter=*/false, scope)),
@@ -73,9 +74,13 @@ RoleBasedAccessControlFilterConfig::RoleBasedAccessControlFilterConfig(
       shadow_engine_(Filters::Common::RBAC::createShadowEngine(
           proto_config, context, validation_visitor, action_validation_visitor_)),
       enforcement_type_(proto_config.enforcement_type()),
-      delay_deny_ms_(PROTOBUF_GET_MS_OR_DEFAULT(proto_config, delay_deny, 0)) {}
+      delay_deny_ms_(PROTOBUF_GET_MS_OR_DEFAULT(proto_config, delay_deny, 0)), is_quic_(is_quic) {}
 
 Network::FilterStatus RoleBasedAccessControlFilter::onData(Buffer::Instance&, bool) {
+  return checkConnection();
+}
+
+Network::FilterStatus RoleBasedAccessControlFilter::checkConnection() {
   if (is_delay_denied_) {
     return Network::FilterStatus::StopIteration;
   }
@@ -137,8 +142,9 @@ Network::FilterStatus RoleBasedAccessControlFilter::onData(Buffer::Instance&, bo
     callbacks_->connection().streamInfo().setConnectionTerminationDetails(
         Filters::Common::RBAC::responseDetail(log_policy_id));
 
+    // A QUIC connection can't be read-disabled, so a denied one is closed at once.
     if (const std::chrono::milliseconds duration = config_->delayDenyMs();
-        duration > std::chrono::milliseconds(0)) {
+        duration > std::chrono::milliseconds(0) && !config_->isQuic()) {
       ENVOY_LOG(debug, "connection will be delay denied in {}ms", duration.count());
       delay_timer_ = callbacks_->connection().dispatcher().createTimer(
           [this]() -> void { closeConnection(); });
@@ -168,6 +174,20 @@ void RoleBasedAccessControlFilter::resetTimerState() {
 }
 
 void RoleBasedAccessControlFilter::onEvent(Network::ConnectionEvent event) {
+  // QUIC connections deliver no data to network filters. They are checked before the first
+  // early-data request and again when the handshake completes, which adds the client certificate.
+  if ((event == Network::ConnectionEvent::Connected ||
+       event == Network::ConnectionEvent::ConnectedZeroRtt) &&
+      config_->isQuic() &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.network_rbac_enforce_on_quic")) {
+    if (event == Network::ConnectionEvent::Connected) {
+      engine_result_ = Unknown;
+      shadow_engine_result_ = Unknown;
+    }
+    checkConnection();
+    return;
+  }
+
   if (event == Network::ConnectionEvent::RemoteClose ||
       event == Network::ConnectionEvent::LocalClose) {
     resetTimerState();

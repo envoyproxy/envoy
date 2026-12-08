@@ -96,6 +96,10 @@ void QuicFilterManagerConnectionImpl::close(Network::ConnectionCloseType type) {
     close_type_during_initialize_ = type;
     return;
   }
+  if (defer_close_) {
+    deferred_close_type_ = type;
+    return;
+  }
   const bool delayed_close_timeout_configured = delayed_close_timeout_.count() > 0;
   if (hasDataToWrite() && type != Network::ConnectionCloseType::NoFlush) {
     if (delayed_close_timeout_configured) {

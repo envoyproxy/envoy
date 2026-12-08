@@ -386,6 +386,66 @@ TEST_F(EnvoyQuicServerSessionTest, NewStream) {
   stream->OnStreamHeaderList(/*fin=*/true, headers.uncompressed_header_bytes(), headers);
 }
 
+// A request stream before the handshake completes carries early data, so network filters get
+// ConnectedZeroRtt first and can close the connection before the stream reaches HCM.
+TEST_F(EnvoyQuicServerSessionTest, EarlyDataStreamRaisesConnectedZeroRtt) {
+  installReadFilter();
+  ASSERT_FALSE(quic_connection_->IsHandshakeComplete());
+
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::ConnectedZeroRtt))
+      .WillOnce([this](Network::ConnectionEvent) {
+        envoy_quic_session_.close(Network::ConnectionCloseType::NoFlush);
+      });
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(quic::QUIC_NO_ERROR, _, _));
+  EXPECT_CALL(*quic_connection_, SendControlFrame(_))
+      .Times(testing::AtMost(1))
+      .WillOnce([](const quic::QuicFrame&) { return false; });
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(http_connection_callbacks_, newStream(_, _)).Times(0);
+  EXPECT_EQ(nullptr, envoy_quic_session_.GetOrCreateStream(4u));
+}
+
+TEST_F(EnvoyQuicServerSessionTest, EarlyDataStreamsRaiseConnectedZeroRttOnce) {
+  installReadFilter();
+
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::ConnectedZeroRtt));
+  Http::MockRequestDecoder request_decoder1;
+  Http::MockStreamCallbacks stream_callbacks1;
+  setupRequestDecoderMock(request_decoder1);
+  EXPECT_CALL(request_decoder1, accessLogHandlers());
+  EXPECT_NE(nullptr, createNewStreamWithId(4u, request_decoder1, stream_callbacks1));
+
+  Http::MockRequestDecoder request_decoder2;
+  Http::MockStreamCallbacks stream_callbacks2;
+  setupRequestDecoderMock(request_decoder2);
+  EXPECT_CALL(request_decoder2, accessLogHandlers());
+  EXPECT_NE(nullptr, createNewStreamWithId(8u, request_decoder2, stream_callbacks2));
+
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(quic::QUIC_NO_ERROR, _, _));
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(stream_callbacks1, onResetStream(Http::StreamResetReason::ConnectionTermination, _));
+  EXPECT_CALL(stream_callbacks2, onResetStream(Http::StreamResetReason::ConnectionTermination, _));
+  envoy_quic_session_.close(Network::ConnectionCloseType::NoFlush);
+}
+
+TEST_F(EnvoyQuicServerSessionTest, EarlyDataStreamNoConnectedZeroRttWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.network_rbac_enforce_on_quic", "false"}});
+  installReadFilter();
+
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::ConnectedZeroRtt))
+      .Times(0);
+  Http::MockRequestDecoder request_decoder;
+  Http::MockStreamCallbacks stream_callbacks;
+  setupRequestDecoderMock(request_decoder);
+  EXPECT_CALL(request_decoder, accessLogHandlers());
+  EXPECT_NE(nullptr, createNewStream(request_decoder, stream_callbacks));
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(quic::QUIC_NO_ERROR, _, _));
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(stream_callbacks, onResetStream(Http::StreamResetReason::ConnectionTermination, _));
+  envoy_quic_session_.close(Network::ConnectionCloseType::NoFlush);
+}
+
 TEST_F(EnvoyQuicServerSessionTest, ProtocolStreamId) {
   installReadFilter();
 
@@ -1048,6 +1108,45 @@ TEST_F(EnvoyQuicServerSessionTest, ConnectedAfterHandshake) {
   EXPECT_TRUE(quic_connection_->connectionSocket()->ioHandle().isOpen());
   EXPECT_TRUE(quic_connection_->connectionSocket()->ioHandle().close().ok());
   EXPECT_FALSE(quic_connection_->connectionSocket()->ioHandle().isOpen());
+}
+
+// quiche keeps finishing the handshake after OnTlsHandshakeComplete(), so a close from a Connected
+// callback runs later, and no request stream starts in between.
+TEST_F(EnvoyQuicServerSessionTest, CloseOnConnectedIsDeferred) {
+  installReadFilter();
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([this](Network::ConnectionEvent) {
+        envoy_quic_session_.close(Network::ConnectionCloseType::NoFlush, "test_close");
+      });
+  EXPECT_CALL(*quic_connection_, SendControlFrame(_));
+  envoy_quic_session_.OnTlsHandshakeComplete();
+  EXPECT_TRUE(quic_connection_->connected());
+  EXPECT_EQ(Network::Connection::State::Open, envoy_quic_session_.state());
+
+  EXPECT_CALL(http_connection_callbacks_, newStream(_, _)).Times(0);
+  EXPECT_EQ(nullptr, envoy_quic_session_.GetOrCreateStream(4u));
+
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(quic::QUIC_NO_ERROR, _, _));
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_FALSE(quic_connection_->connected());
+  EXPECT_EQ("Closed by application with reason: test_close",
+            static_cast<Network::Connection&>(envoy_quic_session_).localCloseReason());
+}
+
+TEST_F(EnvoyQuicServerSessionTest, CloseOnConnectedWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.network_rbac_enforce_on_quic", "false"}});
+  installReadFilter();
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([this](Network::ConnectionEvent) {
+        envoy_quic_session_.close(Network::ConnectionCloseType::NoFlush);
+      });
+  EXPECT_CALL(*quic_connection_, SendControlFrame(_)).Times(testing::AtMost(1));
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(quic::QUIC_NO_ERROR, _, _));
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  envoy_quic_session_.OnTlsHandshakeComplete();
+  EXPECT_FALSE(quic_connection_->connected());
 }
 
 TEST_F(EnvoyQuicServerSessionTest, NetworkConnectionInterface) {

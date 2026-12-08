@@ -199,6 +199,10 @@ private:
   // Whether the SSL object will be released after the handshake, in which case the peer
   // certificate chain is cached at handshake completion.
   bool reset_ssl_after_handshake_enabled_ = false;
+  // Whether ConnectedZeroRtt has been raised for an early-data request stream.
+  bool zero_rtt_event_raised_ = false;
+  // Runs a close requested while the handshake-complete callbacks ran.
+  Event::SchedulableCallbackPtr deferred_close_cb_;
 };
 
 } // namespace Quic
