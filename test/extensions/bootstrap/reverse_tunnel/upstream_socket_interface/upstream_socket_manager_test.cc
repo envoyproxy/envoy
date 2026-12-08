@@ -3019,6 +3019,8 @@ TEST_F(TestUpstreamSocketManager, OnboardingHandsNoSocketToAnotherNodesHost) {
   FakeTunnelOnboarding onboarding;
   onboarding.connect_ = [&](const std::string&) {
     EXPECT_EQ(socket_manager_->takeOnboardingSocket("node-b"), nullptr);
+    // The refused take empties the slot too.
+    EXPECT_EQ(socket_manager_->takeOnboardingSocket("node-a"), nullptr);
   };
   // The pool opened a connection, but it took no socket.
   EXPECT_EQ(socket_manager_->onboardSocket(601, onboarding), TunnelOnboardingResult::ConnectFailed);
