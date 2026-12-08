@@ -857,6 +857,36 @@ TEST_P(ThriftRouterRainidayTest, PoolTimeout) {
                      .tcp_conn_pool_.host_->stats_.rq_error_.value());
 }
 
+// A pending request timeout replies as an overflow does, keeping the downstream connection open,
+// and is not reported to outlier detection.
+TEST_P(ThriftRouterRainidayTest, PoolPendingTimeout) {
+  initializeRouter(GetParam());
+
+  startRequest(MessageType::Call);
+
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _))
+      .WillOnce([&](const DirectResponse& response, bool end_stream) -> void {
+        auto& app_ex = dynamic_cast<const AppException&>(response);
+        EXPECT_EQ(AppExceptionType::InternalError, app_ex.type_);
+        EXPECT_THAT(app_ex.what(), ContainsRegex(".*pending request timeout.*"));
+        EXPECT_FALSE(end_stream);
+      });
+  EXPECT_CALL(callbacks_, resetDownstreamConnection()).Times(0);
+  EXPECT_CALL(callbacks_, continueDecoding());
+  EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+                  .host_->outlier_detector_,
+              putResult(_, _))
+      .Times(0);
+  context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+      .poolFailure(ConnectionPool::PoolFailureReason::PendingTimeout);
+
+  EXPECT_EQ(1UL,
+            context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_
+                ->statsScope()
+                .counterFromString("thrift.upstream_resp_exception_local.timeout")
+                .value());
+}
+
 TEST_P(ThriftRouterRainidayTest, PoolOverflowFailure) {
   initializeRouter(GetParam());
 

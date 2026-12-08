@@ -156,6 +156,7 @@ public:
   MOCK_METHOD(const envoy::config::core::v3::Metadata&, metadata, (), (const));
   MOCK_METHOD(const Envoy::Config::TypedMetadata&, typedMetadata, (), (const));
   MOCK_METHOD(OptRef<const ClusterInfo::PendingRqQueuePolicy>, pendingRqQueuePolicy, (), (const));
+  MOCK_METHOD(const std::optional<std::chrono::milliseconds>, pendingRqTimeout, (), (const));
   MOCK_METHOD(bool, drainConnectionsOnHostRemoval, (), (const));
   MOCK_METHOD(bool, connectionPoolPerDownstreamConnection, (), (const));
   MOCK_METHOD(bool, warmHosts, (), (const));

@@ -1216,6 +1216,8 @@ void UdpProxyFilter::TunnelingActiveSession::onStreamFailure(
   switch (reason) {
   case ConnectionPool::PoolFailureReason::Overflow:
   case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
+  // A pending timeout says the pool lacked capacity, so it does not charge the host.
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
     onUpstreamEvent(Network::ConnectionEvent::LocalClose);
     break;
   case ConnectionPool::PoolFailureReason::Timeout:

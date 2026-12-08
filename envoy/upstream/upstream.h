@@ -914,6 +914,7 @@ public:
   COUNTER(upstream_rq_active_overflow)                                                             \
   COUNTER(upstream_rq_pending_failure_eject)                                                       \
   COUNTER(upstream_rq_pending_overflow)                                                            \
+  COUNTER(upstream_rq_pending_timeout)                                                             \
   COUNTER(upstream_rq_pending_total)                                                               \
   COUNTER(upstream_rq_0rtt)                                                                        \
   COUNTER(upstream_rq_per_try_timeout)                                                             \
@@ -1442,6 +1443,12 @@ public:
    * used).
    */
   virtual OptRef<const PendingRqQueuePolicy> pendingRqQueuePolicy() const PURE;
+
+  /**
+   * @return the maximum time a stream may wait in a connection pool's pending queue, or nullopt
+   * when the cluster sets no bound.
+   */
+  virtual const std::optional<std::chrono::milliseconds> pendingRqTimeout() const PURE;
 
   /**
    * @return whether to skip waiting for health checking before draining connections

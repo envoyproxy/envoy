@@ -2833,6 +2833,55 @@ tunneling_config:
   session->onStreamFailure(ConnectionPool::PoolFailureReason::Timeout, "", upstream_host_);
 }
 
+// A pending request timeout says the pool lacked capacity, so the session retries the tunnel
+// without reporting the host to outlier detection.
+TEST_F(UdpProxyFilterTest, TunnelingSessionPendingTimeoutRetriesWithoutOutlierDetection) {
+  Event::MockTimer* idle_timer = new Event::MockTimer(&callbacks_.udp_listener_.dispatcher_);
+  EXPECT_CALL(*idle_timer, enableTimer(_, _)).Times(0);
+
+  setup(readConfig(R"EOF(
+stat_prefix: foo
+matcher:
+  on_no_match:
+    action:
+      name: route
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+        cluster: fake_cluster
+tunneling_config:
+  proxy_host: host.com
+  target_host: host.com
+  default_target_port: 30
+  retry_options:
+    max_connect_attempts: 2
+  )EOF"),
+        true);
+
+  // Allow for two connect attempts.
+  factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_
+      ->resetResourceManager(2, 0, 0, 0, 0);
+  auto session = filter_->createTunnelingSession();
+  EXPECT_CALL(
+      factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.conn_pool_,
+      newStream(_, _, _))
+      .Times(2)
+      .WillRepeatedly(Return(nullptr));
+  session->onNewSession();
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&callbacks_.udp_listener_.dispatcher_);
+  EXPECT_CALL(*retry_timer, enableTimer(_, _));
+  EXPECT_CALL(upstream_host_.outlier_detector_, putResult(_, _)).Times(0);
+  session->onStreamFailure(ConnectionPool::PoolFailureReason::PendingTimeout, "", upstream_host_);
+
+  // The retry opens a second tunnel attempt.
+  retry_timer->invokeCallback();
+  EXPECT_CALL(*retry_timer, disableTimer());
+  session->onStreamFailure(ConnectionPool::PoolFailureReason::PendingTimeout, "", upstream_host_);
+  EXPECT_EQ(1U, factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_
+                    .cluster_.info_->trafficStats()
+                    ->upstream_cx_connect_attempts_exceeded_.value());
+}
+
 TEST_F(UdpProxyFilterTest, TunnelingSessionFailedWithRetry) {
   Event::MockTimer* idle_timer = new Event::MockTimer(&callbacks_.udp_listener_.dispatcher_);
   EXPECT_CALL(*idle_timer, enableTimer(_, _)).Times(0);

@@ -285,6 +285,7 @@ public:
                                upstream_resp_exception_local_remote_connection_failure_);
         break;
       case ConnectionPool::PoolFailureReason::Timeout:
+      case ConnectionPool::PoolFailureReason::PendingTimeout:
         incClusterScopeCounter(cluster, nullptr, upstream_resp_exception_local_timeout_);
         break;
       }

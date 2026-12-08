@@ -602,6 +602,26 @@ TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailNoBackoffOptions) {
   EXPECT_CALL(*retry_timer, disableTimer());
 }
 
+// Test that reconnect is attempted after a pending request timeout, and that the timeout is not
+// reported to outlier detection.
+TEST_P(TcpProxyTest, ConnectAttemptsUpstreamPendingTimeout) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(0); // Disable idle timeout.
+  config.mutable_max_connect_attempts()->set_value(2);
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  setup(2, config);
+
+  EXPECT_CALL(upstream_hosts_.at(0)->outlier_detector_, putResult(_, _)).Times(0);
+  EXPECT_CALL(*retry_timer, enableTimer(std::chrono::milliseconds(0), _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::PendingTimeout);
+  retry_timer->invokeCallback();
+  raiseEventUpstreamConnected(1);
+
+  EXPECT_EQ(2U, filter_->getStreamInfo().attemptCount().value());
+  EXPECT_CALL(*retry_timer, disableTimer());
+}
+
 // Test that reconnect is attempted after a local connect failure, backoff options configured.
 TEST_P(TcpProxyTest, ConnectAttemptsUpstreamLocalFailWithBackoffOptions) {
   envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();

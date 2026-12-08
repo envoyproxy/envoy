@@ -196,6 +196,13 @@ void RouterImpl::UpstreamRequest::onPoolFailure(Tcp::ConnectionPool::PoolFailure
               host->address()->asString());
     router_.active_message_->onError("timeout");
   } break;
+
+  case Tcp::ConnectionPool::PoolFailureReason::PendingTimeout: {
+    // The pool was saturated, which is expected under load, so this is not an error log.
+    ENVOY_LOG(debug, "Request to upstream timed out waiting for a connection. Host: {}",
+              host->address()->asString());
+    router_.active_message_->onError("timeout");
+  } break;
   }
 
   // Release resources allocated to this request.

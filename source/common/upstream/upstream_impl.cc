@@ -1630,6 +1630,21 @@ ClusterInfoImpl::ClusterInfoImpl(
     optional_timeouts_.set<OptionalTimeoutNames::MaxConnectionDuration>(*max_connection_duration);
   }
 
+  if (config.queuing_policies().has_pending_rq_timeout()) {
+    const std::chrono::milliseconds pending_rq_timeout(
+        DurationUtil::durationToMilliseconds(config.queuing_policies().pending_rq_timeout()));
+    // The stream that starts a connection must still be queued when that connection's connect
+    // timeout fires, so that the connect failure it reports reaches outlier detection.
+    if (pending_rq_timeout <= connect_timeout_) {
+      creation_status = absl::InvalidArgumentError(fmt::format(
+          "cluster {}: queuing_policies.pending_rq_timeout ({} ms) must be greater than "
+          "connect_timeout ({} ms)",
+          name_, pending_rq_timeout.count(), connect_timeout_.count()));
+      return;
+    }
+    optional_timeouts_.set<OptionalTimeoutNames::PendingRqTimeout>(pending_rq_timeout);
+  }
+
   if (config.has_eds_cluster_config()) {
     if (config.type() != envoy::config::cluster::v3::Cluster::EDS) {
       creation_status = absl::InvalidArgumentError("eds_cluster_config set in a non-EDS cluster");

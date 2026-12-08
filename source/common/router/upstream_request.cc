@@ -639,6 +639,7 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
     case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
       return Http::StreamResetReason::LocalConnectionFailure;
     case ConnectionPool::PoolFailureReason::Timeout:
+    case ConnectionPool::PoolFailureReason::PendingTimeout:
       return Http::StreamResetReason::ConnectionTimeout;
     }
     PANIC_DUE_TO_CORRUPT_ENUM;
@@ -646,8 +647,16 @@ void UpstreamRequest::onPoolFailure(ConnectionPool::PoolFailureReason reason,
 
   stream_info_.upstreamInfo()->setUpstreamTransportFailureReason(transport_failure_reason);
 
+  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout) {
+    // A long wait in the pool's queue says the pool lacked capacity, not that the host failed. The
+    // retry state still learns the host, so a retry can avoid it, but upstream_host_ stays unset,
+    // which keeps the reset out of outlier detection and the host's error stats, as for a pending
+    // request that the route timeout ends.
+    parent_.onUpstreamHostSelected(host, false);
+  } else {
+    onUpstreamHostSelected(host, false);
+  }
   // Mimic an upstream reset.
-  onUpstreamHostSelected(host, false);
   onResetStream(reset_reason, transport_failure_reason);
 }
 
