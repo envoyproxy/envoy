@@ -29,6 +29,17 @@ DnsClusterFactory::createClusterWithConfig(
 
   RETURN_IF_NOT_OK(dns_resolver_or_error.status());
 
+  if (proto_config.has_empty_response_hold_time() &&
+      (proto_config.all_addresses_in_single_endpoint() ||
+       !Runtime::runtimeFeatureEnabled(
+           "envoy.reloadable_features.enable_new_dns_implementation"))) {
+    ENVOY_LOG(warn,
+              "cluster '{}': empty_response_hold_time only takes effect for strict DNS with "
+              "envoy.reloadable_features.enable_new_dns_implementation; it is ignored for this "
+              "cluster",
+              cluster.name());
+  }
+
   if (proto_config.has_skip_draining_on_resolution() &&
       proto_config.skip_draining_on_resolution().value() &&
       !proto_config.all_addresses_in_single_endpoint()) {
@@ -174,7 +185,9 @@ DnsClusterImpl::DnsClusterImpl(const envoy::config::cluster::v3::Cluster& cluste
           Envoy::DnsUtils::getDnsLookupFamilyFromEnum(dns_cluster.dns_lookup_family())),
       all_addresses_in_single_endpoint_(dns_cluster.all_addresses_in_single_endpoint()),
       skip_draining_on_resolution_(
-          PROTOBUF_GET_WRAPPED_OR_DEFAULT(dns_cluster, skip_draining_on_resolution, true)) {
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(dns_cluster, skip_draining_on_resolution, true)),
+      empty_response_hold_time_(
+          PROTOBUF_GET_MS_OR_DEFAULT(dns_cluster, empty_response_hold_time, 0)) {
   failure_backoff_strategy_ = Config::Utility::prepareDnsRefreshStrategy(
       dns_cluster, dns_refresh_rate_ms_.count(),
       context.serverFactoryContext().api().randomGenerator());
@@ -270,8 +283,8 @@ DnsClusterImpl::ResolveTarget::ResolveTarget(
       dns_address_(dns_address),
       hostname_(lb_endpoint_.endpoint().hostname().empty() ? dns_address_
                                                            : lb_endpoint_.endpoint().hostname()),
-      port_(dns_port),
-      resolve_timer_(dispatcher.createTimer([this]() -> void { startResolve(); })) {}
+      port_(dns_port), resolve_timer_(dispatcher.createTimer([this]() -> void { startResolve(); })),
+      time_source_(dispatcher.timeSource()) {}
 
 DnsClusterImpl::ResolveTarget::~ResolveTarget() {
   if (active_query_) {
@@ -347,6 +360,15 @@ absl::Status DnsClusterImpl::ResolveTarget::updateLogicalDnsHosts(const ParsedDn
   return absl::OkStatus();
 }
 
+bool DnsClusterImpl::ResolveTarget::holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed) {
+  if (parent_.empty_response_hold_time_.count() == 0 || parent_.all_addresses_in_single_endpoint_ ||
+      !parsed.address_list.empty() || !last_non_empty_resolution_.has_value()) {
+    return false;
+  }
+  return time_source_.monotonicTime() - *last_non_empty_resolution_ <
+         parent_.empty_response_hold_time_;
+}
+
 absl::Status DnsClusterImpl::ResolveTarget::updateStrictDnsHosts(const ParsedDnsResponse& parsed) {
   HostVector new_hosts;
   new_hosts.reserve(parsed.host_addresses.size());
@@ -415,14 +437,29 @@ void DnsClusterImpl::ResolveTarget::startResolve() {
           parent_.info_->configUpdateStats().update_success_.inc();
 
           const ParsedDnsResponse parsed = parseDnsResponse(response);
-          const absl::Status update_status = parent_.all_addresses_in_single_endpoint_
-                                                 ? updateLogicalDnsHosts(parsed)
-                                                 : updateStrictDnsHosts(parsed);
+          absl::Status update_status = absl::OkStatus();
+          if (holdHostsOnEmptyResponse(parsed)) {
+            ENVOY_LOG(debug, "DNS response for {} has no addresses, keeping {} hosts for {} ms",
+                      dns_address_, hosts_.size(),
+                      std::chrono::duration_cast<std::chrono::milliseconds>(
+                          parent_.empty_response_hold_time_ -
+                          (time_source_.monotonicTime() - *last_non_empty_resolution_))
+                          .count());
+            parent_.info_->configUpdateStats().update_empty_.inc();
+          } else {
+            update_status = parent_.all_addresses_in_single_endpoint_
+                                ? updateLogicalDnsHosts(parsed)
+                                : updateStrictDnsHosts(parsed);
+          }
           if (!update_status.ok()) {
             ENVOY_LOG(error, "Failed to process DNS response for {} with error: {}", dns_address_,
                       update_status.message());
             parent_.info_->configUpdateStats().update_failure_.inc();
             return;
+          }
+          if (parent_.empty_response_hold_time_.count() > 0 && !parsed.address_list.empty()) {
+            // The hold counts from the last resolution whose addresses became the hosts.
+            last_non_empty_resolution_ = time_source_.monotonicTime();
           }
 
           // reset failure backoff strategy because there was a success.

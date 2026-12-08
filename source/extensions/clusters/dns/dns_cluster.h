@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+
+#include "envoy/common/time.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
 #include "envoy/extensions/clusters/dns/v3/dns_cluster.pb.h"
@@ -71,6 +74,9 @@ private:
     ParsedDnsResponse parseDnsResponse(const std::list<Network::DnsResponse>& response);
     absl::Status updateLogicalDnsHosts(const ParsedDnsResponse& parsed);
     absl::Status updateStrictDnsHosts(const ParsedDnsResponse& parsed);
+    // True when a strict DNS response with no addresses arrives within empty_response_hold_time of
+    // the last one that returned addresses, so the hosts stay as they are.
+    bool holdHostsOnEmptyResponse(const ParsedDnsResponse& parsed);
 
     DnsClusterImpl& parent_;
     Network::ActiveDnsQuery* active_query_{};
@@ -80,7 +86,12 @@ private:
     const std::string hostname_;
     const uint32_t port_;
     const Event::TimerPtr resolve_timer_;
+    TimeSource& time_source_;
     HostVector hosts_;
+    // When the last resolution whose addresses became hosts_ completed, which bounds how long
+    // empty_response_hold_time keeps strict DNS hosts_ after a response with no addresses. It is
+    // set only while the hold is configured.
+    std::optional<MonotonicTime> last_non_empty_resolution_;
 
     // Host map for current resolve target. When we have multiple resolve targets, multiple targets
     // may contain two different hosts with the same address. This has two effects:
@@ -128,6 +139,7 @@ private:
   bool weighted_priority_health_;
   bool all_addresses_in_single_endpoint_;
   const bool skip_draining_on_resolution_;
+  const std::chrono::milliseconds empty_response_hold_time_;
 };
 
 DECLARE_FACTORY(DnsClusterFactory);
