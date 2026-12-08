@@ -1,17 +1,23 @@
 #include "source/extensions/filters/common/expr/evaluator.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "envoy/common/exception.h"
 #include "envoy/singleton/manager.h"
 
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "extensions/lists_functions.h"
 #include "extensions/regex_functions.h"
+#include "extensions/sets_functions.h"
 #include "extensions/strings.h"
 
 #include "cel/expr/syntax.pb.h"
 #include "eval/public/builtin_func_registrar.h"
 #include "eval/public/cel_expr_builder_factory.h"
+#include "eval/public/cel_options.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -20,6 +26,8 @@ namespace Common {
 namespace Expr {
 
 namespace {
+
+constexpr uint32_t DefaultComprehensionMaxIterations = 100;
 
 #define ACTIVATION_TOKENS(_f)                                                                      \
   _f(Request) _f(Response) _f(Connection) _f(Upstream) _f(Source) _f(Destination) _f(Metadata)     \
@@ -110,21 +118,32 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
   google::api::expr::runtime::InterpreterOptions options;
 
   // Security-oriented defaults.
-  options.enable_comprehension = false;
   options.enable_regex = true;
   options.regex_max_program_size = 100;
   options.enable_qualified_identifier_rewrites = true;
 
   // Resolve options from configuration or fall back to security-oriented defaults.
   bool enable_string_functions = false;
+  bool enable_lists_library = false;
+  bool enable_sets_library = false;
   if (config.has_value()) {
     options.enable_string_conversion = config->enable_string_conversion();
     options.enable_string_concat = config->enable_string_concat();
     enable_string_functions = config->enable_string_functions();
+    enable_lists_library = config->enable_lists_library();
+    enable_sets_library = config->enable_sets_library();
+    options.enable_comprehension = config->enable_comprehension();
+    const uint32_t max_iterations = PROTOBUF_GET_WRAPPED_OR_DEFAULT(
+        config.ref(), comprehension_max_iterations, DefaultComprehensionMaxIterations);
+    options.comprehension_max_iterations =
+        static_cast<int>(std::min<uint32_t>(max_iterations, std::numeric_limits<int>::max()));
   } else {
     options.enable_string_conversion = false;
     options.enable_string_concat = false;
+    options.enable_comprehension = false;
+    options.comprehension_max_iterations = DefaultComprehensionMaxIterations;
   }
+  options.enable_comprehension_vulnerability_check = options.enable_comprehension;
   options.enable_list_concat = false;
 
   // Performance-oriented defaults.
@@ -156,6 +175,25 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
     if (!string_register_status.ok()) {
       throw CelException(absl::StrCat("failed to register extension string functions: ",
                                       string_register_status.message()));
+    }
+  }
+  // Register list extension functions only if enabled in configuration.
+  if (enable_lists_library) {
+    auto lists_register_status = cel::extensions::RegisterListsFunctions(
+        builder->GetRegistry()->InternalGetRegistry(),
+        google::api::expr::runtime::ConvertToRuntimeOptions(options));
+    if (!lists_register_status.ok()) {
+      throw CelException(absl::StrCat("failed to register extension list functions: ",
+                                      lists_register_status.message()));
+    }
+  }
+  // Register set extension functions only if enabled in configuration.
+  if (enable_sets_library) {
+    auto sets_register_status =
+        cel::extensions::RegisterSetsFunctions(builder->GetRegistry(), options);
+    if (!sets_register_status.ok()) {
+      throw CelException(absl::StrCat("failed to register extension set functions: ",
+                                      sets_register_status.message()));
     }
   }
   return builder;
