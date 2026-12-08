@@ -490,6 +490,7 @@ TEST(NetworkUtility, LookupOriginalDst) {
   EXPECT_EQ(0, lookup.lookup_errno);
   EXPECT_FALSE(lookup.transparent);
 
+  // A stale errno shows that the lookup reports the errno of the system call result.
   errno = EBADF;
   EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
       .WillOnce(Return(Api::SysCallIntResult{-1, ENOENT}));

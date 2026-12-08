@@ -389,7 +389,7 @@ Utility::OriginalDstLookup Utility::lookupOriginalDst(Socket& sock) {
   auto address_or_status =
       Address::addressFromSockAddr(orig_addr, 0, true /* default for v6 constructor */);
   if (!address_or_status.ok()) {
-    ENVOY_LOG_MISC(debug, "Failed to get address from sockaddr for getOriginalDst: {}",
+    ENVOY_LOG_MISC(debug, "Failed to get address from sockaddr for lookupOriginalDst: {}",
                    address_or_status.status().message());
     return {};
   }
