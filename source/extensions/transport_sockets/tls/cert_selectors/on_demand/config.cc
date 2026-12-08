@@ -657,7 +657,6 @@ BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client
   const FairSieve::TenantId hit_tenant_id =
       secret_manager_->activeLimitEnabled() ? get_tenant_id() : FairSieve::kDefaultTenantId;
   auto current_context = secret_manager_->getContext(name, hit_tenant_id);
-  auto current_context = secret_manager_->getContext(name);
   if (current_context) {
     ENVOY_LOG(trace, "Using an existing certificate '{}'", name);
     const Ssl::TlsContext* tls_context = &current_context.value()->tlsContext();
