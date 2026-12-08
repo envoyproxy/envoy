@@ -128,6 +128,7 @@ public:
   // Http::ServerConnectionCallbacks
   MOCK_METHOD(RequestDecoder&, newStream,
               (ResponseEncoder & response_encoder, bool is_internally_created));
+  MOCK_METHOD(bool, onDrainRequested, ());
 };
 
 class MockStreamCallbacks : public StreamCallbacks {

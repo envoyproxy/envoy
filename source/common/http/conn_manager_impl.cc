@@ -943,6 +943,14 @@ void ConnectionManagerImpl::onGoAway(GoAwayErrorCode) {
   // push resources if applicable.
 }
 
+bool ConnectionManagerImpl::onDrainRequested() {
+  if (drain_state_ != DrainState::NotDraining) {
+    return false;
+  }
+  startDrainSequence();
+  return true;
+}
+
 void ConnectionManagerImpl::onIdleTimeout() {
   ENVOY_CONN_LOG(debug, "idle timeout", read_callbacks_->connection());
   stats_.named_.downstream_cx_idle_timeout_.inc();

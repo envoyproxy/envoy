@@ -568,7 +568,7 @@ message KeepaliveSettings {
       [(validate.rules).duration = {gte {nanos: 1000000}}];
 }
 
-// [#next-free-field: 23]
+// [#next-free-field: 24]
 message Http2ProtocolOptions {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.api.v2.core.Http2ProtocolOptions";
@@ -827,6 +827,63 @@ message Http2ProtocolOptions {
   // This option only applies when using ``nghttp2`` as a server. It has no effect on ``oghttp2``
   // or on client-side connections.
   google.protobuf.UInt64Value stream_reset_rate = 22;
+
+  // The threshold of the glitch score of a downstream connection. The glitch score sums the
+  // anomalies a client causes that reset one stream but leave the connection open, so a client
+  // that keeps each kind under its own limit is still caught. Each of these adds one point:
+  //
+  // * a stream refused because it exceeds :ref:`max_concurrent_streams
+  //   <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.max_concurrent_streams>` before the
+  //   client acknowledges the ``SETTINGS`` frame that carries the limit. Past an acknowledged
+  //   limit the connection is closed with a protocol error instead, which is not counted;
+  // * a stream reset for an invalid HTTP message, when
+  //   :ref:`override_stream_error_on_invalid_http_message
+  //   <envoy_v3_api_field_config.core.v3.Http2ProtocolOptions.override_stream_error_on_invalid_http_message>`
+  //   is true. Without it, an invalid message closes the connection and is not counted;
+  // * a stream reset because its headers exceed :ref:`max_request_headers_kb
+  //   <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.max_request_headers_kb>`
+  //   or :ref:`max_headers_count
+  //   <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.max_headers_count>`, because its
+  //   ``cookie`` headers exceed the ``envoy.reloadable_features.http2_max_cookies_size_in_kb``
+  //   runtime value, or because it carries a header name with an underscore that
+  //   :ref:`headers_with_underscores_action
+  //   <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`
+  //   rejects.
+  //
+  // A header block received as a ``HEADERS`` frame and ``N`` ``CONTINUATION`` frames, whose
+  // payloads total ``L`` bytes, adds ``(N + 15) / 16`` points, in integer arithmetic, when
+  // ``N > 4`` and ``N > L / 1024``.
+  //
+  // Some resets are not counted. A stream reset by the client is counted by the connection
+  // manager's premature reset check instead. With ``oghttp2``, a stream whose single header field
+  // or whole header list exceeds ``max_request_headers_kb`` is reset by the library without
+  // notice to the codec, and ``CONTINUATION`` frames of a stream the library already reset are
+  // not reported. In builds with the universal header validator, the connection manager answers
+  // the requests that validator rejects, the underscore check included, and they are not counted.
+  //
+  // The score never decays: it sums every counted anomaly over the life of the connection.
+  //
+  // When the score first reaches ``(3 * glitch_threshold + 1) / 4``, in integer arithmetic, the
+  // data plane starts the graceful drain of the connection, also when the reverse tunnel's
+  // drain-aware connection manager wraps it: it sends a ``GOAWAY`` frame without an
+  // error, sends the final ``GOAWAY`` frame after the :ref:`drain_timeout
+  // <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.drain_timeout>`
+  // and closes the connection once its streams complete. It increments the ``http2.glitch_drain``
+  // counter when this starts a drain, and not when the connection is already draining. When the
+  // score reaches the threshold, the data plane resets every stream that would receive more
+  // headers, data, trailers or metadata, refuses every stream opened in the rest of the data it
+  // has read, sends a ``GOAWAY`` frame with the ``ENHANCE_YOUR_CALM`` error code of `RFC 9113,
+  // sec. 7 <https://www.rfc-editor.org/rfc/rfc9113.html#section-7>`_, closes the connection and
+  // increments the ``http2.glitch_flood`` counter.
+  //
+  // A connection that carries the streams of many clients, such as one from another proxy, sums
+  // the anomalies of all of them, so leave this unset or set it high on such connections.
+  //
+  // This option only applies to downstream connections, and costs a few integer operations per
+  // ``HEADERS`` or ``CONTINUATION`` frame when set. A connection reads it when it is created, so a
+  // change reaches new connections only. The value must be at least ``1``. If not set, no glitch
+  // score is kept.
+  google.protobuf.UInt32Value glitch_threshold = 23 [(validate.rules).uint32 = {gte: 1}];
 }
 
 // [#not-implemented-hide:]

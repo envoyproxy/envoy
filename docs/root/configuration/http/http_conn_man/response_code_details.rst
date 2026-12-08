@@ -102,6 +102,7 @@ All http2 details are rooted at *http2.*
     http2.inbound_empty_frames_flood, Envoy detected an inbound HTTP/2 frame flood.
     http2.invalid.header.field, One of the HTTP/2 headers was invalid
     http2.outbound_frames_flood, Envoy detected an HTTP/2 frame flood from the server.
+    http2.too_many_glitches, The connection's glitch score reached its threshold and Envoy reset the stream before closing the connection.
     http2.too_many_headers, The number of headers (or trailers) exceeded the configured limits
     http2.unexpected_underscore, Envoy was configured to drop requests with header keys beginning with underscores.
     http2.unknown.nghttp2.error, An unknown error was encountered by nghttp2

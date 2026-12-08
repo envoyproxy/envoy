@@ -760,6 +760,14 @@ public:
    */
   virtual RequestDecoder& newStream(ResponseEncoder& response_encoder,
                                     bool is_internally_created = false) PURE;
+
+  /**
+   * Fires when the codec asks for the connection to drain gracefully, such as when the peer
+   * misbehaves.
+   * @return whether this request started a drain, which is false when the connection is already
+   *   draining or the callee does not drain.
+   */
+  virtual bool onDrainRequested() { return false; }
 };
 
 /**
