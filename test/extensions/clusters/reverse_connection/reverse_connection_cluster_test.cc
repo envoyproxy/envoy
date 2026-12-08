@@ -2974,6 +2974,8 @@ TEST_F(ReverseConnectionOnboardingTest,
   EXPECT_EQ(host->stats().cx_connect_fail_.value(), 1);
   EXPECT_EQ(host->stats().cx_active_.value(), 0);
   EXPECT_TRUE(isParked(unanswered));
+  // The failed connect gives back the count its call took.
+  EXPECT_EQ(onboardedHostCount(), 0);
 }
 
 TEST_F(ReverseConnectionOnboardingTest, ClusterBreakerRefusalCreatesNoHost) {
