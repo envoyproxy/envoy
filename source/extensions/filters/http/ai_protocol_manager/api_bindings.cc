@@ -91,6 +91,7 @@ const ApiBindings& apiBindings(LLMProtocol protocol) {
     CONSTRUCT_ON_FIRST_USE(ApiBindings, geminiBindings());
   }
   case LLMProtocol::OpenAiResponses:
+  case LLMProtocol::GeminiInteractions:
   case LLMProtocol::Unspecified:
     break;
   }
