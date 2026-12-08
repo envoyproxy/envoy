@@ -22,5 +22,5 @@
    versions.<version>, Counter, Total successful TLS connections that used protocol version <version>
 
 QUIC (HTTP/3) connections update the handshake statistics (``handshake``, ``session_reused``,
-``no_certificate``, ``ciphers.<cipher>``, ``curves.<curve>``, ``sigalgs.<sigalg>`` and
-``versions.<version>``) the same way as TCP TLS connections.
+``no_certificate``, ``ciphers.<cipher>``, ``curves.<curve>``, ``hello_retry_requests.<curve>``,
+``sigalgs.<sigalg>`` and ``versions.<version>``) the same way as TCP TLS connections.
