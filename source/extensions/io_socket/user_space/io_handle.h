@@ -33,9 +33,9 @@ public:
                          StreamInfo::FilterState& filter_state) PURE;
 
   /**
-   * Record why the peer closed the connection, so that the other side can report the reason after
-   * it observes the close. Called by the closing side while closing; the peer handles the close in
-   * a later event loop iteration on the same dispatcher, so the details are always recorded before
+   * Record why this side closed the connection, so that the peer can report the reason after it
+   * observes the close. Called by the closing side while closing; the peer handles the close in a
+   * later event loop iteration on the same dispatcher, so the details are always recorded before
    * the peer reads them.
    */
   virtual void setCloseDetails(absl::string_view close_details) PURE;

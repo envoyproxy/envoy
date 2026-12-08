@@ -862,20 +862,7 @@ void ConnectionImpl::ServerStreamImpl::resetStream(StreamResetReason reason) {
 
 absl::string_view
 ConnectionImpl::ClientStreamImpl::resetTransportFailureReason(StreamResetReason reason) const {
-  // When the connection closes, CodecClient resets active streams without details. For a
-  // connection to an internal listener, pass the connection's transport failure reason so the
-  // router can distinguish why the internal listener closed the connection.
-  // Other connections are excluded: e.g. a TLS connection may or may not record a failure reason
-  // for the same close depending on whether the peer reset the TCP connection, which would make
-  // reset details nondeterministic.
-  const auto& remote_address = parent_.connection_.connectionInfoProvider().remoteAddress();
-  if (Http::Utility::isConnectionResetReason(reason) && remote_address != nullptr &&
-      remote_address->type() == Network::Address::Type::EnvoyInternal &&
-      Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.internal_listener_propagate_close_details")) {
-    return parent_.connection_.transportFailureReason();
-  }
-  return {};
+  return Http::Utility::connectionResetDetails(parent_.connection_, reason);
 }
 
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {

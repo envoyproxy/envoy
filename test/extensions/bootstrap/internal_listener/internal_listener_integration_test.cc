@@ -797,6 +797,9 @@ public:
       envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy tcp_proxy;
       tcp_proxy.set_cluster("cluster_0");
       tcp_proxy.set_stat_prefix("tcp_proxy_internal");
+      if (max_connect_attempts_ > 1) {
+        tcp_proxy.mutable_max_connect_attempts()->set_value(max_connect_attempts_);
+      }
       tcp_proxy.mutable_tunneling_config()->set_hostname("host.example.com:443");
       std::ignore = internal_filter->mutable_typed_config()->PackFrom(tcp_proxy);
     });
@@ -839,6 +842,7 @@ public:
   }
 
   bool internal_cluster_http2_{false};
+  uint32_t max_connect_attempts_{1};
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, InternalListenerCloseDetailsIntegrationTest,
@@ -883,6 +887,66 @@ TEST_P(InternalListenerCloseDetailsIntegrationTest, PropagationDisabled) {
   EXPECT_THAT(rejectTunnel(Http::Code::Forbidden),
               testing::HasSubstr("503 UC upstream_reset_before_response_started{connection_"
                                  "termination} -"));
+}
+
+// When the CONNECT tunnel is established and then closed mid-request before response headers, the
+// router does not receive TcpProxyInitializationFailure, distinguishing it from a refused tunnel.
+TEST_P(InternalListenerCloseDetailsIntegrationTest,
+       EstablishedTunnelClosedMidRequestHasNoInitFailure) {
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+
+  // Accept the CONNECT tunnel, wait for the inner HTTP request bytes, then reset the tunnel.
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  ASSERT_TRUE(upstream_request_->waitForData(
+      *dispatcher_, [](const std::string& data) { return absl::StrContains(data, "GET /"); }));
+  upstream_request_->encodeResetStream();
+
+  const std::string log = waitForResponseAndAccessLog(*response);
+  EXPECT_THAT(log, testing::HasSubstr(
+                       "503 UC upstream_reset_before_response_started{connection_termination} -"));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("tcp_initializion_failure")));
+}
+
+// When attempt 1 fails with a CONNECT rejection, retry attempt 2 connects, and the established
+// tunnel later closes mid-request, the stale failure reason from attempt 1 is not reported.
+TEST_P(InternalListenerCloseDetailsIntegrationTest,
+       ConnectRetrySuccessThenCloseClearsStaleFailureReason) {
+  max_connect_attempts_ = 2;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+
+  // Attempt 1: reject the CONNECT request with 403.
+  FakeStreamPtr attempt1;
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, attempt1));
+  ASSERT_TRUE(attempt1->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", attempt1->headers().getMethodValue());
+  attempt1->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "403"}}, false);
+  ASSERT_TRUE(attempt1->waitForReset());
+
+  // Attempt 2: accept the CONNECT request, receive the inner HTTP request, then close the tunnel.
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  ASSERT_TRUE(upstream_request_->waitForData(
+      *dispatcher_, [](const std::string& data) { return absl::StrContains(data, "GET /"); }));
+  upstream_request_->encodeResetStream();
+
+  const std::string log = waitForResponseAndAccessLog(*response);
+  EXPECT_THAT(log, testing::HasSubstr(
+                       "503 UC upstream_reset_before_response_started{connection_termination} -"));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("tunnel_response:403")));
+  EXPECT_THAT(log, testing::Not(testing::HasSubstr("tcp_initializion_failure")));
 }
 
 } // namespace

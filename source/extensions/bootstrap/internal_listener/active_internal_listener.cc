@@ -132,9 +132,7 @@ void ActiveInternalListener::newActiveConnection(
     std::unique_ptr<StreamInfo::StreamInfo> stream_info) {
   auto& active_connections = getOrCreateActiveConnections(filter_chain);
   IoSocket::UserSpace::PassthroughStateSharedPtr passthrough_state =
-      server_conn_ptr->state() != Network::Connection::State::Closed
-          ? closeDetailsPassthroughState(*server_conn_ptr)
-          : nullptr;
+      closeDetailsPassthroughState(*server_conn_ptr);
   Server::ActiveConnectionPtr active_connection = std::make_unique<ActiveInternalConnection>(
       active_connections, std::move(server_conn_ptr), dispatcher().timeSource(),
       std::move(stream_info), std::move(passthrough_state));
