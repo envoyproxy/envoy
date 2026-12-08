@@ -193,14 +193,32 @@ message ReverseTunnel {
   // <envoy_v3_api_msg_extensions.filters.common.jwks.v3.JwtHandshakeValidator>`.
   common.jwks.v3.JwtHandshakeValidator jwt_validator = 10;
 
-  // Enforces the per-node concurrent connection cap for tunnels accepted by this filter. Uses this
-  // filter's ``max_connections_per_node`` when non-zero, or falls back to
-  // ``max_connections_per_node`` on the ``UpstreamReverseConnectionSocketInterface`` bootstrap
-  // extension. The cap is evaluated against the worker's shared per-node/per-tenant connection
-  // count on the accepting worker, while the connection is counted on the worker it is finally
-  // rebalanced to, so it is best-effort unless ``skip_rebalancing`` is ``true``.
+  // Enforces the per-node concurrent connection cap for tunnels accepted by this filter: this
+  // filter's :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.max_connections_per_node>`
+  // when non-zero, otherwise :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.max_connections_per_node>`
+  // on the bootstrap extension. A handshake over the cap is answered with ``429`` and live tunnels
+  // stay up. The cap is approximate: a tunnel counts only once its ``200`` response is flushed, so
+  // concurrent handshakes for one node on one worker can all pass it, and with rebalancing it is
+  // checked on the accepting worker while the tunnel is counted on the worker it is rebalanced to.
   // Default: false.
   bool enable_connection_limit = 9;
+
+  // The per-node concurrent connection cap this filter enforces when ``enable_connection_limit``
+  // is ``true``, in place of :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.max_connections_per_node>`
+  // on the bootstrap extension, so a filter chain delivered by ECDS can set its own cap. ``0`` (the
+  // default) uses the bootstrap cap. A non-zero value without ``enable_connection_limit`` is
+  // rejected at load. An older Envoy that does not know this field ignores it in dynamic
+  // configuration by default, so it enforces the bootstrap cap instead, or rejects the filter when
+  // that cap is ``0``.
+  //
+  // .. note::
+  //   This changes only the threshold this filter chain admits against. The count of a node's
+  //   live tunnels (per tenant with tenant isolation) is shared by every filter chain on the
+  //   worker, so chains with different caps do not get separate budgets.
+  uint32 max_connections_per_node = 14;
 
   // Maximum time to receive a complete handshake request. If not specified, defaults to ``10s``.
   // On expiry the connection is closed and ``handshake.timeout`` is incremented.
@@ -218,17 +236,4 @@ message ReverseTunnel {
   // limits, and ``handshake_timeout`` still apply.
   // [#extension-category: envoy.reverse_tunnel.responder_handshake]
   config.core.v3.TypedExtensionConfig custom_handshake = 12;
-
-  // Optional per-filter override for the maximum number of concurrently accepted reverse
-  // connections per node (and per tenant when tenant isolation is enabled) on each worker thread.
-  // When non-zero and ``enable_connection_limit`` is ``true``, this value overrides
-  // ``max_connections_per_node`` on the ``UpstreamReverseConnectionSocketInterface`` bootstrap
-  // extension, allowing different listener filter chains to enforce distinct caps without
-  // restarting Envoy. When ``0`` (default), the bootstrap extension's
-  // ``max_connections_per_node`` is used.
-  //
-  // Note: this override only changes the admission threshold evaluated by this filter chain; the
-  // active connection count for a node (or node/tenant pair) is shared across all filter chains on
-  // the worker thread rather than tracked as an independent per-filter budget.
-  uint32 max_connections_per_node = 14;
 }

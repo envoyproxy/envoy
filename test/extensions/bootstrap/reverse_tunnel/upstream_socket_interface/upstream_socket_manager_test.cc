@@ -1113,7 +1113,7 @@ TEST_F(TestUpstreamSocketManager, CanAcceptConnectionWithTenantIsolation) {
 TEST_F(TestUpstreamSocketManager, CanAcceptConnectionWithPerFilterOverride) {
   const std::chrono::seconds ping_interval(30);
 
-  // Bootstrap cap is 0, but a non-zero per-filter override admits up to that cap.
+  // A bootstrap cap of 0 rejects every connection; a non-zero per-filter cap admits up to itself.
   EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", ""));
   EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
 

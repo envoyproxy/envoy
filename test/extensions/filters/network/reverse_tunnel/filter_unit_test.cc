@@ -2808,13 +2808,13 @@ TEST_F(ReverseTunnelFilterWithUpstreamTest, ConnectionLimitEnforcedPerNode) {
   EXPECT_TRUE(cfg->validateConnectionLimit("other-node", ""));
 }
 
-// A non-zero filter-level `max_connections_per_node` overrides both an unlimited (0) bootstrap cap
-// and a different non-zero bootstrap cap when forwarded through `validateConnectionLimit()`.
+// A non-zero filter-level `max_connections_per_node` replaces both a 0 bootstrap cap, which rejects
+// every connection, and a different non-zero bootstrap cap in `validateConnectionLimit()`.
 TEST_F(ReverseTunnelFilterWithUpstreamTest, ConnectionLimitPerFilterOverride) {
   auto* socket_manager = upstream_thread_local_registry_->socketManager();
   ASSERT_NE(socket_manager, nullptr);
 
-  // Bootstrap cap is 0 (unlimited), filter override is 2.
+  // Bootstrap cap is 0, which alone rejects every connection; filter override is 2.
   socket_manager->setMaxConnectionsPerNode(0);
 
   proto_config_.set_enable_connection_limit(true);

@@ -159,10 +159,8 @@ typed_config:
                               const std::string& request_method = "GET",
                               const std::string& validation_config = "",
                               uint32_t max_connections_per_node = 0) {
-    // The per-node cap now lives on the bootstrap upstream socket interface extension; the filter
-    // only opts into enforcement via enable_connection_limit. A non-zero cap therefore enables
-    // enable_connection_limit on the filter (at request_path indentation) and sets the limit on
-    // the extension below.
+    // A non-zero cap sets enable_connection_limit on the filter (at request_path indentation) and
+    // the bootstrap extension's cap below, which applies when the filter sets no cap of its own.
     const std::string connection_limit_config =
         max_connections_per_node == 0 ? "" : "\n          enable_connection_limit: true";
 
