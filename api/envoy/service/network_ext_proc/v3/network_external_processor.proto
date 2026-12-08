@@ -69,6 +69,7 @@ message Data {
 // ProcessingRequest contains data sent from Envoy to the external processing server.
 // Each request contains either read data (from client) or write data (to client)
 // along with optional metadata and attributes.
+// [#next-free-field: 7]
 message ProcessingRequest {
   // Initial flow control window sizes.
   //
@@ -119,6 +120,7 @@ message ProcessingRequest {
     // Window update for sidestream-to-downstream.
     int64 window_increment_sidestream_to_downstream = 2;
   }
+
   // ReadData contains the network data intercepted in the request path (client to server).
   // This is sent to the external processor when data arrives from the downstream client.
   // If this is set, write_data should not be set.
@@ -166,18 +168,6 @@ message ProcessingRequest {
 // traffic should be handled.
 // [#next-free-field: 8]
 message ProcessingResponse {
-  // Flow control window update. Values may be positive or negative. The
-  // sender must immediately add these values to its flow control window,
-  // which governs how much data can be sent.
-  //
-  // [#not-implemented-hide:]
-  message ServerWindowUpdate {
-    // Window update for downstream-to-sidestream.
-    int64 window_increment_downstream_to_sidestream = 1;
-
-    // Window update for upstream-to-sidestream.
-    int64 window_increment_upstream_to_sidestream = 2;
-  }
   // DataProcessedStatus indicates whether the data was modified by the external processor.
   enum DataProcessedStatus {
     // The data processed status is unknown.
@@ -208,6 +198,19 @@ message ProcessingResponse {
     // discarding any buffered data. Use this for security-critical situations
     // or when immediate termination is required.
     CLOSE_RST = 2;
+  }
+
+  // Flow control window update. Values may be positive or negative. The
+  // sender must immediately add these values to its flow control window,
+  // which governs how much data can be sent.
+  //
+  // [#not-implemented-hide:]
+  message ServerWindowUpdate {
+    // Window update for downstream-to-sidestream.
+    int64 window_increment_downstream_to_sidestream = 1;
+
+    // Window update for upstream-to-sidestream.
+    int64 window_increment_upstream_to_sidestream = 2;
   }
 
   // The processed ReadData containing potentially modified data for the request path.
