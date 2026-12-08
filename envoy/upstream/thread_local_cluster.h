@@ -32,7 +32,8 @@ public:
 
   /**
    * See documentation of Http::ConnectionPool::Instance, which says what a refusal counts and why
-   * this object is not kept across event loop iterations. Unlike newStream(), this does not run the
+   * this object is fetched immediately before the call and not kept past it, since fetching another
+   * pool for the host can destroy this one at once. Unlike newStream(), this does not run the
    * cluster's preconnect for an incoming stream.
    */
   Http::ConnectionPool::OpenIdleConnectionResult openIdleConnection() {

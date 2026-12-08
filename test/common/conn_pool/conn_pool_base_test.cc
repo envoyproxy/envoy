@@ -745,11 +745,6 @@ TEST_F(ConnPoolImplBaseLoadShedTest, OpenIdleConnectionChecksBreakersBeforeLoadS
   cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().dec();
 }
 
-// A value-initialized result, such as an unconfigured fake returns, reads as a refusal.
-TEST(OpenIdleConnectionResultTest, ValueInitializedResultIsNotSupported) {
-  EXPECT_EQ(OpenIdleConnectionResult::NotSupported, OpenIdleConnectionResult{});
-}
-
 TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionReportsClientCreationFailure) {
   EXPECT_CALL(pool_, instantiateActiveClient).WillOnce(Return(ByMove(nullptr)));
   EXPECT_EQ(OpenIdleConnectionResult::ConnectionFailure, pool_.openIdleConnectionImpl());

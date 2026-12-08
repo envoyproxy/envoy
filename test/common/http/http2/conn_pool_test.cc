@@ -1927,7 +1927,8 @@ TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionConnectTimeoutLeavesPoolIdle) {
 }
 
 // Draining the existing connections closes an idle-opened connection but does not mark the pool
-// for deletion, so a later call still opens one.
+// for deletion, so a later call still opens one. This holds only because the fixture registers no
+// cluster manager idle callback, which in production erases a pool whose last connection closes.
 TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionOpensAfterDrainExistingConnections) {
   expectClientCreate();
   EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());

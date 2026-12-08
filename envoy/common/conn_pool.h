@@ -136,6 +136,8 @@ enum class OpenIdleConnectionResult {
   // The pool could not create the connection.
   ConnectionFailure,
 };
+static_assert(OpenIdleConnectionResult{} == OpenIdleConnectionResult::NotSupported,
+              "a value-initialized OpenIdleConnectionResult must be a refusal");
 
 } // namespace ConnectionPool
 } // namespace Envoy
