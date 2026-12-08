@@ -149,9 +149,12 @@ template <class T> class SubscriptionStateFactory {
 public:
   virtual ~SubscriptionStateFactory() = default;
   // Note that, outside of tests, we expect callbacks to always be a WatchMap.
+  // 'explicit_wildcard_interest' is whether the caller passes a subscription to every resource as
+  // "*" rather than as no names.
   virtual std::unique_ptr<T>
   makeSubscriptionState(const std::string& type_url, UntypedConfigUpdateCallbacks& callbacks,
                         OpaqueResourceDecoderSharedPtr resource_decoder,
+                        bool explicit_wildcard_interest,
                         XdsConfigTrackerOptRef xds_config_tracker = std::nullopt,
                         XdsResourcesDelegateOptRef xds_resources_delegate = std::nullopt,
                         const std::string& target_xds_authority = "") PURE;

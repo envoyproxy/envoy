@@ -55,6 +55,7 @@ public:
   const Stats::StatName ssl_ciphers_;
   const Stats::StatName ssl_versions_;
   const Stats::StatName ssl_curves_;
+  const Stats::StatName ssl_hello_retry_requests_;
   const Stats::StatName ssl_sigalgs_;
   const Stats::StatName ssl_local_sigalgs_;
   // The names of the tags of the handshake stats. The cipher tag matches the
