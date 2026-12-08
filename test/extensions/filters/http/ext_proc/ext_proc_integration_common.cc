@@ -38,7 +38,11 @@ using Envoy::Protobuf::MapPair;
 using namespace std::chrono_literals;
 
 ExtProcIntegrationTest::ExtProcIntegrationTest()
-    : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion()), ext_proc_test_server_(simTime()) {}
+    : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion()), ext_proc_test_server_(simTime()) {
+  on_server_ready_function_ = [this](IntegrationTestServer& server) {
+    ext_proc_test_server_.install(server.server().clusterManager());
+  };
+}
 
 ExtProcIntegrationTest::~ExtProcIntegrationTest() = default;
 

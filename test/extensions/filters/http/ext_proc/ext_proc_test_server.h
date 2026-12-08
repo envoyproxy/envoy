@@ -12,6 +12,10 @@ namespace Envoy {
 
 class FakeStream;
 
+namespace Upstream {
+class ClusterManager;
+} // namespace Upstream
+
 namespace Extensions {
 namespace HttpFilters {
 namespace ExternalProcessing {
@@ -20,13 +24,17 @@ namespace ExternalProcessing {
 // for Envoy to finish handling each response, without advancing simulated time. A successful write
 // to the fake server's stream does not guarantee that Envoy has applied the response yet.
 //
-// Construction installs a test filter factory that observes the real gRPC client's callbacks and
-// stream lifetime. Construct it before initializing Envoy; destruction restores the original
-// factory registrations. The time source must be the simulated clock used by the test.
+// install() decorates the server's gRPC client manager, leaving the production filter factory and
+// its configuration validation in use. The time source must be the simulated clock used by the
+// test.
 class ExtProcTestServer {
 public:
   explicit ExtProcTestServer(TimeSource& time_source);
   ~ExtProcTestServer();
+
+  // Call from the integration server's ready callback, on its main thread before workers start.
+  // The server owns the decorator and the original manager it delegates to.
+  void install(Upstream::ClusterManager& manager);
 
   testing::AssertionResult
   sendResponse(FakeStream& stream,

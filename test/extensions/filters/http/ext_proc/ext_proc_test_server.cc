@@ -1,22 +1,18 @@
 #include "test/extensions/filters/http/ext_proc/ext_proc_test_server.h"
 
 #include <algorithm>
-#include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "envoy/grpc/async_client.h"
+#include "envoy/grpc/async_client_manager.h"
 
-#include "source/common/protobuf/utility.h"
-#include "source/extensions/filters/common/expr/evaluator.h"
-#include "source/extensions/filters/common/ext_proc/grpc_client_impl.h"
-#include "source/extensions/filters/http/ext_proc/config.h"
-#include "source/extensions/filters/http/ext_proc/ext_proc.h"
+#include "source/common/upstream/cluster_manager_impl.h"
 
+#include "test/common/upstream/test_cluster_manager.h"
 #include "test/integration/fake_upstream.h"
-#include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
 #include "absl/synchronization/mutex.h"
@@ -28,7 +24,6 @@ namespace HttpFilters {
 namespace ExternalProcessing {
 namespace {
 
-using envoy::service::ext_proc::v3::ProcessingRequest;
 using envoy::service::ext_proc::v3::ProcessingResponse;
 
 enum class ProcessingEvent { InitialMetadata, Message, StreamDeleted };
@@ -132,6 +127,10 @@ public:
   Grpc::RawAsyncStream* startRaw(absl::string_view service, absl::string_view method,
                                  Grpc::RawAsyncStreamCallbacks& callbacks,
                                  const Http::AsyncClient::StreamOptions& options) override {
+    // Other gRPC users of the server retain their original callbacks and stream options.
+    if (service != "envoy.service.ext_proc.v3.ExternalProcessor" || method != "Process") {
+      return client_->startRaw(service, method, callbacks, options);
+    }
     callbacks_.push_back(std::make_unique<ObservedGrpcCallbacks>(callbacks, observer_));
     auto observed_options = options;
     // Graceful half-close detaches the processing callbacks, so onRemoteClose is not delivered
@@ -155,108 +154,45 @@ private:
   std::vector<std::unique_ptr<ObservedGrpcCallbacks>> callbacks_;
 };
 
-using ProcessorClientImpl =
-    CommonExtProc::ProcessorClientImpl<ProcessingRequest, ProcessingResponse>;
-
-class ObservedProcessorClient : public ProcessorClientImpl {
+// Decorates the real manager after bootstrap configuration and before workers start. The normal
+// ext_proc factory, FilterConfig, filter, and processor client are all used. Only ext_proc stream
+// callbacks are observed, so tests can wait for responses without advancing simulated deadlines.
+class ObservedAsyncClientManager : public Grpc::AsyncClientManager {
 public:
-  ObservedProcessorClient(Grpc::AsyncClientManager& manager, Stats::Scope& scope,
-                          std::shared_ptr<ProcessingEventObserver> observer)
-      : ProcessorClientImpl(manager, scope, "envoy.service.ext_proc.v3.ExternalProcessor.Process"),
-        manager_(manager), scope_(scope), observer_(std::move(observer)) {}
+  ObservedAsyncClientManager(Grpc::AsyncClientManagerPtr manager,
+                             std::shared_ptr<ProcessingEventObserver> observer)
+      : manager_(std::move(manager)), observer_(std::move(observer)) {}
 
-  ExternalProcessorStreamPtr
-  start(ExternalProcessorCallbacks& callbacks, const Grpc::GrpcServiceConfigWithHashKey& config,
-        Http::AsyncClient::StreamOptions& options,
-        Http::StreamFilterSidestreamWatermarkCallbacks& watermark_callbacks) override {
-    auto client = manager_.getOrCreateRawAsyncClientWithHashKey(config, scope_, true);
+  absl::StatusOr<Grpc::RawAsyncClientSharedPtr>
+  getOrCreateRawAsyncClient(const envoy::config::core::v3::GrpcService& config, Stats::Scope& scope,
+                            bool skip_cluster_check) override {
+    return observe(manager_->getOrCreateRawAsyncClient(config, scope, skip_cluster_check));
+  }
+
+  absl::StatusOr<Grpc::RawAsyncClientSharedPtr>
+  getOrCreateRawAsyncClientWithHashKey(const Grpc::GrpcServiceConfigWithHashKey& config,
+                                       Stats::Scope& scope, bool skip_cluster_check) override {
+    return observe(
+        manager_->getOrCreateRawAsyncClientWithHashKey(config, scope, skip_cluster_check));
+  }
+
+  absl::StatusOr<Grpc::AsyncClientFactoryPtr>
+  factoryForGrpcService(const envoy::config::core::v3::GrpcService& config, Stats::Scope& scope,
+                        bool skip_cluster_check) override {
+    return manager_->factoryForGrpcService(config, scope, skip_cluster_check);
+  }
+
+private:
+  absl::StatusOr<Grpc::RawAsyncClientSharedPtr>
+  observe(absl::StatusOr<Grpc::RawAsyncClientSharedPtr> client) {
     if (!client.ok()) {
-      return ProcessorClientImpl::start(callbacks, config, options, watermark_callbacks);
+      return client.status();
     }
-    auto observed = std::make_shared<ObservedGrpcClient>(*client, observer_);
-    return CommonExtProc::ProcessorStreamImpl<ProcessingRequest, ProcessingResponse>::create(
-        Grpc::AsyncClient<ProcessingRequest, ProcessingResponse>(observed), callbacks, options,
-        watermark_callbacks, "envoy.service.ext_proc.v3.ExternalProcessor.Process");
+    return std::make_shared<ObservedGrpcClient>(*client, observer_);
   }
 
-private:
-  Grpc::AsyncClientManager& manager_;
-  Stats::Scope& scope_;
+  Grpc::AsyncClientManagerPtr manager_;
   const std::shared_ptr<ProcessingEventObserver> observer_;
-};
-
-// Installs ObservedProcessorClient at the point where the production factory normally constructs
-// ProcessorClientImpl. This lets the fake server wait until Envoy has applied a response before the
-// test advances simulated time. The ext_proc protocol has no acknowledgment for responses such as
-// timeout overrides, so sending bytes from FakeStream alone cannot provide that synchronization.
-//
-// FilterConfig, Filter, ProcessorStreamImpl, and the configured Envoy or Google gRPC client remain
-// production implementations. The test only records callback completion and stream deletion.
-// Inherit the production factory's per-route configuration handling as well.
-class ObservedFilterFactory : public ExternalProcessingFilterConfig {
-public:
-  explicit ObservedFilterFactory(std::shared_ptr<ProcessingEventObserver> observer)
-      : observer_(std::move(observer)) {}
-
-private:
-  absl::StatusOr<Http::FilterFactoryCb> createHttpFilterFactoryFromProtoTyped(
-      const envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor& proto_config,
-      Server::Configuration::ServerFactoryContext& context,
-      Server::Configuration::ExtraFactoryContext& extra_context) override {
-    absl::Status status;
-    auto config = std::make_shared<FilterConfig>(
-        proto_config,
-        std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(proto_config, message_timeout, 200)),
-        PROTOBUF_GET_MS_OR_DEFAULT(proto_config, max_message_timeout, 0),
-        extra_context.scopeOr(context), extra_context.stats_prefix, extra_context.is_upstream,
-        Envoy::Extensions::Filters::Common::Expr::getBuilder(context), context, status);
-    RETURN_IF_NOT_OK_REF(status);
-    return [config, &context, observer = observer_](Http::FilterChainFactoryCallbacks& callbacks) {
-      callbacks.addStreamFilter(
-          std::make_shared<Filter>(config, std::make_unique<ObservedProcessorClient>(
-                                               context.clusterManager().grpcAsyncClientManager(),
-                                               context.scope(), observer)));
-    };
-  }
-
-  const std::shared_ptr<ProcessingEventObserver> observer_;
-};
-
-// Keeps the observing factory installed for one test fixture, for both downstream and upstream
-// ext_proc filters. Registration is scoped so the original production factory is restored
-// afterward.
-//
-// Each registry exposes the same factory under the canonical name "envoy.filters.http.ext_proc" and
-// the legacy alias "envoy.ext_proc". InjectFactory replaces the canonical entry and rebuilds the
-// protobuf-type lookup. Leaving the alias pointing at the original factory would register the same
-// config type for two different factories. Swap the alias before injection, and restore it before
-// InjectFactory's destructor rebuilds the lookup again.
-class ObservedFilterFactoryRegistration {
-  template <class Base> class Registration {
-  public:
-    explicit Registration(ObservedFilterFactory& factory)
-        : original_alias_(Registry::FactoryRegistry<Base>::getFactory("envoy.ext_proc")) {
-      Registry::FactoryRegistry<Base>::factories()["envoy.ext_proc"] = &factory;
-      registration_ = std::make_unique<Registry::InjectFactory<Base>>(factory);
-    }
-    ~Registration() {
-      Registry::FactoryRegistry<Base>::factories()["envoy.ext_proc"] = original_alias_;
-      registration_.reset();
-    }
-
-  private:
-    Base* original_alias_;
-    std::unique_ptr<Registry::InjectFactory<Base>> registration_;
-  };
-
-public:
-  explicit ObservedFilterFactoryRegistration(std::shared_ptr<ProcessingEventObserver> observer)
-      : factory_(std::move(observer)), downstream_(factory_), upstream_(factory_) {}
-
-private:
-  ObservedFilterFactory factory_;
-  Registration<Server::Configuration::NamedHttpFilterConfigFactory> downstream_;
-  Registration<Server::Configuration::UpstreamHttpFilterConfigFactory> upstream_;
 };
 
 } // namespace
@@ -264,8 +200,13 @@ private:
 class ExtProcTestServer::Impl {
 public:
   explicit Impl(TimeSource& time_source)
-      : time_source_(time_source), events_(std::make_shared<ProcessingEventObserver>()),
-        factory_registration_(events_) {}
+      : time_source_(time_source), events_(std::make_shared<ProcessingEventObserver>()) {}
+
+  void install(Upstream::ClusterManager& manager) {
+    auto& owned_manager = Upstream::TestClusterManagerImpl::grpcAsyncClientManagerForTest(
+        dynamic_cast<Upstream::ClusterManagerImpl&>(manager));
+    owned_manager = std::make_unique<ObservedAsyncClientManager>(std::move(owned_manager), events_);
+  }
 
   testing::AssertionResult waitForEvent(FakeStream& stream, ProcessingEvent event,
                                         const std::function<void()>& action,
@@ -298,13 +239,14 @@ public:
 private:
   TimeSource& time_source_;
   std::shared_ptr<ProcessingEventObserver> events_;
-  ObservedFilterFactoryRegistration factory_registration_;
 };
 
 ExtProcTestServer::ExtProcTestServer(TimeSource& time_source)
     : impl_(std::make_unique<Impl>(time_source)) {}
 
 ExtProcTestServer::~ExtProcTestServer() = default;
+
+void ExtProcTestServer::install(Upstream::ClusterManager& manager) { impl_->install(manager); }
 
 testing::AssertionResult ExtProcTestServer::sendResponse(FakeStream& stream,
                                                          const ProcessingResponse& response) {
