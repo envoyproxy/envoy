@@ -701,8 +701,9 @@ TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedByLoadShedPoint) {
                             nullptr, state, overload_manager);
   std::vector<TestActiveClient*> clients;
   ON_CALL(pool, instantiateActiveClient).WillByDefault([&]() -> ActiveClientPtr {
-    auto ret = std::make_unique<NiceMock<TestActiveClient>>(pool, stream_limit_, concurrent_streams_,
-                                                            /*supports_early_data=*/false);
+    auto ret =
+        std::make_unique<NiceMock<TestActiveClient>>(pool, stream_limit_, concurrent_streams_,
+                                                     /*supports_early_data=*/false);
     clients.push_back(ret.get());
     ret->real_host_description_ = descr_;
     return ret;
