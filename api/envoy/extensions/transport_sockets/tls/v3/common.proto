@@ -163,14 +163,18 @@ message TlsParameters {
   //
   // .. code-block:: none
   //
+  //   X25519MLKEM768
   //   X25519
   //   P-256
+  //   P-384
   //
-  // In builds using :ref:`BoringSSL FIPS <arch_overview_ssl_fips>`, the default curve is:
+  // In builds using :ref:`BoringSSL FIPS <arch_overview_ssl_fips>`, the default curves are:
   //
   // .. code-block:: none
   //
+  //   X25519MLKEM768
   //   P-256
+  //   P-384
   repeated string ecdh_curves = 4;
 
   // If specified, the TLS connection will only support the specified signature algorithms.
@@ -207,11 +211,15 @@ message TlsParameters {
   //   ed25519
   //   rsa_pkcs1_sha1
   //   ecdsa_sha1
+  //
+  // QUIC (HTTP/3) listeners do not apply this setting yet.
   repeated string signature_algorithms = 5;
 
   // Compliance policies configure various aspects of the TLS based on the given policy.
   // The policies are applied last during configuration and may override the other TLS
   // parameters, or any previous policy.
+  //
+  // QUIC (HTTP/3) listeners do not apply a policy's server signature algorithm restrictions yet.
   repeated CompliancePolicy compliance_policies = 6 [(validate.rules).repeated = {max_items: 1}];
 }
 

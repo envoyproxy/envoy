@@ -14,11 +14,13 @@ namespace XdsMux {
 DeltaSubscriptionState::DeltaSubscriptionState(std::string type_url,
                                                UntypedConfigUpdateCallbacks& watch_map,
                                                Event::Dispatcher& dispatcher,
-                                               XdsConfigTrackerOptRef xds_config_tracker)
+                                               XdsConfigTrackerOptRef xds_config_tracker,
+                                               bool explicit_wildcard_interest)
     : BaseSubscriptionState(std::move(type_url), watch_map, dispatcher, xds_config_tracker),
       // TODO(snowp): Hard coding VHDS here is temporary until we can move it away from relying on
       // empty resources as updates.
-      supports_heartbeats_(type_url_ != "envoy.config.route.v3.VirtualHost") {}
+      supports_heartbeats_(type_url_ != "envoy.config.route.v3.VirtualHost"),
+      explicit_wildcard_interest_(explicit_wildcard_interest) {}
 
 DeltaSubscriptionState::~DeltaSubscriptionState() = default;
 
@@ -85,14 +87,47 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
   // If we unsubscribe from wildcard resource, drop all the resources that came from wildcard from
   // cache.
   if (cur_removed.contains(Wildcard)) {
+    clearTtlsOfWildcardResources();
     wildcard_resource_state_.clear();
     ambiguous_resource_state_.clear();
+  }
+}
+
+void DeltaSubscriptionState::clearTtlsOfWildcardResources() {
+  // A TTL left behind would later fire an empty update for a resource we no longer track.
+  const auto scoped_update = ttl_.scopedTtlUpdate();
+  for (const auto& [name, _] : wildcard_resource_state_) {
+    ttl_.clear(name);
+  }
+  for (const auto& [name, _] : ambiguous_resource_state_) {
+    ttl_.clear(name);
   }
 }
 
 // Not having sent any requests yet counts as an "update pending" since you're supposed to resend
 // the entirety of your interest at the start of a stream, even if nothing has changed.
 bool DeltaSubscriptionState::subscriptionUpdatePending() const {
+  if (!explicit_wildcard_interest_) {
+    return legacySubscriptionUpdatePending();
+  }
+  if (!any_request_sent_yet_in_current_stream_) {
+    // The first request on a stream states the whole interest, and pending unsubscriptions are
+    // dropped from it. So it is only needed if we are interested in some resource; a subscription
+    // to every resource is interest in the wildcard. An empty first request would instead be read
+    // as the legacy wildcard.
+    return !requested_resource_state_.empty();
+  }
+  if (!names_added_.empty() || !names_removed_.empty()) {
+    return true;
+  }
+
+  // Only the dynamic context may have changed. A delta request is a diff, so an empty one doesn't
+  // change the subscription: it can't add a legacy wildcard the server doesn't already assume, as
+  // the first request was sent and was only empty for an interest in the wildcard.
+  return dynamicContextChanged();
+}
+
+bool DeltaSubscriptionState::legacySubscriptionUpdatePending() const {
   if (!names_added_.empty() || !names_removed_.empty()) {
     return true;
   }
@@ -197,30 +232,24 @@ void DeltaSubscriptionState::handleGoodResponse(
 
   auto non_heartbeat_resources_span = absl::MakeConstSpan(
       message.resources().data(), last_non_heartbeat - message.resources().begin());
+  // TODO(wbpcode): if some watches applied their resources but others rejected theirs (a
+  // WatchUpdateException, or LDS/CDS applying the valid resources and returning an error), the
+  // throw below skips the version and TTL bookkeeping for the applied resources too. That leaves
+  // stale versions in initial_resource_versions, keeps stale TTL timers, and NACKs later
+  // heartbeats. Record state for the resources that weren't rejected before propagating the error.
   callbacks().onConfigUpdate(non_heartbeat_resources_span, message.removed_resources(),
                              message.system_version_info());
 
   // Processing point when resources are successfully ingested.
-  if (xds_config_tracker_.has_value()) {
-    xds_config_tracker_->onConfigAccepted(message.type_url(), non_heartbeat_resources_span,
-                                          message.removed_resources());
+  if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
+    xds_config_tracker_->onConfigAcceptedWithResponse(message, non_heartbeat_resources_span,
+                                                      message.removed_resources());
   }
 
   {
     const auto scoped_update = ttl_.scopedTtlUpdate();
-    if (requested_resource_state_.contains(Wildcard)) {
-      for (const auto& resource : message.resources()) {
-        addResourceStateFromServer(resource);
-      }
-    } else {
-      // We are not subscribed to wildcard, so we only take resources that we explicitly requested
-      // and ignore the others.
-      // NOTE: This is not gonna work for xdstp resources with glob resource matching.
-      for (const auto& resource : message.resources()) {
-        if (requested_resource_state_.contains(resource.name())) {
-          addResourceStateFromServer(resource);
-        }
-      }
+    for (const auto& resource : message.resources()) {
+      addResourceStateFromServer(resource);
     }
   }
 
@@ -235,13 +264,7 @@ void DeltaSubscriptionState::handleGoodResponse(
   // received as a part of the wildcard subscription or resources we already lost interest in, we
   // just drop them.
   for (const auto& resource_name : message.removed_resources()) {
-    if (auto maybe_resource = getRequestedResourceState(resource_name);
-        maybe_resource.has_value()) {
-      maybe_resource->setAsWaitingForServer();
-    } else if (const auto erased_count = ambiguous_resource_state_.erase(resource_name);
-               erased_count == 0) {
-      wildcard_resource_state_.erase(resource_name);
-    }
+    removeResourceStateFromServer(resource_name);
   }
   ENVOY_LOG(debug, "Delta config for {} accepted with {} resources added, {} removed", typeUrl(),
             message.resources().size(), message.removed_resources().size());
@@ -297,6 +320,12 @@ DeltaSubscriptionState::getNextRequestInternal() {
 }
 
 bool DeltaSubscriptionState::isInitialRequestForLegacyWildcard() {
+  if (explicit_wildcard_interest_) {
+    // The first request on a stream states the whole interest. If that is only the wildcard, send
+    // it in the legacy form (no names), which is equivalent and also understood by older servers.
+    return requested_resource_state_.size() == 1 &&
+           requested_resource_state_.begin()->first == Wildcard;
+  }
   if (in_initial_legacy_wildcard_) {
     requested_resource_state_.insert_or_assign(Wildcard, ResourceState::waitingForServer());
     ASSERT(requested_resource_state_.contains(Wildcard));
@@ -331,18 +360,18 @@ bool DeltaSubscriptionState::isInitialRequestForLegacyWildcard() {
 
 void DeltaSubscriptionState::addResourceStateFromServer(
     const envoy::service::discovery::v3::Resource& resource) {
-  setResourceTtl(resource);
-
   if (auto maybe_resource = getRequestedResourceState(resource.name());
       maybe_resource.has_value()) {
-    // It is a resource that we requested.
+    // It is a resource that we requested explicitly.
     maybe_resource->setVersion(resource.version());
+    setResourceTtl(resource);
     ASSERT(requested_resource_state_.contains(resource.name()));
     ASSERT(!wildcard_resource_state_.contains(resource.name()));
     ASSERT(!ambiguous_resource_state_.contains(resource.name()));
-  } else {
+  } else if (requested_resource_state_.contains(Wildcard)) {
     // It is a resource that is a part of our wildcard request.
     wildcard_resource_state_.insert_or_assign(resource.name(), resource.version());
+    setResourceTtl(resource);
     // The resource could be ambiguous before, but now the ambiguity
     // is resolved.
     ambiguous_resource_state_.erase(resource.name());
@@ -350,6 +379,20 @@ void DeltaSubscriptionState::addResourceStateFromServer(
     ASSERT(wildcard_resource_state_.contains(resource.name()));
     ASSERT(!ambiguous_resource_state_.contains(resource.name()));
   }
+  // Otherwise, we are not subscribed to wildcard, so we only take resources that we explicitly
+  // requested and ignore the others.
+  // NOTE: This is not gonna work for xdstp resources with glob resource matching.
+}
+
+bool DeltaSubscriptionState::removeResourceStateFromServer(absl::string_view resource_name) {
+  // What to do when a resource is removed depends on whether it is a resource that we explicitly
+  // requested or reaches us via the wildcard subscription.
+  if (auto maybe_resource = getRequestedResourceState(resource_name); maybe_resource.has_value()) {
+    maybe_resource->setAsWaitingForServer();
+    return true;
+  }
+  return (wildcard_resource_state_.erase(resource_name) +
+          ambiguous_resource_state_.erase(resource_name)) > 0;
 }
 
 void DeltaSubscriptionState::setResourceTtl(
@@ -365,12 +408,7 @@ void DeltaSubscriptionState::setResourceTtl(
 void DeltaSubscriptionState::ttlExpiryCallback(const std::vector<std::string>& expired) {
   Protobuf::RepeatedPtrField<std::string> removed_resources;
   for (const auto& resource : expired) {
-    if (auto maybe_resource = getRequestedResourceState(resource); maybe_resource.has_value()) {
-      maybe_resource->setAsWaitingForServer();
-      removed_resources.Add(std::string(resource));
-    } else if (const auto erased_count = wildcard_resource_state_.erase(resource) +
-                                         ambiguous_resource_state_.erase(resource);
-               erased_count > 0) {
+    if (removeResourceStateFromServer(resource)) {
       removed_resources.Add(std::string(resource));
     }
   }

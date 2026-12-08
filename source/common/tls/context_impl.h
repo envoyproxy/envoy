@@ -23,6 +23,7 @@
 #include "source/common/tls/cert_validator/cert_validator.h"
 #include "source/common/tls/context_manager_impl.h"
 #include "source/common/tls/stats.h"
+#include "source/common/tls/utility.h"
 
 #include "absl/synchronization/mutex.h"
 #include "openssl/ssl.h"
@@ -62,6 +63,10 @@ struct TlsContext {
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
   bool is_must_staple_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
+  // The parsed certificate chain and private key, held for this context's lifetime so that cached
+  // entries stay reusable by sibling contexts and the next xDS generation.
+  Extensions::TransportSockets::Tls::CertChainSharedPtr shared_cert_chain_;
+  Extensions::TransportSockets::Tls::PrivateKeySharedPtr shared_private_key_;
 
 #ifdef ENVOY_ENABLE_QUIC
   quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> quic_cert_;
@@ -73,13 +78,15 @@ struct TlsContext {
   Envoy::Ssl::PrivateKeyMethodProviderSharedPtr getPrivateKeyMethodProvider() {
     return private_key_method_provider_;
   }
-  absl::Status loadCertificateChain(const std::string& data, const std::string& data_path);
+  // When non-null, the cache shares the parsed material across contexts with
+  // identical PEM; null selects a per-context parse.
+  absl::Status loadCertificateChain(const std::string& data, const std::string& data_path,
+                                    Extensions::TransportSockets::Tls::CertChainCache* cache);
   absl::Status loadPrivateKey(const std::string& data, const std::string& data_path,
-                              const std::string& password, bool fips_mode);
+                              const std::string& password, bool fips_mode,
+                              Extensions::TransportSockets::Tls::PrivateKeyCache* cache);
   absl::Status loadPkcs12(const std::string& data, const std::string& data_path,
                           const std::string& password, bool fips_mode);
-  absl::Status checkPrivateKey(const bssl::UniquePtr<EVP_PKEY>& pkey, const std::string& key_path,
-                               bool fips_mode);
 };
 } // namespace Ssl
 
@@ -150,6 +157,10 @@ protected:
 
   // A SSL_CTX_set_custom_verify callback for asynchronous cert validation.
   static enum ssl_verify_result_t customVerifyCallback(SSL* ssl, uint8_t* out_alert);
+
+  // A SSL_CTX_set_info_callback callback that saves the signature algorithm of the local
+  // handshake signature for logHandshake(), as BoringSSL discards it once the handshake is done.
+  static void infoCallback(const SSL* ssl, int type, int value);
 
   bool parseAndSetAlpn(const std::vector<std::string>& alpn, SSL& ssl, absl::Status& parse_status);
   std::vector<uint8_t> parseAlpnProtocols(const std::string& alpn_protocols,

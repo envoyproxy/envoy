@@ -1985,6 +1985,76 @@ TEST_P(ConnectionImplTest, BindFailureTest) {
   EXPECT_THAT(client_connection_->transportFailureReason(), StartsWith("failed to bind to"));
 }
 
+// A client connection whose pre-bind socket option failed closes without connecting.
+TEST_P(ConnectionImplTest, PreBindFailureSkipsConnect) {
+  for (const bool skip_connect : {true, false}) {
+    SCOPED_TRACE(skip_connect);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.client_connection_skip_connect_after_local_error",
+          skip_connect ? "true" : "false"}});
+    dispatcher_ = api_->allocateDispatcher("test_thread");
+
+    auto option = std::make_shared<NiceMock<MockSocketOption>>();
+    EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    auto options = std::make_shared<Socket::Options>();
+    options->push_back(option);
+    auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+    if (skip_connect) {
+      EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+    } else {
+      EXPECT_CALL(*transport_socket, connect(_)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+    }
+
+    ClientConnectionPtr client_connection =
+        dispatcher_->createClientConnection(Network::Test::getCanonicalLoopbackAddress(GetParam()),
+                                            nullptr, std::move(transport_socket), options, nullptr);
+    StrictMock<MockConnectionCallbacks> callbacks;
+    client_connection->addConnectionCallbacks(callbacks);
+    client_connection->connect();
+    if (skip_connect) {
+      // Callers such as the TCP health checker read the local address before the close.
+      const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+      ASSERT_NE(nullptr, local_address);
+      ASSERT_NE(nullptr, local_address->ip());
+      EXPECT_EQ(GetParam(), local_address->ip()->version());
+      EXPECT_EQ(0, local_address->ip()->port());
+      EXPECT_EQ("failed to apply pre-bind socket options",
+                client_connection->transportFailureReason());
+    }
+    EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+}
+
+// A client connection whose bind failed closes without connecting, and still has a local address.
+TEST_P(ConnectionImplTest, BindFailureSkipsConnect) {
+  // Bind to an address of the other family, which fails.
+  const Address::InstanceConstSharedPtr source_address =
+      GetParam() == Network::Address::IpVersion::v6
+          ? Address::InstanceConstSharedPtr{new Address::Ipv4Instance(
+                TestUtility::getIpv4Loopback(), 0, nullptr)}
+          : Address::InstanceConstSharedPtr{new Address::Ipv6Instance("::1", 0, nullptr)};
+  dispatcher_ = api_->allocateDispatcher("test_thread");
+  auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+
+  ClientConnectionPtr client_connection = dispatcher_->createClientConnection(
+      Network::Test::getCanonicalLoopbackAddress(GetParam()), source_address,
+      std::move(transport_socket), nullptr, nullptr);
+  StrictMock<MockConnectionCallbacks> callbacks;
+  client_connection->addConnectionCallbacks(callbacks);
+  client_connection->connect();
+  const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+  ASSERT_NE(nullptr, local_address);
+  ASSERT_NE(nullptr, local_address->ip());
+  EXPECT_EQ(GetParam(), local_address->ip()->version());
+  EXPECT_THAT(client_connection->transportFailureReason(), StartsWith("failed to bind to"));
+  EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
 // ReadOnCloseTest verifies that the read filter's onData function is invoked with available data
 // when the connection is closed.
 TEST_P(ConnectionImplTest, ReadOnCloseTest) {
@@ -2044,7 +2114,6 @@ TEST_P(ConnectionImplTest, FlushWriteCloseTest) {
 
   InSequence s1;
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
   std::shared_ptr<MockReadFilter> client_read_filter(new NiceMock<MockReadFilter>());
@@ -2065,7 +2134,7 @@ TEST_P(ConnectionImplTest, FlushWriteCloseTest) {
   EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
       .Times(1)
       .WillOnce([&]() -> FilterStatus {
-        time_system_.setMonotonicTime(std::chrono::milliseconds(50));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(50));
         dispatcher_->exit();
         return FilterStatus::StopIteration;
       });
@@ -2089,7 +2158,6 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayCloseTest) {
 
   InSequence s1;
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
   std::shared_ptr<MockReadFilter> client_read_filter(new NiceMock<MockReadFilter>());
@@ -2105,7 +2173,7 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayCloseTest) {
       .Times(1)
       .WillOnce([&]() -> FilterStatus {
         // Advance time by 50ms; delayed close timer should _not_ trigger.
-        time_system_.setMonotonicTime(std::chrono::milliseconds(50));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(50));
         client_connection_->close(ConnectionCloseType::NoFlush);
         return FilterStatus::StopIteration;
       });
@@ -2130,7 +2198,6 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayRemoteCloseNotWithFilterManager) {
 
   InSequence s1;
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
   // We expect onData to be called when we send data.
@@ -2160,7 +2227,7 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayRemoteCloseNotWithFilterManager) {
       .WillOnce([&]() -> FilterStatus {
         // Advance time by 1000ms; delayed close timer should _not_ trigger
         // since the close() is gated by the filter manager.
-        time_system_.setMonotonicTime(std::chrono::milliseconds(1000));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(1000));
         client_connection_->close(ConnectionCloseType::NoFlush);
         return FilterStatus::StopIteration;
       });
@@ -2202,14 +2269,12 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayCloseTimerTriggerTest) {
   Buffer::OwnedImpl data("Connection: Close");
   server_connection_->write(data, false);
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
-
   // The client _will not_ close the connection. Instead, expect the delayed close timer to
   // trigger on the server connection.
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
       .WillOnce([&]() -> FilterStatus {
-        time_system_.setMonotonicTime(std::chrono::milliseconds(100));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(100));
         return FilterStatus::StopIteration;
       });
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
@@ -2240,8 +2305,6 @@ TEST_P(ConnectionImplTest, FlushWriteAfterFlushWriteAndDelayWithPendingWrite) {
   Buffer::OwnedImpl data("Connection: Close");
   server_connection_->write(data, false);
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
-
   // The delayed close timer will be enabled by this call. Data in the write buffer hasn't been
   // flushed yet since the dispatcher has not run.
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
@@ -2256,7 +2319,7 @@ TEST_P(ConnectionImplTest, FlushWriteAfterFlushWriteAndDelayWithPendingWrite) {
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
       .WillOnce([&]() -> FilterStatus {
-        time_system_.setMonotonicTime(std::chrono::milliseconds(100));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(100));
         return FilterStatus::StopIteration;
       });
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
@@ -2323,8 +2386,6 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayConfigDisabledTest) {
       dispatcher, std::make_unique<ConnectionSocketImpl>(std::move(io_handle), nullptr, nullptr),
       std::make_unique<NiceMock<MockTransportSocket>>(), stream_info_, true));
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
-
   // Ensure the delayed close timer is not created when the delayedCloseTimeout config value is
   // set to 0.
   server_connection->setDelayedCloseTimeout(std::chrono::milliseconds(0));
@@ -2337,7 +2398,7 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayConfigDisabledTest) {
   server_connection->close(ConnectionCloseType::FlushWriteAndDelay);
   // Advance time by a value larger than the delayed close timeout default (1000ms). This would
   // trigger the delayed close timer callback if set.
-  time_system_.setMonotonicTime(std::chrono::milliseconds(10000));
+  time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(10000));
 
   // Since the delayed close timer never triggers, the connection never closes. Close it here to
   // end the test cleanly due to the (fd == -1) assert in ~ConnectionImpl().
@@ -2934,7 +2995,6 @@ TEST_P(ConnectionImplCloseTest, FlushWriteAndDelayThroughFilterManager) {
   bool filter_invoked = false;
 
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(1000));
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
@@ -2960,7 +3020,7 @@ TEST_P(ConnectionImplCloseTest, FlushWriteAndDelayThroughFilterManager) {
   // Now allow the filter to continue, which should allow the delayed close to progress
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   read_filter_->callbacks_->disableClose(false);
-  time_system_.setMonotonicTime(std::chrono::milliseconds(1100));
+  time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(1100));
 
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
     dispatcher_->exit();
@@ -2976,8 +3036,6 @@ TEST_P(ConnectionImplCloseTest, RemoteCloseThroughFilterManagerNoMoreWrite) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.connection_close_through_filter_manager", "true"}});
   setUpBasicFilterChain();
-
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
@@ -3018,7 +3076,6 @@ TEST_P(ConnectionImplCloseTest, RemoteCloseThroughFilterManagerWithRawWrite) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.connection_close_through_filter_manager", "true"}});
   setUpBasicFilterChain();
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
@@ -3057,7 +3114,6 @@ TEST_P(ConnectionImplCloseTest, LocalCloseThroughFilterManagerWithRawWrite) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.connection_close_through_filter_manager", "true"}});
   setUpBasicFilterChain();
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.

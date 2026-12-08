@@ -13,6 +13,10 @@ concurrency:
   group: ${{ github.workflow }}
 
 
+env:
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-dispatch envoyproxy/toolshed/actions/dispatch@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+
 jobs:
   sync:
     runs-on: ubuntu-24.04
@@ -42,13 +46,13 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
         fi
     - if: steps.tip.outputs.skip != 'true'
-      uses: envoyproxy/toolshed/actions/appauth@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+      uses: *ts-appauth
       id: appauth
       with:
         app_id: ${{ secrets.ENVOY_CI_SYNC_APP_ID }}
         key: ${{ secrets.ENVOY_CI_SYNC_APP_KEY }}
     - if: steps.tip.outputs.skip != 'true'
-      uses: envoyproxy/toolshed/actions/dispatch@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+      uses: *ts-dispatch
       with:
         repository: "envoyproxy/${{ matrix.downstream }}"
         ref: main
