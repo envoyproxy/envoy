@@ -53,10 +53,6 @@ public:
   // Get extraction policy for a specific method
   const std::vector<AttributeExtractionRule>& getFieldsForMethod(const std::string& method) const;
 
-  // Get the attribute path corresponding to Mcp-Name for a method.
-  // Returns empty when the method has no name-like attribute.
-  std::string getNameAttributePath(const std::string& method) const;
-
   // Get merged requirements for a specific method (global + method-specific).
   const FieldRequirements& getFieldRequirementsForMethod(const std::string& method) const;
 
@@ -85,6 +81,10 @@ public:
 
   // Create default config (minimal extraction)
   static McpParserConfig createDefault();
+
+  // Get the attribute path corresponding to Mcp-Name for a method.
+  // Returns empty when the method has no name-like attribute.
+  static absl::string_view getNameAttributePath(const absl::string_view method);
 
 private:
   void initializeDefaults();

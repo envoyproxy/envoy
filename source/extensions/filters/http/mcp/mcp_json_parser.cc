@@ -137,20 +137,20 @@ McpParserConfig::getFieldsForMethod(const std::string& method) const {
   return (it != method_fields_.end()) ? it->second : empty;
 }
 
-std::string McpParserConfig::getNameAttributePath(const std::string& method) const {
+absl::string_view McpParserConfig::getNameAttributePath(absl::string_view method) {
   using namespace Methods;
   using namespace Paths;
 
   if (method == TOOLS_CALL || method == PROMPTS_GET) {
-    return std::string(PARAMS_NAME);
+    return PARAMS_NAME;
   }
 
   if (method == RESOURCES_READ) {
-    return std::string(PARAMS_URI);
+    return PARAMS_URI;
   }
 
   if (method == TASKS_GET || method == TASKS_UPDATE || method == TASKS_CANCEL) {
-    return std::string(PARAMS_TASK_ID);
+    return PARAMS_TASK_ID;
   }
 
   return "";
