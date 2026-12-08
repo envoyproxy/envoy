@@ -1832,6 +1832,124 @@ TEST_F(RouterTest, ResetDuringEncodeHeaders) {
   router_->onDestroy();
 }
 
+// Requests whose upstream streams share one upstream connection, as the streams of an HTTP/2 or
+// HTTP/3 connection do, and are reset when that connection goes away.
+class RouterConnectionResetTest : public RouterTest {
+public:
+  // Starts a new upstream connection for the requests that follow. The pool hands every stream on
+  // a connection that connection's filter state.
+  void newUpstreamConnection() {
+    upstream_stream_info_.filter_state_ = std::make_shared<StreamInfo::FilterStateImpl>(
+        StreamInfo::FilterState::LifeSpan::Connection);
+  }
+
+  // Sends a request on a new router filter over the current upstream connection, then resets its
+  // upstream stream with the reason before any response arrives.
+  void sendAndResetRequest(Http::StreamResetReason reason, Http::Code code,
+                           absl::string_view details) {
+    recreateFilter();
+    NiceMock<Http::MockRequestEncoder>& encoder = encoders_.emplace_back();
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http2);
+    expectResponseTimerCreate();
+    Http::TestRequestHeaderMapImpl headers;
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, true);
+    // Each request still gets its own local reply, whether or not outlier detection counts it.
+    auto local_replies = std::make_shared<int>(0);
+    EXPECT_CALL(callbacks_, sendLocalReply(code, _, _, _, Eq(details)))
+        .WillOnce([this,
+                   local_replies](Http::Code reply_code, absl::string_view body,
+                                  std::function<void(Http::ResponseHeaderMap&)> modify_headers,
+                                  const std::optional<Grpc::Status::GrpcStatus> grpc_status,
+                                  absl::string_view reply_details) {
+          ++*local_replies;
+          callbacks_.sendLocalReply_(reply_code, body, modify_headers, grpc_status, reply_details);
+        })
+        .RetiresOnSaturation();
+    encoder.stream_.resetStream(reason);
+    EXPECT_EQ(1, *local_replies);
+    router_->onDestroy();
+  }
+
+  void expectOutlierResults(int connect_successes, int connect_failures) {
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+                putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess, _))
+        .Times(connect_successes);
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+                putResult(Upstream::Outlier::Result::LocalOriginConnectFailed, _))
+        .Times(connect_failures);
+  }
+
+  bool connectionMarkedCounted() const {
+    return upstream_stream_info_.filter_state_->hasDataWithName(
+        "envoy.router.outlier_detection_connection_termination_counted");
+  }
+
+  static constexpr absl::string_view ConnectionTerminationDetails =
+      "upstream_reset_before_response_started{connection_termination}";
+
+  std::list<NiceMock<Http::MockRequestEncoder>> encoders_;
+};
+
+// One close that resets three streams of one upstream connection counts as one failure.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerUpstreamConnection) {
+  expectOutlierResults(3, 1);
+  newUpstreamConnection();
+  for (int i = 0; i < 3; ++i) {
+    sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                        Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  }
+  EXPECT_TRUE(connectionMarkedCounted());
+}
+
+// The termination of each upstream connection counts once.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsOncePerEachUpstreamConnection) {
+  expectOutlierResults(4, 2);
+  for (int connection = 0; connection < 2; ++connection) {
+    newUpstreamConnection();
+    sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                        Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+    sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                        Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  }
+}
+
+// With the runtime guard off, every stream that the close resets counts.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationCountsEveryStreamWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false"}});
+  expectOutlierResults(2, 2);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+}
+
+// With the runtime guard off, a connection termination leaves the connection unmarked.
+TEST_F(RouterConnectionResetTest, ConnectionTerminationLeavesNoMarkerWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false"}});
+  expectOutlierResults(1, 1);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ConnectionTermination,
+                      Http::Code::ServiceUnavailable, ConnectionTerminationDetails);
+  EXPECT_FALSE(connectionMarkedCounted());
+}
+
+// A protocol error can reset one stream of a connection that stays open, so each counts.
+TEST_F(RouterConnectionResetTest, ProtocolErrorCountsEveryStream) {
+  expectOutlierResults(2, 2);
+  newUpstreamConnection();
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
+  sendAndResetRequest(Http::StreamResetReason::ProtocolError, Http::Code::BadGateway,
+                      "upstream_reset_before_response_started{protocol_error}");
+}
+
 TEST_F(RouterTest, UpstreamTimeoutAllStatsEmission) {
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;

@@ -28,6 +28,19 @@ the transaction with the server may fail.
 By contrast, the :ref:`tcp proxy <config_network_filters_tcp_proxy>` filter does not understand any protocol above
 the TCP layer and reports only locally originated errors.
 
+When an upstream connection closes while it carries several requests, as an HTTP/2 or HTTP/3
+connection can, the :ref:`http router <config_http_filters_router>` counts the lost connection as
+one locally originated error rather than one per request it resets. A close after a protocol error
+still counts once per request, and on HTTP/2 the requests that the upstream refuses after a GOAWAY
+are reset as refused streams and still count once each. In split mode
+(:ref:`outlier_detection.split_external_local_origin_errors<envoy_v3_api_field_config.cluster.v3.OutlierDetection.split_external_local_origin_errors>`
+is *true*), the next connection's first successful connect clears that one failure, so
+:ref:`outlier_detection.consecutive_local_origin_failure<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_local_origin_failure>`
+does not reach a threshold above 1 from lost connections alone. A configured success rate or
+failure percentage detector may still find a host that keeps dropping multiplexed connections, and
+so may :ref:`outlier_detection.consecutive_5xx<envoy_v3_api_field_config.cluster.v3.OutlierDetection.consecutive_5xx>`
+outside split mode.
+
 Under the default configuration (:ref:`outlier_detection.split_external_local_origin_errors<envoy_v3_api_field_config.cluster.v3.OutlierDetection.split_external_local_origin_errors>` is *false*)
 locally originated errors are not distinguished from externally generated (transaction) errors, all end up
 in the same bucket, and are compared against the

@@ -19,6 +19,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/match.h"
+#include "absl/synchronization/notification.h"
 #include "gtest/gtest.h"
 
 using testing::Eq;
@@ -36,6 +37,10 @@ public:
   void bidirectionalStreaming(uint32_t bytes);
   void manySimultaneousRequests(uint32_t request_bytes, uint32_t max_response_bytes,
                                 uint32_t num_streams = 50);
+  void configureEjectionOnTwoGatewayFailures();
+  void configureSplitModeEjectionOnLocalOriginFailures(uint32_t threshold);
+  void closeUpstreamConnectionWithStreams(uint32_t num_streams);
+  void expectEjectionsEnforced(uint64_t expected);
 
   bool use_alpn_{false};
 
@@ -482,6 +487,147 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseWithManyStream
   }
 
   EXPECT_NE(0, downstreamRxResetCounterValue());
+}
+
+// Ejects the upstream host on its second consecutive gateway failure, and on nothing else.
+void MultiplexedUpstreamIntegrationTest::configureEjectionOnTwoGatewayFailures() {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* outlier_detection =
+        bootstrap.mutable_static_resources()->mutable_clusters(0)->mutable_outlier_detection();
+    outlier_detection->mutable_consecutive_gateway_failure()->set_value(2);
+    outlier_detection->mutable_enforcing_consecutive_gateway_failure()->set_value(100);
+    outlier_detection->mutable_enforcing_consecutive_5xx()->set_value(0);
+    outlier_detection->mutable_enforcing_success_rate()->set_value(0);
+    outlier_detection->mutable_max_ejection_percent()->set_value(100);
+    outlier_detection->mutable_base_ejection_time()->set_seconds(3600);
+  });
+}
+
+// In split mode, ejects the upstream host once threshold consecutive locally originated failures
+// accrue, and on nothing else.
+void MultiplexedUpstreamIntegrationTest::configureSplitModeEjectionOnLocalOriginFailures(
+    uint32_t threshold) {
+  config_helper_.addConfigModifier([threshold](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* outlier_detection =
+        bootstrap.mutable_static_resources()->mutable_clusters(0)->mutable_outlier_detection();
+    outlier_detection->set_split_external_local_origin_errors(true);
+    outlier_detection->mutable_consecutive_local_origin_failure()->set_value(threshold);
+    outlier_detection->mutable_enforcing_consecutive_local_origin_failure()->set_value(100);
+    outlier_detection->mutable_enforcing_local_origin_success_rate()->set_value(0);
+    outlier_detection->mutable_enforcing_consecutive_5xx()->set_value(0);
+    outlier_detection->mutable_enforcing_consecutive_gateway_failure()->set_value(0);
+    outlier_detection->mutable_enforcing_success_rate()->set_value(0);
+    outlier_detection->mutable_max_ejection_percent()->set_value(100);
+    outlier_detection->mutable_base_ejection_time()->set_seconds(3600);
+  });
+}
+
+// Sends header only requests until num_streams of them are in flight on one upstream connection,
+// then closes that connection, which fails every request before its response.
+void MultiplexedUpstreamIntegrationTest::closeUpstreamConnectionWithStreams(uint32_t num_streams) {
+  std::vector<IntegrationStreamDecoderPtr> responses;
+  std::vector<FakeStreamPtr> upstream_requests(num_streams);
+  for (uint32_t i = 0; i < num_streams; ++i) {
+    responses.push_back(codec_client_->makeHeaderOnlyRequest(default_request_headers_));
+    if (i == 0) {
+      ASSERT_TRUE(
+          fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    }
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_requests[i]));
+  }
+  ASSERT_TRUE(fake_upstream_connection_->close());
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
+  for (auto& response : responses) {
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("503", response->headers().getStatusValue());
+  }
+}
+
+// Checks the enforced ejections once the main thread has run every ejection that the workers
+// posted before the responses above reached the client.
+void MultiplexedUpstreamIntegrationTest::expectEjectionsEnforced(uint64_t expected) {
+  // Shared, so a post that runs after the wait timed out still has a notification to notify.
+  auto main_thread_caught_up = std::make_shared<absl::Notification>();
+  test_server_->server().dispatcher().post(
+      [main_thread_caught_up] { main_thread_caught_up->Notify(); });
+  ASSERT_TRUE(main_thread_caught_up->WaitForNotificationWithTimeout(
+      absl::FromChrono(TestUtility::DefaultTimeout)));
+  EXPECT_EQ(expected,
+            test_server_->counter("cluster.cluster_0.outlier_detection.ejections_enforced_total")
+                ->value());
+}
+
+// Outside split mode a connect success does not clear the gateway failure count. One upstream
+// connection close that fails three streams counts as one failure, so it does not eject the host,
+// and the close of the next connection is the second failure.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsOneOutlierFailure) {
+  configureEjectionOnTwoGatewayFailures();
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  ASSERT_NO_FATAL_FAILURE(expectEjectionsEnforced(0));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(1));
+  test_server_->waitForCounter("cluster.cluster_0.outlier_detection.ejections_enforced_total",
+                               Eq(1));
+}
+
+// With the runtime guard off, each stream the close fails counts, so one close ejects the host.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsEveryStreamWithGuardOff) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false");
+  configureEjectionOnTwoGatewayFailures();
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  test_server_->waitForCounter("cluster.cluster_0.outlier_detection.ejections_enforced_total",
+                               Eq(1));
+}
+
+// In split mode each stream's connect success at pool ready clears the local origin failure count,
+// so with one failure per lost connection, two connections that each close with streams in flight
+// never reach a threshold of two.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOneFailureEach) {
+  configureSplitModeEjectionOnLocalOriginFailures(2);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  ASSERT_NO_FATAL_FAILURE(expectEjectionsEnforced(0));
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  ASSERT_NO_FATAL_FAILURE(expectEjectionsEnforced(0));
+}
+
+// In split mode with a threshold of one, the first close ejects the host, so the lost connection
+// counts once rather than not at all. With the threshold of two above, it counts no more than once.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOnce) {
+  configureSplitModeEjectionOnLocalOriginFailures(1);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  test_server_->waitForCounter(
+      "cluster.cluster_0.outlier_detection.ejections_enforced_consecutive_local_origin_failure",
+      Eq(1));
+}
+
+// With the runtime guard off, split mode counts each stream the close fails, so one close ejects
+// the host.
+TEST_P(MultiplexedUpstreamIntegrationTest,
+       UpstreamConnectionCloseInSplitModeCountsEveryStreamWithGuardOff) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.outlier_detection_count_connection_termination_once", "false");
+  configureSplitModeEjectionOnLocalOriginFailures(2);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  test_server_->waitForCounter(
+      "cluster.cluster_0.outlier_detection.ejections_enforced_consecutive_local_origin_failure",
+      Eq(1));
 }
 
 // Regression test for https://github.com/envoyproxy/envoy/issues/6744

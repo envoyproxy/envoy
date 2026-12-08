@@ -67,6 +67,34 @@ bool schemeIsHttp(const Http::RequestHeaderMap& downstream_headers,
 
 constexpr uint64_t TimeoutPrecisionFactor = 100;
 
+// Internal to the router. Marks an upstream connection whose termination outlier detection has
+// already counted.
+constexpr absl::string_view ConnectionTerminationCountedFilterStateName =
+    "envoy.router.outlier_detection_connection_termination_counted";
+
+class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
+
+// Returns true if outlier detection has already counted the termination of the upstream connection
+// the request ran on, and marks that connection as counted otherwise. Every upstream that raises
+// ConnectionTermination, the HTTP/1, HTTP/2 and HTTP/3 pools and the TCP and dynamic modules
+// upstreams, hands the request its connection's own filter state, which every stream on that
+// connection shares, so of the streams that one close resets only the first counts.
+bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
+  const StreamInfo::FilterStateSharedPtr filter_state =
+      upstream_request.streamInfo().upstreamInfo()->upstreamFilterState();
+  // Defensive. A reset before onPoolReady finds no upstream filter state and counts as before.
+  if (filter_state == nullptr) {
+    return false;
+  }
+  if (filter_state->hasDataWithName(ConnectionTerminationCountedFilterStateName)) {
+    return true;
+  }
+  filter_state->setData(ConnectionTerminationCountedFilterStateName,
+                        std::make_shared<ConnectionTerminationCounted>(),
+                        StreamInfo::FilterState::LifeSpan::Connection);
+  return false;
+}
+
 } // namespace
 
 absl::StatusOr<std::unique_ptr<FilterConfig>>
@@ -1787,13 +1815,25 @@ void Filter::onUpstreamReset(Http::StreamResetReason reset_reason,
 
   const bool dropped = reset_reason == Http::StreamResetReason::Overflow;
 
+  // A closing upstream connection resets every stream it carries, so count the lost connection
+  // once rather than once per stream.
+  const bool connection_termination_counted =
+      reset_reason == Http::StreamResetReason::ConnectionTermination &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.outlier_detection_count_connection_termination_once") &&
+      checkAndMarkConnectionTerminationCounted(upstream_request);
+  if (connection_termination_counted) {
+    ENVOY_STREAM_LOG(debug, "upstream connection termination already counted for outlier detection",
+                     *callbacks_);
+  }
+
   // Ignore upstream reset caused by a resource overflow.
   // Currently, circuit breakers can only produce this reset reason.
   // It means that this reason is cluster-wise, not upstream-related.
   // Therefore removing an upstream in the case of an overloaded cluster
   // would make the situation even worse.
   // https://github.com/envoyproxy/envoy/issues/25487
-  if (!dropped) {
+  if (!dropped && !connection_termination_counted) {
     // TODO: The reset may also come from upstream over the wire. In this case it should be
     // treated as external origin error and distinguished from local origin error.
     // This matters only when running OutlierDetection with split_external_local_origin_errors
