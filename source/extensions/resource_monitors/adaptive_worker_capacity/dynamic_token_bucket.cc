@@ -41,18 +41,31 @@ void DynamicTokenBucket::refill(MonotonicTime now) {
   }
   const double max_tokens = *max_tokens_;
 
-  const double refilled_tokens = std::min(max_tokens, token_count_ + dt * refill_rate_);
+  double remaining_dt = dt;
+  double cur_tokens = token_count_;
 
-  if (token_count_ + dt * refill_rate_ <= max_tokens) {
-    const double avg_tokens = (token_count_ + refilled_tokens) / 2.0;
-    accumulated_area_ += dt * (max_tokens - avg_tokens);
-  } else {
-    const double time_to_full = std::max(0.0, (max_tokens - token_count_) / refill_rate_);
-    const double avg_tokens = (token_count_ + max_tokens) / 2.0;
-    accumulated_area_ += time_to_full * (max_tokens - avg_tokens);
+  // Until at least 1.0 full token is available to consume, no work can be admitted without
+  // shedding, so the bucket is 100% utilized (matching getResourceUsage()).
+  if (cur_tokens < 1.0) {
+    const double time_to_one = (1.0 - cur_tokens) / refill_rate_;
+    if (remaining_dt <= time_to_one) {
+      accumulated_area_ += remaining_dt * max_tokens;
+      token_count_ = std::min(max_tokens, token_count_ + dt * refill_rate_);
+      return;
+    }
+    accumulated_area_ += time_to_one * max_tokens;
+    cur_tokens = 1.0;
+    remaining_dt -= time_to_one;
   }
 
-  token_count_ = refilled_tokens;
+  if (cur_tokens < max_tokens && remaining_dt > 0.0) {
+    const double dt_to_full = std::min(remaining_dt, (max_tokens - cur_tokens) / refill_rate_);
+    const double end_tokens = cur_tokens + dt_to_full * refill_rate_;
+    const double avg_tokens = (cur_tokens + end_tokens) / 2.0;
+    accumulated_area_ += dt_to_full * (max_tokens - avg_tokens);
+  }
+
+  token_count_ = std::min(max_tokens, token_count_ + dt * refill_rate_);
 }
 
 Server::ResourceUsage DynamicTokenBucket::getResourceUsage() {

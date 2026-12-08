@@ -461,6 +461,8 @@ envoy_cc_test(
     deps = envoy_select_enable_http3([
         "//source/common/event:dispatcher_lib",
         "//source/common/http/http3:conn_pool_lib",
+        "//source/common/network:default_socket_interface_lib",
+        "//source/common/network:udp_packet_writer_handler_lib",
         "//source/common/network:utility_lib",
         "//source/common/upstream:upstream_includes",
         "//source/common/upstream:upstream_lib",
@@ -502,6 +504,7 @@ envoy_cc_test(
         "//source/common/quic:envoy_quic_utils_lib",
         "//source/common/runtime:runtime_lib",
         "//test/mocks/api:api_mocks",
+        "//test/mocks/network:network_mocks",
         "//test/test_common:threadsafe_singleton_injector_lib",
         "@quiche//:quic_test_tools_test_utils_lib",
     ]),

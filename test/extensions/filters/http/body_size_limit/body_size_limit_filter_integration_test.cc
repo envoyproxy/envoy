@@ -5,6 +5,7 @@
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
 #include "test/integration/http_protocol_integration.h"
+#include "test/integration/websocket_handshake_test_utility.h"
 
 namespace Envoy {
 namespace {
@@ -175,23 +176,25 @@ TEST_P(BodySizeLimitIntegrationTest, WebSocketTrafficNotLimited) {
   initialize();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  auto encoder_decoder = codec_client_->startRequest(
-      Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                     {":path", "/websocket/test"},
-                                     {":scheme", "http"},
-                                     {":authority", "sni.lyft.com"},
-                                     {"upgrade", "websocket"},
-                                     {"connection", "keep-alive, upgrade"}});
+  auto encoder_decoder = codec_client_->startRequest(withClientWebSocketKey(
+      downstreamProtocol(), Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                                           {":path", "/websocket/test"},
+                                                           {":scheme", "http"},
+                                                           {":authority", "sni.lyft.com"},
+                                                           {"upgrade", "websocket"},
+                                                           {"connection", "keep-alive, upgrade"}}));
   request_encoder_ = &encoder_decoder.first;
   auto response = std::move(encoder_decoder.second);
 
   ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
   ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
   ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
-  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "101"},
-                                                                   {"connection", "upgrade"},
-                                                                   {"upgrade", "websocket"}},
-                                   false);
+  upstream_request_->encodeHeaders(
+      withWebSocketAccept(upstreamProtocol(), upstream_request_->headers(),
+                          Http::TestResponseHeaderMapImpl{{":status", "101"},
+                                                          {"connection", "upgrade"},
+                                                          {"upgrade", "websocket"}}),
+      false);
   response->waitForHeaders();
   EXPECT_EQ("101", response->headers().getStatusValue());
 

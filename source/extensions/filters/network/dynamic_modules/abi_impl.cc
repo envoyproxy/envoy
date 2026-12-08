@@ -25,14 +25,31 @@
 #include "source/extensions/filters/network/dynamic_modules/filter.h"
 #include "source/extensions/filters/network/dynamic_modules/filter_config.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace DynamicModules {
-namespace NetworkFilters {
-
-using Envoy::Extensions::DynamicModules::MetricRegistry;
+// NOLINT(namespace-envoy)
 
 namespace {
+
+namespace AccessLog = Envoy::AccessLog;
+
+using Envoy::MonotonicTime;
+using Envoy::StringUtil;
+using Envoy::Extensions::DynamicModules::ContextAccessor;
+using Envoy::Extensions::DynamicModules::isValidModuleBuffer;
+using Envoy::Extensions::DynamicModules::narrowToInt;
+using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilter;
+using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfig;
+using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterConfigScheduler;
+using Envoy::Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilterScheduler;
+namespace Buffer = Envoy::Buffer;
+namespace Http = Envoy::Http;
+namespace Network = Envoy::Network;
+namespace Protobuf = Envoy::Protobuf;
+namespace Router = Envoy::Router;
+namespace Stats = Envoy::Stats;
+namespace StreamInfo = Envoy::StreamInfo;
+namespace Upstream = Envoy::Upstream;
+
+using Envoy::Extensions::DynamicModules::MetricRegistry;
 
 Network::ConnectionCloseType
 toEnvoyCloseType(envoy_dynamic_module_type_network_connection_close_type close_type) {
@@ -1627,7 +1644,7 @@ envoy_dynamic_module_type_network_filter_scheduler_module_ptr
 envoy_dynamic_module_callback_network_filter_scheduler_new(
     envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr) {
   auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
-  return new DynamicModuleNetworkFilterScheduler(filter->weak_from_this());
+  return new DynamicModuleNetworkFilterScheduler(filter->ensureSchedulerTarget());
 }
 
 void envoy_dynamic_module_callback_network_filter_scheduler_delete(
@@ -1646,7 +1663,7 @@ envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr
 envoy_dynamic_module_callback_network_filter_config_scheduler_new(
     envoy_dynamic_module_type_network_filter_config_envoy_ptr filter_config_envoy_ptr) {
   auto* filter_config = static_cast<DynamicModuleNetworkFilterConfig*>(filter_config_envoy_ptr);
-  return new DynamicModuleNetworkFilterConfigScheduler(filter_config->weak_from_this());
+  return new DynamicModuleNetworkFilterConfigScheduler(filter_config->scheduler_target_);
 }
 
 void envoy_dynamic_module_callback_network_filter_config_scheduler_delete(
@@ -1711,8 +1728,3 @@ bool envoy_dynamic_module_callback_network_filter_get_attribute_bool(
 }
 
 } // extern "C"
-
-} // namespace NetworkFilters
-} // namespace DynamicModules
-} // namespace Extensions
-} // namespace Envoy

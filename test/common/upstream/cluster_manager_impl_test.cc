@@ -8,6 +8,7 @@
 #include "source/common/config/null_grpc_mux_impl.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/config/xds_resource.h"
+#include "source/common/http/message_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/resolver_impl.h"
 #include "source/common/router/context_impl.h"
@@ -19,6 +20,7 @@
 #include "test/config/v2_link_hacks.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/http/conn_pool.h"
+#include "test/mocks/http/mocks.h"
 #include "test/mocks/matcher/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/instance.h"
@@ -344,6 +346,92 @@ TEST_F(ClusterManagerImplTest, AdsClusterStartsMuxOnlyOnce) {
   EXPECT_EQ(0, factory_.stats_.counter("cluster_manager.cluster_modified").value());
 }
 
+// A CDS update that adds one transport socket match keeps the factories of unchanged matches.
+TEST_F(ClusterManagerImplTest, ClusterUpdateReusesUnchangedTransportSocketFactories) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  create(defaultConfig());
+
+  const std::string cluster_yaml = R"EOF(
+    name: cluster_1
+    connect_timeout: 0.250s
+    type: static
+    lb_policy: round_robin
+    transport_socket_matches:
+{}
+    load_assignment:
+      cluster_name: cluster_1
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  const std::string match_yaml = R"EOF(
+    - name: "{0}"
+      match:
+        pod: "{0}"
+      transport_socket:
+        name: envoy.transport_sockets.raw_buffer
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+)EOF";
+  auto resolve = [this](const std::string& pod) {
+    envoy::config::core::v3::Metadata metadata;
+    TestUtility::loadFromYaml(
+        fmt::format("filter_metadata: {{ envoy.transport_socket_match: {{ pod: \"{}\" }} }}", pod),
+        metadata);
+    return &cluster_manager_->clusters()
+                .active_clusters_.find("cluster_1")
+                ->second.get()
+                .info()
+                ->transportSocketMatcher()
+                .resolve(&metadata, nullptr)
+                .factory_;
+  };
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      parseClusterFromV3Yaml(
+          fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a"))),
+      "v1"));
+  const auto* factory_a = resolve("a");
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      parseClusterFromV3Yaml(
+          fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                      fmt::format(fmt::runtime(match_yaml), "b"))),
+      "v2"));
+  EXPECT_EQ(1, factory_.stats_.counter("cluster_manager.cluster_modified").value());
+  EXPECT_EQ(factory_a, resolve("a"));
+  EXPECT_NE(factory_a, resolve("b"));
+
+  // An endpoint change keeps the match factories.
+  envoy::config::cluster::v3::Cluster v3 = parseClusterFromV3Yaml(
+      fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                  fmt::format(fmt::runtime(match_yaml), "b")));
+  v3.mutable_load_assignment()
+      ->mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_port_value(11002);
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v3, "v3"));
+  EXPECT_EQ(factory_a, resolve("a"));
+
+  // Any other change rebuilds them. The previous version is kept alive so its factory's address
+  // cannot be reused.
+  ClusterInfoConstSharedPtr v3_info =
+      cluster_manager_->clusters().active_clusters_.find("cluster_1")->second.get().info();
+  envoy::config::cluster::v3::Cluster v4 = v3;
+  v4.set_alt_stat_name("renamed");
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v4, "v4"));
+  EXPECT_NE(factory_a, resolve("a"));
+}
+
 TEST_F(ClusterManagerImplTest, NoSdsConfig) {
   const std::string yaml = R"EOF(
 static_resources:
@@ -653,6 +741,72 @@ TEST_F(ClusterManagerImplTest, EdsClustersRequireEdsConfig) {
 
   EXPECT_THROW_WITH_MESSAGE(create(parseBootstrapFromV3Yaml(yaml)), EnvoyException,
                             "cannot create an EDS cluster without an EDS config");
+}
+
+// gRPC/OTLP access loggers would recursively log their own async client exports.
+TEST_F(ClusterManagerImplTest, AsyncClientUpstreamLogRejectsUnsupportedLogger) {
+  Bootstrap bootstrap;
+  auto* log = bootstrap.mutable_cluster_manager()->add_async_client_upstream_log();
+  log->set_name("grpc");
+  log->mutable_typed_config()->set_type_url(
+      "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig");
+
+  EXPECT_THROW_WITH_MESSAGE(
+      create(bootstrap), EnvoyException,
+      "async_client_upstream_log: unsupported access logger type "
+      "'envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig'; only file and "
+      "stdout/stderr access loggers are supported");
+}
+
+TEST_F(ClusterManagerImplTest, AsyncClientUpstreamLogTypedStructAndShutdown) {
+  auto bootstrap = parseBootstrapFromV3Json(fmt::sprintf(
+      "{\"static_resources\":{%s}}", clustersJson({defaultStaticClusterJson("cluster_1")})));
+  bootstrap.mutable_cluster_manager()->set_local_cluster_name("cluster_1");
+  TestUtility::loadFromYaml(R"EOF(
+name: envoy.access_loggers.file
+typed_config:
+  "@type": type.googleapis.com/xds.type.v3.TypedStruct
+  type_url: type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+  value:
+    path: async_client.log
+    log_format:
+      text_format_source:
+        inline_string: "async client\n"
+)EOF",
+                            *bootstrap.mutable_cluster_manager()->add_async_client_upstream_log());
+
+  auto& log_manager = factory_.server_context_.access_log_manager_;
+  EXPECT_CALL(log_manager, createAccessLog(_)).WillOnce([&](const auto&) {
+    EXPECT_EQ(cluster_manager_->clusters().active_clusters_.size(), 1);
+    EXPECT_NE(cluster_manager_->getThreadLocalCluster("cluster_1"), nullptr);
+    return log_manager.file_;
+  });
+  create(bootstrap);
+
+  auto* pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _)).WillOnce(Return(pool));
+  testing::StrictMock<ConnectionPool::MockCancellable> pending;
+  EXPECT_CALL(*pool, newStream(_, _, _)).Times(2).WillRepeatedly(Return(&pending));
+  EXPECT_CALL(pending, cancel(_)).Times(2);
+  NiceMock<Http::MockAsyncClientCallbacks> callbacks;
+  auto& client = cluster_manager_->getThreadLocalCluster("cluster_1")->httpAsyncClient();
+  const auto send_request = [&]() {
+    return client.send(std::make_unique<Http::RequestMessageImpl>(
+                           Http::RequestHeaderMapPtr{new Http::TestRequestHeaderMapImpl{
+                               {":method", "GET"}, {":path", "/"}, {":authority", "host"}}}),
+                       callbacks, Http::AsyncClient::RequestOptions());
+  };
+
+  auto* request = send_request();
+  ASSERT_NE(request, nullptr);
+  EXPECT_CALL(*log_manager.file_, write("async client\n"));
+  request->cancel();
+  factory_.tls_.dispatcher_.clearDeferredDeleteList();
+  Mock::VerifyAndClearExpectations(log_manager.file_.get());
+
+  ASSERT_NE(send_request(), nullptr);
+  EXPECT_CALL(*log_manager.file_, write(_)).Times(0);
+  factory_.tls_.shutdownThread();
 }
 
 // Verify that specifying a cluster provided LB, but the cluster doesn't provide one is an error.
