@@ -585,12 +585,8 @@ TEST_F(ConnPoolImplBaseTest, ExplicitPreconnectNotEligible) {
 }
 
 // With no stream pending or active, each call creates exactly one connection before it returns,
-// where preconnect creates none.
+// while preconnect creates none once a connection's capacity covers the anticipated stream.
 TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionCreatesOneConnectionPerCall) {
-  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
-  EXPECT_FALSE(pool_.maybePreconnectImpl(0));
-  testing::Mock::VerifyAndClearExpectations(&pool_);
-
   EXPECT_CALL(pool_, instantiateActiveClient);
   EXPECT_EQ(OpenIdleConnectionResult::Opened, pool_.openIdleConnectionImpl());
   testing::Mock::VerifyAndClearExpectations(&pool_);
@@ -598,7 +594,13 @@ TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionCreatesOneConnectionPerCall) {
   EXPECT_EQ(ActiveClient::State::Connecting, clients_[0]->state());
   CHECK_STATE(0 /*active*/, 0 /*pending*/, 1 /*connecting capacity*/);
 
-  // The first connection's capacity covers any demand, and a second call still opens one.
+  // A ratio of 1 preconnects on an empty pool for the anticipated stream, but the connecting
+  // connection's capacity now covers it.
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_FALSE(pool_.maybePreconnectImpl(1));
+  testing::Mock::VerifyAndClearExpectations(&pool_);
+
+  // A second call still opens one.
   EXPECT_CALL(pool_, instantiateActiveClient);
   EXPECT_EQ(OpenIdleConnectionResult::Opened, pool_.openIdleConnectionImpl());
   EXPECT_EQ(2U, clients_.size());
@@ -686,39 +688,66 @@ TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedWhenDeferredDeletionIsPend
   CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*connecting capacity*/);
 }
 
+// A pool whose overload manager has the connection pool new connection load shed point.
+class ConnPoolImplBaseLoadShedTest : public ConnPoolImplBaseTest {
+public:
+  ConnPoolImplBaseLoadShedTest() {
+    new NiceMock<Event::MockSchedulableCallback>(&shed_dispatcher_);
+    EXPECT_CALL(shed_overload_manager_,
+                getLoadShedPoint(Server::LoadShedPointName::get().ConnectionPoolNewConnection))
+        .WillOnce(Return(&load_shed_point_));
+    shed_pool_ = std::make_unique<TestConnPoolImplBase>(host_, Upstream::ResourcePriority::Default,
+                                                        shed_dispatcher_, nullptr, nullptr,
+                                                        shed_state_, shed_overload_manager_);
+    ON_CALL(*shed_pool_, instantiateActiveClient).WillByDefault([this]() -> ActiveClientPtr {
+      auto ret = std::make_unique<NiceMock<TestActiveClient>>(
+          *shed_pool_, stream_limit_, concurrent_streams_, /*supports_early_data=*/false);
+      shed_clients_.push_back(ret.get());
+      ret->real_host_description_ = descr_;
+      return ret;
+    });
+  }
+  ~ConnPoolImplBaseLoadShedTest() override { shed_pool_->destructAllConnections(); }
+
+  NiceMock<Event::MockDispatcher> shed_dispatcher_;
+  NiceMock<Server::MockOverloadManager> shed_overload_manager_;
+  Server::MockLoadShedPoint load_shed_point_;
+  Upstream::ClusterConnectivityState shed_state_;
+  std::unique_ptr<TestConnPoolImplBase> shed_pool_;
+  std::vector<TestActiveClient*> shed_clients_;
+};
+
 // The pool's new connection load shed point refuses the connection, and a point that does not
 // shed lets it through.
-TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedByLoadShedPoint) {
-  NiceMock<Event::MockDispatcher> dispatcher;
-  new NiceMock<Event::MockSchedulableCallback>(&dispatcher);
-  NiceMock<Server::MockOverloadManager> overload_manager;
-  Server::MockLoadShedPoint load_shed_point;
-  EXPECT_CALL(overload_manager,
-              getLoadShedPoint(Server::LoadShedPointName::get().ConnectionPoolNewConnection))
-      .WillOnce(Return(&load_shed_point));
-  Upstream::ClusterConnectivityState state;
-  TestConnPoolImplBase pool(host_, Upstream::ResourcePriority::Default, dispatcher, nullptr,
-                            nullptr, state, overload_manager);
-  std::vector<TestActiveClient*> clients;
-  ON_CALL(pool, instantiateActiveClient).WillByDefault([&]() -> ActiveClientPtr {
-    auto ret =
-        std::make_unique<NiceMock<TestActiveClient>>(pool, stream_limit_, concurrent_streams_,
-                                                     /*supports_early_data=*/false);
-    clients.push_back(ret.get());
-    ret->real_host_description_ = descr_;
-    return ret;
-  });
+TEST_F(ConnPoolImplBaseLoadShedTest, OpenIdleConnectionRefusedByLoadShedPoint) {
+  EXPECT_CALL(load_shed_point_, shouldShedLoad()).WillOnce(Return(true));
+  EXPECT_CALL(*shed_pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::LoadShed, shed_pool_->openIdleConnectionImpl());
+  testing::Mock::VerifyAndClearExpectations(shed_pool_.get());
 
-  EXPECT_CALL(load_shed_point, shouldShedLoad()).WillOnce(Return(true));
-  EXPECT_CALL(pool, instantiateActiveClient).Times(0);
-  EXPECT_EQ(OpenIdleConnectionResult::LoadShed, pool.openIdleConnectionImpl());
-  testing::Mock::VerifyAndClearExpectations(&pool);
+  EXPECT_CALL(load_shed_point_, shouldShedLoad()).WillOnce(Return(false));
+  EXPECT_CALL(*shed_pool_, instantiateActiveClient);
+  EXPECT_EQ(OpenIdleConnectionResult::Opened, shed_pool_->openIdleConnectionImpl());
+  EXPECT_EQ(1U, shed_clients_.size());
+}
 
-  EXPECT_CALL(load_shed_point, shouldShedLoad()).WillOnce(Return(false));
-  EXPECT_CALL(pool, instantiateActiveClient);
-  EXPECT_EQ(OpenIdleConnectionResult::Opened, pool.openIdleConnectionImpl());
-  EXPECT_EQ(1U, clients.size());
-  pool.destructAllConnections();
+// A call the breakers refuse never consults the load shed point, since shouldShedLoad() counts a
+// shed and reports an accepted load to the point's feedback triggers.
+TEST_F(ConnPoolImplBaseLoadShedTest, OpenIdleConnectionChecksBreakersBeforeLoadShedPoint) {
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().inc();
+
+  EXPECT_CALL(load_shed_point_, shouldShedLoad()).Times(0);
+  EXPECT_CALL(*shed_pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::Overflow, shed_pool_->openIdleConnectionImpl());
+  EXPECT_TRUE(shed_clients_.empty());
+
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().dec();
+}
+
+// A value-initialized result, such as an unconfigured fake returns, reads as a refusal.
+TEST(OpenIdleConnectionResultTest, ValueInitializedResultIsNotSupported) {
+  EXPECT_EQ(OpenIdleConnectionResult::NotSupported, OpenIdleConnectionResult{});
 }
 
 TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionReportsClientCreationFailure) {

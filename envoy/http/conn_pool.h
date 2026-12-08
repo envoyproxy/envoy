@@ -116,12 +116,28 @@ public:
                                  const StreamOptions& options) PURE;
 
   /**
-   * Opens exactly one new connection, whatever the pool's current or anticipated load, so that
-   * the pool holds it as an idle connection once it connects. Unlike maybePreconnect(), the
-   * connection is created even when existing connections have capacity, and it is created before
-   * this call returns. The per-host and cluster connection circuit breakers apply even when the
-   * pool has no connection, and the pool's new connection load shed point applies. A refusal
-   * increments no stat, so the caller counts it.
+   * Opens exactly one new connection, whatever the pool's current or anticipated load. Unlike
+   * maybePreconnect(), the connection is created even when existing connections have capacity, and
+   * it is created before this call returns. The pool holds it like any other connection, so it is
+   * idle once connected unless streams are pending, which it then serves.
+   *
+   * The pool does not promise to keep the connection. A connect failure purges the pool's pending
+   * streams as any connect failure does, the cluster's idle_timeout closes the idle connection, a
+   * pool with no pending or active streams can be evicted at the cluster's max_connection_pools
+   * limit whatever idle connections it holds, and a pool left with no connections is erased and
+   * deferred-deleted. A caller fetches the pool for each call and does not keep the pool, or the
+   * HttpPoolData that wraps it, across event loop iterations.
+   *
+   * The per-host and cluster connection circuit breakers apply even when the pool has no
+   * connection, and then the pool's new connection load shed point. The breakers are a backstop
+   * on a budget other traffic shares, checked per worker as every circuit breaker is, and a
+   * cluster's max_connections defaults to 1024 while the per-host limit defaults to unbounded, so
+   * the caller bounds how often it calls. Host health and the cluster's
+   * preconnect_enabled_metadata matcher are not read, since they gate only anticipatory
+   * connections, and the caller names the host and asks for this connection.
+   *
+   * A refusal counts no upstream_cx_overflow and no other pool, host or cluster stat, so the caller
+   * counts it. A LoadShed refusal is counted only by the load shed point's own shed_load_count.
    *
    * Only a pool that serves HTTP/2 alone opens a connection. Every other pool returns
    * NotSupported.

@@ -31,8 +31,9 @@ public:
   bool hasActiveConnections() const { return pool_->hasActiveConnections(); };
 
   /**
-   * See documentation of Http::ConnectionPool::Instance. Unlike newStream(), this does not run
-   * the cluster's preconnect for an incoming stream.
+   * See documentation of Http::ConnectionPool::Instance, which says what a refusal counts and why
+   * this object is not kept across event loop iterations. Unlike newStream(), this does not run the
+   * cluster's preconnect for an incoming stream.
    */
   Http::ConnectionPool::OpenIdleConnectionResult openIdleConnection() {
     return pool_->openIdleConnection();

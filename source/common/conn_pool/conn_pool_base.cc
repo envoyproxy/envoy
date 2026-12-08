@@ -309,15 +309,16 @@ OpenIdleConnectionResult ConnPoolImplBase::openIdleConnectionImpl() {
   if (is_draining_for_deletion_ || deferred_deleting_) {
     return OpenIdleConnectionResult::Draining;
   }
+  // Unlike tryCreateNewConnection(), an empty pool gets no exception from the connection circuit
+  // breakers, since no pending stream waits on this connection. A refusal counts no overflow, so
+  // the caller counts it. The breakers come before the load shed point, since shouldShedLoad()
+  // counts a shed and reports an accepted load to its feedback triggers.
+  if (!host_->canCreateConnection(priority_)) {
+    return OpenIdleConnectionResult::Overflow;
+  }
   if (create_new_connection_load_shed_ != nullptr &&
       create_new_connection_load_shed_->shouldShedLoad()) {
     return OpenIdleConnectionResult::LoadShed;
-  }
-  // Unlike tryCreateNewConnection(), an empty pool gets no exception from the connection circuit
-  // breakers, since no pending stream waits on this connection. A refusal counts no overflow, so
-  // the caller counts it.
-  if (!host_->canCreateConnection(priority_)) {
-    return OpenIdleConnectionResult::Overflow;
   }
   ENVOY_LOG(debug, "creating an idle connection (connecting={})", connecting_clients_.size());
   return createNewClient() ? OpenIdleConnectionResult::Opened
