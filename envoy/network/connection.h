@@ -438,7 +438,8 @@ public:
    * and are encrypted when the filter injects them later.
    *
    * The call can return false when:
-   * - the connection is not open, including when it was closed during the call. This is final.
+   * - the connection is not open, including when it was closed during the call, or it is about
+   *   to close after an immediate bind or connect error. This is final.
    * - the clear-text bytes could not all be written: the socket is not ready to take them, the
    *   connection is still connecting, or the call came from one of this connection's own write
    *   callbacks. The bytes stay queued, and the caller may try again once they are written.

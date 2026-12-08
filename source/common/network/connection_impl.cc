@@ -1053,8 +1053,12 @@ bool ConnectionImpl::startSecureTransport() {
     return started;
   }
 
-  if (state() != State::Open) {
-    ENVOY_CONN_LOG(debug, "secure transport not started: the connection is not open", *this);
+  // A pending immediate bind or connect error closes the connection on its next file event. Until
+  // then the connection still reports open, and writing here would use the failed socket.
+  if (state() != State::Open || immediate_error_event_ != ConnectionEvent::Connected) {
+    ENVOY_CONN_LOG(debug,
+                   "secure transport not started: the connection is not open or is about to close",
+                   *this);
     return false;
   }
 

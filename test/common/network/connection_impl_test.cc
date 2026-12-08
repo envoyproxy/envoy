@@ -4459,7 +4459,7 @@ TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromWriteCallbackW
   EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
       .WillOnce(Invoke(simulatePartialWrite));
   EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
-  EXPECT_TRUE(file_ready_cb_(Event::FileReadyType::Write).ok());
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
   EXPECT_EQ(1, callback_calls);
   EXPECT_FALSE(callback_result);
   EXPECT_EQ(Connection::State::Open, connection_->state());
@@ -5207,6 +5207,54 @@ TEST_P(TcpClientConnectionImplTest, SecureTransportWhileConnecting) {
 
   buffered->close(ConnectionCloseType::NoFlush);
   empty->close(ConnectionCloseType::NoFlush);
+}
+
+// A client connection with a pending immediate bind or connect error still reports open until its
+// next file event, but it is about to close. The switch is refused without writing to the failed
+// socket.
+TEST_P(TcpClientConnectionImplTest, SecureTransportRefusedWithPendingImmediateError) {
+  // An immediate connect error, with bytes buffered.
+  StrictMock<MockConnectionCallbacks> failed_connect_callbacks;
+  auto failed_connect_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  MockTransportSocket* failed_connect_transport = failed_connect_socket.get();
+  EXPECT_CALL(*failed_connect_transport, connect(_))
+      .WillOnce(Return(Api::SysCallIntResult{-1, SOCKET_ERROR_NETUNREACH}));
+  ClientConnectionPtr failed_connect =
+      dispatcher_->createClientConnection(Network::Test::getCanonicalLoopbackAddress(GetParam()),
+                                          Network::Address::InstanceConstSharedPtr(),
+                                          std::move(failed_connect_socket), nullptr, nullptr);
+  failed_connect->addConnectionCallbacks(failed_connect_callbacks);
+  failed_connect->connect();
+  EXPECT_FALSE(failed_connect->connecting());
+  Buffer::OwnedImpl clear_text("clear-text");
+  failed_connect->write(clear_text, false);
+  EXPECT_CALL(*failed_connect_transport, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*failed_connect_transport, startSecureTransport()).Times(0);
+  EXPECT_FALSE(failed_connect->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, failed_connect->state());
+
+  // A failed pre-bind socket option, with nothing buffered.
+  StrictMock<MockConnectionCallbacks> failed_bind_callbacks;
+  auto option = std::make_shared<NiceMock<MockSocketOption>>();
+  EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+      .WillOnce(Return(false));
+  auto options = std::make_shared<Socket::Options>();
+  options->push_back(option);
+  auto failed_bind_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  MockTransportSocket* failed_bind_transport = failed_bind_socket.get();
+  ClientConnectionPtr failed_bind = dispatcher_->createClientConnection(
+      Network::Test::getCanonicalLoopbackAddress(GetParam()),
+      Network::Address::InstanceConstSharedPtr(), std::move(failed_bind_socket), options, nullptr);
+  failed_bind->addConnectionCallbacks(failed_bind_callbacks);
+  failed_bind->connect();
+  EXPECT_CALL(*failed_bind_transport, startSecureTransport()).Times(0);
+  EXPECT_FALSE(failed_bind->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, failed_bind->state());
+
+  // Both connections close on their next file event.
+  EXPECT_CALL(failed_connect_callbacks, onEvent(ConnectionEvent::RemoteClose));
+  EXPECT_CALL(failed_bind_callbacks, onEvent(ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
 class PipeClientConnectionImplTest : public testing::Test {
