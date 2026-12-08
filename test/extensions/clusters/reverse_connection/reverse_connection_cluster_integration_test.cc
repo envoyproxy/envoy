@@ -2283,8 +2283,7 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ConnectFailureRetryWaitsFor
   ASSERT_TRUE(retried_response->waitForEndStream());
   EXPECT_EQ("200", retried_response->headers().getStatusValue());
   EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_rq_retry_success"));
-  EXPECT_EQ(0,
-            counterValue("cluster.reverse_connection_cluster.upstream_rq_retry_limit_exceeded"));
+  EXPECT_EQ(0, counterValue("cluster.reverse_connection_cluster.upstream_rq_retry_limit_exceeded"));
   EXPECT_EQ(1, counterValue("reverse_tunnel.handshake.accepted"));
   drainListeners();
 }
