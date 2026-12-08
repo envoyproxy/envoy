@@ -12,7 +12,7 @@ namespace Http {
 
 Envoy::ConnectionPool::ActiveClientPtr HttpConnPoolImplMixed::instantiateActiveClient() {
   uint32_t initial_streams = Http2::ActiveClient::calculateInitialStreamsLimit(
-      http_server_properties_cache_, origin_, host());
+      http_server_properties_cache_, origin(), host());
   auto client = std::make_unique<Tcp::ActiveTcpClient>(
       *this, Envoy::ConnectionPool::ConnPoolImplBase::host(), initial_streams, std::nullopt);
   // The underlying connection could not be created (e.g. network namespace binding failure).
@@ -63,8 +63,8 @@ void HttpConnPoolImplMixed::onConnected(Envoy::ConnectionPool::ActiveClient& cli
     uint32_t delta = client.concurrent_stream_limit_ - 1;
     client.concurrent_stream_limit_ = 1;
     decrConnectingAndConnectedStreamCapacity(delta, client);
-    if (http_server_properties_cache_ && origin_.has_value()) {
-      http_server_properties_cache_->setConcurrentStreams(origin_.value(), 1);
+    if (http_server_properties_cache_ && origin().has_value()) {
+      http_server_properties_cache_->setConcurrentStreams(origin().value(), 1);
     }
   }
 

@@ -151,15 +151,13 @@ TEST_F(MixedConnPoolImplTest, Http2AlpnHandshake) { testAlpnHandshake(Protocol::
 TEST_F(MixedConnPoolImplTest, HandoverConnectionTimingAndStats) {
   // Verify that upstream_cx_connect_ms and upstream_cx_length_ms are each delivered to sinks
   // exactly once with their true durations.
+  EXPECT_CALL(
+      cluster_->stats_store_,
+      deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_cx_connect_ms"), 15));
   EXPECT_CALL(cluster_->stats_store_,
-              deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_cx_connect_ms"), 15))
-      .Times(1);
+              deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_cx_length_ms"), 40));
   EXPECT_CALL(cluster_->stats_store_,
-              deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_cx_length_ms"), 40))
-      .Times(1);
-  EXPECT_CALL(cluster_->stats_store_,
-              deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_rq_per_cx"), _))
-      .Times(1);
+              deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_rq_per_cx"), _));
 
   NiceMock<ConnPoolCallbacks> callbacks_;
   auto* connection = new NiceMock<Network::MockClientConnection>();

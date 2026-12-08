@@ -42,7 +42,9 @@ ActiveClient::ActiveClient(HttpConnPoolImplBase& parent,
                            OptRef<Upstream::Host::CreateConnectionData> data,
                            Envoy::ConnectionPool::ActiveClient* handoff_client)
     : MultiplexedActiveClientBase(
-          parent, calculateInitialStreamsLimit(parent.cache(), parent.origin(), parent.host()),
+          parent,
+          calculateInitialStreamsLimit(handoff_client != nullptr ? nullptr : parent.cache(),
+                                       parent.origin(), parent.host()),
           parent.host()
               ->cluster()
               .httpProtocolOptions()
