@@ -17,6 +17,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // CEL expression evaluation configuration.
 // These options control the behavior of the Common Expression Language runtime for
 // individual CEL expressions.
+// [#next-free-field: 8]
 message CelExpressionConfig {
   // Enable string conversion functions for CEL expressions. When enabled, CEL expressions
   // can convert values to strings using the ``string()`` function.
