@@ -179,8 +179,6 @@ void HostUtility::forEachHostMetric(
       const std::string cluster_name =
           Stats::Utility::sanitizeStatsName(cluster_info->observabilityName());
 
-      const Stats::TagVector& fixed_tags = cluster_info->statsScope().store().fixedTags();
-
       for (auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
         for (auto& host : host_set->hosts()) {
           absl::string_view endpoint_observability_name = host->observabilityName();
@@ -192,8 +190,7 @@ void HostUtility::forEachHostMetric(
           }
 
           Stats::TagVector tags;
-          tags.reserve(fixed_tags.size() + 3);
-          tags.insert(tags.end(), fixed_tags.begin(), fixed_tags.end());
+          tags.reserve(3);
           tags.emplace_back(Stats::Tag{Envoy::Config::TagNames::get().CLUSTER_NAME, cluster_name});
           tags.emplace_back(
               Stats::Tag{"envoy.endpoint_address", std::string(endpoint_observability_name)});

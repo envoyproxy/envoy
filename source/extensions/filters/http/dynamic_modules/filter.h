@@ -73,6 +73,17 @@ public:
 
   bool isDestroyed() const { return destroyed_; }
 
+  /**
+   * Returns true when the module may not send a response, reset or recreate the stream, send an
+   * immediate go away, continue the filter chain or add buffered data now, and logs the dropped
+   * operation. The local reply hook
+   * runs with a local reply already in progress, where the filter manager asserts that none starts
+   * and where these operations would re-enter it, and the stream has already completed afterwards.
+   * The module's call is dropped, as one after destroy is.
+   * @param operation names the dropped operation for the log.
+   */
+  bool streamControlBlocked(absl::string_view operation);
+
   // RAII guard placed at each event hook that can invoke a module filter-state or metadata getter.
   // Nested hooks share the outermost scope, so the returned views stay valid until the outermost
   // hook returns and are then cleared.
@@ -337,6 +348,11 @@ private:
   // hooks called for local reply contents, so we just skip them with this flag. The
   // streaming-response ABI (sendResponseHeaders and friends) sets it for the same reason.
   bool sent_local_reply_ = false;
+
+  // True while the module's local reply hook runs, and after its stream complete hook has been
+  // called. See streamControlBlocked().
+  bool in_local_reply_hook_ = false;
+  bool stream_completed_ = false;
 
   const DynamicModuleHttpFilterConfigSharedPtr config_ = nullptr;
   envoy_dynamic_module_type_http_filter_module_ptr in_module_filter_ = nullptr;

@@ -455,6 +455,7 @@
 /*/extensions/upstreams/http/dynamic_modules @agrawroh @mathetake @wbpcode
 /*/extensions/tracers/dynamic_modules @agrawroh @mathetake @wbpcode
 /*/extensions/health_checkers/dynamic_modules @basundhara-c @agrawroh @mathetake @wbpcode
+/*/extensions/network/socket_interface/dynamic_modules @basundhara-c @yanavlasov @agrawroh @mathetake @wbpcode
 /*/extensions/local_address_selectors/dynamic_modules @agrawroh @mathetake @wbpcode
 /*/extensions/http/early_header_mutation/dynamic_modules @wbpcode @agrawroh @mathetake
 /*/extensions/http/header_formatters/dynamic_modules @wbpcode @agrawroh @mathetake
@@ -471,6 +472,8 @@
 /*/extensions/http/ai_filters/transcoder @botengyao @penguingao @ginama18
 # HTTP body size limit filter
 /*/extensions/filters/http/body_size_limit @wbpcode @ivaradi
+# HTTP ORCA reporter filter
+/*/extensions/filters/http/orca_reporter @wbpcode @UNOWNED
 
 # HTTP credential injector
 /*/extensions/filters/http/credential_injector @zhaohuabing @kyessenov
