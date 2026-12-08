@@ -36,7 +36,12 @@ void OriginalDstFilter::recordLookup(const Network::Utility::OriginalDstLookup& 
     } else if (lookup.lookup_errno == ENOPROTOOPT) {
       stats.lookup_not_supported_.inc();
     } else {
-      ENVOY_LOG(debug, "original_dst: lookup failed: {}", errorDetails(lookup.lookup_errno));
+      if (lookup.lookup_errno == 0) {
+        ENVOY_LOG(debug, "original_dst: lookup returned an address that could not be read");
+      } else {
+        ENVOY_LOG(debug, "original_dst: lookup failed with errno {}: {}", lookup.lookup_errno,
+                  errorDetails(lookup.lookup_errno));
+      }
       stats.lookup_error_.inc();
     }
   } else if (lookup.transparent) {

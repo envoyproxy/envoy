@@ -1,3 +1,4 @@
+#include "source/common/common/utility.h"
 #include "source/common/network/filter_state_dst_address.h"
 #include "source/common/network/listener_filter_buffer_impl.h"
 #include "source/common/network/utility.h"
@@ -5,6 +6,7 @@
 #include "source/extensions/filters/listener/original_dst/original_dst.h"
 
 #include "test/mocks/network/mocks.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -179,14 +181,18 @@ TEST_F(OriginalDstStatsTest, LookupNotSupported) {
 }
 
 TEST_F(OriginalDstStatsTest, LookupError) {
-  accept({nullptr, EINVAL, false});
+  EXPECT_LOG_CONTAINS(
+      "debug",
+      absl::StrCat("original_dst: lookup failed with errno ", EINVAL, ": ", errorDetails(EINVAL)),
+      accept({nullptr, EINVAL, false}));
   expectOnlyCounted("lookup_error");
   EXPECT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
 }
 
 // A lookup that returns an address that does not parse has no errno.
 TEST_F(OriginalDstStatsTest, LookupErrorWithoutErrno) {
-  accept({nullptr, 0, false});
+  EXPECT_LOG_CONTAINS("debug", "original_dst: lookup returned an address that could not be read",
+                      accept({nullptr, 0, false}));
   expectOnlyCounted("lookup_error");
 }
 

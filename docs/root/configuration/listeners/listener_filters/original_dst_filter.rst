@@ -71,9 +71,11 @@ socket to the internal listeners.
 Statistics
 ----------
 
-This filter has a statistics tree rooted at *listener.<address>.original_dst.*, with one counter
-per outcome of the original destination lookup it makes for each connection to an IP address it
-runs on:
+This filter has a statistics tree rooted at *listener.<address>.original_dst.* (or
+*listener.<stat_prefix>.original_dst.* if the listener's
+:ref:`stat_prefix <envoy_v3_api_field_config.listener.v3.Listener.stat_prefix>` is non-empty), with
+one counter per outcome of the original destination lookup it makes for each connection to an IP
+address it runs on:
 
 .. list-table::
   :header-rows: 1
@@ -93,22 +95,23 @@ runs on:
     - Counter
     - Total connections on a :ref:`transparent <envoy_v3_api_field_config.listener.v3.Listener.transparent>`
       listener whose ``SO_ORIGINAL_DST`` lookup failed, so the filter used the local address of the
-      socket instead.
+      socket instead. These connections are not split by the error of the lookup.
 
   * - lookup_not_found
     - Counter
     - Total connections whose lookup failed with ``ENOENT``, since no connection tracking entry
       matches the connection, such as for a flow whose entry expired, was evicted or sits in another
-      zone, or in a network namespace that tracks no connections. The listener's own address stays
-      the local address.
+      zone, or in a network namespace that tracks no connections. The connection keeps the local
+      address it was accepted on.
 
   * - lookup_not_supported
     - Counter
     - Total connections whose lookup failed with ``ENOPROTOOPT``, since nothing serves the option,
       such as on a host without connection tracking or a platform without ``SO_ORIGINAL_DST``. The
-      listener's own address stays the local address.
+      connection keeps the local address it was accepted on.
 
   * - lookup_error
     - Counter
     - Total connections whose lookup failed for another reason, or returned an address the filter
-      could not read. The listener's own address stays the local address.
+      could not read. The connection keeps the local address it was accepted on. The filter logs
+      each such lookup at debug level, with its errno when it has one.

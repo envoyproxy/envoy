@@ -71,6 +71,7 @@ envoy_extension_cc_test(
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/filters/listener/original_dst:original_dst_lib",
         "//test/mocks/network:network_mocks",
+        "//test/test_common:logging_lib",
         "//test/test_common:utility_lib",
     ],
 )
