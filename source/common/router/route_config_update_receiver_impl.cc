@@ -62,16 +62,23 @@ ConfigTraitsImpl::createConfig(const Protobuf::Message& rc,
 
 absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message& rc,
                                                         const std::string& version_info) {
-  uint64_t new_hash = base_.getHash(rc);
-  if (!base_.checkHash(new_hash)) {
+  const std::optional<Rds::ConfigHashes> new_hashes = base_.changedConfigHashes(rc);
+  if (!new_hashes.has_value()) {
     // The route configuration is unchanged, so there is nothing to build, warm up or publish. An
     // update that is still warming up is deliberately left alone.
     return absl::OkStatus();
   }
   auto new_route_config = std::make_unique<envoy::config::route::v3::RouteConfiguration>();
   new_route_config->CheckTypeAndMergeFrom(rc);
-  const uint64_t new_vhds_config_hash =
-      new_route_config->has_vhds() ? MessageUtil::hash(new_route_config->vhds()) : 0ul;
+  uint64_t new_vhds_config_hash = 0ul;
+  if (new_route_config->has_vhds()) {
+    // Exclude wait_for_warm_on_init from the subscription hash: vhds_configuration_changed only
+    // gates post-initialization subscription replacement, where initial warming has already
+    // completed.
+    auto* wait_for_warm_on_init = new_route_config->mutable_vhds()->release_wait_for_warm_on_init();
+    new_vhds_config_hash = MessageUtil::hash(new_route_config->vhds());
+    new_route_config->mutable_vhds()->set_allocated_wait_for_warm_on_init(wait_for_warm_on_init);
+  }
   std::unique_ptr<VirtualHostMap> rds_virtual_hosts;
   if (new_route_config->has_vhds()) {
     // When using VHDS, stash away RDS vhosts, so that they can be merged with VHDS vhosts in
@@ -136,7 +143,7 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   // update the state and start warming up.
   Protobuf::Any route_config_any;
   MessageUtil::packFrom(route_config_any, *new_route_config);
-  base_.updateState(std::move(route_config_any), new_route_config->name(), new_hash, version_info,
+  base_.updateState(std::move(route_config_any), new_route_config->name(), new_hashes, version_info,
                     std::move(config), std::move(update_init_manager), std::move(update_id));
 
   // Now, the state is updated and previous warming update is aborted (if any), we can update the

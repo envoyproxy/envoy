@@ -45,6 +45,7 @@ public:
   bool hasDataAtOrAboveLifeSpan(FilterState::LifeSpan life_span) const override;
   FilterState::ObjectsPtr objectsSharedWithUpstreamConnection() const override;
 
+  using FilterState::setIndexedData;
   void setIndexedData(
       FilterStateIndex index, std::shared_ptr<Object> data,
       FilterState::LifeSpan life_span = FilterState::LifeSpan::FilterChain,
@@ -53,25 +54,38 @@ public:
   Object* getIndexedDataMutableGeneric(FilterStateIndex index) override;
   std::shared_ptr<Object> getIndexedDataSharedMutableGeneric(FilterStateIndex index) override;
   bool hasIndexedData(FilterStateIndex index) const override;
+  const Object* getIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                bool& is_canonical) const override;
+  Object* getIndexedDataMutableCanonical(FilterStateIndex index, bool& is_canonical) override;
 
   FilterState::LifeSpan lifeSpan() const override { return life_span_; }
   FilterStateSharedPtr parent() const override { return parent_; }
+
+protected:
+  void setIndexedDataGeneric(
+      FilterStateIndex index, std::shared_ptr<Object> data,
+      FilterState::LifeSpan life_span = FilterState::LifeSpan::FilterChain,
+      StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) override;
 
 private:
   // This only checks the local data_storage_ for data_name existence.
   bool hasDataWithNameInternally(absl::string_view data_name) const;
   void maybeCreateParent(FilterStateSharedPtr ancestor);
+  void storeIndexedData(FilterStateIndex index, std::shared_ptr<Object>&& data, bool is_canonical,
+                        FilterState::LifeSpan life_span,
+                        StreamSharingMayImpactPooling stream_sharing);
 
-  struct IndexedFilterObject {
+  struct StoredObject {
     std::shared_ptr<Object> data_;
     StreamSharingMayImpactPooling stream_sharing_{StreamSharingMayImpactPooling::None};
+    bool is_canonical_{false};
   };
 
   FilterStateSharedPtr parent_{};
   const FilterState::LifeSpan life_span_;
-  absl::flat_hash_map<std::string, std::unique_ptr<FilterObject>> data_storage_;
+  absl::flat_hash_map<std::string, StoredObject> data_storage_;
   uint32_t indexed_count_{0};
-  std::array<std::unique_ptr<IndexedFilterObject>, FilterStateIndexCount> indexed_data_storage_{};
+  std::array<std::unique_ptr<StoredObject>, FilterStateIndexCount> indexed_data_storage_{};
 };
 
 } // namespace StreamInfo

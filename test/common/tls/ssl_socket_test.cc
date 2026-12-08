@@ -64,6 +64,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
@@ -1063,6 +1064,17 @@ public:
     return *this;
   }
 
+  // On both the server and the client, the counters whose names start with `stat_prefix` sum to
+  // `expected_sum`, so a counter with an unexpected name under the prefix is caught too.
+  TestUtilOptionsV2& setExpectedStatPrefixSum(const std::string& stat_prefix,
+                                              uint64_t expected_sum) {
+    expected_stat_prefix_ = stat_prefix;
+    expected_stat_prefix_sum_ = expected_sum;
+    return *this;
+  }
+  const std::string& expectedStatPrefix() const { return expected_stat_prefix_; }
+  uint64_t expectedStatPrefixSum() const { return expected_stat_prefix_sum_; }
+
   TestUtilOptionsV2& setClientSession(const std::string& client_session) {
     client_session_ = client_session;
     return *this;
@@ -1160,6 +1172,8 @@ private:
   const envoy::config::listener::v3::Listener& listener_;
   const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& client_ctx_proto_;
   std::string expected_client_stats_;
+  std::string expected_stat_prefix_;
+  uint64_t expected_stat_prefix_sum_{};
 
   std::string client_session_;
   std::string expected_cipher_suite_;
@@ -1395,6 +1409,18 @@ void testUtilV2(const TestUtilOptionsV2& options) {
             : 1UL;
     EXPECT_EQ(expected_client_count,
               client_stats_store.counter(options.expectedClientStats()).value());
+  }
+
+  if (!options.expectedStatPrefix().empty()) {
+    for (Stats::TestUtil::TestStore* store : {&server_stats_store, &client_stats_store}) {
+      uint64_t sum = 0;
+      for (const Stats::CounterSharedPtr& counter : store->counters()) {
+        if (absl::StartsWith(counter->name(), options.expectedStatPrefix())) {
+          sum += counter->value();
+        }
+      }
+      EXPECT_EQ(options.expectedStatPrefixSum(), sum) << options.expectedStatPrefix();
+    }
   }
 
   if (options.expectSuccess()) {
@@ -2273,6 +2299,62 @@ TEST_P(SslSocketTest, MultiCertPreferEcdsaWithoutSni) {
 
   TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
   testUtil(test_options);
+}
+
+// ssl.local_sigalgs tells which of an RSA and an ECDSA certificate was served, also with TLS 1.3
+// where the cipher suite does not.
+TEST_P(SslSocketTest, MultiCertLocalSigalgs) {
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p256_key.pem"
+)EOF";
+
+  struct TestCase {
+    std::string tls_params;
+    std::string cert_hash;
+    std::string expected_stat;
+  };
+  const std::vector<TestCase> test_cases = {
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_2
+        tls_maximum_protocol_version: TLSv1_2
+        cipher_suites:
+        - ECDHE-ECDSA-AES128-GCM-SHA256
+        - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, "ssl.local_sigalgs.ecdsa_secp256r1_sha256"},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_2
+        tls_maximum_protocol_version: TLSv1_2
+        cipher_suites:
+        - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+       TEST_SELFSIGNED_CERT_256_HASH, "ssl.local_sigalgs.rsa_pss_rsae_sha256"},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3)EOF",
+       TEST_SELFSIGNED_ECDSA_P256_CERT_256_HASH, "ssl.local_sigalgs.ecdsa_secp256r1_sha256"},
+      {R"EOF(
+        tls_minimum_protocol_version: TLSv1_3
+        tls_maximum_protocol_version: TLSv1_3
+        signature_algorithms:
+        - rsa_pss_rsae_sha256)EOF",
+       TEST_SELFSIGNED_CERT_256_HASH, "ssl.local_sigalgs.rsa_pss_rsae_sha256"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.tls_params);
+    const std::string client_ctx_yaml =
+        absl::StrCat("common_tls_context:\n  tls_params:", test_case.tls_params,
+                     "\n  validation_context:\n    verify_certificate_hash: ", test_case.cert_hash);
+    TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, true, version_);
+    testUtil(test_options.setExpectedServerStats(test_case.expected_stat));
+  }
 }
 
 // When client supports SNI, exact match is preferred over wildcard match.
@@ -5504,6 +5586,16 @@ void testTicketSessionResumptionWithTlsVersion(
 
   EXPECT_EQ(0UL, server_stats_store.counter("ssl.session_reused").value());
   EXPECT_EQ(0UL, client_stats_store.counter("ssl.session_reused").value());
+  const auto local_sigalgs = [&server_stats_store]() {
+    uint64_t count = 0;
+    for (const Stats::CounterSharedPtr& counter : server_stats_store.counters()) {
+      if (absl::StartsWith(counter->name(), "ssl.local_sigalgs.")) {
+        count += counter->value();
+      }
+    }
+    return count;
+  };
+  EXPECT_EQ(1UL, local_sigalgs());
 
   client_connection = dispatcher->createClientConnection(
       socket2->connectionInfoProvider().localAddress(), Network::Address::InstanceConstSharedPtr(),
@@ -5571,6 +5663,7 @@ void testTicketSessionResumptionWithTlsVersion(
 
   EXPECT_EQ(expect_reuse ? 1UL : 0UL, server_stats_store.counter("ssl.session_reused").value());
   EXPECT_EQ(expect_reuse ? 1UL : 0UL, client_stats_store.counter("ssl.session_reused").value());
+  EXPECT_EQ(expect_reuse ? 1UL : 2UL, local_sigalgs());
 }
 
 // Runs testTicketSessionResumptionWithTlsVersion() with TLS 1.2, and also with TLS 1.3 when both
@@ -7519,6 +7612,72 @@ BORINGSSL_TEST_P(SslSocketTest, DefaultClientMaxProtocolVersion) {
   testUtilV2(tls_v1_3_test_options);
 }
 
+// With TLS 1.2, the groups that a client offers are also the curves that it accepts in the key of
+// an ECDSA server certificate. The default curves include P-384, so a client with the default
+// curves connects to a server whose only certificate has an ECDSA P-384 key, and the key exchange
+// still uses the group that the server prefers. With
+// envoy.reloadable_features.p384_default_ecdh_curves disabled, the client doesn't offer P-384 and
+// the server has no certificate that it can use.
+BORINGSSL_TEST_P(SslSocketTest, DefaultClientCurvesAllowEcdsaP384ServerCertificate) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/selfsigned_ecdsa_p384_key.pem"));
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* server_params =
+      tls_context.mutable_common_tls_context()->mutable_tls_params();
+  server_params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
+  server_params->add_ecdh_curves("P-256");
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+
+  TestUtilOptionsV2 test_options = createProtocolTestOptions(listener, client, version_, "TLSv1.2");
+  testUtilV2(test_options.setExpectedTlsGroup("P-256"));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+
+  TestUtilOptionsV2 error_test_options(listener, client, false, version_);
+  testUtilV2(error_test_options.setExpectedServerStats("ssl.connection_error")
+                 .setExpectedTransportFailureReasonContains("HANDSHAKE_FAILURE_ON_CLIENT_HELLO"));
+}
+
+// The default curves of a server include P-384, so a client that only offers P-384 can negotiate a
+// key exchange. With envoy.reloadable_features.p384_default_ecdh_curves disabled, the two sides
+// have no group in common.
+TEST_P(SslSocketTest, DefaultServerCurvesAllowP384OnlyClient) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  client.mutable_common_tls_context()->mutable_tls_params()->add_ecdh_curves("P-384");
+
+  TestUtilOptionsV2 test_options(listener, client, true, version_);
+  const std::string stats = "ssl.curves.P-384";
+  test_options.setExpectedServerStats(stats).setExpectedClientStats(stats);
+  test_options.setExpectedTlsGroup("P-384");
+  testUtilV2(test_options);
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+
+  TestUtilOptionsV2 error_test_options(listener, client, false, version_);
+  testUtilV2(error_test_options.setExpectedServerStats("ssl.connection_error"));
+}
+
 TEST_P(SslSocketTest, ALPN) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
@@ -7873,6 +8032,64 @@ TEST_P(SslSocketTest, EcdhCurves) {
   }
 }
 
+// A TLS 1.3 handshake needs a HelloRetryRequest when the client's first ClientHello has no key
+// share for the curve that the server picks. The client only sends a key share for its first curve
+// here, so a server that prefers the second curve asks for another one. Both sides count the retry
+// by the curve that was negotiated, and nothing else under ssl.hello_retry_requests. OpenSSL
+// doesn't tell whether a handshake used a HelloRetryRequest.
+BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
+      tls_context.mutable_common_tls_context()->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* server_params =
+      tls_context.mutable_common_tls_context()->mutable_tls_params();
+  server_params->add_ecdh_curves("P-384");
+  server_params->add_ecdh_curves("P-256");
+  updateFilterChain(tls_context, *filter_chain);
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  envoy::extensions::transport_sockets::tls::v3::TlsParameters* client_params =
+      client.mutable_common_tls_context()->mutable_tls_params();
+  client_params->add_ecdh_curves("P-256");
+  client_params->add_ecdh_curves("P-384");
+
+  // The client sends a P-256 key share, and the server, which prefers P-384, asks for a P-384 one.
+  const std::string hello_retry_requests = "ssl.hello_retry_requests.";
+  TestUtilOptionsV2 retry_test_options(listener, client, true, version_);
+  retry_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
+      .setExpectedTlsGroup("P-384")
+      .setExpectedServerStats("ssl.hello_retry_requests.P-384")
+      .setExpectedClientStats("ssl.hello_retry_requests.P-384")
+      .setExpectedStatPrefixSum(hello_retry_requests, 1);
+  testUtilV2(retry_test_options);
+
+  // TLS 1.2 has no key shares, so the server's choice needs no retry.
+  TestUtilOptionsV2 tls12_test_options(listener, client, true, version_);
+  tls12_test_options.setClientTlsVersion(TlsParameters::TLSv1_2)
+      .setExpectedTlsGroup("P-384")
+      .setExpectedServerStats("ssl.curves.P-384")
+      .setExpectedStatPrefixSum(hello_retry_requests, 0);
+  testUtilV2(tls12_test_options);
+
+  // When the server prefers the client's first curve, the client's key share matches.
+  server_params->clear_ecdh_curves();
+  server_params->add_ecdh_curves("P-256");
+  server_params->add_ecdh_curves("P-384");
+  updateFilterChain(tls_context, *filter_chain);
+  TestUtilOptionsV2 match_test_options(listener, client, true, version_);
+  match_test_options.setClientTlsVersion(TlsParameters::TLSv1_3)
+      .setExpectedTlsGroup("P-256")
+      .setExpectedServerStats("ssl.curves.P-256")
+      .setExpectedStatPrefixSum(hello_retry_requests, 0);
+  testUtilV2(match_test_options);
+}
+
 TEST_P(SslSocketTest, SignatureAlgorithms) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
@@ -7912,6 +8129,13 @@ TEST_P(SslSocketTest, SignatureAlgorithms) {
         .setExpectedServerStats("ssl.sigalgs.rsa_pss_rsae_sha256")
         .setExpectedClientStats("ssl.sigalgs.ecdsa_secp256r1_sha256");
     testUtilV2(algorithm_test_options);
+
+    TestUtilOptionsV2 local_sigalgs_test_options(listener, client, true, version_);
+    local_sigalgs_test_options.setClientTlsVersion(tls_version)
+        .setExpectedClientCertUri("spiffe://lyft.com/test-team")
+        .setExpectedServerStats("ssl.local_sigalgs.ecdsa_secp256r1_sha256")
+        .setExpectedClientStats("ssl.local_sigalgs.rsa_pss_rsae_sha256");
+    testUtilV2(local_sigalgs_test_options);
 
     // Connection using defaults (client & server) succeeds, even with client renegotiation.
     client.set_allow_renegotiation(true);
@@ -8682,6 +8906,10 @@ protected:
   void initialize() {
     TestUtility::loadFromYaml(TestEnvironment::substitute(server_ctx_yaml_),
                               downstream_tls_context_);
+    if (max_send_fragment_.has_value()) {
+      downstream_tls_context_.mutable_common_tls_context()->mutable_max_send_fragment()->set_value(
+          max_send_fragment_.value());
+    }
     auto server_cfg =
         *ServerContextConfigImpl::create(downstream_tls_context_, factory_context_, {}, false);
     manager_ = std::make_unique<ContextManagerImpl>(factory_context_.serverFactoryContext());
@@ -8696,6 +8924,10 @@ protected:
                                overload_state, *dispatcher_);
 
     TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml_), upstream_tls_context_);
+    if (max_send_fragment_.has_value()) {
+      upstream_tls_context_.mutable_common_tls_context()->mutable_max_send_fragment()->set_value(
+          max_send_fragment_.value());
+    }
     auto client_cfg = *ClientContextConfigImpl::create(upstream_tls_context_, factory_context_);
 
     client_ssl_socket_factory_ = *ClientSslSocketFactory::create(std::move(client_cfg), *manager_,
@@ -8858,6 +9090,84 @@ protected:
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
+  // The length of every TLS record the client sent and received.
+  struct TlsRecordLengths {
+    std::vector<uint16_t> sent;
+    std::vector<uint16_t> received;
+  };
+
+  // Connects, sends payload from the client to the server, and returns the length of every TLS
+  // record the client sent and received, starting with the first handshake record.
+  TlsRecordLengths sendAndRecordTlsRecordLengths(const std::string& payload) {
+    initialize();
+
+    TlsRecordLengths record_lengths;
+#ifndef ENVOY_SSL_OPENSSL
+    SSL* client_ssl = dynamic_cast<SslSocket*>(client_transport_socket_)->rawSslForTest();
+    SSL_set_msg_callback(client_ssl, [](int is_write, int, int content_type, const void* buf,
+                                        size_t len, SSL*, void* arg) {
+      if (content_type != SSL3_RT_HEADER || len != SSL3_RT_HEADER_LENGTH) {
+        return;
+      }
+      const auto* header = static_cast<const uint8_t*>(buf);
+      auto* lengths = static_cast<TlsRecordLengths*>(arg);
+      (is_write ? lengths->sent : lengths->received).push_back((header[3] << 8) | header[4]);
+    });
+    SSL_set_msg_callback_arg(client_ssl, &record_lengths);
+#endif
+
+    EXPECT_CALL(listener_callbacks_, onAccept_(_))
+        .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
+          server_connection_ = dispatcher_->createServerConnection(
+              std::move(socket), server_ssl_socket_factory_->createDownstreamTransportSocket(),
+              stream_info_);
+          server_connection_->addConnectionCallbacks(server_callbacks_);
+          server_connection_->addReadFilter(read_filter_);
+        });
+    EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
+
+    EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::Connected))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    std::string received;
+    EXPECT_CALL(*read_filter_, onNewConnection());
+    EXPECT_CALL(*read_filter_, onData(_, _))
+        .WillRepeatedly([&](Buffer::Instance& data, bool) -> Network::FilterStatus {
+          received.append(data.toString());
+          data.drain(data.length());
+          if (received.size() == payload.size()) {
+            server_connection_->close(Network::ConnectionCloseType::FlushWrite);
+          }
+          return Network::FilterStatus::StopIteration;
+        });
+    EXPECT_CALL(client_callbacks_, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+
+    Buffer::OwnedImpl data(payload);
+    client_connection_->write(data, false);
+    dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+    EXPECT_EQ(payload, received);
+    EXPECT_EQ(0UL, server_stats_store_.counter("ssl.connection_error").value());
+    EXPECT_EQ(0UL, client_stats_store_.counter("ssl.connection_error").value());
+#ifndef ENVOY_SSL_OPENSSL
+    // record_lengths goes out of scope on return, but the client connection does not.
+    SSL_set_msg_callback(client_ssl, nullptr);
+#endif
+    return record_lengths;
+  }
+
+  static std::string generatePayload(uint32_t size) {
+    std::string payload;
+    payload.reserve(size);
+    for (uint32_t i = 0; i < size; i++) {
+      payload.push_back('a' + i % 26);
+    }
+    return payload;
+  }
+
+  std::optional<uint32_t> max_send_fragment_;
   Stats::TestUtil::TestStore server_stats_store_;
   Stats::TestUtil::TestStore client_stats_store_;
   std::shared_ptr<Network::Test::TcpListenSocketImmediateListen> socket_;
@@ -9011,6 +9321,65 @@ TEST_P(SslReadBufferLimitTest, SmallReadsIntoSameSlice) {
   }
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
+}
+
+// A record carries at most max_send_fragment bytes of plaintext plus at most 256 bytes of TLS
+// overhead.
+constexpr uint32_t MaxTlsRecordOverhead = 256;
+
+// max_send_fragment caps every TLS record both sides send, handshake records included, and the data
+// still arrives intact.
+BORINGSSL_TEST_P(SslReadBufferLimitTest, MaxSendFragment) {
+  constexpr uint32_t max_send_fragment = 512;
+  constexpr uint32_t write_size = 3 * 16384;
+  max_send_fragment_ = max_send_fragment;
+
+  const TlsRecordLengths record_lengths =
+      sendAndRecordTlsRecordLengths(generatePayload(write_size));
+
+  // The client's records include its handshake messages and the data.
+  EXPECT_GE(record_lengths.sent.size(), write_size / max_send_fragment);
+  for (const uint16_t length : record_lengths.sent) {
+    EXPECT_LE(length, max_send_fragment + MaxTlsRecordOverhead);
+  }
+  // The server's records are its handshake messages, including its certificate.
+  EXPECT_FALSE(record_lengths.received.empty());
+  for (const uint16_t length : record_lengths.received) {
+    EXPECT_LE(length, max_send_fragment + MaxTlsRecordOverhead);
+  }
+}
+
+// A configured value other than BoringSSL's 512 floor is applied as given: the data fills records
+// to max_send_fragment bytes of plaintext and no record exceeds it.
+BORINGSSL_TEST_P(SslReadBufferLimitTest, MaxSendFragment8192) {
+  constexpr uint32_t max_send_fragment = 8192;
+  constexpr uint32_t write_size = 3 * 16384;
+  max_send_fragment_ = max_send_fragment;
+
+  const TlsRecordLengths record_lengths =
+      sendAndRecordTlsRecordLengths(generatePayload(write_size));
+
+  ASSERT_FALSE(record_lengths.sent.empty());
+  const uint16_t largest =
+      *std::max_element(record_lengths.sent.begin(), record_lengths.sent.end());
+  // A record length includes the TLS overhead, so a full max_send_fragment record exceeds it.
+  EXPECT_GT(largest, max_send_fragment);
+  EXPECT_LE(largest, max_send_fragment + MaxTlsRecordOverhead);
+}
+
+// Without max_send_fragment, the same exchange sends records larger than MaxSendFragment allows, so
+// that test would catch the setting not being applied.
+BORINGSSL_TEST_P(SslReadBufferLimitTest, NoMaxSendFragmentSendsFullSizeRecords) {
+  constexpr uint32_t write_size = 3 * 16384;
+
+  const TlsRecordLengths record_lengths =
+      sendAndRecordTlsRecordLengths(generatePayload(write_size));
+
+  ASSERT_FALSE(record_lengths.sent.empty());
+  ASSERT_FALSE(record_lengths.received.empty());
+  EXPECT_GT(*std::max_element(record_lengths.sent.begin(), record_lengths.sent.end()), 16384);
+  EXPECT_GT(*std::max_element(record_lengths.received.begin(), record_lengths.received.end()),
+            512 + MaxTlsRecordOverhead);
 }
 
 // Test asynchronous signing (ECDHE) using a private key provider.

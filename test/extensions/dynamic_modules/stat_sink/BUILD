@@ -31,7 +31,13 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/c:stat_sink_no_op",
     ],
     extension_names = ["envoy.stat_sinks.dynamic_modules"],
-    rbe_pool = {"build": "linux_x64_small"},
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//envoy/registry",
         "//source/extensions/stat_sinks/dynamic_modules:config",
@@ -52,10 +58,17 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/c:stat_sink_no_op",
     ],
     extension_names = ["envoy.stat_sinks.dynamic_modules"],
-    rbe_pool = {"build": "linux_x64_small"},
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         ":test_util_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules/abi",
         "//source/extensions/stat_sinks/dynamic_modules:sink_config_lib",
         "//source/extensions/stat_sinks/dynamic_modules:sink_lib",
         "//test/extensions/dynamic_modules:util",
@@ -63,6 +76,7 @@ envoy_extension_cc_test(
         "//test/mocks/stats:stats_mocks",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/synchronization",
     ],
 )
 
@@ -70,7 +84,13 @@ envoy_extension_cc_test(
     name = "abi_impl_test",
     srcs = ["abi_impl_test.cc"],
     extension_names = ["envoy.stat_sinks.dynamic_modules"],
-    rbe_pool = {"build": "linux_x64_small"},
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         ":test_util_lib",
         "//source/common/stats:histogram_lib",
@@ -98,8 +118,10 @@ envoy_extension_cc_dyn_module_test(
     },
     extension_names = ["envoy.stat_sinks.dynamic_modules"],
     rbe_pool = {
-        "tsan": {"build": "linux_x64_small"},
         "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
     },
     deps = [
         "//source/extensions/filters/http/dynamic_modules:abi_impl",

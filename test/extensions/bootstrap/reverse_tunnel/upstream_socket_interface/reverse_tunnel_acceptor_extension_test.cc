@@ -20,6 +20,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "fmt/format.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -128,6 +130,32 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithDefaultStatPrefix) {
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithCustomStatPrefix) {
   EXPECT_EQ(extension_->statPrefix(), "reverse_connections");
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleCloseCountersCreatedAtZero) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface empty_config;
+  auto default_prefix_extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, empty_config);
+
+  // The names operators read, spelled out rather than built from the close reason constants.
+  std::vector<std::string> expected;
+  for (absl::string_view prefix : {"reverse_connections", "reverse_tunnel_acceptor"}) {
+    for (absl::string_view reason :
+         {"idle_peer_close", "idle_read_error", "idle_ping_write_failure", "idle_ping_timeout",
+          "idle_unexpected_data"}) {
+      expected.push_back(absl::StrCat("test_scope.", prefix, ".idle_close.", reason));
+    }
+  }
+
+  std::vector<std::string> idle_close_counters;
+  for (const auto& counter : stats_store_.counters()) {
+    if (absl::StrContains(counter->name(), ".idle_close.")) {
+      idle_close_counters.push_back(counter->name());
+      EXPECT_EQ(counter->value(), 0) << counter->name();
+    }
+  }
+  EXPECT_THAT(idle_close_counters, testing::UnorderedElementsAreArray(expected));
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, GetStatsScope) {
@@ -1070,6 +1098,35 @@ TEST(GetThreadLocalSocketManager, ReturnsNullWhenInterfaceMissing) {
   NonSocketInterfaceFactory factory;
   Registry::InjectFactory<Server::Configuration::BootstrapExtensionFactory> inject(factory);
   EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsHonorsEmitDetailedStatsFalse) {
+  setupThreadLocalSlot();
+
+  // Normal cluster emits detailed per-node/per-cluster gauges.
+  extension_->updateConnectionStats("cluster-node", "cluster-a", true, false, true);
+  // Ephemeral node skips detailed gauges while still updating per-worker aggregate totals.
+  extension_->updateConnectionStats("eph-node", "eph-node", true, false, false);
+
+  auto find_gauge = [&](const std::string& suffix) -> Stats::GaugeOptConstRef {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(suffix) != std::string::npos) {
+        return *gauge;
+      }
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_TRUE(find_gauge("reverse_connections.nodes.cluster-node").has_value());
+  EXPECT_EQ(find_gauge("reverse_connections.nodes.cluster-node")->value(), 1);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 2);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 2);
+
+  extension_->updateConnectionStats("eph-node", "eph-node", false, false, false);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 1);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 1);
 }
 
 TEST(GetThreadLocalSocketManager, ReturnsNullWhenFactoryIsNotAcceptor) {

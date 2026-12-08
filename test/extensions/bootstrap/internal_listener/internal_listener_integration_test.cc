@@ -3,7 +3,9 @@
 #include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/extensions/access_loggers/file/v3/file.pb.h"
 #include "envoy/extensions/bootstrap/internal_listener/v3/internal_listener.pb.h"
+#include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/extensions/filters/network/tcp_proxy/v3/tcp_proxy.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 #include "envoy/network/connection.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -11,8 +13,11 @@
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/integration/base_integration_test.h"
+#include "test/integration/http_integration.h"
+#include "test/integration/ssl_utility.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/resources.h"
+#include "test/test_common/simulated_time_system.h"
 
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
@@ -310,6 +315,598 @@ TEST_P(InternalListenerResetIntegrationTest, DownstreamHalfClosePreservesNormalC
 INSTANTIATE_TEST_SUITE_P(IpVersions, InternalListenerResetIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
+
+void configureInternalTlsPair(envoy::config::cluster::v3::Cluster& internal_cluster,
+                              envoy::config::listener::v3::FilterChain& internal_chain) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext upstream_tls;
+  Ssl::initializeUpstreamTlsContextConfig(Ssl::ClientSslTransportOptions(), upstream_tls,
+                                          /*connect_to_upstream=*/true);
+  internal_cluster.mutable_transport_socket()->set_name("envoy.transport_sockets.tls");
+  std::ignore =
+      internal_cluster.mutable_transport_socket()->mutable_typed_config()->PackFrom(upstream_tls);
+
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext downstream_tls;
+  auto* tls_cert = downstream_tls.mutable_common_tls_context()->add_tls_certificates();
+  tls_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/upstreamcert.pem"));
+  tls_cert->mutable_private_key()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/upstreamkey.pem"));
+  internal_chain.mutable_transport_socket()->set_name("envoy.transport_sockets.tls");
+  std::ignore =
+      internal_chain.mutable_transport_socket()->mutable_typed_config()->PackFrom(downstream_tls);
+}
+
+// Real listener tcp_proxy -> internal listener tcp_proxy tunneling over HTTP/2 CONNECT.
+class InternalListenerTunnelingCloseIntegrationTest
+    : public testing::TestWithParam<Network::Address::IpVersion>,
+      public HttpIntegrationTest {
+public:
+  InternalListenerTunnelingCloseIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam(), ConfigHelper::tcpProxyConfig()) {
+    enableHalfClose(true);
+    setUpstreamProtocol(Http::CodecType::HTTP2);
+  }
+
+  void initialize() override {
+    real_access_log_path_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+    config_helper_.renameListener("real_listener");
+    config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* bootstrap_extension = bootstrap.add_bootstrap_extensions();
+      bootstrap_extension->set_name("envoy.bootstrap.internal_listener");
+      envoy::extensions::bootstrap::internal_listener::v3::InternalListener
+          internal_listener_config;
+      std::ignore = bootstrap_extension->mutable_typed_config()->PackFrom(internal_listener_config);
+
+      auto* internal_cluster = bootstrap.mutable_static_resources()->add_clusters();
+      internal_cluster->set_name("cluster_internal");
+      auto* load_assignment = internal_cluster->mutable_load_assignment();
+      load_assignment->set_cluster_name("cluster_internal");
+      load_assignment->add_endpoints()
+          ->add_lb_endpoints()
+          ->mutable_endpoint()
+          ->mutable_address()
+          ->mutable_envoy_internal_address()
+          ->set_server_listener_name("internal_listener");
+
+      auto* config_blob = bootstrap.mutable_static_resources()
+                              ->mutable_listeners(0)
+                              ->mutable_filter_chains(0)
+                              ->mutable_filters(0)
+                              ->mutable_typed_config();
+      auto tcp_proxy_config =
+          MessageUtil::anyConvert<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>(
+              *config_blob);
+      tcp_proxy_config.set_cluster("cluster_internal");
+      tcp_proxy_config.set_stat_prefix("tcp_proxy_real");
+      auto* access_log = tcp_proxy_config.add_access_log();
+      access_log->set_name("accesslog_real");
+      envoy::extensions::access_loggers::file::v3::FileAccessLog access_log_config;
+      access_log_config.set_path(real_access_log_path_);
+      access_log_config.mutable_log_format()->mutable_text_format_source()->set_inline_string(
+          "%UPSTREAM_DETECTED_CLOSE_TYPE% %RESPONSE_FLAGS%");
+      std::ignore = access_log->mutable_typed_config()->PackFrom(access_log_config);
+      std::ignore = config_blob->PackFrom(tcp_proxy_config);
+
+      auto* internal_listener = bootstrap.mutable_static_resources()->add_listeners();
+      internal_listener->set_name("internal_listener");
+      internal_listener->mutable_internal_listener();
+      auto* internal_chain = internal_listener->add_filter_chains();
+      auto* internal_filter = internal_chain->add_filters();
+      internal_filter->set_name("tcp_proxy");
+      envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy internal_tcp_proxy;
+      internal_tcp_proxy.set_cluster("cluster_0");
+      internal_tcp_proxy.set_stat_prefix("tcp_proxy_internal");
+      internal_tcp_proxy.mutable_tunneling_config()->set_hostname("foo.lyft.com:80");
+      std::ignore = internal_filter->mutable_typed_config()->PackFrom(internal_tcp_proxy);
+
+      if (enable_internal_tls_) {
+        configureInternalTlsPair(*internal_cluster, *internal_chain);
+      }
+    });
+    HttpIntegrationTest::initialize();
+  }
+
+  void expectNoInternalTlsErrors() {
+    EXPECT_EQ(0, test_server_->counter("cluster.cluster_internal.ssl.connection_error")->value());
+    EXPECT_EQ(
+        0, test_server_->counter("listener.envoy_internal_internal_listener.ssl.connection_error")
+               ->value());
+  }
+
+  void setUpTunnel() {
+    tcp_client_ = makeTcpConnection(lookupPort("real_listener"));
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+    upstream_request_->encodeHeaders(default_response_headers_, false);
+
+    ASSERT_TRUE(tcp_client_->write("hello"));
+    ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 5));
+  }
+
+  std::string real_access_log_path_;
+  IntegrationTcpClientPtr tcp_client_;
+  bool enable_internal_tls_{false};
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, InternalListenerTunnelingCloseIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// Upstream half-closes (shutdown(WR) only) while client stays open: internal connection stays open
+// for client->upstream data until the client closes, then closes as Normal.
+TEST_P(InternalListenerTunnelingCloseIntegrationTest, UpstreamEndStreamPreservesHalfClose) {
+  initialize();
+  setUpTunnel();
+  upstream_request_->encodeData("world", true);
+  tcp_client_->waitForData("world");
+  tcp_client_->waitForHalfClose();
+
+  ASSERT_TRUE(tcp_client_->write("tail", /*end_stream=*/true));
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 9));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  EXPECT_THAT(waitForAccessLog(real_access_log_path_), Eq("Normal -"));
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+  tcp_client_->close();
+}
+
+// Deterministic 1-turn schedule: upstream sends end_stream + reset in a single dispatcher callback
+// while client write side stays open. Both listeners must drain cleanly BEFORE
+// tcp_client_->close().
+TEST_P(InternalListenerTunnelingCloseIntegrationTest, UpstreamEndStreamAndResetOneTurnClientOpen) {
+  initialize();
+  setUpTunnel();
+  upstream_request_->postToConnectionThread([this]() {
+    upstream_request_->encodeData("world", true);
+    upstream_request_->encodeResetStream();
+  });
+
+  tcp_client_->waitForData("world");
+  tcp_client_->waitForHalfClose();
+  EXPECT_THAT(waitForAccessLog(real_access_log_path_), Eq("Normal -"));
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+  tcp_client_->close();
+}
+
+// Deterministic 2-turn schedule: client observes EOF from turn 1 first, then upstream resets/closes
+// on turn 2 while client write side is still open. Must not leak or reset.
+TEST_P(InternalListenerTunnelingCloseIntegrationTest,
+       UpstreamEndStreamThenLateResetTwoTurnClientOpen) {
+  initialize();
+  setUpTunnel();
+  upstream_request_->encodeData("world", true);
+  tcp_client_->waitForData("world");
+  tcp_client_->waitForHalfClose();
+
+  upstream_request_->encodeResetStream();
+  EXPECT_THAT(waitForAccessLog(real_access_log_path_), Eq("Normal -"));
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+  tcp_client_->close();
+}
+
+TEST_P(InternalListenerTunnelingCloseIntegrationTest,
+       UpstreamEndStreamAndResetUserSpaceRstDisabled) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.enable_send_rst_on_user_space_socket", "false");
+  initialize();
+  setUpTunnel();
+  upstream_request_->postToConnectionThread([this]() {
+    upstream_request_->encodeData("world", true);
+    upstream_request_->encodeResetStream();
+  });
+
+  tcp_client_->waitForData("world");
+  tcp_client_->waitForHalfClose();
+  tcp_client_->close();
+  EXPECT_THAT(waitForAccessLog(real_access_log_path_), Eq("Normal -"));
+}
+
+// TLS between the real listener's upstream connection and the internal listener (SslSocket on both
+// ends of the user-space socket pair). SslSocket::doRead stops at close_notify
+// (SSL_ERROR_ZERO_RETURN) without issuing an extra empty BIO_read on the user-space IoHandle, so
+// the peer full close must be detected via IoHandle::wasPeerFullyClosed() rather than read().
+TEST_P(InternalListenerTunnelingCloseIntegrationTest,
+       TlsUpstreamEndStreamAndResetOneTurnClientOpen) {
+  enable_internal_tls_ = true;
+  initialize();
+  setUpTunnel();
+  upstream_request_->postToConnectionThread([this]() {
+    upstream_request_->encodeData("world", true);
+    upstream_request_->encodeResetStream();
+  });
+
+  tcp_client_->waitForData("world");
+  tcp_client_->waitForHalfClose();
+  EXPECT_THAT(waitForAccessLog(real_access_log_path_), Eq("Normal -"));
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+  expectNoInternalTlsErrors();
+  tcp_client_->close();
+}
+
+TEST_P(InternalListenerTunnelingCloseIntegrationTest,
+       TlsUpstreamEndStreamThenLateResetTwoTurnClientOpen) {
+  enable_internal_tls_ = true;
+  initialize();
+  setUpTunnel();
+  upstream_request_->encodeData("world", true);
+  tcp_client_->waitForData("world");
+  tcp_client_->waitForHalfClose();
+
+  upstream_request_->encodeResetStream();
+  EXPECT_THAT(waitForAccessLog(real_access_log_path_), Eq("Normal -"));
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+  expectNoInternalTlsErrors();
+  tcp_client_->close();
+}
+
+// Outer HCM terminating HTTP/2 CONNECT (Http::Tcp::TcpUpstream) -> cluster_internal ->
+// internal_listener (HTTP/1.1 HCM Connection: close, or H2 tunneling tcp_proxy).
+class InternalListenerConnectTerminationIntegrationTest
+    : public testing::TestWithParam<Network::Address::IpVersion>,
+      public HttpIntegrationTest {
+public:
+  InternalListenerConnectTerminationIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP2, GetParam(), ConfigHelper::httpProxyConfig()) {
+    enableHalfClose(true);
+  }
+
+  void initialize() override {
+    if (internal_uses_h2_tunnel_) {
+      setUpstreamProtocol(Http::CodecType::HTTP2);
+    }
+    useAccessLog("%RESPONSE_CODE% %RESPONSE_FLAGS% %UPSTREAM_DETECTED_CLOSE_TYPE%");
+    config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* bootstrap_extension = bootstrap.add_bootstrap_extensions();
+      bootstrap_extension->set_name("envoy.bootstrap.internal_listener");
+      envoy::extensions::bootstrap::internal_listener::v3::InternalListener
+          internal_listener_config;
+      std::ignore = bootstrap_extension->mutable_typed_config()->PackFrom(internal_listener_config);
+
+      auto* internal_cluster = bootstrap.mutable_static_resources()->add_clusters();
+      internal_cluster->set_name("cluster_internal");
+      auto* load_assignment = internal_cluster->mutable_load_assignment();
+      load_assignment->set_cluster_name("cluster_internal");
+      load_assignment->add_endpoints()
+          ->add_lb_endpoints()
+          ->mutable_endpoint()
+          ->mutable_address()
+          ->mutable_envoy_internal_address()
+          ->set_server_listener_name("internal_listener");
+
+      // Clone listener 0's valid HCM before re-pointing listener 0 to terminate CONNECT into
+      // cluster_internal.
+      auto* outer_filter_blob = bootstrap.mutable_static_resources()
+                                    ->mutable_listeners(0)
+                                    ->mutable_filter_chains(0)
+                                    ->mutable_filters(0)
+                                    ->mutable_typed_config();
+      auto outer_hcm = MessageUtil::anyConvert<
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager>(
+          *outer_filter_blob);
+      auto inner_hcm = outer_hcm;
+      inner_hcm.set_stat_prefix("http_internal");
+      inner_hcm.set_codec_type(envoy::extensions::filters::network::http_connection_manager::v3::
+                                   HttpConnectionManager::HTTP1);
+      inner_hcm.clear_access_log();
+
+      outer_hcm.mutable_route_config()
+          ->mutable_virtual_hosts(0)
+          ->mutable_routes(0)
+          ->mutable_route()
+          ->set_cluster("cluster_internal");
+      ConfigHelper::setConnectConfig(outer_hcm, /*terminate_connect=*/true, /*allow_post=*/false);
+      std::ignore = outer_filter_blob->PackFrom(outer_hcm);
+
+      auto* internal_listener = bootstrap.mutable_static_resources()->add_listeners();
+      internal_listener->set_name("internal_listener");
+      internal_listener->mutable_internal_listener();
+      auto* internal_chain = internal_listener->add_filter_chains();
+      auto* internal_filter = internal_chain->add_filters();
+      if (internal_uses_h2_tunnel_) {
+        internal_filter->set_name("tcp_proxy");
+        envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy internal_tcp_proxy;
+        internal_tcp_proxy.set_cluster("cluster_0");
+        internal_tcp_proxy.set_stat_prefix("tcp_proxy_internal");
+        internal_tcp_proxy.mutable_tunneling_config()->set_hostname("foo.lyft.com:80");
+        std::ignore = internal_filter->mutable_typed_config()->PackFrom(internal_tcp_proxy);
+      } else {
+        internal_filter->set_name("http");
+        std::ignore = internal_filter->mutable_typed_config()->PackFrom(inner_hcm);
+      }
+
+      if (enable_internal_tls_) {
+        configureInternalTlsPair(*internal_cluster, *internal_chain);
+      }
+    });
+    HttpIntegrationTest::initialize();
+  }
+
+  void runHttp1ConnectionCloseOverConnectTunnel() {
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    auto encoder_decoder = codec_client_->startRequest(
+        Http::TestRequestHeaderMapImpl{{":method", "CONNECT"}, {":authority", "foo.lyft.com:80"}});
+    request_encoder_ = &encoder_decoder.first;
+    IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+    response->waitForHeaders();
+    EXPECT_EQ("200", response->headers().getStatusValue());
+
+    // Send HTTP/1.1 request with Connection: close inside the open HTTP/2 CONNECT stream
+    // (end_stream=false on the CONNECT stream itself).
+    codec_client_->sendData(*request_encoder_,
+                            "GET / HTTP/1.1\r\nHost: foo.lyft.com\r\nConnection: close\r\n\r\n",
+                            /*end_stream=*/false);
+
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+    upstream_request_->encodeHeaders(
+        Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-length", "5"}}, false);
+    upstream_request_->encodeData("world", true);
+
+    // Must deliver full HTTP/1.1 payload WITH end_stream=true (not truncated by INTERNAL_ERROR).
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->body(), testing::HasSubstr("\r\n\r\nworld"));
+
+    // Because the client request half is still open, RFC 9113 section 8.1 closes the stream via
+    // RST_STREAM(NO_ERROR) (RemoteResetNoError), not INTERNAL_ERROR (RemoteReset).
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    while (!response->reset() && bound.withinBound()) {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    }
+    ASSERT_TRUE(response->reset());
+    EXPECT_EQ(Http::StreamResetReason::RemoteResetNoError, response->resetReason());
+
+    EXPECT_THAT(waitForAccessLog(access_log_name_), Eq("200 - Normal"));
+    test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                               Eq(0));
+    test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+    cleanupUpstreamAndDownstream();
+  }
+
+  bool enable_internal_tls_{false};
+  bool internal_uses_h2_tunnel_{false};
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, InternalListenerConnectTerminationIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       InternalHttp1ConnectionCloseDeliversEndStreamAndNoErrorReset) {
+  initialize();
+  runHttp1ConnectionCloseOverConnectTunnel();
+}
+
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       InternalHttp1ConnectionCloseOverTlsDeliversEndStreamAndNoErrorReset) {
+  enable_internal_tls_ = true;
+  initialize();
+  runHttp1ConnectionCloseOverConnectTunnel();
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_internal.ssl.connection_error")->value());
+  EXPECT_EQ(0,
+            test_server_->counter("listener.envoy_internal_internal_listener.ssl.connection_error")
+                ->value());
+}
+
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       InternalHttp1ConnectionCloseWithUpstreamHalfCloseDisabled) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.tcp_tunnel_allow_upstream_half_close", "false");
+  initialize();
+  runHttp1ConnectionCloseOverConnectTunnel();
+}
+
+TEST_P(InternalListenerConnectTerminationIntegrationTest,
+       TwoTurnUpstreamHalfCloseThenCloseThroughConnectTermination) {
+  internal_uses_h2_tunnel_ = true;
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "CONNECT"}, {":authority", "foo.lyft.com:80"}});
+  request_encoder_ = &encoder_decoder.first;
+  IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  response->waitForHeaders();
+
+  codec_client_->sendData(*request_encoder_, "hello", false);
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 5));
+
+  // Turn 1: upstream half-closes. Client sees data + end_stream while tunnel stays half-open.
+  upstream_request_->encodeData("world", true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("world", response->body());
+  EXPECT_FALSE(response->reset());
+
+  // Turn 2: upstream closes the tunneled stream. Internal listener closes user-space socket B;
+  // outer 'HCM' closes the downstream H2 stream with 'NO_ERROR' and zero 'UC' flags.
+  upstream_request_->encodeResetStream();
+  Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+  while (!response->reset() && bound.withinBound()) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+  ASSERT_TRUE(response->reset());
+  EXPECT_EQ(Http::StreamResetReason::RemoteResetNoError, response->resetReason());
+
+  EXPECT_THAT(waitForAccessLog(access_log_name_), Eq("200 - Normal"));
+  test_server_->waitForGauge("listener.envoy_internal_internal_listener.downstream_cx_active",
+                             Eq(0));
+  test_server_->waitForGauge("cluster.cluster_internal.upstream_cx_active", Eq(0));
+  cleanupUpstreamAndDownstream();
+}
+
+// End-to-end topology: outer HTTP router -> internal TCP proxy -> CONNECT -> HTTP application.
+class InternalTunnelResponseStateIntegrationTest : public Event::TestUsingSimulatedTime,
+                                                   public testing::Test,
+                                                   public HttpIntegrationTest {
+public:
+  InternalTunnelResponseStateIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, TestEnvironment::getIpVersionsForTest().front(),
+                            ConfigHelper::httpProxyConfig()) {}
+
+  void initializeTunnel(bool publish = true) {
+    setUpstreamProtocol(Http::CodecType::HTTP2);
+    config_helper_.addConfigModifier([publish](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* extension = bootstrap.add_bootstrap_extensions();
+      extension->set_name("envoy.bootstrap.internal_listener");
+      envoy::extensions::bootstrap::internal_listener::v3::InternalListener config;
+      ASSERT_TRUE(extension->mutable_typed_config()->PackFrom(config));
+      auto* resources = bootstrap.mutable_static_resources();
+      auto* cluster = resources->add_clusters();
+      cluster->set_name("tunnel_loopback");
+      cluster->mutable_connect_timeout()->set_seconds(5);
+      cluster->mutable_load_assignment()->set_cluster_name("tunnel_loopback");
+      cluster->mutable_load_assignment()
+          ->add_endpoints()
+          ->add_lb_endpoints()
+          ->mutable_endpoint()
+          ->mutable_address()
+          ->mutable_envoy_internal_address()
+          ->set_server_listener_name("tunnel");
+      auto* listener = resources->add_listeners();
+      listener->set_name("tunnel");
+      listener->mutable_internal_listener();
+      auto* filter = listener->add_filter_chains()->add_filters();
+      filter->set_name("envoy.filters.network.tcp_proxy");
+      envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy proxy;
+      proxy.set_stat_prefix("tunnel");
+      proxy.set_cluster("cluster_0");
+      proxy.mutable_tunneling_config()->set_hostname("customer.example:80");
+      proxy.mutable_tunneling_config()->set_propagate_response_headers(publish);
+      ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(proxy));
+    });
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          hcm.mutable_route_config()
+              ->mutable_virtual_hosts(0)
+              ->mutable_routes(0)
+              ->mutable_route()
+              ->set_cluster("tunnel_loopback");
+        });
+    log_path_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+    ASSERT_TRUE(config_helper_.setAccessLog(
+        log_path_, "%UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:"
+                   "x-destination-ip)%|%RESP(x-destination-ip)%"));
+    HttpIntegrationTest::initialize();
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+  }
+
+  void acceptTunnel(const Http::TestResponseHeaderMapImpl& headers) {
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+    EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+    upstream_request_->encodeHeaders(headers, false);
+  }
+
+  void respondToRequest(const std::string& path, IntegrationStreamDecoder& response) {
+    ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, [path](const std::string& data) {
+      return data.find("GET " + path + " HTTP/1.1") != std::string::npos;
+    }));
+    upstream_request_->encodeData(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-destination-ip: 198.51.100.9\r\n\r\nOK", false);
+    ASSERT_TRUE(response.waitForEndStream());
+    EXPECT_EQ("200", response.headers().getStatusValue());
+    EXPECT_THAT(response.headers(), ContainsHeader("x-destination-ip", "198.51.100.9"));
+  }
+
+  std::string waitForTunnelAccessLog(uint32_t entry = 0) {
+    // Finish logging on the workers before firing the integration server's 50ms file flush timer.
+    // waitForAccessLog() waits in real time and cannot advance a simulated flush timer itself.
+    test_server_->waitForWorkerThreads();
+    simTime().advanceTimeWait(std::chrono::milliseconds(50));
+    return waitForAccessLog(log_path_, entry);
+  }
+
+  std::string log_path_;
+};
+
+TEST_F(InternalTunnelResponseStateIntegrationTest, ReusedTunnelKeepsItsDestinationAcrossRequests) {
+  ASSERT_NO_FATAL_FAILURE(initializeTunnel());
+  default_request_headers_.setPath("/first");
+  auto first = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_NO_FATAL_FAILURE(acceptTunnel(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.7"}}));
+  ASSERT_NO_FATAL_FAILURE(respondToRequest("/first", *first));
+  EXPECT_EQ("192.0.2.7|198.51.100.9", waitForTunnelAccessLog());
+
+  // A second application request travels on the existing CONNECT stream; the tunnel sends no new
+  // headers.
+  default_request_headers_.setPath("/second");
+  auto second = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_NO_FATAL_FAILURE(respondToRequest("/second", *second));
+  EXPECT_EQ("192.0.2.7|198.51.100.9", waitForTunnelAccessLog(1));
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_F(InternalTunnelResponseStateIntegrationTest, DisabledPublicationDoesNotUseApplicationHeader) {
+  ASSERT_NO_FATAL_FAILURE(initializeTunnel(false));
+  default_request_headers_.setPath("/disabled");
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_NO_FATAL_FAILURE(acceptTunnel(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.7"}}));
+  ASSERT_NO_FATAL_FAILURE(respondToRequest("/disabled", *response));
+  EXPECT_EQ("-|198.51.100.9", waitForTunnelAccessLog());
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_F(InternalTunnelResponseStateIntegrationTest, MissingTunnelHeaderDoesNotUseApplicationHeader) {
+  ASSERT_NO_FATAL_FAILURE(initializeTunnel());
+  default_request_headers_.setPath("/missing");
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_NO_FATAL_FAILURE(acceptTunnel(Http::TestResponseHeaderMapImpl{{":status", "200"}}));
+  ASSERT_NO_FATAL_FAILURE(respondToRequest("/missing", *response));
+  EXPECT_EQ("-|198.51.100.9", waitForTunnelAccessLog());
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_F(InternalTunnelResponseStateIntegrationTest, PeriodicAndFinalLogsReadTheSameTunnel) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        hcm.mutable_access_log_options()->mutable_access_log_flush_interval()->set_seconds(1);
+      });
+  ASSERT_NO_FATAL_FAILURE(initializeTunnel());
+  default_request_headers_.setPath("/periodic");
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_NO_FATAL_FAILURE(acceptTunnel(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-destination-ip", "192.0.2.7"}}));
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, [](const std::string& data) {
+    return data.find("GET /periodic HTTP/1.1") != std::string::npos;
+  }));
+  simTime().advanceTimeWait(std::chrono::seconds(1));
+  EXPECT_EQ("192.0.2.7|-", waitForTunnelAccessLog());
+  ASSERT_NO_FATAL_FAILURE(respondToRequest("/periodic", *response));
+  EXPECT_EQ("192.0.2.7|198.51.100.9", waitForTunnelAccessLog(1));
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_F(InternalTunnelResponseStateIntegrationTest, FailedTunnelDoesNotPublishItsHeader) {
+  ASSERT_NO_FATAL_FAILURE(initializeTunnel());
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_NO_FATAL_FAILURE(acceptTunnel(
+      Http::TestResponseHeaderMapImpl{{":status", "503"}, {"x-destination-ip", "192.0.2.7"}}));
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("-|-", waitForTunnelAccessLog());
+  cleanupUpstreamAndDownstream();
+}
 
 } // namespace
 } // namespace Envoy
