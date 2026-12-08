@@ -172,8 +172,24 @@ void ConnectionImpl::close(ConnectionCloseType type) {
   }
 
   if (type == ConnectionCloseType::FlushWriteThenReset) {
-    if (!inDelayedClose()) {
-      startResetDrain();
+    if (!inDelayedClose() && !filter_manager_.pendingClose()) {
+      if (delayed_close_timeout_.count() <= 0 || !transport_socket_->canFlushClose() ||
+          socket_->addressType() != Address::Type::Ip) {
+        close(ConnectionCloseType::AbortReset);
+        return;
+      }
+
+      closeThroughFilterManager(ConnectionCloseAction{ConnectionEvent::LocalClose, false, type});
+      if (socket_->isOpen() && !inDelayedClose() && filter_manager_.pendingClose()) {
+        if (!ioHandle().tcpSendQueueSize()) {
+          close(ConnectionCloseType::AbortReset);
+          return;
+        }
+        // Keep the connection open for filter injections, but start the reset deadline now.
+        reset_close_pending_ = true;
+        prepareResetDrain();
+        updateResetDrainFileEvents();
+      }
     }
     return;
   }
@@ -183,12 +199,11 @@ void ConnectionImpl::close(ConnectionCloseType type) {
     return;
   }
 
-  if (drainingForReset()) {
+  if (resetDrainRequested()) {
     return;
   }
 
-  // Only FlushWrite and FlushWriteAndDelay are managed by the filter manager, since the above
-  // status will abort data naturally.
+  // Abortive closes bypass the filter manager.
   ASSERT(type == ConnectionCloseType::FlushWrite ||
          type == ConnectionCloseType::FlushWriteAndDelay);
   closeThroughFilterManager(ConnectionCloseAction{ConnectionEvent::LocalClose, false, type});
@@ -199,7 +214,12 @@ void ConnectionImpl::closeInternal(ConnectionCloseType type) {
     return;
   }
 
-  if (drainingForReset()) {
+  if (type == ConnectionCloseType::FlushWriteThenReset) {
+    startResetDrain();
+    return;
+  }
+
+  if (resetDrainRequested()) {
     closeConnectionImmediately();
     return;
   }
@@ -277,12 +297,6 @@ void ConnectionImpl::closeInternal(ConnectionCloseType type) {
 }
 
 void ConnectionImpl::startResetDrain() {
-  if (delayed_close_timeout_.count() <= 0 || !transport_socket_->canFlushClose() ||
-      socket_->addressType() != Address::Type::Ip) {
-    close(ConnectionCloseType::AbortReset);
-    return;
-  }
-
   const auto pending = ioHandle().tcpSendQueueSize();
   if (!pending || (*pending == 0 && write_buffer_->length() == 0)) {
     close(ConnectionCloseType::AbortReset);
@@ -290,21 +304,30 @@ void ConnectionImpl::startResetDrain() {
   }
 
   delayed_close_state_ = DelayedCloseState::ResetAfterFlush;
-  initializeDelayedCloseTimer();
-  if (buffer_high_watermark_timer_ != nullptr) {
-    buffer_high_watermark_timer_->disableTimer();
-  }
-  read_buffer_->drain(read_buffer_->length());
-  updateReadBufferStats(0, 0);
+  reset_close_pending_ = false;
+  prepareResetDrain();
   updateResetDrainFileEvents();
   if (write_buffer_->length() == 0) {
     checkResetDrain();
   }
 }
 
+void ConnectionImpl::prepareResetDrain() {
+  if (delayed_close_timer_) {
+    return;
+  }
+  initializeDelayedCloseTimer();
+  if (buffer_high_watermark_timer_ != nullptr) {
+    buffer_high_watermark_timer_->disableTimer();
+  }
+  read_buffer_->drain(read_buffer_->length());
+  updateReadBufferStats(0, 0);
+}
+
 void ConnectionImpl::updateResetDrainFileEvents() {
-  ioHandle().enableFileEvents((read_end_stream_ ? 0 : Event::FileReadyType::Read) |
-                              (write_buffer_->length() == 0 ? 0 : Event::FileReadyType::Write));
+  ioHandle().enableFileEvents(
+      (read_end_stream_ ? 0 : Event::FileReadyType::Read) |
+      (reset_close_pending_ || write_buffer_->length() != 0 ? Event::FileReadyType::Write : 0));
 }
 
 void ConnectionImpl::checkResetDrain() {
@@ -322,21 +345,20 @@ void ConnectionImpl::checkResetDrain() {
 }
 
 void ConnectionImpl::discardResetDrainInput() {
-  // Bound the work per event and reactivate reads for edge-triggered sockets.
-  char bytes[4096];
-  const auto result = ioHandle().recv(bytes, sizeof(bytes), 0);
-  if (!result.ok()) {
-    const auto error = result.err_->getErrorCode();
-    if (error == Api::IoError::IoErrorCode::Interrupt) {
-      ioHandle().activateFileEvents(Event::FileReadyType::Read);
-    } else if (error != Api::IoError::IoErrorCode::Again) {
-      closeConnectionImmediately();
-    }
-  } else if (result.return_value_ == 0) {
+  const IoResult result = transport_socket_->doRead(*read_buffer_);
+  read_buffer_->drain(read_buffer_->length());
+  updateReadBufferStats(result.bytes_processed_, 0);
+
+  if (result.err_code_ == Api::IoError::IoErrorCode::ConnectionReset) {
+    setDetectedCloseType(StreamInfo::DetectedCloseType::RemoteReset);
+    closeSocket(ConnectionEvent::RemoteClose);
+  } else if (result.err_code_ == Api::IoError::IoErrorCode::Interrupt) {
+    ioHandle().activateFileEvents(Event::FileReadyType::Read);
+  } else if (result.action_ == PostIoAction::Close) {
+    closeConnectionImmediately();
+  } else if (result.end_stream_read_) {
     read_end_stream_ = true;
     updateResetDrainFileEvents();
-  } else {
-    ioHandle().activateFileEvents(Event::FileReadyType::Read);
   }
 }
 
@@ -350,7 +372,7 @@ void ConnectionImpl::onBufferHighWatermarkTimeout() {
 }
 
 void ConnectionImpl::scheduleBufferHighWatermarkTimeout() {
-  if (buffer_high_watermark_timeout_.count() == 0) {
+  if (buffer_high_watermark_timeout_.count() == 0 || resetDrainRequested()) {
     return;
   }
 
@@ -387,7 +409,7 @@ Connection::State ConnectionImpl::state() const {
 }
 
 void ConnectionImpl::closeConnectionImmediately() {
-  if (drainingForReset()) {
+  if (resetDrainRequested()) {
     setDetectedCloseType(StreamInfo::DetectedCloseType::LocalReset);
   }
   closeSocket(ConnectionEvent::LocalClose);
@@ -402,7 +424,7 @@ void ConnectionImpl::setTransportSocketIsReadable() {
   // wakeups. When read disabled, the connection will not read from the transport, and limit
   // dispatch to the current contents of the read buffer if its high-watermark is triggered and
   // dispatch_buffered_data_ is set.
-  if (read_disable_count_ == 0) {
+  if (read_disable_count_ == 0 || resetDrainRequested()) {
     ioHandle().activateFileEvents(Event::FileReadyType::Read);
   }
 }
@@ -575,6 +597,10 @@ void ConnectionImpl::enableHalfClose(bool enabled) {
 Connection::ReadDisableStatus ConnectionImpl::readDisable(bool disable) {
   // Calls to readEnabled on a closed socket are considered to be an error.
   ASSERT(state() == State::Open);
+
+  if (reset_close_pending_) {
+    return ReadDisableStatus::NoTransition;
+  }
 
   ENVOY_CONN_LOG(trace, "readDisable: disable={} disable_count={} state={} buffer_length={}", *this,
                  disable, read_disable_count_, static_cast<int>(state()), read_buffer_->length());
@@ -852,7 +878,7 @@ void ConnectionImpl::onFileEvent(uint32_t events) {
   // It's possible for a write event callback to close the socket (which will cause fd_ to be -1).
   // In this case ignore read event processing.
   if (socket_->isOpen() && (events & Event::FileReadyType::Read)) {
-    if (drainingForReset()) {
+    if (resetDrainRequested()) {
       discardResetDrainInput();
     } else {
       onReadReady();
@@ -1004,7 +1030,7 @@ void ConnectionImpl::onWriteReady() {
   };
 
   IoResult result =
-      transport_socket_->doWrite(*write_buffer_, write_end_stream_ && !drainingForReset());
+      transport_socket_->doWrite(*write_buffer_, write_end_stream_ && !resetDrainRequested());
   ASSERT(!result.end_stream_read_); // The interface guarantees that only read operations set this.
   uint64_t new_buffer_size = write_buffer_->length();
   updateWriteBufferStats(result.bytes_processed_, new_buffer_size);
@@ -1033,7 +1059,8 @@ void ConnectionImpl::onWriteReady() {
       updateResetDrainFileEvents();
       checkResetDrain();
     }
-  } else if ((inDelayedClose() && new_buffer_size == 0) || bothSidesHalfClosed()) {
+  } else if ((inDelayedClose() && new_buffer_size == 0) ||
+             (!reset_close_pending_ && bothSidesHalfClosed())) {
     ENVOY_CONN_LOG(debug, "write flush complete", *this);
     if (delayed_close_state_ == DelayedCloseState::CloseAfterFlushAndWait) {
       ASSERT(delayed_close_timer_ != nullptr && delayed_close_timer_->enabled());
@@ -1057,7 +1084,7 @@ void ConnectionImpl::onWriteReady() {
   } else {
     ASSERT(result.action_ == PostIoAction::KeepOpen);
     ASSERT(!delayed_close_timer_ || delayed_close_timer_->enabled());
-    if (delayed_close_timer_ != nullptr && result.bytes_processed_ > 0) {
+    if (delayed_close_timer_ != nullptr && !reset_close_pending_ && result.bytes_processed_ > 0) {
       delayed_close_timer_->enableTimer(delayed_close_timeout_);
     }
     if (result.bytes_processed_ > 0) {

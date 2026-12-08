@@ -111,6 +111,7 @@ envoy_extension_cc_test(
         "//test/test_common:environment_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
+        "@envoy_api//envoy/extensions/filters/network/tcp_proxy/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/network_ext_proc/v3:pkg_cc_proto",
     ],
 )
