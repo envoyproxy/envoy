@@ -1737,7 +1737,7 @@ protected:
     // the initiator listener INBOUND so an inbound-only drain reaches it alone.
     bool drain_aware_initiator = false;
     // When nonzero, the responder's pool closes a tunnel idle for this long.
-    uint32_t pool_idle_timeout_ms = 0;
+    uint32_t pool_idle_timeout_seconds = 0;
     // Re-checks the initiator's tunnel count every 100ms instead of every 10s.
     bool fast_initiator_maintenance = false;
     // When nonzero, caps the responder's connections in the cluster's default priority.
@@ -1767,9 +1767,9 @@ protected:
       auto& protocol_options = *cluster.mutable_typed_extension_protocol_options();
       envoy::extensions::upstreams::http::v3::HttpProtocolOptions http_options;
       http_options.mutable_explicit_http_config()->mutable_http_protocol_options();
-      if (config.pool_idle_timeout_ms > 0) {
-        http_options.mutable_common_http_protocol_options()->mutable_idle_timeout()->set_nanos(
-            config.pool_idle_timeout_ms * 1000000);
+      if (config.pool_idle_timeout_seconds > 0) {
+        http_options.mutable_common_http_protocol_options()->mutable_idle_timeout()->set_seconds(
+            config.pool_idle_timeout_seconds);
       }
       std::ignore =
           protocol_options["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"].PackFrom(
@@ -2162,7 +2162,7 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainAwareInitiatorReplaces
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolIdleTimeoutReplacesTunnel) {
   DISABLE_IF_ADMIN_DISABLED;
   Http1TunnelConfig config;
-  config.pool_idle_timeout_ms = 1000;
+  config.pool_idle_timeout_seconds = 1;
   config.fast_initiator_maintenance = true;
   initializeHttp1Tunnels(config);
 
