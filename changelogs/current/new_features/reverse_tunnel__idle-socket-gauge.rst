@@ -1,6 +1,6 @@
-Added a per-worker idle socket gauge to the reverse tunnel acceptor's detailed stats,
-``<stat_prefix>.<worker>.idle.cluster.<cluster>``: the cluster's sockets a request on that worker can
-still take. A request can only use an idle socket of its own worker, so this shows which worker runs out
-of a cluster's sockets while others still hold some, which the per-worker connection gauges cannot.
-With tenant isolation, the gauge sums every tenant's idle sockets for the cluster, while a request can
-only take its own tenant's.
+The upstream reverse tunnel socket interface
+(``envoy.bootstrap.reverse_tunnel.upstream_socket_interface``) now keeps a per-worker gauge of each
+cluster's idle tunnels, ``<stat_prefix>.<worker>.idle.cluster.<cluster>``, when
+``enable_detailed_stats`` is set. A request can only take an idle tunnel of its own worker, so the
+gauge shows which worker runs out of a cluster's tunnels while others still hold some. See
+:ref:`idle socket statistics <config_reverse_tunnel_idle_socket_stats>`.

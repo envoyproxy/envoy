@@ -593,7 +593,9 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
       .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
   setupThreadLocalSlot();
   auto* socket_manager = extension_->getLocalRegistry()->socketManager();
-  const auto add_socket = [socket_manager](int fd, const std::string& cluster) {
+  const auto add_socket = [socket_manager](int fd, const std::string& cluster,
+                                           const std::string& node = "n1",
+                                           const std::string& tenant = "") {
     auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
     auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
     EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
@@ -603,29 +605,29 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
         Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
     socket->connection_info_provider_->setRemoteAddress(
         Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
-    socket_manager->addConnectionSocket("n1", cluster, std::move(socket), std::chrono::seconds(30),
-                                        false /* rebalanced */);
+    socket_manager->addConnectionSocket(node, cluster, std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */, tenant);
   };
-  const auto idle = [this](const std::string& cluster) {
-    return TestUtility::findGauge(stats_store_,
-                                  "test_scope.reverse_connections.worker_0.idle.cluster." + cluster)
-        ->value();
+  const auto idle_gauge = [this](const std::string& cluster) {
+    return TestUtility::findGauge(
+        stats_store_, "test_scope.reverse_connections.worker_0.idle.cluster." + cluster);
   };
+  const auto idle = [&](const std::string& cluster) { return idle_gauge(cluster)->value(); };
 
-  // Node n1 registers its first socket under c1, then one under c2.
+  // Node n1 registers its first socket under c1, then one under c2. Requests for c1 reach all of
+  // n1's sockets and requests for c2 reach none, so every socket counts under c1.
   add_socket(201, "c1");
   add_socket(202, "c2");
   add_socket(203, "c1");
   add_socket(204, "c1");
-  EXPECT_EQ(idle("c1"), 3);
-  EXPECT_EQ(idle("c2"), 1);
+  EXPECT_EQ(idle("c1"), 4);
+  EXPECT_EQ(idle_gauge("c2"), nullptr);
 
-  // A request takes the oldest idle socket, 201, then 202: each take lowers its own cluster.
+  // A request takes the oldest idle socket, 201, then 202.
+  ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
+  EXPECT_EQ(idle("c1"), 3);
   ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
   EXPECT_EQ(idle("c1"), 2);
-  ASSERT_NE(socket_manager->getConnectionSocket("n1"), nullptr);
-  EXPECT_EQ(idle("c1"), 2);
-  EXPECT_EQ(idle("c2"), 0);
 
   // An idle socket dies.
   socket_manager->markSocketDead(203);
@@ -634,6 +636,51 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
   // The taken socket closing leaves the idle count alone.
   socket_manager->markSocketDead(201);
   EXPECT_EQ(idle("c1"), 1);
+
+  // The last idle socket dying leaves the gauge at 0.
+  socket_manager->markSocketDead(204);
+  EXPECT_EQ(idle("c1"), 0);
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSumsTenantsOfACluster) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  socket_manager->setTenantIsolationEnabled(true);
+  const auto add_socket = [socket_manager](int fd, const std::string& tenant) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket("n1", "c1", std::move(socket), std::chrono::seconds(30),
+                                        false /* rebalanced */, tenant);
+  };
+  const auto idle = [this]() {
+    return TestUtility::findGauge(stats_store_,
+                                  "test_scope.reverse_connections.worker_0.idle.cluster.c1")
+        ->value();
+  };
+
+  // The same node and cluster under two tenants: one gauge for the cluster counts both.
+  add_socket(301, "t1");
+  add_socket(302, "t2");
+  EXPECT_EQ(idle(), 2);
+
+  // A request takes only its own tenant's socket.
+  const std::string t1_node = ReverseConnectionUtility::buildTenantScopedIdentifier("t1", "n1");
+  ASSERT_NE(socket_manager->getConnectionSocket(t1_node), nullptr);
+  EXPECT_EQ(idle(), 1);
+  EXPECT_EQ(socket_manager->getConnectionSocket(t1_node), nullptr);
+  EXPECT_EQ(idle(), 1);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeNeedsDetailedStats) {

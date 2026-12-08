@@ -206,8 +206,9 @@ public:
   /**
    * Update this worker's count of the cluster's idle sockets, the ones a request on this worker can
    * still take: <stat_prefix>.<worker>.idle.cluster.<cluster>. Only with detailed stats.
-   * @param cluster_id the cluster identifier of the socket.
+   * @param cluster_id the cluster of the socket's node on this worker.
    * @param increment whether a socket joined (true) or left (false) the worker's idle pool.
+   * @param tenant_isolation_enabled whether cluster_id carries a tenant prefix to strip.
    */
   void updateIdleSocketStats(const std::string& cluster_id, bool increment,
                              bool tenant_isolation_enabled = false);
