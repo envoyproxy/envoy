@@ -62,6 +62,9 @@ struct TlsContext {
   // for "not an ECDSA context".
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
   bool is_must_staple_{};
+  // The ssl.certificate.<cert_name>.selected counter of a server certificate, incremented each time
+  // the certificate is selected for a connection. Null for client certificates.
+  Stats::Counter* selected_counter_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
   // The parsed certificate chain and private key, held for this context's lifetime so that cached
   // entries stay reusable by sibling contexts and the next xDS generation.
@@ -157,6 +160,10 @@ protected:
 
   // A SSL_CTX_set_custom_verify callback for asynchronous cert validation.
   static enum ssl_verify_result_t customVerifyCallback(SSL* ssl, uint8_t* out_alert);
+
+  // A SSL_CTX_set_info_callback callback that saves the signature algorithm of the local
+  // handshake signature for logHandshake(), as BoringSSL discards it once the handshake is done.
+  static void infoCallback(const SSL* ssl, int type, int value);
 
   bool parseAndSetAlpn(const std::vector<std::string>& alpn, SSL& ssl, absl::Status& parse_status);
   std::vector<uint8_t> parseAlpnProtocols(const std::string& alpn_protocols,

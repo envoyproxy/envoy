@@ -23,13 +23,13 @@ read, and they only see a payload that passed.
 Configuration
 -------------
 
-.. literalinclude:: _include/model-routing.yaml
-    :language: yaml
-    :lines: 36-46
-    :lineno-start: 36
-    :emphasize-lines: 6-8
-    :linenos:
-    :caption: :download:`model-routing.yaml <_include/model-routing.yaml>`
+.. yamlinclude:: _include/model-routing.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
+       typed_config.filters[name=envoy.http.ai_filters.schema_validation]
 
 The payload is validated against the API the request declares: the
 ``envoy.ai.llm_protocol.request`` filter state object, else the route's
