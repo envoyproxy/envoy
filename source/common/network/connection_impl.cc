@@ -911,6 +911,18 @@ void ConnectionImpl::onWriteReady() {
   // original timeout value unless the socket is going to be closed as a result of the doWrite().
 
   if (result.action_ == PostIoAction::Close) {
+    if (state() == State::Open &&
+        !(enable_close_through_filter_manager_ && filter_manager_.pendingClose()) &&
+        result.err_code_ == Api::IoError::IoErrorCode::InvalidArgument &&
+        ioHandle().wasPeerFullyClosed()) {
+      // The write returns EINVAL for both a normal peer close and a reset. Peek at the local
+      // receive queue: one byte of data or zero bytes at EOF leaves the read callback to finish
+      // the close without consuming its input here. A reset makes the peek fail.
+      char byte;
+      if (ioHandle().recv(&byte, sizeof(byte), MSG_PEEK).ok()) {
+        return;
+      }
+    }
     // It is possible (though unlikely) for the connection to have already been closed during the
     // write callback. This can happen if we manage to complete the SSL handshake in the write
     // callback, raise a connected event, and close the connection.
