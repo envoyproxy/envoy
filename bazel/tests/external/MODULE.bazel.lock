@@ -10881,8 +10881,8 @@
             "https://files.pythonhosted.org/packages/c2/2f/81d580a0fb83baeb066698975cb14a618bdbed7720678566f1b046a95fe8/pyflakes-3.4.0-py2.py3-none-any.whl": "sha256:f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f"
           },
           "pygithub": {
-            "https://files.pythonhosted.org/packages/91/71/f314841697a1d52af3e1ea7c5e1c3f09685b64ae4c58ff16b605a866255d/pygithub-2.10.0-py3-none-any.whl": "sha256:192ada2a76e4afc7d6b37e500c9bfeba1731e6506697445a5ba1c4af8bf0b924",
-            "https://files.pythonhosted.org/packages/e1/9b/195603d5371861005a3467c5e4afd02fd0698795a2aa36dc41498b9d879d/pygithub-2.10.0.tar.gz": "sha256:90ff24ef1cd1bd57124c2a3869cafee9d7b066909129ecdaba2c2d1903bc118d"
+            "https://files.pythonhosted.org/packages/0c/05/8a1fdca6d82153ef578f615248d31fb0d723af9a1a35c0ec9c5a93e26a8d/pygithub-2.11.0.tar.gz": "sha256:84b8c0d7adcf3097d314f6bd1859621c24f1950199574840705fdb957ad9ca10",
+            "https://files.pythonhosted.org/packages/ee/ce/6b9b9ccd7ddb0a8c541118296a8a433ac7a400ddbfaebbf6cbc89704e301/pygithub-2.11.0-py3-none-any.whl": "sha256:0e6889aacd0eafc1dae4bf704bd6fa00710ff3070bf554ba69b6c4ff2c964a89"
           },
           "pygments": {
             "https://files.pythonhosted.org/packages/49/2e/ced460408999b33da6b31b0021b0f37d329e202d4169aeb164493778f25b/pygments-2.21.0.tar.gz": "sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c",
