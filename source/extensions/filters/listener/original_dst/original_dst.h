@@ -30,7 +30,7 @@ using FilterNames = ConstSingleton<FilterNameValues>;
  */
 #define ALL_ORIGINAL_DST_STATS(COUNTER)                                                            \
   COUNTER(lookup_success)                                                                          \
-  COUNTER(transparent)                                                                             \
+  COUNTER(lookup_transparent_fallback)                                                             \
   COUNTER(lookup_not_found)                                                                        \
   COUNTER(lookup_not_supported)                                                                    \
   COUNTER(lookup_error)

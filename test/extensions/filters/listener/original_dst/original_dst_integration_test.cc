@@ -104,7 +104,7 @@ TEST_P(OriginalDstIntegrationTest, OriginalDstHttpManyConnections) {
   EXPECT_EQ(kMaxConnections, listener_counter("lookup_success") +
                                  listener_counter("lookup_not_found") +
                                  listener_counter("lookup_not_supported"));
-  EXPECT_EQ(0, listener_counter("transparent"));
+  EXPECT_EQ(0, listener_counter("lookup_transparent_fallback"));
   EXPECT_EQ(0, listener_counter("lookup_error"));
 }
 

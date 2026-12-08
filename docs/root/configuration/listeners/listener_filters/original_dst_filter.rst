@@ -73,9 +73,9 @@ Statistics
 
 This filter has a statistics tree rooted at *listener.<address>.original_dst.* (or
 *listener.<stat_prefix>.original_dst.* if the listener's
-:ref:`stat_prefix <envoy_v3_api_field_config.listener.v3.Listener.stat_prefix>` is non-empty), with
-one counter per outcome of the original destination lookup it makes for each connection to an IP
-address it runs on:
+:ref:`stat_prefix <envoy_v3_api_field_config.listener.v3.Listener.stat_prefix>` is non-empty). Each
+connection to an IP address counts in exactly one of the following counters, by how the filter's
+original destination lookup ended. A connection to an internal listener counts in none of them.
 
 .. list-table::
   :header-rows: 1
@@ -91,11 +91,13 @@ address it runs on:
       A connection that connection tracking tracks but that was not redirected gets its own local
       address.
 
-  * - transparent
+  * - lookup_transparent_fallback
     - Counter
-    - Total connections on a :ref:`transparent <envoy_v3_api_field_config.listener.v3.Listener.transparent>`
-      listener whose ``SO_ORIGINAL_DST`` lookup failed, so the filter used the local address of the
-      socket instead. These connections are not split by the error of the lookup.
+    - Total connections whose ``SO_ORIGINAL_DST`` lookup failed on a socket with ``IP_TRANSPARENT``
+      or ``IPV6_TRANSPARENT`` set, such as one a
+      :ref:`transparent <envoy_v3_api_field_config.listener.v3.Listener.transparent>` listener
+      accepts, so the filter used the local address of the socket instead. These connections are
+      not split by the error of the lookup.
 
   * - lookup_not_found
     - Counter
@@ -112,6 +114,7 @@ address it runs on:
 
   * - lookup_error
     - Counter
-    - Total connections whose lookup failed for another reason, or returned an address the filter
+    - Total connections whose lookup failed for another reason, such as with ``EOPNOTSUPP`` for a
+      Multipath TCP connection that has not fallen back to TCP, or returned an address the filter
       could not read. The connection keeps the local address it was accepted on. The filter logs
       each such lookup at debug level, with its errno when it has one.

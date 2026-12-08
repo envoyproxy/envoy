@@ -143,11 +143,12 @@ public:
 
   // Checks that only the named counter counted one lookup.
   void expectOnlyCounted(absl::string_view name) {
-    for (absl::string_view counter : {"lookup_success", "transparent", "lookup_not_found",
-                                      "lookup_not_supported", "lookup_error"}) {
-      EXPECT_EQ(counter == name ? 1 : 0,
-                TestUtility::findCounter(store_, absl::StrCat("original_dst.", counter))->value())
-          << counter;
+    for (absl::string_view counter : {"lookup_success", "lookup_transparent_fallback",
+                                      "lookup_not_found", "lookup_not_supported", "lookup_error"}) {
+      const Stats::CounterSharedPtr stat =
+          TestUtility::findCounter(store_, absl::StrCat("original_dst.", counter));
+      ASSERT_NE(nullptr, stat) << counter;
+      EXPECT_EQ(counter == name ? 1 : 0, stat->value()) << counter;
     }
   }
 
@@ -162,9 +163,9 @@ TEST_F(OriginalDstStatsTest, LookupSuccess) {
   EXPECT_EQ("10.20.30.40:456", socket_.connectionInfoProvider().localAddress()->asString());
 }
 
-TEST_F(OriginalDstStatsTest, Transparent) {
+TEST_F(OriginalDstStatsTest, LookupTransparentFallback) {
   accept({original_dst_, ENOENT, true});
-  expectOnlyCounted("transparent");
+  expectOnlyCounted("lookup_transparent_fallback");
   EXPECT_TRUE(socket_.connectionInfoProvider().localAddressRestored());
 }
 
@@ -194,6 +195,7 @@ TEST_F(OriginalDstStatsTest, LookupErrorWithoutErrno) {
   EXPECT_LOG_CONTAINS("debug", "original_dst: lookup returned an address that could not be read",
                       accept({nullptr, 0, false}));
   expectOnlyCounted("lookup_error");
+  EXPECT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
 }
 
 TEST_F(OriginalDstStatsTest, InternalAddressCountsNoLookup) {

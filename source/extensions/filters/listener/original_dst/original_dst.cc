@@ -45,7 +45,7 @@ void OriginalDstFilter::recordLookup(const Network::Utility::OriginalDstLookup& 
       stats.lookup_error_.inc();
     }
   } else if (lookup.transparent) {
-    stats.transparent_.inc();
+    stats.lookup_transparent_fallback_.inc();
   } else {
     stats.lookup_success_.inc();
   }
