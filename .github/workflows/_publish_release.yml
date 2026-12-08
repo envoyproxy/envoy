@@ -83,10 +83,12 @@ jobs:
   container:
     secrets:
       dockerhub-write-token: ${{ secrets.dockerhub-write-token }}
+    # What its job which pushes may have, and only if it is trusted: the one which is not is a
+    # dry run, which reads.
     permissions:
       actions: read
       contents: read
-      packages: read
+      packages: write
     if: fromJSON(inputs.request).run.release
     name: Publish container images
     uses: ./.github/workflows/_publish_release_container.yml

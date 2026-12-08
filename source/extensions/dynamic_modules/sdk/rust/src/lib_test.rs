@@ -18051,3 +18051,104 @@ fn test_lb_config_timer_and_schedule_forward_to_the_abi() {
   LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(recorded.get()));
   assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
 }
+
+// The mock reads only the upstream source, key "connection.state", and fields "ip" (the string
+// behind the logger pointer) and "port" (8443).
+fn mock_filter_state_field(
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+) -> Option<String> {
+  if source != abi::envoy_dynamic_module_type_filter_state_source::Upstream
+    || module_buffer_to_string(key) != "connection.state"
+  {
+    return None;
+  }
+  Some(module_buffer_to_string(field))
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+  logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  assert!(!logger.is_null());
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+  }
+  if mock_filter_state_field(source, key, field).as_deref() != Some("ip") {
+    return false;
+  }
+  let value = unsafe { &*(logger as *const String) };
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: value.as_ptr() as *const _,
+      length: value.len(),
+    };
+  }
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+  logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut i64,
+) -> bool {
+  assert!(!logger.is_null());
+  if mock_filter_state_field(source, key, field).as_deref() != Some("port") {
+    return false;
+  }
+  unsafe {
+    *result = 8443;
+  }
+  true
+}
+
+#[test]
+fn test_access_logger_filter_state_fields() {
+  use abi::envoy_dynamic_module_type_filter_state_source::{Stream, Upstream};
+  let key = "connection.state";
+  for ip in ["192.0.2.7", "2001:db8::7", ""] {
+    let mut value = ip.to_owned();
+    let ctx = access_log::LogContext::new(
+      &mut value as *mut String as *mut std::ffi::c_void,
+      access_log::AccessLogType::DownstreamEnd,
+    );
+    let result = ctx
+      .get_filter_state_field_string(Upstream, key, "ip")
+      .unwrap();
+    assert_eq!(ip.as_bytes(), result.as_slice());
+    assert_eq!(value.as_ptr(), result.as_slice().as_ptr());
+    assert_eq!(
+      Some(8443),
+      ctx.get_filter_state_field_int(Upstream, key, "port")
+    );
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "port")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_int(Upstream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "missing")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, "missing", "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Stream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_int(Stream, key, "port")
+      .is_none());
+  }
+}

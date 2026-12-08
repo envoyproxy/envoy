@@ -249,12 +249,10 @@ The action can be optionally configured with
 
 Example configuration:
 
-.. literalinclude:: _include/shrink_heap_overload.yaml
-    :language: yaml
-    :lines: 45-53
-    :emphasize-lines: 2-5
-    :linenos:
-    :caption: :download:`shrink_heap_overload.yaml <_include/shrink_heap_overload.yaml>`
+.. yamlinclude:: _include/shrink_heap_overload.yaml
+    :path:
+       overload_manager.actions[name=envoy.overload_actions.shrink_heap]
+    :emphasize: typed_config
 
 If no ``typed_config`` is provided, the action will use default values.
 
@@ -607,12 +605,9 @@ workload. This supports monitoring both HOST CPU Utilization and K8s Container C
 By default it's using ``mode: HOST``, to trigger overload actions on Container CPU usage,
 use ``mode: CONTAINER`` to set the calculation strategy to evaluate Container CPU stats.
 
-.. literalinclude:: _include/cpu_utilization_monitor_overload.yaml
-    :language: yaml
-    :lines: 43-55
-    :emphasize-lines: 3-13
-    :linenos:
-    :caption: :download:`cpu_utilization_monitor_overload.yaml <_include/cpu_utilization_monitor_overload.yaml>`
+.. yamlinclude:: _include/cpu_utilization_monitor_overload.yaml
+    :path: overload_manager
+    :emphasize: resource_monitors
 
 Loadshedding in K8s environment
 -------------------------------
@@ -628,12 +623,9 @@ that saturate the container's allocated CPU resources. When combined with the ``
 resource monitor, this overload action can effectively reduce Container CPU pressure by rejecting new requests at a minimal
 computational cost.
 
-.. literalinclude:: _include/container_cpu_utilization_monitor_overload.yaml
-    :language: yaml
-    :lines: 1-14
-    :emphasize-lines: 3-14
-    :linenos:
-    :caption: :download:`container_cpu_utilization_monitor_overload.yaml <_include/container_cpu_utilization_monitor_overload.yaml>`
+.. yamlinclude:: _include/container_cpu_utilization_monitor_overload.yaml
+    :path: overload_manager
+    :emphasize: resource_monitors
 
 
 Statistics
