@@ -1517,6 +1517,72 @@ TEST_P(SdsCdsIntegrationTest, BasicSuccess) {
   test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
 }
 
+// A transport socket match factory reused across a CDS update still receives SDS rotations.
+TEST_P(SdsCdsIntegrationTest, ReusedMatchFactoryReceivesSecretRotation) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true");
+  // Only the matches use SDS, so each live match factory counts one update per rotation.
+  envoy::config::core::v3::TransportSocket tls_socket;
+  auto add_match = [this, &tls_socket](const std::string& name) {
+    auto* match = dynamic_cluster_.add_transport_socket_matches();
+    match->set_name(name);
+    (*match->mutable_match()->mutable_fields())["pod"].set_string_value(name);
+    match->mutable_transport_socket()->CopyFrom(tls_socket);
+  };
+  on_server_init_function_ = [this, &add_match, &tls_socket]() {
+    {
+      AssertionResult result = cdsUpstream()->waitForHttpConnection(*dispatcher_, xds_connection_);
+      RELEASE_ASSERT(result, result.message());
+      result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+      RELEASE_ASSERT(result, result.message());
+      xds_stream_->startGrpcStream();
+      tls_socket = dynamic_cluster_.transport_socket();
+      dynamic_cluster_.clear_transport_socket();
+      add_match("a");
+      sendCdsResponse();
+    }
+    {
+      AssertionResult result = sdsUpstream()->waitForHttpConnection(*dispatcher_, sds_connection_);
+      RELEASE_ASSERT(result, result.message());
+      result = sds_connection_->waitForNewStream(*dispatcher_, sds_stream_);
+      RELEASE_ASSERT(result, result.message());
+      sds_stream_->startGrpcStream();
+      sendSdsResponse2(getClientSecret(), *sds_stream_);
+    }
+  };
+  initialize();
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(4));
+
+  // Add match "b": "b" is built and "a" is reused.
+  add_match("b");
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      Config::TestTypeUrl::get().Cluster, {dynamic_cluster_}, {dynamic_cluster_}, {}, "56");
+  test_server_->waitForCounter("cluster.dynamic.transport_socket_match_reused", Eq(1));
+  // "a" and "b" each count their initial secret.
+  test_server_->waitForCounter(
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(2));
+
+  // A rotation reaches both live match factories, including the reused one.
+  envoy::extensions::transport_sockets::tls::v3::Secret rotated = getClientSecret();
+  rotated.mutable_tls_certificate()->mutable_certificate_chain()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2cert.pem"));
+  rotated.mutable_tls_certificate()->mutable_private_key()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2key.pem"));
+  envoy::service::discovery::v3::DiscoveryResponse discovery_response;
+  discovery_response.set_version_info("2");
+  discovery_response.set_type_url(Config::TestTypeUrl::get().Secret);
+  std::ignore = discovery_response.add_resources()->PackFrom(rotated);
+  sds_stream_->sendGrpcMessage(discovery_response);
+
+  test_server_->waitForCounter("sds.client_cert.update_success", Ge(2));
+  test_server_->waitForCounter(
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(4));
+  // A rebuilt "a" would have counted its initial secret a second time.
+  EXPECT_EQ(4, test_server_
+                   ->counter("cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds")
+                   ->value());
+}
+
 // Test SDS cluster with dynamic cluster i.e. declared via CDS.
 class SdsDynamicClusterIntegrationTest : public SdsDynamicIntegrationBaseTest {
 public:

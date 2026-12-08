@@ -120,7 +120,7 @@ message HttpHandshakeConfig {
 // Configuration for the reverse tunnel network filter.
 // This filter handles reverse tunnel connection acceptance and rejection by processing
 // HTTP requests where required identification values are provided via HTTP headers.
-// [#next-free-field: 13]
+// [#next-free-field: 14]
 message ReverseTunnel {
   // Ping interval for health checks on established reverse tunnel connections.
   // If not specified, defaults to ``2 seconds``.
@@ -216,4 +216,15 @@ message ReverseTunnel {
   // limits, and ``handshake_timeout`` still apply.
   // [#extension-category: envoy.reverse_tunnel.responder_handshake]
   config.core.v3.TypedExtensionConfig custom_handshake = 12;
+
+  // When true, tunnels this filter accepts create no per-node, per-cluster or per-tenant gauges,
+  // the per-worker node and cluster gauges included, even when ``enable_detailed_stats`` is set on
+  // the ``UpstreamReverseConnectionSocketInterface`` bootstrap extension. The per-worker
+  // ``total_nodes`` and ``total_clusters`` gauges still count them. The reachable-node entries on
+  // admin ``/clusters`` then leave out a node whose tunnels all arrive through this filter, and a
+  // node that also connects through a filter without this option reports only those tunnels.
+  // Useful when high-churn ephemeral nodes share an acceptor with long-lived clusters that require
+  // detailed per-cluster stats.
+  // Defaults to ``false``.
+  bool skip_detailed_stats = 13;
 }

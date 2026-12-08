@@ -1862,6 +1862,16 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state, fa
           envoy_dynamic_module_type_access_logger_envoy_ptr,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, false,
+          envoy_dynamic_module_type_access_logger_envoy_ptr,
+          envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_envoy_buffer*)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_filter_state_field_int, false,
+          envoy_dynamic_module_type_access_logger_envoy_ptr,
+          envoy_dynamic_module_type_filter_state_source, envoy_dynamic_module_type_module_buffer,
+          envoy_dynamic_module_type_module_buffer, int64_t*)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_access_logger_get_header_value, false,
           envoy_dynamic_module_type_access_logger_envoy_ptr,
           envoy_dynamic_module_type_http_header_type, envoy_dynamic_module_type_module_buffer,
@@ -3945,6 +3955,16 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_resource_monitor_config_scheduler_r
 
 WEAK_STUB_VOID(envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete,
                envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr)
+
+// ---------------------- Socket Interface callbacks ------------------------
+// These are weak symbols that provide default stub implementations. The actual implementations
+// are provided in the socket interface abi_impl.cc when the socket interface extension is used.
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_socket_interface_io_ready,
+               envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr, uint32_t)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_socket_interface_io_ready_delete,
+               envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr)
 
 #undef WEAK_STUB
 #undef WEAK_STUB_VOID

@@ -187,6 +187,41 @@ require_client_certificate: true
   EXPECT_EQ(id, session_context_id("ca_cert.pem"));
 }
 
+// Only server contexts count the selections of their certificates. Upstream client certificates are
+// not part of the listener certificate statistics.
+TEST_F(SslContextImplTest, CertificateSelectedCounterOnlyForServers) {
+  const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+)EOF";
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), server_tls_context);
+  auto server_config =
+      *ServerContextConfigImpl::create(server_tls_context, factory_context_, {}, false);
+  const std::string stat = absl::StrCat(
+      "ssl.certificate.", server_config->tlsCertificates()[0].get().certificateName(), ".selected");
+
+  Stats::TestUtil::TestStore store;
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), client_tls_context);
+  auto client_config = *ClientContextConfigImpl::create(client_tls_context, factory_context_);
+  Envoy::Ssl::ClientContextSharedPtr client_context =
+      *manager_.createSslClientContext(*store.rootScope(), *client_config);
+  auto client_cleanup = cleanUpHelper(client_context);
+  EXPECT_FALSE(store.findCounterByString(stat).has_value());
+
+  Envoy::Ssl::ServerContextSharedPtr server_context =
+      *manager_.createSslServerContext(*store.rootScope(), *server_config, nullptr);
+  auto server_cleanup = cleanUpHelper(server_context);
+  auto counter = store.findCounterByString(stat);
+  ASSERT_TRUE(counter.has_value());
+  EXPECT_EQ(0, counter->value());
+}
+
 #ifndef ENVOY_SSL_OPENSSL
 // Uses BoringSSL-only ClientHello building and parsing APIs.
 namespace {
@@ -1970,6 +2005,50 @@ class ServerContextConfigImplTest : public SslCertsTest {
 public:
   NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context_;
 };
+
+// P-384 is in the default ECDH curves unless envoy.reloadable_features.p384_default_ecdh_curves
+// is disabled, with and without the post-quantum default.
+TEST_F(ServerContextConfigImplTest, DefaultCurvesIncludeP384) {
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  const std::string tls_certificate_yaml = R"EOF(
+  certificate_chain:
+    filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_cert.pem"
+  private_key:
+    filename: "{{ test_rundir }}/test/common/tls/test_data/selfsigned_key.pem"
+  )EOF";
+  TestUtility::loadFromYaml(TestEnvironment::substitute(tls_certificate_yaml),
+                            *tls_context.mutable_common_tls_context()->add_tls_certificates());
+  {
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    EXPECT_EQ(server_context_config->ecdhCurves(),
+              FIPS_mode() ? "X25519MLKEM768:P-256:P-384" : "X25519MLKEM768:X25519:P-256:P-384");
+  }
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    EXPECT_EQ(server_context_config->ecdhCurves(),
+              FIPS_mode() ? "X25519MLKEM768:P-256" : "X25519MLKEM768:X25519:P-256");
+  }
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.pqc_default_ecdh_curves", "false"}});
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    EXPECT_EQ(server_context_config->ecdhCurves(),
+              FIPS_mode() ? "P-256:P-384" : "X25519:P-256:P-384");
+  }
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues({{"envoy.reloadable_features.pqc_default_ecdh_curves", "false"},
+                                {"envoy.reloadable_features.p384_default_ecdh_curves", "false"}});
+    auto server_context_config =
+        *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+    EXPECT_EQ(server_context_config->ecdhCurves(), FIPS_mode() ? "P-256" : "X25519:P-256");
+  }
+}
 
 // Multiple TLS certificates are supported.
 TEST_F(ServerContextConfigImplTest, MultipleTlsCertificates) {

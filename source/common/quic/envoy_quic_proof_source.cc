@@ -30,7 +30,12 @@ EnvoyQuicProofSource::GetCertChain(const quic::QuicSocketAddress& server_address
     return nullptr;
   }
 
-  return getTlsCertAndFilterChain(*res, hostname, cert_matched_sni).cert_;
+  CertWithFilterChain selection = getTlsCertAndFilterChain(*res, hostname, cert_matched_sni);
+  // signPayload() looks up the certificate selected here again, so only this counts the selection.
+  if (selection.selected_counter_ != nullptr) {
+    selection.selected_counter_->inc();
+  }
+  return selection.cert_;
 }
 
 void EnvoyQuicProofSource::signPayload(
@@ -76,13 +81,13 @@ EnvoyQuicProofSource::CertWithFilterChain
 EnvoyQuicProofSource::getTlsCertAndFilterChain(const TransportSocketFactoryWithFilterChain& data,
                                                const std::string& hostname,
                                                bool* cert_matched_sni) {
-  auto [cert, key] =
+  auto [cert, key, selected_counter] =
       data.transport_socket_factory_.getTlsCertificateAndKey(hostname, cert_matched_sni);
   if (cert == nullptr || key == nullptr) {
     ENVOY_LOG(warn, "No certificate is configured in transport socket config.");
     return {};
   }
-  return {std::move(cert), std::move(key), data.filter_chain_};
+  return {std::move(cert), std::move(key), data.filter_chain_, selected_counter};
 }
 
 std::optional<EnvoyQuicProofSource::TransportSocketFactoryWithFilterChain>
