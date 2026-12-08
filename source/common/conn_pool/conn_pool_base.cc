@@ -397,8 +397,9 @@ void ConnPoolImplBase::onStreamClosed(Envoy::ConnectionPool::ActiveClient& clien
   }
 }
 
-ConnectionPool::Cancellable* ConnPoolImplBase::newStreamImpl(AttachContext& context,
-                                                             bool can_send_early_data) {
+ConnectionPool::Cancellable*
+ConnPoolImplBase::newStreamImpl(AttachContext& context, bool can_send_early_data,
+                                OptRef<const StreamInfo::StreamInfo> stream_info) {
   ASSERT(!is_draining_for_deletion_, dumpState());
   ASSERT(!deferred_deleting_, dumpState());
   assertCapacityCountsAreCorrect();
@@ -430,7 +431,8 @@ ConnectionPool::Cancellable* ConnPoolImplBase::newStreamImpl(AttachContext& cont
     return nullptr;
   }
 
-  ConnectionPool::Cancellable* pending = newPendingStream(context, can_send_early_data);
+  ConnectionPool::Cancellable* pending =
+      newPendingStream(context, can_send_early_data, stream_info);
   ENVOY_LOG(debug, "trying to create new connection");
   ENVOY_LOG(trace, fmt::format("{}", *this));
 

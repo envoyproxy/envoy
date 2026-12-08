@@ -60,8 +60,8 @@ ConnectionPool::Cancellable*
 HttpConnPoolImplBase::newStream(Http::ResponseDecoder& response_decoder,
                                 Http::ConnectionPool::Callbacks& callbacks,
                                 const Instance::StreamOptions& options) {
-  HttpAttachContext context({&response_decoder, &callbacks});
-  return newStreamImpl(context, options.can_send_early_data_);
+  HttpAttachContext context(&response_decoder, &callbacks);
+  return newStreamImpl(context, options.can_send_early_data_, options.stream_info_);
 }
 
 bool HttpConnPoolImplBase::hasActiveConnections() const {
@@ -70,15 +70,17 @@ bool HttpConnPoolImplBase::hasActiveConnections() const {
 
 ConnectionPool::Cancellable*
 HttpConnPoolImplBase::newPendingStream(Envoy::ConnectionPool::AttachContext& context,
-                                       bool can_send_early_data) {
-  Http::ResponseDecoder& decoder = *typedContext<HttpAttachContext>(context).decoder_;
-  Http::ConnectionPool::Callbacks& callbacks = *typedContext<HttpAttachContext>(context).callbacks_;
+                                       bool can_send_early_data,
+                                       OptRef<const StreamInfo::StreamInfo> stream_info) {
+  auto& http_context = typedContext<HttpAttachContext>(context);
+  Http::ResponseDecoder& decoder = *http_context.decoder_;
+  Http::ConnectionPool::Callbacks& callbacks = *http_context.callbacks_;
   ENVOY_LOG(debug,
             "queueing stream due to no available connections (ready={} busy={} connecting={})",
             ready_clients_.size(), busy_clients_.size(), connecting_clients_.size());
   Envoy::ConnectionPool::PendingStreamPtr pending_stream(
       new HttpPendingStream(*this, decoder, callbacks, can_send_early_data));
-  return addPendingStream(std::move(pending_stream));
+  return addPendingStream(std::move(pending_stream), stream_info);
 }
 
 void HttpConnPoolImplBase::onPoolReady(Envoy::ConnectionPool::ActiveClient& client,

@@ -84,8 +84,9 @@ public:
   bool hasActiveConnections() const override;
 
   // Creates a new PendingStream and enqueues it into the queue.
-  ConnectionPool::Cancellable* newPendingStream(Envoy::ConnectionPool::AttachContext& context,
-                                                bool can_send_early_data) override;
+  ConnectionPool::Cancellable*
+  newPendingStream(Envoy::ConnectionPool::AttachContext& context, bool can_send_early_data,
+                   OptRef<const StreamInfo::StreamInfo> stream_info = {}) override;
   void onPoolFailure(const Upstream::HostDescriptionConstSharedPtr& host_description,
                      absl::string_view failure_reason, ConnectionPool::PoolFailureReason reason,
                      Envoy::ConnectionPool::AttachContext& context) override {

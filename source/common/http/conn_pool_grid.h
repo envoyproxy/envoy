@@ -53,8 +53,11 @@ public:
     bool hasNotifiedCaller() { return inner_callbacks_ == nullptr; }
 
     // Event::DeferredDeletable
-    // The wrapper is being deleted - cancel all alarms.
-    void deleteIsPending() override { next_attempt_timer_.reset(); }
+    // The wrapper is being deleted - cancel all alarms and release transient StreamInfo.
+    void deleteIsPending() override {
+      next_attempt_timer_.reset();
+      stream_options_.stream_info_.reset();
+    }
 
     // This holds state for a single connection attempt to a specific pool.
     class ConnectionAttemptCallbacks : public ConnectionPool::Callbacks,
@@ -169,8 +172,9 @@ public:
     bool http3_attempt_failed_{};
     // True if the TCP attempt succeeded.
     bool tcp_attempt_succeeded_{};
-    // Latch the passed-in stream options.
-    const Instance::StreamOptions stream_options_{};
+    // Latch the passed-in stream options. stream_info_ is cleared once the caller is notified or
+    // cancels so background HTTP/3 attempts never retain a dangling downstream StreamInfo.
+    Instance::StreamOptions stream_options_{};
     std::optional<ConnectionPool::PoolFailureReason> prev_pool_failure_reason_;
     std::string prev_pool_transport_failure_reason_;
     bool delete_started_ = false;
