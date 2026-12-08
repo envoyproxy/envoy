@@ -194,6 +194,8 @@ public:
   void forEachScope(SizeFn f_size, StatFn<const Scope> f_stat) const override;
 
   void evictUnused() override;
+  void pauseEviction() override;
+  void resumeEviction() override;
 
   // Stats::StoreRoot
   void addSink(Sink& sink) override { timer_sinks_.push_back(sink); }
@@ -628,6 +630,8 @@ private:
   std::atomic<bool> threading_ever_initialized_{false};
   std::atomic<bool> shutting_down_{false};
   std::atomic<bool> merge_in_progress_{false};
+  // Only accessed on the main thread, as is evictUnused().
+  uint32_t eviction_pause_count_{0};
   OptRef<ThreadLocal::Instance> tls_;
 
   NullCounterImpl null_counter_;

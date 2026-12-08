@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <type_traits>
 
 #include "source/common/common/empty_string.h"
 #include "source/common/common/macros.h"
@@ -729,28 +730,27 @@ private:
 template <class StatType>
 class StatFamilies : public PrometheusStatsFormatter::ChunkedRenderer::MetricFamilies {
 public:
-  StatFamilies(const std::vector<Stats::RefcountPtr<StatType>>& metrics, const StatsParams& params)
-      : sort_(!params.unordered_) {
-    // Return early to avoid crashing when getting the symbol table from the first metric.
-    if (metrics.empty()) {
-      return;
-    }
-
-    // There should only be one symbol table for all of the stats in the admin
-    // interface. If this assumption changes, the name comparisons in this class
-    // will have to change to compare to convert all StatNames to strings before
-    // comparison.
-    symbol_table_ = &metrics.front()->constSymbolTable();
-
-    // Unsorted collections of dumb-pointers: ownership is held by `metrics` throughout.
+  // for_each(fn) calls fn(const StatType&) for every metric. With dedup, it may call fn more than
+  // once for the same metric. The metrics must stay alive until this object is destroyed.
+  template <class ForEachFn>
+  StatFamilies(ForEachFn for_each, const StatsParams& params, bool dedup)
+      : sort_(!params.unordered_), dedup_(dedup) {
+    // Unsorted collections of dumb-pointers: ownership is held by the caller throughout.
     absl::flat_hash_map<Stats::StatName, Group> groups;
-    for (const auto& metric : metrics) {
-      ASSERT(symbol_table_ == &metric->constSymbolTable());
-      if (!params.shouldShowMetric(*metric)) {
-        continue;
+    for_each([&](const StatType& metric) {
+      // There should only be one symbol table for all of the stats in the admin
+      // interface. If this assumption changes, the name comparisons in this class
+      // will have to change to compare to convert all StatNames to strings before
+      // comparison.
+      if (symbol_table_ == nullptr) {
+        symbol_table_ = &metric.constSymbolTable();
       }
-      groups[metric->tagExtractedStatName()].push_back(metric.get());
-    }
+      ASSERT(symbol_table_ == &metric.constSymbolTable());
+      if (!params.shouldShowMetric(metric)) {
+        return;
+      }
+      groups[metric.tagExtractedStatName()].push_back(&metric);
+    });
 
     families_.reserve(groups.size());
     for (auto& [name, group] : groups) {
@@ -782,6 +782,15 @@ public:
     // be consistent across calls.
     if (sort_) {
       std::sort(group.begin(), group.end(), MetricLessThan());
+    } else if (dedup_) {
+      // Only to make the duplicates adjacent.
+      std::sort(group.begin(), group.end());
+    }
+    if (dedup_) {
+      // A metric is collected once per scope that holds it, e.g. "a.b.c" is held by both a scope
+      // "a" that created "b.c" and a scope "a.b" that created "c". Distinct metrics never have the
+      // same name, so the copies are adjacent after the sort by name too.
+      group.erase(std::unique(group.begin(), group.end()), group.end());
     }
 
     output_format.generateOutput(response, group, prefixed_tag_extracted_name.value());
@@ -794,10 +803,49 @@ private:
   using Family = std::pair<Stats::StatName, Group>;
 
   const bool sort_;
+  const bool dedup_;
   const Stats::SymbolTable* symbol_table_{};
   std::vector<Family> families_;
   size_t next_group_index_{0};
 };
+
+// Makes a StatFamilies for_each over the metrics of a snapshot.
+template <class StatType>
+auto forEachInSnapshot(const std::vector<Stats::RefcountPtr<StatType>>& metrics) {
+  return [&metrics](const auto& fn) {
+    for (const auto& metric : metrics) {
+      fn(*metric);
+    }
+  };
+}
+
+// Makes a StatFamilies for_each over the metrics of the scopes. The scope lock is only held while
+// copying the metric pointers of each scope, not while filtering and grouping them, so that worker
+// threads creating stats are blocked as briefly as possible.
+template <class StatType, class ScopeStatType = StatType>
+auto forEachInScopes(const std::vector<Stats::ConstScopeSharedPtr>& scopes) {
+  return [&scopes](const auto& fn) {
+    std::vector<const ScopeStatType*> scope_metrics;
+    const Stats::IterateFn<ScopeStatType> collect =
+        [&scope_metrics](const Stats::RefcountPtr<ScopeStatType>& metric) -> bool {
+      scope_metrics.push_back(metric.get());
+      return true;
+    };
+    for (const Stats::ConstScopeSharedPtr& scope : scopes) {
+      scope_metrics.clear();
+      scope->iterate(collect);
+      for (const ScopeStatType* metric : scope_metrics) {
+        if constexpr (std::is_same_v<StatType, ScopeStatType>) {
+          fn(*metric);
+        } else if (const auto* typed_metric = dynamic_cast<const StatType*>(metric)) {
+          // Scopes hand out histograms as Stats::Histogram, but only the parent histograms can be
+          // rendered.
+          fn(*typed_metric);
+        }
+      }
+    }
+  };
+}
 
 // Same as StatFamilies, but for the per-endpoint primitive metric snapshots, which are owned here.
 template <class SnapshotType>
@@ -990,15 +1038,11 @@ void PrometheusStatsFormatter::OutputFormat::setFixedTags(Stats::TagSpan fixed_t
   }
 }
 
-PrometheusStatsFormatter::ChunkedRenderer::ChunkedRenderer(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-    const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
-    const Stats::CustomStatNamespaces& custom_namespaces, OutputFormat& output_format,
-    Stats::TagSpan fixed_tags)
-    : custom_namespaces_(custom_namespaces), output_format_(output_format) {
+namespace {
+
+void configureOutputFormat(PrometheusStatsFormatter::OutputFormat& output_format,
+                           const StatsParams& params, Stats::TagSpan fixed_tags) {
+  using OutputFormat = PrometheusStatsFormatter::OutputFormat;
   OutputFormat::HistogramType hist_type;
 
   // Validation of bucket modes is handled separately.
@@ -1024,12 +1068,53 @@ PrometheusStatsFormatter::ChunkedRenderer::ChunkedRenderer(
 
   output_format.setHistogramType(hist_type);
   output_format.setFixedTags(fixed_tags);
+}
 
-  phases_.push_back(std::make_unique<StatFamilies<Stats::Counter>>(counters, params));
-  phases_.push_back(std::make_unique<StatFamilies<Stats::Gauge>>(gauges, params));
-  phases_.push_back(std::make_unique<StatFamilies<Stats::TextReadout>>(text_readouts, params));
-  phases_.push_back(std::make_unique<StatFamilies<Stats::ParentHistogram>>(histograms, params));
+} // namespace
 
+PrometheusStatsFormatter::ChunkedRenderer::ChunkedRenderer(
+    const std::vector<Stats::CounterSharedPtr>& counters,
+    const std::vector<Stats::GaugeSharedPtr>& gauges,
+    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
+    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
+    const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
+    const Stats::CustomStatNamespaces& custom_namespaces, OutputFormat& output_format,
+    Stats::TagSpan fixed_tags)
+    : custom_namespaces_(custom_namespaces), output_format_(output_format) {
+  configureOutputFormat(output_format, params, fixed_tags);
+  phases_.push_back(
+      std::make_unique<StatFamilies<Stats::Counter>>(forEachInSnapshot(counters), params, false));
+  phases_.push_back(
+      std::make_unique<StatFamilies<Stats::Gauge>>(forEachInSnapshot(gauges), params, false));
+  phases_.push_back(std::make_unique<StatFamilies<Stats::TextReadout>>(
+      forEachInSnapshot(text_readouts), params, false));
+  phases_.push_back(std::make_unique<StatFamilies<Stats::ParentHistogram>>(
+      forEachInSnapshot(histograms), params, false));
+  addHostMetricPhases(cluster_manager, params);
+}
+
+PrometheusStatsFormatter::ChunkedRenderer::ChunkedRenderer(
+    const std::vector<Stats::ConstScopeSharedPtr>& scopes,
+    const Upstream::ClusterManager& cluster_manager, const StatsParams& params,
+    const Stats::CustomStatNamespaces& custom_namespaces, OutputFormat& output_format,
+    Stats::TagSpan fixed_tags)
+    : custom_namespaces_(custom_namespaces), output_format_(output_format) {
+  configureOutputFormat(output_format, params, fixed_tags);
+  phases_.push_back(std::make_unique<StatFamilies<Stats::Counter>>(
+      forEachInScopes<Stats::Counter>(scopes), params, true));
+  phases_.push_back(std::make_unique<StatFamilies<Stats::Gauge>>(
+      forEachInScopes<Stats::Gauge>(scopes), params, true));
+  if (params.prometheus_text_readouts_) {
+    phases_.push_back(std::make_unique<StatFamilies<Stats::TextReadout>>(
+        forEachInScopes<Stats::TextReadout>(scopes), params, true));
+  }
+  phases_.push_back(std::make_unique<StatFamilies<Stats::ParentHistogram>>(
+      forEachInScopes<Stats::ParentHistogram, Stats::Histogram>(scopes), params, true));
+  addHostMetricPhases(cluster_manager, params);
+}
+
+void PrometheusStatsFormatter::ChunkedRenderer::addHostMetricPhases(
+    const Upstream::ClusterManager& cluster_manager, const StatsParams& params) {
   // Note: This assumes that there is no overlap in stat name between per-endpoint stats and all
   // other stats. If this is not true, then the counters/gauges for per-endpoint need to be combined
   // with the above counter/gauge calls so that stats can be properly grouped.
