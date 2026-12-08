@@ -416,7 +416,9 @@ that node. The same hostname is used once the node materializes as a real load-b
 entries are informational only: they are not load-balanced hosts and do not affect
 routing. The list is eventually consistent and is derived from the upstream socket interface's per-node
 connection gauges, so it requires ``enable_detailed_stats`` to be set on the upstream socket interface
-bootstrap extension. A node drops off the list once its connection count reaches zero.
+bootstrap extension. Tunnels accepted by a ``reverse_tunnel`` filter with :ref:`skip_detailed_stats
+<envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>` set are not counted, so a node whose tunnels all arrive through such a filter is not
+listed. A node drops off the list once its connection count reaches zero.
 
 .. _config_reverse_connection_egress_listener:
 
