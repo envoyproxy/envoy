@@ -143,7 +143,7 @@ TEST_F(MetricsServiceSinkTest, CheckSendCall) {
 
   EXPECT_CALL(*streamer_, send(_));
 
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 TEST_F(MetricsServiceSinkTest, CheckStatsCount) {
@@ -158,14 +158,14 @@ TEST_F(MetricsServiceSinkTest, CheckStatsCount) {
   EXPECT_CALL(*streamer_, send(_)).WillOnce([](MetricsPtr&& metrics) {
     EXPECT_EQ(2, metrics->size());
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 
   // Verify only newly added metrics come after endFlush call.
   gauge_storage_.back()->used_ = false;
   EXPECT_CALL(*streamer_, send(_)).WillOnce([](MetricsPtr&& metrics) {
     EXPECT_EQ(1, metrics->size());
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 // Test that verifies counters are correctly reported as current value when configured to do so.
@@ -181,7 +181,7 @@ TEST_F(MetricsServiceSinkTest, ReportCountersValues) {
     EXPECT_EQ(1, metrics->size());
     EXPECT_EQ(100, (*metrics)[0].metric(0).counter().value());
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 // Test that verifies counters are reported as the delta between flushes when configured to do so.
@@ -205,7 +205,7 @@ TEST_F(MetricsServiceSinkTest, ReportCountersAsDeltas) {
       EXPECT_EQ(1, metric.counter().value());
       EXPECT_EQ(0, metric.label().size());
     });
-    sink.flush(snapshot_);
+    sink.flush(snapshot_, {});
   }
 
   {
@@ -223,7 +223,7 @@ TEST_F(MetricsServiceSinkTest, ReportCountersAsDeltas) {
       EXPECT_EQ(1, metric.counter().value());
       EXPECT_EQ(1, metric.label().size());
     });
-    sink.flush(snapshot_);
+    sink.flush(snapshot_, {});
   }
 }
 
@@ -263,7 +263,7 @@ TEST_F(MetricsServiceSinkTest, ReportMetricsWithTags) {
       EXPECT_EQ("full-histogram-name", (*metrics)[3].name());
       EXPECT_EQ(0, (*metrics)[3].metric(0).label().size());
     });
-    sink.flush(snapshot_);
+    sink.flush(snapshot_, {});
   }
 
   io::prometheus::client::LabelPair expected_label_pair;
@@ -295,7 +295,40 @@ TEST_F(MetricsServiceSinkTest, ReportMetricsWithTags) {
     EXPECT_EQ(1, (*metrics)[3].metric(0).label().size());
     EXPECT_TRUE(TestUtility::protoEqual(expected_label_pair, (*metrics)[0].metric(0).label()[0]));
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
+}
+
+TEST_F(MetricsServiceSinkTest, ReportMetricsWithFixedTags) {
+  addCounterToSnapshot("full-counter-name", 1, 100);
+  counter_storage_.back()->setTagExtractedName("tag-counter-name");
+  // The metric's own tag takes precedence over the fixed tag with the same name.
+  counter_storage_.back()->setTags({{"a", "b"}});
+  addHistogramToSnapshot("full-histogram-name");
+  histogram_storage_.back()->setTagExtractedName("tag-histogram-name");
+
+  const Stats::TagVector fixed_tags{{"a", "fixed"}, {"zone", "z1"}};
+
+  MetricsServiceSink<envoy::service::metrics::v3::StreamMetricsMessage,
+                     envoy::service::metrics::v3::StreamMetricsResponse>
+      sink(streamer_, false, true, envoy::config::metrics::v3::HistogramEmitMode::SUMMARY);
+
+  EXPECT_CALL(*streamer_, send(_)).WillOnce([](MetricsPtr&& metrics) {
+    ASSERT_EQ(2, metrics->size());
+
+    const auto& counter_labels = (*metrics)[0].metric(0).label();
+    ASSERT_EQ(2, counter_labels.size());
+    EXPECT_EQ("zone", counter_labels[0].name());
+    EXPECT_EQ("z1", counter_labels[0].value());
+    EXPECT_EQ("a", counter_labels[1].name());
+    EXPECT_EQ("b", counter_labels[1].value());
+
+    const auto& histogram_labels = (*metrics)[1].metric(0).label();
+    ASSERT_EQ(2, histogram_labels.size());
+    EXPECT_EQ("a", histogram_labels[0].name());
+    EXPECT_EQ("fixed", histogram_labels[0].value());
+    EXPECT_EQ("zone", histogram_labels[1].name());
+  });
+  sink.flush(snapshot_, fixed_tags);
 }
 
 TEST_F(MetricsServiceSinkTest, FlushPredicate) {
@@ -306,7 +339,7 @@ TEST_F(MetricsServiceSinkTest, FlushPredicate) {
   {
     MetricsFlusher flusher(true, true,
                            envoy::config::metrics::v3::HistogramEmitMode::SUMMARY_AND_HISTOGRAM);
-    auto metrics = flusher.flush(snapshot_);
+    auto metrics = flusher.flush(snapshot_, {});
     EXPECT_EQ(1, metrics->size());
   }
 
@@ -315,7 +348,7 @@ TEST_F(MetricsServiceSinkTest, FlushPredicate) {
     MetricsFlusher flusher(true, true,
                            envoy::config::metrics::v3::HistogramEmitMode::SUMMARY_AND_HISTOGRAM,
                            [](const auto&) { return true; });
-    auto metrics = flusher.flush(snapshot_);
+    auto metrics = flusher.flush(snapshot_, {});
     EXPECT_EQ(2, metrics->size());
   }
 
@@ -323,7 +356,7 @@ TEST_F(MetricsServiceSinkTest, FlushPredicate) {
   MetricsFlusher flusher(true, true,
                          envoy::config::metrics::v3::HistogramEmitMode::SUMMARY_AND_HISTOGRAM,
                          [](const auto&) { return false; });
-  auto metrics = flusher.flush(snapshot_);
+  auto metrics = flusher.flush(snapshot_, {});
   EXPECT_EQ(0, metrics->size());
 }
 
@@ -347,7 +380,7 @@ TEST_F(MetricsServiceSinkTest, HistogramEmitModeBoth) {
     const auto& metric2 = (*metrics)[1].metric(0);
     EXPECT_TRUE(metric2.has_histogram());
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 // This test will only summary.
@@ -366,7 +399,7 @@ TEST_F(MetricsServiceSinkTest, HistogramEmitModeSummary) {
     EXPECT_TRUE(metric1.has_summary());
     EXPECT_TRUE(metric1.summary().has_sample_sum());
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 // This test will only histogram.
@@ -384,7 +417,7 @@ TEST_F(MetricsServiceSinkTest, HistogramEmitModeHistogram) {
     const auto& metric1 = (*metrics)[0].metric(0);
     EXPECT_TRUE(metric1.has_histogram());
   });
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 // Test batching with batch_size > 0

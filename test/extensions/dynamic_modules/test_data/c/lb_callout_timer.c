@@ -52,7 +52,8 @@ envoy_dynamic_module_type_lb_config_module_ptr envoy_dynamic_module_on_lb_config
   (void)name;
   (void)config;
   // Schedule without implementing the hook. Must not register an init target.
-  envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(lb_config_envoy_ptr);
+  envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      lb_config_envoy_ptr, envoy_dynamic_module_type_lb_config_init_mode_Inline);
   return &config_marker;
 }
 

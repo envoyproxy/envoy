@@ -250,9 +250,13 @@ envoy_cc_benchmark_binary(
     srcs = ["codes_speed_test.cc"],
     deps = [
         "//source/common/http:codes_lib",
+        "//source/common/stats:allocator_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/common/stats:stats_lib",
+        "//source/common/stats:tag_producer_lib",
+        "//source/common/stats:thread_local_store_lib",
         "@benchmark",
+        "@envoy_api//envoy/config/metrics/v3:pkg_cc_proto",
     ],
 )
 

@@ -214,9 +214,11 @@ TEST_F(OpenTelemetryGrpcMetricsExporterImplTest, PartialSuccess) {
 
 class OtlpMetricsFlusherTests : public OpenTelemetryStatsSinkTests {
 public:
+  Stats::TagVector fixed_tags_;
+
   MetricsExportRequestSharedPtr flushToSingleRequest(const OtlpMetricsFlusherImpl& flusher) {
     std::vector<MetricsExportRequestPtr> requests;
-    flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+    flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                   [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
     if (requests.size() != 1) {
       return nullptr;
@@ -480,6 +482,54 @@ TEST_F(OtlpMetricsFlusherTests, MetricsWithDefaultOptions) {
   expectMetricsCount(metrics, /*count=*/4);
 }
 
+TEST_F(OtlpMetricsFlusherTests, MetricsWithFixedTags) {
+  OtlpMetricsFlusherImpl flusher(otlpOptions());
+  // The metric's own gauge_key tag takes precedence over the fixed tag with the same name.
+  fixed_tags_ = {{"gauge_key", "fixed_val"}, {"zone", "a"}};
+
+  addGaugeToSnapshot("test_gauge", 1);
+  addHostCounterToSnapshot("test_host_counter", 2, 3);
+
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectMetricsCount(metrics, 2);
+
+  {
+    const auto* metric = findGauge(metrics, getTagExtractedName("test_gauge"));
+    ASSERT_NE(metric, nullptr);
+    const auto& attributes = metric->gauge().data_points()[0].attributes();
+    ASSERT_EQ(2, attributes.size());
+    EXPECT_EQ("gauge_key", attributes[0].key());
+    EXPECT_EQ("gauge_val", attributes[0].value().string_value());
+    EXPECT_EQ("zone", attributes[1].key());
+    EXPECT_EQ("a", attributes[1].value().string_value());
+  }
+
+  {
+    const auto* metric = findSum(metrics, getTagExtractedName("test_host_counter"));
+    ASSERT_NE(metric, nullptr);
+    const auto& attributes = metric->sum().data_points()[0].attributes();
+    ASSERT_EQ(3, attributes.size());
+    EXPECT_EQ("counter_key", attributes[0].key());
+    EXPECT_EQ("gauge_key", attributes[1].key());
+    EXPECT_EQ("fixed_val", attributes[1].value().string_value());
+    EXPECT_EQ("zone", attributes[2].key());
+  }
+}
+
+TEST_F(OtlpMetricsFlusherTests, FixedTagsIgnoredWithoutTagAttributes) {
+  OtlpMetricsFlusherImpl flusher(otlpOptions(
+      /*report_counters_as_deltas=*/false, /*report_histograms_as_deltas=*/false,
+      /*emit_tags_as_attributes=*/false, /*use_tag_extracted_name=*/true));
+  fixed_tags_ = {{"zone", "a"}};
+
+  addGaugeToSnapshot("test_gauge", 1);
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectNoAttributes(
+      findGauge(metrics, getTagExtractedName("test_gauge"))->gauge().data_points()[0].attributes());
+}
+
 TEST_F(OtlpMetricsFlusherTests, MetricsWithStatsPrefix) {
   OtlpMetricsFlusherImpl flusher(otlpOptions(
       /*report_counters_as_deltas=*/false, /*report_histograms_as_deltas=*/false,
@@ -712,7 +762,7 @@ TEST_F(OtlpMetricsFlusherTests, MaxDatapointsPerRequestNoLimits) {
   }
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   // 10 data points, 0 limit -> 1 request
@@ -728,7 +778,7 @@ TEST_F(OtlpMetricsFlusherTests, MaxDatapointsPerRequestEmptyMetrics) {
   OtlpMetricsFlusherImpl flusher(options);
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   EXPECT_EQ(requests.size(), 0);
@@ -743,7 +793,7 @@ TEST_F(OtlpMetricsFlusherTests, DeltaCountersAllZeroNoExport) {
   addCounterToSnapshot("test_counter2", 0, 3);
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   EXPECT_EQ(requests.size(), 0);
@@ -761,7 +811,7 @@ TEST_F(OtlpMetricsFlusherTests, MaxDatapointsPerRequestWithLimits) {
   }
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   ASSERT_EQ(requests.size(), 3);
@@ -835,7 +885,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithLabelsAggregationCounter) 
   addCounterToSnapshot("unmapped_counter", 0, 5, true, {{"keyY", "valY"}});
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
   ASSERT_EQ(1, requests.size());
   MetricsExportRequestSharedPtr metrics = std::move(requests[0]);
@@ -939,7 +989,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithLabelsAggregationGauge) {
   addGaugeToSnapshot("unmapped_gauge", 10, true, {{"keyY", "valY"}});
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
   ASSERT_EQ(1, requests.size());
   MetricsExportRequestSharedPtr metrics = std::move(requests[0]);
@@ -1043,7 +1093,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithLabelsAggregationHistogram
   addHistogramToSnapshot("unmapped_histogram", false, true, {{"keyY", "valY"}});
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
   ASSERT_EQ(1, requests.size());
   MetricsExportRequestSharedPtr metrics = std::move(requests[0]);
@@ -1205,7 +1255,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithStaticMetricLabels) {
   addHistogramToSnapshot("test_histogram", /*is_delta=*/false, /*used=*/true, {{"key", "hist1"}});
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
   ASSERT_EQ(1, requests.size());
   MetricsExportRequestSharedPtr metrics = std::move(requests[0]);
@@ -1295,7 +1345,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithDifferentlyOrderedTags) {
 
   std::vector<MetricsExportRequestPtr> requests;
 
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   ASSERT_EQ(1, requests.size());
@@ -1512,6 +1562,34 @@ TEST_F(OtlpMetricsFlusherAggregationTests, ResourceConversionGaugesAndHistograms
             (std::map<std::string, std::string>{{"role", "client"}}));
 }
 
+TEST_F(OtlpMetricsFlusherAggregationTests, ResourceConversionWithFixedTags) {
+  constexpr absl::string_view PodNameConversion = R"pb(
+    tags_to_resource_attributes { tag_name: "pod" resource_attribute_key: "pod_name" }
+  )pb";
+  OtlpMetricsFlusherImpl flusher(
+      otlpOptions(false, /*report_histograms_as_deltas=*/false, true, true, "", proxyResource(),
+                  matcherList({conversionMatcher(
+                      "workload_gauge", conversionAction("workload.gauge", PodNameConversion))})));
+  fixed_tags_ = {{"pod", "fixed-pod"}, {"zone", "a"}};
+  addGaugeToSnapshot("workload_gauge.fixed", /*value=*/1, true, {});
+  // The own pod tag wins over the fixed one.
+  addGaugeToSnapshot("workload_gauge.own", /*value=*/2, true, {{"pod", "own-pod"}});
+
+  auto request = flushToSingleRequest(flusher);
+  ASSERT_NE(request, nullptr);
+  std::map<std::string, std::map<std::string, std::string>> attributes_by_pod;
+  for (const auto& resource_metrics : request->resource_metrics()) {
+    const std::string pod = attributesMap(resource_metrics.resource().attributes())["pod_name"];
+    const auto& metric = resource_metrics.scope_metrics(0).metrics(0);
+    ASSERT_EQ(1, metric.gauge().data_points_size());
+    attributes_by_pod[pod] = attributesMap(metric.gauge().data_points(0).attributes());
+  }
+  EXPECT_EQ(attributes_by_pod, (std::map<std::string, std::map<std::string, std::string>>{
+                                   {"fixed-pod", {{"zone", "a"}}},
+                                   {"own-pod", {{"zone", "a"}}},
+                               }));
+}
+
 TEST_F(OtlpMetricsFlusherAggregationTests, ResourceConversionWithoutTags) {
   OtlpMetricsFlusherImpl flusher(otlpOptions(
       /*report_counters_as_deltas=*/true, false, true, true, "", proxyResource(),
@@ -1726,7 +1804,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests, ResourceConversionWithMaxDataPointsPe
   addCounterToSnapshot("proxy_counter", /*delta=*/1, /*value=*/1);
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   // 7 data points, at most 2 per request.
@@ -1773,7 +1851,7 @@ TEST_F(OtlpMetricsFlusherAggregationTests,
   }
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
 
   // One data point per request, under the resource of its pod.
@@ -1997,7 +2075,7 @@ TEST_F(OtlpMetricsFlusherTests, DropMetrics) {
   addHistogramToSnapshot("drop_histogram");
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
   ASSERT_EQ(1, requests.size());
   MetricsExportRequestSharedPtr metrics = std::move(requests[0]);
@@ -2064,7 +2142,7 @@ TEST_F(OtlpMetricsFlusherTests, OnNoMatchDrop) {
   addCounterToSnapshot("drop_via_on_no_match_counter", /*delta=*/1, /*value=*/1);
 
   std::vector<MetricsExportRequestPtr> requests;
-  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_,
+  flusher.flush(snapshot_, delta_start_time_ns_, cumulative_start_time_ns_, fixed_tags_,
                 [&requests](MetricsExportRequestPtr req) { requests.push_back(std::move(req)); });
   ASSERT_EQ(1, requests.size());
   MetricsExportRequestSharedPtr metrics = std::move(requests[0]);
@@ -2084,7 +2162,7 @@ public:
 class MockOtlpMetricsFlusher : public OtlpMetricsFlusher {
 public:
   MOCK_METHOD(void, flush,
-              (Stats::MetricSnapshot&, int64_t, int64_t,
+              (Stats::MetricSnapshot&, int64_t, int64_t, Stats::TagSpan,
                absl::AnyInvocable<void(MetricsExportRequestPtr)>),
               (const, override));
 };
@@ -2099,6 +2177,14 @@ public:
   std::shared_ptr<MockOpenTelemetryGrpcMetricsExporter> exporter_;
 };
 
+TEST_F(OpenTelemetrySinkTests, PassesFixedTagsToFlusher) {
+  OpenTelemetrySink sink(flusher_, exporter_, /*create_time_ns=*/1000);
+  const Stats::TagVector fixed_tags{{"zone", "a"}};
+
+  EXPECT_CALL(*flusher_, flush(_, _, _, testing::ElementsAre(Stats::Tag{"zone", "a"}), _));
+  sink.flush(snapshot_, fixed_tags);
+}
+
 TEST_F(OpenTelemetrySinkTests, BasicFlow) {
   // Initialize the sink with a created_at time of 1000.
   OpenTelemetrySink sink(flusher_, exporter_, /*create_time_ns=*/1000);
@@ -2106,25 +2192,25 @@ TEST_F(OpenTelemetrySinkTests, BasicFlow) {
   // First flush: last_flush_time_ns should be the created_at value (1000).
   MetricsExportRequestPtr request1 = std::make_unique<MetricsExportRequest>();
   EXPECT_CALL(*flusher_, flush(_, /*delta_start_time_ns=*/1000,
-                               /*cumulative_start_time_ns=*/1000, _))
-      .WillOnce([&](Stats::MetricSnapshot&, int64_t, int64_t,
+                               /*cumulative_start_time_ns=*/1000, _, _))
+      .WillOnce([&](Stats::MetricSnapshot&, int64_t, int64_t, Stats::TagSpan,
                     absl::AnyInvocable<void(MetricsExportRequestPtr)> send_callback) {
         send_callback(std::move(request1));
       });
   EXPECT_CALL(*exporter_, send(_));
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 
   // Second flush: last_flush_time_ns should be the snapshotTime() of the
   // snapshot used in the first flush, which is expected_time_ns_.
   MetricsExportRequestPtr request2 = std::make_unique<MetricsExportRequest>();
   EXPECT_CALL(*flusher_, flush(_, /*delta_start_time_ns=*/expected_time_ns_,
-                               /*cumulative_start_time_ns=*/1000, _))
-      .WillOnce([&](Stats::MetricSnapshot&, int64_t, int64_t,
+                               /*cumulative_start_time_ns=*/1000, _, _))
+      .WillOnce([&](Stats::MetricSnapshot&, int64_t, int64_t, Stats::TagSpan,
                     absl::AnyInvocable<void(MetricsExportRequestPtr)> send_callback) {
         send_callback(std::move(request2));
       });
   EXPECT_CALL(*exporter_, send(_));
-  sink.flush(snapshot_);
+  sink.flush(snapshot_, {});
 }
 
 class MetricAggregatorTests : public testing::Test {

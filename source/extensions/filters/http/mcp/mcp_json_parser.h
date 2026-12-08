@@ -167,7 +167,7 @@ private:
   bool requiredFieldsCollected() const;
 
   // Store field in temp storage
-  void storeField(const std::string& path, absl::string_view name, const Protobuf::Value& value);
+  void storeField(absl::string_view name, const Protobuf::Value& value);
 
   // Copy selected fields from temp to final
   void copySelectedFields();
@@ -176,16 +176,16 @@ private:
   // Validate required fields
   void validateRequiredFields();
 
-  // Helper to build full path from cache
-  std::string buildFullPath(absl::string_view name) const;
-
   // Selective extraction filtering helpers
-  bool isPathInteresting(absl::string_view path) const;
+  bool matchesTargetPrefix(const std::vector<std::string>& target_segments, absl::string_view leaf,
+                           size_t len) const;
+  bool isPathInteresting(absl::string_view leaf = {}) const;
+  const std::string* findExactTargetPath(absl::string_view leaf = {}) const;
   void updateActiveTargetPaths();
 
   struct TargetPathInfo {
     std::string path;
-    std::string path_dot;
+    std::vector<std::string> segments;
   };
   std::vector<TargetPathInfo> active_target_paths_;
 
@@ -202,13 +202,14 @@ private:
 
   // Current path tracking: one frame per open object (root and empty-key
   // objects included), so StartObject/EndObject always pair up. Each frame
-  // stores the path length to restore on EndObject.
+  // stores the segment count to restore on EndObject.
   struct PathFrame {
-    size_t cache_size_before;
+    size_t segments_size_before;
   };
   std::vector<PathFrame> path_stack_;
 
-  // Track collected fields
+  // Track collected target paths (canonical dot-joined config strings, inserted
+  // only on exact segment-by-segment matches against active_target_paths_).
   absl::flat_hash_set<std::string> collected_fields_;
   absl::flat_hash_set<std::string> extracted_fields_;
 
@@ -234,7 +235,7 @@ private:
   int array_depth_{0};
 
   // Performance optimization caches
-  std::string current_path_cache_;
+  std::vector<std::string> current_path_segments_;
   size_t fields_needed_{0};
   size_t required_fields_needed_{0};
   size_t fields_collected_count_{0};

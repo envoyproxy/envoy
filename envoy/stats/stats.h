@@ -48,7 +48,9 @@ public:
   virtual StatName statName() const PURE;
 
   /**
-   * Returns a vector of configurable tags to identify this Metric.
+   * Returns a vector of configurable tags to identify this Metric. It does not include the
+   * store's fixed tags (Store::fixedTags()), which exporters must add, skipping those whose name
+   * the metric's own tags already use.
    */
   virtual TagVector tags() const PURE;
 

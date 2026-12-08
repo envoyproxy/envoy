@@ -52,8 +52,19 @@ void DynamicModuleHttpFilter::maybeRegisterDownstreamWatermarkCallbacks() {
   downstream_watermark_callbacks_registered_ = true;
 }
 
+bool DynamicModuleHttpFilter::streamControlBlocked(absl::string_view operation) {
+  if (!in_local_reply_hook_ && !stream_completed_) {
+    return false;
+  }
+  ENVOY_LOG(debug, "dynamic module: dropping {}, since {}", operation,
+            in_local_reply_hook_ ? "a local reply is in progress" : "the stream has completed");
+  return true;
+}
+
 void DynamicModuleHttpFilter::onStreamComplete() {
   HookScope hook_scope(*this);
+  // The stream is already complete, so nothing the module sends or resets from here on reaches it.
+  stream_completed_ = true;
   if (in_module_filter_ == nullptr) {
     return;
   }
@@ -232,21 +243,33 @@ void DynamicModuleHttpFilter::sendLocalReply(
     Code code, absl::string_view body,
     std::function<void(ResponseHeaderMap& headers)> modify_headers,
     const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details) {
+  if (streamControlBlocked("send_response")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->sendLocalReply(code, body, modify_headers, grpc_status, details);
 }
 
 void DynamicModuleHttpFilter::sendResponseHeaders(ResponseHeaderMapPtr&& headers, bool end_stream) {
+  if (streamControlBlocked("send_response_headers")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->encodeHeaders(std::move(headers), end_stream, "");
 }
 
 void DynamicModuleHttpFilter::sendResponseData(Buffer::Instance& data, bool end_stream) {
+  if (streamControlBlocked("send_response_data")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->encodeData(data, end_stream);
 }
 
 void DynamicModuleHttpFilter::sendResponseTrailers(ResponseTrailerMapPtr&& trailers) {
+  if (streamControlBlocked("send_response_trailers")) {
+    return;
+  }
   sent_local_reply_ = true;
   decoder_callbacks_->encodeTrailers(std::move(trailers));
 }
@@ -383,14 +406,14 @@ void DynamicModuleHttpFilter::onScheduled(uint64_t event_id) {
 }
 
 void DynamicModuleHttpFilter::continueDecoding() {
-  if (decoder_callbacks_ && !decode_in_continue_) {
+  if (decoder_callbacks_ && !decode_in_continue_ && !streamControlBlocked("continue_decoding")) {
     decoder_callbacks_->continueDecoding();
     decode_in_continue_ = true;
   }
 }
 
 void DynamicModuleHttpFilter::continueEncoding() {
-  if (encoder_callbacks_ && !encode_in_continue_) {
+  if (encoder_callbacks_ && !encode_in_continue_ && !streamControlBlocked("continue_encoding")) {
     encoder_callbacks_->continueEncoding();
     encode_in_continue_ = true;
   }
@@ -699,11 +722,15 @@ DynamicModuleHttpFilter::onLocalReply(const Http::StreamFilterBase::LocalReplyDa
     return Http::LocalErrorStatus::Continue;
   }
   HookScope hook_scope(*this);
+  // The filter manager runs this hook with a local reply in progress, and asserts that no other
+  // local reply starts under it, so the hook never nests.
+  in_local_reply_hook_ = true;
   envoy_dynamic_module_type_envoy_buffer details_buffer{data.details_.data(), data.details_.size()};
   const envoy_dynamic_module_type_on_http_filter_local_reply_status status =
       config_->on_http_filter_local_reply_(thisAsVoidPtr(), in_module_filter_,
                                            static_cast<uint32_t>(data.code_), details_buffer,
                                            data.reset_imminent_);
+  in_local_reply_hook_ = false;
   return static_cast<Http::LocalErrorStatus>(status);
 }
 

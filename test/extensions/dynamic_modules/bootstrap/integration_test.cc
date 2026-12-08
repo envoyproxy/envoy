@@ -528,8 +528,6 @@ public:
   void configureAds(bool unified_mux, envoy::config::core::v3::ApiConfigSource::ApiType api_type) {
     config_helper_.addRuntimeOverride("envoy.reloadable_features.unified_mux",
                                       unified_mux ? "true" : "false");
-    // the stats mode is selected before runtime overrides are loaded
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags", true);
     config_helper_.addConfigModifier(
         [api_type](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
           auto* ads = bootstrap.mutable_dynamic_resources()->mutable_ads_config();

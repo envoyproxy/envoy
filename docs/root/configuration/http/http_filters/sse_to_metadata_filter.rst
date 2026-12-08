@@ -31,12 +31,12 @@ Use Cases
 Large Language Model (LLM) APIs like OpenAI return token usage information at the end of streaming responses.
 This filter can extract the token count and other metadata, making it available for logging, metrics, and observability:
 
-.. literalinclude:: _include/sse-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 25-46
-    :lineno-start: 25
-    :linenos:
-    :emphasize-lines: 2-19
+.. yamlinclude:: _include/sse-to-metadata-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
 
 In this example, the filter extracts ``total_tokens`` and ``model`` from the SSE stream and writes them to
 the ``envoy.lb`` metadata namespace. This metadata can then be:
@@ -107,12 +107,13 @@ Configuration
 Complete Example
 ~~~~~~~~~~~~~~~~
 
-.. literalinclude:: _include/sse-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 33-51
-    :lineno-start: 33
-    :linenos:
-    :caption: :download:`sse-to-metadata-filter.yaml <_include/sse-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/sse-to-metadata-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.sse_to_metadata]
+       typed_config.response_rules.content_parser.typed_config.rules
 
 Key Configuration Options
 ~~~~~~~~~~~~~~~~~~~~~~~~~

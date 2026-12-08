@@ -1881,6 +1881,14 @@ public:
     }
     EXPECT_TRUE(upstream_request_->complete());
     processResponseHeadersMessage(*grpc_upstreams_[0], true, std::nullopt);
+    // Envoy half closes the stream to the processor of the first attempt, and resets it if the
+    // processor has not closed it by a timeout. Close it, so that it is not reset later on, on
+    // the thread of the fake upstream, while the test frees it.
+    ASSERT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
+    processor_stream_->finishGrpcStream(Grpc::Status::Ok);
+    // The retry has its own stream to the processor. The first is kept until the end of the
+    // test, as the fake upstream may still be closing it.
+    FakeStreamPtr first_processor_stream = std::move(processor_stream_);
     // Upstream receives a retry request and returns a 200 response, which should not trigger a
     // retry.
     ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
