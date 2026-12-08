@@ -18,13 +18,13 @@ one per pair, and AI filters placed between the two legs only ever see the canon
 Configuration
 -------------
 
-.. literalinclude:: _include/transcoder.yaml
-    :language: yaml
-    :lines: 49-63
-    :lineno-start: 49
-    :emphasize-lines: 6-15
-    :linenos:
-    :caption: :download:`transcoder.yaml <_include/transcoder.yaml>`
+.. yamlinclude:: _include/transcoder.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
+    :emphasize: typed_config.filters
 
 Two instances of the filter bracket the intermediate AI filters across both the request and
 response (unary and SSE streaming) pipelines: the client-boundary instance sets
@@ -153,13 +153,16 @@ Writes during the response have no effect.
 The example pins a route to Claude on an illustrative gateway, statically, with
 ``set_filter_state``; the route selector writes the same keys for each upstream attempt.
 
-.. literalinclude:: _include/transcoder.yaml
-    :language: yaml
-    :lines: 20-44
-    :lineno-start: 20
-    :emphasize-lines: 11-25
-    :linenos:
-    :caption: :download:`transcoder.yaml <_include/transcoder.yaml>`
+.. yamlinclude:: _include/transcoder.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=ai_gateway]
+       routes
+    :emphasize:
+       [0]
+          typed_per_filter_config."envoy.filters.http.set_filter_state"
 
 A binding in JSON also edits the body and the request headers, with the same
 :ref:`KeyValueMutation <envoy_v3_api_msg_config.core.v3.KeyValueMutation>` and

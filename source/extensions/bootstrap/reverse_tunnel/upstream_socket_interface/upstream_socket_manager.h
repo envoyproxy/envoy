@@ -231,6 +231,13 @@ private:
   OptRef<const MonotonicTime> findStartTime(int fd) const;
 
   /**
+   * Count a ping miss for an idle socket and close it once the miss threshold is reached.
+   * @param fd the file descriptor that missed a ping.
+   * @param unexpected_data true for a read that is not RPING, false for a response timeout.
+   */
+  void onPingMiss(int fd, bool unexpected_data);
+
+  /**
    * Drop one idle socket of the node from node_to_conn_count_map_ under socket_manager_lock.
    * @param node_id the node ID whose socket left the idle pool.
    */
@@ -289,8 +296,14 @@ private:
   // this to us.
   absl::flat_hash_map<int, MonotonicTime> fd_to_start_time_map_;
 
-  // Track consecutive ping misses per file descriptor.
-  absl::flat_hash_map<int, uint32_t> fd_to_miss_count_;
+  // Consecutive ping misses per file descriptor. A read that is not RPING leaves an outstanding
+  // ping's response timer armed, so its timeout can add a second miss. Any such read in the run
+  // names the close reason.
+  struct PingMisses {
+    uint32_t count{0};
+    bool unexpected_data{false};
+  };
+  absl::flat_hash_map<int, PingMisses> fd_to_ping_misses_;
   // Miss threshold before declaring a socket dead.
   static constexpr uint32_t kDefaultMissThreshold = 3;
   uint32_t miss_threshold_{kDefaultMissThreshold};

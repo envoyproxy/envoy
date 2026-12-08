@@ -5,6 +5,7 @@
 #include "envoy/server/transport_socket_config.h"
 #include "envoy/ssl/context_config.h"
 #include "envoy/ssl/handshaker.h"
+#include "envoy/ssl/tls_certificate_config.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/network/transport_socket_options_impl.h"
@@ -74,6 +75,10 @@ public:
     return config_->validationContextConfigured();
   }
 
+  // Applies the filter chain's key-exchange groups and compliance policy to a connection. On
+  // failure the connection's handshake fails.
+  absl::Status applyTlsParams(SSL* ssl) const;
+
 protected:
   QuicServerTransportSocketFactory(bool enable_early_data, bool enable_resumption,
                                    Stats::Scope& store, Ssl::ServerContextConfigPtr config,
@@ -88,6 +93,7 @@ private:
   Envoy::Ssl::ContextManager& manager_;
   Stats::Scope& stats_scope_;
   Ssl::ServerContextConfigPtr config_;
+  const Ssl::TlsParams tls_params_;
   mutable absl::Mutex ssl_ctx_mu_;
   Envoy::Ssl::ServerContextSharedPtr ssl_ctx_ ABSL_GUARDED_BY(ssl_ctx_mu_);
   bool enable_early_data_;
