@@ -25,6 +25,7 @@ using ::Envoy::StatusHelpers::HasStatusMessage;
 using ::Envoy::StatusHelpers::IsOkAndHolds;
 using testing::Const;
 using testing::Return;
+using testing::ReturnPointee;
 using testing::ReturnRef;
 
 namespace Envoy {
@@ -156,6 +157,108 @@ TEST(OrMatcher, Principal_Set) {
   id->set_any(true);
 
   checkMatcher(RBAC::OrMatcher(set, factory_context), true, conn, headers, info);
+}
+
+TEST(OrMatcher, IndexedAndUnindexedPrincipals) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  Protobuf::RepeatedPtrField<envoy::config::rbac::v3::Principal> principals;
+  principals.Add()->mutable_authenticated()->mutable_principal_name()->set_exact("foo");
+  auto* ignore_case = principals.Add()->mutable_authenticated()->mutable_principal_name();
+  ignore_case->set_exact("BAR");
+  ignore_case->set_ignore_case(true);
+  auto* cidr = principals.Add()->mutable_direct_remote_ip();
+  cidr->set_address_prefix("1.2.3.0");
+  cidr->mutable_prefix_len()->set_value(24);
+  const OrMatcher matcher(principals, factory_context);
+
+  Envoy::Network::MockConnection conn;
+  auto ssl = std::make_shared<Ssl::MockConnectionInfo>();
+  std::vector<std::string> uri_sans;
+  const std::vector<std::string> dns_sans;
+  const std::string subject;
+  EXPECT_CALL(*ssl, uriSanPeerCertificate()).WillRepeatedly(ReturnPointee(&uri_sans));
+  EXPECT_CALL(*ssl, dnsSansPeerCertificate()).WillRepeatedly(Return(dns_sans));
+  EXPECT_CALL(*ssl, subjectPeerCertificate()).WillRepeatedly(ReturnRef(subject));
+  EXPECT_CALL(Const(conn), ssl()).WillRepeatedly(Return(ssl));
+  Envoy::Http::TestRequestHeaderMapImpl headers;
+  NiceMock<StreamInfo::MockStreamInfo> info;
+  info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(
+      Envoy::Network::Utility::parseInternetAddressNoThrow("5.6.7.8", 123, false));
+
+  uri_sans = {"foo"};
+  checkMatcher(matcher, true, conn, headers, info);
+
+  // Matched by the ignore_case entry, which stays in the list.
+  uri_sans = {"bar"};
+  checkMatcher(matcher, true, conn, headers, info);
+
+  uri_sans = {"baz"};
+  checkMatcher(matcher, false, conn, headers, info);
+
+  info.downstream_connection_info_provider_->setDirectRemoteAddressForTest(
+      Envoy::Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 123, false));
+  checkMatcher(matcher, true, conn, headers, info);
+
+  // Without TLS the index can't match, so the source IP entry decides.
+  EXPECT_CALL(Const(conn), ssl()).WillRepeatedly(Return(nullptr));
+  checkMatcher(matcher, true, conn, headers, info);
+}
+
+TEST(OrMatcher, IndexReadsPeerCertificateOnce) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  Protobuf::RepeatedPtrField<envoy::config::rbac::v3::Principal> principals;
+  for (const char* name : {"foo", "bar", "baz"}) {
+    principals.Add()->mutable_authenticated()->mutable_principal_name()->set_exact(name);
+  }
+  principals.Add()->mutable_authenticated()->mutable_principal_name()->set_prefix("qux/");
+
+  Envoy::Network::MockConnection conn;
+  auto ssl = std::make_shared<Ssl::MockConnectionInfo>();
+  const std::vector<std::string> uri_sans{"other"};
+  const std::vector<std::string> dns_sans;
+  const std::string subject;
+  // Checking each entry in turn would read the certificate once per entry.
+  EXPECT_CALL(Const(conn), ssl()).WillOnce(Return(ssl));
+  EXPECT_CALL(*ssl, uriSanPeerCertificate()).WillOnce(Return(uri_sans));
+  EXPECT_CALL(*ssl, dnsSansPeerCertificate()).WillOnce(Return(dns_sans));
+  EXPECT_CALL(*ssl, subjectPeerCertificate()).WillOnce(ReturnRef(subject));
+  checkMatcher(OrMatcher(principals, factory_context), false, conn);
+}
+
+TEST(OrMatcher, CustomPrincipalKeepsListOrder) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  ON_CALL(factory_context, messageValidationVisitor())
+      .WillByDefault(ReturnRef(ProtobufMessage::getNullValidationVisitor()));
+  envoy::extensions::rbac::principals::mtls_authenticated::v3::Config mtls_authenticated;
+  mtls_authenticated.set_any_validated_client_certificate(true);
+  envoy::config::rbac::v3::Principal custom;
+  std::ignore = custom.mutable_custom()->mutable_typed_config()->PackFrom(mtls_authenticated);
+
+  Protobuf::RepeatedPtrField<envoy::config::rbac::v3::Principal> principals;
+  *principals.Add() = custom;
+  principals.Add()->mutable_authenticated()->mutable_principal_name()->set_exact("foo");
+
+  Envoy::Network::MockConnection conn;
+  auto ssl = std::make_shared<Ssl::MockConnectionInfo>();
+  const std::vector<std::string> uri_sans{"foo"};
+  EXPECT_CALL(*ssl, uriSanPeerCertificate()).WillRepeatedly(Return(uri_sans));
+  EXPECT_CALL(Const(conn), ssl()).WillRepeatedly(Return(ssl));
+
+  // The custom principal runs before the exact entry matches.
+  EXPECT_CALL(*ssl, peerCertificateValidated()).WillOnce(Return(false));
+  checkMatcher(OrMatcher(principals, factory_context), true, conn);
+
+  envoy::config::rbac::v3::Principal and_ids;
+  *and_ids.mutable_and_ids()->add_ids() = custom;
+  envoy::config::rbac::v3::Principal or_ids;
+  *or_ids.mutable_or_ids()->add_ids() = custom;
+  envoy::config::rbac::v3::Principal not_id;
+  *not_id.mutable_not_id() = custom;
+  for (const auto& nested : {and_ids, or_ids, not_id}) {
+    *principals.Mutable(0) = nested;
+    EXPECT_CALL(*ssl, peerCertificateValidated()).WillOnce(Return(false));
+    checkMatcher(OrMatcher(principals, factory_context), true, conn);
+  }
 }
 
 TEST(NotMatcher, Permission) {
@@ -525,6 +628,81 @@ TEST(AuthenticatedMatcher, NoSSL) {
   checkMatcher(AuthenticatedMatcher({}, factory_context), false, conn);
 }
 
+TEST(AuthenticatedPrincipalIndex, Add) {
+  AuthenticatedPrincipalIndex index;
+  EXPECT_TRUE(index.empty());
+
+  envoy::config::rbac::v3::Principal principal;
+  principal.set_any(true);
+  EXPECT_FALSE(index.add(principal));
+
+  // Without a principal name, the principal matches any TLS peer.
+  principal.mutable_authenticated();
+  EXPECT_FALSE(index.add(principal));
+
+  auto* name = principal.mutable_authenticated()->mutable_principal_name();
+  name->MergeFrom(TestUtility::createRegexMatcher("foo.*"));
+  EXPECT_FALSE(index.add(principal));
+  name->set_suffix("foo");
+  EXPECT_FALSE(index.add(principal));
+  name->set_contains("foo");
+  EXPECT_FALSE(index.add(principal));
+  name->set_exact("foo");
+  name->set_ignore_case(true);
+  EXPECT_FALSE(index.add(principal));
+  EXPECT_TRUE(index.empty());
+
+  name->set_ignore_case(false);
+  EXPECT_TRUE(index.add(principal));
+  EXPECT_FALSE(index.empty());
+
+  AuthenticatedPrincipalIndex prefix_index;
+  name->set_prefix("foo");
+  EXPECT_TRUE(prefix_index.add(principal));
+  EXPECT_FALSE(prefix_index.empty());
+}
+
+TEST(AuthenticatedPrincipalIndex, Matches) {
+  AuthenticatedPrincipalIndex index;
+  envoy::config::rbac::v3::Principal principal;
+  auto* name = principal.mutable_authenticated()->mutable_principal_name();
+  name->set_exact("foo");
+  ASSERT_TRUE(index.add(principal));
+  name->set_prefix("bar/");
+  ASSERT_TRUE(index.add(principal));
+
+  Envoy::Network::MockConnection conn;
+  auto ssl = std::make_shared<Ssl::MockConnectionInfo>();
+  std::vector<std::string> uri_sans;
+  std::vector<std::string> dns_sans;
+  std::string subject;
+  EXPECT_CALL(*ssl, uriSanPeerCertificate()).WillRepeatedly(ReturnPointee(&uri_sans));
+  EXPECT_CALL(*ssl, dnsSansPeerCertificate()).WillRepeatedly(ReturnPointee(&dns_sans));
+  EXPECT_CALL(*ssl, subjectPeerCertificate()).WillRepeatedly(ReturnRef(subject));
+  EXPECT_CALL(Const(conn), ssl()).WillRepeatedly(Return(ssl));
+
+  EXPECT_FALSE(index.matches(conn));
+
+  uri_sans = {"baz", "foo"};
+  EXPECT_TRUE(index.matches(conn));
+  uri_sans = {"bar/baz"};
+  EXPECT_TRUE(index.matches(conn));
+  // Exact names are case-sensitive and don't match as prefixes; "bar" lacks the prefix's slash.
+  uri_sans = {"Foo", "foobar", "bar"};
+  EXPECT_FALSE(index.matches(conn));
+
+  uri_sans.clear();
+  dns_sans = {"foo"};
+  EXPECT_TRUE(index.matches(conn));
+
+  dns_sans.clear();
+  subject = "bar/baz";
+  EXPECT_TRUE(index.matches(conn));
+
+  EXPECT_CALL(Const(conn), ssl()).WillRepeatedly(Return(nullptr));
+  EXPECT_FALSE(index.matches(conn));
+}
+
 TEST(MtlsAuthenticatedMatcher, ValidateConfig) {
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
 
@@ -695,16 +873,16 @@ TEST(PolicyMatcher, PolicyMatcher) {
   const std::vector<std::string> uri_sans{"bar", "baz"};
   const std::vector<std::string> dns_sans;
   const std::string subject = "subject";
-  EXPECT_CALL(*ssl, uriSanPeerCertificate()).Times(4).WillRepeatedly(Return(uri_sans));
+  EXPECT_CALL(*ssl, uriSanPeerCertificate()).WillOnce(Return(uri_sans));
   EXPECT_CALL(*ssl, dnsSansPeerCertificate()).WillRepeatedly(Return(dns_sans));
   EXPECT_CALL(*ssl, subjectPeerCertificate()).WillRepeatedly(ReturnRef(subject));
 
-  EXPECT_CALL(Const(conn), ssl()).Times(2).WillRepeatedly(Return(ssl));
+  EXPECT_CALL(Const(conn), ssl()).WillOnce(Return(ssl));
   info.downstream_connection_info_provider_->setLocalAddress(addr);
 
   checkMatcher(matcher, true, conn, headers, info);
 
-  EXPECT_CALL(Const(conn), ssl()).Times(2).WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(Const(conn), ssl()).WillOnce(Return(nullptr));
   info.downstream_connection_info_provider_->setLocalAddress(addr);
 
   checkMatcher(matcher, false, conn, headers, info);
