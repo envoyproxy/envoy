@@ -228,6 +228,8 @@ private:
     // host chosen since the last round stays one more round, since the worker that chose it may
     // not have taken its connection pool's handle on it yet, as in OriginalDstCluster.
     std::atomic<bool> chosen_{true};
+    // Set, under the writer lock, while the host counts against the onboarding host bound.
+    bool onboarded_{false};
   };
 
   // Periodically removes the stale hosts from host_map_ and adds the queued ones.
@@ -253,6 +255,12 @@ private:
   // worker. Sets post_add_pending_hosts as createHost() does.
   BootstrapReverseConnection::TunnelOnboardingResult onboardTunnel(const std::string& node_id,
                                                                    bool& post_add_pending_hosts);
+
+  // Opens one idle connection in host's default-priority pool, and deletes the pool if a refusal
+  // leaves it empty.
+  BootstrapReverseConnection::TunnelOnboardingResult
+  openIdleConnection(Upstream::ThreadLocalCluster& thread_local_cluster,
+                     const Upstream::HostSharedPtr& host);
 
   // Adds every host queued in pending_hosts_ to the priority set in one update.
   void addPendingHosts();
@@ -283,6 +291,9 @@ private:
   // the priority set or here, and the first host queued after the queue empties posts
   // addPendingHosts(), so the hosts created before it runs share one update.
   Upstream::HostVector pending_hosts_ ABSL_GUARDED_BY(host_map_lock_);
+  // Hosts in host_map_ with onboarded_ set. Onboarding counts a host before it opens the host's
+  // first connection, so the bound holds across workers.
+  uint64_t onboarded_hosts_ ABSL_GUARDED_BY(host_map_lock_){0};
   // Formatter for computing host identifier from request context.
   Envoy::Formatter::FormatterPtr host_id_formatter_;
   // Optional formatter for computing tenant identifier from request context.
@@ -301,6 +312,14 @@ public:
 
 private:
   friend class ReverseConnectionClusterTest;
+
+  // Refuse an onboarding cluster whose shape splits, drains, retires or evicts the pool onboarding
+  // fills, or leaves it unbounded: from the proto before the cluster is built, and from the
+  // resolved info after.
+  static absl::Status validateOnboardingProto(const envoy::config::cluster::v3::Cluster& cluster);
+  static absl::Status validateOnboardingInfo(const envoy::config::cluster::v3::Cluster& cluster,
+                                             const Upstream::ClusterInfo& info);
+
   absl::StatusOr<
       std::pair<Upstream::ClusterImplBaseSharedPtr, Upstream::ThreadAwareLoadBalancerPtr>>
   createClusterWithConfig(

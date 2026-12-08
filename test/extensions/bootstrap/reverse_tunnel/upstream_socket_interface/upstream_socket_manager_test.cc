@@ -277,6 +277,16 @@ protected:
 
   OptRef<const MonotonicTime> findStartTime(int fd) { return socket_manager_->findStartTime(fd); }
 
+  // Arms or disarms the timer that waits for the response to fd's ping.
+  void setPingResponseTimer(int fd, bool armed) {
+    Event::Timer& timer = *socket_manager_->fd_to_timer_map_.at(fd);
+    if (armed) {
+      timer.enableTimer(std::chrono::seconds(15));
+    } else {
+      timer.disableTimer();
+    }
+  }
+
   // Expects each idle close counter at its count in `expected`, and every other one at zero.
   void expectIdleCloses(const absl::flat_hash_map<std::string, uint64_t>& expected) {
     for (absl::string_view reason :
@@ -2958,6 +2968,8 @@ TEST_F(TestUpstreamSocketManager, FindStartTimeReturnsValueIfFound) {
 
 // --- Onboarding tests ---
 
+namespace {
+
 // Stands in for a reverse connection cluster: runs connect_ where the pool's connect would run, and
 // returns result_.
 class FakeTunnelOnboarding : public TunnelOnboarding {
@@ -2974,6 +2986,8 @@ public:
   TunnelOnboardingResult result_{TunnelOnboardingResult::Onboarded};
   std::vector<std::string> node_ids_;
 };
+
+} // namespace
 
 TEST_F(TestUpstreamSocketManager, OnboardingTakesTheSlottedSocketWhileAnOlderOneStaysParked) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(501),
@@ -3061,6 +3075,42 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketThatIsNotParked) {
   }
   EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
   EXPECT_TRUE(verifyFDToSocketItMap(802));
+}
+
+// A ping that awaits its response would deliver the response to the HTTP/2 codec.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingAwaitsItsResponse) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(951),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  setPingResponseTimer(951, true);
+  EXPECT_EQ(socket_manager_->onboardSocket(951, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(951));
+
+  // Once the ping is answered, the socket can be handed over.
+  setPingResponseTimer(951, false);
+  EXPECT_EQ(socket_manager_->onboardSocket(951, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallInsideAnother) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(961),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(962),
+                                       std::chrono::seconds(30));
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding inner;
+  FakeTunnelOnboarding outer;
+  outer.connect_ = [&](const std::string& node_id) {
+    EXPECT_EQ(socket_manager_->onboardSocket(962, inner), TunnelOnboardingResult::NotParked);
+    // The refused inner call leaves the outer call's slot as it was.
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  EXPECT_EQ(socket_manager_->onboardSocket(961, outer), TunnelOnboardingResult::Onboarded);
+  EXPECT_THAT(inner.node_ids_, testing::IsEmpty());
+  ASSERT_NE(taken, nullptr);
+  EXPECT_EQ(taken->ioHandle().fdDoNotUse(), 961);
+  EXPECT_TRUE(verifyFDToSocketItMap(962));
 }
 
 TEST_F(TestUpstreamSocketManager, OnboardingRefusalLeavesTheSocketParked) {

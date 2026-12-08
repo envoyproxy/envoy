@@ -2,10 +2,11 @@
 
 #include <string>
 
-#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/common/logger.h"
+#include "source/common/common/macros.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_interface.h"
+#include "source/common/network/socket_interface_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor_extension.h"
@@ -28,6 +29,21 @@ public:
     return {-1, SOCKET_ERROR_NOT_SUP};
   }
 };
+
+// Creates sockets as the default socket interface does, non-blocking and close-on-exec, whose
+// connect() fails.
+class FailingConnectSocketInterface : public Network::SocketInterfaceImpl {
+protected:
+  Network::IoHandlePtr makeSocket(int socket_fd, bool socket_v6only, Network::Socket::Type,
+                                  std::optional<int> domain,
+                                  const Network::SocketCreationOptions&) const override {
+    return std::make_unique<FailingConnectIoHandle>(socket_fd, socket_v6only, domain);
+  }
+};
+
+const FailingConnectSocketInterface& failingConnectSocketInterface() {
+  CONSTRUCT_ON_FIRST_USE(FailingConnectSocketInterface);
+}
 
 } // namespace
 
@@ -72,8 +88,13 @@ ReverseTunnelAcceptor::socket(Envoy::Network::Socket::Type socket_type,
     if (socket_manager->onboardingSlotArmed()) {
       auto socket = socket_manager->takeOnboardingSocket(node_id);
       if (socket == nullptr) {
-        return std::make_unique<FailingConnectIoHandle>(
-            Api::OsSysCallsSingleton::get().socket(AF_INET, SOCK_STREAM, 0).return_value_);
+        // Reached only when the slotted socket closes inside the onboarding call, since the
+        // socket manager checks it is parked just before. The failed connect purges the pending
+        // streams of the pool that made it, as any connect failure does. A reverse connection
+        // host's synthetic address is IPv4.
+        return failingConnectSocketInterface().socket(socket_type, Network::Address::Type::Ip,
+                                                      Network::Address::IpVersion::v4, false,
+                                                      options);
       }
       return std::make_unique<UpstreamReverseConnectionIOHandle>(std::move(socket), node_id,
                                                                  *tls_registry);

@@ -310,10 +310,17 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
 
 TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
                                                             TunnelOnboarding& onboarding) {
-  ASSERT(!onboarding_slot_.has_value());
+  // A call that the pool's connect reaches inside another would take the other call's slot.
+  if (onboarding_slot_.has_value()) {
+    ENVOY_LOG(debug,
+              "reverse_tunnel: onboarding already runs on this worker; not onboarding fd {}.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
   const auto node_it = fd_to_node_map_.find(fd);
+  const auto response_timer_it = fd_to_timer_map_.find(fd);
   if (node_it == fd_to_node_map_.end() || !fd_to_socket_it_map_.contains(fd) ||
-      draining_fds_.contains(fd)) {
+      draining_fds_.contains(fd) || response_timer_it == fd_to_timer_map_.end() ||
+      response_timer_it->second->enabled()) {
     ENVOY_LOG(debug, "reverse_tunnel: fd {} is not a parked socket; not onboarding it.", fd);
     return TunnelOnboardingResult::NotParked;
   }

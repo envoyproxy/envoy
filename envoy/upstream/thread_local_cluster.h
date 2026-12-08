@@ -31,6 +31,11 @@ public:
   bool hasActiveConnections() const { return pool_->hasActiveConnections(); };
 
   /**
+   * See documentation of Envoy::ConnectionPool::Instance.
+   */
+  bool isIdle() const { return pool_->isIdle(); }
+
+  /**
    * See documentation of Http::ConnectionPool::Instance, which says what a refusal counts and why
    * this object is fetched immediately before the call and not kept past it, since fetching another
    * pool for the host can destroy this one at once. Unlike newStream(), this does not run the

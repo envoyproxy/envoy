@@ -17,14 +17,15 @@ namespace ReverseConnection {
 enum class TunnelOnboardingResult {
   // The cluster did not opt in to onboarding.
   NotEnabled,
-  // The socket is not parked on this worker, or it is draining.
+  // The socket is not parked on this worker, it is draining, its ping awaits a response, or
+  // another onboarding call is running on this worker.
   NotParked,
   // The cluster's or the node's host's connection circuit breaker is at its limit.
   Overflow,
-  // The cluster holds max_connections hosts and none for the tunnel's node.
+  // Onboarding counts max_connections hosts and none for the tunnel's node.
   HostLimit,
-  // The cluster has no pool for the host on this worker, or the pool refused as draining or not
-  // HTTP/2.
+  // The cluster has no pool for the host on this worker, a runtime override set a pool limit, the
+  // cluster was replaced, or the pool refused as draining or not HTTP/2.
   PoolUnavailable,
   // The overload manager's connection pool load shed point refused the connection.
   LoadShed,
@@ -33,6 +34,8 @@ enum class TunnelOnboardingResult {
   // The tunnel is a connection in its node's default-priority HTTP/2 pool.
   Onboarded,
 };
+static_assert(TunnelOnboardingResult{} == TunnelOnboardingResult::NotEnabled,
+              "a value-initialized TunnelOnboardingResult must be a refusal");
 
 /**
  * Turns a parked reverse tunnel into an idle HTTP/2 connection in a reverse connection cluster's

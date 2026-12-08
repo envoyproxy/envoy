@@ -100,7 +100,10 @@ public:
   /**
    * Hand a parked socket to onboarding on this worker. While the call runs the socket sits in this
    * manager's onboarding slot, and a connect through ReverseTunnelAcceptor::socket() takes a socket
-   * only from there. The slot is disarmed before this returns. A socket the connect took belongs to
+   * only from there. The slot is disarmed before this returns. A socket whose ping awaits its
+   * response is refused, since the response would reach the HTTP/2 codec, so the caller hands a
+   * socket over after its ping is answered. A call made while another runs on this worker is
+   * refused. A socket the connect took belongs to
    * its connection, so the caller uses neither the socket's IO handle nor a reference to it after
    * the call.
    * @param fd the FD of the parked socket.
