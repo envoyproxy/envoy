@@ -1972,7 +1972,8 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ConnectionCloseRetiresTunne
   // The responder closes the tunnel itself on Connection: close and never pools it again.
   test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_cx_close_notify",
                                Eq(1));
-  test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_cx_destroy", Eq(1));
+  test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_cx_destroy_local",
+                               Eq(1));
   test_server_->waitForCounter("reverse_tunnel.handshake.accepted", Eq(2),
                                std::chrono::milliseconds(5000));
   test_server_->waitForGauge("reverse_tunnel_acceptor.nodes.test-node-id", Ge(1));
