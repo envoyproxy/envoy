@@ -25,7 +25,7 @@
 //! impl CertValidatorConfig for MyCertValidatorConfig {
 //!   fn do_verify_cert_chain(
 //!     &self,
-//!     _envoy_cert_validator: &EnvoyCertValidator,
+//!     _envoy_cert_validator: &mut EnvoyCertValidator,
 //!     certs: &[&[u8]],
 //!     host_name: &str,
 //!     is_server: bool,
@@ -63,9 +63,35 @@ impl EnvoyCertValidator {
 
   /// Set a string value in the connection's filter state with Connection life span.
   ///
+  /// Setting a key replaces its value, which frees the value that [`Self::get_filter_state`]
+  /// returned for it, so this takes `&mut self` and cannot run while such a view is held. Setting
+  /// the key after the view is dropped compiles:
+  ///
+  /// ```
+  /// use envoy_proxy_dynamic_modules_rust_sdk::cert_validator::EnvoyCertValidator;
+  ///
+  /// fn set_a_key_after_the_view(validator: &mut EnvoyCertValidator) {
+  ///   let view = validator.get_filter_state(b"key");
+  ///   drop(view);
+  ///   validator.set_filter_state(b"key", b"new value");
+  /// }
+  /// ```
+  ///
+  /// Holding the view across the setter does not:
+  ///
+  /// ```compile_fail,E0502
+  /// use envoy_proxy_dynamic_modules_rust_sdk::cert_validator::EnvoyCertValidator;
+  ///
+  /// fn use_a_view_after_the_setter(validator: &mut EnvoyCertValidator) {
+  ///   let view = validator.get_filter_state(b"key");
+  ///   validator.set_filter_state(b"key", b"new value");
+  ///   drop(view);
+  /// }
+  /// ```
+  ///
   /// Returns true if the operation was successful, false otherwise (e.g. no connection
-  /// context available or the key already exists and is read-only).
-  pub fn set_filter_state(&self, key: &[u8], value: &[u8]) -> bool {
+  /// context available).
+  pub fn set_filter_state(&mut self, key: &[u8], value: &[u8]) -> bool {
     unsafe {
       abi::envoy_dynamic_module_callback_cert_validator_set_filter_state(
         self.raw,
@@ -76,6 +102,9 @@ impl EnvoyCertValidator {
   }
 
   /// Get a string value from the connection's filter state.
+  ///
+  /// The returned buffer borrows from Envoy, so it ends before the next call of
+  /// [`Self::set_filter_state`].
   ///
   /// Returns `None` if the key is not found or no connection context is available.
   pub fn get_filter_state<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>> {
@@ -208,7 +237,8 @@ pub trait CertValidatorConfig: Send + Sync {
   /// Each certificate in `certs` is DER-encoded, with the first entry being the leaf certificate.
   ///
   /// The `envoy_cert_validator` provides access to Envoy-side operations such as reading and
-  /// writing filter state on the connection. It is only valid for the duration of this call.
+  /// writing filter state on the connection. It is only valid for the duration of this call, and
+  /// a value read from the filter state is not valid after the module writes that key again.
   ///
   /// # Arguments
   /// * `envoy_cert_validator` - The Envoy cert validator handle for accessing filter state.
@@ -217,7 +247,7 @@ pub trait CertValidatorConfig: Send + Sync {
   /// * `is_server` - True if validating client certificates on the server side.
   fn do_verify_cert_chain(
     &self,
-    envoy_cert_validator: &EnvoyCertValidator,
+    envoy_cert_validator: &mut EnvoyCertValidator,
     certs: &[&[u8]],
     host_name: &str,
     is_server: bool,
@@ -325,7 +355,7 @@ ffi_export! {
       &**raw
     };
 
-    let envoy_cert_validator = EnvoyCertValidator::new(config_envoy_ptr);
+    let mut envoy_cert_validator = EnvoyCertValidator::new(config_envoy_ptr);
 
     // `certs` may be null when `certs_count` is 0 (for example, a TLS handshake with no
     // client certificate). `slice_from_raw_or_empty` returns an empty slice for null without
@@ -341,7 +371,7 @@ ffi_export! {
       crate::ffi_helpers::str_lossy_from_raw(host_name.ptr as *const u8, host_name.length);
 
     let result = config.do_verify_cert_chain(
-      &envoy_cert_validator,
+      &mut envoy_cert_validator,
       &cert_slices,
       host_name_str.as_ref(),
       is_server,
