@@ -196,6 +196,13 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   // A conforming store cancels pending completions when it is destroyed in
   // onDestroy() (see ExternalBuffer), so this never fires once detached.
   ASSERT(*alive);
+  if (self_owner_ != nullptr && exported_reader_.expired()) {
+    onDestroy();
+    return;
+  }
+  if (status != ExternalBufferStatus::Ok) {
+    write_failed_ = true;
+  }
   const uint64_t acked = in_flight_write_size_;
   write_in_flight_ = false;
   in_flight_write_size_ = 0;
@@ -210,10 +217,13 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
     return;
   }
   if (status != ExternalBufferStatus::Ok) {
-    write_failed_ = true;
     PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
     BufferManagerPtr self = std::move(self_owner_);
     onExternalBufferError();
+    if (*alive) {
+      onDestroy();
+    }
+    self.reset();
     if (reader != nullptr) {
       reader->failExternalHandoff();
     }
