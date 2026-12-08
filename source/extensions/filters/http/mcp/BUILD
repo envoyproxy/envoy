@@ -15,7 +15,9 @@ envoy_cc_library(
     hdrs = ["mcp_json_parser.h"],
     external_deps = ["grpc_transcoding"],
     deps = [
+        "//envoy/buffer:buffer_interface",
         "//source/common/common:logger_lib",
+        "//source/common/json:json_sanitizer_lib",
         "//source/common/json/wuffs_json:wuffs_json_cursor_lib",
         "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/common/mcp:constants_lib",

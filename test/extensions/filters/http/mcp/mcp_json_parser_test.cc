@@ -1,6 +1,7 @@
 #include <string>
 
 #include "source/common/memory/stats.h"
+#include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
 #include "test/test_common/status_utility.h"
@@ -2751,6 +2752,103 @@ TEST_F(McpJsonParserTest, RewriteTraceparentWithDepth) {
   ASSERT_OK(
       McpJsonParser::rewriteTraceContext(buffer, kNewParentId, /*new_tracestate=*/"rojo=123"));
   EXPECT_EQ(buffer.toString(), kExpectedJson);
+}
+
+TEST_F(McpJsonParserTest, RewriteTracestateEscapesSpecialCharsWhenReplacing) {
+  // Note that `kJson` already contains a tracestate.
+  static constexpr absl::string_view kJson =
+      R"({
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "id": 1,
+    "params": {
+      "_meta": {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "tracestate": "rojo=123"
+      }
+    }
+  })";
+  static constexpr absl::string_view kNewParentId = "21b6bcb2a5588606";
+  // Valid W3C tracestate values may include `"` (0x22) and `\` (0x5c). Control characters are
+  // disallowed by the W3C spec, but we still test that they are defensively escaped if a caller
+  // passes an unvalidated string.
+  const std::string new_tracestate = "rojo=\"evil\",congo=a\\b\nc\td\r\x01";
+
+  Buffer::OwnedImpl buffer;
+  buffer.add(kJson);
+
+  ASSERT_OK(McpJsonParser::rewriteTraceContext(buffer, kNewParentId, new_tracestate));
+
+  const std::string rewritten_json = buffer.toString();
+  EXPECT_THAT(rewritten_json,
+              HasSubstr(R"("tracestate": "rojo=\"evil\",congo=a\\b\nc\td\r\u0001")"));
+
+  // Re-parse to confirm the rewritten JSON is valid and preserves the tracestate value.
+  ASSERT_OK(parser_->parse(rewritten_json));
+  EXPECT_TRUE(parser_->isValidMcpRequest());
+  EXPECT_THAT(parser_->getNestedValue("params._meta.tracestate"),
+              Pointee(IsStructValueString(new_tracestate)));
+}
+
+TEST_F(McpJsonParserTest, RewriteTracestateEscapesSpecialCharsWhenInserting) {
+  // Note that `kJson` does not contain a tracestate.
+  static constexpr absl::string_view kJson =
+      R"({
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "id": 1,
+    "params": {
+      "_meta": {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      }
+    }
+  })";
+  static constexpr absl::string_view kNewParentId = "21b6bcb2a5588606";
+  const std::string new_tracestate = R"(rojo="},\"injected\":true,"a\b)";
+
+  Buffer::OwnedImpl buffer;
+  buffer.add(kJson);
+
+  ASSERT_OK(McpJsonParser::rewriteTraceContext(buffer, kNewParentId, new_tracestate));
+
+  const std::string rewritten_json = buffer.toString();
+  EXPECT_THAT(rewritten_json,
+              HasSubstr(R"json(,"tracestate":"rojo=\"},\\\"injected\\\":true,\"a\\b"})json"));
+
+  ASSERT_OK(parser_->parse(rewritten_json));
+  EXPECT_TRUE(parser_->isValidMcpRequest());
+  EXPECT_THAT(parser_->getNestedValue("params._meta.tracestate"),
+              Pointee(IsStructValueString(new_tracestate)));
+  EXPECT_EQ(parser_->getNestedValue("params._meta.injected"), nullptr);
+}
+
+TEST_F(McpJsonParserTest, RewriteTracestateEscapesInvalidUtf8) {
+  static constexpr absl::string_view kJson =
+      R"({
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "id": 1,
+    "params": {
+      "_meta": {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "tracestate": "rojo=123"
+      }
+    }
+  })";
+  static constexpr absl::string_view kNewParentId = "21b6bcb2a5588606";
+  const std::string new_tracestate("rojo=\x80\"\\", 8);
+  ASSERT_FALSE(MessageUtil::isValidUtf8(new_tracestate));
+
+  Buffer::OwnedImpl buffer;
+  buffer.add(kJson);
+
+  ASSERT_OK(McpJsonParser::rewriteTraceContext(buffer, kNewParentId, new_tracestate));
+
+  const std::string rewritten_json = buffer.toString();
+  EXPECT_THAT(rewritten_json, HasSubstr(R"("tracestate": "rojo=\u0080\u0022\u005c")"));
+
+  ASSERT_OK(parser_->parse(rewritten_json));
+  EXPECT_TRUE(parser_->isValidMcpRequest());
 }
 
 } // namespace

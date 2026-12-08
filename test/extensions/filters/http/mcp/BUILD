@@ -38,6 +38,7 @@ envoy_extension_cc_test(
     extension_names = ["envoy.filters.http.mcp"],
     rbe_pool = {"coverage": {"link": "linux_x64_small"}},
     deps = [
+        "//source/common/protobuf:utility_lib",
         "//source/extensions/filters/http/mcp:mcp_json_parser_lib",
         "//test/mocks/http:http_mocks",
         "//test/mocks/server:factory_context_mocks",

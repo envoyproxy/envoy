@@ -7,6 +7,7 @@
 #include "envoy/buffer/buffer.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/json/json_sanitizer.h"
 #include "source/common/json/wuffs_json/wuffs_json_cursor.h"
 #include "source/common/tracing/tracing_validation.h"
 #include "source/extensions/tracers/opentelemetry/span_context.h"
@@ -1120,6 +1121,13 @@ absl::Status McpJsonParser::rewriteTraceContext(Buffer::Instance& body,
   edits.push_back({tp_range, std::move(new_traceparent)});
 
   if (!new_tracestate.empty()) {
+    std::string sanitize_buffer;
+    const absl::string_view sanitized = Json::sanitize(sanitize_buffer, new_tracestate);
+    if (sanitized.data() != new_tracestate.data()) {
+      // Note: `sanitize_buffer` may still contain surrounding quotes from JSON serialization;
+      // `sanitized` is the unquoted view into it.
+      new_tracestate.assign(sanitized.data(), sanitized.size());
+    }
     if (ts_range.has_value()) {
       edits.push_back({*ts_range, std::move(new_tracestate)});
     } else {
