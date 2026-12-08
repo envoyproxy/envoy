@@ -7,6 +7,7 @@
 #include "envoy/event/file_event.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/random_generator.h"
 #include "source/common/runtime/runtime_features.h"
@@ -296,22 +297,79 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
   ENVOY_LOG(trace, "reverse_tunnel: found {} sockets for node: {}.", node_sockets_it->second.size(),
             node_id);
 
-  // Fetch the socket from the accepted_reverse_connections_ and remove it from the list.
-  Network::ConnectionSocketPtr socket(std::move(node_sockets_it->second.front()));
-  node_sockets_it->second.pop_front();
-
-  const int fd = socket->ioHandle().fdDoNotUse();
-  if (counted_idle_fds_.erase(fd) != 0) {
-    decrementIdleCount(node_id);
-  }
-  const std::string& remoteConnectionKey =
-      socket->connectionInfoProvider().remoteAddress()->asString();
-
+  // Take the oldest socket of the node.
+  auto& sockets = node_sockets_it->second;
+  const Network::ConnectionSocketPtr& front = sockets.front();
   ENVOY_LOG(debug,
             "reverse_tunnel: reverse connection socket found. fd: {} connection key: {} "
             "node: {} cluster: {}.",
-            fd, remoteConnectionKey, node_id, cluster_id);
+            front->ioHandle().fdDoNotUse(),
+            front->connectionInfoProvider().remoteAddress()->asString(), node_id, cluster_id);
+  return checkOutSocket(node_id, sockets, sockets.begin(), false /* onboarded */);
+}
 
+TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
+                                                            TunnelOnboarding& onboarding) {
+  ASSERT(!onboarding_slot_.has_value());
+  const auto node_it = fd_to_node_map_.find(fd);
+  if (node_it == fd_to_node_map_.end() || !fd_to_socket_it_map_.contains(fd) ||
+      draining_fds_.contains(fd)) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} is not a parked socket; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  // Copied, since the call can close the socket and erase its entry.
+  const std::string node_id = node_it->second;
+
+  onboarding_slot_.emplace(OnboardingSlot{fd});
+  Cleanup disarm_slot([this]() { onboarding_slot_.reset(); });
+  const TunnelOnboardingResult result = onboarding.onboardTunnel(node_id);
+  if (!onboarding_slot_->taken) {
+    // A connection the pool opened without the socket fails its connect.
+    return result == TunnelOnboardingResult::Onboarded ? TunnelOnboardingResult::ConnectFailed
+                                                       : result;
+  }
+  return result == TunnelOnboardingResult::Onboarded ? result
+                                                     : TunnelOnboardingResult::ConnectFailed;
+}
+
+Network::ConnectionSocketPtr
+UpstreamSocketManager::takeOnboardingSocket(const std::string& node_id) {
+  if (!onboarding_slot_.has_value() || onboarding_slot_->fd < 0) {
+    return nullptr;
+  }
+  const int fd = onboarding_slot_->fd;
+  Cleanup empty_slot([this]() { onboarding_slot_->fd = -1; });
+
+  // The socket may have closed since onboardSocket() checked it, and a host of another node must
+  // never take it.
+  const auto node_it = fd_to_node_map_.find(fd);
+  const auto socket_it = fd_to_socket_it_map_.find(fd);
+  if (node_it == fd_to_node_map_.end() || node_it->second != node_id ||
+      socket_it == fd_to_socket_it_map_.end()) {
+    ENVOY_LOG(debug, "reverse_tunnel: onboarding slot holds no parked socket of node {}.",
+              node_id);
+    return nullptr;
+  }
+  auto sockets_it = accepted_reverse_connections_.find(node_id);
+  ASSERT(sockets_it != accepted_reverse_connections_.end());
+  onboarding_slot_->taken = true;
+  return checkOutSocket(node_id, sockets_it->second, socket_it->second, true /* onboarded */);
+}
+
+Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
+    const std::string& node_id, std::list<Network::ConnectionSocketPtr>& sockets,
+    std::list<Network::ConnectionSocketPtr>::iterator socket_it, const bool onboarded) {
+  Network::ConnectionSocketPtr socket(std::move(*socket_it));
+  sockets.erase(socket_it);
+
+  const int fd = socket->ioHandle().fdDoNotUse();
+  // An onboarded socket stays counted until it closes, so a redial still lands on the worker
+  // short of tunnels for its node.
+  if (!onboarded && counted_idle_fds_.erase(fd) != 0) {
+    decrementIdleCount(node_id);
+  }
+
+  // The read event's callback refers to the list entry erased above.
   fd_to_event_map_.erase(fd);
   fd_to_timer_map_.erase(fd);
   fd_to_ping_send_timer_map_.erase(fd);
@@ -324,14 +382,17 @@ UpstreamSocketManager::getConnectionSocket(const std::string& node_id) {
     if (auto extension = getUpstreamExtension()) {
       extension->emitSyntheticLifecycleLog(
           kLifecycleEventSocketHandoff, lifecycle_it->second, dispatcher_.timeSource(),
-          AccessLog::AccessLogType::UpstreamPoolReady, kLifecycleHandoffKindPoolToUpstream);
+          AccessLog::AccessLogType::UpstreamPoolReady,
+          onboarded ? kLifecycleHandoffKindOnboarded : kLifecycleHandoffKindPoolToUpstream);
     }
   }
 
-  auto start_time = findStartTime(fd);
-  auto extension = getUpstreamExtension();
-  if (extension && start_time.has_value()) {
-    extension->updateUpgradeTime(*start_time, dispatcher_.timeSource().monotonicTime());
+  if (!onboarded) {
+    auto start_time = findStartTime(fd);
+    auto extension = getUpstreamExtension();
+    if (extension && start_time.has_value()) {
+      extension->updateUpgradeTime(*start_time, dispatcher_.timeSource().monotonicTime());
+    }
   }
   fd_to_start_time_map_.erase(fd);
 
@@ -534,6 +595,11 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     extension->reportDisconnection(node_id, cluster_id, fd);
   }
 
+  // An idle socket and an onboarded one hold a rebalance count until they close.
+  if (counted_idle_fds_.erase(fd) != 0) {
+    decrementIdleCount(node_id);
+  }
+
   // Determine if this is an idle or used socket via O(1) iterator lookup.
   auto socket_it = fd_to_socket_it_map_.find(fd);
   if (socket_it != fd_to_socket_it_map_.end()) {
@@ -543,9 +609,6 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     ::shutdown(fd, ENVOY_SHUT_RDWR);
     accepted_reverse_connections_[node_id].erase(socket_it->second);
     fd_to_socket_it_map_.erase(socket_it);
-    if (counted_idle_fds_.erase(fd) != 0) {
-      decrementIdleCount(node_id);
-    }
 
     fd_to_event_map_.erase(fd);
     fd_to_timer_map_.erase(fd);

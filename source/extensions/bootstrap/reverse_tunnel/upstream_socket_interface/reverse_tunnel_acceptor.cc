@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/common/logger.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_interface.h"
@@ -14,6 +15,21 @@ namespace Envoy {
 namespace Extensions {
 namespace Bootstrap {
 namespace ReverseConnection {
+
+namespace {
+
+// An open socket whose connect() fails, for an onboarding connect with no socket to take, so its
+// connection closes as a connect failure.
+class FailingConnectIoHandle : public Network::IoSocketHandleImpl {
+public:
+  using Network::IoSocketHandleImpl::IoSocketHandleImpl;
+
+  Api::SysCallIntResult connect(Network::Address::InstanceConstSharedPtr) override {
+    return {-1, SOCKET_ERROR_NOT_SUP};
+  }
+};
+
+} // namespace
 
 // ReverseTunnelAcceptor implementation
 ReverseTunnelAcceptor::ReverseTunnelAcceptor(Server::Configuration::ServerFactoryContext& context)
@@ -50,6 +66,18 @@ ReverseTunnelAcceptor::socket(Envoy::Network::Socket::Type socket_type,
     // The address's logical name is the node ID.
     std::string node_id = addr->logicalName();
     ENVOY_LOG(debug, "reverse_tunnel: using node_id: {}", node_id);
+
+    // An onboarding connect takes only the socket onboarding names, so it never takes another
+    // parked socket of the node, and never falls back to connecting the synthetic address.
+    if (socket_manager->onboardingSlotArmed()) {
+      auto socket = socket_manager->takeOnboardingSocket(node_id);
+      if (socket == nullptr) {
+        return std::make_unique<FailingConnectIoHandle>(
+            Api::OsSysCallsSingleton::get().socket(AF_INET, SOCK_STREAM, 0).return_value_);
+      }
+      return std::make_unique<UpstreamReverseConnectionIOHandle>(std::move(socket), node_id,
+                                                                 *tls_registry);
+    }
 
     // Try to get a cached socket for the node.
     auto socket = socket_manager->getConnectionSocket(node_id);

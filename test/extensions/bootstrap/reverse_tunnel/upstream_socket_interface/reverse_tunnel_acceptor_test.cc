@@ -1,3 +1,5 @@
+#include <functional>
+
 #include "envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3/upstream_reverse_connection_socket_interface.pb.h"
 
 #include "source/common/network/utility.h"
@@ -9,6 +11,7 @@
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -232,6 +235,64 @@ TEST_F(TestReverseTunnelAcceptor, SocketWithAddressAndThreadLocalWithCachedSocke
       socket_interface_->socket(Network::Socket::Type::Stream, address, options);
   EXPECT_NE(another_io_handle, nullptr);
   EXPECT_EQ(dynamic_cast<UpstreamReverseConnectionIOHandle*>(another_io_handle.get()), nullptr);
+}
+
+// Takes the onboarding slot through the acceptor, as the pool's connect does.
+class AcceptorConnectOnboarding : public TunnelOnboarding {
+public:
+  explicit AcceptorConnectOnboarding(std::function<void()> connect) : connect_(std::move(connect)) {}
+
+  TunnelOnboardingResult onboardTunnel(const std::string&) override {
+    connect_();
+    return TunnelOnboardingResult::Onboarded;
+  }
+
+private:
+  std::function<void()> connect_;
+};
+
+TEST_F(TestReverseTunnelAcceptor, OnboardingConnectTakesOnlyTheSlottedSocket) {
+  setupThreadLocalSlot();
+  auto* tls_socket_manager = socket_interface_->getLocalRegistry()->socketManager();
+  tls_socket_manager->addConnectionSocket("test-node", "test-cluster", createMockSocket(301),
+                                          std::chrono::seconds(30));
+  tls_socket_manager->addConnectionSocket("test-node", "test-cluster", createMockSocket(302),
+                                          std::chrono::seconds(30));
+  auto address = createAddressWithLogicalName("test-node");
+  Network::SocketCreationOptions options;
+
+  Network::IoHandlePtr onboarded;
+  Network::IoHandlePtr empty_slot;
+  AcceptorConnectOnboarding onboarding([&]() {
+    onboarded = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
+    empty_slot = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
+  });
+  EXPECT_EQ(tls_socket_manager->onboardSocket(302, onboarding),
+            TunnelOnboardingResult::Onboarded);
+
+  auto* upstream_io_handle = dynamic_cast<UpstreamReverseConnectionIOHandle*>(onboarded.get());
+  ASSERT_NE(upstream_io_handle, nullptr);
+  EXPECT_EQ(upstream_io_handle->getSocket().ioHandle().fdDoNotUse(), 302);
+
+  // A connect that finds the slot empty gets an open socket whose connect fails, and neither the
+  // older socket nor the fallback to a real connect.
+  ASSERT_NE(empty_slot, nullptr);
+  EXPECT_EQ(dynamic_cast<UpstreamReverseConnectionIOHandle*>(empty_slot.get()), nullptr);
+  EXPECT_TRUE(empty_slot->isOpen());
+  const Api::SysCallIntResult connect_result = empty_slot->connect(address);
+  EXPECT_EQ(connect_result.return_value_, -1);
+  EXPECT_EQ(connect_result.errno_, SOCKET_ERROR_NOT_SUP);
+  EXPECT_EQ(
+      TestUtility::findCounter(stats_store_, "test_scope.test_prefix.fallback_no_reverse_socket"),
+      nullptr);
+
+  // Outside onboarding the older socket is a request's.
+  auto request_io_handle =
+      socket_interface_->socket(Network::Socket::Type::Stream, address, options);
+  auto* request_upstream_io_handle =
+      dynamic_cast<UpstreamReverseConnectionIOHandle*>(request_io_handle.get());
+  ASSERT_NE(request_upstream_io_handle, nullptr);
+  EXPECT_EQ(request_upstream_io_handle->getSocket().ioHandle().fdDoNotUse(), 301);
 }
 
 TEST_F(TestReverseTunnelAcceptor, IpFamilySupported) {

@@ -1,0 +1,60 @@
+#pragma once
+
+#include <string>
+
+#include "envoy/common/pure.h"
+
+namespace Envoy {
+namespace Extensions {
+namespace Bootstrap {
+namespace ReverseConnection {
+
+/**
+ * The outcome of handing a parked reverse tunnel to onboarding. NotEnabled is first, so a
+ * value-initialized result reads as a refusal. Every result but Onboarded leaves the tunnel parked,
+ * except ConnectFailed after the connect took the tunnel, which then closes with its connection.
+ */
+enum class TunnelOnboardingResult {
+  // The cluster did not opt in to onboarding.
+  NotEnabled,
+  // The socket is not parked on this worker, or it is draining.
+  NotParked,
+  // The cluster's or the node's host's connection circuit breaker is at its limit.
+  Overflow,
+  // The cluster holds max_connections hosts and none for the tunnel's node.
+  HostLimit,
+  // The cluster has no pool for the host on this worker, or the pool refused as draining or not
+  // HTTP/2.
+  PoolUnavailable,
+  // The overload manager's connection pool load shed point refused the connection.
+  LoadShed,
+  // The pool's connection did not take the tunnel, or the pool could not create the connection.
+  ConnectFailed,
+  // The tunnel is a connection in its node's default-priority HTTP/2 pool.
+  Onboarded,
+};
+
+/**
+ * Turns a parked reverse tunnel into an idle HTTP/2 connection in a reverse connection cluster's
+ * pool. A reverse connection cluster's per-worker load balancer implements it, so a caller on a
+ * worker reaches it through that worker's thread local cluster. The caller is the worker's
+ * UpstreamSocketManager::onboardSocket(), which arms the slot the pool's connect takes the tunnel
+ * from.
+ */
+class TunnelOnboarding {
+public:
+  virtual ~TunnelOnboarding() = default;
+
+  /**
+   * Opens one idle connection in the default-priority pool of node_id's host on the calling
+   * worker, creating the host if the cluster's bounds allow it. Called only on a worker.
+   * @param node_id the node the tunnel registered, tenant-scoped under tenant isolation.
+   * @return Onboarded if the pool opened the connection, or why it did not.
+   */
+  virtual TunnelOnboardingResult onboardTunnel(const std::string& node_id) PURE;
+};
+
+} // namespace ReverseConnection
+} // namespace Bootstrap
+} // namespace Extensions
+} // namespace Envoy
