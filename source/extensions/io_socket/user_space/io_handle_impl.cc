@@ -47,6 +47,13 @@ uint64_t moveUpTo(Buffer::Instance& dst, Buffer::Instance& src, uint64_t max_len
   dst.move(src, res, /*reset_drain_trackers_and_accounting=*/true);
   return res;
 }
+
+bool shouldReturnConnReset(bool receive_data_reset, uint64_t pending_data_length) {
+  return receive_data_reset &&
+         (pending_data_length == 0 ||
+          !Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.user_space_socket_read_pending_data_before_rst"));
+}
 } // namespace
 
 const Network::Address::InstanceConstSharedPtr& IoHandleImpl::getCommonInternalAddress() {
@@ -128,10 +135,10 @@ Api::IoCallUint64Result IoHandleImpl::readv(uint64_t max_length, Buffer::RawSlic
   if (!isOpen()) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_BADF)};
   }
+  if (shouldReturnConnReset(receive_data_reset_, pending_received_data_.length())) {
+    return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
+  }
   if (pending_received_data_.length() == 0) {
-    if (receive_data_reset_) {
-      return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
-    }
     if (receive_data_end_stream_) {
       return {0, Api::IoError::none()};
     } else {
@@ -165,10 +172,10 @@ Api::IoCallUint64Result IoHandleImpl::read(Buffer::Instance& buffer,
   if (!isOpen()) {
     return {0, Network::IoSocketError::create(SOCKET_ERROR_BADF)};
   }
+  if (shouldReturnConnReset(receive_data_reset_, pending_received_data_.length())) {
+    return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
+  }
   if (pending_received_data_.length() == 0) {
-    if (receive_data_reset_) {
-      return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
-    }
     if (receive_data_end_stream_) {
       return {0, Api::IoError::none()};
     } else {
@@ -281,11 +288,11 @@ Api::IoCallUint64Result IoHandleImpl::recv(void* buffer, size_t length, int flag
   if (!isOpen()) {
     return {0, Network::IoSocketError::getIoSocketEbadfError()};
   }
+  if (shouldReturnConnReset(receive_data_reset_, pending_received_data_.length())) {
+    return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
+  }
   // No data and the writer closed.
   if (pending_received_data_.length() == 0) {
-    if (receive_data_reset_) {
-      return {0, Network::IoSocketError::create(SOCKET_ERROR_CONNRESET)};
-    }
     if (receive_data_end_stream_) {
       return {0, Api::IoError::none()};
     } else {

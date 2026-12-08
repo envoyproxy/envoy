@@ -244,6 +244,9 @@ RUNTIME_GUARD(envoy_reloadable_features_use_response_decoder_handle);
 // they read is empty, instead of passing that prefix as a string and relying on every filter to
 // prepend it to its stat names itself.
 RUNTIME_GUARD(envoy_reloadable_features_use_stats_prefix_scope_for_http_filter);
+// When enabled, user-space sockets drain any pending received data before returning ECONNRESET
+// after an abortive close from the peer. Disable to return ECONNRESET immediately.
+RUNTIME_GUARD(envoy_reloadable_features_user_space_socket_read_pending_data_before_rst);
 // When an on-demand VHDS request asks for an alias the server has already answered (including
 // with an empty resource meaning the virtual host doesn't exist), answer it from the published
 // route configuration instead of sending another VHDS request and waiting for the response.

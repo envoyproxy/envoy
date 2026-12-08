@@ -316,6 +316,43 @@ TEST_P(InternalAbortResetConnectionImplTest,
   EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset, client_->detectedCloseType());
 }
 
+TEST_P(InternalAbortResetConnectionImplTest, AbortResetDropsPendingDataWhenDrainGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_read_pending_data_before_rst", "false"}});
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  client_->enableHalfClose(GetParam());
+  auto read_filter = std::make_shared<NiceMock<Network::MockReadFilter>>();
+  client_->addReadFilter(read_filter);
+  client_->addConnectionCallbacks(connection_callbacks);
+  client_->connect();
+  client_->noDelay(true);
+
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  const std::string early_response =
+      "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  Buffer::OwnedImpl buf_to_write(early_response);
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  EXPECT_CALL(*read_filter, onData(_, _)).Times(0);
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset, client_->detectedCloseType());
+}
+
 INSTANTIATE_TEST_SUITE_P(HalfClose, InternalAbortResetConnectionImplTest, testing::Bool());
 
 // With half-close enabled and the feature on, a peer full close delivers all pending data with

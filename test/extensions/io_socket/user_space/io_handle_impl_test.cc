@@ -1614,6 +1614,45 @@ TEST_F(IoHandleImplTest, ResetCloseAfterShutdownWriteDrainsPendingDataBeforeConn
   EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, reset_res.err_->getErrorCode());
 }
 
+TEST_F(IoHandleImplTest, ResetCloseReturnsConnectionResetImmediatelyWhenDrainGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_read_pending_data_before_rst", "false"}});
+
+  Buffer::OwnedImpl buf_to_write("hello world");
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  EXPECT_EQ(0, read_buf.length());
+  ASSERT_NE(nullptr, read_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
+
+  auto [guard, slice] = allocateOneSlice(1024);
+  auto readv_res = io_handle_->readv(1024, &slice, 1);
+  EXPECT_FALSE(readv_res.ok());
+  EXPECT_EQ(0, readv_res.return_value_);
+  ASSERT_NE(nullptr, readv_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, readv_res.err_->getErrorCode());
+
+  auto peek_res = io_handle_->recv(buf_.data(), buf_.size(), MSG_PEEK);
+  EXPECT_FALSE(peek_res.ok());
+  EXPECT_EQ(0, peek_res.return_value_);
+  ASSERT_NE(nullptr, peek_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, peek_res.err_->getErrorCode());
+
+  auto recv_res = io_handle_->recv(buf_.data(), buf_.size(), 0);
+  EXPECT_FALSE(recv_res.ok());
+  EXPECT_EQ(0, recv_res.return_value_);
+  ASSERT_NE(nullptr, recv_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, recv_res.err_->getErrorCode());
+}
+
 } // namespace
 } // namespace UserSpace
 } // namespace IoSocket
