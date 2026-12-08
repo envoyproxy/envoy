@@ -27,9 +27,9 @@ Network::Utility::OriginalDstLookup OriginalDstFilter::lookupOriginalDst(Network
 void OriginalDstFilter::recordLookup(const Network::Utility::OriginalDstLookup& lookup) {
   const OriginalDstStats& stats = config_->stats();
   if (lookup.address == nullptr) {
-    // The errno comes from the failed lookup itself. ENOENT means that no connection tracking
+    // The errno comes from the failed lookup itself. `ENOENT` means that no connection tracking
     // entry matches the connection, such as in a network namespace that tracks no connections,
-    // and ENOPROTOOPT that nothing serves the option, such as on a host without connection
+    // and `ENOPROTOOPT` that nothing serves the option, such as on a host without connection
     // tracking.
     if (lookup.lookup_errno == ENOENT) {
       stats.lookup_not_found_.inc();
