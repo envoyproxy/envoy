@@ -33,8 +33,9 @@ void BufferManager::onDestroy() {
   destroyed_ = true;
   *alive_ = false;
   bridge_.unregisterClient(bridge_adapter_);
-  PayloadReaderSharedPtr reader = exported_reader_.lock();
-  exported_reader_.reset();
+  // Move onto the stack before bridge_.releaseUnacked() so teardown does not read `this` after an
+  // external callback or pin the reader across it.
+  std::weak_ptr<PayloadReader> weak_reader = std::exchange(exported_reader_, {});
   const bool had_buffer = (buffer_ != nullptr);
   const uint64_t unacked = had_buffer ? (in_flight_write_size_ + pending_.length()) : 0;
   write_in_flight_ = false;
@@ -47,7 +48,8 @@ void BufferManager::onDestroy() {
   if (unacked > 0) {
     bridge_.releaseUnacked(unacked);
   }
-  if (reader != nullptr && !reader->allBytesReadable()) {
+  // Wake any coroutine parked on a pending external handoff so teardown fails it promptly.
+  if (PayloadReaderSharedPtr reader = weak_reader.lock(); reader != nullptr) {
     reader->failExternalHandoff();
   }
 }
@@ -90,7 +92,9 @@ void BufferManager::onData(Buffer::Instance& data, bool end_stream) {
     buffer_ = buffer_factory_.createBuffer(bridge_.dispatcher());
     // Everything held so far now needs a write to become readable, so all of it counts.
     bridge_.addUnacked(pending_.length());
-    if (!*alive || destroyed_) {
+    // bridge_.addUnacked() may trigger onIngestPaused() -> synchronous write failure -> onDestroy()
+    // (and free `this`), which flips `*alive` to false.
+    if (!*alive) {
       return;
     }
     maybeIssueWrite();
@@ -101,7 +105,7 @@ void BufferManager::onData(Buffer::Instance& data, bool end_stream) {
   // maybeIssueWrite() flushes the queued backlog to the buffer as a single write once it is worth
   // doing (batching small frames up to WriteFlushThreshold).
   bridge_.addUnacked(accepted);
-  if (!*alive || destroyed_) {
+  if (!*alive) {
     return;
   }
   maybeIssueWrite();
@@ -109,9 +113,6 @@ void BufferManager::onData(Buffer::Instance& data, bool end_stream) {
 
 void BufferManager::endStream() {
   end_stream_seen_ = true;
-  if (destroyed_ || write_failed_) {
-    return;
-  }
   ENVOY_LOG(trace, "ai_protocol_manager: stream complete");
   // No more data is coming: flush whatever is batched, even below the threshold.
   maybeIssueWrite();
@@ -178,7 +179,7 @@ void BufferManager::maybeIssueWrite() {
   end_stream_flushed_ = end_stream_seen_;
   std::shared_ptr<bool> alive = alive_;
   buffer_->write(std::move(owned), end_stream_seen_, [this, alive](ExternalBufferStatus status) {
-    if (!*alive || destroyed_) {
+    if (!*alive) {
       return;
     }
     onWriteComplete(status);
@@ -196,7 +197,7 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   // Let the source resume if the not-yet-durable total has fallen below the low
   // watermark.
   bridge_.releaseUnacked(acked);
-  if (!*alive || destroyed_) {
+  if (!*alive) {
     return;
   }
   if (self_owner_ != nullptr && exported_reader_.expired()) {
@@ -205,7 +206,7 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   }
   if (status != ExternalBufferStatus::Ok) {
     write_failed_ = true;
-    PayloadReaderSharedPtr reader = exported_reader_.lock();
+    PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
     BufferManagerPtr self = std::move(self_owner_);
     onExternalBufferError();
     if (reader != nullptr) {
@@ -215,11 +216,12 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   }
 
   maybeIssueWrite();
-  if (!*alive || destroyed_) {
+  if (!*alive) {
     return;
   }
   if (!write_in_flight_ && pending_.length() == 0) {
-    if (PayloadReaderSharedPtr reader = exported_reader_.lock(); reader != nullptr) {
+    if (PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
+        reader != nullptr) {
       std::shared_ptr<ExternalBuffer> buf = std::move(buffer_);
       reader->completeExternalHandoff(std::move(buf));
     }
