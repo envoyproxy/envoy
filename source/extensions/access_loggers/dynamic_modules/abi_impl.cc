@@ -742,6 +742,39 @@ bool envoy_dynamic_module_callback_access_logger_get_local_reply_body(
   return ContextAccessor::getLocalReplyBody(*logger->log_context_, result);
 }
 
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto value =
+      ContextAccessor::getFilterStateField(*logger->stream_info_, source, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto value =
+      ContextAccessor::getFilterStateField(*logger->stream_info_, source, key, field);
+  const auto* number_value = absl::get_if<int64_t>(&value);
+  if (number_value == nullptr) {
+    return false;
+  }
+  *result = *number_value;
+  return true;
+}
+
 // -----------------------------------------------------------------------------
 // Access Logger Callbacks - Tracing
 // -----------------------------------------------------------------------------
