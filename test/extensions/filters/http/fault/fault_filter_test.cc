@@ -502,7 +502,7 @@ TEST_F(FaultFilterTest, AbortWithGrpcStatus) {
                  const std::optional<Grpc::Status::GrpcStatus> grpc_status,
                  absl::string_view details) {
             Http::Utility::sendLocalReply(
-                decoder_filter_callbacks_.stream_destroyed_,
+                [this]() { return decoder_filter_callbacks_.stream_destroyed_; },
                 Http::Utility::EncodeFunctions{
                     modify_headers, nullptr,
                     [this, details](Http::ResponseHeaderMapPtr&& headers, bool end_stream) {
