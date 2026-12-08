@@ -4,7 +4,7 @@
 `start_date`, in turn, by GitHub login. The weeks are from midnight UTC.
 
 - When it changes on `main`, the `Envoy/CI report` workflow publishes it to the postsubmit bucket,
-  within 15 minutes, as what the [CI site](https://storage.googleapis.com/envoy-cncf-postsubmit/ci/index.html#/oncall)
+  within 15 minutes, as what the [CI site](https://www.envoyproxy.io/ci/#/oncall)
   shows, and as [a calendar](https://storage.googleapis.com/envoy-cncf-postsubmit/oncall/rotation.ics)
   which can be subscribed to.
 - `//tools/repo:notify` reads it to say who is on-call in Slack. Everyone in it must be a
