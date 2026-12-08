@@ -27,6 +27,7 @@ namespace Stats {
 const char ThreadLocalStoreImpl::DeleteScopeSync[] = "delete-scope";
 const char ThreadLocalStoreImpl::IterateScopeSync[] = "iterate-scope";
 const char ThreadLocalStoreImpl::MainDispatcherCleanupSync[] = "main-dispatcher-cleanup";
+const char ThreadLocalStoreImpl::ShutdownThreadingSync[] = "shutdown-threading";
 
 ThreadLocalStoreImpl::ThreadLocalStoreImpl(Allocator& alloc)
     : alloc_(alloc), tag_producer_(std::make_unique<TagProducerImpl>()),
@@ -284,6 +285,7 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 
 void ThreadLocalStoreImpl::shutdownThreading() {
   ASSERT(!tls_.has_value() || tls_->isShutdown());
+  sync_.syncPoint(ShutdownThreadingSync);
 
   // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
   // so neither central_cache_entries_to_cleanup_.clear() below nor a concurrent

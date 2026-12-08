@@ -28,6 +28,7 @@
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_split.h"
@@ -3736,6 +3737,40 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingPendingScopeHistogramRelease)
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
+// Regression test verifying that a worker releasing the final reference to a
+// ParentHistogramImpl while shutdownThreading() is paused just before acquiring
+// hist_mutex_ cannot observe shutting_down_ == true and free the histogram
+// without removing it from histogram_set_.
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+
+  ParentHistogramSharedPtr sole_histogram;
+  {
+    ScopeSharedPtr temp_scope = store_->createScope("concurrent_shutdown.");
+    temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+    ASSERT_EQ(1, store_->histograms().size());
+    sole_histogram = store_->histograms()[0];
+  }
+  ASSERT_EQ(1, sole_histogram.use_count());
+
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  tls_.shutdownGlobalThreading();
+
+  store_->sync().enable();
+  store_->sync().waitOn(ThreadLocalStoreImpl::ShutdownThreadingSync);
+
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+  Thread::ThreadPtr worker = thread_factory.createThread([&]() {
+    store_->sync().barrierOn(ThreadLocalStoreImpl::ShutdownThreadingSync);
+    sole_histogram.reset();
+    store_->sync().signal(ThreadLocalStoreImpl::ShutdownThreadingSync);
+  });
+
+  store_->shutdownThreading();
+  worker->join();
   tls_.shutdownThread();
 }
 
