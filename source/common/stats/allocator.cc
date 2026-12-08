@@ -110,8 +110,8 @@ public:
     }
     // Another thread may call incRefCount at this point. The lock path still does the right thing
     // because the stat is not freed if ref_count_ is not 0.
-    // Cache alloc_ on the stack before enqueueing: once deferred_deleter_.enqueue()
-    // queues `metric`, the main thread can delete `this` before enqueue() returns.
+    // Cache `alloc_` on the stack before enqueueing: once `deferred_deleter_.enqueue()`
+    // queues `metric`, the main thread can delete `this` before `enqueue()` returns.
     Allocator& alloc = alloc_;
     Metric* metric = nullptr;
     {

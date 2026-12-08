@@ -38,12 +38,12 @@ public:
    * Disables deferred deletion and synchronously drains any stats already
    * queued for main-thread deletion. Must be called on the main thread after
    * worker threads have stopped (or in single-threaded tests) and before
-   * destroying the Allocator.
+   * destroying the `Allocator`.
    */
   void shutdownThreading();
 
-  // Returns true while main-thread deferred deletion is active (between
-  // initializeThreading() and shutdownThreading()). Used to enforce debug
+  // Returns `true` while main-thread deferred deletion is active (between
+  // `initializeThreading()` and `shutdownThreading()`). Used to enforce debug
   // assertions that stats are only destroyed on the main thread during that phase.
   bool deferredDeleteActive() const { return deferred_deleter_.active(); }
 
@@ -176,8 +176,8 @@ private:
 
   Thread::ThreadSynchronizer sync_;
 
-  // Deferred main-thread deletion state. Must be declared before deleted_*_ so
-  // it remains alive while deleted_*_ destructors call decRefCount().
+  // Deferred main-thread deletion state. Must be declared before `deleted_*_` so
+  // it remains alive while `deleted_*_` destructors call `decRefCount()`.
   DeferredMetricDeleter deferred_deleter_;
 
   // Retain storage for deleted stats; these are no longer in maps because

@@ -659,8 +659,8 @@ private:
   // can be a large number of histograms, all of which are released at once,
   // (e.g. when a scope is deleted), it is likely more efficient to batch their
   // cleanup, which would otherwise entail a post() per histogram per thread.
-  // Declared before deleted_histograms_ so these fields remain alive while
-  // deleted_histograms_ destructors call decHistogramRefCount().
+  // Declared before `deleted_histograms_` so these fields remain alive while
+  // `deleted_histograms_` destructors call `decHistogramRefCount()`.
   std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
   DeferredMetricDeleter histogram_deleter_;
 

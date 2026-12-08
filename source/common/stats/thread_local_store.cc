@@ -291,9 +291,9 @@ void ThreadLocalStoreImpl::shutdownThreading() {
 
   {
     Thread::LockGuard lock(hist_mutex_);
-    // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
-    // so a worker releasing the final reference to a ParentHistogramImpl cannot
-    // observe shutting_down_ == true, skip erasing from histogram_set_, and free
+    // Set `shutting_down_` and mark/clear `histogram_set_` together under `hist_mutex_`
+    // so a worker releasing the final reference to a `ParentHistogramImpl` cannot
+    // observe `shutting_down_ == true`, skip erasing from `histogram_set_`, and free
     // the histogram before the loop below marks it as shutting down.
     shutting_down_ = true;
     for (ParentHistogramImpl* histogram : histogram_set_) {

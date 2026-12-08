@@ -1,6 +1,7 @@
 #include <cmath>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -843,15 +844,14 @@ TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
 
   alloc_.initializeThreading(dispatcher);
 
-  StatNameManagedStorage c_name("deferred.counter", symbol_table_);
-  StatNameManagedStorage g_name("deferred.gauge", symbol_table_);
-  StatNameManagedStorage t_name("deferred.text", symbol_table_);
-  const uint64_t symbols_before_stats = symbol_table_.numSymbols();
+  std::optional<StatNameManagedStorage> c_name(std::in_place, "deferred.counter", symbol_table_);
+  std::optional<StatNameManagedStorage> g_name(std::in_place, "deferred.gauge", symbol_table_);
+  std::optional<StatNameManagedStorage> t_name(std::in_place, "deferred.text", symbol_table_);
 
-  CounterSharedPtr c1 = alloc_.makeCounter(c_name.statName(), c_name.statName(), {});
+  CounterSharedPtr c1 = alloc_.makeCounter(c_name->statName(), c_name->statName(), {});
   GaugeSharedPtr g1 =
-      alloc_.makeGauge(g_name.statName(), g_name.statName(), {}, Gauge::ImportMode::Accumulate);
-  TextReadoutSharedPtr t1 = alloc_.makeTextReadout(t_name.statName(), t_name.statName(), {});
+      alloc_.makeGauge(g_name->statName(), g_name->statName(), {}, Gauge::ImportMode::Accumulate);
+  TextReadoutSharedPtr t1 = alloc_.makeTextReadout(t_name->statName(), t_name->statName(), {});
   c1->add(42);
   g1->set(7);
   t1->set("hello");
@@ -866,22 +866,27 @@ TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
 
   // All three drops coalesce into a single posted main-thread drain callback.
   EXPECT_EQ(1, posted_callbacks.size());
-  EXPECT_EQ(nullptr, alloc_.findCounter(c_name.statName()));
-  EXPECT_EQ(nullptr, alloc_.findGauge(g_name.statName()));
-  EXPECT_EQ(nullptr, alloc_.findTextReadout(t_name.statName()));
+  EXPECT_EQ(nullptr, alloc_.findCounter(c_name->statName()));
+  EXPECT_EQ(nullptr, alloc_.findGauge(g_name->statName()));
+  EXPECT_EQ(nullptr, alloc_.findTextReadout(t_name->statName()));
 
   // Raw pointers remain valid and readable until the main-thread drain runs.
   EXPECT_EQ(42, c1_raw->value());
   EXPECT_EQ(7, g1_raw->value());
   EXPECT_EQ("hello", t1_raw->value());
 
-  // Re-creating a counter with the same StatName while c1 is queued yields a fresh object.
-  CounterSharedPtr c2 = alloc_.makeCounter(c_name.statName(), c_name.statName(), {});
+  // Re-creating a counter with the same `StatName` while `c1` is queued yields a fresh object.
+  CounterSharedPtr c2 = alloc_.makeCounter(c_name->statName(), c_name->statName(), {});
   EXPECT_NE(c1_raw, c2.get());
   EXPECT_EQ(0, c2->value());
   c2->add(99);
 
-  // Run the posted drain: c1, g1, t1 are deleted; c2 remains alive.
+  // Release the test-owned name storages so only the stats themselves retain symbols.
+  c_name.reset();
+  g_name.reset();
+  t_name.reset();
+
+  // Run the posted drain: `c1`, `g1`, `t1` are deleted; `c2` remains alive.
   ASSERT_EQ(1, posted_callbacks.size());
   auto cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
@@ -889,14 +894,17 @@ TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
   EXPECT_TRUE(posted_callbacks.empty());
   EXPECT_EQ(99, c2->value());
 
-  // Drop c2 and drain; all stat-owned symbol references are freed.
+  // Drop `c2`: while queued, its symbols are still retained.
   c2.reset();
   ASSERT_EQ(1, posted_callbacks.size());
+  EXPECT_GT(symbol_table_.numSymbols(), num_base_symbols_);
+
+  // Drain `c2` before `shutdownThreading()` so any undrained stat fails this check.
   cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
   cb();
   EXPECT_TRUE(posted_callbacks.empty());
-  EXPECT_EQ(symbols_before_stats, symbol_table_.numSymbols());
+  EXPECT_EQ(num_base_symbols_, symbol_table_.numSymbols());
 
   alloc_.shutdownThreading();
 }

@@ -77,6 +77,7 @@ envoy_cc_library(
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:stats_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:lock_guard_lib",
         "//source/common/common:thread_annotations",
         "//source/common/common:thread_lib",
         "//source/common/common:thread_synchronizer_lib",
