@@ -130,6 +130,7 @@ RUNTIME_GUARD(envoy_reloadable_features_filter_manager_forward_held_trailers);
 // TODO(wbpcode): flip to true once those extensions have had time to adapt.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_filter_manager_per_filter_buffer);
 RUNTIME_GUARD(envoy_reloadable_features_fix_http3_early_data_timing);
+RUNTIME_GUARD(envoy_reloadable_features_flush_clear_text_before_secure_transport);
 RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
 RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control);
 RUNTIME_GUARD(envoy_reloadable_features_happy_eyeballs_sort_non_ip_addresses);

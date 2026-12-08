@@ -6042,9 +6042,13 @@ bool envoy_dynamic_module_callback_network_filter_flush_access_log(
  * downstream connection's transport socket is of startTLS type. At the moment it is the only
  * transport socket type which can be programmatically converted from non-secure to secure mode.
  *
+ * Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ * call can run the module's connection event and write buffer watermark hooks, and close the
+ * connection before it returns. A false return means that no switch happened and is final when
+ * the connection was closed. See Network::Connection::startSecureTransport() for every case.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- * @return true if the downstream transport was successfully converted to secure mode, false
- * otherwise.
+ * @return true if secure transport is active on the downstream connection when this call returns.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
@@ -6059,9 +6063,13 @@ bool envoy_dynamic_module_callback_network_filter_start_downstream_secure_transp
  * it is the only transport socket type which can be programmatically converted from non-secure
  * mode to secure mode.
  *
+ * Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ * so this call can run connection callbacks, which may reach the module's hooks, and close the
+ * upstream connection before it returns. A false return means that no switch happened and is final
+ * when the connection was closed. See Network::Connection::startSecureTransport() for every case.
+ *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- * @return true if the upstream transport was successfully converted to secure mode, false
- * otherwise.
+ * @return true if secure transport is active on the upstream connection when this call returns.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
