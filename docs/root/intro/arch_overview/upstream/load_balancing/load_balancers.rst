@@ -90,9 +90,12 @@ Weighted least request
 ^^^^^^^^^^^^^^^^^^^^^^
 
 The least request load balancer uses different algorithms depending on whether hosts have the
-same or different weights.
+same or different weights, and on whether
+:ref:`active_request_bias<envoy_v3_api_field_config.cluster.v3.Cluster.LeastRequestLbConfig.active_request_bias>`
+is explicitly configured.
 
-* *all weights equal*: An O(1) algorithm which selects N random available hosts as specified in the
+* *all weights equal and no active request bias configured*: An O(1) algorithm which selects N
+  random available hosts as specified in the
   :ref:`configuration <envoy_v3_api_msg_config.cluster.v3.Cluster.LeastRequestLbConfig>` (2 by default) and picks the
   host which has the fewest active requests (`Mitzenmacher et al.
   <https://www.eecs.harvard.edu/~michaelm/postscripts/handbook2001.pdf>`_ has shown that this
@@ -101,9 +104,11 @@ same or different weights.
   active requests on those hosts increases. P2C selection is particularly useful for load
   balancer implementations due to its resistance to
   `herding behavior <https://en.wikipedia.org/wiki/Thundering_herd_problem>`_.
-* *all weights not equal*:  If two or more hosts in the cluster have different load balancing
-  weights, the load balancer shifts into a mode where it uses a weighted round robin schedule in
-  which weights are dynamically adjusted based on the host's request load at the time of selection.
+* *all weights not equal, or active request bias configured*:  If two or more hosts in the cluster
+  have different load balancing weights, or if ``active_request_bias`` is explicitly configured
+  (even to its default value), the load balancer shifts into a mode where it uses a weighted round
+  robin schedule in which weights are dynamically adjusted based on the host's request load at the
+  time of selection.
 
   In this case the weights are calculated at the time a host is picked using the following formula:
 

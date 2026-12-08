@@ -62,18 +62,20 @@ protected:
     count_pending_requests_ = Runtime::runtimeFeatureEnabled(
         "envoy.reloadable_features.least_request_lb_count_pending_requests");
 
-    always_use_weighted_selection_ =
-        active_request_bias_runtime_ != std::nullopt &&
-        Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.least_request_lb_active_request_bias_forces_weighted");
-
     EdfLoadBalancerBase::refresh(priority);
   }
 
 private:
   void refreshHostSource(const HostsSource&) override {}
   double hostWeight(const Host& host) const override;
-  bool alwaysUseWeightedSelection() const override { return always_use_weighted_selection_; }
+  // Use weighted selection even when all host weights are equal if `active_request_bias` is
+  // explicitly configured. This is only evaluated when the scheduler is rebuilt on refresh, not in
+  // the request path.
+  bool alwaysUseWeightedSelection() const override {
+    return active_request_bias_runtime_ != std::nullopt &&
+           Runtime::runtimeFeatureEnabled(
+               "envoy.reloadable_features.least_request_lb_active_request_bias_forces_weighted");
+  }
   HostConstSharedPtr unweightedHostPeek(const HostVector& hosts_to_use,
                                         const HostsSource& source) override;
   HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,
@@ -93,12 +95,6 @@ private:
   // consistency reasons and refreshed in `LeastRequestLoadBalancer::refresh(uint32_t priority)`
   // whenever a `HostSet` is updated.
   bool count_pending_requests_{};
-
-  // Whether to use weighted selection even when all host weights are equal. True when
-  // `active_request_bias` is explicitly configured. Cached for performance and consistency reasons
-  // and refreshed in `LeastRequestLoadBalancer::refresh(uint32_t priority)` whenever a `HostSet`
-  // is updated.
-  bool always_use_weighted_selection_{};
 
   const std::optional<Runtime::Double> active_request_bias_runtime_;
   const envoy::extensions::load_balancing_policies::least_request::v3::LeastRequest::SelectionMethod
