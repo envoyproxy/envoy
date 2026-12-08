@@ -1938,10 +1938,107 @@ TEST_F(RouterTest, UpstreamResponseEndStreamReportsRequestComplete) {
   testing::Mock::VerifyAndClearExpectations(&outlier_detector);
 
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
-  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
-      .Times(1);
+  EXPECT_CALL(outlier_detector,
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
   Buffer::OwnedImpl body("body");
   response_decoder->decodeData(body, true);
+}
+
+// Sends a bodiless request and returns the decoder the response arrives on, with every outlier
+// report allowed except the ones the test pins afterwards.
+class RouterRequestCompleteReportTest : public RouterTest {
+public:
+  void startRequest() {
+    expectNewStreamWithImmediateEncoder(encoder_, &response_decoder_, Http::Protocol::Http10);
+    expectResponseTimerCreate();
+    HttpTestUtility::addDefaultHeaders(headers_);
+    router_->decodeHeaders(headers_, true);
+    EXPECT_CALL(outlierDetector(), putResult(_, _)).Times(testing::AnyNumber());
+  }
+
+  Upstream::Outlier::MockDetectorHostMonitor& outlierDetector() {
+    return cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  }
+
+  // The router keeps a reference to the request headers.
+  Http::TestRequestHeaderMapImpl headers_;
+  NiceMock<Http::MockRequestEncoder> encoder_;
+  Http::ResponseDecoder* response_decoder_{};
+};
+
+TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnHeadersReportsCompleteOnce) {
+  startRequest();
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
+  response_decoder_->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(RouterRequestCompleteReportTest, ResponseEndingOnTrailersReportsCompleteOnce) {
+  startRequest();
+  response_decoder_->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _));
+  response_decoder_->decodeTrailers(
+      Http::ResponseTrailerMapPtr(new Http::TestResponseTrailerMapImpl{{"some", "trailer"}}));
+}
+
+TEST_F(RouterRequestCompleteReportTest, NoCompleteReportWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.outlier_split_local_origin_request_failures", "false"}});
+  startRequest();
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  response_decoder_->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(RouterRequestCompleteReportTest, NoCompleteReportOnUpstreamReset) {
+  startRequest();
+  EXPECT_CALL(outlierDetector(),
+              putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  encoder_.stream_.resetStream(Http::StreamResetReason::RemoteReset);
+}
+
+// After response headers the per try idle timer can fire because downstream backpressure paused
+// upstream reads, so it must not count against the host.
+TEST_F(RouterTest, PerTryIdleTimeoutAfterHeadersIsNotReported) {
+  callbacks_.route_->route_entry_.retry_policy_->per_try_idle_timeout_ =
+      std::chrono::milliseconds(3000);
+
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectPerTryIdleTimerCreate(std::chrono::milliseconds(3000));
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  expectResponseTimerCreate();
+  Buffer::OwnedImpl data;
+  router_->decodeData(data, true);
+
+  EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _))
+      .Times(testing::AnyNumber());
+  response_decoder->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _))
+      .Times(0);
+  EXPECT_CALL(*per_try_idle_timeout_, disableTimer()).Times(testing::AnyNumber());
+  per_try_idle_timeout_->invokeCallback();
+  EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
+                    .counter("upstream_rq_per_try_idle_timeout")
+                    .value());
+  router_->onDestroy();
 }
 
 TEST_F(RouterTest, SoftPerTryTimeoutReportsLocalOriginTimeoutWithGuardOff) {
@@ -9361,6 +9458,7 @@ TEST_F(RouterTest, RetryBufferOverflowDrainsKeptBodyWithPerFilterBuffer) {
 
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(std::move(response_headers), true);
@@ -9402,6 +9500,7 @@ TEST_F(RouterTest, RetryBufferOverflowKeepsKeptBodyWithoutPerFilterBuffer) {
 
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(std::move(response_headers), true);
@@ -9434,6 +9533,7 @@ TEST_F(RouterTest, RetryBufferOverflowKeepsDecodingBufferWhenItIsDataWithPerFilt
 
   Http::ResponseHeaderMapPtr response_headers(
       new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(std::move(response_headers), true);
@@ -9469,6 +9569,7 @@ TEST_F(RouterTest, ResponseEndingRetriesDropsKeptBodyWithPerFilterBuffer) {
   EXPECT_EQ(40U, decoding_buffer.length());
 
   // The response ends retries before the request ends.
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(
@@ -9511,6 +9612,7 @@ TEST_F(RouterTest, ResponseEndingRetriesKeepsKeptBodyWithoutPerFilterBuffer) {
   EXPECT_EQ(40U, decoding_buffer.length());
 
   // The response ends retries before the request ends.
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(
@@ -9556,6 +9658,7 @@ TEST_F(RouterTest, KeptBodyNotDroppedWhenDecodingBufferHoldsOtherFiltersData) {
   decoding_buffer.add("zz");
 
   // The response ends retries before the request ends.
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(200)));
   response_decoder->decodeHeaders(
@@ -9666,6 +9769,7 @@ TEST_F(RouterTest, RetryStatePerAttemptHooksAndResponseHeaderModification) {
   router_->retry_state_->expectHeadersRetry();
   Http::ResponseHeaderMapPtr response_headers1(
       new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  allowRequestCompleteReport();
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
               putResult(_, std::optional<uint64_t>(503)));
   ASSERT(response_decoder);

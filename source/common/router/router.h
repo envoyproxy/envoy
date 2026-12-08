@@ -577,7 +577,7 @@ private:
   enum class TimeoutRetry { Yes, No };
 
   void onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Counter& error_counter,
-                             const std::string& response_code_details);
+                             const std::string& response_code_details, bool idle_timeout);
   Stats::StatName upstreamZone(Upstream::HostDescriptionOptConstRef upstream_host);
   void chargeUpstreamCode(uint64_t response_status_code,
                           const Http::ResponseHeaderMap& response_headers,
@@ -613,7 +613,7 @@ private:
   void onResponseTimeout();
   // Handle an upstream request aborted due to a local timeout.
   void onSoftPerTryTimeout();
-  void onSoftPerTryTimeout(UpstreamRequest& upstream_request);
+  void onSoftPerTryTimeout(UpstreamRequest& upstream_request, bool idle_timeout);
   void onUpstreamTimeoutAbort(StreamInfo::CoreResponseFlag response_flag,
                               absl::string_view details);
   // Handle an "aborted" upstream request, meaning we didn't see response
@@ -638,6 +638,7 @@ private:
                                                 uint64_t status_code);
   // Result to report when an upstream request times out after the upstream accepted it.
   static Upstream::Outlier::Result requestTimeoutResult();
+  static bool shouldReportRequestTimeout(UpstreamRequest& upstream_request, bool idle_timeout);
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
   void completeRetry();

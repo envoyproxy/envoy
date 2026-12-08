@@ -234,6 +234,52 @@ public:
     });
     done_notification.WaitForNotification();
   }
+
+  // Config for a split mode cluster that ejects after two consecutive local origin failures.
+  void setUpSplitLocalOriginCluster(bool request_failures_guard) {
+    config_helper_.addRuntimeOverride(
+        "envoy.reloadable_features.outlier_split_local_origin_request_failures",
+        request_failures_guard ? "true" : "false");
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
+      cluster->mutable_common_lb_config()->mutable_healthy_panic_threshold()->set_value(0);
+      cluster->mutable_common_lb_config()->mutable_update_merge_window()->set_seconds(0);
+      TestUtility::loadFromYaml(R"EOF(
+        consecutive_local_origin_failure: 2
+        enforcing_consecutive_local_origin_failure: 100
+        split_external_local_origin_errors: true
+        max_ejection_percent: 100
+        base_ejection_time: 3600s
+        )EOF",
+                                *cluster->mutable_outlier_detection());
+    });
+  }
+
+  // Sends two requests to an upstream that accepts them and never answers. Each request times out
+  // in the router, after a successful connect.
+  void sendTwoRequestsToHungUpstream() {
+    // The timeout header is only honored for internal requests, which x-forwarded-for makes this.
+    default_request_headers_.setCopy(Http::LowerCaseString("x-forwarded-for"), "10.0.0.1");
+    default_request_headers_.setCopy(Http::LowerCaseString("x-envoy-upstream-rq-timeout-ms"),
+                                     "200");
+    for (int i = 0; i < 2; i++) {
+      SCOPED_TRACE(absl::StrCat("request ", i));
+      codec_client_ = makeHttpConnection(lookupPort("http"));
+      auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+      waitForNextUpstreamRequest();
+      timeSystem().advanceTimeWait(std::chrono::milliseconds(201));
+      ASSERT_TRUE(response->waitForEndStream());
+      EXPECT_EQ("504", response->headers().getStatusValue());
+      if (upstreamProtocol() == Http::CodecType::HTTP1) {
+        // Envoy closes an HTTP/1 connection to abandon the request.
+        ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+        fake_upstream_connection_.reset();
+      } else {
+        ASSERT_TRUE(upstream_request_->waitForReset());
+      }
+      codec_client_->close();
+    }
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -481,6 +527,33 @@ TEST_P(OutlierDetectionIntegrationTest, ClusterOverwriteGatewayErrors) {
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("503", response->headers().getStatusValue());
 
+  cleanupUpstreamAndDownstream();
+}
+
+// An upstream that accepts connections and requests but never answers is ejected in split mode.
+// Every attempt connects successfully before it times out, so only the request level counter can
+// reach the threshold.
+TEST_P(OutlierDetectionIntegrationTest, SplitModeEjectsHostThatNeverAnswers) {
+  setUpSplitLocalOriginCluster(true);
+  initialize();
+  sendTwoRequestsToHungUpstream();
+
+  test_server_->waitForCounter("cluster.cluster_0.outlier_detection.ejections_enforced_total",
+                               Eq(1));
+  cleanupUpstreamAndDownstream();
+}
+
+// With the runtime guard off, each successful connect resets the timeouts, so the host stays in.
+TEST_P(OutlierDetectionIntegrationTest, SplitModeDoesNotEjectHungHostWithGuardOff) {
+  setUpSplitLocalOriginCluster(false);
+  initialize();
+  sendTwoRequestsToHungUpstream();
+
+  // Both timeouts must have been processed before checking that nothing was ejected.
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_timeout", Ge(2));
+  EXPECT_EQ(test_server_->counter("cluster.cluster_0.outlier_detection.ejections_enforced_total")
+                ->value(),
+            0);
   cleanupUpstreamAndDownstream();
 }
 

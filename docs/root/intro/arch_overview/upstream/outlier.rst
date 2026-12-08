@@ -155,9 +155,17 @@ This detection type is supported by :ref:`http router <config_http_filters_route
 
 Connection level failures (connect failures and connect timeouts) and request level failures (the upstream accepted
 a request but timed out before responding) are counted separately, and each counter ejects the host when it reaches the
-threshold. A successful connection resets only the connection level count. A completed upstream response (``end_stream``,
-with any status) resets both. For example, a host that accepts connections but never answers requests is ejected after
-the threshold is reached, even though every new connection succeeds.
+threshold. A successful connection resets only the connection level count. A completed response that the router
+forwards downstream (``end_stream``, with any status) resets both. Responses the router retries or redirects don't reset
+the count. A request the upstream resets still counts as a connection level failure. For example, a host that accepts
+connections but never answers requests is ejected after the threshold is reached, even though every new connection
+succeeds.
+
+Only the :ref:`http router <config_http_filters_router>` reports request level failures, and only when the
+``envoy.reloadable_features.outlier_split_local_origin_request_failures`` runtime guard is on. Other filters, such as
+Redis op timeouts and Dubbo server timeouts, still count as connection level failures. A per try idle timeout that fires
+after the upstream response headers arrived isn't reported, because it can come from downstream backpressure pausing
+upstream reads.
 
 Success Rate
 ^^^^^^^^^^^^

@@ -1523,12 +1523,14 @@ void Filter::onResponseTimeout() {
 
 // Called when the per try timeout is hit but we didn't reset the request
 // (hedge_on_per_try_timeout enabled).
-void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
+void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request, bool idle_timeout) {
   ASSERT(!upstream_request.retried());
   // Track this as a timeout for outlier detection purposes even though we didn't
   // cancel the request yet and might get a 2xx later.
-  updateOutlierDetection(requestTimeoutResult(), upstream_request,
-                         std::optional<uint64_t>(enumToInt(timeout_response_code_)));
+  if (shouldReportRequestTimeout(upstream_request, idle_timeout)) {
+    updateOutlierDetection(requestTimeoutResult(), upstream_request,
+                           std::optional<uint64_t>(enumToInt(timeout_response_code_)));
+  }
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
   if (!downstream_response_started_ && !retry_complete_ && retry_state_) {
@@ -1563,18 +1565,20 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
 void Filter::onPerTryIdleTimeout(UpstreamRequest& upstream_request) {
   onPerTryTimeoutCommon(upstream_request,
                         cluster_->trafficStats()->upstream_rq_per_try_idle_timeout_,
-                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryIdleTimeout);
+                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryIdleTimeout,
+                        /*idle_timeout=*/true);
 }
 
 void Filter::onPerTryTimeout(UpstreamRequest& upstream_request) {
   onPerTryTimeoutCommon(upstream_request, cluster_->trafficStats()->upstream_rq_per_try_timeout_,
-                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryTimeout);
+                        StreamInfo::ResponseCodeDetails::get().UpstreamPerTryTimeout,
+                        /*idle_timeout=*/false);
 }
 
 void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Counter& error_counter,
-                                   const std::string& response_code_details) {
+                                   const std::string& response_code_details, bool idle_timeout) {
   if (hedging_params_.hedge_on_per_try_timeout_) {
-    onSoftPerTryTimeout(upstream_request);
+    onSoftPerTryTimeout(upstream_request, idle_timeout);
     return;
   }
 
@@ -1585,8 +1589,10 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
 
   upstream_request.resetStream();
 
-  updateOutlierDetection(requestTimeoutResult(), upstream_request,
-                         std::optional<uint64_t>(enumToInt(timeout_response_code_)));
+  if (shouldReportRequestTimeout(upstream_request, idle_timeout)) {
+    updateOutlierDetection(requestTimeoutResult(), upstream_request,
+                           std::optional<uint64_t>(enumToInt(timeout_response_code_)));
+  }
 
   if (maybeRetryReset(Http::StreamResetReason::LocalReset, upstream_request, TimeoutRetry::Yes)) {
     return;
@@ -1626,10 +1632,19 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
 }
 
 Upstream::Outlier::Result Filter::requestTimeoutResult() {
-  return Runtime::runtimeFeatureEnabled(
+  return ENVOY_RUNTIME_FEATURE_ENABLED(
              "envoy.reloadable_features.outlier_split_local_origin_request_failures")
              ? Upstream::Outlier::Result::LocalOriginRequestTimeout
              : Upstream::Outlier::Result::LocalOriginTimeout;
+}
+
+bool Filter::shouldReportRequestTimeout(UpstreamRequest& upstream_request, bool idle_timeout) {
+  // After response headers, the per try idle timer can fire because downstream backpressure paused
+  // upstream reads, which says nothing about the host. Only report it when the upstream itself
+  // hasn't answered yet.
+  return !(idle_timeout && !upstream_request.awaitingHeaders() &&
+           ENVOY_RUNTIME_FEATURE_ENABLED(
+               "envoy.reloadable_features.outlier_split_local_origin_request_failures"));
 }
 
 void Filter::updateOutlierDetection(Upstream::Outlier::Result result,
@@ -2248,11 +2263,11 @@ void Filter::onUpstreamMetadata(Http::MetadataMapPtr&& metadata_map) {
 }
 
 void Filter::onUpstreamComplete(UpstreamRequest& upstream_request) {
-  if (Runtime::runtimeFeatureEnabled(
+  if (ENVOY_RUNTIME_FEATURE_ENABLED(
           "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
     // The upstream finished its response, so request level local origin failures are over.
     updateOutlierDetection(Upstream::Outlier::Result::LocalOriginRequestComplete, upstream_request,
-                           absl::nullopt);
+                           std::nullopt);
   }
   if (!downstream_end_stream_) {
     if (upstream_half_close_enabled_) {
