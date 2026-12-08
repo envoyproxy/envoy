@@ -71,7 +71,7 @@ of the ``x-forwarded-for`` header, in the order they were observed.
 CEL expressions can use comprehension, lists and sets functions by enabling them in the
 :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>` proto.
 
-See `CEL API reference <https://cel.dev/reference/api-reference>`_` for more information.
+See `CEL API reference <https://cel.dev/reference/api-reference>`_ for more information.
 
 Additional attributes are available once the request completes:
 
