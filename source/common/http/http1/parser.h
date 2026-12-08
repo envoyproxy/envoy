@@ -100,6 +100,12 @@ public:
    * Called when accepting a chunk header.
    */
   virtual void onChunkHeader(bool) PURE;
+
+  /**
+   * Called once for each message whose headers or trailers use obsolete line folding, whether or
+   * not the parser rejects the message for it. Only BalsaParser calls it.
+   */
+  virtual void onObsoleteLineFolding() {}
 };
 
 // ParserStatus represents the internal state of the parser.

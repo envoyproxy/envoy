@@ -889,6 +889,25 @@ TEST(HttpUtility, AllowCustomMethods) {
                   .allow_custom_methods_);
 }
 
+TEST(HttpUtility, RejectObsoleteLineFolding) {
+  envoy::config::core::v3::Http1ProtocolOptions http1_options;
+  Protobuf::BoolValue hcm_value;
+  NiceMock<Server::Configuration::MockGenericFactoryContext> context;
+  absl::Status creation_status = absl::OkStatus();
+
+  EXPECT_FALSE(http1_options.has_reject_obsolete_line_folding());
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .reject_obsolete_line_folding_);
+
+  http1_options.mutable_reject_obsolete_line_folding()->set_value(true);
+  EXPECT_TRUE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                  .reject_obsolete_line_folding_);
+
+  http1_options.mutable_reject_obsolete_line_folding()->set_value(false);
+  EXPECT_FALSE(Http1::parseHttp1Settings(http1_options, context, hcm_value, false, creation_status)
+                   .reject_obsolete_line_folding_);
+}
+
 TEST(HttpUtility, getLastAddressFromXFF) {
   {
     const std::string first_address = "192.0.2.10";

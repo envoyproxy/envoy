@@ -170,9 +170,11 @@ bool isHeaderNameValid(absl::string_view name) {
 } // anonymous namespace
 
 BalsaParser::BalsaParser(MessageType type, ParserCallbacks* connection, size_t max_header_length,
-                         bool enable_trailers, bool allow_custom_methods)
+                         bool enable_trailers, bool allow_custom_methods,
+                         bool reject_obsolete_line_folding)
     : message_type_(type), connection_(connection), enable_trailers_(enable_trailers),
       allow_custom_methods_(allow_custom_methods),
+      reject_obsolete_line_folding_(reject_obsolete_line_folding),
       allow_query_method_(
           Runtime::runtimeFeatureEnabled("envoy.reloadable_features.http1_allow_query_method")) {
   ASSERT(connection_ != nullptr);
@@ -217,6 +219,7 @@ size_t BalsaParser::execute(const char* slice, size_t len) {
     } else {
       framer_.Reset();
     }
+    obsolete_line_folding_seen_ = false;
 
     if (message_type_ == MessageType::Response && *slice != kResponseFirstByte) {
       status_ = ParserStatus::Error;
@@ -422,6 +425,20 @@ void BalsaParser::HandleError(BalsaFrameEnums::ErrorCode error_code) {
 void BalsaParser::HandleWarning(BalsaFrameEnums::ErrorCode error_code) {
   if (error_code == BalsaFrameEnums::TRAILER_MISSING_COLON) {
     HandleError(error_code);
+  }
+  // BalsaFrame reports each folded line as a warning. The first one in a message is reported to
+  // the connection, and with `reject_obsolete_line_folding_` it fails the message, unless an error
+  // found earlier in the message, such as an invalid method, already did.
+  if (error_code == BalsaFrameEnums::OBS_FOLD_IN_HEADERS ||
+      error_code == BalsaFrameEnums::OBS_FOLD_IN_TRAILERS) {
+    if (!obsolete_line_folding_seen_) {
+      obsolete_line_folding_seen_ = true;
+      connection_->onObsoleteLineFolding();
+    }
+    if (reject_obsolete_line_folding_ && status_ != ParserStatus::Error) {
+      status_ = ParserStatus::Error;
+      error_message_ = "obsolete line folding";
+    }
   }
 }
 

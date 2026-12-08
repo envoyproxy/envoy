@@ -151,6 +151,7 @@ On the upstream side all http1 statistics are rooted at ``cluster.<name>.http1.`
 
    ``dropped_headers_with_underscores``, Counter, Total number of dropped headers with names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
    ``metadata_not_supported_error``, Counter, Total number of metadata dropped during HTTP/1 encoding
+   ``obsolete_line_folding``, Counter, Total number of messages whose headers or trailers used obsolete line folding. It counts whether or not :ref:`reject_obsolete_line_folding <envoy_v3_api_field_config.core.v3.Http1ProtocolOptions.reject_obsolete_line_folding>` rejected them.
    ``response_flood``, Counter, Total number of connections closed due to response flooding
    ``requests_rejected_with_underscores_in_headers``, Counter, Total numbers of rejected requests due to header names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
 

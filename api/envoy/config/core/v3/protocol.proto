@@ -409,7 +409,7 @@ message HttpProtocolOptions {
   google.protobuf.UInt32Value max_requests_per_connection = 6;
 }
 
-// [#next-free-field: 12]
+// [#next-free-field: 13]
 message Http1ProtocolOptions {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.api.v2.core.Http1ProtocolOptions";
@@ -533,6 +533,29 @@ message Http1ProtocolOptions {
   //   ``h2c`` upgrades are always removed for backwards compatibility, regardless of the
   //   value in this setting.
   repeated type.matcher.v3.StringMatcher ignore_http_11_upgrade = 11;
+
+  // Rejects a message whose header section or trailers use obsolete line folding, which is a field
+  // line that starts with a space or a horizontal tab and continues the value of the line before
+  // it. See `RFC 9112, sec. 5.2 <https://www.rfc-editor.org/rfc/rfc9112.html#section-5.2>`_.
+  //
+  // Set in the HTTP connection manager's ``http_protocol_options``, it applies to downstream
+  // requests: a request with a folded header gets a ``400`` response with the
+  // ``http1.obsolete_line_folding`` :ref:`response code detail
+  // <config_http_conn_man_details_per_codec>`.
+  //
+  // Set in a cluster's HTTP/1 protocol options, it applies to upstream responses, including those
+  // of HTTP health checks on the cluster: a response with a folded header fails as a protocol
+  // error, which closes the upstream connection, counts toward outlier detection and fails a health
+  // check.
+  // A retry policy whose ``retry_on`` includes ``reset``, ``5xx`` or ``gateway-error`` may retry
+  // the request first, and otherwise the router answers the client with a ``502``.
+  //
+  // A folded trailer arrives after the headers were forwarded, so it ends the stream: a request
+  // gets a ``400`` if no response has started, and a response is reset.
+  //
+  // If unset, this is false, and Envoy joins the folded lines into one field value. Either way the
+  // HTTP/1 codec's ``obsolete_line_folding`` counter counts each message that uses folding.
+  google.protobuf.BoolValue reject_obsolete_line_folding = 12;
 }
 
 message KeepaliveSettings {

@@ -20,7 +20,8 @@ namespace Http1 {
 class BalsaParser : public Parser, public quiche::BalsaVisitorInterface {
 public:
   BalsaParser(MessageType type, ParserCallbacks* connection, size_t max_header_length,
-              bool enable_trailers, bool allow_custom_methods);
+              bool enable_trailers, bool allow_custom_methods,
+              bool reject_obsolete_line_folding = false);
   ~BalsaParser() override = default;
 
   // Http1::Parser implementation
@@ -75,11 +76,14 @@ private:
   ParserCallbacks* connection_ = nullptr;
   const bool enable_trailers_ = false;
   const bool allow_custom_methods_ = false;
+  const bool reject_obsolete_line_folding_ = false;
   // Latched on construction, which happens per connection, so that flipping the runtime guard
   // takes effect on new connections without a per-request runtime lookup.
   const bool allow_query_method_ = false;
   bool first_byte_processed_ = false;
   bool headers_done_ = false;
+  // True once the current message has reported obsolete line folding.
+  bool obsolete_line_folding_seen_ = false;
   // True until the first byte of the second message arrives.
   bool first_message_ = true;
   ParserStatus status_ = ParserStatus::Ok;
