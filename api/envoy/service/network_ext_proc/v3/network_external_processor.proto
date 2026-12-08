@@ -73,11 +73,10 @@ message ProcessingRequest {
   // Initial flow control window sizes.
   //
   // A sender starts with this amount of flow control window. Whenever
-  // it sends body data, it must decrement its flow control window by
-  // the number of bytes that it has sent. When its flow control
-  // window is less than or equal to the amount of body data it wishes
-  // to send, it may not send until it receives a window update causing
-  // its flow control window to be large enough.
+  // it sends data, it must decrement its flow control window by the number
+  // of bytes that it has sent. When its flow control window is less than
+  // the amount of data it wishes to send, it may not send until it receives
+  // a window update causing its flow control window to be large enough.
   //
   // Note that the initial size for the to-sidestream windows are set by
   // the sender, not the receiver. This is because each sidestream may be
