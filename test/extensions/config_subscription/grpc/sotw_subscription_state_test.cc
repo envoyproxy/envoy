@@ -64,9 +64,8 @@ public:
     std::vector<envoy::service::discovery::v3::Resource> resources;
     resources.reserve(resource_names.size());
     for (const std::string& resource_name : resources_to_generate) {
-      // Placeholder names never name a stored resource.
-      if (resource_name != Envoy::Config::Wildcard &&
-          Utility::isSubscriptionSelector(resource_name)) {
+      // Selector names never name a stored resource.
+      if (Utility::isPrefixGlob(resource_name) || Utility::isEmptySelector(resource_name)) {
         continue;
       }
       envoy::config::endpoint::v3::ClusterLoadAssignment cla;
@@ -515,7 +514,7 @@ TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, NoInterestIsSentAsEmptySu
 
 TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest,
        HandleEstablishmentFailureDoesNotExpectResourcesForSelectors) {
-  state_->updateSubscriptionInterest({"-", "ns/-"}, {});
+  state_->updateSubscriptionInterest({"ns/*", "ns/-"}, {});
   EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
   EXPECT_CALL(callbacks_,
               onConfigUpdate(testing::Matcher<const std::vector<DecodedResourcePtr>&>(SizeIs(3)),
@@ -523,14 +522,14 @@ TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest,
   EXPECT_CALL(*ttl_timer_, disableTimer());
   state_->handleEstablishmentFailure();
   EXPECT_THAT(xds_resources_delegate_->requestedNames(),
-              UnorderedElementsAre("name1", "name2", "name3", "-", "ns/-"));
+              UnorderedElementsAre("name1", "name2", "name3", "ns/*", "ns/-"));
   // Every concrete name was loaded, so the version is reused.
   EXPECT_EQ(getNextDiscoveryRequestAckless()->version_info(), RESOURCE_VERSION);
 }
 
 TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest,
        HandleEstablishmentFailureWithMissingConcreteResourceKeepsNoVersion) {
-  state_->updateSubscriptionInterest({"ns/-", std::string(BAD_CLA_RESOURCE_NAME)}, {});
+  state_->updateSubscriptionInterest({"ns/*", std::string(BAD_CLA_RESOURCE_NAME)}, {});
   EXPECT_CALL(callbacks_, onConfigUpdateFailed(_, _));
   EXPECT_CALL(callbacks_,
               onConfigUpdate(testing::Matcher<const std::vector<DecodedResourcePtr>&>(SizeIs(3)),

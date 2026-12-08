@@ -17,8 +17,8 @@ Currently Defined Client Features
   *xds.type.v3.TypedStruct* (or, for historical reasons, *udpa.type.v1.TypedStruct*) only.
 - **envoy.config.xds_subscription_selectors**: This Envoy-specific xDS extension feature indicates
   that the client supports Envoy's :ref:`subscription selectors
-  <xds_protocol_envoy_subscription_selectors>` (``*``, ``-``, and ``<prefix>/-``) for
-  non-``xdstp://`` resource names. Advertised automatically when
+  <xds_protocol_envoy_subscription_selectors>` (``-``, ``<prefix>/-``, ``*``, and ``<prefix>/*``)
+  for non-``xdstp://`` resource names. Advertised automatically when
   :ref:`enable_xds_subscription_selectors
   <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_xds_subscription_selectors>`
   is enabled in the Envoy bootstrap configuration. Listing it in ``node.client_features`` directly

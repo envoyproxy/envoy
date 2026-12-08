@@ -463,15 +463,20 @@ message Bootstrap {
   // Defaults to ``false``.
   bool enable_breaking_changes_observability = 45;
 
-  // Enables Envoy's xDS subscription selector extension (``*``, ``-``, and ``<prefix>/-``) for
-  // non-``xdstp://`` xDS resource names.
+  // Enables Envoy's xDS subscription selector extension (``-``, ``<prefix>/-``, ``*``, and
+  // ``<prefix>/*``) for non-``xdstp://`` xDS resource names.
   //
   // When enabled:
   //
   // * Envoy automatically advertises ``envoy.config.xds_subscription_selectors`` in
   //   :ref:`node.client_features <envoy_v3_api_field_config.core.v3.Node.client_features>`.
-  // * ``-`` and ``<prefix>/-`` are reserved as placeholder resource names that never name a real
-  //   resource, used to subscribe to nothing explicitly.
+  // * Envoy's xDS transport recognizes ``-`` / ``<prefix>/-`` as placeholder resource names for
+  //   explicit empty subscriptions, and ``*`` / ``<prefix>/*`` as patterns (the wildcard and
+  //   single-level prefix globs) that are only meaningful in requests.
+  // * Only the last ``/`` of a resource name separates its prefix from the rest of the name, and
+  //   any earlier ``/`` is part of the prefix. For example, ``a/b/c`` is under the prefix ``a/b``,
+  //   so it matches ``a/b/*`` but not ``a/*``. This is a limitation of Envoy's current
+  //   implementation and may be relaxed in the future.
   // * Envoy never relies on the legacy wildcard (no resource names) for any resource type: a
   //   subscription to every resource is always sent as an explicit ``*``, and a SotW request with
   //   no interest is sent as ``-`` instead of an empty list. This applies to every subscription
