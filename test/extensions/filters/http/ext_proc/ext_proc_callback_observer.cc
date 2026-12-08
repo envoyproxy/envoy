@@ -1,6 +1,7 @@
-#include "test/extensions/filters/http/ext_proc/ext_proc_test_server.h"
+#include "test/extensions/filters/http/ext_proc/ext_proc_callback_observer.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -32,6 +33,25 @@ enum class ProcessingEvent { InitialMetadata, Message, StreamDeleted };
 // while the Envoy worker or Google gRPC completion thread handles real network I/O.
 class ProcessingEventObserver {
 public:
+  std::string newStreamId() {
+    absl::MutexLock lock(&mutex_);
+    return std::to_string(next_stream_id_++);
+  }
+
+  size_t checkpoint() {
+    absl::MutexLock lock(&mutex_);
+    return completed_events_.size();
+  }
+
+  bool streamDeleted(const std::string& stream_id) {
+    absl::MutexLock lock(&mutex_);
+    return std::any_of(completed_events_.begin(), completed_events_.end(),
+                       [&](const RecordedEvent& recorded) {
+                         return recorded.stream_id == stream_id &&
+                                recorded.event == ProcessingEvent::StreamDeleted;
+                       });
+  }
+
   void complete(const std::string& stream_id, ProcessingEvent event,
                 std::optional<ProcessingResponse> response = std::nullopt) {
     absl::MutexLock lock(&mutex_);
@@ -39,10 +59,11 @@ public:
   }
 
   bool waitFor(const std::string& stream_id, ProcessingEvent event,
-               const ProcessingResponse* response) {
+               const ProcessingResponse* response, size_t first_event) {
     const auto matches = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
       return std::any_of(
-          completed_events_.begin(), completed_events_.end(), [&](const RecordedEvent& recorded) {
+          completed_events_.begin() + first_event, completed_events_.end(),
+          [&](const RecordedEvent& recorded) {
             return recorded.stream_id == stream_id && recorded.event == event &&
                    (!response ||
                     (recorded.response && TestUtility::protoEqual(*recorded.response, *response)));
@@ -53,11 +74,6 @@ public:
                                    absl::FromChrono(TestUtility::DefaultTimeout));
   }
 
-  void clear() {
-    absl::MutexLock lock(&mutex_);
-    completed_events_.clear();
-  }
-
 private:
   struct RecordedEvent {
     std::string stream_id;
@@ -66,6 +82,7 @@ private:
   };
 
   absl::Mutex mutex_;
+  uint64_t next_stream_id_ ABSL_GUARDED_BY(mutex_) = 0;
   std::vector<RecordedEvent> completed_events_ ABSL_GUARDED_BY(mutex_);
 };
 
@@ -73,8 +90,8 @@ class ObservedGrpcCallbacks : public Grpc::RawAsyncStreamCallbacks {
 public:
   ObservedGrpcCallbacks(Grpc::RawAsyncStreamCallbacks& callbacks,
                         std::shared_ptr<ProcessingEventObserver> observer)
-      : callbacks_(callbacks), stream_id_(fmt::format("{:p}", static_cast<void*>(this))),
-        observer_(std::move(observer)) {}
+      : callbacks_(callbacks), stream_id_(observer->newStreamId()), observer_(std::move(observer)) {
+  }
 
   void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) override {
     callbacks_.onCreateInitialMetadata(metadata);
@@ -197,7 +214,7 @@ private:
 
 } // namespace
 
-class ExtProcTestServer::Impl {
+class ExtProcCallbackObserver::Impl {
 public:
   explicit Impl(TimeSource& time_source)
       : time_source_(time_source), events_(std::make_shared<ProcessingEventObserver>()) {}
@@ -218,12 +235,17 @@ public:
              << "Expected one ext_proc test stream ID, got " << ids.size();
     }
     const std::string id(ids[0]->value().getStringView());
-    // An identical response from an earlier action must not satisfy this wait. Events completed
-    // during action() are retained even before waitFor() starts.
-    events_->clear();
+    // A reset or timer may already have deleted the client stream. Do not send trailers again:
+    // FakeStream's encoder may no longer exist after the first successful finish.
+    if (event == ProcessingEvent::StreamDeleted && events_->streamDeleted(id)) {
+      return testing::AssertionSuccess();
+    }
+    // An identical response from an earlier action must not satisfy this wait. Keep deletion
+    // events for all streams, including deletions completed before this action starts.
+    const size_t first_event = event == ProcessingEvent::StreamDeleted ? 0 : events_->checkpoint();
     const auto before = time_source_.monotonicTime();
     action();
-    if (!events_->waitFor(id, event, response)) {
+    if (!events_->waitFor(id, event, response, first_event)) {
       return testing::AssertionFailure()
              << "Timed out waiting for ext_proc "
              << (event == ProcessingEvent::StreamDeleted ? "stream deletion"
@@ -241,20 +263,23 @@ private:
   std::shared_ptr<ProcessingEventObserver> events_;
 };
 
-ExtProcTestServer::ExtProcTestServer(TimeSource& time_source)
+ExtProcCallbackObserver::ExtProcCallbackObserver(TimeSource& time_source)
     : impl_(std::make_unique<Impl>(time_source)) {}
 
-ExtProcTestServer::~ExtProcTestServer() = default;
+ExtProcCallbackObserver::~ExtProcCallbackObserver() = default;
 
-void ExtProcTestServer::install(Upstream::ClusterManager& manager) { impl_->install(manager); }
+void ExtProcCallbackObserver::install(Upstream::ClusterManager& manager) {
+  impl_->install(manager);
+}
 
-testing::AssertionResult ExtProcTestServer::sendResponse(FakeStream& stream,
-                                                         const ProcessingResponse& response) {
+testing::AssertionResult ExtProcCallbackObserver::sendResponse(FakeStream& stream,
+                                                               const ProcessingResponse& response) {
   return impl_->waitForEvent(
       stream, ProcessingEvent::Message, [&] { stream.sendGrpcMessage(response); }, &response);
 }
 
-testing::AssertionResult ExtProcTestServer::startStream(FakeStream& stream, bool send_headers) {
+testing::AssertionResult ExtProcCallbackObserver::startStream(FakeStream& stream,
+                                                              bool send_headers) {
   if (send_headers) {
     return impl_->waitForEvent(stream, ProcessingEvent::InitialMetadata,
                                [&] { stream.startGrpcStream(); });
@@ -263,8 +288,8 @@ testing::AssertionResult ExtProcTestServer::startStream(FakeStream& stream, bool
   return testing::AssertionSuccess();
 }
 
-testing::AssertionResult ExtProcTestServer::finishStream(FakeStream& stream,
-                                                         Grpc::Status::GrpcStatus status) {
+testing::AssertionResult ExtProcCallbackObserver::finishStream(FakeStream& stream,
+                                                               Grpc::Status::GrpcStatus status) {
   return impl_->waitForEvent(stream, ProcessingEvent::StreamDeleted,
                              [&] { stream.finishGrpcStream(status); });
 }

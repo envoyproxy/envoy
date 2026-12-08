@@ -485,9 +485,9 @@ envoy_extension_cc_test(
 )
 
 envoy_extension_cc_test_library(
-    name = "ext_proc_test_server_lib",
-    srcs = ["ext_proc_test_server.cc"],
-    hdrs = ["ext_proc_test_server.h"],
+    name = "ext_proc_callback_observer_lib",
+    srcs = ["ext_proc_callback_observer.cc"],
+    hdrs = ["ext_proc_callback_observer.h"],
     extension_names = ["envoy.filters.http.ext_proc"],
     rbe_pool = {"gcc": {"build": "linux_x64_small"}},
     tags = ["skip_on_windows"],
@@ -514,12 +514,13 @@ envoy_extension_cc_test_library(
     rbe_pool = {"gcc": {"build": "linux_x64_small"}},
     tags = ["skip_on_windows"],
     deps = [
+        ":ext_proc_callback_observer_lib",
         ":ext_proc_test_filters_proto_cc_proto",
-        ":ext_proc_test_server_lib",
         ":logging_test_filter_lib",
         ":utils_lib",
         "//source/common/protobuf",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
+        "//source/extensions/filters/http/ext_proc:config",
         "//source/extensions/filters/http/set_metadata:config",
         "//test/common/http:common_lib",
         "//test/integration:http_integration_lib",

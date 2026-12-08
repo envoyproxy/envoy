@@ -14,8 +14,8 @@
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/common/http/common.h"
+#include "test/extensions/filters/http/ext_proc/ext_proc_callback_observer.h"
 #include "test/extensions/filters/http/ext_proc/ext_proc_test_filters.pb.h"
-#include "test/extensions/filters/http/ext_proc/ext_proc_test_server.h"
 #include "test/extensions/filters/http/ext_proc/logging_test_filter.pb.h"
 #include "test/extensions/filters/http/ext_proc/utils.h"
 #include "test/integration/filters/common.h"
@@ -244,7 +244,7 @@ protected:
   void initializeLogConfig(std::string& access_log_path);
   void prependExtProcCompositeFilter(const Protobuf::Message& match_input);
 
-  ExtProcTestServer ext_proc_test_server_;
+  ExtProcCallbackObserver ext_proc_callback_observer_;
 
   std::unique_ptr<UniqueSimpleFilterConfig<
       DynamicMetadataToHeadersFilter,

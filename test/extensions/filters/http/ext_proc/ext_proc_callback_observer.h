@@ -20,28 +20,34 @@ namespace Extensions {
 namespace HttpFilters {
 namespace ExternalProcessing {
 
-// Controls ext_proc responses on the integration test's FakeUpstream/FakeStream transport and waits
-// for Envoy to finish handling each response, without advancing simulated time. A successful write
-// to the fake server's stream does not guarantee that Envoy has applied the response yet.
+// Observes the real gRPC client's ext_proc callbacks and stream deletion. Actions on FakeStream
+// wait for Envoy to finish handling the response without advancing simulated time: a successful
+// write to FakeStream alone does not guarantee that Envoy has applied the response yet.
 //
 // install() decorates the server's gRPC client manager, leaving the production filter factory and
-// its configuration validation in use. The time source must be the simulated clock used by the
-// test.
-class ExtProcTestServer {
+// its configuration validation in use. The time source must be the test's simulated clock.
+// Each ext_proc stream carries an extra x-ext-proc-test-stream-id request metadata header to
+// correlate callbacks with FakeStream. Tests inspecting initial metadata must account for this
+// difference from production traffic. IDs are unique for the lifetime of this observer.
+class ExtProcCallbackObserver {
 public:
-  explicit ExtProcTestServer(TimeSource& time_source);
-  ~ExtProcTestServer();
+  explicit ExtProcCallbackObserver(TimeSource& time_source);
+  ~ExtProcCallbackObserver();
 
   // Call from the integration server's ready callback, on its main thread before workers start.
   // The server owns the decorator and the original manager it delegates to.
   void install(Upstream::ClusterManager& manager);
 
+  // These actions require the client stream's processing callbacks to remain attached. After
+  // client half-close or reset, use FakeStream directly to inject late or unsolicited responses;
+  // those responses cannot complete an observed processing callback.
   testing::AssertionResult
   sendResponse(FakeStream& stream,
                const envoy::service::ext_proc::v3::ProcessingResponse& response);
   testing::AssertionResult startStream(FakeStream& stream, bool send_headers = true);
   // Send trailers and wait for the underlying client stream to be deleted. This also works after
-  // Envoy has half-closed and detached its processing callbacks for graceful shutdown.
+  // Envoy has half-closed and detached its processing callbacks for graceful shutdown. If the
+  // client stream was already deleted, succeed immediately without sending trailers again.
   testing::AssertionResult finishStream(FakeStream& stream, Grpc::Status::GrpcStatus status);
 
 private:

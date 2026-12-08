@@ -38,9 +38,10 @@ using Envoy::Protobuf::MapPair;
 using namespace std::chrono_literals;
 
 ExtProcIntegrationTest::ExtProcIntegrationTest()
-    : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion()), ext_proc_test_server_(simTime()) {
+    : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion()),
+      ext_proc_callback_observer_(simTime()) {
   on_server_ready_function_ = [this](IntegrationTestServer& server) {
-    ext_proc_test_server_.install(server.server().clusterManager());
+    ext_proc_callback_observer_.install(server.server().clusterManager());
   };
 }
 
@@ -48,15 +49,15 @@ ExtProcIntegrationTest::~ExtProcIntegrationTest() = default;
 
 void ExtProcIntegrationTest::sendGrpcResponse(FakeStream& stream,
                                               const ProcessingResponse& response) {
-  ASSERT_TRUE(ext_proc_test_server_.sendResponse(stream, response));
+  ASSERT_TRUE(ext_proc_callback_observer_.sendResponse(stream, response));
 }
 
 void ExtProcIntegrationTest::startGrpcStream(FakeStream& stream, bool send_headers) {
-  ASSERT_TRUE(ext_proc_test_server_.startStream(stream, send_headers));
+  ASSERT_TRUE(ext_proc_callback_observer_.startStream(stream, send_headers));
 }
 
 void ExtProcIntegrationTest::finishGrpcStream(FakeStream& stream, Grpc::Status::GrpcStatus status) {
-  ASSERT_TRUE(ext_proc_test_server_.finishStream(stream, status));
+  ASSERT_TRUE(ext_proc_callback_observer_.finishStream(stream, status));
 }
 
 void ExtProcIntegrationTest::createUpstreams() {

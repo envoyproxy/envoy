@@ -532,7 +532,13 @@ TEST_P(ExtProcIntegrationTest, InvalidServerOnResponseInObservabilityMode) {
   // Wait until response processing is complete before checking that the valid ext_proc
   // server was not used. No fixed observation window is needed after stream completion.
   ASSERT_TRUE(response->waitForEndStream());
-  EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  if (IsEnvoyGrpc()) {
+    // Count connection attempts as well as connections already accepted by the fake server.
+    EXPECT_EQ(test_server_->counter("cluster.ext_proc_server_0.upstream_cx_total")->value(), 0);
+  } else {
+    // Google gRPC connections do not contribute to Envoy's cluster connection counters.
+    EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  }
   timeSystem().advanceTimeWaitImpl(std::chrono::milliseconds(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS));
 }
 

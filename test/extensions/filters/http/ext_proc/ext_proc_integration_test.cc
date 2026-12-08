@@ -423,7 +423,13 @@ TEST_P(ExtProcIntegrationTest, GetAndFailStreamWithInvalidServer) {
   // The error response confirms that the invalid-server failure has been handled, so there
   // is no need to wait for a connection to the unused, valid ext_proc server.
   verifyDownstreamResponse(*response, 500);
-  EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  if (IsEnvoyGrpc()) {
+    // Count connection attempts as well as connections already accepted by the fake server.
+    EXPECT_EQ(test_server_->counter("cluster.ext_proc_server_0.upstream_cx_total")->value(), 0);
+  } else {
+    // Google gRPC connections do not contribute to Envoy's cluster connection counters.
+    EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  }
 }
 
 TEST_P(ExtProcIntegrationTest, GetAndFailStreamWithInvalidServerOnResponse) {
@@ -441,7 +447,13 @@ TEST_P(ExtProcIntegrationTest, GetAndFailStreamWithInvalidServerOnResponse) {
   handleUpstreamRequest();
   // Wait for the invalid-server failure before checking that the valid server was not used.
   verifyDownstreamResponse(*response, 500);
-  EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  if (IsEnvoyGrpc()) {
+    // Count connection attempts as well as connections already accepted by the fake server.
+    EXPECT_EQ(test_server_->counter("cluster.ext_proc_server_0.upstream_cx_total")->value(), 0);
+  } else {
+    // Google gRPC connections do not contribute to Envoy's cluster connection counters.
+    EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  }
 }
 
 // Test the filter using the default configuration by connecting to
@@ -573,6 +585,52 @@ TEST_P(ExtProcIntegrationTest, OnlyRequestHeadersResetOnServerMessage) {
   if (IsEnvoyGrpc()) {
     test_server_->waitForCounter("cluster.ext_proc_server_0.upstream_rq_tx_reset", Ge(1));
   }
+  // Client-initiated reset may have deleted the stream before the server attempts to finish it.
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
+}
+
+TEST_P(ExtProcIntegrationTest, CallbackObserverTracksOverlappingStreams) {
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.ext_proc_graceful_grpc_close", "true"}});
+  proto_config_.mutable_processing_mode()->set_response_header_mode(ProcessingMode::SKIP);
+  autonomous_upstream_ = true;
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  std::vector<FakeStreamPtr> streams;
+  std::vector<std::string> stream_ids;
+  for (int i = 0; i < 2; ++i) {
+    auto response = codec_client_->makeHeaderOnlyRequest(headers);
+    if (i == 0) {
+      ASSERT_TRUE(grpc_upstreams_[0]->waitForHttpConnection(*dispatcher_, processor_connection_));
+    }
+    ASSERT_TRUE(processor_connection_->waitForNewStream(*dispatcher_, processor_stream_));
+    ProcessingRequest request;
+    ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
+    startGrpcStream(*processor_stream_);
+    const auto ids = processor_stream_->headers().get(LowerCaseString("x-ext-proc-test-stream-id"));
+    ASSERT_EQ(ids.size(), 1);
+    stream_ids.emplace_back(ids[0]->value().getStringView());
+    ProcessingResponse processing_response;
+    processing_response.mutable_request_headers();
+    sendGrpcResponse(*processor_stream_, processing_response);
+    verifyDownstreamResponse(*response, 200);
+    ASSERT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
+    streams.push_back(std::move(processor_stream_));
+    // Let the filter and its callback adapter be destroyed while the transport awaits trailers.
+    test_server_->waitForWorkerThreads();
+  }
+  EXPECT_NE(stream_ids[0], stream_ids[1]);
+
+  // Deleting the first transport must not complete the second stream's wait. Repeating either
+  // finish must also work after intervening events, without writing to an already-closed stream.
+  finishGrpcStream(*streams[0], Grpc::Status::Ok);
+  finishGrpcStream(*streams[1], Grpc::Status::Ok);
+  finishGrpcStream(*streams[0], Grpc::Status::Ok);
+  finishGrpcStream(*streams[1], Grpc::Status::Ok);
 }
 
 TEST_P(ExtProcIntegrationTest, OnlyRequestHeadersGracefulClose) {
