@@ -320,19 +320,9 @@ TEST(SNIMapperTest, ValidationAndNormalization) {
 
 class MockCertificateSelectionCallback : public Ssl::CertificateSelectionCallback {
 public:
-  explicit MockCertificateSelectionCallback(Event::Dispatcher& dispatcher)
-      : dispatcher_(dispatcher) {}
-  Event::Dispatcher& dispatcher() override { return dispatcher_; }
-  void onCertificateSelectionResult(OptRef<const Ssl::TlsContext> ctx, bool staple) override {
-    called_ = true;
-    has_ctx_ = ctx.has_value();
-    staple_ = staple;
-  }
-
-  Event::Dispatcher& dispatcher_;
-  bool called_{false};
-  bool has_ctx_{false};
-  bool staple_{false};
+  MOCK_METHOD(Event::Dispatcher&, dispatcher, ());
+  MOCK_METHOD(void, onCertificateSelectionResult,
+              (OptRef<const Ssl::TlsContext> selected_ctx, bool staple));
 };
 
 TEST_F(OnDemandTest, SelectorRejectsInvalidSni) {
@@ -359,8 +349,9 @@ TEST_F(OnDemandTest, SelectorRejectsInvalidSni) {
   for (const char* bad_sni :
        {"xdstp:x", "xdstp://x", "*", "127.0.0.1", "foo\nbar", "\xff\xfe.x", "a_b.example.com"}) {
     ASSERT_EQ(1, SSL_set_tlsext_host_name(ssl.get(), bad_sni));
-    auto cb = std::make_unique<MockCertificateSelectionCallback>(
-        factory_context_.server_context_.dispatcher_);
+    auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
+    ON_CALL(*cb, dispatcher())
+        .WillByDefault(::testing::ReturnRef(factory_context_.server_context_.dispatcher_));
     const auto result = selector->selectTlsContext(client_hello, std::move(cb));
     EXPECT_EQ(Ssl::SelectionResult::SelectionStatus::Failed, result.status) << bad_sni;
   }
@@ -397,8 +388,9 @@ TEST_F(OnDemandTest, UpstreamSelectorRejectsEmptyFilterStateOverride) {
                        StreamInfo::FilterState::LifeSpan::Connection,
                        StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
   auto options = Network::TransportSocketOptionsUtility::fromFilterState(filter_state);
-  auto cb = std::make_unique<MockCertificateSelectionCallback>(
-      factory_context_.server_context_.dispatcher_);
+  auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
+  ON_CALL(*cb, dispatcher())
+      .WillByDefault(::testing::ReturnRef(factory_context_.server_context_.dispatcher_));
   const auto result = selector->selectTlsContext(*ssl, options, std::move(cb));
   EXPECT_EQ(Ssl::SelectionResult::SelectionStatus::Failed, result.status);
 }
@@ -413,13 +405,6 @@ public:
 
 private:
   Ssl::TlsContext tls_context_;
-};
-
-class MockCertificateSelectionCallback : public Ssl::CertificateSelectionCallback {
-public:
-  MOCK_METHOD(Event::Dispatcher&, dispatcher, ());
-  MOCK_METHOD(void, onCertificateSelectionResult,
-              (OptRef<const Ssl::TlsContext> selected_ctx, bool staple));
 };
 
 class FakeTlsCertificateConfigProvider : public Secret::TlsCertificateConfigProvider {
