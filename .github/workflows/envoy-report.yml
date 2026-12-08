@@ -96,9 +96,9 @@ env:
   _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   # The CI site, which is released with the toolshed's bins. It is deployed when this changes.
-  CI_SITE_RELEASE: bins-v0.2.39
-  CI_SITE_VERSION: 0.2.0
-  CI_SITE_SHA256: 3b271659b1e3ab3ad135d26821efca0eb755d46e9ab27d3c0f1c2024ae50e443
+  CI_SITE_RELEASE: bins-v0.2.40
+  CI_SITE_VERSION: 0.4.0
+  CI_SITE_SHA256: 139c7c518e56e7a1839c7e775b66e3ff8e38a655d042a670a72d7567f241ad78
   # `oncall`, which is released with them as well, and publishes the on-call rotation which the
   # site reads.
   ONCALL_RELEASE: bins-v0.2.39
@@ -741,3 +741,77 @@ jobs:
         fi
         PAGE="https://storage.googleapis.com/${BUCKET}/${DESTINATION}/index.html"
         echo "Deployed to ${PAGE}" >> "$GITHUB_STEP_SUMMARY"
+
+  manifest:
+    # What there is of the data the CI site is of, by a hash of each file, when it was updated
+    # and how often it is, and the release of the site, as `manifest.json` beside the data. So
+    # that a page of the site which is open keeps up with it, fetching again only what changed.
+    # After all that updates the data, whether or not each of them did, as it is of what is there.
+    needs:
+    - live-upload
+    - junit
+    - oncall-upload
+    - site
+    if: >-
+      always()
+      && !cancelled()
+      && github.repository == 'envoyproxy/envoy'
+      && (github.event.schedule == '7,37,52 * * * *'
+          || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
+          || github.event.schedule == '22 */6 * * *'
+          || inputs.live)
+    concurrency:
+      group: ${{ github.workflow }}-manifest
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      # How often the data is updated, in seconds, as it is scheduled above.
+      EVERY: 900
+    steps:
+    - name: What there is
+      # With `pipefail`, so that a listing which fails is not passed over by what it is piped to.
+      shell: bash
+      run: |
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        # The bucket's own hash of each file, as it lists them, of what the site reads.
+        API="https://storage.googleapis.com/storage/v1/b/${BUCKET}/o"
+        for prefix in stats/month/ stats/badge/ junit/months/ oncall/; do
+            curl -sSf --retry 3 "${API}?prefix=${prefix}&fields=items(name,md5Hash),nextPageToken" \
+                | jq -e 'if .nextPageToken then error("more than a page of \(.items | length)") else .items // [] end'
+        done | jq -s 'add | map({(.name): .md5Hash}) | add // {}' > files.json
+        # What release of the site is there, or none, if none is. Anything else stops here, rather
+        # than a site which is not known replacing one which is.
+        if ! STATUS="$(curl -sS --retry 3 -o release.txt -w '%{http_code}' \
+                           "https://storage.googleapis.com/${BUCKET}/ci/release.txt")"; then
+            echo "::error::The release of the site could not be fetched (${STATUS:-no response})"
+            exit 1
+        fi
+        case "$STATUS" in
+            200) SITE="$(< release.txt)" ;;
+            403|404) SITE="" ;;
+            *)
+                echo "::error::The release of the site could not be fetched (${STATUS:-no response})"
+                exit 1
+                ;;
+        esac
+        jq -n --arg updated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson every "$EVERY" --arg site "$SITE" \
+            --slurpfile files files.json \
+            '{updated: $updated, every: $every, site: $site, files: $files[0]}' > manifest.json
+        jq -e '.files | length > 0' manifest.json > /dev/null
+        jq -c '{updated, every, site, files: (.files | length)}' manifest.json
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
+    - name: Upload to GCS
+      run: |
+        # Not cached, as it is what says that the rest changed.
+        gcloud storage cp --content-type=application/json --cache-control=no-cache \
+            manifest.json "gs://${BUCKET}/manifest.json"
+        echo "Uploaded \`gs://${BUCKET}/manifest.json\`" >> "${GITHUB_STEP_SUMMARY}"
