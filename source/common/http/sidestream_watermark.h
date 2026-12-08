@@ -69,7 +69,7 @@ public:
                        &callbacks) == downstream_watermark_callbacks_.end());
       downstream_watermark_callbacks_.push_back(&callbacks);
       if (downstream_pushback_enabled_ && decode_callback_ != nullptr) {
-        // Currently only ext_proc enables downstream pushback, which uses a single side-stream.
+        // Currently only ext_proc enables downstream push back, which uses a single side-stream.
         ASSERT(downstream_watermark_callbacks_.size() == 1);
         decode_callback_->addSidestreamWatermarkCallbacks(*this);
       }

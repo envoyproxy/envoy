@@ -67,7 +67,7 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, TeardownWhilePushbackEnabledD
   watermark_callbacks.setDecoderFilterCallbacks(&decoder_callbacks);
   watermark_callbacks.setDownstreamWatermarkPushbackEnabled(true);
 
-  // Adding a side-stream while pushback is already enabled subscribes and replays high watermarks.
+  // Adding a side-stream while push back is already enabled subscribes and replays high watermarks.
   EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(watermark_callbacks)))
       .WillOnce([](DownstreamWatermarkCallbacks& cb) {
         cb.onAboveWriteBufferHighWatermark();
@@ -85,7 +85,7 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, TeardownWhilePushbackEnabledD
   EXPECT_CALL(sidestream_cb, onBelowWriteBufferLowWatermark()).Times(0);
   watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb);
 
-  // Disabling pushback afterward is a no-op (no double-unsubscribe or unwind).
+  // Disabling push back afterward is a no-op (no double-unsubscribe or unwind).
   watermark_callbacks.setDownstreamWatermarkPushbackEnabled(false);
 }
 
