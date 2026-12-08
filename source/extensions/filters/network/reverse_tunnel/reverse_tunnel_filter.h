@@ -120,6 +120,9 @@ public:
   // Returns whether worker-thread rebalancing should be skipped for accepted connections.
   bool skipRebalancing() const { return skip_rebalancing_; }
 
+  // Returns whether detailed per-node/per-cluster stats should be suppressed for accepted tunnels.
+  bool skipDetailedStats() const { return skip_detailed_stats_; }
+
   // Returns the responder handshake factory; HTTP/1.1 is the default, or a custom handshake when
   // ``custom_handshake`` is configured.
   const Bootstrap::ReverseConnection::ResponderHandshakeConfigurator&
@@ -151,6 +154,7 @@ private:
   const std::string required_cluster_name_;
 
   const bool skip_rebalancing_{false};
+  const bool skip_detailed_stats_{false};
 
   // Whether this filter enforces the per-node concurrent connection cap (owned by the upstream
   // socket interface bootstrap extension) before completing a reverse tunnel handshake.

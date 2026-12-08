@@ -68,12 +68,12 @@ their values inserted into the format dictionary to construct the log output.
 
 For example, the following Envoy configuration snippet shows how to configure ``json_format``:
 
-.. literalinclude:: _include/json-format-config.yaml
-    :language: yaml
-    :linenos:
-    :lines: 13-25
-    :emphasize-lines: 3-11
-    :caption: :download:`json-format-config.yaml <_include/json-format-config.yaml>`
+.. yamlinclude:: _include/json-format-config.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
 
 The following JSON object would be written to the log file:
 

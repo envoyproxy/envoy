@@ -75,16 +75,19 @@ compatibility with existing infrastructure through the hybrid construction.
 
 X25519MLKEM768 is included in the default ECDH curves for both downstream and upstream TLS
 connections (including FIPS builds). Peers that do not support ML-KEM will gracefully fall back to
-X25519 or P-256 via standard TLS group negotiation.
+X25519, P-256 or P-384 via standard TLS group negotiation.
 
 To disable post-quantum key exchange, set the runtime flag
 ``envoy.reloadable_features.pqc_default_ecdh_curves`` to ``false``, or explicitly configure
 the ``ecdh_curves`` field in
 :ref:`TlsParameters <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.TlsParameters>`:
 
-.. literalinclude:: _include/ssl-pqc.yaml
-   :language: yaml
-   :caption: :download:`ssl-pqc.yaml <_include/ssl-pqc.yaml>`
+.. yamlinclude:: _include/ssl-pqc.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      transport_socket
+   :emphasize: typed_config.common_tls_context.tls_params.ecdh_curves
 
 
 Performance considerations
@@ -104,8 +107,11 @@ validation context specifies one or more trusted authority certificates.
 Example configuration
 ^^^^^^^^^^^^^^^^^^^^^
 
-.. literalinclude:: _include/ssl.yaml
-    :language: yaml
+.. yamlinclude:: _include/ssl.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[name=listener_0].filter_chains[0].transport_socket
+       clusters[name=some_service].transport_socket
 
 */etc/ssl/certs/ca-certificates.crt* is the default path for the system CA bundle on Debian systems.
 :ref:`trusted_ca <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.trusted_ca>` along with

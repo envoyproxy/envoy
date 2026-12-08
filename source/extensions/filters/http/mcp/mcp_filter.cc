@@ -27,6 +27,7 @@
 #include "source/extensions/filters/common/mcp/filter_state.h"
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -567,7 +568,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
 }
 
 Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_stream) {
-  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_) {
+  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_ || parsing_complete_) {
     return Http::FilterDataStatus::Continue;
   }
 
@@ -575,9 +576,12 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
     parser_ = std::make_unique<JsonPathParser>(parserConfig());
   }
 
-  if (parsing_complete_) {
-    return Http::FilterDataStatus::Continue;
-  }
+  // The parser is only needed while the body is being parsed.
+  absl::Cleanup release_parser = [this] {
+    if (parsing_complete_ || !is_mcp_request_) {
+      parser_.reset();
+    }
+  };
 
   ENVOY_LOG(trace, "decodeData: buffer_size={}, already_parsed={}, end_stream={}", data.length(),
             bytes_parsed_, end_stream);

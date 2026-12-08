@@ -577,8 +577,19 @@ if [[ $# -ge 1 ]]; then
 else
   COVERAGE_TEST_TARGETS=("//test/...")
   if [[ "${CI_TARGET}" == "release" || "${CI_TARGET}" == "release.test_only" ]]; then
-    # We test contrib on release only.
-    COVERAGE_TEST_TARGETS=("${COVERAGE_TEST_TARGETS[@]}" "//contrib/...")
+    COVERAGE_TEST_TARGETS=(
+        "${COVERAGE_TEST_TARGETS[@]}"
+        # We test contrib on release only.
+        "//contrib/..."
+        # Check ABI callback function visibility on llvm x64
+        //test/extensions/dynamic_modules:abi_exports_test
+    )
+  elif [[ "${CI_TARGET}" == "gcc" || "${CI_TARGET}" == "gcc.test" ]]; then
+    COVERAGE_TEST_TARGETS=(
+        "${COVERAGE_TEST_TARGETS[@]}"
+        # Check ABI callback function visibility with gcc
+        //test/extensions/dynamic_modules:abi_exports_test
+    )
   elif [[ "${CI_TARGET}" == "msan" ]]; then
     COVERAGE_TEST_TARGETS=("${COVERAGE_TEST_TARGETS[@]}" "-//test/extensions/...")
   fi
@@ -882,7 +893,7 @@ case $CI_TARGET in
         mkdir -p "${DOCS_OUTPUT_DIR}"
         pushd "$ENVOY_DOCS_PATH"
         if [[ -n "${CI_TARGET_BRANCH}" ]] || [[ -n "${SPHINX_QUIET}" ]]; then
-            BAZEL_BUILD_OPTIONS+=("--//:sphinx_args=-v warn")
+            BAZEL_BUILD_OPTIONS+=("--//:sphinx_args=-q")
         fi
         if [[ -n "${DOCS_BUILD_RST}" ]]; then
             bazel "${BAZEL_STARTUP_OPTIONS[@]}" build "${BAZEL_BUILD_OPTIONS[@]}" //:rst
@@ -890,12 +901,14 @@ case $CI_TARGET in
             exit 0
         fi
         DOCS_TARGET=//:html
+        # The sha is given for what is published, and not for a PR: the docs are rebuilt
+        # whenever it changes.
+        if [[ -n "${BUILD_DOCS_SHA}" ]]; then
+            BAZEL_BUILD_OPTIONS+=("--@envoy-docs//:build_sha=${BUILD_DOCS_SHA}")
+        fi
         if [[ -n "${DOCS_BUILD_RELEASE}" ]]; then
             DOCS_TARGET=//:html_release
-            BAZEL_BUILD_OPTIONS+=(
-                "--@envoy-docs//:docs_tag=${BUILD_DOCS_TAG}"
-                "--@envoy-docs//:build_sha=${BUILD_DOCS_SHA}"
-            )
+            BAZEL_BUILD_OPTIONS+=("--@envoy-docs//:docs_tag=${BUILD_DOCS_TAG}")
         fi
         bazel "${BAZEL_STARTUP_OPTIONS[@]}" run \
               "${BAZEL_BUILD_OPTIONS[@]}" \
