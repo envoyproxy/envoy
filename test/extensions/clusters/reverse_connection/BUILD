@@ -40,6 +40,7 @@ envoy_extension_cc_test(
         "//test/mocks/protobuf:protobuf_mocks",
         "//test/mocks/server:admin_mocks",
         "//test/mocks/server:instance_mocks",
+        "//test/mocks/server:overload_manager_mocks",
         "//test/test_common:logging_lib",
         "//test/test_common:registry_lib",
         "//test/test_common:status_utility_lib",

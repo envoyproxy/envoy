@@ -36,6 +36,7 @@
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/server/admin.h"
 #include "test/mocks/server/instance.h"
+#include "test/mocks/server/overload_manager.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/logging.h"
@@ -2960,6 +2961,21 @@ TEST_F(ReverseConnectionOnboardingTest, PerHostBreakerRefusalLeavesTheTunnelPark
   EXPECT_EQ(pool_hosts_.size(), 1);
   EXPECT_EQ(hostInMap("node-a")->stats().cx_total_.value(), 1);
   EXPECT_TRUE(isParked(second));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, PoolLoadShedLeavesTheTunnelParked) {
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  ON_CALL(load_shed_point, shouldShedLoad()).WillByDefault(Return(true));
+  ON_CALL(server_context_.overload_manager_, getLoadShedPoint(_))
+      .WillByDefault(Return(&load_shed_point));
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::LoadShed);
+  EXPECT_EQ(hostInMap("node-a")->stats().cx_total_.value(), 0);
+  EXPECT_TRUE(isParked(tunnel));
+  // The pool goes before the load shed point it holds.
+  pools_.clear();
 }
 
 TEST_F(ReverseConnectionOnboardingTest, CreatesNoHostOnceTheClusterHoldsMaxConnectionsHosts) {
