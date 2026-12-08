@@ -3,6 +3,7 @@
 #include "envoy/extensions/filters/listener/original_dst/v3/original_dst.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/http/header_map.h"
+#include "envoy/stats/stats.h"
 
 #include "source/common/http/headers.h"
 #include "source/common/network/utility.h"
@@ -12,6 +13,7 @@
 #include "test/integration/http_protocol_integration.h"
 #include "test/integration/utility.h"
 
+#include "absl/strings/match.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -84,6 +86,25 @@ TEST_P(OriginalDstIntegrationTest, OriginalDstHttpManyConnections) {
     fake_upstream_connection_.reset();
     codec_client_->close();
   }
+
+  // Each connection counts one lookup outcome in the listener's statistics. The connections were
+  // not redirected, so the lookup finds the local address when the host tracks connections and
+  // finds no connection tracking otherwise. The listener is not transparent.
+  auto listener_counter = [this](absl::string_view name) {
+    uint64_t value = 0;
+    for (const Stats::CounterSharedPtr& counter : test_server_->counters()) {
+      if (absl::StartsWith(counter->name(), "listener.") &&
+          absl::EndsWith(counter->name(), absl::StrCat(".original_dst.", name))) {
+        value += counter->value();
+      }
+    }
+    return value;
+  };
+  EXPECT_EQ(kMaxConnections, listener_counter("lookup_success") +
+                                 listener_counter("lookup_not_found") +
+                                 listener_counter("lookup_not_supported"));
+  EXPECT_EQ(0, listener_counter("transparent"));
+  EXPECT_EQ(0, listener_counter("lookup_error"));
 }
 
 TEST_P(OriginalDstIntegrationTest, ScopedIpv6OriginalDstCrash) {

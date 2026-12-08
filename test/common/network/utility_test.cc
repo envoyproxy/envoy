@@ -467,6 +467,73 @@ TEST_P(NetworkUtilityGetLocalAddress, GetLocalAddressGetifaddrsFailure) {
   EXPECT_EQ(*expected_address, *local_address);
 }
 
+// The lookup reports the errno of a failed SO_ORIGINAL_DST from the system call result, and whether
+// a transparent socket's local address stands in for it.
+TEST(NetworkUtility, LookupOriginalDst) {
+#if defined(SOL_IP) && !defined(WIN32)
+  testing::NiceMock<Network::MockConnectionSocket> socket;
+  testing::NiceMock<Api::MockOsSysCalls> os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
+  EXPECT_CALL(socket, addressType()).WillRepeatedly(Return(Address::Type::Ip));
+  EXPECT_CALL(socket, ipVersion()).WillRepeatedly(Return(Address::IpVersion::v4));
+  sockaddr_storage storage;
+  auto& sin = reinterpret_cast<sockaddr_in&>(storage);
+  sin.sin_family = AF_INET;
+  sin.sin_port = htons(9527);
+  sin.sin_addr.s_addr = inet_addr("12.34.56.78");
+
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(DoAll(SetArg2Sockaddr(storage), Return(Api::SysCallIntResult{0, 0})));
+  Utility::OriginalDstLookup lookup = Utility::lookupOriginalDst(socket);
+  ASSERT_NE(nullptr, lookup.address);
+  EXPECT_EQ("12.34.56.78:9527", lookup.address->asString());
+  EXPECT_EQ(0, lookup.lookup_errno);
+  EXPECT_FALSE(lookup.transparent);
+
+  errno = EBADF;
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOENT}));
+  EXPECT_CALL(os_sys_calls, supportsIpTransparent(Address::IpVersion::v4)).WillOnce(Return(false));
+  lookup = Utility::lookupOriginalDst(socket);
+  EXPECT_EQ(nullptr, lookup.address);
+  EXPECT_EQ(ENOENT, lookup.lookup_errno);
+  EXPECT_FALSE(lookup.transparent);
+
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOPROTOOPT}));
+  EXPECT_CALL(os_sys_calls, supportsIpTransparent(Address::IpVersion::v4)).WillOnce(Return(true));
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(IP_TRANSPARENT), _, _))
+      .WillOnce(DoAll(SetArg2Int(1), Return(Api::SysCallIntResult{0, 0})));
+  EXPECT_CALL(os_sys_calls, getsockname(_, _, _))
+      .WillOnce(DoAll(SetArg1Sockaddr(storage), SetArg2Uint32(sizeof(sockaddr_in)),
+                      Return(Api::SysCallIntResult{0, 0})));
+  lookup = Utility::lookupOriginalDst(socket);
+  ASSERT_NE(nullptr, lookup.address);
+  EXPECT_EQ("12.34.56.78:9527", lookup.address->asString());
+  EXPECT_EQ(ENOPROTOOPT, lookup.lookup_errno);
+  EXPECT_TRUE(lookup.transparent);
+
+  // A host that supports transparent sockets keeps the errno of a socket that is not transparent.
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOENT}));
+  EXPECT_CALL(os_sys_calls, supportsIpTransparent(Address::IpVersion::v4)).WillOnce(Return(true));
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(IP_TRANSPARENT), _, _))
+      .WillOnce(DoAll(SetArg2Int(0), Return(Api::SysCallIntResult{0, 0})));
+  lookup = Utility::lookupOriginalDst(socket);
+  EXPECT_EQ(nullptr, lookup.address);
+  EXPECT_EQ(ENOENT, lookup.lookup_errno);
+  EXPECT_FALSE(lookup.transparent);
+
+  // An address that does not parse has no errno.
+  sin.sin_family = AF_UNSPEC;
+  EXPECT_CALL(socket, getSocketOption(Eq(SOL_IP), Eq(SO_ORIGINAL_DST), _, _))
+      .WillOnce(DoAll(SetArg2Sockaddr(storage), Return(Api::SysCallIntResult{0, 0})));
+  lookup = Utility::lookupOriginalDst(socket);
+  EXPECT_EQ(nullptr, lookup.address);
+  EXPECT_EQ(0, lookup.lookup_errno);
+#endif
+}
+
 TEST(NetworkUtility, GetOriginalDst) {
   testing::NiceMock<Network::MockConnectionSocket> socket;
 #ifdef SOL_IP

@@ -1,8 +1,11 @@
 #include "source/extensions/filters/listener/original_dst/original_dst.h"
 
+#include <cerrno>
+
 #include "envoy/network/listen_socket.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/utility.h"
 #include "source/common/config/metadata.h"
 #include "source/common/network/filter_state_dst_address.h"
 #include "source/common/network/socket_option_factory.h"
@@ -14,8 +17,33 @@ namespace Extensions {
 namespace ListenerFilters {
 namespace OriginalDst {
 
-Network::Address::InstanceConstSharedPtr OriginalDstFilter::getOriginalDst(Network::Socket& sock) {
-  return Network::Utility::getOriginalDst(sock);
+FilterConfig::FilterConfig(Stats::Scope& scope)
+    : stats_{ALL_ORIGINAL_DST_STATS(POOL_COUNTER_PREFIX(scope, "original_dst."))} {}
+
+Network::Utility::OriginalDstLookup OriginalDstFilter::lookupOriginalDst(Network::Socket& sock) {
+  return Network::Utility::lookupOriginalDst(sock);
+}
+
+void OriginalDstFilter::recordLookup(const Network::Utility::OriginalDstLookup& lookup) {
+  const OriginalDstStats& stats = config_->stats();
+  if (lookup.address == nullptr) {
+    // The errno comes from the failed lookup itself. ENOENT means that no connection tracking
+    // entry matches the connection, such as in a network namespace that tracks no connections,
+    // and ENOPROTOOPT that nothing serves the option, such as on a host without connection
+    // tracking.
+    if (lookup.lookup_errno == ENOENT) {
+      stats.lookup_not_found_.inc();
+    } else if (lookup.lookup_errno == ENOPROTOOPT) {
+      stats.lookup_not_supported_.inc();
+    } else {
+      ENVOY_LOG(debug, "original_dst: lookup failed: {}", errorDetails(lookup.lookup_errno));
+      stats.lookup_error_.inc();
+    }
+  } else if (lookup.transparent) {
+    stats.transparent_.inc();
+  } else {
+    stats.lookup_success_.inc();
+  }
 }
 
 Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbacks& cb) {
@@ -24,10 +52,12 @@ Network::FilterStatus OriginalDstFilter::onAccept(Network::ListenerFilterCallbac
 
   switch (socket.addressType()) {
   case Network::Address::Type::Ip: {
-    Network::Address::InstanceConstSharedPtr original_local_address = getOriginalDst(socket);
+    const Network::Utility::OriginalDstLookup lookup = lookupOriginalDst(socket);
+    recordLookup(lookup);
+    const Network::Address::InstanceConstSharedPtr& original_local_address = lookup.address;
     // A listener that has the use_original_dst flag set to true can still receive
     // connections that are NOT redirected using iptables. If a connection was not redirected,
-    // the address returned by getOriginalDst() matches the local address of the new socket.
+    // the address the lookup returns matches the local address of the new socket.
     // In this case the listener handles the connection directly and does not hand it off.
     if (original_local_address) {
 #ifdef WIN32

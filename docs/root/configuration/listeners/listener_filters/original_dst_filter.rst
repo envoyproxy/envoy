@@ -65,3 +65,50 @@ socket to the internal listeners.
 
 * This filter should be configured with the type URL ``type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst``.
 * :ref:`v3 API reference <envoy_v3_api_msg_extensions.filters.listener.original_dst.v3.OriginalDst>`
+
+.. _config_listener_filters_original_dst_stats:
+
+Statistics
+----------
+
+This filter has a statistics tree rooted at *listener.<address>.original_dst.*, with one counter
+per outcome of the original destination lookup it makes for each connection to an IP address it
+runs on:
+
+.. list-table::
+  :header-rows: 1
+  :widths: 1, 1, 2
+
+  * - Name
+    - Type
+    - Description
+
+  * - lookup_success
+    - Counter
+    - Total connections whose original destination the ``SO_ORIGINAL_DST`` socket option returned.
+      A connection that connection tracking tracks but that was not redirected gets its own local
+      address.
+
+  * - transparent
+    - Counter
+    - Total connections on a :ref:`transparent <envoy_v3_api_field_config.listener.v3.Listener.transparent>`
+      listener whose ``SO_ORIGINAL_DST`` lookup failed, so the filter used the local address of the
+      socket instead.
+
+  * - lookup_not_found
+    - Counter
+    - Total connections whose lookup failed with ``ENOENT``, since no connection tracking entry
+      matches the connection, such as for a flow whose entry expired, was evicted or sits in another
+      zone, or in a network namespace that tracks no connections. The listener's own address stays
+      the local address.
+
+  * - lookup_not_supported
+    - Counter
+    - Total connections whose lookup failed with ``ENOPROTOOPT``, since nothing serves the option,
+      such as on a host without connection tracking or a platform without ``SO_ORIGINAL_DST``. The
+      listener's own address stays the local address.
+
+  * - lookup_error
+    - Counter
+    - Total connections whose lookup failed for another reason, or returned an address the filter
+      could not read. The listener's own address stays the local address.

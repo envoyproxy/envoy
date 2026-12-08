@@ -6969,13 +6969,14 @@ TEST_P(ListenerManagerImplWithRealFiltersTest, OriginalDstFilter) {
 
 class OriginalDstTestFilter : public Extensions::ListenerFilters::OriginalDst::OriginalDstFilter {
 public:
-  OriginalDstTestFilter(const envoy::config::core::v3::TrafficDirection& traffic_direction)
-      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(traffic_direction) {}
+  OriginalDstTestFilter(
+      const Extensions::ListenerFilters::OriginalDst::FilterConfigSharedPtr& config,
+      const envoy::config::core::v3::TrafficDirection& traffic_direction)
+      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(config, traffic_direction) {}
 
 private:
-  Network::Address::InstanceConstSharedPtr getOriginalDst(Network::Socket&) override {
-    return Network::Address::InstanceConstSharedPtr{
-        new Network::Address::Ipv4Instance("127.0.0.2", 2345)};
+  Network::Utility::OriginalDstLookup lookupOriginalDst(Network::Socket&) override {
+    return {std::make_shared<Network::Address::Ipv4Instance>("127.0.0.2", 2345)};
   }
 };
 
@@ -6986,10 +6987,12 @@ public:
   createListenerFilterFactoryFromProto(const Protobuf::Message&,
                                        const Network::ListenerFilterMatcherSharedPtr&,
                                        Configuration::ListenerFactoryContext& context) override {
-    return [traffic_direction = context.listenerInfo().direction()](
+    return [config = std::make_shared<Extensions::ListenerFilters::OriginalDst::FilterConfig>(
+                context.listenerScope()),
+            traffic_direction = context.listenerInfo().direction()](
                Network::ListenerFilterManager& filter_manager) -> void {
-      filter_manager.addAcceptFilter(nullptr,
-                                     std::make_unique<OriginalDstTestFilter>(traffic_direction));
+      filter_manager.addAcceptFilter(
+          nullptr, std::make_unique<OriginalDstTestFilter>(config, traffic_direction));
     };
   }
 
@@ -7165,13 +7168,14 @@ TEST_P(ListenerManagerImplWithRealFiltersTest, OriginalDstTestFilterInbound) {
 class OriginalDstTestFilterIPv6
     : public Extensions::ListenerFilters::OriginalDst::OriginalDstFilter {
 public:
-  OriginalDstTestFilterIPv6(const envoy::config::core::v3::TrafficDirection& traffic_direction)
-      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(traffic_direction) {}
+  OriginalDstTestFilterIPv6(
+      const Extensions::ListenerFilters::OriginalDst::FilterConfigSharedPtr& config,
+      const envoy::config::core::v3::TrafficDirection& traffic_direction)
+      : Extensions::ListenerFilters::OriginalDst::OriginalDstFilter(config, traffic_direction) {}
 
 private:
-  Network::Address::InstanceConstSharedPtr getOriginalDst(Network::Socket&) override {
-    return Network::Address::InstanceConstSharedPtr{
-        new Network::Address::Ipv6Instance("1::2", 2345)};
+  Network::Utility::OriginalDstLookup lookupOriginalDst(Network::Socket&) override {
+    return {std::make_shared<Network::Address::Ipv6Instance>("1::2", 2345)};
   }
 };
 
@@ -7183,10 +7187,12 @@ TEST_P(ListenerManagerImplWithRealFiltersTest, OriginalDstTestFilterIPv6) {
     createListenerFilterFactoryFromProto(const Protobuf::Message&,
                                          const Network::ListenerFilterMatcherSharedPtr&,
                                          Configuration::ListenerFactoryContext& context) override {
-      return [traffic_direction = context.listenerInfo().direction()](
+      return [config = std::make_shared<Extensions::ListenerFilters::OriginalDst::FilterConfig>(
+                  context.listenerScope()),
+              traffic_direction = context.listenerInfo().direction()](
                  Network::ListenerFilterManager& filter_manager) -> void {
         filter_manager.addAcceptFilter(
-            nullptr, std::make_unique<OriginalDstTestFilterIPv6>(traffic_direction));
+            nullptr, std::make_unique<OriginalDstTestFilterIPv6>(config, traffic_direction));
       };
     }
 
