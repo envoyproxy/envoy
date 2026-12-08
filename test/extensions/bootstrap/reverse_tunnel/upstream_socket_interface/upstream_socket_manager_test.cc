@@ -3118,6 +3118,8 @@ TEST_F(TestUpstreamSocketManager, OnboardedTunnelLogsItsHandoffAndItsClose) {
   extension_->setTestOnlyAccessLogs({access_log});
 
   const int fd = 941;
+  // Built before the sequence, which would order the mock socket's own expectations too.
+  Network::ConnectionSocketPtr socket = createMockSocket(fd);
   testing::InSequence sequence;
   EXPECT_CALL(*access_log, log(_, _))
       .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
@@ -3146,7 +3148,7 @@ TEST_F(TestUpstreamSocketManager, OnboardedTunnelLogsItsHandoffAndItsClose) {
                 IsStructString("socket_state", std::string(kLifecycleSocketStateInUse)))));
       });
 
-  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(fd),
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", std::move(socket),
                                        std::chrono::seconds(30));
   Network::ConnectionSocketPtr taken;
   FakeTunnelOnboarding onboarding;

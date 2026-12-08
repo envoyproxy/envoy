@@ -2754,13 +2754,16 @@ public:
             before_pool_();
           }
           pool_hosts_.push_back(host);
-          Http::ConnectionPool::InstancePtr& pool = pools_[host];
-          if (pool == nullptr) {
-            pool = Http::Http2::allocateConnPool(*worker_dispatcher_, random_, host, priority,
-                                                 nullptr, nullptr, connectivity_state_,
-                                                 server_context_.overload_manager_);
+          // As the cluster manager's pool container does, hold a handle on the host for as long
+          // as its pool lives.
+          PoolEntry& entry = pools_[host];
+          if (entry.pool == nullptr) {
+            entry.handle = host->acquireHandle();
+            entry.pool = Http::Http2::allocateConnPool(*worker_dispatcher_, random_, host, priority,
+                                                       nullptr, nullptr, connectivity_state_,
+                                                       server_context_.overload_manager_);
           }
-          return Upstream::HttpPoolData([]() {}, pool.get());
+          return Upstream::HttpPoolData([]() {}, entry.pool.get());
         });
   }
 
@@ -2865,7 +2868,12 @@ public:
   Event::DispatcherPtr worker_dispatcher_;
   NiceMock<Random::MockRandomGenerator> random_;
   Upstream::ClusterConnectivityState connectivity_state_;
-  absl::flat_hash_map<Upstream::HostConstSharedPtr, Http::ConnectionPool::InstancePtr> pools_;
+  struct PoolEntry {
+    // Destroyed after the pool.
+    Upstream::HostHandlePtr handle;
+    Http::ConnectionPool::InstancePtr pool;
+  };
+  absl::flat_hash_map<Upstream::HostConstSharedPtr, PoolEntry> pools_;
   std::vector<Upstream::HostConstSharedPtr> pool_hosts_;
   std::function<void()> before_pool_;
   absl::flat_hash_map<int, Network::IoHandlePtr> peers_;
