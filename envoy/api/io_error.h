@@ -40,7 +40,7 @@ public:
     AddressNotAvailable,
     // Bad file descriptor.
     BadFd,
-    // An existing connection was forcibly closed by the remote host.
+    // An existing connection was forcibly closed by the remote host, or aborted by the local host.
     ConnectionReset,
     // Network is unreachable due to network settings.
     NetworkUnreachable,

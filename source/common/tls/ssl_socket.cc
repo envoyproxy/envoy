@@ -261,9 +261,9 @@ void SslSocket::drainErrorQueue() {
                "envoy.reloadable_features.report_connection_aborted_as_reset"))) {
         // Only a candidate: any other queued error (TLS protocol failure or
         // unrelated syscall error) is by definition the root cause, and the
-        // trailing RST, from the peer or from a socket the kernel aborted, is just
-        // the symptom. The final decision is made after the loop has visited every
-        // queued error.
+        // trailing reset, a RST from the peer or the abort of a socket by the
+        // kernel, is just the symptom. The final decision is made after the
+        // loop has visited every queued error.
         saw_econnreset = true;
         is_econnreset = true;
       }
@@ -291,8 +291,8 @@ void SslSocket::drainErrorQueue() {
     return;
   }
 
-  // Surface a peer-originated RST (pushed onto the queue by io_handle_bio's SO_ERROR probe)
-  // only when no other error was queued. Any other queued error means the disconnect was
+  // Surface a lone reset, such as a peer-originated RST that io_handle_bio's SO_ERROR probe
+  // queues, only when no other error was queued. Any other queued error means the disconnect was
   // caused by that error and the trailing RST is just the peer's reaction; reporting the
   // RST as the transport error would clobber the more diagnostic
   // ``transport failure reason: TLS_error:...`` signal operators rely on (issue #45011).

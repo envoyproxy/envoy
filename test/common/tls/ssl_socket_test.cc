@@ -10867,6 +10867,10 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, SslSocketConnectionAbortedTest,
                          TestUtility::ipTestParamsToString);
 
 TEST_P(SslSocketConnectionAbortedTest, ReportsConnectionReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
   EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNABORTED));
   EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
 }
@@ -10882,6 +10886,15 @@ TEST_P(SslSocketConnectionAbortedTest, NotReportedWhenGuardDisabled) {
       {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
   EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED).has_value());
   EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
+}
+
+// The TLS socket reports an abort as a reset only while it reports a lone ECONNRESET as one.
+TEST_P(SslSocketConnectionAbortedTest, NotReportedWhenTlsResetReportingDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "false"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED).has_value());
 }
 
 } // namespace Tls
