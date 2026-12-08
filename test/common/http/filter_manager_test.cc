@@ -5450,6 +5450,8 @@ public:
                       std::move(account), proxy_100_continue, buffer_limit),
         stream_info_(stream_info) {}
 
+  using FilterManager::DeferredLocalReplyScope;
+
   StreamInfo::StreamInfo& streamInfo() override { return stream_info_; }
   const StreamInfo::StreamInfo& streamInfo() const override { return stream_info_; }
 
@@ -6294,6 +6296,132 @@ TEST_F(BaseFilterManagerTest, DirectLocalReplyOnLocalResetInEncodeHeadersSkipsBo
 
   filter_1_->encoder_callbacks_->sendLocalReply(Code::InternalServerError, "direct_body", nullptr,
                                                 std::nullopt, "direct_error");
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, FirstOfTwoLocalRepliesInOneCallbackIsEncoded) {
+  initializeBaseFilterManager();
+
+  EXPECT_CALL(*filter_1_, decodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*filter_2_, decodeHeaders(_, true))
+      .WillOnce([this](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        filter_2_->callbacks_->sendLocalReply(Code::ServiceUnavailable, "first", nullptr,
+                                              std::nullopt, "first_details");
+        filter_2_->callbacks_->sendLocalReply(Code::BadGateway, "second", nullptr, std::nullopt,
+                                              "second_details");
+        return FilterHeadersStatus::StopIteration;
+      });
+  expectDecodeComplete();
+  expectOnLocalReply(1);
+  EXPECT_CALL(stream_info_, setResponseCodeDetails(absl::string_view("first_details")));
+  EXPECT_CALL(stream_info_, setResponseCodeDetails(absl::string_view("second_details"))).Times(0);
+  EXPECT_CALL(*filter_1_, encodeHeaders(_, false))
+      .WillOnce([](ResponseHeaderMap& headers, bool) -> FilterHeadersStatus {
+        EXPECT_EQ("503", headers.getStatusValue());
+        return FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeData(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) -> FilterDataStatus {
+        EXPECT_EQ("first", data.toString());
+        return FilterDataStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+  base_fm_->decodeHeaders(*request_headers_, true);
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeEncodesWhenOutermostScopeExits) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.reverse_conn_force_local_reply", "true"}});
+  initializeBaseFilterManager();
+
+  expectOnLocalReply(1);
+  bool encoded = false;
+  EXPECT_CALL(*filter_1_, encodeHeaders(ContainsHeader(":status", "403"), false))
+      .WillOnce([&encoded](ResponseHeaderMap&, bool) -> FilterHeadersStatus {
+        encoded = true;
+        return FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeData(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) -> FilterDataStatus {
+        EXPECT_EQ("deferred_body", data.toString());
+        return FilterDataStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+  {
+    TestBaseFilterManager::DeferredLocalReplyScope outer_scope(*base_fm_);
+    {
+      TestBaseFilterManager::DeferredLocalReplyScope inner_scope(*base_fm_);
+      filter_2_->callbacks_->sendLocalReply(Code::Forbidden, "deferred_body", nullptr, std::nullopt,
+                                            "deferred_details");
+      EXPECT_FALSE(encoded);
+    }
+    EXPECT_FALSE(encoded);
+  }
+  EXPECT_TRUE(encoded);
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeAllowsContinueDecodingAndDefersReply) {
+  initializeBaseFilterManager();
+
+  EXPECT_CALL(*filter_1_, decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*filter_1_, decodeComplete());
+  base_fm_->decodeHeaders(*request_headers_, true);
+
+  expectOnLocalReply(1);
+  bool encoded = false;
+  EXPECT_CALL(*filter_2_, decodeHeaders(_, true))
+      .WillOnce([this](RequestHeaderMap&, bool) -> FilterHeadersStatus {
+        filter_2_->callbacks_->sendLocalReply(Code::ServiceUnavailable, "continued_reply", nullptr,
+                                              std::nullopt, "continued_details");
+        return FilterHeadersStatus::StopIteration;
+      });
+  EXPECT_CALL(*filter_2_, decodeComplete());
+  EXPECT_CALL(*filter_1_, encodeHeaders(ContainsHeader(":status", "503"), false))
+      .WillOnce([&encoded](ResponseHeaderMap&, bool) -> FilterHeadersStatus {
+        encoded = true;
+        return FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*filter_1_, encodeData(_, true)).WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*filter_1_, encodeComplete());
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, false));
+  EXPECT_CALL(filter_manager_callbacks_, encodeData(_, true));
+  EXPECT_CALL(filter_manager_callbacks_, endStream());
+
+  {
+    TestBaseFilterManager::DeferredLocalReplyScope scope(*base_fm_);
+    filter_1_->decoder_callbacks_->continueDecoding();
+    EXPECT_FALSE(encoded);
+  }
+  EXPECT_TRUE(encoded);
+  destroyFiltersNow();
+}
+
+TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeResetStreamDropsPreparedReply) {
+  initializeBaseFilterManager();
+
+  expectOnLocalReply(1);
+  EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::LocalReset, ""));
+  EXPECT_CALL(*filter_1_, encodeHeaders(_, _)).Times(0);
+  EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
+
+  {
+    TestBaseFilterManager::DeferredLocalReplyScope scope(*base_fm_);
+    filter_2_->callbacks_->sendLocalReply(Code::Forbidden, "dropped", nullptr, std::nullopt,
+                                          "dropped_details");
+    filter_2_->callbacks_->resetStream(StreamResetReason::LocalReset, "");
+  }
   destroyFiltersNow();
 }
 
