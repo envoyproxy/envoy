@@ -148,10 +148,11 @@ protected:
 
 private:
   // Requests the listen socket for an IP `address` from the hot restart parent. Returns nullptr
-  // when the parent has no socket to hand over.
+  // when the parent has no socket to hand over, or when a reuse port listener needs a socket of
+  // another IPV6_V6ONLY mode.
   Network::SocketSharedPtr duplicateParentListenSocket(
       const Network::Address::InstanceConstSharedPtr& address, Network::Socket::Type socket_type,
-      const Network::Socket::OptionsSharedPtr& options, uint32_t worker_index);
+      const Network::Socket::OptionsSharedPtr& options, BindType bind_type, uint32_t worker_index);
 
   Instance& server_;
   uint64_t next_listener_tag_{1};

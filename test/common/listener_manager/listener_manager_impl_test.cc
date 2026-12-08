@@ -1162,6 +1162,151 @@ filter_chains:
 }
 #endif
 
+// A listen socket from the hot restart parent keeps the IPV6_V6ONLY mode it bound with, so a
+// listener whose ipv4_compat changed across the restart opens a new socket. The parent's socket
+// is fd 1000 with the given mode, and a new socket is fd 1001.
+absl::StatusOr<Network::SocketSharedPtr> createListenSocketWithParentSocket(
+    Server::Instance& server, MockHotRestart& hot_restart, Api::MockOsSysCalls& os_sys_calls,
+    bool parent_v6only, bool listener_v6only, const std::string& ip = "::",
+    ListenerComponentFactory::BindType bind_type = ListenerComponentFactory::BindType::ReusePort,
+    Network::Socket::Type socket_type = Network::Socket::Type::Stream,
+    bool parent_reuse_port = true) {
+  const int value = parent_v6only ? 1 : 0;
+  os_sys_calls.setsockopt(1000, IPPROTO_IPV6, IPV6_V6ONLY, &value, sizeof(value));
+  const int reuse_port = parent_reuse_port ? 1 : 0;
+  os_sys_calls.setsockopt(1000, SOL_SOCKET, SO_REUSEPORT, &reuse_port, sizeof(reuse_port));
+  const absl::string_view scheme =
+      socket_type == Network::Socket::Type::Stream ? "tcp://" : "udp://";
+  EXPECT_CALL(hot_restart,
+              duplicateParentListenSocket(absl::StrCat(scheme, "[", ip, "]:1234"), 0, ""))
+      .WillOnce(Return(1000));
+  ON_CALL(os_sys_calls, socket(AF_INET6, _, _))
+      .WillByDefault(Return(Api::SysCallSocketResult{1001, 0}));
+  ProdListenerComponentFactory real_listener_factory(server);
+  return real_listener_factory.createListenSocket(
+      std::make_shared<Network::Address::Ipv6Instance>(ip, 1234, nullptr, listener_v6only),
+      socket_type, nullptr, bind_type, {}, 0);
+}
+
+// A UDP listener keeps the parent's sockets, which keep receiving through the parent's drain.
+TEST_P(ListenerManagerImplTest, InheritParentUdpListenSocketWithOtherV6only) {
+  EXPECT_CALL(os_sys_calls_, close(1000)).Times(0);
+  auto socket = createListenSocketWithParentSocket(
+      server_, server_.hot_restart_, os_sys_calls_, /*parent_v6only=*/true,
+      /*listener_v6only=*/false, "::", ListenerComponentFactory::BindType::ReusePort,
+      Network::Socket::Type::Datagram);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+  testing::Mock::VerifyAndClearExpectations(&os_sys_calls_);
+}
+
+// A new reuse port socket cannot bind beside a parent socket without reuse port, so the listener
+// keeps the parent's socket whatever its IPV6_V6ONLY mode.
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketWithoutReusePortWithOtherV6only) {
+  EXPECT_CALL(os_sys_calls_, close(1000)).Times(0);
+  auto socket = createListenSocketWithParentSocket(
+      server_, server_.hot_restart_, os_sys_calls_, /*parent_v6only=*/true,
+      /*listener_v6only=*/false, "::", ListenerComponentFactory::BindType::ReusePort,
+      Network::Socket::Type::Stream, /*parent_reuse_port=*/false);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+  testing::Mock::VerifyAndClearExpectations(&os_sys_calls_);
+}
+
+// Without reuse port a new socket could not bind beside the parent's socket, so the listener keeps
+// the parent's socket whatever its IPV6_V6ONLY mode.
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketWithOtherV6onlyWithoutReusePort) {
+  EXPECT_CALL(os_sys_calls_, close(1000)).Times(0);
+  auto socket = createListenSocketWithParentSocket(
+      server_, server_.hot_restart_, os_sys_calls_, /*parent_v6only=*/true,
+      /*listener_v6only=*/false, "::", ListenerComponentFactory::BindType::NoReusePort);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+  testing::Mock::VerifyAndClearExpectations(&os_sys_calls_);
+}
+
+// The kernel binds a socket to a specific IPv6 address as v6only whatever ipv4_compat says, so the
+// parent's socket keeps the mode the listener would get.
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketOfSpecificAddressWithIpv4Compat) {
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/true,
+                                                   /*listener_v6only=*/false, "::1");
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+}
+
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketOfIpv4MappedAddressWithIpv4Compat) {
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/false,
+                                                   /*listener_v6only=*/false, "::ffff:10.0.0.1");
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+}
+
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketWithSameV6only) {
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/false,
+                                                   /*listener_v6only=*/false);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+}
+
+TEST_P(ListenerManagerImplTest, ParentListenSocketWithOtherV6onlyIsNotInherited) {
+  EXPECT_CALL(os_sys_calls_, close(1000));
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/true,
+                                                   /*listener_v6only=*/false);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1001, (*socket)->ioHandle().fdDoNotUse());
+}
+
+// A parent socket whose mode cannot be read is inherited, as before.
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketWhoseV6onlyCannotBeRead) {
+  EXPECT_CALL(os_sys_calls_, getsockopt_(1000, IPPROTO_IPV6, IPV6_V6ONLY, _, _))
+      .WillOnce(Return(-1));
+  EXPECT_CALL(os_sys_calls_, close(1000)).Times(0);
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/true,
+                                                   /*listener_v6only=*/false);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+  testing::Mock::VerifyAndClearExpectations(&os_sys_calls_);
+}
+
+TEST_P(ListenerManagerImplTest, InheritV6onlyParentListenSocketForV6onlyListener) {
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/true,
+                                                   /*listener_v6only=*/true);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+}
+
+TEST_P(ListenerManagerImplTest, DualStackParentListenSocketIsNotInheritedForV6onlyListener) {
+  EXPECT_CALL(os_sys_calls_, close(1000));
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/false,
+                                                   /*listener_v6only=*/true);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1001, (*socket)->ioHandle().fdDoNotUse());
+  // The new socket set the mode of the listener before it bound.
+  int v6only = 0;
+  socklen_t size = sizeof(v6only);
+  EXPECT_EQ(
+      0, os_sys_calls_.getsockopt(1001, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &size).return_value_);
+  EXPECT_EQ(1, v6only);
+}
+
+TEST_P(ListenerManagerImplTest, InheritParentListenSocketWithOtherV6onlyWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.listener_socket_reuse_compares_v6only", "false"}});
+  auto socket = createListenSocketWithParentSocket(server_, server_.hot_restart_, os_sys_calls_,
+                                                   /*parent_v6only=*/true,
+                                                   /*listener_v6only=*/false);
+  ASSERT_OK(socket);
+  EXPECT_EQ(1000, (*socket)->ioHandle().fdDoNotUse());
+}
+
 TEST_P(ListenerManagerImplTest, MultipleSocketTypeSpecifiedInAddresses) {
   const std::string yaml = R"EOF(
     name: "foo"
@@ -7975,6 +8120,146 @@ filter_chains: {}
 
   EXPECT_FALSE(listener1.value()->hasCompatibleAddress(*(listener2.value())));
   EXPECT_TRUE(listener1.value()->hasCompatibleAddress(*(listener3.value())));
+}
+
+TEST_P(ListenerManagerImplTest, HasCompatibleAddressComparesIpv6V6only) {
+  auto create = [this](bool ipv4_compat) {
+    const std::string yaml = fmt::format(R"EOF(
+name: listener_0
+address:
+  socket_address:
+    address: "::"
+    port_value: 10001
+    ipv4_compat: {}
+filter_chains: {{}}
+)EOF",
+                                         ipv4_compat);
+    envoy::config::listener::v3::Listener config =
+        TestUtility::parseYaml<envoy::config::listener::v3::Listener>(yaml);
+    auto listener = ListenerImpl::create(config, "", *manager_, config.name(), false, false,
+                                         MessageUtil::hash(config), /*serialized_hash=*/0);
+    EXPECT_OK(listener);
+    return std::move(listener.value());
+  };
+  auto dual_stack = create(true);
+  auto v6only = create(false);
+  auto other_v6only = create(false);
+
+  // A bound socket keeps its IPV6_V6ONLY mode, so a flip of ipv4_compat needs new sockets.
+  EXPECT_FALSE(dual_stack->hasCompatibleAddress(*v6only));
+  EXPECT_FALSE(v6only->hasCompatibleAddress(*dual_stack));
+  EXPECT_TRUE(v6only->hasCompatibleAddress(*other_v6only));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.listener_socket_reuse_compares_v6only", "false"}});
+  EXPECT_TRUE(dual_stack->hasCompatibleAddress(*v6only));
+}
+
+// A listener that does not bind holds no socket, so a flip of ipv4_compat keeps its addresses
+// compatible.
+TEST_P(ListenerManagerImplTest, HasCompatibleAddressIgnoresV6onlyWithoutBind) {
+  auto create = [this](bool ipv4_compat) {
+    const std::string yaml = fmt::format(R"EOF(
+name: listener_0
+address:
+  socket_address:
+    address: "::"
+    port_value: 10001
+    ipv4_compat: {}
+bind_to_port: false
+filter_chains: {{}}
+)EOF",
+                                         ipv4_compat);
+    envoy::config::listener::v3::Listener config =
+        TestUtility::parseYaml<envoy::config::listener::v3::Listener>(yaml);
+    auto listener = ListenerImpl::create(config, "", *manager_, config.name(), false, false,
+                                         MessageUtil::hash(config), /*serialized_hash=*/0);
+    EXPECT_OK(listener);
+    return std::move(listener.value());
+  };
+  EXPECT_TRUE(create(true)->hasCompatibleAddress(*create(false)));
+}
+
+#ifdef __linux__
+// An update that only flips ipv4_compat opens a new socket instead of cloning the bound one.
+TEST_P(ListenerManagerImplTest, UpdateListenerWithIpv4CompatChange) {
+  const std::string listener_origin = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+enable_reuse_port: true
+filter_chains:
+- filters: []
+  )EOF";
+
+  const std::string listener_updated = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+    ipv4_compat: true
+enable_reuse_port: true
+filter_chains:
+- filters: []
+  )EOF";
+  testListenerUpdateWithSocketOptionsChange(listener_origin, listener_updated);
+}
+#endif
+
+// Without reuse port the new socket of an update that only flips ipv4_compat could not bind while
+// the old socket listens, so the update is rejected rather than kept on the old socket.
+TEST_P(ListenerManagerImplTest, UpdateListenerWithIpv4CompatChangeWithoutReusePortRejected) {
+  const std::string listener_origin = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+enable_reuse_port: false
+filter_chains:
+- filters: []
+  )EOF";
+
+  const std::string listener_updated = R"EOF(
+name: foo
+address:
+  socket_address:
+    address: "::"
+    port_value: 1234
+    ipv4_compat: true
+enable_reuse_port: false
+filter_chains:
+- filters: []
+  )EOF";
+
+  InSequence s;
+  EXPECT_CALL(*worker_, start(_, _, _));
+  ASSERT_OK(manager_->startWorkers(guard_dog_, callback_.AsStdFunction()));
+
+  ListenerHandle* listener_origin_handle = expectListenerCreate(true, true);
+  EXPECT_CALL(listener_factory_,
+              createListenSocket(_, _, _, ListenerComponentFactory::BindType::NoReusePort, _, 0));
+  EXPECT_CALL(listener_origin_handle->target_, initialize());
+  EXPECT_TRUE(addOrUpdateListener(parseListenerFromV3Yaml(listener_origin)));
+  EXPECT_CALL(*worker_, addListener(_, _, _, _, _));
+  listener_origin_handle->target_.ready();
+  worker_->callAddCompletion();
+  EXPECT_EQ(1UL, manager_->listeners().size());
+
+  ListenerHandle* listener_updated_handle = expectListenerCreate(true, true);
+  EXPECT_CALL(*listener_updated_handle, onDestroy());
+  EXPECT_THROW_WITH_MESSAGE(
+      addOrUpdateListener(parseListenerFromV3Yaml(listener_updated)), EnvoyException,
+      "error adding listener: 'foo' has duplicate address '[::]:1234' as existing listener, to "
+      "check if the listener has duplicated addresses with other listeners or "
+      "'enable_reuse_port' is set to 'false' for the listener");
+  EXPECT_EQ(1UL, manager_->listeners().size());
+
+  EXPECT_CALL(*listener_origin_handle, onDestroy());
 }
 
 // Set the resolver to the default IP resolver. The address resolver logic is unit tested in
