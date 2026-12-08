@@ -247,6 +247,12 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
   if (!onboarding_) {
     return TunnelOnboardingResult::NotEnabled;
   }
+  // Only a socket manager's onboardSocket() hands a tunnel over. Without its armed slot the
+  // pool's connect would take the node's oldest parked socket, unchecked.
+  BootstrapReverseConnection::UpstreamSocketManager* socket_manager = localSocketManager();
+  if (socket_manager == nullptr || !socket_manager->onboardingSlotArmed()) {
+    return TunnelOnboardingResult::NotParked;
+  }
   Upstream::ThreadLocalCluster* thread_local_cluster =
       cluster_manager_.getThreadLocalCluster(info()->name());
   // A cluster that replaced this one under the same name has its own hosts, pools and bounds.
@@ -263,49 +269,56 @@ RevConCluster::onboardTunnel(const std::string& node_id, bool& post_add_pending_
 
   Upstream::HostSharedPtr host;
   {
-    absl::ReaderMutexLock rlock(host_map_lock_);
-    auto host_itr = host_map_.find(node_id);
-    if (host_itr != host_map_.end() && host_itr->second.onboarded_) {
-      host = findHost(node_id);
-    }
-  }
-  // Set when this call counts the host against the bound, so a refusal gives the count back.
-  bool counted_host = false;
-  if (host == nullptr) {
-    if (!resources.connections().canCreate()) {
-      return TunnelOnboardingResult::Overflow;
-    }
     absl::WriterMutexLock wlock(host_map_lock_);
     host = findHost(node_id);
-    auto host_itr = host_map_.find(node_id);
-    if (host_itr == host_map_.end() || !host_itr->second.onboarded_) {
-      // A host counts from the call that first opens a connection to it until cleanup() removes
-      // it, so neither a request's host nor a refused onboarding uses up the bound.
+    if (host == nullptr || !host_map_.find(node_id)->second.onboarding_counted_) {
+      if (!resources.connections().canCreate()) {
+        return TunnelOnboardingResult::Overflow;
+      }
       if (onboarded_hosts_ >= resources.connections().max()) {
         return TunnelOnboardingResult::HostLimit;
       }
       if (host == nullptr) {
-        host = createHost(node_id, *getUpstreamSocketManager(), post_add_pending_hosts);
-        host_itr = host_map_.find(node_id);
+        host = createHost(node_id, *socket_manager, post_add_pending_hosts);
       }
-      host_itr->second.onboarded_ = true;
-      ++onboarded_hosts_;
-      counted_host = true;
     }
+    HostEntry& entry = host_map_.find(node_id)->second;
+    if (!entry.onboarding_counted_) {
+      entry.onboarding_counted_ = true;
+      ++onboarded_hosts_;
+    }
+    ++entry.onboardings_in_flight_;
   }
 
-  const TunnelOnboardingResult result = openIdleConnection(*thread_local_cluster, host);
-  if (result != TunnelOnboardingResult::Onboarded && counted_host) {
-    absl::WriterMutexLock wlock(host_map_lock_);
-    // cleanup() may have removed the host meanwhile, and another call counted a new one.
-    auto host_itr = host_map_.find(node_id);
-    if (host_itr != host_map_.end() && host_itr->second.host_ == host &&
-        host_itr->second.onboarded_) {
-      host_itr->second.onboarded_ = false;
+  TunnelOnboardingResult result = openIdleConnection(*thread_local_cluster, host);
+  // A connection the pool opened without the slotted socket fails its connect.
+  if (result == TunnelOnboardingResult::Onboarded && !socket_manager->onboardingSlotTaken()) {
+    result = TunnelOnboardingResult::ConnectFailed;
+  }
+
+  absl::WriterMutexLock wlock(host_map_lock_);
+  // cleanup() may have removed the host meanwhile, and a request or another call made a new one.
+  auto host_itr = host_map_.find(node_id);
+  if (host_itr != host_map_.end() && host_itr->second.host_ == host) {
+    HostEntry& entry = host_itr->second;
+    --entry.onboardings_in_flight_;
+    if (result == TunnelOnboardingResult::Onboarded) {
+      entry.onboarded_ = true;
+    }
+    // Give the count back only when no call for this host has opened a connection or still may.
+    if (entry.onboarding_counted_ && !entry.onboarded_ && entry.onboardings_in_flight_ == 0) {
+      entry.onboarding_counted_ = false;
       --onboarded_hosts_;
     }
   }
   return result;
+}
+
+BootstrapReverseConnection::UpstreamSocketManager* RevConCluster::localSocketManager() const {
+  const auto* acceptor = dynamic_cast<const BootstrapReverseConnection::ReverseTunnelAcceptor*>(
+      Network::socketInterface("envoy.bootstrap.reverse_tunnel.upstream_socket_interface"));
+  auto* registry = acceptor != nullptr ? acceptor->getLocalRegistry() : nullptr;
+  return registry != nullptr ? registry->socketManager() : nullptr;
 }
 
 BootstrapReverseConnection::TunnelOnboardingResult
@@ -386,7 +399,7 @@ void RevConCluster::cleanup() {
       HostEntry& entry = iter->second;
       if (!entry.chosen_.exchange(false, std::memory_order_relaxed) && !entry.host_->used()) {
         ENVOY_LOG(debug, "Removing stale host: {}", *entry.host_);
-        if (entry.onboarded_) {
+        if (entry.onboarding_counted_) {
           --onboarded_hosts_;
         }
         to_be_removed.push_back(entry.host_);

@@ -258,7 +258,8 @@ the handshake (empty when the initiator does not advertise them).
 
 * ``pool_to_upstream`` – the socket was handed off from the idle cache to the upstream connection pool.
 * ``onboarded`` – the socket was handed off from the idle cache to a reverse connection cluster's
-  pool as an idle connection, before any request used it. Its later ``tunnel_closed`` event reads
+  pool as an idle connection, before any request used it. It appears only for a cluster that
+  onboards tunnels. Its later ``tunnel_closed`` event reads
   ``socket_state`` ``in_use``, as for any handed-off socket. It records no ``cx_upgrade_time``,
   which measures how long a socket waits for its first request, and records
   ``cx_post_upgrade_lifetime`` from the hand-off to its close.

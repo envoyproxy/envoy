@@ -1,6 +1,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -274,6 +275,11 @@ public:
   size_t hostMapSize() {
     absl::ReaderMutexLock lock(cluster_->host_map_lock_);
     return cluster_->host_map_.size();
+  }
+
+  uint64_t onboardedHostCount() {
+    absl::ReaderMutexLock lock(cluster_->host_map_lock_);
+    return cluster_->onboarded_hosts_;
   }
 
   static absl::Status validateOnboardingInfo(const envoy::config::cluster::v3::Cluster& cluster,
@@ -3122,12 +3128,13 @@ TEST_F(ReverseConnectionOnboardingTest, RuntimeConnectionPoolLimitRefuses) {
 // is empty.
 TEST_F(ReverseConnectionOnboardingTest, PoolOutcomesMapToOnboardingResults) {
   setupOnboardingCluster(onboardingCluster());
-  parkTunnel("node-a");
   NiceMock<Http::ConnectionPool::MockInstance> pool;
   auto& thread_local_cluster = server_context_.cluster_manager_.thread_local_cluster_;
   EXPECT_CALL(thread_local_cluster, httpConnPool(_, _, _, _))
       .WillRepeatedly(Return(Upstream::HttpPoolData([]() {}, &pool)));
   RevConCluster::LoadBalancer lb(cluster_);
+  // Sockets an opened connection took, kept so their FDs stay theirs.
+  std::vector<Network::ConnectionSocketPtr> taken;
 
   using Opened = Http::ConnectionPool::OpenIdleConnectionResult;
   const std::vector<std::pair<Opened, TunnelOnboardingResult>> cases = {
@@ -3139,23 +3146,90 @@ TEST_F(ReverseConnectionOnboardingTest, PoolOutcomesMapToOnboardingResults) {
       {Opened::Draining, TunnelOnboardingResult::PoolUnavailable},
   };
   for (const auto& [opened, expected] : cases) {
-    EXPECT_CALL(pool, openIdleConnection()).WillOnce(Return(opened));
+    const int tunnel = parkTunnel("node-a");
+    EXPECT_CALL(pool, openIdleConnection()).WillOnce([&, opened = opened]() {
+      if (opened == Opened::Opened) {
+        taken.push_back(socketManager().takeOnboardingSocket("node-a"));
+      }
+      return opened;
+    });
     ON_CALL(pool, isIdle()).WillByDefault(Return(true));
     EXPECT_CALL(pool, drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete))
         .Times(opened == Opened::Opened ? 0 : 1);
-    EXPECT_EQ(lb.onboardTunnel("node-a"), expected) << static_cast<int>(opened);
+    EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), expected) << static_cast<int>(opened);
     testing::Mock::VerifyAndClearExpectations(&pool);
   }
 
   // A pool that holds a connection stays after a refusal.
+  const int busy = parkTunnel("node-a");
   EXPECT_CALL(pool, openIdleConnection()).WillOnce(Return(Opened::LoadShed));
   ON_CALL(pool, isIdle()).WillByDefault(Return(false));
   EXPECT_CALL(pool, drainConnections(_)).Times(0);
-  EXPECT_EQ(lb.onboardTunnel("node-a"), TunnelOnboardingResult::LoadShed);
+  EXPECT_EQ(socketManager().onboardSocket(busy, lb), TunnelOnboardingResult::LoadShed);
+  testing::Mock::VerifyAndClearExpectations(&pool);
+
+  // An opened connection that did not take the socket fails, and leaves the pool alone.
+  EXPECT_CALL(pool, openIdleConnection()).WillOnce(Return(Opened::Opened));
+  EXPECT_CALL(pool, drainConnections(_)).Times(0);
+  EXPECT_EQ(socketManager().onboardSocket(busy, lb), TunnelOnboardingResult::ConnectFailed);
   testing::Mock::VerifyAndClearExpectations(&pool);
 
   EXPECT_CALL(thread_local_cluster, httpConnPool(_, _, _, _)).WillOnce(Return(std::nullopt));
-  EXPECT_EQ(lb.onboardTunnel("node-a"), TunnelOnboardingResult::PoolUnavailable);
+  EXPECT_EQ(socketManager().onboardSocket(busy, lb), TunnelOnboardingResult::PoolUnavailable);
+  socketManager().markSocketDead(busy);
+}
+
+// The cluster onboards only the socket a socket manager's slot holds, so a direct call cannot take
+// the node's oldest parked socket.
+TEST_F(ReverseConnectionOnboardingTest, DirectCallWithoutAnArmedSlotRefuses) {
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  EXPECT_EQ(lb.onboardTunnel("node-a"), TunnelOnboardingResult::NotParked);
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_TRUE(pool_hosts_.empty());
+  EXPECT_TRUE(isParked(tunnel));
+
+  // A worker with no socket manager refuses too.
+  auto* registered = const_cast<BootstrapReverseConnection::ReverseTunnelAcceptor*>(
+      dynamic_cast<const BootstrapReverseConnection::ReverseTunnelAcceptor*>(
+          Network::socketInterface("envoy.bootstrap.reverse_tunnel.upstream_socket_interface")));
+  ASSERT_NE(registered, nullptr);
+  registered->extension_ = nullptr;
+  EXPECT_EQ(lb.onboardTunnel("node-a"), TunnelOnboardingResult::NotParked);
+  registered->extension_ = extension_.get();
+  EXPECT_EQ(hostMapSize(), 0);
+}
+
+// Two calls for one new node overlap: the inner one onboards while the outer one is refused, so the
+// outer call's refusal must not give back the count the inner one's connection holds.
+TEST_F(ReverseConnectionOnboardingTest, OverlappingRefusalKeepsAnOnboardedHostCounted) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 2, 1);
+  setupOnboardingCluster(cluster_config);
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  TunnelOnboardingResult inner = TunnelOnboardingResult::NotEnabled;
+  bool inner_ran = false;
+  before_pool_ = [&]() {
+    if (inner_ran) {
+      return;
+    }
+    inner_ran = true;
+    // The inner call opens the host's first connection, filling its per-host limit of 1, so the
+    // outer call's own pool call is refused.
+    inner = lb.onboardTunnel("node-a");
+  };
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::ConnectFailed);
+  runWorker();
+  EXPECT_EQ(inner, TunnelOnboardingResult::Onboarded);
+
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  EXPECT_EQ(onboardedHostCount(), 1);
 }
 
 // The host is created on the worker, and the main thread's cleanup() can run before the pool
@@ -3579,6 +3653,97 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
               absl::StrCat("reverse connection cluster 'name' sets onboarding, so it ", reason))
         << features;
   }
+}
+
+// The onboarding checks were reviewed against every field of these two messages. A field added to
+// either fails this test until someone decides whether it splits, drains, retires or evicts the
+// pool onboarding fills, refuses it in validateOnboardingProto() or validateOnboardingInfo() if so,
+// and adds it here.
+TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
+  const auto field_names = [](const Protobuf::Descriptor& descriptor) {
+    std::set<std::string> names;
+    for (int i = 0; i < descriptor.field_count(); ++i) {
+      names.insert(std::string(descriptor.field(i)->name()));
+    }
+    return names;
+  };
+  const std::set<std::string> reviewed_cluster_fields = {
+      "alt_stat_name",
+      "circuit_breakers",
+      "cleanup_interval",
+      "close_connections_on_host_health_failure",
+      "cluster_type",
+      "common_http_protocol_options",
+      "common_lb_config",
+      "connect_timeout",
+      "connection_pool_per_downstream_connection",
+      "dns_failure_refresh_rate",
+      "dns_jitter",
+      "dns_lookup_family",
+      "dns_refresh_rate",
+      "dns_resolution_config",
+      "dns_resolvers",
+      "eds_cluster_config",
+      "filters",
+      "health_checks",
+      "http2_protocol_options",
+      "http_protocol_options",
+      "ignore_health_on_host_removal",
+      "lb_policy",
+      "lb_subset_config",
+      "least_request_lb_config",
+      "load_assignment",
+      "load_balancing_policy",
+      "lrs_report_endpoint_metrics",
+      "lrs_server",
+      "maglev_lb_config",
+      "max_requests_per_connection",
+      "metadata",
+      "name",
+      "original_dst_lb_config",
+      "outlier_detection",
+      "per_connection_buffer_high_watermark_timeout",
+      "per_connection_buffer_limit_bytes",
+      "preconnect_policy",
+      "protocol_selection",
+      "queuing_policies",
+      "respect_dns_ttl",
+      "ring_hash_lb_config",
+      "round_robin_lb_config",
+      "stats_matcher",
+      "track_cluster_stats",
+      "track_timeout_budgets",
+      "transport_socket",
+      "transport_socket_matcher",
+      "transport_socket_matches",
+      "type",
+      "typed_dns_resolver_config",
+      "typed_extension_protocol_options",
+      "upstream_bind_config",
+      "upstream_config",
+      "upstream_connection_options",
+      "upstream_http_protocol_options",
+      "use_tcp_for_dns_lookups",
+      "wait_for_warm_on_init",
+  };
+  const std::set<std::string> reviewed_http_protocol_options_fields = {
+      "auto_config",
+      "common_http_protocol_options",
+      "explicit_http_config",
+      "hash_policy",
+      "header_validation_config",
+      "http_filters",
+      "outlier_detection",
+      "request_mirror_policies",
+      "retry_policy",
+      "upstream_http_protocol_options",
+      "use_downstream_protocol_config",
+  };
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::descriptor()),
+              testing::ContainerEq(reviewed_cluster_fields));
+  EXPECT_THAT(
+      field_names(*envoy::extensions::upstreams::http::v3::HttpProtocolOptions::descriptor()),
+      testing::ContainerEq(reviewed_http_protocol_options_fields));
 }
 
 TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {

@@ -17,8 +17,8 @@ namespace ReverseConnection {
 enum class TunnelOnboardingResult {
   // The cluster did not opt in to onboarding.
   NotEnabled,
-  // The socket is not parked on this worker, it is draining, its ping awaits a response, or
-  // another onboarding call is running on this worker.
+  // The socket is not parked on this worker, it is draining, its ping awaits a response, another
+  // onboarding call is running on this worker, or no onboarding slot is armed for the call.
   NotParked,
   // The cluster's or the node's host's connection circuit breaker is at its limit.
   Overflow,
@@ -50,7 +50,9 @@ public:
 
   /**
    * Opens one idle connection in the default-priority pool of node_id's host on the calling
-   * worker, creating the host if the cluster's bounds allow it. Called only on a worker.
+   * worker, creating the host if the cluster's bounds allow it. Called only on a worker, from
+   * inside UpstreamSocketManager::onboardSocket(), whose armed slot holds the socket the
+   * connection takes; a call without one is refused.
    * @param node_id the node the tunnel registered, tenant-scoped under tenant isolation.
    * @return Onboarded if the pool opened the connection, or why it did not.
    */

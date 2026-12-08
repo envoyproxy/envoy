@@ -228,8 +228,14 @@ private:
     // host chosen since the last round stays one more round, since the worker that chose it may
     // not have taken its connection pool's handle on it yet, as in OriginalDstCluster.
     std::atomic<bool> chosen_{true};
-    // Set, under the writer lock, while the host counts against the onboarding host bound.
+    // The rest are guarded by the writer lock. Set while the host counts against the onboarding
+    // host bound.
+    bool onboarding_counted_{false};
+    // Set once an onboarding call opens a connection to the host, which keeps it counted until
+    // cleanup() removes it.
     bool onboarded_{false};
+    // Onboarding calls between counting the host and learning their result.
+    uint32_t onboardings_in_flight_{0};
   };
 
   // Periodically removes the stale hosts from host_map_ and adds the queued ones.
@@ -268,6 +274,9 @@ private:
   // Get the upstream socket manager from the thread-local registry.
   BootstrapReverseConnection::UpstreamSocketManager* getUpstreamSocketManager() const;
 
+  // The calling worker's socket manager, or nullptr if the bootstrap extension has none here.
+  BootstrapReverseConnection::UpstreamSocketManager* localSocketManager() const;
+
   // Get the process-wide acceptor extension (for cross-worker stats). Returns nullptr if the
   // bootstrap extension is not configured. Safe to call from the main/admin thread (does not
   // require thread-local state).
@@ -291,8 +300,9 @@ private:
   // the priority set or here, and the first host queued after the queue empties posts
   // addPendingHosts(), so the hosts created before it runs share one update.
   Upstream::HostVector pending_hosts_ ABSL_GUARDED_BY(host_map_lock_);
-  // Hosts in host_map_ with onboarded_ set. Onboarding counts a host before it opens the host's
-  // first connection, so the bound holds across workers.
+  // Hosts in host_map_ with onboarding_counted_ set. Onboarding counts a host before it opens the
+  // host's first connection, and gives the count back only when no call for the host opened a
+  // connection or still may, so the bound holds exactly across workers.
   uint64_t onboarded_hosts_ ABSL_GUARDED_BY(host_map_lock_){0};
   // Formatter for computing host identifier from request context.
   Envoy::Formatter::FormatterPtr host_id_formatter_;

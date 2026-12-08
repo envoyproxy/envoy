@@ -85,13 +85,18 @@ message ReverseConnectionClusterConfig {
   // are checked before each onboarded connection and reserve nothing, so concurrent workers can
   // briefly exceed them. Onboarding counts a host from its first onboarded connection until the
   // cluster removes the host, and creates no host once it counts the default-priority
-  // ``max_connections`` hosts, which holds exactly across workers.
+  // ``max_connections`` hosts, which holds exactly across workers. That host budget is one per
+  // cluster, shared by every tenant and node.
+  //
+  // An update or removal of the cluster drains its pools, which closes the idle onboarded
+  // connections, so their initiators redial.
   //
   // When set, the cluster fails to load unless it uses explicit HTTP/2 with a
   // ``connection_keepalive`` whose ``interval`` is at least 1s, sets ``idle_timeout`` to 0, sets a
   // nonzero ``max_connections`` in both a default-priority ``thresholds`` entry and a
   // default-priority ``per_host_thresholds`` entry, and uses a ``raw_buffer`` or ``tls`` transport
-  // socket. It also fails to load if it sets ``max_connection_pools``,
+  // socket, named by its own type URL, so a ``tls`` socket wrapped in a ``TypedStruct`` fails to
+  // load. It also fails to load if it sets ``max_connection_pools``,
   // ``max_requests_per_connection``, ``max_connection_duration``, a
   // ``per_upstream_preconnect_ratio`` or ``predictive_preconnect_ratio`` other than 1, health
   // checks, outlier detection, ``auto_sni``, ``override_auto_sni_header``,
@@ -103,6 +108,6 @@ message ReverseConnectionClusterConfig {
   // ``max_connections`` moves both bounds.
   //
   // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
-  // ``idle_timeout``, an hour by default, as the reverse tunnel listener's onboarding guide says.
+  // ``idle_timeout``, an hour by default, unless it is set to 0.
   bool onboarding = 4 [(xds.annotations.v3.field_status).work_in_progress = true];
 }

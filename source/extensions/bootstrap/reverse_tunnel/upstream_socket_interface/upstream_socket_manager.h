@@ -98,14 +98,14 @@ public:
   Network::ConnectionSocketPtr getConnectionSocket(const std::string& node_id);
 
   /**
-   * Hand a parked socket to onboarding on this worker. While the call runs the socket sits in this
-   * manager's onboarding slot, and a connect through ReverseTunnelAcceptor::socket() takes a socket
-   * only from there. The slot is disarmed before this returns. A socket whose ping awaits its
-   * response is refused, since the response would reach the HTTP/2 codec, so the caller hands a
-   * socket over after its ping is answered. A call made while another runs on this worker is
-   * refused. A socket the connect took belongs to
-   * its connection, so the caller uses neither the socket's IO handle nor a reference to it after
-   * the call.
+   * Hand a parked socket to onboarding on this worker. While the call runs, the socket sits in
+   * this manager's onboarding slot, and a connect through ReverseTunnelAcceptor::socket() takes a
+   * socket only from there. The slot is disarmed before this returns.
+   *
+   * A socket whose ping awaits its response is refused, since the response would reach the HTTP/2
+   * codec, so the caller hands a socket over once its ping is answered. A call made while another
+   * runs on this worker is refused. A socket the connect took belongs to its connection, so the
+   * caller uses neither the socket's IO handle nor a reference to it after the call.
    * @param fd the FD of the parked socket.
    * @param onboarding the cluster that turns the socket into a pooled connection.
    * @return Onboarded if the pool's connect took the socket, or why it did not.
@@ -116,6 +116,13 @@ public:
    * @return true while onboardSocket() runs on this worker.
    */
   bool onboardingSlotArmed() const { return onboarding_slot_.has_value(); }
+
+  /**
+   * @return true while onboardSocket() runs and a connect has taken its socket.
+   */
+  bool onboardingSlotTaken() const {
+    return onboarding_slot_.has_value() && onboarding_slot_->taken;
+  }
 
   /**
    * Take the socket in the onboarding slot if its node is node_id, and empty the slot either way.
