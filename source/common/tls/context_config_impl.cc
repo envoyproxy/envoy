@@ -117,20 +117,12 @@ getCertificateValidationContextConfigProvider(
   switch (config.validation_context_type_case()) {
   case envoy::extensions::transport_sockets::tls::v3::CommonTlsContext::ValidationContextTypeCase::
       kValidationContext: {
-    std::string ca_cert_id = "unnamed_ca_cert";
-    const auto& validation_context = config.validation_context();
-    if (validation_context.has_trusted_ca()) {
-      const std::string hash_id =
-          Utility::generateCertificateHash(validation_context.trusted_ca().inline_bytes());
-      if (!hash_id.empty()) {
-        absl::StrAppend(&ca_cert_id, "_", hash_id);
-      }
-    }
+    // An inline validation context has no secret name. It is named when it is loaded, from its name
+    // field or from the trusted CA data that is loaded.
     return CertificateValidationContextConfigProviderSharedPtrWithName{
-        ca_cert_id,
-        factory_context.serverFactoryContext()
-            .secretManager()
-            .createInlineCertificateValidationContextProvider(config.validation_context())};
+        "", factory_context.serverFactoryContext()
+                .secretManager()
+                .createInlineCertificateValidationContextProvider(config.validation_context())};
   }
   case envoy::extensions::transport_sockets::tls::v3::CommonTlsContext::ValidationContextTypeCase::
       kValidationContextSdsSecretConfig: {

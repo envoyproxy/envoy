@@ -2799,7 +2799,47 @@ protected:
 
   const std::string ca_cert_path_{
       TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem")};
+  const std::string intermediate_ca_cert_path_{TestEnvironment::substitute(
+      "{{ test_rundir }}/test/common/tls/test_data/intermediate_ca_cert.pem")};
 };
+
+// CA certificates loaded from a file are named after the hash of the loaded data, like
+// `inline_bytes` ones, so that the validation contexts of a listener or cluster get distinct names.
+TEST_F(CertificateValidationContextNamingTest, TrustedCaFileNaming) {
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  *common.mutable_validation_context()->mutable_trusted_ca() = fileSource(ca_cert_path_);
+  EXPECT_EQ("unnamed_ca_cert_" + nameHash(TestEnvironment::readFileToStringForTest(ca_cert_path_)),
+            caCertName(common));
+  *common.mutable_validation_context()->mutable_trusted_ca() =
+      fileSource(intermediate_ca_cert_path_);
+  EXPECT_EQ("unnamed_ca_cert_" +
+                nameHash(TestEnvironment::readFileToStringForTest(intermediate_ca_cert_path_)),
+            caCertName(common));
+}
+
+TEST_F(CertificateValidationContextNamingTest, TrustedCaFileNamingLegacy) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_distinct_unnamed_certificate_names", "false"}});
+  // Only `inline_bytes` contributes to the legacy name, so all CA files share a name.
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  *common.mutable_validation_context()->mutable_trusted_ca() = fileSource(ca_cert_path_);
+  EXPECT_EQ("unnamed_ca_cert_" + nameHash(""), caCertName(common));
+}
+
+TEST_F(CertificateValidationContextNamingTest, TrustedCaInlineStringNaming) {
+  const std::string ca_cert_data = TestEnvironment::readFileToStringForTest(ca_cert_path_);
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  common.mutable_validation_context()->mutable_trusted_ca()->set_inline_string(ca_cert_data);
+  EXPECT_EQ("unnamed_ca_cert_" + nameHash(ca_cert_data), caCertName(common));
+}
+
+// Without trusted_ca, there is no data to hash.
+TEST_F(CertificateValidationContextNamingTest, NoTrustedCaNaming) {
+  envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;
+  common.mutable_validation_context();
+  EXPECT_EQ("unnamed_ca_cert", caCertName(common));
+}
 
 TEST_F(CertificateValidationContextNamingTest, ConfiguredNameInline) {
   envoy::extensions::transport_sockets::tls::v3::CommonTlsContext common;

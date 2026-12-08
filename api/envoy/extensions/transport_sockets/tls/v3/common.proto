@@ -458,8 +458,8 @@ message CertificateValidationContext {
   // :ref:`listener <config_listener_stats_certs>` or :ref:`cluster
   // <config_cluster_manager_cluster_stats_certs>`, ``ssl.certificate.<name>.*``. If set, it takes
   // precedence over the name of the SDS secret that delivers the validation context. If empty, the
-  // name of the SDS secret is used, or for a validation context that is configured inline, a
-  // generated name. In a :ref:`combined validation context
+  // name of the SDS secret is used, or for a validation context that is configured inline, a name
+  // generated from a hash of its ``trusted_ca`` data. In a :ref:`combined validation context
   // <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext>`,
   // a name set in the validation context delivered by SDS takes precedence over one set in the
   // default validation context.
