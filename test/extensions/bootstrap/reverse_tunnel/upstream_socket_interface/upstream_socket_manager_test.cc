@@ -137,6 +137,7 @@ protected:
   std::chrono::milliseconds pingIntervalFor(int fd) {
     return socket_manager_->fd_to_ping_interval_map_.at(fd);
   }
+  void erasePingInterval(int fd) { socket_manager_->fd_to_ping_interval_map_.erase(fd); }
 
   bool verifyFDToSocketItMap(int fd) {
     return socket_manager_->fd_to_socket_it_map_.find(fd) !=
@@ -3059,6 +3060,28 @@ TEST_F(TestUpstreamSocketManager, PerConnectionPingIntervalHonoredAcrossDifferen
   socket_manager_->markSocketDead(102);
   EXPECT_FALSE(verifyFDToPingIntervalMap(102));
   EXPECT_EQ(getFDToPingIntervalMapSize(), 0);
+}
+
+TEST_F(TestUpstreamSocketManager, MissingPingIntervalIsABug) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(211),
+                                       std::chrono::seconds(1));
+  socket_manager_->addConnectionSocket("node-b", "cluster-b", createMockSocket(212),
+                                       std::chrono::seconds(1));
+  erasePingInterval(211);
+  erasePingInterval(212);
+
+  EXPECT_ENVOY_BUG(socket_manager_->sendPingForConnection(211),
+                   "reverse_tunnel: no ping interval for fd 211");
+
+  auto mock_io = std::make_unique<NiceMock<Network::MockIoHandle>>();
+  EXPECT_CALL(*mock_io, fdDoNotUse()).WillRepeatedly(Return(212));
+  // The read happens in the death test's child process in debug builds.
+  ON_CALL(*mock_io, read(_, _)).WillByDefault([](Buffer::Instance& buf, std::optional<uint64_t>) {
+    buf.add("RPING");
+    return Api::IoCallUint64Result{5, Api::IoError::none()};
+  });
+  EXPECT_ENVOY_BUG(socket_manager_->onPingResponse(*mock_io),
+                   "reverse_tunnel: no ping interval for fd 212");
 }
 
 TEST_F(TestUpstreamSocketManager, ShortAndSubSecondPingIntervalsPreserveMillisecondTimeouts) {

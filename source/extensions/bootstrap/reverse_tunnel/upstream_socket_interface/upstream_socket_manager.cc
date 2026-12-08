@@ -737,7 +737,8 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
 
   auto interval_it = fd_to_ping_interval_map_.find(fd);
   if (interval_it == fd_to_ping_interval_map_.end()) {
-    ENVOY_LOG(debug, "reverse_tunnel: sendPingForConnection: fd {} has no ping interval.", fd);
+    IS_ENVOY_BUG(fmt::format("reverse_tunnel: no ping interval for fd {}", fd));
+    markSocketDead(fd);
     return;
   }
   const auto ping_response_timeout =
@@ -827,12 +828,17 @@ uint64_t UpstreamSocketManager::pingIntervalWithJitterMs(std::chrono::millisecon
 
 void UpstreamSocketManager::rearmPingSendTimer(int fd) {
   auto send_it = fd_to_ping_send_timer_map_.find(fd);
-  auto interval_it = fd_to_ping_interval_map_.find(fd);
-  if (send_it != fd_to_ping_send_timer_map_.end() &&
-      interval_it != fd_to_ping_interval_map_.end()) {
-    send_it->second->enableTimer(
-        std::chrono::milliseconds(pingIntervalWithJitterMs(interval_it->second)));
+  if (send_it == fd_to_ping_send_timer_map_.end()) {
+    return;
   }
+  auto interval_it = fd_to_ping_interval_map_.find(fd);
+  if (interval_it == fd_to_ping_interval_map_.end()) {
+    IS_ENVOY_BUG(fmt::format("reverse_tunnel: no ping interval for fd {}", fd));
+    markSocketDead(fd);
+    return;
+  }
+  send_it->second->enableTimer(
+      std::chrono::milliseconds(pingIntervalWithJitterMs(interval_it->second)));
 }
 
 UpstreamSocketManager::~UpstreamSocketManager() {

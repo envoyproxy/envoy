@@ -779,8 +779,7 @@ TEST_P(ReverseConnectionClusterIntegrationTest, MutualTLSSurvivesRpingKeepalive)
       std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
     };
 
-    // 1s is the smallest usable ping_interval: the filter and socket manager both hold it as
-    // whole seconds, so sub-second values truncate to zero. The reverse_tunnel filter always
+    // 1s is the smallest ping_interval the test helper takes. The reverse_tunnel filter always
     // detaches the handshake connection after the acceptance response, so the duplicated fd owns
     // the idle tunnel.
     configureReverseTunnelSetup(bootstrap, loopback_addr, tunnel_listener_port, "test-node-id",

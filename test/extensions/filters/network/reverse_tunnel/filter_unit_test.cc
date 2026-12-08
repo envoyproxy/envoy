@@ -1994,8 +1994,6 @@ TEST_F(ReverseTunnelFilterWithUpstreamTest,
   EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(request, false));
 }
 
-// The initiator worker-id and connection-id headers are parsed and threaded into the accepted
-// socket's lifecycle info, so lifecycle access logs can surface them.
 // A sub-second ping_interval reaches the socket manager in milliseconds: the first ping is armed
 // at 500 ms plus at most 15% jitter, not truncated to whole seconds.
 TEST_F(ReverseTunnelFilterWithUpstreamTest, ProcessAcceptedConnectionKeepsSubSecondPingInterval) {
@@ -2047,6 +2045,8 @@ TEST_F(ReverseTunnelFilterWithUpstreamTest, ProcessAcceptedConnectionKeepsSubSec
                                                testing::Le(std::chrono::milliseconds(575)))));
 }
 
+// The initiator worker-id and connection-id headers are parsed and threaded into the accepted
+// socket's lifecycle info, so lifecycle access logs can surface them.
 TEST_F(ReverseTunnelFilterWithUpstreamTest, ProcessAcceptedConnectionPropagatesInitiatorIds) {
   const std::string node_id = "node-ids";
   const std::string cluster_id = "cluster";
