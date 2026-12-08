@@ -154,6 +154,11 @@ private:
       if (on_demand_) {
         parent_.stats_.on_demand_scopes_.dec();
       }
+      // A helper going away with requests still paused on it (its scope was
+      // removed, or replaced by one with an inline route configuration) resumes
+      // them: they re-resolve the scope and either route with the new
+      // configuration or get the response for a missing scope.
+      runOnDemandUpdateCallback();
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
@@ -162,8 +167,22 @@ private:
     // Runs all the callback from worker thread to continue filter chain.
     void runOnDemandUpdateCallback();
 
+    // Hands the callbacks still waiting for a route configuration over to the
+    // helper that replaces this one for the same scope, so that a scope update
+    // while a request is paused on it does not strand the request. The
+    // callbacks run right away if the new helper already has a route
+    // configuration, otherwise when its RDS update arrives.
+    void transferOnDemandUpdateCallbacksTo(RdsRouteConfigProviderHelper& successor);
+
     // If route provider has not been initialized, initialize it.
     void maybeInitRdsConfigProvider();
+
+    // Returns an on-demand scope whose route configuration the server removed
+    // to the state it had before the first request: the RDS provider (and with
+    // it the subscription, once no other scope shares it) is dropped and the
+    // scope's route configuration is cleared, so that the next matching request
+    // fetches it again. A no-op for eager scopes.
+    void onRouteConfigRemoved();
 
     // Initialize route provider and register for rds update.
     void initRdsConfigProvider(
@@ -177,6 +196,7 @@ private:
     // This handle_ is owned by the route config provider's RDS subscription, when the helper
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
+    Common::CallbackHandlePtr rds_removal_callback_handle_;
     std::vector<std::function<void()>> on_demand_update_callbacks_;
   };
 

@@ -18,13 +18,13 @@ envoy_extension_cc_test(
     ],
     extension_names = ["envoy.filters.http.set_metadata"],
     rbe_pool = {
-        "tsan": {
-            "build": "linux_x64_small",
-            "link": "linux_x64_small",
-        },
         "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
     },
     deps = [
+        "//source/common/stream_info:filter_state_lib",
         "//source/extensions/filters/http/set_metadata:config",
         "//test/integration:http_integration_lib",
         "//test/test_common:logging_lib",
@@ -37,8 +37,11 @@ envoy_extension_cc_test(
     srcs = ["config_test.cc"],
     extension_names = ["envoy.filters.http.set_metadata"],
     rbe_pool = {
-        "build": "linux_x64_small",
-        "link": "linux_x64_small",
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
     },
     deps = [
         "//source/extensions/filters/http/set_metadata:config",

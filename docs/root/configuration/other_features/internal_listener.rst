@@ -68,6 +68,44 @@ pool. For example, if multiple endpoints use distinct upstream host metadata, th
 a distinct value from the host metadata. For tunneling internal listeners, the value should be the actual destination
 address propagated to the internal listener.
 
+.. _config_internal_listener_tunnel_response_headers:
+
+Tunnel response headers
+-----------------------
+
+When an internal listener's TCP proxy tunnels over HTTP CONNECT, the CONNECT response is consumed by
+that TCP proxy. It is separate from the application HTTP responses seen by the HTTP connection
+manager that sends requests through the internal listener. To make the tunnel response headers
+available to those requests, enable
+:ref:`propagate_response_headers
+<envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TunnelingConfig.propagate_response_headers>`
+in the internal TCP proxy's tunneling config. On an internal listener, this saves the headers both
+in the TCP proxy's own connection filter state, as on any listener, and in the tunnel state of the
+internal connection described below.
+
+For example, if the tunnel proxy reports its destination in ``x-destination-ip``, an access log of
+the outer HTTP connection manager can use::
+
+  %UPSTREAM_FILTER_STATE(envoy.internal_listener.tunnel_state:FIELD:x-destination-ip)%
+
+Each internal connection has one tunnel state object. Requests using the connection find it in their
+upstream connection's filter state under the key ``envoy.internal_listener.tunnel_state``. The
+internal TCP proxy sets the headers on it once, when a response establishes an open tunnel, so every
+request on that connection reads the same headers. This also works when an access log retains the
+connection state after the connection closes. A different upstream connection has independent state,
+and a retried request reads the state of whichever connection it lands on. The listener side holds
+the same object under a key only the TCP proxy reads, so access logs on the internal listener do not
+find an empty copy of it.
+
+Before the tunnel is established, or if the header is missing or repeated, the field is absent.
+Rejected responses and responses that immediately end the tunnel are not saved in the tunnel state,
+although the ``envoy.tcp_proxy.propagate_response_headers`` object still records them as before. No
+application HTTP headers are added or changed.
+
+Each internal connection created through the internal listener installs this object whether or not a
+TCP proxy enables ``propagate_response_headers``. It is part of an allocation the connection already
+makes, and adds one filter state entry on each side of the connection.
+
 Examples
 --------
 
