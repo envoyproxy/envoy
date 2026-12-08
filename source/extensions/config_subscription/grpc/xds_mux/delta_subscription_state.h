@@ -85,13 +85,9 @@ private:
   OptRef<ResourceState> getRequestedResourceState(absl::string_view resource_name);
   OptRef<const ResourceState> getRequestedResourceState(absl::string_view resource_name) const;
 
-  bool isCoveredByPrefixGlob(absl::string_view resource_name) const;
-  bool isCoveredByWildcardOrPrefixGlob(absl::string_view resource_name) const;
-  std::optional<std::string> takePrefixGlobResourceVersion(absl::string_view resource_name);
-  OptRef<const std::string> getPrefixGlobResourceVersion(absl::string_view resource_name) const;
-  bool erasePrefixGlobResource(absl::string_view resource_name);
-
   bool isInitialRequestForLegacyWildcard();
+  // Drops the TTLs of the resources that came from the wildcard subscription.
+  void clearTtlsOfWildcardResources();
   // subscriptionUpdatePending() when explicit_wildcard_interest_ is false.
   bool legacySubscriptionUpdatePending() const;
 
@@ -109,14 +105,8 @@ private:
   // A map from resource name to per-resource version. The keys of this map are resource names we
   // have received as a part of the wildcard subscription.
   absl::node_hash_map<std::string, std::string> wildcard_resource_state_;
-  // Active "<prefix>/*" glob subscriptions, keyed by "<prefix>". Each bucket maps concrete
-  // resource names received under that prefix glob to their versions. A covered resource that was
-  // received via the wildcard before the glob was added may still be in wildcard_resource_state_
-  // until the server sends a new version or update of it, or the wildcard is unsubscribed.
-  absl::node_hash_map<std::string, absl::node_hash_map<std::string, std::string>>
-      prefix_glob_resource_state_;
   // Used for storing resources that we lost interest in, but could
-  // also be a part of wildcard or prefix-glob subscription.
+  // also be a part of wildcard subscription.
   absl::node_hash_map<std::string, std::string> ambiguous_resource_state_;
 
   // Whether the owner passes a subscription to every resource as "*" (the unified mux with

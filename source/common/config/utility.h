@@ -547,51 +547,15 @@ public:
     }
   }
 
-  // Helpers for Envoy's xDS subscription selector extension
-  // ("*", "-", "<prefix>/*", and "<prefix>/-"). All helpers return false/empty for "xdstp:" URIs.
-  static bool isWildcardSelector(absl::string_view name) { return name == Wildcard; }
-
-  static bool isEmptySubscription(absl::string_view name) { return name == EmptySubscription; }
-
-  static bool isPrefixGlob(absl::string_view name) {
-    return !absl::StartsWith(name, "xdstp:") && name.size() > 2 && absl::EndsWith(name, "/*");
-  }
-
-  static bool isPrefixEmpty(absl::string_view name) {
-    return !absl::StartsWith(name, "xdstp:") && name.size() > 2 && absl::EndsWith(name, "/-");
-  }
-
-  static bool isEmptySelector(absl::string_view name) {
-    return isEmptySubscription(name) || isPrefixEmpty(name);
-  }
-
-  static bool isSubscriptionSelector(absl::string_view name) {
-    return isWildcardSelector(name) || isEmptySubscription(name) || isPrefixGlob(name) ||
-           isPrefixEmpty(name);
-  }
-
-  // Returns the "<prefix>" part of a "<prefix>/*" or "<prefix>/-" selector, or empty if
-  // `name` is not a prefix selector.
-  static absl::string_view selectorPrefix(absl::string_view name) {
-    if (isPrefixGlob(name) || isPrefixEmpty(name)) {
-      return name.substr(0, name.size() - 2);
-    }
-    return "";
-  }
-
   /**
-   * Returns the parent namespace before the last '/' for a non-xdstp resource name,
-   * or empty if there is no non-empty prefix (e.g. "foo", "/foo", or "xdstp://...").
+   * Returns true if `name` is one of the selectors of Envoy's xDS subscription selector extension:
+   * the "*" wildcard, or the "-" and "<prefix>/-" placeholders. "xdstp:" URIs are never selectors.
    */
-  static absl::string_view resourceNamespace(absl::string_view resource_name) {
-    if (absl::StartsWith(resource_name, "xdstp:")) {
-      return "";
+  static bool isSubscriptionSelector(absl::string_view name) {
+    if (name == Wildcard || name == EmptySubscription) {
+      return true;
     }
-    const auto pos = resource_name.find_last_of('/');
-    if (pos == absl::string_view::npos || pos == 0) {
-      return "";
-    }
-    return resource_name.substr(0, pos);
+    return !absl::StartsWith(name, "xdstp:") && name.size() > 2 && absl::EndsWith(name, "/-");
   }
 
 private:

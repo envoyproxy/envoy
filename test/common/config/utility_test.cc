@@ -1095,60 +1095,20 @@ TEST(UtilityTest, ClientFeaturesHelpers) {
   EXPECT_EQ(1, node.client_features_size());
 }
 
-TEST(UtilityTest, SubscriptionSelectorHelpers) {
-  // Wildcard "*"
-  EXPECT_TRUE(Utility::isWildcardSelector("*"));
+TEST(UtilityTest, IsSubscriptionSelector) {
   EXPECT_TRUE(Utility::isSubscriptionSelector("*"));
-  EXPECT_FALSE(Utility::isEmptySelector("*"));
-  EXPECT_EQ("", Utility::selectorPrefix("*"));
-
-  // Top-level empty "-"
-  EXPECT_TRUE(Utility::isEmptySubscription("-"));
-  EXPECT_TRUE(Utility::isEmptySelector("-"));
   EXPECT_TRUE(Utility::isSubscriptionSelector("-"));
-  EXPECT_FALSE(Utility::isPrefixEmpty("-"));
-  EXPECT_EQ("", Utility::selectorPrefix("-"));
-
-  // Prefix glob "<prefix>/*"
-  EXPECT_TRUE(Utility::isPrefixGlob("route_a/*"));
-  EXPECT_TRUE(Utility::isPrefixGlob("a/b/*"));
-  EXPECT_TRUE(Utility::isSubscriptionSelector("route_a/*"));
-  EXPECT_FALSE(Utility::isEmptySelector("route_a/*"));
-  EXPECT_EQ("route_a", Utility::selectorPrefix("route_a/*"));
-  EXPECT_EQ("a/b", Utility::selectorPrefix("a/b/*"));
-
-  // Prefix empty "<prefix>/-"
-  EXPECT_TRUE(Utility::isPrefixEmpty("route_a/-"));
-  EXPECT_TRUE(Utility::isPrefixEmpty("a/b/-"));
-  EXPECT_TRUE(Utility::isEmptySelector("route_a/-"));
   EXPECT_TRUE(Utility::isSubscriptionSelector("route_a/-"));
-  EXPECT_EQ("route_a", Utility::selectorPrefix("route_a/-"));
-  EXPECT_EQ("a/b", Utility::selectorPrefix("a/b/-"));
+  EXPECT_TRUE(Utility::isSubscriptionSelector("a/b/-"));
 
-  // Invalid / non-selector forms (empty prefix, mid-path globs, concrete names)
-  EXPECT_FALSE(Utility::isPrefixGlob("/*"));
-  EXPECT_FALSE(Utility::isPrefixEmpty("/-"));
-  EXPECT_FALSE(Utility::isPrefixGlob("a/*/b"));
-  EXPECT_FALSE(Utility::isPrefixEmpty("a/-/b"));
+  // Empty prefix, mid-path placeholder, prefix glob and concrete names are not selectors.
+  EXPECT_FALSE(Utility::isSubscriptionSelector("/-"));
+  EXPECT_FALSE(Utility::isSubscriptionSelector("a/-/b"));
+  EXPECT_FALSE(Utility::isSubscriptionSelector("route_a/*"));
   EXPECT_FALSE(Utility::isSubscriptionSelector("route_a/vhost1"));
   EXPECT_FALSE(Utility::isSubscriptionSelector("concrete_name"));
-  EXPECT_EQ("", Utility::selectorPrefix("concrete_name"));
-
-  // Namespace derivation for concrete names
-  EXPECT_EQ("route_a", Utility::resourceNamespace("route_a/vhost1"));
-  EXPECT_EQ("a/b", Utility::resourceNamespace("a/b/c"));
-  EXPECT_EQ("", Utility::resourceNamespace("no_slash"));
-  EXPECT_EQ("", Utility::resourceNamespace("/leading_slash"));
-
-  // xdstp:// URIs are never treated as selectors.
-  const std::string xdstp_glob = "xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/*";
-  const std::string xdstp_empty = "xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/-";
-  const std::string xdstp_concrete = "xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/item";
-  EXPECT_FALSE(Utility::isPrefixGlob(xdstp_glob));
-  EXPECT_FALSE(Utility::isPrefixEmpty(xdstp_empty));
-  EXPECT_FALSE(Utility::isSubscriptionSelector(xdstp_glob));
-  EXPECT_FALSE(Utility::isSubscriptionSelector(xdstp_empty));
-  EXPECT_EQ("", Utility::resourceNamespace(xdstp_concrete));
+  EXPECT_FALSE(
+      Utility::isSubscriptionSelector("xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/-"));
 }
 } // namespace
 } // namespace Config
