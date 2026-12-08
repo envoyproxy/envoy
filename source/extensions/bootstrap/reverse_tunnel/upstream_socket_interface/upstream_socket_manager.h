@@ -52,6 +52,7 @@ public:
    * @param initiator_worker_id the initiator worker (dispatcher name) that opened the tunnel.
    * @param initiator_connection_id the initiator's per-connection identifier.
    * @param counted_for_rebalancing true if the picker already reserved a count for this socket.
+   * @param skip_detailed_stats true if the accepting filter sets ``skip_detailed_stats``.
    */
   void addConnectionSocket(const std::string& node_id, const std::string& cluster_id,
                            Network::ConnectionSocketPtr socket,
@@ -80,14 +81,13 @@ public:
    * @param tenant_id tenant identifier supplied by the peer.
    * @param initiator_worker_id the initiator worker (dispatcher name) that opened the tunnel.
    * @param initiator_connection_id the initiator's per-connection identifier.
+   * @param skip_detailed_stats true if the accepting filter sets ``skip_detailed_stats``.
    */
   void handoffSocketToWorker(const std::string& node_id, const std::string& cluster_id,
                              Network::ConnectionSocketPtr socket,
-                             const std::chrono::seconds& ping_interval,
-                             absl::string_view tenant_id = {},
-                             absl::string_view initiator_worker_id = {},
-                             absl::string_view initiator_connection_id = {},
-                             bool skip_detailed_stats = false);
+                             const std::chrono::seconds& ping_interval, absl::string_view tenant_id,
+                             absl::string_view initiator_worker_id,
+                             absl::string_view initiator_connection_id, bool skip_detailed_stats);
 
   /**
    * Get an available reverse connection socket.

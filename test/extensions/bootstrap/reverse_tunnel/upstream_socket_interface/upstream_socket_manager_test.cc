@@ -2017,6 +2017,52 @@ TEST_F(TestUpstreamSocketManagerRebalancing, RebalanceToLeastLoadedWorker) {
   EXPECT_EQ(getNodeConnCount(socket_manager3_.get(), node_id), 3);
 }
 
+TEST_F(TestUpstreamSocketManagerRebalancing, RebalancedSocketKeepsSkipDetailedStats) {
+  socket_manager1_.reset();
+  socket_manager2_.reset();
+  socket_manager3_.reset();
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager1_ = std::make_unique<UpstreamSocketManager>(dispatcher1_, extension_.get());
+  socket_manager2_ = std::make_unique<UpstreamSocketManager>(dispatcher2_, extension_.get());
+  socket_manager3_ = std::make_unique<UpstreamSocketManager>(dispatcher3_, extension_.get());
+  const auto has_gauge = [&](const std::string& substr) {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(substr) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Worker 2 is the least loaded for both nodes, so worker 1 forwards each socket to it.
+  for (const std::string node_id : {"skip-node", "normal-node"}) {
+    setNodeConnCount(socket_manager1_.get(), node_id, 5);
+    setNodeConnCount(socket_manager3_.get(), node_id, 3);
+  }
+  EXPECT_CALL(dispatcher2_, post(_)).Times(2).WillRepeatedly([](Event::PostCb callback) {
+    callback();
+  });
+
+  socket_manager1_->addConnectionSocket("skip-node", "skip-cluster", createMockSocket(123),
+                                        std::chrono::seconds(30), false /* rebalanced */, "", "",
+                                        "", false, /*skip_detailed_stats=*/true);
+  socket_manager1_->addConnectionSocket("normal-node", "normal-cluster", createMockSocket(124),
+                                        std::chrono::seconds(30), false /* rebalanced */, "", "",
+                                        "", false, /*skip_detailed_stats=*/false);
+  ASSERT_EQ(verifyAcceptedReverseConnectionsMap(socket_manager2_.get(), "skip-node"), 1);
+  ASSERT_EQ(verifyAcceptedReverseConnectionsMap(socket_manager2_.get(), "normal-node"), 1);
+
+  EXPECT_FALSE(has_gauge("skip-node"));
+  EXPECT_FALSE(has_gauge("skip-cluster"));
+  EXPECT_TRUE(has_gauge("normal-node"));
+
+  socket_manager2_->markSocketDead(123);
+  EXPECT_FALSE(has_gauge("skip-node"));
+  socket_manager2_->markSocketDead(124);
+}
+
 TEST_F(TestUpstreamSocketManagerRebalancing, NoRebalancingWhenCurrentWorkerIsLeastLoaded) {
   const std::string node_id = "test-node";
   const std::string cluster_id = "test-cluster";
@@ -2985,31 +3031,6 @@ TEST_F(TestUpstreamSocketManager, SkipDetailedStatsSuppressesPerNodeGauges) {
   socket_manager_->markSocketDead(202);
   EXPECT_FALSE(has_gauge("eph-node-1"));
   socket_manager_->markSocketDead(201);
-}
-
-TEST_F(TestUpstreamSocketManager, HandoffPreservesSkipDetailedStats) {
-  config_.set_enable_detailed_stats(true);
-  extension_ =
-      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
-  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
-
-  Event::PostCb posted_cb;
-  EXPECT_CALL(dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) { posted_cb = std::move(cb); });
-
-  setNodeConnCount(socket_manager_.get(), "eph-handoff", 1);
-  socket_manager_->handoffSocketToWorker("eph-handoff", "eph-handoff", createMockSocket(301),
-                                         std::chrono::seconds(10), "", "", "",
-                                         /*skip_detailed_stats=*/true);
-  ASSERT_TRUE(posted_cb != nullptr);
-  posted_cb();
-
-  for (const auto& gauge : stats_store_.gauges()) {
-    EXPECT_EQ(gauge->name().find("eph-handoff"), std::string::npos) << gauge->name();
-  }
-  socket_manager_->markSocketDead(301);
-  for (const auto& gauge : stats_store_.gauges()) {
-    EXPECT_EQ(gauge->name().find("eph-handoff"), std::string::npos) << gauge->name();
-  }
 }
 
 TEST_F(TestUpstreamSocketManager, SkipDetailedStatsCountsOnlyNormalSocketsOfANode) {
