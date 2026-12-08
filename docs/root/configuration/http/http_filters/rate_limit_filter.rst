@@ -7,12 +7,20 @@ Rate limit
 * This filter should be configured with the type URL ``type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit``.
 * :ref:`v3 API reference <envoy_v3_api_msg_extensions.filters.http.ratelimit.v3.RateLimit>`
 
-The HTTP rate limit filter will call the rate limit service when the request's route or virtual host
-has one or more :ref:`rate limit configurations<envoy_v3_api_field_config.route.v3.VirtualHost.rate_limits>`
-that match the filter stage setting. More than one configuration can
-apply to a request. Each configuration results in a descriptor being sent to the rate limit service.
+The HTTP rate limit filter will call the rate limit service when the request has one or more rate
+limit configurations. The rate limit configurations can be set on the filter with
+:ref:`rate_limits <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.rate_limits>`,
+or per virtual host or route with
+:ref:`RateLimitPerRoute.rate_limits <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimitPerRoute.rate_limits>`
+in the ``typed_per_filter_config``, which takes precedence over the filter level configurations.
+More than one configuration can apply to a request. Each configuration results in a descriptor
+being sent to the rate limit service.
 
-Whether the virtual host rate limit configurations apply to a route is set by
+The deprecated route level :ref:`rate_limits <envoy_v3_api_field_config.route.v3.RouteAction.rate_limits>`
+and virtual host level :ref:`rate_limits <envoy_v3_api_field_config.route.v3.VirtualHost.rate_limits>`
+are only used when neither of the above is set, and only the ones that match the filter
+:ref:`stage <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.stage>` setting apply.
+Whether the deprecated virtual host rate limit configurations apply to a route is set by
 :ref:`vh_rate_limits <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimitPerRoute.vh_rate_limits>`
 in the route's ``typed_per_filter_config``. This replaces the deprecated
 :ref:`include_vh_rate_limits <envoy_v3_api_field_config.route.v3.RouteAction.include_vh_rate_limits>`.
@@ -78,8 +86,8 @@ over-limit descriptor status. The option is disabled by default.
 Composing Actions
 -----------------
 
-Each :ref:`rate limit action <envoy_v3_api_msg_config.route.v3.RateLimit>` on the route or
-virtual host populates a descriptor entry. A vector of descriptor entries compose a descriptor. To
+Each :ref:`rate limit action <envoy_v3_api_msg_config.route.v3.RateLimit>` in a rate limit
+configuration populates a descriptor entry. A vector of descriptor entries compose a descriptor. To
 create more complex rate limit descriptors, actions can be composed in any order. The descriptor
 will be populated in the order the actions are specified in the configuration.
 
@@ -95,12 +103,14 @@ For example, to generate the following descriptor:
 
 The configuration would be:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 26-30
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       typed_per_filter_config
 
 Example 2
 ^^^^^^^^^
@@ -110,12 +120,14 @@ the configuration.
 
 For the following configuration:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 36-41
-    :lineno-start: 36
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[1]
+       typed_per_filter_config
 
 If a request did not set :ref:`x-forwarded-for<config_http_conn_man_headers_x-forwarded-for>`,
 no descriptor is generated.
@@ -149,12 +161,14 @@ Example 3
 
 The following configuration
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 47-56
-    :lineno-start: 47
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[2]
+       typed_per_filter_config
 
 .. _config_http_filters_rate_limit_override_dynamic_metadata:
 
@@ -177,21 +191,25 @@ Rate limit descriptors are extensible with custom descriptors. For example, :ref
 <envoy_v3_api_msg_extensions.rate_limit_descriptors.expr.v3.Descriptor>` extension allows using any of the
 :ref:`request attributes <arch_overview_request_attributes>` as a descriptor value:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 62-69
-    :lineno-start: 62
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[3]
+       typed_per_filter_config
 
 :ref:`HTTP matching input functions <arch_overview_matching_api>` are supported as descriptor producers:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 75-81
-    :lineno-start: 75
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[4]
+       typed_per_filter_config
 
 The above example produces an entry with the key ``custom`` and the value of
 the request header ``x-header-name``. If the header is absent, then the

@@ -24,7 +24,7 @@ public:
   void initialize() override {
     // Exercise both stats modes without doubling the test matrix: the two IP versions run the
     // server in different modes.
-    Stats::TestUtil::setExplicitStatsTags(explicitTags());
+    Stats::TestUtil::setExplicitStatsTags(config_helper_, explicitTags());
     HttpProtocolIntegrationTest::initialize();
     Stats::TestUtil::verifyExplicitStatsTags(*test_server_, explicitTags());
   }
