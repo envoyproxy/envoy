@@ -157,7 +157,7 @@ TEST_F(DeferredMetricDeleterTest, ChunkedDrainingAndShutdown) {
   EXPECT_TRUE(posted_callbacks_.empty());
   EXPECT_TRUE(next_drain_cb->enabled_);
 
-  // Enqueuing more metrics while yielding must not issue a same-iteration post().
+  // Enqueueing more metrics while yielding must not issue a same-iteration post().
   constexpr size_t ExtraMetrics = 100;
   enqueueCountedMetrics(ExtraMetrics);
   EXPECT_TRUE(posted_callbacks_.empty());
