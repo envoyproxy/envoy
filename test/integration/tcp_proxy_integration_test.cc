@@ -795,6 +795,8 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, TcpProxyConnectionAbortedIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
+// Only a platform that sends a RST on an abortive close resets the other connection.
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
 // The aborted upstream ends as a reset, so the proxy resets the downstream connection and sets
 // the UR response flag.
 TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsReset) {
@@ -802,6 +804,28 @@ TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsReset) {
   proxyAbortedUpstreamWrite(true, log_result);
   EXPECT_EQ("RemoteReset UR", log_result);
 }
+
+// The aborted downstream ends as a reset, so the proxy resets the upstream connection.
+TEST_P(TcpProxyConnectionAbortedIntegrationTest, DownstreamAbortResetsUpstream) {
+  SocketInterfaceSwap socket_swap(Network::Socket::Type::Stream);
+  initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  socket_swap.write_matcher_->setSourcePort(lookupPort("tcp_proxy"));
+  socket_swap.write_matcher_->setWriteOverride(
+      Network::IoSocketError::create(SOCKET_ERROR_CONNABORTED));
+  ASSERT_TRUE(fake_upstream_connection->write("hello"));
+
+  ASSERT_TRUE(fake_upstream_connection->waitForRstDisconnect());
+  tcp_client->waitForDisconnect();
+  socket_swap.write_matcher_->setWriteOverride(Api::IoError::none());
+  // Shut down the server before the socket interface swap goes out of scope.
+  test_server_.reset();
+}
+#endif
 
 TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsNotResetWhenGuardDisabled) {
   config_helper_.addRuntimeOverride("envoy.reloadable_features.report_connection_aborted_as_reset",

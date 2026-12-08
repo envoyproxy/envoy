@@ -293,8 +293,8 @@ void SslSocket::drainErrorQueue() {
 
   // Surface a lone reset, such as a peer-originated RST that io_handle_bio's SO_ERROR probe
   // queues, only when no other error was queued. Any other queued error means the disconnect was
-  // caused by that error and the trailing RST is just the peer's reaction; reporting the
-  // RST as the transport error would clobber the more diagnostic
+  // caused by that error and the trailing reset is just its symptom; reporting the
+  // reset as the transport error would clobber the more diagnostic
   // ``transport failure reason: TLS_error:...`` signal operators rely on (issue #45011).
   if (saw_econnreset && !saw_non_econnreset_error &&
       Runtime::runtimeFeatureEnabled(
