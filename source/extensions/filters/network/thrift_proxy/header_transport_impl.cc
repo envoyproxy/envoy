@@ -291,6 +291,10 @@ void HeaderTransportImpl::encodeFrame(Buffer::Instance& buffer, const MessageMet
 int16_t HeaderTransportImpl::drainVarIntI16(Buffer::Instance& buffer, int32_t& header_size,
                                             const char* desc) {
   int32_t value = drainVarIntI32(buffer, header_size, desc);
+  if (value < static_cast<int32_t>(std::numeric_limits<int16_t>::min())) {
+    throw EnvoyException(fmt::format("header transport {}: value {} below min i16 ({})", desc,
+                                     value, std::numeric_limits<int16_t>::min()));
+  }
   if (value > static_cast<int32_t>(std::numeric_limits<int16_t>::max())) {
     throw EnvoyException(fmt::format("header transport {}: value {} exceeds max i16 ({})", desc,
                                      value, std::numeric_limits<int16_t>::max()));
