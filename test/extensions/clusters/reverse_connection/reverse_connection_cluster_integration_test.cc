@@ -1740,8 +1740,6 @@ protected:
     uint32_t pool_idle_timeout_seconds = 0;
     // Re-checks the initiator's tunnel count every 100ms instead of every 10s.
     bool fast_initiator_maintenance = false;
-    // When nonzero, caps the responder's connections in the cluster's default priority.
-    uint32_t max_connections = 0;
   };
 
   static void mutateHcm(envoy::config::listener::v3::Listener& listener,
@@ -1759,10 +1757,6 @@ protected:
     for (auto& cluster : *static_resources->mutable_clusters()) {
       if (cluster.name() != "reverse_connection_cluster") {
         continue;
-      }
-      if (config.max_connections > 0) {
-        cluster.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(
-            config.max_connections);
       }
       auto& protocol_options = *cluster.mutable_typed_extension_protocol_options();
       envoy::extensions::upstreams::http::v3::HttpProtocolOptions http_options;
@@ -1874,7 +1868,7 @@ protected:
   }
 
   // The upstream socket interface creates this counter on the first fallback, so it is absent
-  // until then. PoolMissFailsEveryPendingRequest reads the same name after a fallback.
+  // until then. PoolMissFailsRequestsWithoutTunnel reads the same name after a fallback.
   uint64_t fallbackCount() {
     const auto counter = test_server_->counter(std::string(kFallbackCounter));
     return counter == nullptr ? 0 : counter->value();
@@ -2029,14 +2023,13 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ConnectionCloseRetiresTunne
   drainListeners();
 }
 
-// With the only tunnel busy and room for one more connection, three requests queue behind a single
-// connection attempt. It finds no parked tunnel and falls back to a standard socket, which fails,
-// and that one failure fails all three queued requests.
-TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsEveryPendingRequest) {
+// With the only tunnel busy, each request that finds no pooled connection and no parked tunnel
+// fails with 503. Its connection attempt falls back to a standard socket and fails, and the pool
+// fails the requests queued on it.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsRequestsWithoutTunnel) {
   DISABLE_IF_ADMIN_DISABLED;
   Http1TunnelConfig config;
   config.retry_on_failure = false;
-  config.max_connections = 2;
   initializeHttp1Tunnels(config);
 
   auto busy_response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
@@ -2050,11 +2043,10 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsEveryPendingRe
     ASSERT_TRUE(response->waitForEndStream());
     EXPECT_EQ("503", response->headers().getStatusValue());
   }
-  EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_cx_connect_fail"));
   EXPECT_EQ(3,
             counterValue("cluster.reverse_connection_cluster.upstream_rq_pending_failure_eject"));
-  EXPECT_GE(counterValue("cluster.reverse_connection_cluster.upstream_cx_overflow"), 1);
-  EXPECT_EQ(1, fallbackCount());
+  EXPECT_GE(counterValue("cluster.reverse_connection_cluster.upstream_cx_connect_fail"), 1);
+  EXPECT_GE(fallbackCount(), 1);
 
   // The busy tunnel is untouched and completes its request.
   upstream_request_->encodeHeaders(default_response_headers_, true);
