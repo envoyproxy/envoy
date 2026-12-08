@@ -1029,7 +1029,8 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
   // If this was called due to asynchronous host selection, the caller should continueDecoding
   // if and only if neither the router nor an upstream HTTP filter sent a local reply that
   // completed the response.
-  return !saw_local_reply_ && !response_completed_by_upstream_local_reply;
+  return !saw_local_reply_ &&
+         (!response_completed_by_upstream_local_reply || upstream_half_close_enabled_);
 }
 
 GenericConnPoolPtr Filter::createConnPool(Upstream::ThreadLocalCluster& cluster,
