@@ -1253,7 +1253,15 @@ absl::StatusOr<RetryPolicyConstSharedPtr> RouteEntryImplBase::buildRetryPolicy(
     const envoy::config::route::v3::RouteAction& route_config,
     ProtobufMessage::ValidationVisitor& validation_visitor,
     Server::Configuration::CommonFactoryContext& factory_context) const {
+  if (route_config.has_retry_policy() && route_config.has_retry_policy_typed_config()) {
+    return absl::InvalidArgumentError(
+        "Cannot set both retry_policy and retry_policy_typed_config in RouteAction.");
+  }
   // Route specific policy wins, if available.
+  if (route_config.has_retry_policy_typed_config()) {
+    return RetryPolicyImpl::createFromTypedConfig(route_config.retry_policy_typed_config(),
+                                                  validation_visitor, factory_context);
+  }
   if (route_config.has_retry_policy()) {
     return RetryPolicyImpl::create(route_config.retry_policy(), validation_visitor,
                                    factory_context);
@@ -1518,11 +1526,9 @@ PrefixRouteEntryImpl::currentUrlPathAfterRewrite(const Http::RequestHeaderMap& h
 bool PrefixRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                    const StreamInfo::StreamInfo& stream_info,
                                    uint64_t random_value) const {
-  if (RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value) &&
-      path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery())) {
-    return true;
-  }
-  return false;
+  // Compare the path first, since it is cheaper than the other matchers and every check must pass.
+  return path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery()) &&
+         RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
 PathRouteEntryImpl::PathRouteEntryImpl(const CommonVirtualHostSharedPtr& vhost,
@@ -1552,12 +1558,9 @@ PathRouteEntryImpl::currentUrlPathAfterRewrite(const Http::RequestHeaderMap& hea
 bool PathRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                  const StreamInfo::StreamInfo& stream_info,
                                  uint64_t random_value) const {
-  if (RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value) &&
-      path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery())) {
-    return true;
-  }
-
-  return false;
+  // Compare the path first, since it is cheaper than the other matchers and every check must pass.
+  return path_matcher_->matchPathWithoutQuery(route_match_context.sanitizedPathWithoutQuery()) &&
+         RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
 RegexRouteEntryImpl::RegexRouteEntryImpl(
@@ -1661,17 +1664,13 @@ std::string PathSeparatedPrefixRouteEntryImpl::currentUrlPathAfterRewrite(
 bool PathSeparatedPrefixRouteEntryImpl::matches(const RouteMatchContext& route_match_context,
                                                 const StreamInfo::StreamInfo& stream_info,
                                                 uint64_t random_value) const {
-  if (!RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value)) {
-    return false;
-  }
+  // Compare the path first, since it is cheaper than the other matchers and every check must pass.
   const absl::string_view sanitized_path = route_match_context.sanitizedPathWithoutQuery();
   const size_t sanitized_size = sanitized_path.size();
   const size_t matcher_size = matcher().size();
-  if (sanitized_size >= matcher_size && path_matcher_->matchPathWithoutQuery(sanitized_path) &&
-      (sanitized_size == matcher_size || sanitized_path[matcher_size] == '/')) {
-    return true;
-  }
-  return false;
+  return sanitized_size >= matcher_size && path_matcher_->matchPathWithoutQuery(sanitized_path) &&
+         (sanitized_size == matcher_size || sanitized_path[matcher_size] == '/') &&
+         RouteEntryImplBase::matchRoute(route_match_context, stream_info, random_value);
 }
 
 CommonVirtualHostImpl::CommonVirtualHostImpl(
@@ -1711,7 +1710,17 @@ CommonVirtualHostImpl::CommonVirtualHostImpl(
   }
 
   // Retry and Hedge policies must be set before routes, since they may use them.
-  if (virtual_host.has_retry_policy()) {
+  if (virtual_host.has_retry_policy() && virtual_host.has_retry_policy_typed_config()) {
+    creation_status = absl::InvalidArgumentError(
+        "Cannot set both retry_policy and retry_policy_typed_config in VirtualHost.");
+    return;
+  }
+  if (virtual_host.has_retry_policy_typed_config()) {
+    auto policy_or_error = RetryPolicyImpl::createFromTypedConfig(
+        virtual_host.retry_policy_typed_config(), validator, factory_context);
+    SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
+    retry_policy_ = std::move(policy_or_error.value());
+  } else if (virtual_host.has_retry_policy()) {
     auto policy_or_error =
         RetryPolicyImpl::create(virtual_host.retry_policy(), validator, factory_context);
     SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);

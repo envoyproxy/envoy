@@ -39,6 +39,7 @@
 #include "source/common/network/upstream_socket_options_filter_state.h"
 #include "source/common/router/metadatamatchcriteria_impl.h"
 #include "source/common/router/shadow_writer_impl.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/common/stream_info/stream_id_provider_impl.h"
 #include "source/common/stream_info/uint64_accessor_impl.h"
 #include "source/common/tracing/http_tracer_impl.h"
@@ -1079,14 +1080,24 @@ std::string TunnelingConfigHelperImpl::host(const StreamInfo::StreamInfo& stream
 }
 
 void TunnelingConfigHelperImpl::propagateResponseHeaders(
-    Http::ResponseHeaderMapPtr&& headers,
-    const StreamInfo::FilterStateSharedPtr& filter_state) const {
+    Http::ResponseHeaderMapPtr&& headers, const StreamInfo::FilterStateSharedPtr& filter_state,
+    bool tunnel_established) const {
   if (!propagate_response_headers_) {
     return;
   }
-  filter_state->setData(TunnelResponseHeaders::key(),
-                        std::make_shared<TunnelResponseHeaders>(std::move(headers)),
+  auto response = std::make_shared<TunnelResponseHeaders>(std::move(headers));
+  filter_state->setData(TunnelResponseHeaders::key(), response,
                         StreamInfo::FilterState::LifeSpan::Connection);
+  // On an internal listener, an established tunnel's headers also go to the connection's tunnel
+  // state, where requests using the internal connection read them.
+  if (!tunnel_established) {
+    return;
+  }
+  if (auto* tunnel_state = filter_state->getDataMutable<StreamInfo::InternalConnectionTunnelState>(
+          StreamInfo::InternalConnectionTunnelState::serverKey());
+      tunnel_state != nullptr) {
+    tunnel_state->setResponseHeaders(std::move(response));
+  }
 }
 
 void TunnelingConfigHelperImpl::propagateResponseTrailers(
@@ -1163,6 +1174,23 @@ Network::FilterStatus Filter::onData(Buffer::Instance& data, bool end_stream) {
           return Network::FilterStatus::StopIteration;
         }
       }
+    } else if (connect_mode_ == UpstreamConnectMode::ON_DOWNSTREAM_DATA &&
+               !initial_data_received_ && end_stream && early_data_buffer_.length() == 0) {
+      // ON_DOWNSTREAM_DATA never connects upstream for a downstream that half-closes before
+      // sending data. Half-close is enabled, so that FIN is not a RemoteClose, and the session
+      // would otherwise stay open until idle_timeout or max_downstream_connection_duration ends
+      // it, or indefinitely when idle_timeout is 0s and no duration is set.
+      //
+      // Other modes have already started or scheduled an upstream connect, and they flush the
+      // buffered end_stream to it once it connects.
+      ENVOY_CONN_LOG(debug,
+                     "Downstream closed without data before upstream connect; closing connection",
+                     read_callbacks_->connection());
+      config_->stats().downstream_cx_closed_without_data_.inc();
+      read_callbacks_->connection().close(
+          Network::ConnectionCloseType::FlushWrite,
+          StreamInfo::LocalCloseReasons::get().TcpProxyDownstreamClosedWithoutData);
+      return Network::FilterStatus::StopIteration;
     }
 
     // Read-disable downstream when receiving early data to prevent excessive buffering.

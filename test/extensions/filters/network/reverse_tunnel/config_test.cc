@@ -1,12 +1,19 @@
 #include "envoy/config/core/v3/base.pb.h"
+#include "envoy/config/core/v3/base.pb.validate.h"
+#include "envoy/config/core/v3/protocol.pb.h"
+#include "envoy/config/core/v3/protocol.pb.validate.h"
+#include "envoy/registry/registry.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/common/cleanup.h"
+#include "source/common/protobuf/utility.h"
+#include "source/extensions/bootstrap/reverse_tunnel/http1/http1_handshake_responder.h"
 #include "source/extensions/filters/network/reverse_tunnel/config.h"
 #include "source/extensions/filters/network/reverse_tunnel/reverse_tunnel_filter.h"
 
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -308,6 +315,26 @@ validation:
   ASSERT_THAT(result, HasStatusMessage(testing::HasSubstr("Failed to parse node_id_format")));
 }
 
+TEST_F(ReverseTunnelFilterConfigFactoryTest, ConfigurationWithInvalidClusterIdFormatter) {
+  ReverseTunnelFilterConfigFactory factory;
+
+  const std::string yaml_string = R"EOF(
+request_path: "/reverse_connections/request"
+request_method: GET
+validation:
+  node_id_format: "valid-node"
+  cluster_id_format: "%INVALID_FORMATTER_COMMAND()%"
+)EOF";
+
+  envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
+  TestUtility::loadFromYaml(yaml_string, proto_config);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+
+  auto result = factory.createFilterFactoryFromProto(proto_config, context);
+  ASSERT_THAT(result, HasStatusMessage(testing::HasSubstr("Failed to parse cluster_id_format")));
+}
+
 TEST_F(ReverseTunnelFilterConfigFactoryTest, ConfigurationWithOnlyNodeIdValidation) {
   ReverseTunnelFilterConfigFactory factory;
 
@@ -474,6 +501,194 @@ TEST_F(ReverseTunnelFilterConfigFactoryTest, ConnectionLimitAcceptedWhenCapIsGre
   Network::MockFilterManager filter_manager;
   EXPECT_CALL(filter_manager, addReadFilter(_));
   cb(filter_manager);
+}
+
+namespace {
+
+using ReverseTunnelProto = envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel;
+using ::Envoy::Extensions::Bootstrap::ReverseConnection::ResponderHandshake;
+using ::Envoy::Extensions::Bootstrap::ReverseConnection::ResponderHandshakeCallbacks;
+using ::Envoy::Extensions::Bootstrap::ReverseConnection::ResponderHandshakeConfigurator;
+using ::Envoy::Extensions::Bootstrap::ReverseConnection::
+    ResponderHandshakeConfiguratorConstSharedPtr;
+using ::Envoy::Extensions::Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorFactory;
+using ::Envoy::Extensions::Bootstrap::ReverseConnection::ResponderHandshakePtr;
+
+// Minimal responder handshake used by the test factory below.
+class TestResponderHandshake : public ResponderHandshake {
+  Network::FilterStatus onData(Buffer::Instance&) override {
+    return Network::FilterStatus::StopIteration;
+  }
+};
+
+class TestResponderHandshakeConfigurator : public ResponderHandshakeConfigurator {
+public:
+  ResponderHandshakePtr createHandshake(ResponderHandshakeCallbacks&) const override {
+    return std::make_unique<TestResponderHandshake>();
+  }
+};
+
+// Test factory registered under a distinct name so custom_handshake selection can be observed.
+// Its typed config type is distinct from the in-tree factories' types, which the factory registry
+// requires within a category.
+class TestResponderHandshakeConfiguratorFactory : public ResponderHandshakeConfiguratorFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<envoy::config::core::v3::KeepaliveSettings>();
+  }
+  std::string name() const override { return "envoy.reverse_tunnel.responder_handshake.test"; }
+
+  absl::StatusOr<ResponderHandshakeConfiguratorConstSharedPtr>
+  createConfigurator(const Protobuf::Message& config,
+                     Server::Configuration::FactoryContext&) override {
+    MessageUtil::downcastAndValidate<const envoy::config::core::v3::KeepaliveSettings&>(
+        config, ProtobufMessage::getStrictValidationVisitor());
+    if (!status_.ok()) {
+      return status_;
+    }
+    return configurator_;
+  }
+
+  absl::Status status_;
+
+  std::shared_ptr<TestResponderHandshakeConfigurator> configurator_{
+      std::make_shared<TestResponderHandshakeConfigurator>()};
+};
+
+} // namespace
+
+// A config with only the top-level framing fields uses the HTTP/1 handshake with that framing.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, TopLevelFramingConfiguresHttp1Handshake) {
+  const std::string yaml_string = R"EOF(
+request_path: "/legacy"
+request_method: POST
+)EOF";
+  ReverseTunnelProto proto_config;
+  TestUtility::loadFromYaml(yaml_string, proto_config);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto config = ReverseTunnelFilterConfig::create(proto_config, context);
+  ASSERT_OK(config);
+  const auto* http1 =
+      dynamic_cast<const Bootstrap::ReverseConnection::Http1HandshakeResponderConfigurator*>(
+          &config.value()->handshakeConfigurator());
+  ASSERT_NE(nullptr, http1);
+  EXPECT_EQ("/legacy", http1->specForTest().path);
+  EXPECT_EQ("POST", http1->specForTest().method);
+  EXPECT_FALSE(http1->specForTest().use_http_upgrade);
+}
+
+// custom_handshake is rejected together with any of the top-level HTTP/1 framing fields.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeWithLegacyFramingFieldsRejected) {
+  const std::vector<std::function<void(ReverseTunnelProto&)>> set_framing_field = {
+      [](ReverseTunnelProto& config) { config.set_request_path("/legacy"); },
+      [](ReverseTunnelProto& config) { config.set_request_method(envoy::config::core::v3::POST); },
+      [](ReverseTunnelProto& config) { config.set_use_http_upgrade(true); },
+  };
+  for (const auto& set_field : set_framing_field) {
+    ReverseTunnelProto proto_config;
+    set_field(proto_config);
+    proto_config.mutable_custom_handshake()->set_name(
+        "envoy.reverse_tunnel.responder_handshake.test");
+
+    NiceMock<Server::Configuration::MockFactoryContext> context;
+    auto result = ReverseTunnelFilterConfig::create(proto_config, context);
+    EXPECT_THAT(result, HasStatusMessage(
+                            testing::HasSubstr("custom_handshake cannot be set together with")));
+  }
+}
+
+// A custom_handshake extension selects its factory by type URL, not by name, and the factory's
+// configurator is installed on the filter config.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeSelectsFactory) {
+  TestResponderHandshakeConfiguratorFactory test_factory;
+  Registry::InjectFactory<ResponderHandshakeConfiguratorFactory> injection(test_factory);
+
+  ReverseTunnelProto proto_config;
+  auto* custom = proto_config.mutable_custom_handshake();
+  custom->set_name("unregistered_name");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto config = ReverseTunnelFilterConfig::create(proto_config, context);
+  ASSERT_OK(config);
+  EXPECT_EQ(test_factory.configurator_.get(), &config.value()->handshakeConfigurator());
+}
+
+// A factory that returns no configurator fails the filter config.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeNullConfiguratorRejected) {
+  TestResponderHandshakeConfiguratorFactory test_factory;
+  test_factory.configurator_ = nullptr;
+  Registry::InjectFactory<ResponderHandshakeConfiguratorFactory> injection(test_factory);
+
+  ReverseTunnelProto proto_config;
+  auto* custom = proto_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.responder_handshake.test");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto result = ReverseTunnelFilterConfig::create(proto_config, context);
+  EXPECT_THAT(result, HasStatusMessage(testing::HasSubstr("returned no configurator")));
+}
+
+// An error from the factory's createConfigurator() fails the filter config.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeConfiguratorErrorRejected) {
+  TestResponderHandshakeConfiguratorFactory test_factory;
+  test_factory.status_ = absl::InvalidArgumentError("test handshake rejected its config");
+  Registry::InjectFactory<ResponderHandshakeConfiguratorFactory> injection(test_factory);
+
+  ReverseTunnelProto proto_config;
+  auto* custom = proto_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.responder_handshake.test");
+  envoy::config::core::v3::KeepaliveSettings keepalive;
+  keepalive.mutable_timeout()->set_seconds(1);
+  std::ignore = custom->mutable_typed_config()->PackFrom(keepalive);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  EXPECT_THAT(ReverseTunnelFilterConfig::create(proto_config, context),
+              HasStatusMessage("test handshake rejected its config"));
+}
+
+// The built-in HTTP/1 handshake selected through custom_handshake takes its framing from its
+// typed config.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeHttp1TypedConfigFraming) {
+  ReverseTunnelProto proto_config;
+  auto* custom = proto_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.responder_handshake.http1");
+  envoy::extensions::filters::network::reverse_tunnel::v3::HttpHandshakeConfig http1_config;
+  http1_config.set_request_path("/explicit");
+  http1_config.set_request_method(envoy::config::core::v3::POST);
+  http1_config.set_use_http_upgrade(true);
+  std::ignore = custom->mutable_typed_config()->PackFrom(http1_config);
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto result = ReverseTunnelFilterConfig::create(proto_config, context);
+  ASSERT_OK(result);
+  const auto* http1 = dynamic_cast<const ::Envoy::Extensions::Bootstrap::ReverseConnection::
+                                       Http1HandshakeResponderConfigurator*>(
+      &result.value()->handshakeConfigurator());
+  ASSERT_NE(http1, nullptr);
+  EXPECT_EQ(http1->specForTest().path, "/explicit");
+  EXPECT_EQ(http1->specForTest().method, "POST");
+  EXPECT_TRUE(http1->specForTest().use_http_upgrade);
+}
+
+// A typed_config type that no responder handshake factory registers is rejected.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeUnknownFactoryTypeRejected) {
+  ReverseTunnelProto proto_config;
+  auto* custom = proto_config.mutable_custom_handshake();
+  custom->set_name("envoy.reverse_tunnel.responder_handshake.unknown");
+  std::ignore =
+      custom->mutable_typed_config()->PackFrom(envoy::config::core::v3::KeepaliveSettings());
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  EXPECT_THAT(ReverseTunnelFilterConfig::create(proto_config, context),
+              HasStatusMessage("reverse_tunnel: no responder handshake is registered for the type "
+                               "'type.googleapis.com/envoy.config.core.v3.KeepaliveSettings'"));
 }
 
 } // namespace

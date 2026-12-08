@@ -83,32 +83,32 @@ Example configuration
 
 Example filter configuration for a globally set rate limiter (e.g.: all vhosts/routes share the same token bucket):
 
-.. literalinclude:: _include/local-rate-limit-global-configuration.yaml
-   :language: yaml
-   :lines: 13-37
-   :linenos:
-   :lineno-start: 13
-   :caption: :download:`local-rate-limit-global-configuration.yaml <_include/local-rate-limit-global-configuration.yaml>`
+.. yamlinclude:: _include/local-rate-limit-global-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
 
 
 Example filter configuration for a globally disabled rate limiter but enabled for a specific route:
 
-.. literalinclude:: _include/local-rate-limit-route-specific-configuration.yaml
-   :language: yaml
-   :lines: 13-17
-   :linenos:
-   :lineno-start: 13
-   :caption: :download:`local-rate-limit-route-specific-configuration.yaml <_include/local-rate-limit-route-specific-configuration.yaml>`
+.. yamlinclude:: _include/local-rate-limit-route-specific-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.local_ratelimit]
 
 
 The route specific configuration:
 
-.. literalinclude:: _include/local-rate-limit-route-specific-configuration.yaml
-   :language: yaml
-   :lines: 21-53
-   :linenos:
-   :lineno-start: 21
-   :caption: :download:`local-rate-limit-route-specific-configuration.yaml <_include/local-rate-limit-route-specific-configuration.yaml>`
+.. yamlinclude:: _include/local-rate-limit-route-specific-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.route_config
 
 
 Note that if this filter is configured as globally disabled and there are no virtual host or route level
@@ -120,13 +120,14 @@ Using rate limit descriptors for local rate limiting
 ----------------------------------------------------
 
 Rate limit descriptors can be used to override local per-route rate limiting.
-A route's :ref:`rate limit action <envoy_v3_api_msg_config.route.v3.RateLimit>`
-is used to match up a :ref:`local descriptor
+The :ref:`rate limit actions <envoy_v3_api_msg_config.route.v3.RateLimit>` in
+:ref:`rate_limits <envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.rate_limits>`
+are used to match up a :ref:`local descriptor
 <envoy_v3_api_msg_extensions.common.ratelimit.v3.LocalRateLimitDescriptor>` in
 the filter config descriptor list. The local descriptor's token bucket
 settings are then used to decide if the request should be rate limited or not
-depending on whether the local descriptor's entries match the route's rate
-limit actions descriptor entries. If there is no matching descriptor entries,
+depending on whether the local descriptor's entries match the rate limit
+actions descriptor entries. If there is no matching descriptor entries,
 the default token bucket is used. All the matched local descriptors will be
 sorted by tokens per second and try to consume tokens in order, in most cases
 if one of them is limited, the remaining descriptors will not consume their tokens.
@@ -138,12 +139,12 @@ Note that global tokens are not sorted, so we suggest they should be larger than
 
 Example filter configuration using descriptors:
 
-.. literalinclude:: _include/local-rate-limit-with-descriptors.yaml
-   :language: yaml
-   :lines: 21-81
-   :linenos:
-   :lineno-start: 21
-   :caption: :download:`local-rate-limit-with-descriptors.yaml <_include/local-rate-limit-with-descriptors.yaml>`
+.. yamlinclude:: _include/local-rate-limit-with-descriptors.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.route_config
 
 In this example, requests are rate-limited for routes prefixed with "/foo" as follows.
 If requests come from a downstream service cluster "foo" for "/foo/bar"
