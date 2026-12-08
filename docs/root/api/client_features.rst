@@ -21,8 +21,8 @@ Currently Defined Client Features
   non-``xdstp://`` resource names. Advertised automatically when
   :ref:`enable_xds_subscription_selectors
   <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_xds_subscription_selectors>`
-  is enabled in the Envoy bootstrap configuration. Listing it in ``node.client_features`` directly
-  also enables the extension.
+  is enabled in the Envoy bootstrap configuration, which is the only way to enable the extension:
+  listing it in ``node.client_features`` without enabling that field is rejected.
 - **envoy.lb.does_not_support_overprovisioning**: This feature indicates that the client does not
   support overprovisioning for priority failover and locality weighting as configured by the
   :ref:`overprovisioning_factor <envoy_v3_api_field_config.endpoint.v3.clusterloadassignment.policy.overprovisioning_factor>`

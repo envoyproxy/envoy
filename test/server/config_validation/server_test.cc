@@ -697,23 +697,23 @@ public:
   static const std::vector<std::string> getAllConfigFiles() {
     setupTestDirectory();
     return {"xds_subscription_selectors_without_unified_mux.yaml",
-            "xds_subscription_selectors_client_feature_without_unified_mux.yaml"};
+            "xds_subscription_selectors_client_feature_without_field.yaml"};
   }
 };
 
-TEST_P(XdsSubscriptionSelectorsValidationServerTest, RequiresUnifiedMux) {
+TEST_P(XdsSubscriptionSelectorsValidationServerTest, RejectsInvalidConfig) {
   Thread::MutexBasicLockable access_log_lock;
   Stats::IsolatedStoreImpl stats_store;
   DangerousDeprecatedTestTime time_system;
-  EXPECT_THROW_WITH_MESSAGE(
+  EXPECT_THROW_WITH_REGEX(
       ValidationInstance server(options_, time_system.timeSystem(),
                                 Network::Address::InstanceConstSharedPtr(), stats_store,
                                 access_log_lock, component_factory_, Thread::threadFactoryForTest(),
                                 Filesystem::fileSystemForTest()),
       EnvoyException,
-      "xDS subscription selectors (enable_xds_subscription_selectors or the "
-      "envoy.config.xds_subscription_selectors client feature) require "
-      "envoy.reloadable_features.unified_mux");
+      "(enable_xds_subscription_selectors requires envoy.reloadable_features.unified_mux|"
+      "the envoy.config.xds_subscription_selectors client feature requires "
+      "enable_xds_subscription_selectors)");
 }
 
 INSTANTIATE_TEST_SUITE_P(

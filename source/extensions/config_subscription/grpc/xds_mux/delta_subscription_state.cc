@@ -15,14 +15,12 @@ DeltaSubscriptionState::DeltaSubscriptionState(std::string type_url,
                                                UntypedConfigUpdateCallbacks& watch_map,
                                                Event::Dispatcher& dispatcher,
                                                XdsConfigTrackerOptRef xds_config_tracker,
-                                               bool explicit_wildcard_interest,
-                                               bool enable_subscription_selectors)
+                                               WildcardMode wildcard_mode)
     : BaseSubscriptionState(std::move(type_url), watch_map, dispatcher, xds_config_tracker),
       // TODO(snowp): Hard coding VHDS here is temporary until we can move it away from relying on
       // empty resources as updates.
       supports_heartbeats_(type_url_ != "envoy.config.route.v3.VirtualHost"),
-      enable_subscription_selectors_(enable_subscription_selectors),
-      explicit_wildcard_interest_(explicit_wildcard_interest) {}
+      wildcard_mode_(wildcard_mode) {}
 
 DeltaSubscriptionState::~DeltaSubscriptionState() = default;
 
@@ -109,7 +107,7 @@ void DeltaSubscriptionState::clearTtlsOfWildcardResources() {
 // Not having sent any requests yet counts as an "update pending" since you're supposed to resend
 // the entirety of your interest at the start of a stream, even if nothing has changed.
 bool DeltaSubscriptionState::subscriptionUpdatePending() const {
-  if (!explicit_wildcard_interest_) {
+  if (wildcard_mode_ == WildcardMode::Legacy) {
     return legacySubscriptionUpdatePending();
   }
   if (!any_request_sent_yet_in_current_stream_) {
@@ -322,12 +320,12 @@ DeltaSubscriptionState::getNextRequestInternal() {
 }
 
 bool DeltaSubscriptionState::isInitialRequestForLegacyWildcard() {
-  if (explicit_wildcard_interest_) {
+  if (wildcard_mode_ != WildcardMode::Legacy) {
     // The first request on a stream states the whole interest. If that is only the wildcard, send
     // it in the legacy form (no names), which is equivalent and also understood by older servers.
     // A server that supports the subscription selectors understands "*", so send it explicitly
     // then.
-    return !enable_subscription_selectors_ && requested_resource_state_.size() == 1 &&
+    return wildcard_mode_ == WildcardMode::Explicit && requested_resource_state_.size() == 1 &&
            requested_resource_state_.begin()->first == Wildcard;
   }
   if (in_initial_legacy_wildcard_) {

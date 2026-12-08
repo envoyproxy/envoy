@@ -13,11 +13,10 @@ SotwSubscriptionState::SotwSubscriptionState(
     std::string type_url, UntypedConfigUpdateCallbacks& callbacks, Event::Dispatcher& dispatcher,
     OpaqueResourceDecoderSharedPtr resource_decoder, XdsConfigTrackerOptRef xds_config_tracker,
     XdsResourcesDelegateOptRef xds_resources_delegate, const std::string& target_xds_authority,
-    bool explicit_wildcard_interest, bool enable_subscription_selectors)
+    WildcardMode wildcard_mode)
     : BaseSubscriptionState(std::move(type_url), callbacks, dispatcher, xds_config_tracker,
                             xds_resources_delegate, target_xds_authority),
-      resource_decoder_(resource_decoder), explicit_wildcard_interest_(explicit_wildcard_interest),
-      enable_subscription_selectors_(enable_subscription_selectors) {}
+      resource_decoder_(resource_decoder), wildcard_mode_(wildcard_mode) {}
 
 SotwSubscriptionState::~SotwSubscriptionState() = default;
 
@@ -40,8 +39,9 @@ void SotwSubscriptionState::updateSubscriptionInterest(
 }
 
 bool SotwSubscriptionState::isRequestedName(absl::string_view name) const {
-  // TODO(wbpcode): send "*" too. names_tracked_ keeps "*", but we don't send it, so that requests
-  // stay the same as before:
+  // TODO(wbpcode): send "*" with WildcardMode::Explicit too. names_tracked_ keeps "*", but we only
+  // send it with WildcardMode::SubscriptionSelectors, so that requests otherwise stay the same as
+  // before:
   //  - Some control planes treat "*" as a normal name. For example, go-control-plane up to v0.14.0
   //    never answers an ADS request with "*" in it.
   //  - Each request lists every name we want. No names means "everything" only until we send a
@@ -50,8 +50,7 @@ bool SotwSubscriptionState::isRequestedName(absl::string_view name) const {
   //  - Nothing built in mixes "*" with other names here. On-demand CDS and VHDS only use delta.
   // A server that supports the subscription selectors understands "*", and getNextRequestInternal()
   // sends "-" instead of no names, so "*" is sent then.
-  return !explicit_wildcard_interest_ || enable_subscription_selectors_ ||
-         name != Envoy::Config::Wildcard;
+  return wildcard_mode_ != WildcardMode::Explicit || name != Envoy::Config::Wildcard;
 }
 
 absl::flat_hash_set<std::string> SotwSubscriptionState::requestedNames() const {
@@ -67,11 +66,18 @@ absl::flat_hash_set<std::string> SotwSubscriptionState::requestedNames() const {
 // Not having sent any requests yet counts as an "update pending" since you're supposed to resend
 // the entirety of your interest at the start of a stream, even if nothing has changed.
 bool SotwSubscriptionState::subscriptionUpdatePending() const {
+  if (wildcard_mode_ == WildcardMode::SubscriptionSelectors &&
+      !any_request_sent_yet_in_current_stream_) {
+    // The first request on a stream states the whole interest, so it is only needed if there is
+    // some, as in delta. An empty first request would be read as the legacy wildcard.
+    return !names_tracked_.empty();
+  }
   return update_pending_ || dynamicContextChanged();
 }
 
 void SotwSubscriptionState::markStreamFresh(bool) {
   last_good_nonce_ = std::nullopt;
+  any_request_sent_yet_in_current_stream_ = false;
   update_pending_ = true;
   clearDynamicContextChanged();
 }
@@ -152,7 +158,7 @@ void SotwSubscriptionState::handleEstablishmentFailure() {
     if (requested_names.size() == 1 && requested_names.contains(Envoy::Config::Wildcard)) {
       // For wildcard requests, there are no expectations for the number of resources returned.
       unaccounted = 0;
-    } else if (enable_subscription_selectors_) {
+    } else if (wildcard_mode_ == WildcardMode::SubscriptionSelectors) {
       unaccounted = 0;
       for (const auto& name : requested_names) {
         if (!Utility::isSubscriptionSelector(name)) {
@@ -208,8 +214,9 @@ SotwSubscriptionState::getNextRequestInternal() {
       request->add_resource_names(name);
     }
   }
-  if (enable_subscription_selectors_ && request->resource_names().empty()) {
-    // No names would be read as the legacy wildcard on a new stream, so ask for nothing explicitly.
+  if (wildcard_mode_ == WildcardMode::SubscriptionSelectors && request->resource_names().empty()) {
+    // A name was already sent on this stream, so no names would mean nothing. But some servers
+    // always read no names as the legacy wildcard, so ask for nothing explicitly.
     request->add_resource_names(std::string(EmptySubscription));
   }
   if (last_good_version_info_.has_value()) {
@@ -222,6 +229,7 @@ SotwSubscriptionState::getNextRequestInternal() {
   }
 
   update_pending_ = false;
+  any_request_sent_yet_in_current_stream_ = true;
   return request;
 }
 

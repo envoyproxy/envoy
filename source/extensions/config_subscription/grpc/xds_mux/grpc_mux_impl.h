@@ -262,12 +262,9 @@ private:
   // to this GrpcMux in the order of Envoy's dependency ordering).
   std::list<std::string> subscription_ordering_;
 
-  // Whether the subscription selector extension is enabled. Then the legacy wildcard is never used.
-  const bool enable_subscription_selectors_{false};
   // Whether a subscription to every resource of a type is tracked as the "*" wildcard instead of an
-  // empty interest (envoy.restart_features.xds_explicit_wildcard_interest). Always true with the
-  // subscription selectors, which need to tell "*" from no interest.
-  const bool explicit_wildcard_interest_{false};
+  // empty interest, and whether it is always sent as "*". See WildcardMode.
+  const WildcardMode wildcard_mode_;
 
   // Whether to enable the optimization of only including the node field in the very first
   // discovery request in an xDS gRPC stream (really just one: *not* per-type_url).

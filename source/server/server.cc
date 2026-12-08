@@ -697,9 +697,16 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     }
   }
 
+  // The bootstrap field is the only switch for the subscription selectors. A hand-listed client
+  // feature would advertise them on an older Envoy that doesn't implement them.
   if (PROTOBUF_GET_WRAPPED_OR_DEFAULT(bootstrap_, enable_xds_subscription_selectors, false)) {
     Config::Utility::addClientFeature(*bootstrap_.mutable_node(),
                                       Config::SubscriptionSelectorsClientFeature);
+  } else if (Config::Utility::hasClientFeature(bootstrap_.node(),
+                                               Config::SubscriptionSelectorsClientFeature)) {
+    return absl::InvalidArgumentError(
+        "the envoy.config.xds_subscription_selectors client feature requires "
+        "enable_xds_subscription_selectors");
   }
 
   local_info_ = std::make_unique<LocalInfo::LocalInfoImpl>(
@@ -766,16 +773,13 @@ absl::Status InstanceBase::initializeOrThrow(Network::Address::InstanceConstShar
     }
   }
 
-  // The subscription selectors are only implemented by the unified xDS mux. Check the client
-  // feature rather than the bootstrap field: it is what every xDS component reads, and it may also
-  // be set directly in node.client_features.
+  // The subscription selectors are only implemented by the unified xDS mux. The client feature is
+  // set iff they are enabled, and it is what every xDS component reads.
   if (Config::Utility::hasClientFeature(bootstrap_.node(),
                                         Config::SubscriptionSelectorsClientFeature) &&
       !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.unified_mux")) {
     return absl::InvalidArgumentError(
-        "xDS subscription selectors (enable_xds_subscription_selectors or the "
-        "envoy.config.xds_subscription_selectors client feature) require "
-        "envoy.reloadable_features.unified_mux");
+        "enable_xds_subscription_selectors requires envoy.reloadable_features.unified_mux");
   }
 
   // Initialize the overload manager early so other modules can register for actions.

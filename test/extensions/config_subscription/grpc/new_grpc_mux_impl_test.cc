@@ -427,6 +427,37 @@ TEST_P(NewGrpcMuxImplTest, LegacyWildcardWatchRemovedKeepsServerWildcard) {
   remoteClose();
 }
 
+TEST_P(NewGrpcMuxImplTest, SubscriptionSelectorsSendLoneWildcardExplicitly) {
+  if (!isUnifiedMuxTest()) {
+    delete async_client_;
+    GTEST_SKIP() << "Only the unified mux implements the subscription selectors.";
+  }
+  // The subscription selectors override the rollback of the explicit wildcard.
+  disableExplicitWildcardInterest();
+  local_info_.node_.add_client_features(std::string(SubscriptionSelectorsClientFeature));
+  Event::MockTimer* grpc_stream_retry_timer{new Event::MockTimer()};
+  Event::MockTimer* ttl_mgr_timer{new NiceMock<Event::MockTimer>()};
+  Event::TimerCb grpc_stream_retry_timer_cb;
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillOnce(
+          testing::DoAll(SaveArg<0>(&grpc_stream_retry_timer_cb), Return(grpc_stream_retry_timer)))
+      .WillRepeatedly(Return(ttl_mgr_timer));
+  setup();
+  InSequence s;
+  auto wildcard_sub = grpc_mux_->addWatch("foo", {}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo", .resource_names_subscribe = {"*"}});
+  grpc_mux_->start();
+
+  // The reconnect sends "*" again, never the legacy wildcard.
+  EXPECT_CALL(*grpc_stream_retry_timer, enableTimer(_, _)).WillOnce(grpc_stream_retry_timer_cb);
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({.type_url = "foo", .resource_names_subscribe = {"*"}});
+  remoteClose();
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"*"}});
+}
+
 // Validate behavior when dynamic context parameters are updated.
 TEST_P(NewGrpcMuxImplTest, DynamicContextParameters) {
   setup();

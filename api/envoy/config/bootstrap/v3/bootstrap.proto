@@ -23,6 +23,8 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/wrappers.proto";
 
+import "xds/annotations/v3/status.proto";
+
 import "envoy/annotations/deprecation.proto";
 import "udpa/annotations/migrate.proto";
 import "udpa/annotations/security.proto";
@@ -473,21 +475,24 @@ message Bootstrap {
   // * ``-`` and ``<prefix>/-`` are reserved as placeholder resource names that never name a real
   //   resource, used to subscribe to nothing explicitly.
   // * Envoy never relies on the legacy wildcard (no resource names) for any resource type: a
-  //   subscription to every resource is always sent as an explicit ``*``, and a SotW request with
-  //   no interest is sent as ``-`` instead of an empty list. This applies to every subscription
-  //   on every management server, so all of them must support this extension.
+  //   subscription to every resource is always sent as an explicit ``*``, and a SotW request that
+  //   drops the last resource name lists ``-`` instead of no names. This applies to every
+  //   subscription on every management server, so only enable it when all of them support this
+  //   extension. The ``envoy.restart_features.xds_explicit_wildcard_interest`` runtime feature
+  //   has no effect then.
   // * :ref:`VHDS <envoy_v3_api_msg_config.route.v3.Vhds>` subscriptions start with
   //   ``<route_config_name>/-``.
   //
-  // Adding ``envoy.config.xds_subscription_selectors`` to ``node.client_features`` directly has
-  // the same effect as this field.
+  // This field is the only way to enable the extension: Envoy rejects a bootstrap that lists
+  // ``envoy.config.xds_subscription_selectors`` in ``node.client_features`` without enabling it.
   //
   // This is an Envoy-specific extension to xDS; see
   // :ref:`subscription selectors <xds_protocol_envoy_subscription_selectors>` for the full
   // contract. Requires the ``envoy.reloadable_features.unified_mux`` runtime feature, which is
   // enabled by default. Envoy rejects the bootstrap if that feature is disabled at startup, and it
   // must not be disabled later at runtime either. Defaults to ``false``.
-  google.protobuf.BoolValue enable_xds_subscription_selectors = 46;
+  google.protobuf.BoolValue enable_xds_subscription_selectors = 46
+      [(xds.annotations.v3.field_status).work_in_progress = true];
 }
 
 // Administration interface :ref:`operations documentation

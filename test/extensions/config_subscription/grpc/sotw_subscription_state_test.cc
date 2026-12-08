@@ -101,8 +101,7 @@ private:
 
 class SotwSubscriptionStateTest : public testing::Test {
 protected:
-  SotwSubscriptionStateTest(bool explicit_wildcard_interest = false,
-                            bool enable_subscription_selectors = false)
+  SotwSubscriptionStateTest(XdsMux::WildcardMode wildcard_mode = XdsMux::WildcardMode::Legacy)
       : resource_decoder_(
             std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<
                 envoy::config::endpoint::v3::ClusterLoadAssignment>>("cluster_name")) {
@@ -111,8 +110,7 @@ protected:
     state_ = std::make_unique<XdsMux::SotwSubscriptionState>(
         Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(), callbacks_,
         dispatcher_, resource_decoder_, /*xds_config_tracker=*/XdsConfigTrackerOptRef(),
-        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server",
-        explicit_wildcard_interest, enable_subscription_selectors);
+        *xds_resources_delegate_, /*target_xds_authority=*/"some_random_xds_server", wildcard_mode);
     state_->updateSubscriptionInterest({"name1", "name2", "name3"}, {});
     auto cur_request = getNextDiscoveryRequestAckless();
     EXPECT_THAT(cur_request->resource_names(), UnorderedElementsAre("name1", "name2", "name3"));
@@ -208,14 +206,13 @@ protected:
 class ExplicitWildcardSotwSubscriptionStateTest : public SotwSubscriptionStateTest {
 protected:
   ExplicitWildcardSotwSubscriptionStateTest()
-      : SotwSubscriptionStateTest(/*explicit_wildcard_interest=*/true) {}
+      : SotwSubscriptionStateTest(XdsMux::WildcardMode::Explicit) {}
 };
 
 class SubscriptionSelectorsSotwSubscriptionStateTest : public SotwSubscriptionStateTest {
 protected:
   SubscriptionSelectorsSotwSubscriptionStateTest()
-      : SotwSubscriptionStateTest(/*explicit_wildcard_interest=*/true,
-                                  /*enable_subscription_selectors=*/true) {}
+      : SotwSubscriptionStateTest(XdsMux::WildcardMode::SubscriptionSelectors) {}
 };
 
 // Basic gaining/losing interest in resources should lead to changes in subscriptions.
@@ -498,19 +495,33 @@ TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, WildcardIsSentExplicitly)
   EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("*"));
 }
 
-TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, NoInterestIsSentAsEmptySubscription) {
-  // No names would be read as the legacy wildcard on a new stream.
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, DroppingLastNameSendsEmptySubscription) {
+  // Some servers read no names as the legacy wildcard.
   state_->updateSubscriptionInterest({}, {"name1", "name2", "name3"});
-  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("-"));
-  state_->markStreamFresh(true);
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
   EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("-"));
 
-  // Dropping the wildcard falls back to "-" too.
   state_->updateSubscriptionInterest({"*"}, {});
   EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("*"));
   state_->updateSubscriptionInterest({}, {"*"});
   EXPECT_TRUE(state_->subscriptionUpdatePending());
   EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("-"));
+}
+
+TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest, FreshStreamWithNoInterestSendsNoRequest) {
+  state_->updateSubscriptionInterest({}, {"name1", "name2", "name3"});
+  getNextDiscoveryRequestAckless();
+
+  state_->markStreamFresh(true);
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+  // Not even for a dynamic context change.
+  state_->setDynamicContextChanged();
+  EXPECT_FALSE(state_->subscriptionUpdatePending());
+
+  // The first request on the stream then states the new interest.
+  state_->updateSubscriptionInterest({"name4"}, {});
+  EXPECT_TRUE(state_->subscriptionUpdatePending());
+  EXPECT_THAT(getNextDiscoveryRequestAckless()->resource_names(), UnorderedElementsAre("name4"));
 }
 
 TEST_F(SubscriptionSelectorsSotwSubscriptionStateTest,

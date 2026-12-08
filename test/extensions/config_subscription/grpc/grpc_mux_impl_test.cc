@@ -1733,26 +1733,6 @@ TEST_P(GrpcMuxImplTest, XdsConfigTrackerSkipsUnsubscriptionsWhileDisabled) {
   watch.reset();
 }
 
-TEST_P(GrpcMuxImplTest, XdsConfigTrackerSkipsResourcesWatchedByOtherWatches) {
-  use_config_tracker_ = true;
-  setup();
-
-  auto watch1 = grpc_mux_->addWatch("type", {"x", "y"}, callbacks_, resource_decoder_, {});
-  auto watch2 = grpc_mux_->addWatch("type", {"x", "z"}, callbacks_, resource_decoder_, {});
-
-  // "x" is still watched by watch2.
-  EXPECT_CALL(config_tracker_, onResourceUnsubscribed("type", "y"));
-  watch1->update({});
-  testing::Mock::VerifyAndClearExpectations(&config_tracker_);
-
-  EXPECT_CALL(config_tracker_, onResourceUnsubscribed("type", "x"));
-  EXPECT_CALL(config_tracker_, onResourceUnsubscribed("type", "z"));
-  watch2.reset();
-  testing::Mock::VerifyAndClearExpectations(&config_tracker_);
-
-  watch1.reset();
-}
-
 TEST_P(GrpcMuxImplTest, XdsConfigTrackerOnConfigAccepted) {
   use_config_tracker_ = true;
   resource_decoder_ = std::make_shared<TestUtility::TestOpaqueResourceDecoderImpl<

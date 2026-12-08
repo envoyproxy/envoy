@@ -56,11 +56,11 @@ Protobuf::RepeatedPtrField<std::string> populateRepeatedString(std::vector<std::
 
 class DeltaSubscriptionStateTestBase : public testing::Test {
 protected:
-  DeltaSubscriptionStateTestBase(const std::string& type_url,
-                                 bool explicit_wildcard_interest = true) {
+  DeltaSubscriptionStateTestBase(const std::string& type_url, XdsMux::WildcardMode wildcard_mode =
+                                                                  XdsMux::WildcardMode::Explicit) {
     ttl_timer_ = new Event::MockTimer(&dispatcher_);
     state_ = std::make_unique<Envoy::Config::XdsMux::DeltaSubscriptionState>(
-        type_url, callbacks_, dispatcher_, XdsConfigTrackerOptRef(), explicit_wildcard_interest);
+        type_url, callbacks_, dispatcher_, XdsConfigTrackerOptRef(), wildcard_mode);
   }
 
   void updateSubscriptionInterest(const absl::flat_hash_set<std::string>& cur_added,
@@ -166,7 +166,7 @@ public:
 class LegacyWildcardDeltaSubscriptionStateTestBlank : public DeltaSubscriptionStateTestBase {
 public:
   LegacyWildcardDeltaSubscriptionStateTestBlank()
-      : DeltaSubscriptionStateTestBase(TypeUrl, /*explicit_wildcard_interest=*/false) {}
+      : DeltaSubscriptionStateTestBase(TypeUrl, XdsMux::WildcardMode::Legacy) {}
 };
 
 // Checks if subscriptionUpdatePending returns correct value depending on scenario.
@@ -706,8 +706,8 @@ protected:
   DeltaSubscriptionStateTestWithResources(
       const std::string& type_url,
       const absl::flat_hash_set<std::string> initial_resources = {"name1", "name2", "name3"},
-      bool explicit_wildcard_interest = true)
-      : DeltaSubscriptionStateTestBase(type_url, explicit_wildcard_interest) {
+      XdsMux::WildcardMode wildcard_mode = XdsMux::WildcardMode::Explicit)
+      : DeltaSubscriptionStateTestBase(type_url, wildcard_mode) {
     updateSubscriptionInterest(initial_resources, {});
     auto cur_request = getNextRequestAckless();
     if (initial_resources.empty() ||
@@ -728,7 +728,8 @@ class DeltaSubscriptionStateTest : public DeltaSubscriptionStateTestWithResource
 public:
   DeltaSubscriptionStateTest()
       : DeltaSubscriptionStateTestWithResources(TypeUrl, {"name1", "name2", "name3"},
-                                                /*explicit_wildcard_interest=*/GetParam()) {}
+                                                GetParam() ? XdsMux::WildcardMode::Explicit
+                                                           : XdsMux::WildcardMode::Legacy) {}
 };
 
 INSTANTIATE_TEST_SUITE_P(ExplicitOrLegacyWildcard, DeltaSubscriptionStateTest, testing::Bool(),
@@ -743,11 +744,11 @@ class WildcardDeltaSubscriptionStateTest : public DeltaSubscriptionStateTestWith
                                            public testing::WithParamInterface<bool> {
 public:
   WildcardDeltaSubscriptionStateTest()
-      : DeltaSubscriptionStateTestWithResources(TypeUrl,
-                                                GetParam()
-                                                    ? absl::flat_hash_set<std::string>{WildcardStr}
-                                                    : absl::flat_hash_set<std::string>{},
-                                                /*explicit_wildcard_interest=*/GetParam()) {}
+      : DeltaSubscriptionStateTestWithResources(
+            TypeUrl,
+            GetParam() ? absl::flat_hash_set<std::string>{WildcardStr}
+                       : absl::flat_hash_set<std::string>{},
+            GetParam() ? XdsMux::WildcardMode::Explicit : XdsMux::WildcardMode::Legacy) {}
 };
 
 INSTANTIATE_TEST_SUITE_P(ExplicitOrLegacyWildcard, WildcardDeltaSubscriptionStateTest,
@@ -1650,7 +1651,7 @@ protected:
     ttl_timer_ = new Event::MockTimer(&dispatcher_);
     state_ = std::make_unique<Envoy::Config::XdsMux::DeltaSubscriptionState>(
         TypeUrl, callbacks_, dispatcher_, XdsConfigTrackerOptRef(),
-        /*explicit_wildcard_interest=*/true, /*enable_subscription_selectors=*/true);
+        XdsMux::WildcardMode::SubscriptionSelectors);
   }
 
   UpdateAck

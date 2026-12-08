@@ -2016,6 +2016,62 @@ TEST_P(AdsIntegrationTestWithRtds, Basic) {
   testBasicFlow();
 }
 
+class AdsSubscriptionSelectorsIntegrationTest : public AdsIntegrationTest {
+public:
+  void initialize() override {
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_enable_xds_subscription_selectors()->set_value(true);
+    });
+    AdsIntegrationTest::initialize();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeUnifiedSotw, AdsSubscriptionSelectorsIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::UnifiedSotw)),
+    AdsSubscriptionSelectorsIntegrationTest::protocolTestParamsToString);
+
+TEST_P(AdsSubscriptionSelectorsIntegrationTest, SotwSendsExplicitWildcardAndEmptySubscription) {
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto eds_type_url =
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
+  const auto lds_type_url = Config::getTypeUrl<envoy::config::listener::v3::Listener>();
+
+  // The wildcard is sent explicitly, also on the first request on the stream.
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {"*"}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      eds_type_url, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "1", {"*"}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(lds_type_url, "", {"*"}, {}, {}));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  // Removing the only EDS cluster drops the last EDS watch. The pending EDS ACK may come first.
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {}, {}, {"cluster_0"},
+                                                             "2");
+  bool got_cds_ack = false;
+  bool got_eds_empty_subscription = false;
+  while (!got_cds_ack || !got_eds_empty_subscription) {
+    envoy::service::discovery::v3::DiscoveryRequest request;
+    ASSERT_TRUE(xds_stream_->waitForGrpcMessage(*dispatcher_, request));
+    // The legacy wildcard (no names) is never sent.
+    ASSERT_FALSE(request.resource_names().empty()) << request.DebugString();
+    if (request.type_url() == cds_type_url) {
+      EXPECT_THAT(request.resource_names(), testing::ElementsAre("*"));
+      got_cds_ack = request.version_info() == "2";
+    } else if (request.type_url() == eds_type_url) {
+      got_eds_empty_subscription =
+          request.resource_names_size() == 1 && request.resource_names(0) == "-";
+    }
+  }
+}
+
 class AdsIntegrationTestWithRtdsAndSecondaryClusters : public AdsIntegrationTestWithRtds {
 public:
   void initialize() override {

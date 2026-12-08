@@ -562,20 +562,16 @@ TEST_P(ServerInstanceImplTest, XdsSubscriptionSelectorsRequireUnifiedMux) {
       initialize(
           "test/server/test_data/server/xds_subscription_selectors_without_unified_mux.yaml"),
       EnvoyException,
-      "xDS subscription selectors (enable_xds_subscription_selectors or the "
-      "envoy.config.xds_subscription_selectors client feature) require "
-      "envoy.reloadable_features.unified_mux");
+      "enable_xds_subscription_selectors requires envoy.reloadable_features.unified_mux");
 }
 
-TEST_P(ServerInstanceImplTest, XdsSubscriptionSelectorsClientFeatureRequiresUnifiedMux) {
-  // Setting the client feature by hand enables the selectors too, so it is checked as well.
+TEST_P(ServerInstanceImplTest, XdsSubscriptionSelectorsClientFeatureRequiresField) {
   EXPECT_THROW_WITH_MESSAGE(
       initialize("test/server/test_data/server/"
-                 "xds_subscription_selectors_client_feature_without_unified_mux.yaml"),
+                 "xds_subscription_selectors_client_feature_without_field.yaml"),
       EnvoyException,
-      "xDS subscription selectors (enable_xds_subscription_selectors or the "
-      "envoy.config.xds_subscription_selectors client feature) require "
-      "envoy.reloadable_features.unified_mux");
+      "the envoy.config.xds_subscription_selectors client feature requires "
+      "enable_xds_subscription_selectors");
 }
 
 // Boots a server backed by a real ThreadLocalStoreImpl (the production store type, unlike the base

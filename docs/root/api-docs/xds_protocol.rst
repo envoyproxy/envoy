@@ -1017,20 +1017,27 @@ Subscription Selectors
 The extension is enabled by :ref:`enable_xds_subscription_selectors
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_xds_subscription_selectors>`, and Envoy then
 advertises ``envoy.config.xds_subscription_selectors`` in :ref:`node.client_features
-<envoy_v3_api_field_config.core.v3.Node.client_features>`. Listing that feature in
-``node.client_features`` directly has the same effect. Management servers must not apply these
-semantics unless the client advertises that feature. The extension requires the
-``envoy.reloadable_features.unified_mux`` runtime feature: Envoy rejects the bootstrap if it is
-disabled at startup, and it must not be disabled later at runtime either, as subscriptions created
-afterwards would then not follow these semantics.
+<envoy_v3_api_field_config.core.v3.Node.client_features>`. That field is the only switch: Envoy
+rejects a bootstrap that lists the feature in ``node.client_features`` without enabling the field.
+Management servers must not apply these semantics unless the client advertises that feature. The
+extension requires the ``envoy.reloadable_features.unified_mux`` runtime feature: Envoy rejects the
+bootstrap if it is disabled at startup, and it must not be disabled later at runtime either, as
+subscriptions created afterwards would then not follow these semantics.
 
 When the extension is enabled, Envoy never relies on the legacy wildcard (no resource names), for
 any resource type and on every management server:
 
 - A subscription to every resource of a type is always sent as an explicit ``*``, in both Delta and
   SotW xDS, including the first request on a stream.
-- A SotW request with no interest lists ``-`` instead of no resource names, as the latter would be
-  read as the legacy wildcard on a new stream.
+- No request is sent for a type with no interest on a new stream, in both Delta and SotW xDS.
+- A SotW request that drops the last resource name lists ``-`` instead of no resource names.
+
+This applies to every subscription on every management server, so only enable the extension when
+all of them support it. A supporting management server must answer ``*`` in SotW xDS, and must
+answer the placeholders below in Delta xDS. The extension also makes the
+``envoy.restart_features.xds_explicit_wildcard_interest`` runtime feature a no-op: the wildcard is
+always tracked and sent explicitly, even if that feature is disabled. REST and filesystem
+subscriptions are unchanged.
 
 For non-``xdstp://`` resource names, Envoy reserves ``-`` and ``<prefix>/-`` as **placeholder
 resource names** that stand for "no resource". They never name a real resource, and are plain
@@ -1088,8 +1095,9 @@ Delta xDS Semantics
 SotW xDS Semantics
 ^^^^^^^^^^^^^^^^^^
 
-- ``*`` is sent explicitly, and a request with no interest lists ``-`` instead of no resource
-  names. This includes ACKs and NACKs.
+- ``*`` is sent explicitly, and a request that drops the last resource name lists ``-`` instead of
+  no resource names. This includes ACKs and NACKs. No request is sent for a type with no interest
+  on a new stream.
 - SotW has no ``removed_resources`` field, so Envoy can't tell when a subscription to only ``-`` or
   ``<prefix>/-`` is ready. Its initial fetch completes only when :ref:`initial_fetch_timeout
   <envoy_v3_api_field_config.core.v3.ConfigSource.initial_fetch_timeout>` expires, and never if
@@ -1100,7 +1108,8 @@ On-Demand xDS
 
 When enabled, :ref:`VHDS <envoy_v3_api_msg_config.route.v3.Vhds>` subscriptions start with
 ``<route_config_name>/-`` (or ``-`` if the route configuration name is empty) instead of the legacy
-wildcard. On-demand CDS is unchanged: it always starts with the first requested cluster name.
+wildcard, so the management server sends only the virtual hosts that are requested on demand.
+On-demand CDS is unchanged: it always starts with the first requested cluster name.
 
 .. |Multiple EDS requests on the same stream| image:: diagrams/eds-same-stream.svg
 .. |Multiple EDS requests on distinct streams| image:: diagrams/eds-distinct-stream.svg
