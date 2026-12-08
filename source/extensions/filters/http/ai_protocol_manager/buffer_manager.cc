@@ -219,13 +219,15 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
     return;
   }
   if (!write_in_flight_ && pending_.length() == 0) {
-    if (PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
-        reader != nullptr) {
-      std::shared_ptr<ExternalBuffer> buf = std::move(buffer_);
-      reader->completeExternalHandoff(std::move(buf));
-    }
+    PayloadReaderSharedPtr reader = std::exchange(exported_reader_, {}).lock();
+    std::shared_ptr<ExternalBuffer> buf = reader != nullptr ? std::move(buffer_) : nullptr;
+    // Tear down before invoking completeExternalHandoff() so waking a reader coroutine cannot
+    // reentrantly free `this` ahead of the self_owner_ check.
     if (self_owner_ != nullptr) {
       onDestroy();
+    }
+    if (reader != nullptr) {
+      reader->completeExternalHandoff(std::move(buf));
     }
   }
 }

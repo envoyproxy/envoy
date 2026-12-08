@@ -92,6 +92,11 @@ private:
   ExternalBufferFactory& buffer_factory_;
   FilterChainBridge& bridge_;
   BridgeAdapter bridge_adapter_{*this};
+  // Set to false in onDestroy() and heap-allocated so stack frames and write callbacks can detect
+  // teardown even if `this` is freed synchronously (e.g. when self-owned). Any callout that can
+  // reentrantly trigger onDestroy() (bridge_, buffer_->write(), or exported reader handoff;
+  // buffer_factory_.createBuffer() is assumed not to) must either be a tail call touching only
+  // stack locals afterward or pin a local copy of `alive_` beforehand and bail if `!*alive`.
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
   std::shared_ptr<ExternalBuffer> buffer_;
   std::weak_ptr<PayloadReader> exported_reader_;
