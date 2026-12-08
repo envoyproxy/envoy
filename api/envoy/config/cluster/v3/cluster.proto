@@ -489,7 +489,8 @@ message Cluster {
     //   Previously this field was ignored when all host weights were equal. That behavior can be
     //   temporarily restored by setting the runtime guard
     //   ``envoy.reloadable_features.least_request_lb_active_request_bias_forces_weighted`` to
-    //   ``false``.
+    //   ``false``. Like the bias value itself, the runtime guard is only read when one of the Load
+    //   Balancer's host sets changes, so a change to it takes effect on the next host set update.
     core.v3.RuntimeDouble active_request_bias = 2;
 
     // Configuration for slow start mode.

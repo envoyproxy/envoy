@@ -11,3 +11,5 @@ that case ``selection_method`` and ``choice_count`` are no longer used. Clusters
 ``active_request_bias`` are unaffected and still fall back to ``selection_method`` when all host
 weights are equal. This behavior can be reverted by setting
 ``envoy.reloadable_features.least_request_lb_active_request_bias_forces_weighted`` to ``false``.
+Like the bias value itself, the runtime guard is only read when a host set changes, so reverting
+takes effect on the next host set update.
