@@ -185,6 +185,9 @@ public:
     decoder_callbacks_ = &callbacks;
   }
 
+  // Returns whether the streaming JSON parser is currently allocated.
+  bool hasActiveParserForTest() const { return parser_ != nullptr; }
+
 private:
   bool isValidMcpSseRequest(const Http::RequestHeaderMap& headers) const;
   bool isValidMcpPostRequest(const Http::RequestHeaderMap& headers) const;

@@ -1,3 +1,4 @@
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
 #include "test/integration/ads_integration.h"
@@ -100,6 +101,50 @@ TEST_P(StatsAccessLogIntegrationTest, Basic) {
   EXPECT_EQ(1, TestUtility::readSampleCount(test_server_->server().dispatcher(), *histogram));
   EXPECT_EQ(2, static_cast<uint32_t>(
                    TestUtility::readSampleSum(test_server_->server().dispatcher(), *histogram)));
+}
+
+TEST_P(StatsAccessLogIntegrationTest, ExplicitTagsExportFixedTags) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* tag_specifier = bootstrap.mutable_stats_config()->add_stats_tags();
+    tag_specifier->set_tag_name("zone");
+    tag_specifier->set_fixed_value("a");
+  });
+  const std::string config_yaml = R"EOF(
+              name: envoy.access_loggers.stats
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+                stats_scope:
+                  prefix: test_stat_prefix
+                counters:
+                  - stat:
+                      name: fixedcounter
+                      tags:
+                        - name: fixed_tag
+                          value_format: fixed_value
+                    value_fixed: 42
+)EOF";
+
+  init(config_yaml);
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  IntegrationStreamDecoderPtr response =
+      codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(response->headers().getStatusValue(), "200");
+  test_server_->waitForCounter("test_stat_prefix.fixedcounter.fixed_tag.fixed_value", Eq(42));
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr admin_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats?format=prometheus&filter=fixedcounter", "",
+      Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(admin_response->complete());
+  EXPECT_EQ("200", admin_response->headers().getStatusValue());
+  // The stat has explicit tags, so it is not tag-extracted, but still exports the fixed tag.
+  EXPECT_THAT(
+      admin_response->body(),
+      testing::HasSubstr(
+          "envoy_test_stat_prefix_fixedcounter{zone=\"a\",fixed_tag=\"fixed_value\"} 42\n"));
+#endif
 }
 
 // Trigger simultaneous logs on multiple workers to trigger TSAN errors if present.

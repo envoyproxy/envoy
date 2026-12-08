@@ -232,8 +232,8 @@ TEST_P(VhdsWaitForWarmOnInitFalseIntegrationTest,
        WaitForWarmOnInitFalseAllowsTrafficBeforeVhdsResponse) {
   initializeUpToInitialVhdsRequest();
 
-  // With wait_for_warm_on_init set to false, listener warming completes before vhds_stream_ sends
-  // any DeltaDiscoveryResponse.
+  // With wait_for_warm_on_init set to false, listener warming completes before `vhds_stream_`
+  // sends any DeltaDiscoveryResponse.
   waitForListenerToServe();
 
   // Static virtual host serves 200 immediately while the initial VHDS request is still pending.

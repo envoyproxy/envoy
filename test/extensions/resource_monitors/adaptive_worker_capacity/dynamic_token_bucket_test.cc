@@ -286,13 +286,62 @@ TEST(DynamicTokenBucketTest, SubUnitRateClampsMaxTokensToAtLeastOne) {
 
   // Consuming the single token drops token_count to 0.0 (pressure 1.0).
   // Over 1s at 0.5 tokens/s, token_count refills to 0.5 (< 1.0), reporting
-  // 1.0 pressure and 0.75 bucket utilization.
+  // 1.0 pressure and 1.0 bucket utilization (matching getResourceUsage()).
   bucket.onLoadAccepted();
   EXPECT_DOUBLE_EQ(1.0, bucket.getResourceUsage().resource_pressure_);
   time_system.advanceTimeWait(std::chrono::seconds(1));
   EXPECT_DOUBLE_EQ(1.0, bucket.getResourceUsage().resource_pressure_);
   EXPECT_DOUBLE_EQ(0.5, bucket.tokenCount());
-  EXPECT_NEAR(0.75, bucket.popBucketUtilization(time_system.monotonicTime()), 1e-4);
+  EXPECT_DOUBLE_EQ(1.0, bucket.popBucketUtilization(time_system.monotonicTime()));
+
+  // Over the next 1s at 0.5 tokens/s, token_count refills from 0.5 -> 1.0, remaining below 1.0
+  // for the entire interval -> utilization is still 1.0 and final pressure drops to 0.0.
+  time_system.advanceTimeWait(std::chrono::seconds(1));
+  EXPECT_DOUBLE_EQ(0.0, bucket.getResourceUsage().resource_pressure_);
+  EXPECT_DOUBLE_EQ(1.0, bucket.tokenCount());
+  EXPECT_DOUBLE_EQ(1.0, bucket.popBucketUtilization(time_system.monotonicTime()));
+
+  // For a 1.0-token bucket that refills 0 -> 1 in 0.5s and then sits full idle for 0.5s,
+  // utilization is 0.50 during the mixed interval and 0.0 once full.
+  DynamicTokenBucket unit_bucket(time_system, absl::Milliseconds(500));
+  unit_bucket.setRefillRate(2.0, time_system.monotonicTime());
+  ASSERT_TRUE(unit_bucket.maxTokens().has_value());
+  EXPECT_DOUBLE_EQ(1.0, *unit_bucket.maxTokens());
+  unit_bucket.onLoadAccepted();
+  EXPECT_DOUBLE_EQ(1.0, unit_bucket.getResourceUsage().resource_pressure_);
+
+  time_system.advanceTimeWait(std::chrono::seconds(1));
+  EXPECT_DOUBLE_EQ(0.0, unit_bucket.getResourceUsage().resource_pressure_);
+  EXPECT_DOUBLE_EQ(1.0, unit_bucket.tokenCount());
+  EXPECT_NEAR(0.50, unit_bucket.popBucketUtilization(time_system.monotonicTime()), 1e-4);
+
+  time_system.advanceTimeWait(std::chrono::milliseconds(500));
+  EXPECT_DOUBLE_EQ(0.0, unit_bucket.popBucketUtilization(time_system.monotonicTime()));
+}
+
+TEST(DynamicTokenBucketTest, MultiTokenRefillAcrossOneTokenBoundaryCalculatesExactUtilization) {
+  Event::SimulatedTimeSystem time_system;
+  DynamicTokenBucket bucket(time_system, absl::Seconds(1));
+  bucket.setRefillRate(4.0, time_system.monotonicTime());
+
+  ASSERT_TRUE(bucket.maxTokens().has_value());
+  EXPECT_DOUBLE_EQ(4.0, *bucket.maxTokens());
+
+  // Drain all 4 tokens.
+  for (int i = 0; i < 4; ++i) {
+    bucket.onLoadAccepted();
+  }
+  EXPECT_DOUBLE_EQ(0.0, bucket.tokenCount());
+  EXPECT_DOUBLE_EQ(1.0, bucket.getResourceUsage().resource_pressure_);
+
+  // Over 0.75s at 4.0 tokens/s:
+  // - [0.00s, 0.25s]: token_count < 1.0 -> 100% utilized (area = 0.25 * 4.0 = 1.0).
+  // - [0.25s, 0.75s]: token_count refills 1.0 -> 3.0 (avg 2.0 tokens remaining = 50% utilized,
+  //   area = 0.50 * 2.0 = 1.0).
+  // Total weighted utilization = (0.25 * 1.0 + 0.50 * 0.50) / 0.75 = 2 / 3.
+  time_system.advanceTimeWait(std::chrono::milliseconds(750));
+  EXPECT_NEAR(2.0 / 3.0, bucket.popBucketUtilization(time_system.monotonicTime()), 1e-4);
+  EXPECT_DOUBLE_EQ(3.0, bucket.tokenCount());
 }
 
 TEST(DynamicTokenBucketTest, MidIntervalRefillRateChangePreservesTimeWeightedUtilization) {
@@ -443,7 +492,7 @@ TEST(DynamicTokenBucketTest, LargeRefillRateAndScalingClampedWithoutOverflowOrNa
   EXPECT_DOUBLE_EQ(1.0, zero_bucket.getResourceUsage().resource_pressure_);
 
   time_system.advanceTimeWait(std::chrono::milliseconds(10));
-  EXPECT_DOUBLE_EQ(0.5, zero_bucket.popBucketUtilization(time_system.monotonicTime()));
+  EXPECT_NEAR(0.5, zero_bucket.popBucketUtilization(time_system.monotonicTime()), 1e-9);
 }
 
 TEST(DynamicTokenBucketTest, DownscalingPreservesExactFullAndSingleTokenBoundaries) {

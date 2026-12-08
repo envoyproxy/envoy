@@ -10,6 +10,18 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
+    name = "extensible_runtime_lib",
+    srcs = ["extensible_runtime.cc"],
+    hdrs = ["extensible_runtime.h"],
+    deps = [
+        ":runtime_features_lib",
+        "//envoy/runtime:extensible_runtime_interface",
+        "//source/common/singleton:threadsafe_singleton",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
     name = "runtime_keys_lib",
     srcs = [
         "runtime_keys.cc",
@@ -108,6 +120,8 @@ envoy_cc_library(
         "//source/common/init:watcher_lib",
         "//source/common/protobuf:message_validator_lib",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/discovery/v3:pkg_cc_proto",
