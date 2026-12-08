@@ -14,6 +14,7 @@ namespace Http {
 namespace ConnectionPool {
 
 using PoolFailureReason = ::Envoy::ConnectionPool::PoolFailureReason;
+using OpenIdleConnectionResult = ::Envoy::ConnectionPool::OpenIdleConnectionResult;
 using Cancellable = ::Envoy::ConnectionPool::Cancellable;
 
 /**
@@ -113,6 +114,23 @@ public:
    */
   virtual Cancellable* newStream(Http::ResponseDecoder& response_decoder, Callbacks& callbacks,
                                  const StreamOptions& options) PURE;
+
+  /**
+   * Opens exactly one new connection, whatever the pool's current or anticipated load, so that
+   * the pool holds it as an idle connection once it connects. Unlike maybePreconnect(), the
+   * connection is created even when existing connections have capacity, and it is created before
+   * this call returns. The per-host and cluster connection circuit breakers apply even when the
+   * pool has no connection, and the pool's new connection load shed point applies. A refusal
+   * increments no stat, so the caller counts it.
+   *
+   * Only a pool that serves HTTP/2 alone opens a connection. Every other pool returns
+   * NotSupported.
+   *
+   * @return OpenIdleConnectionResult Opened if the connection was created, or why it was not.
+   */
+  virtual OpenIdleConnectionResult openIdleConnection() {
+    return OpenIdleConnectionResult::NotSupported;
+  }
 
   /**
    * Returns a user-friendly protocol description for logging.

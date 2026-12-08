@@ -20,6 +20,7 @@ namespace Envoy {
 namespace ConnectionPool {
 
 using testing::AnyNumber;
+using testing::ByMove;
 using testing::HasSubstr;
 using testing::Return;
 
@@ -581,6 +582,149 @@ TEST_F(ConnPoolImplBaseTest, ExplicitPreconnectNotEligible) {
   EXPECT_FALSE(pool_.maybePreconnectImpl(1));
   EXPECT_EQ(0U, cluster_->trafficStats()->upstream_cx_total_.value());
   EXPECT_EQ(1U, cluster_->trafficStats()->upstream_cx_preconnect_skipped_.value());
+}
+
+// With no stream pending or active, each call creates exactly one connection before it returns,
+// where preconnect creates none.
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionCreatesOneConnectionPerCall) {
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_FALSE(pool_.maybePreconnectImpl(0));
+  testing::Mock::VerifyAndClearExpectations(&pool_);
+
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  EXPECT_EQ(OpenIdleConnectionResult::Opened, pool_.openIdleConnectionImpl());
+  testing::Mock::VerifyAndClearExpectations(&pool_);
+  ASSERT_EQ(1U, clients_.size());
+  EXPECT_EQ(ActiveClient::State::Connecting, clients_[0]->state());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 1 /*connecting capacity*/);
+
+  // The first connection's capacity covers any demand, and a second call still opens one.
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  EXPECT_EQ(OpenIdleConnectionResult::Opened, pool_.openIdleConnectionImpl());
+  EXPECT_EQ(2U, clients_.size());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 2 /*connecting capacity*/);
+  EXPECT_EQ(2U, cluster_->trafficStats()->upstream_cx_total_.value());
+  EXPECT_EQ(0U, cluster_->trafficStats()->upstream_cx_overflow_.value());
+
+  pool_.destructAllConnections();
+}
+
+// An empty pool at the cluster connection limit opens nothing and counts no overflow, though a
+// new stream on the same empty pool bypasses the limit.
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedAtClusterLimitWithEmptyPool) {
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  // Another pool of the cluster holds its only connection.
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().inc();
+
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::Overflow, pool_.openIdleConnectionImpl());
+  testing::Mock::VerifyAndClearExpectations(&pool_);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*connecting capacity*/);
+  EXPECT_EQ(0U, cluster_->trafficStats()->upstream_cx_overflow_.value());
+
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  auto cancelable = pool_.newStreamImpl(context_, /*can_send_early_data=*/false);
+  ASSERT_NE(nullptr, cancelable);
+  EXPECT_EQ(1U, cluster_->trafficStats()->upstream_cx_overflow_.value());
+  cancelable->cancel(ConnectionPool::CancelPolicy::CloseExcess);
+  pool_.destructAllConnections();
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().dec();
+}
+
+// Below the cluster limit a call opens a connection, and a pool that then holds the cluster's last
+// connection is refused too.
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionOpensBelowClusterLimit) {
+  cluster_->resetResourceManager(2, 1024, 1024, 1, 1);
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().inc();
+
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  EXPECT_EQ(OpenIdleConnectionResult::Opened, pool_.openIdleConnectionImpl());
+  testing::Mock::VerifyAndClearExpectations(&pool_);
+
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::Overflow, pool_.openIdleConnectionImpl());
+  EXPECT_EQ(1U, clients_.size());
+  EXPECT_EQ(0U, cluster_->trafficStats()->upstream_cx_overflow_.value());
+
+  pool_.destructAllConnections();
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().dec();
+}
+
+// An empty pool whose host is at its per-host connection limit opens nothing and counts no
+// overflow.
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedAtPerHostLimitWithEmptyPool) {
+  cluster_->resetResourceManager(1024, 1024, 1024, 1, 1, /*conn_per_host=*/1);
+  // Another pool of the same host holds the host's only connection.
+  host_->stats().cx_active_.inc();
+
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::Overflow, pool_.openIdleConnectionImpl());
+  testing::Mock::VerifyAndClearExpectations(&pool_);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*connecting capacity*/);
+  EXPECT_EQ(0U, cluster_->trafficStats()->upstream_cx_overflow_.value());
+
+  // Once the other connection closes, the host is below its limit again.
+  host_->stats().cx_active_.dec();
+  EXPECT_CALL(pool_, instantiateActiveClient);
+  EXPECT_EQ(OpenIdleConnectionResult::Opened, pool_.openIdleConnectionImpl());
+  pool_.destructAllConnections();
+}
+
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedWhileDrainingForDeletion) {
+  pool_.drainConnectionsImpl(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
+
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::Draining, pool_.openIdleConnectionImpl());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*connecting capacity*/);
+}
+
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedWhenDeferredDeletionIsPending) {
+  pool_.deleteIsPendingImpl();
+
+  EXPECT_CALL(pool_, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::Draining, pool_.openIdleConnectionImpl());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*connecting capacity*/);
+}
+
+// The pool's new connection load shed point refuses the connection, and a point that does not
+// shed lets it through.
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionRefusedByLoadShedPoint) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  new NiceMock<Event::MockSchedulableCallback>(&dispatcher);
+  NiceMock<Server::MockOverloadManager> overload_manager;
+  Server::MockLoadShedPoint load_shed_point;
+  EXPECT_CALL(overload_manager,
+              getLoadShedPoint(Server::LoadShedPointName::get().ConnectionPoolNewConnection))
+      .WillOnce(Return(&load_shed_point));
+  Upstream::ClusterConnectivityState state;
+  TestConnPoolImplBase pool(host_, Upstream::ResourcePriority::Default, dispatcher, nullptr,
+                            nullptr, state, overload_manager);
+  std::vector<TestActiveClient*> clients;
+  ON_CALL(pool, instantiateActiveClient).WillByDefault([&]() -> ActiveClientPtr {
+    auto ret = std::make_unique<NiceMock<TestActiveClient>>(pool, stream_limit_, concurrent_streams_,
+                                                            /*supports_early_data=*/false);
+    clients.push_back(ret.get());
+    ret->real_host_description_ = descr_;
+    return ret;
+  });
+
+  EXPECT_CALL(load_shed_point, shouldShedLoad()).WillOnce(Return(true));
+  EXPECT_CALL(pool, instantiateActiveClient).Times(0);
+  EXPECT_EQ(OpenIdleConnectionResult::LoadShed, pool.openIdleConnectionImpl());
+  testing::Mock::VerifyAndClearExpectations(&pool);
+
+  EXPECT_CALL(load_shed_point, shouldShedLoad()).WillOnce(Return(false));
+  EXPECT_CALL(pool, instantiateActiveClient);
+  EXPECT_EQ(OpenIdleConnectionResult::Opened, pool.openIdleConnectionImpl());
+  EXPECT_EQ(1U, clients.size());
+  pool.destructAllConnections();
+}
+
+TEST_F(ConnPoolImplBaseTest, OpenIdleConnectionReportsClientCreationFailure) {
+  EXPECT_CALL(pool_, instantiateActiveClient).WillOnce(Return(ByMove(nullptr)));
+  EXPECT_EQ(OpenIdleConnectionResult::ConnectionFailure, pool_.openIdleConnectionImpl());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*connecting capacity*/);
+  EXPECT_TRUE(pool_.isIdleImpl());
 }
 
 TEST_F(ConnPoolImplDispatcherBaseTest, MaxConnectionDurationTimerNull) {

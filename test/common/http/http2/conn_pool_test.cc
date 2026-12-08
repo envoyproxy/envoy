@@ -1784,6 +1784,103 @@ TEST_F(Http2ConnPoolImplTest, MaybePreconnect) {
   closeAllClients();
 }
 
+// openIdleConnection() creates one connection before it returns with no stream pending, and the
+// pool keeps it as a ready connection with no stream, which the next stream uses.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionCreatesIdleConnection) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  // The connection exists when the call returns.
+  testing::Mock::VerifyAndClearExpectations(&dispatcher_);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 8 /*capacity*/);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  expectClientConnect(0);
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 8 /*capacity*/);
+  EXPECT_FALSE(pool_->isIdle());
+  EXPECT_FALSE(pool_->hasActiveConnections());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_total_.value());
+
+  // The next stream takes the idle connection, and no other connection is created.
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  ActiveTestRequest r(*this, 0, true);
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 7 /*capacity*/);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  completeRequest(r);
+  closeAllClients();
+}
+
+// A ready connection with spare capacity meets any demand, so preconnect opens nothing, while
+// openIdleConnection() still opens one more connection.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionOpensBesideReadyConnection) {
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  expectClientConnect(0);
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_FALSE(pool_->maybePreconnect(1));
+  testing::Mock::VerifyAndClearExpectations(&dispatcher_);
+
+  expectClientCreate();
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Opened, pool_->openIdleConnection());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 16 /*capacity*/);
+  EXPECT_EQ(2U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  expectClientConnect(1);
+  closeAllClients();
+}
+
+// An empty pool at the cluster connection limit opens nothing and counts no overflow.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedAtClusterLimitWithEmptyPool) {
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  // Another pool of the cluster holds its only connection.
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().inc();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Overflow, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_total_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_overflow_.value());
+
+  cluster_->resourceManager(Upstream::ResourcePriority::Default).connections().dec();
+}
+
+// An empty pool whose host is at its per-host connection limit opens nothing and counts no
+// overflow.
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedAtPerHostLimitWithEmptyPool) {
+  cluster_->resetResourceManager(1024, 1024, 1024, 1, 1, /*conn_per_host=*/1);
+  // Another pool of the same host holds the host's only connection.
+  host_->stats().cx_active_.inc();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Overflow, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_total_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_overflow_.value());
+
+  host_->stats().cx_active_.dec();
+}
+
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedWhileDrainingForDeletion) {
+  pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete);
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Draining, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+}
+
+TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionRefusedWhenDeferredDeletionIsPending) {
+  pool_->deleteIsPending();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::Draining, pool_->openIdleConnection());
+  EXPECT_TRUE(pool_->isIdle());
+}
+
 TEST_F(Http2ConnPoolImplTest, TestUnusedCapacity) {
   cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(8);
   cluster_->max_requests_per_connection_ = 6;

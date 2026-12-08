@@ -31,6 +31,14 @@ public:
   bool hasActiveConnections() const { return pool_->hasActiveConnections(); };
 
   /**
+   * See documentation of Http::ConnectionPool::Instance. Unlike newStream(), this does not run
+   * the cluster's preconnect for an incoming stream.
+   */
+  Http::ConnectionPool::OpenIdleConnectionResult openIdleConnection() {
+    return pool_->openIdleConnection();
+  }
+
+  /**
    * See documentation of Envoy::ConnectionPool::Instance.
    */
   void addIdleCallback(ConnectionPool::Instance::IdleCb cb) { pool_->addIdleCallback(cb); };
