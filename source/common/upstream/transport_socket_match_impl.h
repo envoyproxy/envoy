@@ -156,9 +156,9 @@ private:
       absl::Status& creation_status);
 
   Stats::Scope& stats_scope_;
-  // Whether the stats are named tls.<name>.match_total with the name as a tag, rather than the
-  // legacy <name>.total_match_count. Must be initialized before default_match_.
-  const bool tls_stat_names_;
+  // Whether the stats are named transport_socket.<name>.match_total with the name as a tag,
+  // rather than the legacy <name>.total_match_count. Must be initialized before default_match_.
+  const bool transport_socket_stat_names_;
   FactoryMatch default_match_;
   std::vector<FactoryMatch> matches_;
 

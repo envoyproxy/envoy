@@ -343,14 +343,14 @@ Transport socket match statistics
 Every cluster has a counter for each of its
 :ref:`transport socket matches <envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`,
 plus one named ``default`` for the cluster's default transport socket. The counters are rooted at
-*cluster.<name>.tls.<match_name>.*, and the match name is extracted as the
-``envoy.tls_match`` tag:
+*cluster.<name>.transport_socket.<match_name>.*, and the match name is extracted as the
+``envoy.transport_socket_match`` tag:
 
 .. csv-table::
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  match_total, Counter, Number of times this transport socket match was selected for a host
+  match_total, Counter, "Number of times this transport socket match was selected. The transport socket is resolved when a host is created and again when its metadata is updated. It is also resolved for each new connection when the matcher reads filter state that the downstream connection shares with the upstream, and for each health check or ORCA reporting connection that carries its own transport socket match metadata"
 
 .. _config_cluster_manager_cluster_stats_tcp:
 

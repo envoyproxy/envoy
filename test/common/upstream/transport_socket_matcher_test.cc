@@ -314,7 +314,7 @@ filter_metadata:
   auto match_tls = matcher_->resolve(&endpoint_metadata, nullptr);
   const auto& foo_tls = dynamic_cast<const FakeTransportSocketFactory&>(match_tls.factory_);
   EXPECT_EQ("tls_id", foo_tls.id());
-  EXPECT_EQ("transport_socket_match.test.tls.tls.match_total",
+  EXPECT_EQ("transport_socket_match.test.transport_socket.tls.match_total",
             match_tls.stats_.match_total_.name());
 
   // Endpoint metadata selects raw.
@@ -815,7 +815,7 @@ transport_socket:
   EXPECT_THAT(matcher_->matchNames(), testing::UnorderedElementsAre("match_a", "match_b"));
 }
 
-TEST_F(TransportSocketMatcherTest, MatchStatsUseTlsNamesAndTag) {
+TEST_F(TransportSocketMatcherTest, MatchStatsUseTransportSocketNamesAndTag) {
   init({R"EOF(
 name: "sidecar_socket"
 match:
@@ -833,23 +833,24 @@ filter_metadata:
   envoy.transport_socket_match: { sidecar: "true" }
 )EOF",
                             metadata);
-  const auto& tag_name = Config::TagNames::get().TLS_MATCH;
+  const auto& tag_name = Config::TagNames::get().TRANSPORT_SOCKET_MATCH;
 
   Stats::Counter& matched = matcher_->resolve(&metadata, nullptr).stats_.match_total_;
-  EXPECT_EQ("transport_socket_match.test.tls.sidecar_socket.match_total", matched.name());
-  EXPECT_EQ("transport_socket_match.test.tls.match_total", matched.tagExtractedName());
+  EXPECT_EQ("transport_socket_match.test.transport_socket.sidecar_socket.match_total",
+            matched.name());
+  EXPECT_EQ("transport_socket_match.test.transport_socket.match_total", matched.tagExtractedName());
   EXPECT_THAT(matched.tags(), testing::ElementsAre(Stats::Tag{tag_name, "sidecar_socket"}));
 
   Stats::Counter& fallback = matcher_->resolve(nullptr, nullptr).stats_.match_total_;
-  EXPECT_EQ("transport_socket_match.test.tls.default.match_total", fallback.name());
-  EXPECT_EQ("transport_socket_match.test.tls.match_total", fallback.tagExtractedName());
+  EXPECT_EQ("transport_socket_match.test.transport_socket.default.match_total", fallback.name());
+  EXPECT_EQ("transport_socket_match.test.transport_socket.match_total",
+            fallback.tagExtractedName());
   EXPECT_THAT(fallback.tags(), testing::ElementsAre(Stats::Tag{tag_name, "default"}));
 }
 
 TEST_F(TransportSocketMatcherTest, MatchStatsUseLegacyNamesWhenGuardDisabled) {
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.restart_features.transport_socket_match_tls_stats", "false"}});
+  scoped_runtime.mergeValues({{"envoy.restart_features.transport_socket_match_stats", "false"}});
   init({R"EOF(
 name: "sidecar_socket"
 match:

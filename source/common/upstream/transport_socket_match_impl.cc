@@ -51,8 +51,8 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
     Server::Configuration::TransportSocketFactoryContext& factory_context,
     Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
     absl::Status& creation_status)
-    : stats_scope_(stats_scope), tls_stat_names_(Runtime::runtimeFeatureEnabled(
-                                     "envoy.restart_features.transport_socket_match_tls_stats")),
+    : stats_scope_(stats_scope), transport_socket_stat_names_(Runtime::runtimeFeatureEnabled(
+                                     "envoy.restart_features.transport_socket_match_stats")),
       default_match_("default", std::move(default_factory), generateStats("default")) {
   setupLegacySocketMatches(socket_matches, factory_context, creation_status);
 }
@@ -64,8 +64,8 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
     Server::Configuration::TransportSocketFactoryContext& factory_context,
     Network::UpstreamTransportSocketFactoryPtr& default_factory, Stats::Scope& stats_scope,
     absl::Status& creation_status)
-    : stats_scope_(stats_scope), tls_stat_names_(Runtime::runtimeFeatureEnabled(
-                                     "envoy.restart_features.transport_socket_match_tls_stats")),
+    : stats_scope_(stats_scope), transport_socket_stat_names_(Runtime::runtimeFeatureEnabled(
+                                     "envoy.restart_features.transport_socket_match_stats")),
       default_match_("default", std::move(default_factory), generateStats("default")) {
   if (transport_socket_matcher.has_value()) {
     setupTransportSocketMatcher(transport_socket_matcher.value(), socket_matches, factory_context,
@@ -76,15 +76,16 @@ TransportSocketMatcherImpl::TransportSocketMatcherImpl(
 }
 
 TransportSocketMatchStats TransportSocketMatcherImpl::generateStats(absl::string_view name) const {
-  if (!tls_stat_names_) {
+  if (!transport_socket_stat_names_) {
     // Legacy name: <name>.total_match_count.
     return {POOL_COUNTER_PREFIX(stats_scope_, absl::StrCat(name, "."))(total_match_count)};
   }
   Stats::LiteScopeHelper helper(
-      stats_scope_, "tls",
-      name.empty() ? Stats::TagStringViewSpan{}
-                   : Stats::TagStringViewSpan{{Config::TagNames::get().TLS_MATCH, name}},
-      absl::StrCat("tls.", name));
+      stats_scope_, "transport_socket",
+      name.empty()
+          ? Stats::TagStringViewSpan{}
+          : Stats::TagStringViewSpan{{Config::TagNames::get().TRANSPORT_SOCKET_MATCH, name}},
+      absl::StrCat("transport_socket.", name));
   return {ALL_TRANSPORT_SOCKET_MATCH_STATS(POOL_COUNTER(helper))};
 }
 

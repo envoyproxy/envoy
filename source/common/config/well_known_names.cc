@@ -160,8 +160,8 @@ TagNameValues::TagNameValues() {
   addRe2(HEALTH_CHECK_NAME, R"(^cluster\.<TAG_VALUE>\.health_check(\.name\.(<TAG_VALUE>))\..+)",
          ".health_check.");
 
-  // cluster.[<cluster_name>.]tls.(<tls_match>.)match_total
-  addTokenized(TLS_MATCH, "cluster.*.tls.$.match_total");
+  // cluster.[<cluster_name>.]transport_socket.(<transport_socket_match>.)match_total
+  addTokenized(TRANSPORT_SOCKET_MATCH, "cluster.*.transport_socket.$.match_total");
 
   // cluster.[<cluster_name>.[<alt_prefix>.]]zone.(<from_zone>.)<to_zone>.*
   addTokenized(UPSTREAM_FROM_ZONE, "cluster.**.zone.$.*.**");
