@@ -14,9 +14,11 @@
 #include "extensions/sets_functions.h"
 #include "extensions/strings.h"
 
+#include "absl/types/span.h"
 #include "cel/expr/syntax.pb.h"
 #include "eval/public/builtin_func_registrar.h"
 #include "eval/public/cel_expr_builder_factory.h"
+#include "eval/public/cel_function.h"
 #include "eval/public/cel_options.h"
 
 namespace Envoy {
@@ -44,6 +46,27 @@ const ActivationLookupTable& getActivationTokens() {
   CONSTRUCT_ON_FIRST_USE(ActivationLookupTable, {ACTIVATION_TOKENS(_PAIR)});
 #undef _PAIR
 }
+
+class ValueListFunction : public google::api::expr::runtime::CelFunction {
+public:
+  ValueListFunction()
+      : CelFunction(google::api::expr::runtime::CelFunctionDescriptor(
+            ValueList, /*receiver_style=*/true, {CelValue::Type::kMap, CelValue::Type::kString})) {}
+
+  absl::Status Evaluate(absl::Span<const CelValue> arguments, CelValue* result,
+                        Protobuf::Arena* arena) const override {
+    if (arguments.size() != 2 || !arguments[0].IsMap() || !arguments[1].IsString()) {
+      return absl::InvalidArgumentError("value_list expects (map, string) arguments");
+    }
+    const auto* headers = dynamic_cast<const HeadersWrapperBase*>(arguments[0].MapOrDie());
+    if (headers == nullptr) {
+      *result = google::api::expr::runtime::CreateNoMatchingOverloadError(arena, ValueList);
+      return absl::OkStatus();
+    }
+    *result = CelValue::CreateList(headers->valueList(*arena, arguments[1].StringOrDie().value()));
+    return absl::OkStatus();
+  }
+};
 
 } // namespace
 
@@ -161,6 +184,11 @@ BuilderConstPtr createBuilder(OptRef<const envoy::config::core::v3::CelExpressio
   if (!register_status.ok()) {
     throw CelException(
         absl::StrCat("failed to register built-in functions: ", register_status.message()));
+  }
+  auto value_list_status = builder->GetRegistry()->Register(std::make_unique<ValueListFunction>());
+  if (!value_list_status.ok()) {
+    throw CelException(
+        absl::StrCat("failed to register value_list function: ", value_list_status.message()));
   }
   auto ext_register_status =
       cel::extensions::RegisterRegexFunctions(builder->GetRegistry(), options);

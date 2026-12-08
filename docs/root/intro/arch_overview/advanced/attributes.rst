@@ -64,6 +64,14 @@ processing, which makes them suitable for RBAC policies.
    request.query, string, The query portion of the URL in the format of "name1=value1&name2=value2".
 
 Header values in ``request.headers`` associative array are comma-concatenated in case of multiple values.
+To retrieve a list of individual header values, use the ``value_list("header-name")`` method on the ``headers`` attribute.
+For example ``request.headers.value_list("x-forwarded-for")`` will return a CEL list with individual values
+of the ``x-forwarded-for`` header, in the order they were observed.
+
+CEL expressions can use comprehension, lists and sets functions by enabling them in the
+:ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>` proto.
+
+See `CEL API reference <https://cel.dev/reference/api-reference>`_` for more information.
 
 Additional attributes are available once the request completes:
 
