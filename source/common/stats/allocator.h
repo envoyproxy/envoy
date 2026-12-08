@@ -1,19 +1,17 @@
 #pragma once
 
-#include <atomic>
 #include <memory>
 #include <vector>
 
-#include "envoy/common/optref.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
 
 #include "source/common/common/thread.h"
 #include "source/common/common/thread_synchronizer.h"
+#include "source/common/stats/deferred_metric_deleter.h"
 #include "source/common/stats/metric_impl.h"
 
-#include "absl/container/chunked_queue.h"
 #include "absl/container/flat_hash_set.h"
 
 namespace Envoy {
@@ -25,8 +23,6 @@ namespace Stats {
 class Allocator {
 public:
   static const char DecrementToZeroSyncPoint[];
-  static const char PostDrainSyncPoint[];
-  static constexpr size_t MaxDeletesPerChunk = 1000;
 
   Allocator(SymbolTable& symbol_table) : symbol_table_(symbol_table) {}
   virtual ~Allocator();
@@ -49,9 +45,7 @@ public:
   // Returns true while main-thread deferred deletion is active (between
   // initializeThreading() and shutdownThreading()). Used to enforce debug
   // assertions that stats are only destroyed on the main thread during that phase.
-  bool deferredDeleteActive() const {
-    return deferred_delete_active_.load(std::memory_order_acquire);
-  }
+  bool deferredDeleteActive() const { return deferred_deleter_.active(); }
 
   /**
    * Finds an existing stat by its full name without creating one. Stats marked for deletion are
@@ -130,6 +124,11 @@ public:
   Thread::ThreadSynchronizer& sync() { return sync_; }
 
   /**
+   * @return the deferred metric deleter's thread synchronizer, exposed for testing.
+   */
+  Thread::ThreadSynchronizer& deferredDeleterSyncForTest() { return deferred_deleter_.sync(); }
+
+  /**
    * @return whether the allocator's mutex is locked, exposed for testing purposes.
    */
   bool isMutexLockedForTest();
@@ -177,27 +176,9 @@ private:
 
   Thread::ThreadSynchronizer sync_;
 
-  bool isDeferredDeleteEnabledLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-    return main_thread_dispatcher_.has_value() && deferredDeleteActive();
-  }
-  // Enqueues `metric` for main-thread deletion. Returns the main-thread
-  // dispatcher if the caller must post a drain callback after releasing
-  // `mutex_`, or std::nullopt if a drain callback is already pending.
-  OptRef<Event::Dispatcher> enqueueDeferredDeleteLockHeld(Metric* metric)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-  void postDrainStatsToDelete(Event::Dispatcher& dispatcher);
-  void drainStatsToDelete();
-
   // Deferred main-thread deletion state. Must be declared before deleted_*_ so
-  // these fields remain alive while deleted_*_ destructors call decRefCount().
-  OptRef<Event::Dispatcher> main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_);
-  std::atomic<bool> deferred_delete_active_{false};
-  bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
-  const std::shared_ptr<std::atomic<bool>> drain_alive_{std::make_shared<std::atomic<bool>>(false)};
-  // FIFO queue of deletion chunks (each capped at MaxDeletesPerChunk) drained
-  // one chunk per main-thread event-loop iteration to avoid starving I/O and timers.
-  absl::chunked_queue<std::vector<Metric*>> stats_to_delete_ ABSL_GUARDED_BY(mutex_);
-  Event::SchedulableCallbackPtr next_drain_cb_;
+  // it remains alive while deleted_*_ destructors call decRefCount().
+  DeferredMetricDeleter deferred_deleter_;
 
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the

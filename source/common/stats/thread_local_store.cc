@@ -34,7 +34,8 @@ ThreadLocalStoreImpl::ThreadLocalStoreImpl(Allocator& alloc)
       histogram_settings_(std::make_unique<HistogramSettingsImpl>()),
       null_counter_(alloc.symbolTable()), null_gauge_(alloc.symbolTable()),
       null_histogram_(alloc.symbolTable()), null_text_readout_(alloc.symbolTable()),
-      well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")) {
+      well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")),
+      histogram_deleter_([this]() { flushHistogramsToCleanup(); }) {
   for (const auto& desc : Config::TagNames::get().descriptorVec()) {
     well_known_tags_->rememberBuiltin(desc.name_);
   }
@@ -60,7 +61,7 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
   ASSERT(histograms_to_cleanup_.empty());
-  ASSERT(histograms_to_delete_.empty());
+  ASSERT(histogram_deleter_.empty());
 }
 
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
@@ -278,11 +279,7 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
   threading_ever_initialized_ = true;
   main_thread_dispatcher_ = main_thread_dispatcher;
   alloc_.initializeThreading(main_thread_dispatcher);
-  {
-    Thread::LockGuard lock(hist_mutex_);
-    hist_drain_posted_ = false;
-    hist_drain_alive_->store(true, std::memory_order_release);
-  }
+  histogram_deleter_.initialize(main_thread_dispatcher);
   tls_cache_ = ThreadLocal::TypedSlot<TlsCache>::makeUnique(tls);
   tls_cache_->set(
       [](Event::Dispatcher&) -> std::shared_ptr<TlsCache> { return std::make_shared<TlsCache>(); });
@@ -292,7 +289,6 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 void ThreadLocalStoreImpl::shutdownThreading() {
   ASSERT(!tls_.has_value() || tls_->isShutdown());
 
-  absl::chunked_queue<std::vector<ParentHistogramImpl*>> histograms_to_delete;
   {
     Thread::LockGuard lock(hist_mutex_);
     // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
@@ -306,9 +302,6 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     histogram_set_.clear();
     sinked_histograms_.clear();
     histograms_to_cleanup_.clear();
-    hist_drain_alive_->store(false, std::memory_order_release);
-    hist_drain_posted_ = false;
-    histograms_to_delete.swap(histograms_to_delete_);
   }
 
   alloc_.shutdownThreading();
@@ -322,12 +315,7 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     central_cache_entries_to_cleanup_.clear();
   }
 
-  next_hist_drain_cb_.reset();
-  for (const std::vector<ParentHistogramImpl*>& batch : histograms_to_delete) {
-    for (ParentHistogramImpl* histogram : batch) {
-      delete histogram;
-    }
-  }
+  histogram_deleter_.shutdown();
 }
 
 void ThreadLocalStoreImpl::mergeHistograms(PostMergeCb merge_complete_cb) {
@@ -1188,7 +1176,6 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
   // same name'd stat after we decrement it, and we'll wind up with a
   // dtor/update race. To avoid this we must hold the lock until the stat is
   // removed from the map.
-  OptRef<Event::Dispatcher> post_dispatcher;
   {
     Thread::LockGuard lock(hist_mutex_);
     ASSERT(ref_count >= 1);
@@ -1201,79 +1188,28 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
     const size_t count = histogram_set_.erase(hist.statName());
     ASSERT(shutting_down_ || count == 1);
     sinked_histograms_.erase(&hist);
-    if (!main_thread_dispatcher_.has_value()) {
+    if (!histogram_deleter_.active()) {
       return true;
     }
     histograms_to_cleanup_.push_back(hist.id());
-    if (histograms_to_delete_.empty() ||
-        histograms_to_delete_.back().size() >= Allocator::MaxDeletesPerChunk) {
-      histograms_to_delete_.emplace_back();
-    }
-    histograms_to_delete_.back().push_back(&hist);
-    if (!hist_drain_posted_) {
-      hist_drain_posted_ = true;
-      post_dispatcher = main_thread_dispatcher_;
-    }
   }
-  if (post_dispatcher.has_value()) {
-    postDrainHistogramsToDelete(post_dispatcher.ref());
-  }
-  return false;
+  return !histogram_deleter_.enqueue(&hist);
 }
 
-void ThreadLocalStoreImpl::postDrainHistogramsToDelete(Event::Dispatcher& dispatcher) {
-  dispatcher.post([this, alive = hist_drain_alive_]() {
-    if (alive->load(std::memory_order_acquire)) {
-      drainHistogramsToDelete();
-    }
-  });
-}
-
-void ThreadLocalStoreImpl::drainHistogramsToDelete() {
+void ThreadLocalStoreImpl::flushHistogramsToCleanup() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   auto histogram_ids = std::make_shared<std::vector<uint64_t>>();
-  std::vector<ParentHistogramImpl*> batch;
   {
     Thread::LockGuard lock(hist_mutex_);
     if (shutting_down_) {
       return;
     }
     histogram_ids->swap(histograms_to_cleanup_);
-    if (!histograms_to_delete_.empty()) {
-      batch = std::move(histograms_to_delete_.front());
-      histograms_to_delete_.pop_front();
-    }
   }
   if (!histogram_ids->empty() && tls_cache_ != nullptr) {
     tls_cache_->runOnAllThreads([histogram_ids](OptRef<TlsCache> tls_cache) {
       tls_cache->eraseHistograms(*histogram_ids);
     });
-  }
-  for (ParentHistogramImpl* histogram : batch) {
-    delete histogram;
-  }
-  OptRef<Event::Dispatcher> next_iteration_dispatcher;
-  {
-    Thread::LockGuard lock(hist_mutex_);
-    if (shutting_down_) {
-      return;
-    }
-    if (!histograms_to_delete_.empty()) {
-      // Keep hist_drain_posted_ == true so workers do not post same-iteration
-      // callbacks while yielding to the next event-loop iteration.
-      next_iteration_dispatcher = main_thread_dispatcher_;
-    } else {
-      hist_drain_posted_ = false;
-    }
-  }
-  if (next_iteration_dispatcher.has_value()) {
-    if (next_hist_drain_cb_ == nullptr) {
-      next_hist_drain_cb_ = next_iteration_dispatcher->createSchedulableCallback(
-          [this]() { drainHistogramsToDelete(); });
-    }
-    // Schedule for the next event-loop iteration so main-thread I/O and timers
-    // can run between deletion chunks.
-    next_hist_drain_cb_->scheduleCallbackNextIteration();
   }
 }
 

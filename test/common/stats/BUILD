@@ -289,6 +289,21 @@ envoy_cc_test(
     ],
 )
 
+envoy_cc_test(
+    name = "deferred_metric_deleter_test",
+    srcs = ["deferred_metric_deleter_test.cc"],
+    deps = [
+        "//source/common/common:assert_lib",
+        "//source/common/stats:deferred_metric_deleter_lib",
+        "//source/common/stats:symbol_table_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/test_common:thread_factory_for_test_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+    ],
+)
+
 envoy_cc_benchmark_binary(
     name = "deferred_creation_stats_benchmark",
     srcs = ["deferred_creation_stats_speed_test.cc"],

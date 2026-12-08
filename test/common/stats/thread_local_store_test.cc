@@ -3718,7 +3718,7 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   });
   store_->initializeThreading(main_thread_dispatcher_, tls_);
 
-  constexpr size_t TotalHistograms = Allocator::MaxDeletesPerChunk * 2 + 250;
+  constexpr size_t TotalHistograms = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 250;
   {
     ScopeSharedPtr temp_scope = store_->createScope("temp.");
     for (size_t i = 0; i < TotalHistograms; ++i) {

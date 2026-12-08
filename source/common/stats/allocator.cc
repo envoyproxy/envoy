@@ -23,13 +23,12 @@ namespace Envoy {
 namespace Stats {
 
 const char Allocator::DecrementToZeroSyncPoint[] = "decrement-zero";
-const char Allocator::PostDrainSyncPoint[] = "post-drain";
 
 Allocator::~Allocator() {
   shutdownThreading();
   ASSERT(counters_.empty());
   ASSERT(gauges_.empty());
-  ASSERT(stats_to_delete_.empty());
+  ASSERT(deferred_deleter_.empty());
 
 #ifndef NDEBUG
   // Move deleted stats into the sets for the ASSERTs in removeFromSetLockHeld to function.
@@ -111,45 +110,19 @@ public:
     }
     // Another thread may call incRefCount at this point. The lock path still does the right thing
     // because the stat is not freed if ref_count_ is not 0.
-    // Cache alloc_ on the stack before enqueueing: once alloc.mutex_ is
-    // released, the main thread (via drainStatsToDelete() or shutdownThreading(),
-    // which runs before workers stop in InstanceBase::terminate()) can delete
-    // `this` before postDrainStatsToDelete() runs. Without grabbing the stack reference
-    // to alloc, AllocatorTest.DeferredDeleteShutdownInterleaving fails under asan.
+    // Cache alloc_ on the stack before enqueueing: once deferred_deleter_.enqueue()
+    // queues `metric`, the main thread can delete `this` before enqueue() returns.
     Allocator& alloc = alloc_;
-    OptRef<Event::Dispatcher> post_dispatcher;
+    Metric* metric = nullptr;
     {
       Thread::LockGuard lock(alloc_.mutex_);
       if (--ref_count_ != 0) {
         return false;
       }
       alloc_.sync().syncPoint(Allocator::DecrementToZeroSyncPoint);
-      Metric* metric = removeFromSetLockHeld();
-      // Once the ref-count reaches zero and the stat is removed from the active
-      // set, there are three cases to handle:
-      // 1. Deferred deletion is disabled (before initializeThreading() or after
-      //    shutdownThreading()): return true so RefcountPtr deletes the stat
-      //    synchronously after releasing alloc.mutex_.
-      // 2. Deferred deletion is enabled and a main-thread drain is already
-      //    posted: enqueue the stat and return false without posting again.
-      // 3. Deferred deletion is enabled and no drain is posted: enqueue the
-      //    stat, capture the main-thread dispatcher, post the drain callback
-      //    after releasing alloc.mutex_, and return false.
-      if (!alloc_.isDeferredDeleteEnabledLockHeld()) {
-        return true;
-      }
-      post_dispatcher = alloc_.enqueueDeferredDeleteLockHeld(metric);
+      metric = removeFromSetLockHeld();
     }
-
-    // During a shutdown, it's possible 'this' has already been deleted so
-    // we use a local reference to alloc rather than alloc_ after releasing
-    // the lock.
-
-    if (post_dispatcher.has_value()) {
-      alloc.sync().syncPoint(Allocator::PostDrainSyncPoint);
-      alloc.postDrainStatsToDelete(post_dispatcher.ref());
-    }
-    return false;
+    return !alloc.deferred_deleter_.enqueue(metric);
   }
   uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
 
@@ -592,92 +565,10 @@ void Allocator::markTextReadoutForDeletion(const TextReadoutSharedPtr& text_read
 }
 
 void Allocator::initializeThreading(Event::Dispatcher& main_thread_dispatcher) {
-  Thread::LockGuard lock(mutex_);
-  main_thread_dispatcher_ = main_thread_dispatcher;
-  deferred_delete_active_.store(true, std::memory_order_release);
-  drain_posted_ = false;
-  drain_alive_->store(true, std::memory_order_release);
+  deferred_deleter_.initialize(main_thread_dispatcher);
 }
 
-void Allocator::shutdownThreading() {
-  absl::chunked_queue<std::vector<Metric*>> stats_to_delete;
-  {
-    Thread::LockGuard lock(mutex_);
-    deferred_delete_active_.store(false, std::memory_order_release);
-    main_thread_dispatcher_.reset();
-    drain_posted_ = false;
-    drain_alive_->store(false, std::memory_order_release);
-    stats_to_delete.swap(stats_to_delete_);
-  }
-  next_drain_cb_.reset();
-  for (const std::vector<Metric*>& batch : stats_to_delete) {
-    for (Metric* metric : batch) {
-      delete metric;
-    }
-  }
-}
-
-OptRef<Event::Dispatcher> Allocator::enqueueDeferredDeleteLockHeld(Metric* metric) {
-  ASSERT(isDeferredDeleteEnabledLockHeld());
-  if (stats_to_delete_.empty() || stats_to_delete_.back().size() >= MaxDeletesPerChunk) {
-    stats_to_delete_.emplace_back();
-  }
-  stats_to_delete_.back().push_back(metric);
-  if (!drain_posted_) {
-    drain_posted_ = true;
-    return main_thread_dispatcher_;
-  }
-  return std::nullopt;
-}
-
-void Allocator::postDrainStatsToDelete(Event::Dispatcher& dispatcher) {
-  dispatcher.post([this, alive = drain_alive_]() {
-    if (alive->load(std::memory_order_acquire)) {
-      drainStatsToDelete();
-    }
-  });
-}
-
-void Allocator::drainStatsToDelete() {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-  std::vector<Metric*> batch;
-  {
-    Thread::LockGuard lock(mutex_);
-    if (!deferredDeleteActive()) {
-      return;
-    }
-    if (!stats_to_delete_.empty()) {
-      batch = std::move(stats_to_delete_.front());
-      stats_to_delete_.pop_front();
-    }
-  }
-  for (Metric* metric : batch) {
-    delete metric;
-  }
-  OptRef<Event::Dispatcher> next_iteration_dispatcher;
-  {
-    Thread::LockGuard lock(mutex_);
-    if (!deferredDeleteActive()) {
-      return;
-    }
-    if (!stats_to_delete_.empty()) {
-      // Keep drain_posted_ == true so workers do not post same-iteration
-      // callbacks while yielding to the next event-loop iteration.
-      next_iteration_dispatcher = main_thread_dispatcher_;
-    } else {
-      drain_posted_ = false;
-    }
-  }
-  if (next_iteration_dispatcher.has_value()) {
-    if (next_drain_cb_ == nullptr) {
-      next_drain_cb_ =
-          next_iteration_dispatcher->createSchedulableCallback([this]() { drainStatsToDelete(); });
-    }
-    // Schedule for the next event-loop iteration so main-thread I/O and timers
-    // can run between deletion chunks.
-    next_drain_cb_->scheduleCallbackNextIteration();
-  }
-}
+void Allocator::shutdownThreading() { deferred_deleter_.shutdown(); }
 
 } // namespace Stats
 } // namespace Envoy

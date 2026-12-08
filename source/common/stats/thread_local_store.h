@@ -14,6 +14,7 @@
 #include "source/common/common/hash.h"
 #include "source/common/common/thread_synchronizer.h"
 #include "source/common/stats/allocator.h"
+#include "source/common/stats/deferred_metric_deleter.h"
 #include "source/common/stats/histogram_impl.h"
 #include "source/common/stats/null_counter.h"
 #include "source/common/stats/null_gauge.h"
@@ -22,7 +23,6 @@
 #include "source/common/stats/tag_utility.h"
 #include "source/common/stats/utility.h"
 
-#include "absl/container/chunked_queue.h"
 #include "absl/container/flat_hash_map.h"
 #include "circllhist.h"
 
@@ -241,8 +241,7 @@ public:
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
   bool deferredDeleteActive() const {
-    return threading_ever_initialized_.load(std::memory_order_acquire) &&
-           !shutting_down_.load(std::memory_order_acquire);
+    return histogram_deleter_.active() && !shutting_down_.load(std::memory_order_acquire);
   }
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
@@ -600,8 +599,7 @@ private:
 
   std::string getTagsForName(const std::string& name, TagVector& tags) const;
   void clearScopesFromCaches();
-  void postDrainHistogramsToDelete(Event::Dispatcher& dispatcher);
-  void drainHistogramsToDelete();
+  void flushHistogramsToCleanup();
   void releaseScopeCrossThread(ScopeImpl* scope);
   void mergeInternal(PostMergeCb merge_cb);
   bool slowRejects(StatsMatcher::FastResult fast_reject_result, StatName name) const;
@@ -664,15 +662,7 @@ private:
   // Declared before deleted_histograms_ so these fields remain alive while
   // deleted_histograms_ destructors call decHistogramRefCount().
   std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
-
-  bool hist_drain_posted_ ABSL_GUARDED_BY(hist_mutex_){false};
-  const std::shared_ptr<std::atomic<bool>> hist_drain_alive_{
-      std::make_shared<std::atomic<bool>>(false)};
-  // FIFO queue of histogram deletion chunks (each capped at Allocator::MaxDeletesPerChunk),
-  // drained one chunk per main-thread event-loop iteration.
-  absl::chunked_queue<std::vector<ParentHistogramImpl*>>
-      histograms_to_delete_ ABSL_GUARDED_BY(hist_mutex_);
-  Event::SchedulableCallbackPtr next_hist_drain_cb_;
+  DeferredMetricDeleter histogram_deleter_;
 
   // Retain storage for deleted stats; these are no longer in maps because the
   // matcher-pattern was established after they were created. Since the stats

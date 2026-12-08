@@ -16,9 +16,9 @@ envoy_cc_library(
         "allocator_impl.h",
     ],
     deps = [
+        ":deferred_metric_deleter_lib",
         ":metric_impl_lib",
         ":stat_merger_lib",
-        "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
         "//envoy/stats:sink_interface",
         "//source/common/common:assert_lib",
@@ -27,7 +27,6 @@ envoy_cc_library(
         "//source/common/common:thread_lib",
         "//source/common/common:thread_synchronizer_lib",
         "//source/common/common:utility_lib",
-        "@abseil-cpp//absl/container:chunked_queue",
     ],
 )
 
@@ -66,6 +65,22 @@ envoy_cc_library(
         "//source/common/common:thread_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
+    ],
+)
+
+envoy_cc_library(
+    name = "deferred_metric_deleter_lib",
+    srcs = ["deferred_metric_deleter.cc"],
+    hdrs = ["deferred_metric_deleter.h"],
+    deps = [
+        "//envoy/common:optref_lib",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/stats:stats_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:thread_annotations",
+        "//source/common/common:thread_lib",
+        "//source/common/common:thread_synchronizer_lib",
+        "@abseil-cpp//absl/container:chunked_queue",
     ],
 )
 
@@ -269,6 +284,7 @@ envoy_cc_library(
     hdrs = ["thread_local_store.h"],
     deps = [
         ":allocator_lib",
+        ":deferred_metric_deleter_lib",
         ":histogram_lib",
         ":null_counter_lib",
         ":null_gauge_lib",
@@ -279,7 +295,6 @@ envoy_cc_library(
         ":tag_utility_lib",
         "//envoy/stats:stats_matcher_interface",
         "//envoy/thread_local:thread_local_interface",
-        "@abseil-cpp//absl/container:chunked_queue",
     ],
 )
 
