@@ -292,8 +292,12 @@ envoy_cc_test(
     name = "raw_buffer_socket_test",
     srcs = ["raw_buffer_socket_test.cc"],
     deps = [
+        "//source/common/buffer:buffer_lib",
+        "//source/common/network:io_socket_error_lib",
         "//source/common/network:raw_buffer_socket_lib",
         "//source/common/network:transport_socket_options_lib",
+        "//test/mocks/network:io_handle_mocks",
+        "//test/mocks/network:network_mocks",
         "//test/test_common:network_utility_lib",
     ],
 )
@@ -557,6 +561,7 @@ envoy_cc_test(
         "//source/common/common:utility_lib",
         "//source/common/network:address_lib",
         "//test/mocks/api:api_mocks",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:threadsafe_singleton_injector_lib",
         "//test/test_common:utility_lib",
     ],

@@ -7,6 +7,7 @@
 #include "test/mocks/api/mocks.h"
 #include "test/test_common/environment.h"
 #include "test/test_common/network_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 #include "test/test_common/utility.h"
 
@@ -66,6 +67,23 @@ TEST(IoSocketHandleImpl, TestIoSocketError) {
   Api::IoErrorPtr error10 = IoSocketError::create(123);
   EXPECT_EQ(IoSocketError::IoErrorCode::UnknownError, error10->getErrorCode());
   EXPECT_EQ(errorDetails(123), error10->getErrorDetails());
+}
+
+// A socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), sent the peer a
+// RST and reports ECONNABORTED, so the error is a reset like ECONNRESET.
+TEST(IoSocketHandleImpl, ConnectionAbortedIsConnectionReset) {
+  Api::IoErrorPtr error = IoSocketError::create(SOCKET_ERROR_CONNABORTED);
+  EXPECT_EQ(IoSocketError::IoErrorCode::ConnectionReset, error->getErrorCode());
+  EXPECT_EQ(SOCKET_ERROR_CONNABORTED, error->getSystemErrorCode());
+  EXPECT_EQ(errorDetails(SOCKET_ERROR_CONNABORTED), error->getErrorDetails());
+}
+
+TEST(IoSocketHandleImpl, ConnectionAbortedIsUnknownErrorWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
+  EXPECT_EQ(IoSocketError::IoErrorCode::UnknownError,
+            IoSocketError::create(SOCKET_ERROR_CONNABORTED)->getErrorCode());
 }
 
 TEST(IoSocketHandleImpl, CloseWithSendRstTrueSetsLingerZeroAndCloses) {

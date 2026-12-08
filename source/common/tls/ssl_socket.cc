@@ -255,11 +255,15 @@ void SslSocket::drainErrorQueue() {
         saw_cert_verify_failed = true;
       }
     } else if (ERR_GET_LIB(err) == ERR_LIB_SYS) {
-      if (ERR_GET_REASON(err) == ECONNRESET) {
+      if (ERR_GET_REASON(err) == ECONNRESET ||
+          (ERR_GET_REASON(err) == ECONNABORTED &&
+           Runtime::runtimeFeatureEnabled(
+               "envoy.reloadable_features.report_connection_aborted_as_reset"))) {
         // Only a candidate: any other queued error (TLS protocol failure or
         // unrelated syscall error) is by definition the root cause, and the
-        // trailing peer-originated RST is just the symptom. The final decision
-        // is made after the loop has visited every queued error.
+        // trailing RST, from the peer or from a socket the kernel aborted, is just
+        // the symptom. The final decision is made after the loop has visited every
+        // queued error.
         saw_econnreset = true;
         is_econnreset = true;
       }

@@ -4,6 +4,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/common/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Network {
@@ -56,6 +57,17 @@ Api::IoError::IoErrorCode IoSocketError::errorCodeFromErrno(int sys_errno) {
     return IoErrorCode::BadFd;
   case SOCKET_ERROR_CONNRESET:
     return IoErrorCode::ConnectionReset;
+  case SOCKET_ERROR_CONNABORTED:
+    // The host aborted the connection. On Linux a socket that SOCK_DESTROY, ss -K or
+    // bpf_sock_destroy() aborted sent the peer a RST, so the connection ends as a reset.
+    if (Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.report_connection_aborted_as_reset")) {
+      // The connection reads as a reset from here on, so name the local abort.
+      ENVOY_LOG_MISC(debug, "connection aborted by the host, reported as a reset: {}",
+                     errorDetails(sys_errno));
+      return IoErrorCode::ConnectionReset;
+    }
+    break;
   case SOCKET_ERROR_NETUNREACH:
     return IoErrorCode::NetworkUnreachable;
   case SOCKET_ERROR_INVAL:
@@ -63,9 +75,10 @@ Api::IoError::IoErrorCode IoSocketError::errorCodeFromErrno(int sys_errno) {
   case SOCKET_ERROR_NOBUFS:
     return IoErrorCode::NoBufferSpace;
   default:
-    ENVOY_LOG_MISC(debug, "Unknown error code {} details {}", sys_errno, errorDetails(sys_errno));
-    return IoErrorCode::UnknownError;
+    break;
   }
+  ENVOY_LOG_MISC(debug, "Unknown error code {} details {}", sys_errno, errorDetails(sys_errno));
+  return IoErrorCode::UnknownError;
 }
 
 } // namespace Network

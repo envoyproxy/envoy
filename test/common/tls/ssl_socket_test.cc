@@ -10818,6 +10818,72 @@ TEST_P(SslSocketTest, DrainErrorQueuePrefersOtherTlsErrorOverEconnreset) {
               ContainsRegex("TLS_error:.*NO_SHARED_CIPHER"));
 }
 
+// A TLS socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), fails its
+// read with ECONNABORTED after sending the peer a RST, so it reports a reset like ECONNRESET.
+class SslSocketConnectionAbortedTest : public SslSocketTest {
+protected:
+  // Queues the system error, after a TLS protocol error when one is given, and returns the IO
+  // error the socket detects.
+  std::optional<Api::IoError::IoErrorCode> detectedIoErrorFor(int sys_errno, int ssl_reason = 0) {
+    const std::string client_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"
+)EOF";
+
+    testing::NiceMock<Server::Configuration::MockTransportSocketFactoryContext>
+        client_factory_context;
+    ON_CALL(client_factory_context.server_context_, api()).WillByDefault(ReturnRef(*api_));
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(client_ctx_yaml), client_tls_context);
+    auto client_cfg = *ClientContextConfigImpl::create(client_tls_context, client_factory_context);
+    NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
+    ContextManagerImpl manager(server_factory_context);
+    Stats::TestUtil::TestStore client_stats_store;
+    auto client_ssl_socket_factory = *ClientSslSocketFactory::create(
+        std::move(client_cfg), manager, *client_stats_store.rootScope());
+    auto transport_socket = client_ssl_socket_factory->createTransportSocket(nullptr, nullptr);
+    auto* ssl_socket = dynamic_cast<SslSocket*>(transport_socket.get());
+    EXPECT_NE(ssl_socket, nullptr);
+    if (ssl_socket == nullptr) {
+      return std::nullopt;
+    }
+
+    ERR_clear_error();
+    if (ssl_reason != 0) {
+      ERR_put_error(ERR_LIB_SSL, 0, ssl_reason, __FILE__, __LINE__);
+    }
+    ERR_put_error(ERR_LIB_SYS, 0, sys_errno, __FILE__, __LINE__);
+    SslSocketPeer::drainErrorQueue(*ssl_socket);
+    return SslSocketPeer::detectedIoError(*ssl_socket);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, SslSocketConnectionAbortedTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(SslSocketConnectionAbortedTest, ReportsConnectionReset) {
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNABORTED));
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
+}
+
+// A TLS protocol error queued before the abort stays the root cause, as it does for ECONNRESET.
+TEST_P(SslSocketConnectionAbortedTest, OtherTlsErrorWins) {
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, SSL_R_NO_SHARED_CIPHER).has_value());
+}
+
+TEST_P(SslSocketConnectionAbortedTest, NotReportedWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED).has_value());
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
+}
+
 } // namespace Tls
 } // namespace TransportSockets
 } // namespace Extensions
