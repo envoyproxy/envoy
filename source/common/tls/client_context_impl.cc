@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -255,52 +256,82 @@ ClientContextImpl::sessionCacheKey(const Network::TransportSocketOptionsConstSha
 void ClientContextImpl::setSessionForKey(SSL* ssl, const SessionCacheKey& key) {
   absl::WriterMutexLock lock(session_keys_mu_);
   auto sni_it = session_keys_by_sni_.find(key.sni);
-  if (sni_it == session_keys_by_sni_.end() || sni_it->second.sessions.empty()) {
+  if (sni_it == session_keys_by_sni_.end()) {
     return;
   }
-
-  auto session_it = sni_it->second.sessions.front();
-  if (scopeUpstreamTlsSessionCacheByEndpoint() && !key.endpoint.empty()) {
-    auto endpoint_it = sni_it->second.sessions_by_endpoint.find(key.endpoint);
-    if (endpoint_it != sni_it->second.sessions_by_endpoint.end() &&
-        !endpoint_it->second.sessions.empty()) {
-      session_it = endpoint_it->second.sessions.front();
-    }
-  }
+  SniSessionBucket& sni_bucket = sni_it->second;
+  ASSERT(!sni_bucket.sessions.empty());
 
   // Use the newest exact endpoint session when one exists. Otherwise, the
   // newest session for the same SNI preserves reuse for servers that share
   // ticket keys. TLS identity never falls back across SNI values.
-  SSL_SESSION* session = session_it->session.get();
+  SessionCacheList::iterator entry = sni_bucket.sessions.front();
+  if (scopeUpstreamTlsSessionCacheByEndpoint() && !key.endpoint.empty()) {
+    auto endpoint_it = sni_bucket.sessions_by_endpoint.find(key.endpoint);
+    if (endpoint_it != sni_bucket.sessions_by_endpoint.end()) {
+      ASSERT(!endpoint_it->second.empty());
+      entry = endpoint_it->second.front();
+    }
+  }
+
+  SSL_SESSION* session = entry->session.get();
   SSL_set_session(ssl, session);
 
-  auto& sni_sessions = sni_it->second.sessions;
-  auto sni_session = std::find(sni_sessions.begin(), sni_sessions.end(), session_it);
-  ASSERT(sni_session != sni_sessions.end());
-
-  auto endpoint_it = sni_it->second.sessions_by_endpoint.find(session_it->endpoint);
-  ASSERT(endpoint_it != sni_it->second.sessions_by_endpoint.end());
-  auto& endpoint_sessions = endpoint_it->second.sessions;
-  auto endpoint_session = std::find(endpoint_sessions.begin(), endpoint_sessions.end(), session_it);
-  ASSERT(endpoint_session != endpoint_sessions.end());
-
+  // In TLS 1.3, BoringSSL represents resumption tickets as SSL_SESSION objects,
+  // and those tickets can be single-use. SSL_set_session() holds its own
+  // reference, so dropping the cache entry here is safe.
   if (SSL_SESSION_should_be_single_use(session)) {
-    sni_sessions.erase(sni_session);
-    endpoint_sessions.erase(endpoint_session);
-    if (endpoint_sessions.empty()) {
-      sni_it->second.sessions_by_endpoint.erase(endpoint_it);
-    }
-    session_keys_lru_.erase(session_it);
-    if (sni_sessions.empty()) {
-      session_keys_by_sni_.erase(sni_it);
-    }
+    eraseSession(entry);
   } else {
-    sni_sessions.erase(sni_session);
-    sni_sessions.push_front(session_it);
-    endpoint_sessions.erase(endpoint_session);
-    endpoint_sessions.push_front(session_it);
-    session_keys_lru_.splice(session_keys_lru_.begin(), session_keys_lru_, session_it);
+    promoteSession(entry);
   }
+}
+
+void ClientContextImpl::insertSession(const SessionCacheKey& key,
+                                      bssl::UniquePtr<SSL_SESSION> session) {
+  session_keys_lru_.push_front({key, std::move(session), {}, {}});
+  const SessionCacheList::iterator entry = session_keys_lru_.begin();
+
+  SniSessionBucket& sni_bucket = session_keys_by_sni_[key.sni];
+  sni_bucket.sessions.push_front(entry);
+  entry->sni_position = sni_bucket.sessions.begin();
+
+  SessionIndexList& endpoint_sessions = sni_bucket.sessions_by_endpoint[key.endpoint];
+  endpoint_sessions.push_front(entry);
+  entry->endpoint_position = endpoint_sessions.begin();
+}
+
+void ClientContextImpl::promoteSession(SessionCacheList::iterator entry) {
+  auto sni_it = session_keys_by_sni_.find(entry->key.sni);
+  ASSERT(sni_it != session_keys_by_sni_.end());
+  SniSessionBucket& sni_bucket = sni_it->second;
+  auto endpoint_it = sni_bucket.sessions_by_endpoint.find(entry->key.endpoint);
+  ASSERT(endpoint_it != sni_bucket.sessions_by_endpoint.end());
+  SessionIndexList& endpoint_sessions = endpoint_it->second;
+
+  session_keys_lru_.splice(session_keys_lru_.begin(), session_keys_lru_, entry);
+  sni_bucket.sessions.splice(sni_bucket.sessions.begin(), sni_bucket.sessions, entry->sni_position);
+  endpoint_sessions.splice(endpoint_sessions.begin(), endpoint_sessions, entry->endpoint_position);
+}
+
+void ClientContextImpl::eraseSession(SessionCacheList::iterator entry) {
+  auto sni_it = session_keys_by_sni_.find(entry->key.sni);
+  ASSERT(sni_it != session_keys_by_sni_.end());
+  SniSessionBucket& sni_bucket = sni_it->second;
+  auto endpoint_it = sni_bucket.sessions_by_endpoint.find(entry->key.endpoint);
+  ASSERT(endpoint_it != sni_bucket.sessions_by_endpoint.end());
+
+  // Buckets never stay empty, so a bucket's presence in an index means it has
+  // a session to offer.
+  endpoint_it->second.erase(entry->endpoint_position);
+  if (endpoint_it->second.empty()) {
+    sni_bucket.sessions_by_endpoint.erase(endpoint_it);
+  }
+  sni_bucket.sessions.erase(entry->sni_position);
+  if (sni_bucket.sessions.empty()) {
+    session_keys_by_sni_.erase(sni_it);
+  }
+  session_keys_lru_.erase(entry);
 }
 
 void ClientContextImpl::setSessionFromContextCache(SSL* ssl) {
@@ -345,41 +376,13 @@ int ClientContextImpl::newSessionKey(SSL* ssl, SSL_SESSION* session) {
   }
 
   absl::WriterMutexLock lock(session_keys_mu_);
-  session_keys_lru_.push_front({key->sni, key->endpoint, bssl::UniquePtr<SSL_SESSION>(session)});
-  auto sni_it = session_keys_by_sni_.try_emplace(key->sni).first;
-  sni_it->second.sessions.push_front(session_keys_lru_.begin());
-  auto endpoint_it = sni_it->second.sessions_by_endpoint.try_emplace(key->endpoint).first;
-  endpoint_it->second.sessions.push_front(session_keys_lru_.begin());
+  insertSession(*key, bssl::UniquePtr<SSL_SESSION>(session));
 
   // max_session_keys_ retains its existing meaning as the maximum number of
   // cached sessions for this client context. Evict the globally least recently
-  // used session, regardless of which SNI produced it.
+  // used session, regardless of which SNI or endpoint produced it.
   while (session_keys_lru_.size() > max_session_keys_) {
-    auto evict = session_keys_lru_.end();
-    --evict;
-
-    auto evict_sni = session_keys_by_sni_.find(evict->sni);
-    ASSERT(evict_sni != session_keys_by_sni_.end());
-    auto& sni_sessions = evict_sni->second.sessions;
-    auto evict_sni_session = std::find(sni_sessions.begin(), sni_sessions.end(), evict);
-    ASSERT(evict_sni_session != sni_sessions.end());
-    sni_sessions.erase(evict_sni_session);
-
-    auto evict_endpoint = evict_sni->second.sessions_by_endpoint.find(evict->endpoint);
-    ASSERT(evict_endpoint != evict_sni->second.sessions_by_endpoint.end());
-    auto& endpoint_sessions = evict_endpoint->second.sessions;
-    auto evict_endpoint_session =
-        std::find(endpoint_sessions.begin(), endpoint_sessions.end(), evict);
-    ASSERT(evict_endpoint_session != endpoint_sessions.end());
-    endpoint_sessions.erase(evict_endpoint_session);
-    if (endpoint_sessions.empty()) {
-      evict_sni->second.sessions_by_endpoint.erase(evict_endpoint);
-    }
-
-    if (sni_sessions.empty()) {
-      session_keys_by_sni_.erase(evict_sni);
-    }
-    session_keys_lru_.erase(evict);
+    eraseSession(std::prev(session_keys_lru_.end()));
   }
 
   return 1; // Tell BoringSSL that we took ownership of the session.

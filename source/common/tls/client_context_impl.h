@@ -79,23 +79,25 @@ private:
     std::string endpoint;
   };
 
-  struct SessionCacheEntry {
-    std::string sni;
-    std::string endpoint;
-    bssl::UniquePtr<SSL_SESSION> session;
-  };
-
+  struct SessionCacheEntry;
   using SessionCacheList = std::list<SessionCacheEntry>;
+  // Iterators into session_keys_lru_, most recently used first. std::list keeps element
+  // iterators valid across splice and container moves, so the positions stored in each entry
+  // survive reordering and hash map rehashing.
+  using SessionIndexList = std::list<SessionCacheList::iterator>;
 
-  struct EndpointSessionBucket {
-    // Iterators into session_keys_lru_, newest first for this endpoint.
-    std::deque<SessionCacheList::iterator> sessions;
+  struct SessionCacheEntry {
+    SessionCacheKey key;
+    bssl::UniquePtr<SSL_SESSION> session;
+    // This entry's own nodes in its SNI and endpoint index lists. They let every lookup, use,
+    // and eviction unlink or reorder the entry in O(1) instead of searching the index lists.
+    SessionIndexList::iterator sni_position;
+    SessionIndexList::iterator endpoint_position;
   };
 
   struct SniSessionBucket {
-    // Iterators into session_keys_lru_, newest first for this SNI.
-    std::deque<SessionCacheList::iterator> sessions;
-    absl::flat_hash_map<std::string, EndpointSessionBucket> sessions_by_endpoint;
+    SessionIndexList sessions;
+    absl::flat_hash_map<std::string, SessionIndexList> sessions_by_endpoint;
   };
 
   static int sslSessionCacheKeyIndex();
@@ -104,6 +106,12 @@ private:
   SessionCacheKey sessionCacheKey(const Network::TransportSocketOptionsConstSharedPtr& options,
                                   Upstream::HostDescriptionConstSharedPtr host) const;
   void setSessionForKey(SSL* ssl, const SessionCacheKey& key);
+  void insertSession(const SessionCacheKey& key, bssl::UniquePtr<SSL_SESSION> session)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(session_keys_mu_);
+  void promoteSession(SessionCacheList::iterator entry)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(session_keys_mu_);
+  void eraseSession(SessionCacheList::iterator entry)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(session_keys_mu_);
   void setSessionFromContextCache(SSL* ssl);
   bool scopeUpstreamTlsSessionCacheBySni() const;
   bool scopeUpstreamTlsSessionCacheByEndpoint() const;
