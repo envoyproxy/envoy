@@ -3055,13 +3055,15 @@ TEST_F(ReverseConnectionOnboardingTest, RefusedOnboardingOfANewNodeLeavesNoHostO
   EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::LoadShed);
   ASSERT_NE(hostInMap("node-a"), nullptr);
   EXPECT_FALSE(hostInMap("node-a")->used());
+  EXPECT_TRUE(isParked(node_a));
+
+  // node-a's host counts nothing, so node-b onboards at the bound before any cleanup.
+  shed = false;
+  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::Onboarded);
   callCleanup();
   callCleanup();
   EXPECT_EQ(hostInMap("node-a"), nullptr);
-
-  shed = false;
-  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::Onboarded);
-  EXPECT_TRUE(isParked(node_a));
+  EXPECT_NE(hostInMap("node-b"), nullptr);
   clearPools();
 }
 
