@@ -881,7 +881,7 @@ TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
   EXPECT_EQ(0, c2->value());
   c2->add(99);
 
-  // Release the test-owned name storages so only the stats themselves retain symbols.
+  // Release the test-owned name storage so only the stats themselves retain symbols.
   c_name.reset();
   g_name.reset();
   t_name.reset();

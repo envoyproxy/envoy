@@ -118,7 +118,7 @@ TEST_F(DeferredMetricDeleterTest, CoalescesEnqueuesAndReArmsAfterDrain) {
   EXPECT_TRUE(deleter_.empty());
   EXPECT_TRUE(posted_callbacks_.empty());
 
-  // Enqueuing again after draining posts a fresh callback.
+  // Enqueueing again after draining posts a fresh callback.
   enqueueCountedMetrics(1);
   ASSERT_EQ(1, posted_callbacks_.size());
   popPostedCallback()();
