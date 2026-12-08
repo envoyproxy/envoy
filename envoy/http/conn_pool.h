@@ -124,10 +124,11 @@ public:
    * The pool does not promise to keep the connection. A connect failure purges the pool's pending
    * streams as any connect failure does, and the cluster's idle_timeout closes the idle connection.
    * A pool with no pending or active streams can be evicted at the cluster's max_connection_pools
-   * limit whatever idle connections it holds, and eviction destroys it at once, within the call that
-   * fetches another pool. A pool whose last connection closes is erased and deferred-deleted, while a
-   * refused call leaves a freshly fetched pool in place. So a caller fetches the pool immediately
-   * before each call and keeps neither the pool nor the HttpPoolData that wraps it past the call.
+   * limit whatever idle connections it holds, and eviction destroys it at once, within the call
+   * that fetches another pool. A pool whose last connection closes is erased and deferred-deleted,
+   * while a refused call leaves a freshly fetched pool in place. So a caller fetches the pool
+   * immediately before each call and keeps neither the pool nor the HttpPoolData that wraps it past
+   * the call.
    *
    * The per-host and cluster connection circuit breakers apply even when the pool has no
    * connection, and then the pool's new connection load shed point. The breakers are a backstop,
