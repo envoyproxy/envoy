@@ -370,8 +370,9 @@ private:
 
   // Map of node IDs to the number of idle sockets this worker holds for the node in
   // accepted_reverse_connections_, plus its onboarded sockets and sockets already picked for it and
-  // in flight to its dispatcher. Requests only take idle sockets from their own worker, so new sockets go to the
-  // worker with the fewest. Guarded by socket_manager_lock since other workers read and write it.
+  // in flight to its dispatcher. Requests only take idle sockets from their own worker, so new
+  // sockets go to the worker with the fewest. Guarded by socket_manager_lock since other workers
+  // read and write it.
   absl::flat_hash_map<std::string, int> node_to_conn_count_map_;
 
   bool tenant_isolation_enabled_{false};

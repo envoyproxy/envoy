@@ -3021,8 +3021,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingHandsNoSocketToAnotherNodesHost) {
     EXPECT_EQ(socket_manager_->takeOnboardingSocket("node-b"), nullptr);
   };
   // The pool opened a connection, but it took no socket.
-  EXPECT_EQ(socket_manager_->onboardSocket(601, onboarding),
-            TunnelOnboardingResult::ConnectFailed);
+  EXPECT_EQ(socket_manager_->onboardSocket(601, onboarding), TunnelOnboardingResult::ConnectFailed);
   EXPECT_TRUE(verifyFDToSocketItMap(601));
   EXPECT_TRUE(verifyFDToSocketItMap(602));
 }
@@ -3039,8 +3038,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingSlotEmptiedByACloseLeavesTheUnanswer
     EXPECT_TRUE(socket_manager_->onboardingSlotArmed());
     EXPECT_EQ(socket_manager_->takeOnboardingSocket(node_id), nullptr);
   };
-  EXPECT_EQ(socket_manager_->onboardSocket(702, onboarding),
-            TunnelOnboardingResult::ConnectFailed);
+  EXPECT_EQ(socket_manager_->onboardSocket(702, onboarding), TunnelOnboardingResult::ConnectFailed);
   EXPECT_TRUE(verifyFDToSocketItMap(701));
   EXPECT_EQ(verifyAcceptedReverseConnectionsMap("node-a"), 1);
 }
@@ -3087,8 +3085,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingThatTookTheSocketAndReportsARefusalF
   onboarding.connect_ = [&](const std::string& node_id) {
     taken = socket_manager_->takeOnboardingSocket(node_id);
   };
-  EXPECT_EQ(socket_manager_->onboardSocket(911, onboarding),
-            TunnelOnboardingResult::ConnectFailed);
+  EXPECT_EQ(socket_manager_->onboardSocket(911, onboarding), TunnelOnboardingResult::ConnectFailed);
   EXPECT_NE(taken, nullptr);
 }
 

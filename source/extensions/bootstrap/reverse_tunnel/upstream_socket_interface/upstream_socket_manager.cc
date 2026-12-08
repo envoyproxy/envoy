@@ -346,8 +346,7 @@ UpstreamSocketManager::takeOnboardingSocket(const std::string& node_id) {
   const auto socket_it = fd_to_socket_it_map_.find(fd);
   if (node_it == fd_to_node_map_.end() || node_it->second != node_id ||
       socket_it == fd_to_socket_it_map_.end()) {
-    ENVOY_LOG(debug, "reverse_tunnel: onboarding slot holds no parked socket of node {}.",
-              node_id);
+    ENVOY_LOG(debug, "reverse_tunnel: onboarding slot holds no parked socket of node {}.", node_id);
     return nullptr;
   }
   auto sockets_it = accepted_reverse_connections_.find(node_id);

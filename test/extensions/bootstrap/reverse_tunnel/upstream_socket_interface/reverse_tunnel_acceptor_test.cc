@@ -240,7 +240,8 @@ TEST_F(TestReverseTunnelAcceptor, SocketWithAddressAndThreadLocalWithCachedSocke
 // Takes the onboarding slot through the acceptor, as the pool's connect does.
 class AcceptorConnectOnboarding : public TunnelOnboarding {
 public:
-  explicit AcceptorConnectOnboarding(std::function<void()> connect) : connect_(std::move(connect)) {}
+  explicit AcceptorConnectOnboarding(std::function<void()> connect)
+      : connect_(std::move(connect)) {}
 
   TunnelOnboardingResult onboardTunnel(const std::string&) override {
     connect_();
@@ -267,8 +268,7 @@ TEST_F(TestReverseTunnelAcceptor, OnboardingConnectTakesOnlyTheSlottedSocket) {
     onboarded = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
     empty_slot = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
   });
-  EXPECT_EQ(tls_socket_manager->onboardSocket(302, onboarding),
-            TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(tls_socket_manager->onboardSocket(302, onboarding), TunnelOnboardingResult::Onboarded);
 
   auto* upstream_io_handle = dynamic_cast<UpstreamReverseConnectionIOHandle*>(onboarded.get());
   ASSERT_NE(upstream_io_handle, nullptr);

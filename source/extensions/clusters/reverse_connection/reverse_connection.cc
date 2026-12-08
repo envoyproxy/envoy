@@ -32,7 +32,8 @@ namespace BootstrapReverseConnection = Envoy::Extensions::Bootstrap::ReverseConn
 
 namespace {
 
-using Thresholds = Protobuf::RepeatedPtrField<envoy::config::cluster::v3::CircuitBreakers::Thresholds>;
+using Thresholds =
+    Protobuf::RepeatedPtrField<envoy::config::cluster::v3::CircuitBreakers::Thresholds>;
 
 // The default-priority entry the resource manager reads, which is the first one.
 const envoy::config::cluster::v3::CircuitBreakers::Thresholds*

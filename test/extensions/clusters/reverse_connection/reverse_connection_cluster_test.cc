@@ -2801,9 +2801,9 @@ public:
         ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_length) == 0,
         "getsockname failed");
     const os_fd_t initiator = ::socket(AF_INET, SOCK_STREAM, 0);
-    RELEASE_ASSERT(
-        ::connect(initiator, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0,
-        "connect failed");
+    const int connected =
+        ::connect(initiator, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    RELEASE_ASSERT(connected == 0, "connect failed");
     const os_fd_t tunnel = ::accept(listener, nullptr, nullptr);
     RELEASE_ASSERT(tunnel >= 0, "accept failed");
     ::close(listener);
@@ -2894,7 +2894,8 @@ TEST_F(ReverseConnectionOnboardingTest, OnboardsTheSlottedTunnelWhileAnOlderOneS
 }
 
 // A close inside the onboarding call empties the slot before the pool's connect runs.
-TEST_F(ReverseConnectionOnboardingTest, EmptySlotFailsTheConnectWhileAnUnansweredTunnelStaysParked) {
+TEST_F(ReverseConnectionOnboardingTest,
+       EmptySlotFailsTheConnectWhileAnUnansweredTunnelStaysParked) {
   setupOnboardingCluster(onboardingCluster());
   const int unanswered = parkTunnel("node-a");
   const int answered = parkTunnel("node-a");
@@ -3004,7 +3005,8 @@ TEST_F(ReverseConnectionOnboardingTest, TenantIsolatedTunnelOnboardsUnderItsTena
       rev_con_config;
   ASSERT_TRUE(cluster_config.cluster_type().typed_config().UnpackTo(&rev_con_config));
   rev_con_config.set_tenant_id_format("%REQ(x-tenant-id)%");
-  cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
+  std::ignore =
+      cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
   setupOnboardingCluster(cluster_config);
   const int tenant_a = parkTunnel("node-a", "tenant-a");
   const int tenant_b = parkTunnel("node-a", "tenant-b");
@@ -3053,7 +3055,8 @@ TEST_F(ReverseConnectionOnboardingTest, ClusterWithoutTheOptInRefuses) {
       rev_con_config;
   ASSERT_TRUE(cluster_config.cluster_type().typed_config().UnpackTo(&rev_con_config));
   rev_con_config.set_onboarding(false);
-  cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
+  std::ignore =
+      cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
   setupOnboardingCluster(cluster_config);
   const int tunnel = parkTunnel("node-a");
 
@@ -3066,8 +3069,7 @@ TEST_F(ReverseConnectionOnboardingTest, ClusterWithoutTheOptInRefuses) {
 TEST_F(ReverseConnectionOnboardingTest, ClusterWithNoThreadLocalInstanceRefuses) {
   setupOnboardingCluster(onboardingCluster());
   const int tunnel = parkTunnel("node-a");
-  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster(_))
-      .WillOnce(Return(nullptr));
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster(_)).WillOnce(Return(nullptr));
 
   EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::PoolUnavailable);
   EXPECT_EQ(hostMapSize(), 0);
@@ -3090,7 +3092,7 @@ void mutateHttpOptions(
   envoy::extensions::upstreams::http::v3::HttpProtocolOptions options;
   RELEASE_ASSERT(any.UnpackTo(&options), "unpack failed");
   mutate(options);
-  any.PackFrom(options);
+  std::ignore = any.PackFrom(options);
 }
 
 // The same cluster written with the deprecated cluster-level protocol options.
@@ -3180,9 +3182,8 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
       {"MaxConnectionDuration",
        [](Cluster& c) {
          mutateHttpOptions(c, [](HttpProtocolOptions& o) {
-           o.mutable_common_http_protocol_options()
-               ->mutable_max_connection_duration()
-               ->set_seconds(60);
+           o.mutable_common_http_protocol_options()->mutable_max_connection_duration()->set_seconds(
+               60);
          });
        },
        "must not set max_connection_duration"},
@@ -3212,8 +3213,10 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        "needs a default-priority per_host_thresholds max_connections"},
       {"MaxConnectionPools",
        [](Cluster& c) {
-         c.mutable_circuit_breakers()->mutable_thresholds(0)->mutable_max_connection_pools()->set_value(
-             8);
+         c.mutable_circuit_breakers()
+             ->mutable_thresholds(0)
+             ->mutable_max_connection_pools()
+             ->set_value(8);
        },
        "must not set max_connection_pools"},
       {"HighPriorityMaxConnectionPools",
@@ -3270,7 +3273,9 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        [](Cluster& c) { c.set_connection_pool_per_downstream_connection(true); },
        "must not set connection_pool_per_downstream_connection"},
       {"CloseConnectionsOnHostSetChange",
-       [](Cluster& c) { c.mutable_common_lb_config()->set_close_connections_on_host_set_change(true); },
+       [](Cluster& c) {
+         c.mutable_common_lb_config()->set_close_connections_on_host_set_change(true);
+       },
        "must not set close_connections_on_host_set_change"},
       {"DeprecatedHttp2WithoutKeepalive",
        [](Cluster& c) {
@@ -3315,9 +3320,9 @@ TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {
     refusal.mutate(cluster_config);
     const absl::Status status = loadStatus(cluster_config);
     EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument) << refusal.name;
-    EXPECT_EQ(status.message(),
-              absl::StrCat("reverse connection cluster 'name' sets onboarding, so it ",
-                           refusal.reason))
+    EXPECT_EQ(
+        status.message(),
+        absl::StrCat("reverse connection cluster 'name' sets onboarding, so it ", refusal.reason))
         << refusal.name;
 
     // The same shape loads without the opt-in.
@@ -3325,7 +3330,8 @@ TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {
         rev_con_config;
     ASSERT_TRUE(cluster_config.cluster_type().typed_config().UnpackTo(&rev_con_config));
     rev_con_config.set_onboarding(false);
-    cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
+    std::ignore =
+        cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
     EXPECT_OK(loadStatus(cluster_config)) << refusal.name;
   }
 }

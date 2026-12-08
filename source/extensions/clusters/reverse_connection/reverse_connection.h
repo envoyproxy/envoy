@@ -244,10 +244,10 @@ private:
 
   // Creates node_id's host and queues it for the priority set. Sets post_add_pending_hosts when
   // the caller must post addPendingHosts() to the main thread.
-  Upstream::HostSharedPtr createHost(const std::string& node_id,
-                                     BootstrapReverseConnection::UpstreamSocketManager& socket_manager,
-                                     bool& post_add_pending_hosts)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(host_map_lock_);
+  Upstream::HostSharedPtr
+  createHost(const std::string& node_id,
+             BootstrapReverseConnection::UpstreamSocketManager& socket_manager,
+             bool& post_add_pending_hosts) ABSL_EXCLUSIVE_LOCKS_REQUIRED(host_map_lock_);
 
   // Opens one idle connection to node_id's host for its parked tunnel. Called on the tunnel's
   // worker. Sets post_add_pending_hosts as createHost() does.
