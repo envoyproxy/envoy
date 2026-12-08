@@ -279,9 +279,6 @@ void AiProtocolManagerFilter::onDestroy() {
     // their callbacks disarmed.
     decode_bridge_->detachFromFilterChain();
   }
-  if (decode_manager_ != nullptr) {
-    decode_manager_->onDestroy();
-  }
   decode_reader_.reset();
 }
 

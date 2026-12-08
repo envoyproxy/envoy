@@ -25,12 +25,11 @@ BufferManager::BufferManager(Config config, ExternalBufferFactory& buffer_factor
 }
 
 void BufferManager::onDestroy() {
-  if (destroyed_) {
+  if (!*alive_) {
     return;
   }
   // Keep `this` alive on the stack until teardown finishes when self-owned.
   BufferManagerPtr self = std::move(self_owner_);
-  destroyed_ = true;
   *alive_ = false;
   bridge_.unregisterClient(bridge_adapter_);
   // Move onto the stack before bridge_.releaseUnacked() so teardown does not read `this` after an
@@ -55,7 +54,7 @@ void BufferManager::onDestroy() {
 }
 
 void BufferManager::onData(Buffer::Instance& data, bool end_stream) {
-  if (destroyed_ || write_failed_) {
+  if (!*alive_ || write_failed_) {
     if (end_stream) {
       end_stream_seen_ = true;
     }
@@ -119,7 +118,7 @@ void BufferManager::endStream() {
 }
 
 const Buffer::Instance* BufferManager::inMemoryBytes() const {
-  if (destroyed_ || write_failed_ || buffer_ != nullptr) {
+  if (!*alive_ || write_failed_ || buffer_ != nullptr) {
     return nullptr;
   }
   return &pending_;
@@ -128,7 +127,7 @@ const Buffer::Instance* BufferManager::inMemoryBytes() const {
 PayloadReaderSharedPtr BufferManager::exportPayloadReader(BufferManagerPtr manager) {
   ASSERT(manager != nullptr);
   ASSERT(manager->end_stream_seen_);
-  if (manager->destroyed_ || manager->write_failed_) {
+  if (!*manager->alive_ || manager->write_failed_) {
     return PayloadReader::createFailed(manager->total_length_);
   }
   if (manager->buffer_ == nullptr) {
@@ -190,7 +189,7 @@ void BufferManager::onWriteComplete(ExternalBufferStatus status) {
   std::shared_ptr<bool> alive = alive_;
   // A conforming store cancels pending completions when it is destroyed in
   // onDestroy() (see ExternalBuffer), so this never fires once detached.
-  ASSERT(!destroyed_);
+  ASSERT(*alive);
   const uint64_t acked = in_flight_write_size_;
   write_in_flight_ = false;
   in_flight_write_size_ = 0;

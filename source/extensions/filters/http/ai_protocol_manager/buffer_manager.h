@@ -38,10 +38,7 @@ public:
   // `bridge` is shared by every BufferManager on the path and must outlive them all.
   BufferManager(Config config, ExternalBufferFactory& buffer_factory, FilterChainBridge& bridge);
 
-  ~BufferManager() {
-    onDestroy();
-    *alive_ = false;
-  }
+  ~BufferManager() { onDestroy(); }
 
   // Offloads `data` into the external buffer (batching small frames). `end_stream` marks `data`
   // as the last frame of the body.
@@ -68,11 +65,6 @@ public:
   // readers are dropped, or the bridge detaches.
   static PayloadReaderSharedPtr exportPayloadReader(BufferManagerPtr manager);
 
-  // Detaches the manager from the filter chain: unregisters from the bridge, cancels any
-  // still-flushing PayloadReader handoff, releases unshared ExternalBuffer ownership, and returns
-  // unacked bytes. Idempotent.
-  void onDestroy();
-
 private:
   class BridgeAdapter : public FilterChainBridge::Client {
   public:
@@ -84,6 +76,10 @@ private:
     BufferManager& owner_;
   };
 
+  // Detaches the manager from the filter chain: unregisters from the bridge, cancels any
+  // still-flushing PayloadReader handoff, releases unshared ExternalBuffer ownership, and returns
+  // unacked bytes. Idempotent.
+  void onDestroy();
   void maybeIssueWrite();
   void onWriteComplete(ExternalBufferStatus status);
   void onExternalBufferError();
@@ -110,7 +106,6 @@ private:
   bool write_in_flight_{false};
   bool write_failed_{false};
   uint64_t in_flight_write_size_{0};
-  bool destroyed_{false};
 };
 
 } // namespace AiProtocolManager

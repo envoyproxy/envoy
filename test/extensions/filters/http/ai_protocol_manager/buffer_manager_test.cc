@@ -139,9 +139,7 @@ public:
   }
 
   ~BufferManagerTest() override {
-    if (manager_ != nullptr) {
-      manager_->onDestroy();
-    }
+    manager_.reset();
     drain();
   }
 
@@ -152,9 +150,7 @@ public:
   }
 
   void resetManager(ExternalBufferFactory& factory) {
-    if (manager_ != nullptr) {
-      manager_->onDestroy();
-    }
+    manager_.reset();
     drain();
     exported_reader_.reset();
     manager_ = makeManager(factory);
@@ -492,7 +488,7 @@ TEST_F(BufferManagerTest, WriteErrorAfterDestroyBeforeExportIsInert) {
   Buffer::OwnedImpl body("payload");
   manager_->onData(body);
   manager_->endStream();
-  manager_->onDestroy();
+  manager_.reset();
 
   drain();
   EXPECT_EQ(bridge_->error_calls_, 0);
@@ -558,7 +554,7 @@ TEST_F(BufferManagerTest, DestroyReleasesUnackedBytesAndUnpausesSource) {
   EXPECT_EQ(bridge_->pause_source_calls_, 1);
   EXPECT_EQ(bridge_->resume_source_calls_, 0);
 
-  manager_->onDestroy();
+  manager_.reset();
   EXPECT_FALSE(bridge_->ingestPaused());
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
@@ -610,7 +606,7 @@ TEST_F(BufferManagerTest, SynchronousDetachDuringResumeSourceInOnDestroyDoesNotI
 
   bridge_->on_resume_source_ = [this]() { bridge_->detachFromFilterChain(); };
 
-  manager_->onDestroy();
+  manager_.reset();
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
 }
 
@@ -765,7 +761,7 @@ TEST_F(BufferManagerTest, OnDataAndEndStreamAfterDestroyAreNoOps) {
   CountingFactory counting_factory;
   manager_config_.max_in_memory_bytes = 0;
   resetManager(counting_factory);
-  manager_->onDestroy();
+  bridge_->detachFromFilterChain();
 
   Buffer::OwnedImpl body("late bytes");
   manager_->onData(body);
@@ -809,10 +805,10 @@ TEST_F(BufferManagerTest, ExportAfterWriteFailureAndAfterDestroyReturnsFailedRea
     EXPECT_TRUE(reader->hasFailed());
   }
 
-  // 3) After onDestroy() + endStream().
+  // 3) After bridge detach + endStream().
   {
     BufferManagerPtr local_manager = makeManager(factory_);
-    local_manager->onDestroy();
+    bridge_->detachFromFilterChain();
     local_manager->endStream();
     PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
     ASSERT_NE(reader, nullptr);
