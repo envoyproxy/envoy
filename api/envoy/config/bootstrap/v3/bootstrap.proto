@@ -42,7 +42,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // <config_overview_bootstrap>` for more detail.
 
 // Bootstrap :ref:`configuration overview <config_overview_bootstrap>`.
-// [#next-free-field: 44]
+// [#next-free-field: 46]
 message Bootstrap {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.bootstrap.v2.Bootstrap";
@@ -239,6 +239,14 @@ message Bootstrap {
     // are marked as unused. Must be a multiple of the ``stats_flush_interval``.
     google.protobuf.Duration stats_eviction_interval = 42
         [(validate.rules).duration = {gte {nanos: 1000000}}];
+
+    // Optional runtime derived duration, in milliseconds, to perform metric eviction. The runtime
+    // key is read on every stats flush, so the interval can be changed without restarting Envoy.
+    // ``default_value`` is used if the runtime key is not set, or if its value is not a multiple of
+    // the ``stats_flush_interval``. A value of 0 disables eviction. ``default_value`` must also be a
+    // multiple of the ``stats_flush_interval``. See ``stats_eviction_interval`` for how eviction
+    // works.
+    core.v3.RuntimeUInt64 runtime_stats_eviction_interval = 44;
   }
 
   // Optional watchdog configuration.
@@ -445,11 +453,20 @@ message Bootstrap {
   //
   // Defaults to ``false``.
   bool enable_worker_cpu_affinity = 43;
+
+  // When enabled, Envoy records observed breaking changes in the ``envoy.breaking_changes_tracker``
+  // filter state object, which can be logged via access logs using
+  // ``%FILTER_STATE(envoy.breaking_changes_tracker:PLAIN)%``.
+  // See :ref:`Enabling observability for breaking changes
+  // <arch_overview_runtime_breaking_changes_observability>`.
+  //
+  // Defaults to ``false``.
+  bool enable_breaking_changes_observability = 45;
 }
 
 // Administration interface :ref:`operations documentation
 // <operations_admin_interface>`.
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message Admin {
   option (udpa.annotations.versioning).previous_message_type = "envoy.config.bootstrap.v2.Admin";
 
@@ -497,10 +514,29 @@ message Admin {
   //   - prefix: /healthcheck
   //
   repeated type.matcher.v3.StringMatcher allow_paths = 7;
+
+  // Soft limit on the size of the read and write buffers of each admin connection. If not specified
+  // or 0, there is no limit.
+  //
+  // When set and the ``envoy.reloadable_features.admin_filter_yield_between_chunks`` runtime guard
+  // is enabled, admin responses produced in multiple chunks (for example ``/stats``) are flow
+  // controlled: the next chunk is produced only after the client has drained the response
+  // buffered so far below half of this limit, so a slow client does not make Envoy buffer the
+  // whole response. Envoy may still buffer up to about this limit plus one chunk. Responses
+  // produced in a single chunk, such as ``/ready``, are buffered whole as before. For HTTP/2 admin
+  // connections, the initial stream window is set to this limit clamped to between 65535 bytes and
+  // 16 MiB, and the per-stream buffers are bounded by that window.
+  //
+  // This limit does not bound admin request bodies, which are still buffered whole.
+  //
+  // Admin connections have no write buffer high watermark timeout or idle timeout, so a stalled
+  // client that never drains its response stays paused, with its buffered data held in memory,
+  // until the connection is closed.
+  google.protobuf.UInt32Value per_connection_buffer_limit_bytes = 8;
 }
 
 // Cluster manager :ref:`architecture overview <arch_overview_cluster_manager>`.
-// [#next-free-field: 6]
+// [#next-free-field: 7]
 message ClusterManager {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.bootstrap.v2.ClusterManager";
@@ -546,6 +582,21 @@ message ClusterManager {
   // inline during requests. This will save memory and CPU cycles in cases where
   // there are lots of inactive clusters and ``> 1`` worker thread.
   bool enable_deferred_cluster_creation = 5;
+
+  // Upstream access logs for requests sent by Envoy's internal HTTP and Envoy gRPC async clients
+  // (for example ext_authz, ext_proc or JWKS fetches). These are written in the same way as the
+  // router's :ref:`upstream_log
+  // <envoy_v3_api_field_extensions.filters.http.router.v3.Router.upstream_log>`.
+  //
+  // This applies to all internal HTTP and Envoy gRPC async clients, including xDS/ADS and request
+  // shadowing. Google gRPC clients are not covered, and failures that happen before an upstream
+  // attempt (for example no healthy host) are not logged.
+  //
+  // Only the :ref:`file <envoy_v3_api_msg_extensions.access_loggers.file.v3.FileAccessLog>`,
+  // :ref:`stdout <envoy_v3_api_msg_extensions.access_loggers.stream.v3.StdoutAccessLog>` and
+  // :ref:`stderr <envoy_v3_api_msg_extensions.access_loggers.stream.v3.StderrAccessLog>` access
+  // loggers are supported; any other logger type is rejected.
+  repeated accesslog.v3.AccessLog async_client_upstream_log = 6;
 }
 
 // Allows you to specify different watchdog configs for different subsystems.
@@ -747,6 +798,15 @@ message LayeredRuntime {
   // The :ref:`layers <config_runtime_layering>` of the runtime. This is ordered
   // such that later layers in the list overlay earlier entries.
   repeated RuntimeLayer layers = 1;
+
+  // Custom provider for evaluating runtime feature flags. When configured, extensible runtime
+  // checks delegate to this provider; when unset, they fall back to Envoy's built-in runtime
+  // feature evaluation. See :ref:`Extensible runtime <arch_overview_runtime_extensible_runtime>`.
+  //
+  // .. note::
+  //
+  //    The ``envoy.extensible_runtime`` extension category currently has no built-in extensions.
+  core.v3.TypedExtensionConfig extensible_runtime = 2;
 }
 
 // Used to specify the header that needs to be registered as an inline header.

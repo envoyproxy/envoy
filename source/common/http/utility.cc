@@ -681,7 +681,7 @@ bool Utility::isH3UpgradeRequest(const RequestHeaderMap& headers) {
   return isH2UpgradeRequest(headers);
 }
 
-bool Utility::isWebSocketUpgradeRequest(const RequestHeaderMap& headers) {
+bool Utility::isWebSocketUpgradeRequest(const RequestOrResponseHeaderMap& headers) {
   return (isUpgrade(headers) &&
           absl::EqualsIgnoreCase(headers.getUpgradeValue(),
                                  Http::Headers::get().UpgradeValues.WebSocket));
@@ -796,7 +796,8 @@ Utility::PreparedLocalReplyPtr Utility::prepareLocalReply(const EncodeFunctions&
       std::move(body_text), encode_functions.encode_headers_, encode_functions.encode_data_});
 }
 
-void Utility::encodeLocalReply(const bool& is_reset, PreparedLocalReplyPtr prepared_local_reply) {
+void Utility::encodeLocalReply(absl::FunctionRef<bool()> is_aborted,
+                               PreparedLocalReplyPtr prepared_local_reply) {
   ASSERT(prepared_local_reply != nullptr);
   ResponseHeaderMapPtr response_headers{std::move(prepared_local_reply->response_headers_)};
 
@@ -813,21 +814,22 @@ void Utility::encodeLocalReply(const bool& is_reset, PreparedLocalReplyPtr prepa
 
   const bool bodyless_response = prepared_local_reply->response_body_.empty();
   prepared_local_reply->encode_headers_(std::move(response_headers), bodyless_response);
-  // encode_headers() may have changed the referenced is_reset so we need to test it
-  if (!bodyless_response && !is_reset) {
+  // The encode_headers_ callback may reset or abort the stream, so we check is_aborted() first.
+  if (!bodyless_response && !is_aborted()) {
     Buffer::OwnedImpl buffer(prepared_local_reply->response_body_);
     prepared_local_reply->encode_data_(buffer, true);
   }
 }
 
-void Utility::sendLocalReply(const bool& is_reset, const EncodeFunctions& encode_functions,
+void Utility::sendLocalReply(absl::FunctionRef<bool()> is_aborted,
+                             const EncodeFunctions& encode_functions,
                              const LocalReplyData& local_reply_data) {
-  // encode_headers() may reset the stream, so the stream must not be reset before calling it.
-  ASSERT(!is_reset);
+  // The stream must not be aborted before we encode headers.
+  ASSERT(!is_aborted());
   PreparedLocalReplyPtr prepared_local_reply =
       prepareLocalReply(encode_functions, local_reply_data);
 
-  encodeLocalReply(is_reset, std::move(prepared_local_reply));
+  encodeLocalReply(is_aborted, std::move(prepared_local_reply));
 }
 
 bool Utility::remoteAddressIsTrustedProxy(
@@ -953,7 +955,7 @@ bool Utility::sanitizeConnectionHeader(Http::RequestHeaderMap& headers) {
     const auto token_sv = StringUtil::trim(token);
 
     // Build the LowerCaseString for header lookup
-    const LowerCaseString lcs_header_to_remove{std::string(token_sv)};
+    const LowerCaseString lcs_header_to_remove{token_sv};
 
     // If the Connection token value is not a nominated header, ignore it here since
     // the connection header is removed elsewhere when the H1 request is upgraded to H2
@@ -1499,8 +1501,9 @@ Utility::convertCoreToRouteRetryPolicy(const envoy::config::core::v3::RetryPolic
   } else {
     route_retry_policy.set_retry_on(retry_policy.retry_on());
   }
-  route_retry_policy.mutable_per_try_timeout()->CopyFrom(
-      route_retry_policy.retry_back_off().max_interval());
+  if (retry_policy.has_per_try_timeout()) {
+    route_retry_policy.mutable_per_try_timeout()->CopyFrom(retry_policy.per_try_timeout());
+  }
 
   if (retry_policy.has_retry_priority()) {
     route_retry_policy.mutable_retry_priority()->set_name(retry_policy.retry_priority().name());

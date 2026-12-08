@@ -614,6 +614,60 @@ TEST_P(Http2FrameIntegrationTest, DownstreamHeadersAfterEndStreamGuardDisabled) 
   tcp_client_->waitForDisconnect();
 }
 
+// A request with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
+TEST_P(Http2FrameIntegrationTest, DownstreamPseudoHeaderAfterRegularHeader) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  beginSession();
+
+  sendFrame(Http2Frame::makeHeadersFrameWithHeaders(1, {{":method", "GET"},
+                                                        {":scheme", "http"},
+                                                        {":authority", "host"},
+                                                        {"x-a", "b"},
+                                                        {":path", "/"}}));
+
+  // Both codecs treat this as a connection error by default: the stream is not reset on its own and
+  // the request is not forwarded upstream.
+  for (Http2Frame frame = readNextStreamOrGoAwayFrame(); !frame.empty();
+       frame = readNextStreamOrGoAwayFrame()) {
+    EXPECT_EQ(Http2Frame::Type::GoAway, frame.type());
+  }
+  tcp_client_->waitForDisconnect();
+  EXPECT_EQ("0 http2.invalid.header.field", waitForAccessLog(access_log_name_));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+// A response with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
+TEST_P(Http2FrameIntegrationTest, UpstreamPseudoHeaderAfterRegularHeader) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  beginSession();
+
+  sendFrame(Http2Frame::makeRequest(1, "host", "/"));
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  // Wait for Envoy's preface, SETTINGS and request HEADERS.
+  ASSERT_TRUE(upstream->waitForData(FakeRawConnection::waitForAtLeastBytes(40)));
+
+  std::string buf;
+  absl::StrAppend(&buf, std::string(Http2Frame::makeEmptySettingsFrame()));
+  absl::StrAppend(&buf,
+                  std::string(Http2Frame::makeEmptySettingsFrame(Http2Frame::SettingsFlags::Ack)));
+  absl::StrAppend(&buf, std::string(Http2Frame::makeHeadersFrameWithHeaders(
+                            1, {{"x-r", "1"}, {":status", "200"}})));
+  ASSERT_TRUE(upstream->write(buf));
+
+  // The response is rejected and the downstream client gets a local 502.
+  const Http2Frame response = readNextStreamOrGoAwayFrame();
+  EXPECT_EQ(Http2Frame::Type::Headers, response.type());
+  EXPECT_EQ("502 upstream_reset_before_response_started{protocol_error}",
+            waitForAccessLog(access_log_name_));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  tcp_client_->close();
+  if (upstream->connected()) {
+    ASSERT_TRUE(upstream->close());
+  }
+}
+
 TEST_P(Http2FrameIntegrationTest, AdjustUpstreamSettingsMaxStreams) {
   // Configure max concurrent streams to 2.
   config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
@@ -1432,6 +1486,92 @@ TEST_P(Http2FrameIntegrationTest, CloseConnectionWithDeferredStreams) {
                                Eq(kRequestsSentPerIOCycle), TestUtility::DefaultTimeout * 10);
 }
 
+// Verifies that reserved flag bits on CONTINUATION frames (e.g. 0x01) are ignored and do
+// not prematurely end the stream or cause an assertion failure when follow-up trailers arrive.
+TEST_P(Http2FrameIntegrationTest, ContinuationReservedFlagsIgnored) {
+  beginSession();
+
+  const uint32_t sid = Http2Frame::makeClientStreamId(0);
+
+  // HEADERS, flags=0x00 (no END_STREAM, no END_HEADERS), routable pseudo-headers.
+  Http2Frame headers = Http2Frame::makeEmptyHeadersFrame(sid, Http2Frame::HeadersFlags::None);
+  headers.appendStaticHeader(Http2Frame::StaticHeaderIndex::MethodGet);
+  headers.appendStaticHeader(Http2Frame::StaticHeaderIndex::SchemeHttps);
+  headers.appendStaticHeader(Http2Frame::StaticHeaderIndex::Path);
+  headers.appendHeaderWithoutIndexing(Http2Frame::StaticHeaderIndex::Authority, "host");
+  headers.adjustPayloadSize();
+
+  // CONTINUATION, flags=0x05 (END_HEADERS | reserved bit 0x01), empty payload.
+  // RFC 9113 §6.10 defines only END_HEADERS for CONTINUATION; all other bits are
+  // reserved and MUST be ignored on receipt according to §4.1.
+  Http2Frame cont =
+      Http2Frame::makeEmptyContinuationFrame(sid, static_cast<Http2Frame::HeadersFlags>(0x05));
+
+  // Trailers HEADERS, flags=END_STREAM|END_HEADERS.
+  Http2Frame trailers = Http2Frame::makeEmptyHeadersFrame(
+      sid, static_cast<Http2Frame::HeadersFlags>(Http::Http2::orFlags(
+               Http2Frame::HeadersFlags::EndStream, Http2Frame::HeadersFlags::EndHeaders)));
+  trailers.appendHeaderWithoutIndexing(Http2Frame::Header("foo", "bar"));
+  trailers.adjustPayloadSize();
+
+  std::string wire;
+  wire.append(static_cast<std::string>(headers));
+  wire.append(static_cast<std::string>(cont));
+  wire.append(static_cast<std::string>(trailers));
+  ASSERT_TRUE(tcp_client_->write(wire, false, false));
+
+  // With the reserved bit masked off, the request is decoded with
+  // end_stream=false after HEADERS+CONTINUATION and the follow-up trailers are
+  // delivered normally through the filter chain.
+  waitForNextUpstreamRequest();
+  ASSERT_NE(nullptr, upstream_request_->trailers());
+  EXPECT_EQ(
+      "bar",
+      upstream_request_->trailers()->get(Http::LowerCaseString("foo"))[0]->value().getStringView());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  auto response = readFrame();
+  EXPECT_EQ(Http2Frame::Type::Headers, response.type());
+  EXPECT_EQ(Http2Frame::ResponseStatus::Ok, response.responseStatus());
+  tcp_client_->close();
+}
+
+// With the guard disabled the reserved 0x01 bit on the CONTINUATION frame
+// aliases END_STREAM, so Envoy treats the request as complete after
+// HEADERS+CONTINUATION alone and forwards it upstream as a header-only request.
+// The follow-up trailers frame that triggers the debug ASSERT is intentionally
+// omitted here so the legacy behavior can be observed without crashing.
+TEST_P(Http2FrameIntegrationTest, ContinuationReservedFlagsLegacy) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.http2_mask_continuation_flags",
+                                    "false");
+  autonomous_upstream_ = true;
+  beginSession();
+
+  const uint32_t sid = Http2Frame::makeClientStreamId(0);
+
+  Http2Frame headers = Http2Frame::makeEmptyHeadersFrame(sid, Http2Frame::HeadersFlags::None);
+  headers.appendStaticHeader(Http2Frame::StaticHeaderIndex::MethodGet);
+  headers.appendStaticHeader(Http2Frame::StaticHeaderIndex::SchemeHttps);
+  headers.appendStaticHeader(Http2Frame::StaticHeaderIndex::Path);
+  headers.appendHeaderWithoutIndexing(Http2Frame::StaticHeaderIndex::Authority, "host");
+  headers.adjustPayloadSize();
+
+  Http2Frame cont =
+      Http2Frame::makeEmptyContinuationFrame(sid, static_cast<Http2Frame::HeadersFlags>(0x05));
+
+  std::string wire;
+  wire.append(static_cast<std::string>(headers));
+  wire.append(static_cast<std::string>(cont));
+  ASSERT_TRUE(tcp_client_->write(wire, false, false));
+
+  // Legacy behavior: request is treated as end_stream=true and proxied
+  // immediately; the autonomous upstream replies with 200.
+  auto response = readFrame();
+  EXPECT_EQ(Http2Frame::Type::Headers, response.type());
+  EXPECT_EQ(Http2Frame::ResponseStatus::Ok, response.responseStatus());
+  tcp_client_->close();
+}
+
 // Tests sending an empty metadata map from downstream.
 TEST_P(Http2FrameIntegrationTest, DownstreamSendingEmptyMetadata) {
   // Allow metadata usage.
@@ -1831,14 +1971,9 @@ TEST_P(Http2FrameIntegrationTest, UpstreamCompleteResponseFollowedByRstStreamNoE
   tcp_client_->close();
 }
 
-// Same scenario as above, but with allow_multiplexed_upstream_half_close enabled and using
-// gRPC-style trailers (HEADERS with END_STREAM) instead of DATA with END_STREAM.
-// This exercises the path where the upstream stream stays open after the response is complete
-// (onUpstreamComplete returns early), so the server's RST_STREAM(NO_ERROR) reaches the router
-// as a RemoteReset via onUpstreamReset. The downstream RST_STREAM must still be NO_ERROR.
-TEST_P(Http2FrameIntegrationTest, UpstreamTrailersAndRstStreamNoErrorWithHalfClose) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.allow_multiplexed_upstream_half_close", "true");
+// Same scenario as above, but using gRPC-style trailers (HEADERS with END_STREAM) instead of DATA
+// with END_STREAM. The downstream RST_STREAM must still be NO_ERROR.
+TEST_P(Http2FrameIntegrationTest, UpstreamTrailersAndRstStreamNoError) {
   beginSession();
 
   const uint32_t stream_idx = 1;
@@ -1919,7 +2054,7 @@ TEST_P(Http2FrameIntegrationTest, UpstreamTrailersAndRstStreamNoErrorWithHalfClo
   tcp_client_->close();
 }
 
-// Same as UpstreamTrailersAndRstStreamNoErrorWithHalfClose, but the RST_STREAM is sent in a
+// Same as UpstreamTrailersAndRstStreamNoError, but the RST_STREAM is sent in a
 // separate write from the response, simulating separate TCP packets. This tests the case where
 // the RST_STREAM(NO_ERROR) arrives in a different event loop iteration from the response.
 TEST_P(Http2FrameIntegrationTest, UpstreamTrailersAndSeparateRstStreamNoError) {

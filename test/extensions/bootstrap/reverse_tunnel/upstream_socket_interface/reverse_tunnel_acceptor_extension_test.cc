@@ -20,6 +20,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "fmt/format.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -51,8 +53,7 @@ protected:
   }
 
   void setupThreadLocalSlot() {
-    thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, extension_.get());
+    thread_local_registry_ = std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *extension_);
     tls_slot_ = ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
     thread_local_.setDispatcher(&dispatcher_);
     tls_slot_->set([registry = thread_local_registry_](Event::Dispatcher&) { return registry; });
@@ -62,7 +63,7 @@ protected:
 
   void setupAnotherThreadLocalSlot() {
     another_thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(another_dispatcher_, extension_.get());
+        std::make_shared<UpstreamSocketThreadLocal>(another_dispatcher_, *extension_);
   }
 
   ReverseTunnelAcceptor& globalAcceptor() {
@@ -131,12 +132,53 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithCustomStatPrefix) {
   EXPECT_EQ(extension_->statPrefix(), "reverse_connections");
 }
 
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleCloseCountersCreatedAtZero) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface empty_config;
+  auto default_prefix_extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, empty_config);
+
+  // The names operators read, spelled out rather than built from the close reason constants.
+  std::vector<std::string> expected;
+  for (absl::string_view prefix : {"reverse_connections", "reverse_tunnel_acceptor"}) {
+    for (absl::string_view reason :
+         {"idle_peer_close", "idle_read_error", "idle_ping_write_failure", "idle_ping_timeout",
+          "idle_unexpected_data"}) {
+      expected.push_back(absl::StrCat("test_scope.", prefix, ".idle_close.", reason));
+    }
+  }
+
+  std::vector<std::string> idle_close_counters;
+  for (const auto& counter : stats_store_.counters()) {
+    if (absl::StrContains(counter->name(), ".idle_close.")) {
+      idle_close_counters.push_back(counter->name());
+      EXPECT_EQ(counter->value(), 0) << counter->name();
+    }
+  }
+  EXPECT_THAT(idle_close_counters, testing::UnorderedElementsAreArray(expected));
+}
+
 TEST_F(ReverseTunnelAcceptorExtensionTest, GetStatsScope) {
   EXPECT_EQ(&extension_->getStatsScope(), stats_scope_.get());
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, OnWorkerThreadInitialized) {
   extension_->onWorkerThreadInitialized();
+  auto* registry = extension_->getLocalRegistry();
+  EXPECT_NE(registry, nullptr);
+
+  extension_->onServerInitialized(server_);
+  EXPECT_EQ(extension_->getLocalRegistry(), registry);
+  EXPECT_EQ(socket_interface_->getExtension(), extension_.get());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, DestructorClearsSocketInterfaceExtension) {
+  auto socket_interface = std::make_unique<ReverseTunnelAcceptor>(context_);
+  auto extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface, context_, config_);
+  EXPECT_EQ(socket_interface->getExtension(), extension.get());
+  extension.reset();
+  EXPECT_EQ(socket_interface->getExtension(), nullptr);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, OnServerInitializedSetsExtensionReference) {
@@ -221,7 +263,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
 
   // Set up thread local slot so aggregate metrics can be initialized.
   auto no_stats_registry =
-      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, no_stats_extension.get());
+      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *no_stats_extension);
   auto no_stats_tls_slot =
       ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
   thread_local_.setDispatcher(&dispatcher_);
@@ -531,10 +573,10 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, MissThresholdOneMarksDeadOnFirstInval
   NiceMock<Network::MockIoHandle> mock_read_handle;
   EXPECT_CALL(mock_read_handle, fdDoNotUse()).WillRepeatedly(testing::Return(123));
   EXPECT_CALL(mock_read_handle, read(testing::_, testing::_))
-      .WillOnce(testing::Invoke([](Buffer::Instance& buffer, std::optional<uint64_t>) {
+      .WillOnce([](Buffer::Instance& buffer, std::optional<uint64_t>) {
         buffer.add("XXXXX"); // 5 bytes, not RPING
         return Api::IoCallUint64Result{5, Api::IoError::none()};
-      }));
+      });
 
   socket_manager->onPingResponse(mock_read_handle);
 
@@ -594,11 +636,11 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithReporterConfig) {
   EXPECT_CALL(context_, messageValidationVisitor())
       .WillRepeatedly(ReturnRef(ProtobufMessage::getStrictValidationVisitor()));
 
-  EXPECT_CALL(reporter_factory, createReporter()).WillOnce(Invoke([]() {
+  EXPECT_CALL(reporter_factory, createReporter()).WillOnce([]() {
     auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
     EXPECT_CALL(*reporter, onServerInitialized());
     return reporter;
-  }));
+  });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
@@ -629,7 +671,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateConnectionReporting) {
 
   EXPECT_CALL(reporter_factory, createReporter())
       .Times(1)
-      .WillOnce(Invoke([&node_id, &cluster_id, &tenant_id]() {
+      .WillOnce([&node_id, &cluster_id, &tenant_id]() {
         auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
 
         EXPECT_CALL(*reporter,
@@ -637,7 +679,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateConnectionReporting) {
                                           testing::Eq(tenant_id), testing::_, testing::Eq(200)));
 
         return reporter;
-      }));
+      });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
@@ -657,16 +699,14 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateDisconnectionReporting) {
   EXPECT_CALL(context_, messageValidationVisitor())
       .WillRepeatedly(ReturnRef(ProtobufMessage::getStrictValidationVisitor()));
 
-  EXPECT_CALL(reporter_factory, createReporter())
-      .Times(1)
-      .WillOnce(Invoke([&node_id, &cluster_id]() {
-        auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
+  EXPECT_CALL(reporter_factory, createReporter()).WillOnce([&node_id, &cluster_id]() {
+    auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
 
-        EXPECT_CALL(*reporter, reportDisconnectionEvent(testing::Eq(node_id),
-                                                        testing::Eq(cluster_id), testing::Eq(123)));
+    EXPECT_CALL(*reporter, reportDisconnectionEvent(testing::Eq(node_id), testing::Eq(cluster_id),
+                                                    testing::Eq(123)));
 
-        return reporter;
-      }));
+    return reporter;
+  });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
@@ -686,16 +726,14 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ValidateGoAwayReporting) {
   EXPECT_CALL(context_, messageValidationVisitor())
       .WillRepeatedly(ReturnRef(ProtobufMessage::getStrictValidationVisitor()));
 
-  EXPECT_CALL(reporter_factory, createReporter())
-      .Times(1)
-      .WillOnce(Invoke([&node_id, &cluster_id]() {
-        auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
+  EXPECT_CALL(reporter_factory, createReporter()).WillOnce([&node_id, &cluster_id]() {
+    auto reporter = std::make_unique<NiceMock<MockReverseTunnelReporter>>();
 
-        EXPECT_CALL(*reporter, reportGoAwayEvent(testing::Eq(node_id), testing::Eq(cluster_id),
-                                                 testing::Eq(123)));
+    EXPECT_CALL(*reporter,
+                reportGoAwayEvent(testing::Eq(node_id), testing::Eq(cluster_id), testing::Eq(123)));
 
-        return reporter;
-      }));
+    return reporter;
+  });
 
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config);
@@ -867,7 +905,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ExtensionTenantIsolationPropagatedToS
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
 
-  extension_->onServerInitialized(server_);
+  extension_->onWorkerThreadInitialized();
 
   auto* registry = extension_->getLocalRegistry();
   ASSERT_NE(registry, nullptr);
@@ -1021,7 +1059,7 @@ constexpr absl::string_view kUpstreamSocketInterfaceName =
 class NonSocketInterfaceFactory : public Server::Configuration::BootstrapExtensionFactory {
 public:
   std::string name() const override { return std::string(kUpstreamSocketInterfaceName); }
-  Server::BootstrapExtensionPtr
+  Server::BootstrapExtensionCreationResult
   createBootstrapExtension(const Protobuf::Message&,
                            Server::Configuration::ServerFactoryContext&) override {
     return nullptr;
@@ -1044,7 +1082,7 @@ public:
     return nullptr;
   }
   bool ipFamilySupported(int) override { return false; }
-  Server::BootstrapExtensionPtr
+  Server::BootstrapExtensionCreationResult
   createBootstrapExtension(const Protobuf::Message&,
                            Server::Configuration::ServerFactoryContext&) override {
     return nullptr;

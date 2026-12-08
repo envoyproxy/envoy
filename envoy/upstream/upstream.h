@@ -29,6 +29,7 @@
 #include "envoy/upstream/resource_manager.h"
 #include "envoy/upstream/types.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 #include "fmt/format.h"
@@ -55,6 +56,12 @@ class ShadowPolicy;
 using ShadowPolicyPtr = std::shared_ptr<ShadowPolicy>;
 class RetryPolicy;
 } // namespace Router
+
+namespace Server {
+namespace Configuration {
+class ServerFactoryContext;
+} // namespace Configuration
+} // namespace Server
 
 namespace Upstream {
 
@@ -127,13 +134,44 @@ public:
   ~UpstreamLocalAddressSelectorFactory() override = default;
 
   /**
+   * DEPRECATED: override createLocalAddressSelectorWithConfig() instead.
    * @param cluster_name is set to the name of the cluster if ``bind_config`` is
    *   from cluster config. If the bind config from the cluster manager, the param
    *   is empty.
    */
   virtual absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
-  createLocalAddressSelector(std::vector<UpstreamLocalAddress> upstream_local_addresses,
-                             std::optional<std::string> cluster_name) const PURE;
+  createLocalAddressSelector(std::vector<UpstreamLocalAddress> /*upstream_local_addresses*/,
+                             std::optional<std::string> /*cluster_name*/) const {
+    return absl::UnimplementedError(fmt::format(
+        "local address selector {} must override createLocalAddressSelectorWithConfig()", name()));
+  }
+
+  /**
+   * Creates the local address selector of a cluster. Envoy always calls this one. The default
+   * ignores the config, the context and the stats scope, and calls createLocalAddressSelector().
+   * @param config is ``local_address_selector.typed_config`` unpacked into the message returned by
+   *   createEmptyConfigProto(). It is not unpacked if that message is ``google.protobuf.Empty``.
+   * @param context is the server factory context.
+   * @param stats_scope is the stats scope of the cluster that the selector is created for. It
+   *   outlives the selector.
+   * @param upstream_local_addresses are the addresses parsed from the bind config.
+   * @param cluster_name is the name of the cluster that the selector is created for.
+   * @param uses_bootstrap_bind_config is false if the bind config is the cluster's
+   *   ``upstream_bind_config``. Otherwise it is true, and the bind config, if any, is the
+   *   bootstrap's ``cluster_manager.upstream_bind_config``, which every cluster without its own
+   *   bind config shares.
+   */
+  virtual absl::StatusOr<UpstreamLocalAddressSelectorConstSharedPtr>
+  createLocalAddressSelectorWithConfig(const Protobuf::Message& /*config*/,
+                                       Server::Configuration::ServerFactoryContext& /*context*/,
+                                       Stats::Scope& /*stats_scope*/,
+                                       std::vector<UpstreamLocalAddress> upstream_local_addresses,
+                                       absl::string_view cluster_name,
+                                       bool uses_bootstrap_bind_config) const {
+    return createLocalAddressSelector(
+        std::move(upstream_local_addresses),
+        uses_bootstrap_bind_config ? std::nullopt : std::make_optional(std::string(cluster_name)));
+  }
 
   std::string category() const override { return "envoy.upstream.local_address_selector"; }
 };
@@ -365,6 +403,19 @@ public:
    * 0 if no response has been recorded.
    */
   virtual std::optional<uint64_t> lastHealthCheckHttpStatus() const PURE;
+
+  /**
+   * Replace the string metadata attached to the host by the last active health check. Used by HDS
+   * to forward health checker supplied details to the control plane. Main thread only.
+   */
+  virtual void
+  setHealthCheckMetadata(absl::flat_hash_map<std::string, std::string>&& metadata) PURE;
+
+  /**
+   * @return the string metadata attached to the host by the last active health check. Main thread
+   * only.
+   */
+  virtual const absl::flat_hash_map<std::string, std::string>& healthCheckMetadata() const PURE;
 };
 
 using HostConstSharedPtr = std::shared_ptr<const Host>;
@@ -474,6 +525,20 @@ using LocalityWeights = std::vector<uint32_t>;
 using LocalityWeightsSharedPtr = std::shared_ptr<LocalityWeights>;
 using LocalityWeightsConstSharedPtr = std::shared_ptr<const LocalityWeights>;
 
+// A host set's hosts in a form other than flat vectors. Defined in upstream_impl.h.
+class HostSetSnapshot;
+using HostSetSnapshotConstSharedPtr = std::shared_ptr<const HostSetSnapshot>;
+
+/**
+ * Sizes of a host set's hosts(), healthyHosts(), degradedHosts() and excludedHosts().
+ */
+struct HostCounts {
+  size_t hosts{};
+  size_t healthy{};
+  size_t degraded{};
+  size_t excluded{};
+};
+
 /**
  * Base host set interface. This contains all of the endpoints for a given LocalityLbEndpoints
  * priority level.
@@ -505,6 +570,20 @@ public:
    * @return a shared ptr to the vector returned by healthyHosts().
    */
   virtual HealthyHostVectorConstSharedPtr healthyHostsPtr() const PURE;
+
+  /**
+   * @return the host counts. An implementation that keeps its hosts in another form can answer
+   *         without building the vectors.
+   */
+  virtual HostCounts hostCounts() const {
+    return {hosts().size(), healthyHosts().size(), degradedHosts().size(), excludedHosts().size()};
+  }
+
+  /**
+   * @return a snapshot of this set's hosts for workers to adopt, or nullptr when the flat vectors
+   *         are the current representation.
+   */
+  virtual HostSetSnapshotConstSharedPtr snapshot() const { return nullptr; }
 
   /**
    * @return all degraded hosts contained in the set at the current time. NOTE: This set is
@@ -657,6 +736,9 @@ public:
     HostsPerLocalityConstSharedPtr healthy_hosts_per_locality;
     HostsPerLocalityConstSharedPtr degraded_hosts_per_locality;
     HostsPerLocalityConstSharedPtr excluded_hosts_per_locality;
+    // When set, a snapshot for the host set to adopt in place of the flat views above, which are
+    // then null.
+    HostSetSnapshotConstSharedPtr snapshot;
   };
 
   /**
@@ -1378,6 +1460,15 @@ public:
    * computations until they have been health checked for the first time.
    */
   virtual bool warmHosts() const PURE;
+
+  /**
+   * @return false if this cluster has opted out of gating the CDS ACK during warming
+   * (wait_for_warm_on_init: false in the cluster proto). When false, the cluster does not hold
+   * a CDS pause handle at any point during warming, including during initial health checks.
+   * For DNS and Redis cluster types, false additionally causes the cluster to complete
+   * initialization immediately without waiting for DNS resolution.
+   */
+  virtual bool waitForWarmOnInit() const PURE;
 
   /**
    * @return true if this cluster is configured to set local interface name on upstream connections.

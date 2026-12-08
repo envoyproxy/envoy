@@ -5,6 +5,10 @@
 #![allow(dead_code)]
 #![allow(clippy::unnecessary_cast)]
 
+include!(concat!(env!("OUT_DIR"), "/export_name.rs"));
+#[doc(hidden)]
+pub use __export_name_impl as __export_name;
+
 pub mod access_log;
 pub mod bootstrap;
 pub mod buffer;
@@ -26,17 +30,24 @@ pub mod health_checker;
 pub mod http;
 pub mod listener;
 pub mod load_balancer;
+pub mod local_address_selector;
 pub mod matcher;
 pub mod matcher_data_input;
+pub mod memory;
 pub mod network;
+pub mod resource_monitor;
 pub mod route_specifier;
+pub mod socket_interface;
 pub mod stats_sink;
 pub mod timing;
+pub mod tls_certificate_selector;
 pub mod tracer;
 pub mod transport_socket;
 pub mod udp_listener;
 pub mod upstream_http_tcp_bridge;
 pub mod utility;
+#[cfg(envoy_dynamic_module_dll)]
+mod windows_delay_load;
 pub use bootstrap::*;
 pub use buffer::*;
 pub use catch_unwind::*;
@@ -97,8 +108,12 @@ pub fn log_ffi_panic(function_name: &str, payload: Box<dyn Any + Send>) {
 /// This module contains the generated bindings for the envoy dynamic modules ABI.
 ///
 /// This is not meant to be used directly.
+///
+/// `abi.rs` is generated from `abi/abi.h` by `//tools/dynamic_modules/bindgen` and checked in;
+/// `bazel run //tools/dynamic_modules/bindgen:fix` regenerates it after a header change.
+#[allow(unpredictable_function_pointer_comparisons)]
 pub mod abi {
-  include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+  include!("abi.rs");
 }
 
 /// Declare the init functions for the dynamic module.
@@ -252,6 +267,35 @@ pub fn get_runtime_number(key: &str, default_value: f64) -> f64 {
   }
 }
 
+/// Read a runtime value as a string: the text of the value in the topmost layer that sets the key.
+/// A number or a boolean has a text too, for example `"80"` or `"true"`, so this reads a value of
+/// any type. See [`get_runtime_bool`] for the description of the runtime and the threading
+/// behavior, which are identical here.
+///
+/// Unlike the functions above, this takes no default value: it returns `None` when the key does not
+/// exist or the runtime is not reachable from the calling thread. A value that is not valid UTF-8
+/// is converted lossily.
+///
+/// Note that, as with [`get_runtime_int`], `key` must not name one of Envoy's own
+/// `envoy.reloadable_features.*` or `envoy.restart_features.*` guards; read those with
+/// [`get_runtime_bool`] instead.
+pub fn get_runtime_string(key: &str) -> Option<String> {
+  let mut result = abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: std::ptr::null(),
+    length: 0,
+  };
+  let found = unsafe {
+    abi::envoy_dynamic_module_callback_get_runtime_string(str_to_module_buffer(key), &mut result)
+  };
+  if !found {
+    return None;
+  }
+  // The buffer is owned by Envoy and valid until the end of the current event hook, so copy it.
+  Some(
+    unsafe { ffi_helpers::str_lossy_from_raw(result.ptr as *const u8, result.length) }.into_owned(),
+  )
+}
+
 /// Register a function pointer under a name in the process-wide function registry.
 ///
 /// This allows modules loaded in the same process to expose functions that other modules can
@@ -350,6 +394,50 @@ pub fn get_shared_data(key: &str) -> Option<*const std::ffi::c_void> {
   } else {
     None
   }
+}
+
+/// A load shed point of the overload manager, which a filter configuration returns from
+/// `get_load_shed_point`, for example [`EnvoyHttpFilterConfig::get_load_shed_point`].
+///
+/// The module can check it in the event hooks of the filter configuration that returned it and of
+/// its filters, but not while the configuration is dropped or on threads of its own, since Envoy
+/// can destroy the overload manager before the configuration when it shuts down. A module typically
+/// gets it once while its configuration is created and keeps it in its own configuration.
+#[cfg_attr(any(test, feature = "mock"), mockall::automock)]
+pub trait EnvoyLoadShedPoint: Send + Sync {
+  /// Decides whether to shed one unit of load, such as one request.
+  ///
+  /// It returns true with the probability that the triggers of the load shed point give, and counts
+  /// shed load in the `shed_load_count` statistic of the load shed point. It reads the pressure of
+  /// the synchronous feedback resource monitors of the triggers and reports accepted load to them
+  /// on the calling thread. Checking a load shed point that Envoy also checks counts the same load
+  /// twice.
+  fn should_shed_load(&self) -> bool;
+}
+
+struct EnvoyLoadShedPointImpl {
+  raw_ptr: abi::envoy_dynamic_module_type_load_shed_point_envoy_ptr,
+}
+
+// SAFETY: Envoy allows the filters on all worker threads to check a load shed point concurrently.
+unsafe impl Send for EnvoyLoadShedPointImpl {}
+unsafe impl Sync for EnvoyLoadShedPointImpl {}
+
+impl EnvoyLoadShedPoint for EnvoyLoadShedPointImpl {
+  fn should_shed_load(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_load_shed_point_should_shed_load(self.raw_ptr) }
+  }
+}
+
+/// Wraps a load shed point that a `get_load_shed_point` callback returned, which is null when
+/// there is none.
+pub(crate) fn new_load_shed_point(
+  raw_ptr: abi::envoy_dynamic_module_type_load_shed_point_envoy_ptr,
+) -> Option<Box<dyn EnvoyLoadShedPoint>> {
+  if raw_ptr.is_null() {
+    return None;
+  }
+  Some(Box::new(EnvoyLoadShedPointImpl { raw_ptr }))
 }
 
 /// Log a trace message to Envoy's logging system with [dynamic_modules] Id. Messages won't be
@@ -517,7 +605,8 @@ macro_rules! set_factory_once {
 /// The function signature for the program init function.
 ///
 /// This is called when the dynamic module is loaded, and it must return true on success, and false
-/// on failure. When it returns false, the dynamic module will not be loaded.
+/// on failure. When it returns false, the dynamic module will not be loaded, and its next load
+/// calls it again.
 ///
 /// This is useful to perform any process-wide initialization that the dynamic module needs.
 pub type ProgramInitFunction = fn() -> bool;
@@ -550,8 +639,53 @@ pub static NEW_HTTP_FILTER_CONFIG_FUNCTION: OnceLock<
 /// filter configuration to be rejected.
 /// This config can be later retried by the filter via
 /// [`EnvoyHttpFilter::get_most_specific_route_config`] method.
+///
+/// Envoy shares the one object across every worker thread, so it must be `Send + Sync`. Envoy drops
+/// its own reference on the main thread, but a clone that a filter keeps can be the last one and
+/// drop on a worker. State that changes per request, such as a counter, belongs behind a lock or an
+/// atomic.
+///
+/// ```
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::sync::atomic::AtomicU64;
+///
+/// struct PerRouteConfig {
+///   hits: AtomicU64,
+/// }
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction = |_name, _config| {
+///   Some(Box::new(PerRouteConfig {
+///     hits: AtomicU64::new(0),
+///   }))
+/// };
+/// assert!(new_config("name", b"").is_some());
+/// ```
+///
+/// A configuration that is not `Sync`, such as one holding a `Cell`, does not compile, since two
+/// workers would race on it.
+///
+/// ```compile_fail,E0277
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::cell::Cell;
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction =
+///   |_name, _config| Some(Box::new(Cell::new(0u64)));
+/// ```
+///
+/// A configuration that is not `Send`, such as a held lock guard, does not compile either, since
+/// a worker can drop the last clone.
+///
+/// ```compile_fail,E0277
+/// use envoy_proxy_dynamic_modules_rust_sdk::NewHttpFilterPerRouteConfigFunction;
+/// use std::sync::Mutex;
+///
+/// static LOCK: Mutex<()> = Mutex::new(());
+///
+/// let new_config: NewHttpFilterPerRouteConfigFunction =
+///   |_name, _config| Some(Box::new(LOCK.lock().unwrap()));
+/// ```
 pub type NewHttpFilterPerRouteConfigFunction =
-  fn(name: &str, config: &[u8]) -> Option<Box<dyn Any>>;
+  fn(name: &str, config: &[u8]) -> Option<Box<dyn Any + Send + Sync>>;
 
 /// The global init function for HTTP filter per-route configurations. This is set via the
 /// `declare_init_functions` macro, and is not intended to be set directly.
@@ -572,7 +706,8 @@ pub(crate) fn str_to_module_buffer(s: &str) -> abi::envoy_dynamic_module_type_mo
 ///
 /// The result is a `SmallVec` inlined for the common case of a few labels, so the typical one to
 /// four labels need no heap allocation. Callers must take `as_ptr` or `as_mut_ptr` on the bound
-/// value and must not move it afterward, since moving an inline `SmallVec` invalidates that pointer.
+/// value and must not move it afterward, since moving an inline `SmallVec` invalidates that
+/// pointer.
 pub(crate) fn strs_to_module_buffers(
   strs: &[&str],
 ) -> smallvec::SmallVec<[abi::envoy_dynamic_module_type_module_buffer; 4]> {
@@ -644,6 +779,50 @@ impl From<envoy_dynamic_module_type_metrics_result>
   }
 }
 
+/// NoopScheduler discards every commit. Useful as a test double when the
+/// scheduler's side effects are irrelevant.
+pub struct NoopScheduler;
+
+impl bootstrap::EnvoyBootstrapExtensionConfigScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl cluster::EnvoyClusterScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl http::EnvoyHttpFilterConfigScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl http::EnvoyHttpFilterScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl listener::EnvoyListenerFilterConfigScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl listener::EnvoyListenerFilterScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl network::EnvoyNetworkFilterConfigScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl network::EnvoyNetworkFilterScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl stats_sink::EnvoyStatSinkConfigScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
+impl tls_certificate_selector::EnvoyTlsCertificateSelectorConfigScheduler for NoopScheduler {
+  fn commit(&self, _event_id: u64) {}
+}
+
 /// We wrap the Box<dyn T> in another Box to be able to pass the address of the Box to C, and
 /// retrieve it back when the C code calls the destroy function via [`drop_wrapped_c_void_ptr!`].
 /// This is necessary because the Box<dyn T> is a fat pointer, and we can't pass it directly.
@@ -661,20 +840,12 @@ macro_rules! wrap_into_c_void_ptr {
 
 /// This macro is used to drop the Box<dyn T> and the underlying object when the C code calls the
 /// destroy function. This is a counterpart to [`wrap_into_c_void_ptr!`].
-//
-// Implementation note: this cannot be a function as we need to cast as *mut *mut dyn T which is
-// not feasible via usual function type params.
 #[macro_export]
 macro_rules! drop_wrapped_c_void_ptr {
   ($ptr:expr, $trait_:ident $(< $($args:ident),* >)?) => {{
-    let config = $ptr as *mut *mut dyn $trait_$(< $($args),* >)?;
-
-    // Drop the Box<*mut $t>, and then the Box<$t>, which also
-    // drops the underlying object.
-    unsafe {
-      let _outer = Box::from_raw(config);
-      let _inner = Box::from_raw(*config);
-    }
+    // `wrap_into_c_void_ptr!` made a `Box<Box<dyn T>>`, so dropping the outer box drops both.
+    let outer = $ptr as *mut Box<dyn $trait_$(< $($args),* >)?>;
+    unsafe { drop(Box::from_raw(outer)) }
   }};
 }
 
@@ -691,7 +862,7 @@ macro_rules! ffi_export {
     on_panic = $default:expr $(;)?
   ) => {
     $(#[$meta])*
-    #[no_mangle]
+    #[export_name = $crate::__export_name!(stringify!($name))]
     pub extern "C" fn $name($($arg: $arg_ty),*) -> $ret {
       ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)).unwrap_or_else(|panic| {
         $crate::log_ffi_panic(::std::stringify!($name), panic);
@@ -705,7 +876,7 @@ macro_rules! ffi_export {
     on_panic = $default:expr $(;)?
   ) => {
     $(#[$meta])*
-    #[no_mangle]
+    #[export_name = $crate::__export_name!(stringify!($name))]
     pub unsafe extern "C" fn $name($($arg: $arg_ty),*) -> $ret {
       ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)).unwrap_or_else(|panic| {
         $crate::log_ffi_panic(::std::stringify!($name), panic);
@@ -718,7 +889,7 @@ macro_rules! ffi_export {
     fn $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) $body:block
   ) => {
     $(#[$meta])*
-    #[no_mangle]
+    #[export_name = $crate::__export_name!(stringify!($name))]
     pub extern "C" fn $name($($arg: $arg_ty),*) {
       let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)).map_err(|panic| {
         $crate::log_ffi_panic(::std::stringify!($name), panic);
@@ -730,7 +901,7 @@ macro_rules! ffi_export {
     unsafe fn $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) $body:block
   ) => {
     $(#[$meta])*
-    #[no_mangle]
+    #[export_name = $crate::__export_name!(stringify!($name))]
     pub unsafe extern "C" fn $name($($arg: $arg_ty),*) {
       let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)).map_err(|panic| {
         $crate::log_ffi_panic(::std::stringify!($name), panic);
@@ -805,11 +976,19 @@ macro_rules! declare_network_filter_init_functions {
 /// - `formatter:` — [`NewFormatterConfigFunction`] for formatters
 /// - `cluster_specifier:` — [`NewClusterSpecifierConfigFunction`] for cluster specifiers
 /// - `route_specifier:` — [`NewRouteSpecifierConfigFunction`] for route specifiers
+/// - `socket_interface:` — [`NewSocketInterfaceConfigFunction`] for socket interfaces
 /// - `stat_sink:` — [`NewStatSinkConfigFunction`] for stats sinks
 /// - `health_checker:` — [`NewHealthCheckerConfigFunction`] for health checkers
-/// - `early_header_mutation:` — [`NewEarlyHeaderMutationConfigFunction`] for early header
-///   mutations
+/// - `early_header_mutation:` — [`NewEarlyHeaderMutationConfigFunction`] for early header mutations
 /// - `header_formatter:` — [`NewHeaderFormatterConfigFunction`] for HTTP/1 header formatters
+/// - `tls_certificate_selector:` — [`NewTlsCertificateSelectorConfigFunction`] for TLS certificate
+///   selectors
+/// - `local_address_selector:` — [`NewLocalAddressSelectorConfigFunction`] for upstream local
+///   address selectors
+/// - `resource_monitor:` — [`NewResourceMonitorConfigFunction`] for resource monitors
+/// - `synchronous_feedback_resource_monitor:` —
+///   [`NewSynchronousFeedbackResourceMonitorConfigFunction`] for resource monitors with synchronous
+///   feedback
 ///
 /// # Examples
 ///
@@ -1037,6 +1216,13 @@ macro_rules! declare_all_init_functions {
       "NEW_ROUTE_SPECIFIER_CONFIG_FUNCTION"
     );
   };
+  (@register socket_interface : $fn:expr) => {
+    envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
+      envoy_proxy_dynamic_modules_rust_sdk::NEW_SOCKET_INTERFACE_CONFIG_FUNCTION,
+      $fn,
+      "NEW_SOCKET_INTERFACE_CONFIG_FUNCTION"
+    );
+  };
   (@register stat_sink : $fn:expr) => {
     envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
       envoy_proxy_dynamic_modules_rust_sdk::NEW_STAT_SINK_CONFIG_FUNCTION,
@@ -1063,6 +1249,34 @@ macro_rules! declare_all_init_functions {
       envoy_proxy_dynamic_modules_rust_sdk::NEW_HEADER_FORMATTER_CONFIG_FUNCTION,
       $fn,
       "NEW_HEADER_FORMATTER_CONFIG_FUNCTION"
+    );
+  };
+  (@register tls_certificate_selector : $fn:expr) => {
+    envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
+      envoy_proxy_dynamic_modules_rust_sdk::NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION,
+      $fn,
+      "NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION"
+    );
+  };
+  (@register local_address_selector : $fn:expr) => {
+    envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
+      envoy_proxy_dynamic_modules_rust_sdk::NEW_LOCAL_ADDRESS_SELECTOR_CONFIG_FUNCTION,
+      $fn,
+      "NEW_LOCAL_ADDRESS_SELECTOR_CONFIG_FUNCTION"
+    );
+  };
+  (@register resource_monitor : $fn:expr) => {
+    envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
+      envoy_proxy_dynamic_modules_rust_sdk::NEW_RESOURCE_MONITOR_CONFIG_FUNCTION,
+      $fn,
+      "NEW_RESOURCE_MONITOR_CONFIG_FUNCTION"
+    );
+  };
+  (@register synchronous_feedback_resource_monitor : $fn:expr) => {
+    $crate::set_factory_once!(
+      $crate::NEW_SYNCHRONOUS_FEEDBACK_RESOURCE_MONITOR_CONFIG_FUNCTION,
+      $fn,
+      "NEW_SYNCHRONOUS_FEEDBACK_RESOURCE_MONITOR_CONFIG_FUNCTION"
     );
   };
 }
@@ -1343,8 +1557,8 @@ pub static NEW_FORMATTER_CONFIG_FUNCTION: OnceLock<NewFormatterConfigFunction> =
 /// # Example
 ///
 /// ```
-/// use envoy_proxy_dynamic_modules_rust_sdk::*;
 /// use envoy_proxy_dynamic_modules_rust_sdk::formatter::*;
+/// use envoy_proxy_dynamic_modules_rust_sdk::*;
 ///
 /// fn program_init() -> bool {
 ///   true
@@ -1539,6 +1753,81 @@ macro_rules! declare_route_specifier_init_functions {
     }
   };
 }
+
+/// Declare the init functions for a socket interface dynamic module.
+///
+/// The first argument is the program init function with [`ProgramInitFunction`] type.
+/// The second argument is the factory function with [`NewSocketInterfaceConfigFunction`] type.
+///
+/// # Example
+///
+/// ```
+/// use envoy_proxy_dynamic_modules_rust_sdk::socket_interface::*;
+/// use envoy_proxy_dynamic_modules_rust_sdk::*;
+///
+/// fn program_init() -> bool {
+///   true
+/// }
+///
+/// fn new_socket_interface_config(
+///   _name: &str,
+///   _config: &[u8],
+/// ) -> Option<Box<dyn SocketInterfaceConfig>> {
+///   Some(Box::new(MySocketInterfaceConfig {}))
+/// }
+///
+/// struct MySocketInterfaceConfig {}
+///
+/// impl SocketInterfaceConfig for MySocketInterfaceConfig {
+///   fn ip_family_supported(&self, _domain: i32) -> bool {
+///     true
+///   }
+///   fn socket(&self, _creation: &SocketCreation) -> SocketCreationResult {
+///     SocketCreationResult::Error
+///   }
+/// }
+///
+/// declare_socket_interface_init_functions!(program_init, new_socket_interface_config);
+/// ```
+#[macro_export]
+macro_rules! declare_socket_interface_init_functions {
+  ($f:ident, $new_socket_interface_config_fn:expr) => {
+    $crate::ffi_export! {
+      fn envoy_dynamic_module_on_program_init() -> *const ::std::os::raw::c_char {
+        envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(
+          envoy_proxy_dynamic_modules_rust_sdk::NEW_SOCKET_INTERFACE_CONFIG_FUNCTION,
+          $new_socket_interface_config_fn,
+          "NEW_SOCKET_INTERFACE_CONFIG_FUNCTION"
+        );
+        if ($f()) {
+          envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_modules_abi_version.as_ptr()
+            as *const ::std::os::raw::c_char
+        } else {
+          ::std::ptr::null()
+        }
+      }
+      on_panic = ::std::ptr::null()
+    }
+  };
+}
+
+// =================================================================================================
+// Socket Interface Dynamic Module
+// =================================================================================================
+
+/// The function signature for creating a new socket interface configuration.
+///
+/// The `name` is the value of `socket_interface_name` from the socket interface configuration,
+/// allowing a single module to dispatch to different implementations. The `config` is the raw
+/// bytes from the `socket_interface_config` field. Returning `None` causes Envoy to fail to
+/// start.
+pub type NewSocketInterfaceConfigFunction =
+  fn(name: &str, config: &[u8]) -> Option<Box<dyn socket_interface::SocketInterfaceConfig>>;
+
+/// The global factory function for socket interfaces. This is set via the `socket_interface:` arm
+/// of [`declare_all_init_functions!`] and is not intended to be set directly.
+pub static NEW_SOCKET_INTERFACE_CONFIG_FUNCTION: OnceLock<NewSocketInterfaceConfigFunction> =
+  OnceLock::new();
 
 // =================================================================================================
 // Stats Sink Dynamic Module
@@ -1751,7 +2040,10 @@ pub static NEW_CLUSTER_CONFIG_FUNCTION: OnceLock<NewClusterConfigFunction> = Onc
 ///     envoy_cluster.pre_init_complete();
 ///   }
 ///
-///   fn new_load_balancer(&self, _envoy_lb: &dyn EnvoyClusterLoadBalancer) -> Option<Box<dyn ClusterLb>> {
+///   fn new_load_balancer(
+///     &self,
+///     _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+///   ) -> Option<Box<dyn ClusterLb>> {
 ///     Some(Box::new(MyClusterLb {}))
 ///   }
 /// }
@@ -1761,7 +2053,7 @@ pub static NEW_CLUSTER_CONFIG_FUNCTION: OnceLock<NewClusterConfigFunction> = Onc
 /// impl ClusterLb for MyClusterLb {
 ///   fn choose_host(
 ///     &mut self,
-///     _context: Option<&dyn ClusterLbContext>,
+///     _context: Option<&mut dyn ClusterLbContext>,
 ///     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
 ///   ) -> HostSelectionResult {
 ///     HostSelectionResult::NoHost
@@ -1933,7 +2225,7 @@ pub static NEW_CERT_VALIDATOR_CONFIG_FUNCTION: OnceLock<NewCertValidatorConfigFu
 /// impl CertValidatorConfig for MyCertValidatorConfig {
 ///   fn do_verify_cert_chain(
 ///     &self,
-///     _envoy_cert_validator: &EnvoyCertValidator,
+///     _envoy_cert_validator: &mut EnvoyCertValidator,
 ///     certs: &[&[u8]],
 ///     host_name: &str,
 ///     is_server: bool,
@@ -1971,6 +2263,99 @@ macro_rules! declare_cert_validator_init_functions {
     }
   };
 }
+
+// =============================================================================
+// TLS Certificate Selector
+// =============================================================================
+
+/// The function signature for creating a new TLS certificate selector configuration.
+///
+/// The `name` is the value of `selector_name` from the `dynamic_modules` TLS certificate selector
+/// configuration, allowing a single module to dispatch to different implementations. The `config`
+/// is the raw bytes from the `selector_config` field. `is_upstream` is true when the configuration
+/// is for upstream TLS contexts. The `envoy_config` handle defines and records metrics, provides
+/// the dynamic certificates and signals the end of the initialization, which the listeners and
+/// clusters that use the TLS context wait for. Dynamic certificates provided during this call, or
+/// before `signal_init_complete`, are available to the first handshake, unless the TLS context
+/// waits for its SDS validation context. Returning `None` causes Envoy to reject the TLS context
+/// configuration.
+pub type NewTlsCertificateSelectorConfigFunction =
+  fn(
+    name: &str,
+    config: &[u8],
+    is_upstream: bool,
+    envoy_config: std::sync::Arc<dyn tls_certificate_selector::EnvoyTlsCertificateSelectorConfig>,
+  ) -> Option<Box<dyn tls_certificate_selector::TlsCertificateSelectorConfig>>;
+
+/// Global function for creating TLS certificate selector configurations.
+pub static NEW_TLS_CERTIFICATE_SELECTOR_CONFIG_FUNCTION: OnceLock<
+  NewTlsCertificateSelectorConfigFunction,
+> = OnceLock::new();
+
+// =================================================================================================
+// Local Address Selector Dynamic Module
+// =================================================================================================
+
+/// The function signature for creating a new local address selector configuration.
+///
+/// The `name` is the value of `selector_name` from the `dynamic_modules` local address selector
+/// configuration, allowing a single module to dispatch to different implementations. The `config`
+/// is the raw bytes from the `selector_config` field. `cluster_name` is the name of the cluster
+/// that the selector is created for. A selector set in the bootstrap bind config is created for
+/// every cluster without its own bind config, including the xDS clusters, each with its own name.
+/// Envoy calls this once per cluster on the main thread. Returning `None` causes Envoy to reject
+/// the cluster.
+pub type NewLocalAddressSelectorConfigFunction =
+  fn(
+    name: &str,
+    config: &[u8],
+    cluster_name: &str,
+  ) -> Option<Box<dyn local_address_selector::LocalAddressSelectorConfig>>;
+
+/// Global function for creating local address selector configurations.
+pub static NEW_LOCAL_ADDRESS_SELECTOR_CONFIG_FUNCTION: OnceLock<
+  NewLocalAddressSelectorConfigFunction,
+> = OnceLock::new();
+
+// =================================================================================================
+// Resource Monitor Dynamic Module
+// =================================================================================================
+
+/// The function signature for creating a new resource monitor.
+///
+/// The `name` is the value of `resource_monitor_name` from the `dynamic_modules` resource monitor
+/// configuration, allowing a single module to dispatch to different implementations. The `config`
+/// is the raw bytes from the `resource_monitor_config` field. The `envoy_config` handle creates a
+/// [`resource_monitor::EnvoyResourceMonitorConfigScheduler`] while the configuration is being
+/// created. Returning `None` causes Envoy to fail to start.
+pub type NewResourceMonitorConfigFunction =
+  fn(
+    name: &str,
+    config: &[u8],
+    envoy_config: &mut resource_monitor::EnvoyResourceMonitorConfig,
+  ) -> Option<Box<dyn resource_monitor::ResourceMonitor>>;
+
+/// The global factory function for resource monitors. This is set via the `resource_monitor:` arm
+/// of [`declare_all_init_functions!`] and is not intended to be set directly.
+pub static NEW_RESOURCE_MONITOR_CONFIG_FUNCTION: OnceLock<NewResourceMonitorConfigFunction> =
+  OnceLock::new();
+
+/// The function signature for creating a new resource monitor with synchronous feedback.
+///
+/// The `name` and `config` are the same as for [`NewResourceMonitorConfigFunction`]. The SDK calls
+/// this factory first, and calls the `resource_monitor:` factory only when it returns `None`.
+pub type NewSynchronousFeedbackResourceMonitorConfigFunction =
+  fn(
+    name: &str,
+    config: &[u8],
+  ) -> Option<Box<dyn resource_monitor::SynchronousFeedbackResourceMonitor>>;
+
+/// The global factory function for resource monitors with synchronous feedback. This is set via
+/// the `synchronous_feedback_resource_monitor:` arm of [`declare_all_init_functions!`] and is not
+/// intended to be set directly.
+pub static NEW_SYNCHRONOUS_FEEDBACK_RESOURCE_MONITOR_CONFIG_FUNCTION: OnceLock<
+  NewSynchronousFeedbackResourceMonitorConfigFunction,
+> = OnceLock::new();
 
 // =============================================================================
 // Config Validator
@@ -2033,7 +2418,7 @@ pub static NEW_CONFIG_VALIDATOR_CONFIG_FUNCTION: OnceLock<NewConfigValidatorConf
 #[macro_export]
 macro_rules! declare_config_validator_init_functions {
   ($f:ident, $new_config_validator_config_fn:expr) => {
-    #[no_mangle]
+    #[export_name = $crate::__export_name!("envoy_dynamic_module_on_program_init")]
     pub extern "C" fn envoy_dynamic_module_on_program_init() -> *const ::std::os::raw::c_char {
       match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         envoy_proxy_dynamic_modules_rust_sdk::set_factory_once!(

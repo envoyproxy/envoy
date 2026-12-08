@@ -28,6 +28,9 @@ type BodyBuffer interface {
 
 // HeaderMap is an interface that provides access to the request and response headers.
 // This should be implemented by the SDK or runtime.
+//
+// Envoy does not check the names and values given to Set and Add. Check any that come from
+// request data or other untrusted input with IsValidHeaderName and IsValidHeaderValue first.
 type HeaderMap interface {
 	// Get retrieves the header values for a given key. If the key does not exist,
 	// nil will be returned.
@@ -89,6 +92,32 @@ const (
 	// reset was sent on the stream (allowing for retry).
 	HttpFilterStreamResetReasonLocalRefusedStreamReset
 )
+
+// FilterStateLifeSpan specifies the lifespan of a filter state entry. Corresponds to
+// envoy_dynamic_module_type_filter_state_life_span.
+type FilterStateLifeSpan uint32
+
+const (
+	FilterStateLifeSpanFilterChain FilterStateLifeSpan = iota
+	FilterStateLifeSpanRequest
+	FilterStateLifeSpanConnection
+)
+
+// FilterStateStreamSharing specifies the upstream connection sharing option of a filter state
+// entry. Corresponds to envoy_dynamic_module_type_filter_state_stream_sharing.
+type FilterStateStreamSharing uint32
+
+const (
+	FilterStateStreamSharingNone FilterStateStreamSharing = iota
+	FilterStateStreamSharingSharedWithUpstreamConnection
+	FilterStateStreamSharingSharedWithUpstreamConnectionOnce
+)
+
+// FilterStateObjectDestroyer is optionally implemented by values passed to SetFilterStateObject.
+// OnFilterStateObjectDestroy is called once when Envoy destroys the filter state entry.
+type FilterStateObjectDestroyer interface {
+	OnFilterStateObjectDestroy()
+}
 
 // Span is a tracing span associated with the current HTTP stream. It is owned by Envoy and is
 // valid for the lifetime of the HTTP stream. Modules MUST NOT call Finish on the active span
@@ -153,6 +182,10 @@ type ChildSpan interface {
 
 // HttpFilterHandle is the interface that provides access to the plugin's context and configuration.
 // This should be implemented by the SDK or runtime.
+//
+// Envoy does not check the header names and values given to local replies, callouts and streams.
+// Check any that come from request data or other untrusted input with IsValidHeaderName and
+// IsValidHeaderValue first.
 type HttpFilterHandle interface {
 	// GetMetadataString retrieves the dynamic metadata string value of the stream.
 	// Returns metadata value if found, otherwise an empty UnsafeEnvoyBuffer.
@@ -246,6 +279,10 @@ type HttpFilterHandle interface {
 	// SetFilterState sets the serialized filter state value of the stream.
 	SetFilterState(key string, value []byte)
 
+	// SetFilterStateValue sets the serialized filter state value of the stream with the given
+	// lifespan and upstream connection sharing options.
+	SetFilterStateValue(key string, value []byte, lifeSpan FilterStateLifeSpan, streamSharing FilterStateStreamSharing) bool
+
 	// SetFilterStateTyped sets the typed filter state value stored under the given key. The key
 	// MUST match a registered ObjectFactory; the bytes are passed to createFromBytes on that
 	// factory. This is the form required for interop with built-in Envoy filters that read filter
@@ -282,6 +319,14 @@ type HttpFilterHandle interface {
 	// HasFilterState checks whether a filter state entry with the given key exists, regardless of
 	// its type. Unlike the getter methods, this does not read or serialize the stored object.
 	HasFilterState(key string) bool
+
+	// SetFilterStateObject stores a Go value in the filter state without serializing it.
+	// Returns false if the filter state is not accessible or the key exists with a different
+	// lifespan; the value is destroyed in that case.
+	SetFilterStateObject(key string, value any, lifeSpan FilterStateLifeSpan) bool
+
+	// GetFilterStateObject returns the value stored with SetFilterStateObject under the given key.
+	GetFilterStateObject(key string) (any, bool)
 
 	// GetData retrieves internal data stored for cross-phase communication.
 	// This data is not included in DynamicMetadata responses.
@@ -383,6 +428,11 @@ type HttpFilterHandle interface {
 	// event hook returns.
 	GetUpstreamRemoteAddress() (UnsafeEnvoyBuffer, bool)
 
+	// GetDownstreamDirectRemoteAddress returns the downstream socket peer address, including
+	// the port, before XFF processing. Returns an empty buffer and false if unavailable.
+	// The buffer is owned by Envoy and is valid until the current event hook returns.
+	GetDownstreamDirectRemoteAddress() (UnsafeEnvoyBuffer, bool)
+
 	// GetUpstreamHostsAttempted returns the upstream host addresses in attempt order. The buffers
 	// are owned by Envoy and are valid until the current event hook returns.
 	GetUpstreamHostsAttempted() []UnsafeEnvoyBuffer
@@ -403,6 +453,10 @@ type HttpFilterHandle interface {
 	// SendGoAwayAndClose sends a GOAWAY frame to the downstream and closes the connection. If
 	// graceful is true, a graceful drain is initiated before closing.
 	SendGoAwayAndClose(graceful bool)
+
+	// DrainConnectionUponCompletion marks the downstream connection to be drained once the
+	// current HTTP stream completes.
+	DrainConnectionUponCompletion()
 
 	// RecreateStream recreates the HTTP stream, optionally with new headers (or with the original
 	// headers if headers is nil). Useful for internal redirects or request retries. After a
@@ -468,9 +522,9 @@ type HttpFilterHandle interface {
 	// GetScheduler retrieves the scheduler related to this stream plugin for asynchronous
 	// operations.
 	//
-	// NOTE: This MUST only be called during OnRequest* or OnResponse* callbacks. But then the
-	// returned Scheduler can be used later even outside of the callbacks and even at other
-	// threads.
+	// NOTE: This MUST only be called on the worker thread that processes the request, i.e. during
+	// OnRequest* or OnResponse* callbacks. But then the returned Scheduler can be used later even
+	// outside of the callbacks and even at other threads.
 	GetScheduler() Scheduler
 
 	// Log will log the given message via the host environment's logging mechanism.
@@ -510,16 +564,20 @@ type HttpFilterHandle interface {
 	StartHttpStream(cluster string, headers [][2]string, body []byte, endOfStream bool, timeoutMs uint64,
 		cb HttpStreamCallback) (HttpCalloutInitResult, uint64)
 
-	// SendHttpStreamData sends data on an existing HTTP stream. Returns true if the data was
-	// sent successfully.
+	// SendHttpStreamData sends data on an existing HTTP stream. Returns false if the stream does
+	// not exist, and true otherwise. When Envoy reset the stream and did not call the reset
+	// callback yet, the data is dropped, and the reset callback follows unless the filter is
+	// destroyed first.
 	//
 	// NOTE: This method should only be called during OnRequest* or OnResponse* callbacks or
 	// from a scheduled function, so that it runs on the thread where the stream is being
 	// processed.
 	SendHttpStreamData(streamID uint64, body []byte, endOfStream bool) bool
 
-	// SendHttpStreamTrailers sends trailers on an existing HTTP stream. Returns true if the
-	// trailers were sent successfully.
+	// SendHttpStreamTrailers sends trailers on an existing HTTP stream. Returns false if the
+	// stream does not exist, and true otherwise. When Envoy reset the stream and did not call the
+	// reset callback yet, the trailers are dropped, and the reset callback follows unless the
+	// filter is destroyed first.
 	//
 	// NOTE: This method should only be called during OnRequest* or OnResponse* callbacks or
 	// from a scheduled function, so that it runs on the thread where the stream is being
@@ -573,6 +631,10 @@ type HttpFilterHandle interface {
 // HttpFilterConfigHandle is the per-filter-config handle exposed to HttpFilterConfig
 // implementations. It supports config-scoped logging, metric definition, generic secret
 // subscription, and async I/O via HttpCallout / StartHttpStream from the main thread.
+//
+// Envoy does not check the header names and values given to callouts and streams. Check any that
+// come from request data or other untrusted input with IsValidHeaderName and IsValidHeaderValue
+// first.
 type HttpFilterConfigHandle interface {
 	CommonHandle
 
@@ -620,19 +682,24 @@ type HttpFilterConfigHandle interface {
 		timeoutMs uint64, cb HttpStreamCallback) (HttpCalloutInitResult, uint64)
 
 	// SendHttpStreamData sends data on an existing HTTP stream started via StartHttpStream.
-	// Returns true if the data was sent successfully.
+	// Returns false if the stream does not exist, and true otherwise. When Envoy reset the stream
+	// and did not call the reset callback yet, the data is dropped, and the reset callback
+	// follows unless the configuration is destroyed first.
 	SendHttpStreamData(streamID uint64, body []byte, endOfStream bool) bool
 
 	// SendHttpStreamTrailers sends trailers on an existing HTTP stream started via StartHttpStream.
-	// Returns true if the trailers were sent successfully.
+	// Returns false if the stream does not exist, and true otherwise. When Envoy reset the stream
+	// and did not call the reset callback yet, the trailers are dropped, and the reset callback
+	// follows unless the configuration is destroyed first.
 	SendHttpStreamTrailers(streamID uint64, trailers [][2]string) bool
 
 	// ResetHttpStream resets an existing HTTP stream started via StartHttpStream.
 	ResetHttpStream(streamID uint64)
 
 	// GetScheduler retrieves a scheduler for deferred task execution in the config context.
-	// This should be called only during the plugin configuration phase, and the returned
-	// Scheduler can be used later even outside of the callbacks and at other threads.
+	// This MUST only be called on the main thread, e.g. during the plugin configuration phase.
+	// But then the returned Scheduler can be used later even outside of the callbacks and at
+	// other threads.
 	GetScheduler() Scheduler
 
 	// RecordHistogramValue records the given value to the histogram metric. The order and
@@ -691,4 +758,12 @@ type HttpFilterConfigHandle interface {
 	// The buffer aliases Envoy memory and must not be retained across events. Copy it if it needs
 	// to outlive the current callback.
 	GetGenericSecret(id GenericSecretID) (UnsafeEnvoyBuffer, bool)
+
+	// GetLoadShedPoint returns a load shed point of the overload manager by name, to shed load at
+	// the plugin's own point of the request processing. It returns nil if the overload manager has
+	// no load shed point with the name, the filter is an upstream filter, or the listener of its
+	// filter chain bypasses the overload manager. Filters that the route configuration creates,
+	// such as those of a per-route filter chain, and filters of a filter chain that FCDS delivers
+	// do not see the bypass and get the load shed point.
+	GetLoadShedPoint(name string) LoadShedPoint
 }

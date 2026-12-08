@@ -17,6 +17,7 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/stats/symbol_table.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 
 #include "absl/status/status.h"
@@ -101,14 +102,14 @@ RevConCluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) 
 
   ENVOY_LOG(debug, "reverse_connection: using host identifier: {}", final_host_id);
 
-  Upstream::HostSharedPtr created_host;
-  auto response = parent_->checkAndCreateHost(final_host_id, created_host);
+  bool post_add_pending_hosts = false;
+  auto response = parent_->checkAndCreateHost(final_host_id, post_add_pending_hosts);
 
-  if (created_host != nullptr) {
+  if (post_add_pending_hosts) {
     std::weak_ptr<RevConCluster> weak_parent = parent_;
-    parent_->dispatcher_.post([weak_parent, created_host]() {
+    parent_->dispatcher_.post([weak_parent]() {
       if (auto parent = weak_parent.lock()) {
-        parent->addHostToHostSet(created_host);
+        parent->addPendingHosts();
       }
     });
   }
@@ -116,10 +117,9 @@ RevConCluster::LoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) 
   return response;
 }
 
-Upstream::HostSelectionResponse
-RevConCluster::checkAndCreateHost(absl::string_view host_id,
-                                  Upstream::HostSharedPtr& created_host) {
-  created_host = nullptr;
+Upstream::HostSelectionResponse RevConCluster::checkAndCreateHost(absl::string_view host_id,
+                                                                  bool& post_add_pending_hosts) {
+  post_add_pending_hosts = false;
   // Get the SocketManager to resolve cluster ID to node ID.
   // The bootstrap extension is validated during cluster creation, and TLS is initialized before
   // request handling, so socket_manager should always be available.
@@ -129,6 +129,10 @@ RevConCluster::checkAndCreateHost(absl::string_view host_id,
   // Use SocketManager to resolve the key to a node ID.
   std::string node_id = socket_manager->getNodeWithSocket(std::string(host_id));
   ENVOY_LOG(debug, "reverse_connection: resolved key '{}' to node: '{}'", host_id, node_id);
+  if (node_id.empty()) {
+    upstream_rq_all_tunnels_draining_->inc();
+    return {nullptr};
+  }
 
   {
     absl::ReaderMutexLock rlock(host_map_lock_);
@@ -137,8 +141,12 @@ RevConCluster::checkAndCreateHost(absl::string_view host_id,
     auto host_itr = host_map_.find(node_id);
     if (host_itr != host_map_.end()) {
       ENVOY_LOG(debug, "reverse_connection: reusing existing host for {}.", node_id);
-      Upstream::HostSharedPtr host = host_itr->second;
-      return {host};
+      HostEntry& entry = host_itr->second;
+      // Store only when the bit is clear, so requests to one node write the entry once per round.
+      if (!entry.chosen_.load(std::memory_order_relaxed)) {
+        entry.chosen_.store(true, std::memory_order_relaxed);
+      }
+      return {entry.host_};
     }
   }
 
@@ -148,7 +156,8 @@ RevConCluster::checkAndCreateHost(absl::string_view host_id,
   auto host_itr2 = host_map_.find(node_id);
   if (host_itr2 != host_map_.end()) {
     ENVOY_LOG(debug, "reverse_connection: host already created for {} during contention.", node_id);
-    return {host_itr2->second};
+    host_itr2->second.chosen_.store(true, std::memory_order_relaxed);
+    return {host_itr2->second.host_};
   }
 
   // Create a custom address that uses the UpstreamReverseSocketInterface.
@@ -171,48 +180,66 @@ RevConCluster::checkAndCreateHost(absl::string_view host_id,
   Upstream::HostSharedPtr host(std::move(host_result.value()));
   ENVOY_LOG(trace, "reverse_connection: created HostImpl {} for {}.", *host, node_id);
 
-  host_map_[node_id] = host;
-  created_host = host;
+  host_map_.try_emplace(node_id, host);
+  pending_hosts_.push_back(host);
+  post_add_pending_hosts = pending_hosts_.size() == 1;
   return {host};
 }
 
-void RevConCluster::addHostToHostSet(Upstream::HostSharedPtr host) {
-  const auto& first_host_set = priority_set_.getOrCreateHostSet(0);
-  Upstream::HostVectorSharedPtr all_hosts(new Upstream::HostVector(first_host_set.hosts()));
-  all_hosts->emplace_back(host);
-  ENVOY_LOG(debug, "reverse_connection: adding host to priority set, total hosts: {}",
-            all_hosts->size());
+void RevConCluster::addPendingHosts() {
+  Upstream::HostVector hosts_added;
+  {
+    absl::WriterMutexLock wlock(host_map_lock_);
+    hosts_added.swap(pending_hosts_);
+  }
+  // cleanup() adds the queued hosts itself when it runs first.
+  if (hosts_added.empty()) {
+    return;
+  }
+
+  const auto& current_hosts = priority_set_.getOrCreateHostSet(0).hosts();
+  auto all_hosts = std::make_shared<Upstream::HostVector>();
+  all_hosts->reserve(current_hosts.size() + hosts_added.size());
+  all_hosts->insert(all_hosts->end(), current_hosts.begin(), current_hosts.end());
+  all_hosts->insert(all_hosts->end(), hosts_added.begin(), hosts_added.end());
+  ENVOY_LOG(debug, "reverse_connection: adding {} hosts to priority set, total hosts: {}",
+            hosts_added.size(), all_hosts->size());
   priority_set_.updateHosts(
       0, Upstream::HostSetImpl::partitionHosts(all_hosts, Upstream::HostsPerLocalityImpl::empty()),
-      {}, {std::move(host)}, {}, std::nullopt, std::nullopt);
+      {}, hosts_added, {}, std::nullopt, std::nullopt);
 }
 
 void RevConCluster::cleanup() {
+  Upstream::HostVector hosts_added;
   Upstream::HostVector to_be_removed;
-  Upstream::HostVectorSharedPtr keeping_hosts;
+  auto keeping_hosts = std::make_shared<Upstream::HostVector>();
 
   {
     absl::WriterMutexLock wlock(host_map_lock_);
-    keeping_hosts = std::make_shared<Upstream::HostVector>();
+    // Queued hosts join this update, since the rebuilt host vector below holds every host in
+    // host_map_ and the queued add then finds nothing to add. A queued host still has its chosen_
+    // bit set, since only this function clears it and it empties the queue first, so this scan
+    // keeps every host it adds.
+    hosts_added.swap(pending_hosts_);
 
     for (auto iter = host_map_.begin(); iter != host_map_.end();) {
-      const auto& host = iter->second;
-      if (!host->used()) {
-        ENVOY_LOG(debug, "Removing stale host: {}", *host);
-        to_be_removed.push_back(host);
+      HostEntry& entry = iter->second;
+      if (!entry.chosen_.exchange(false, std::memory_order_relaxed) && !entry.host_->used()) {
+        ENVOY_LOG(debug, "Removing stale host: {}", *entry.host_);
+        to_be_removed.push_back(entry.host_);
         host_map_.erase(iter++);
       } else {
-        keeping_hosts->push_back(host);
+        keeping_hosts->push_back(entry.host_);
         ++iter;
       }
     }
   }
 
-  if (!to_be_removed.empty()) {
+  if (!hosts_added.empty() || !to_be_removed.empty()) {
     priority_set_.updateHosts(0,
                               Upstream::HostSetImpl::partitionHosts(
                                   keeping_hosts, Upstream::HostsPerLocalityImpl::empty()),
-                              {}, {}, to_be_removed, std::nullopt, std::nullopt);
+                              {}, hosts_added, to_be_removed, std::nullopt, std::nullopt);
   }
 
   cleanup_timer_->enableTimer(cleanup_interval_);
@@ -229,11 +256,11 @@ BootstrapReverseConnection::UpstreamSocketManager* RevConCluster::getUpstreamSoc
   ASSERT(upstream_socket_interface != nullptr,
          "Socket interface type should be validated during cluster creation");
 
-  // TLS is initialized in onServerInitialized() which is called after cluster creation but before
+  // TLS is initialized in onWorkerThreadInitialized() which is called before
   // request handling, so it should always be available when this method is called.
   auto* tls_registry = upstream_socket_interface->getLocalRegistry();
   ASSERT(tls_registry != nullptr,
-         "TLS should be initialized by onServerInitialized() before request handling");
+         "TLS should be initialized by onWorkerThreadInitialized() before request handling");
 
   return tls_registry->socketManager();
 }
@@ -291,6 +318,14 @@ RevConCluster::RevConCluster(
       cleanup_interval_(std::chrono::milliseconds(
           PROTOBUF_GET_MS_OR_DEFAULT(rev_con_config, cleanup_interval, 60000))),
       cleanup_timer_(dispatcher_.createTimer([this]() -> void { cleanup(); })) {
+  if (!creation_status.ok()) {
+    return;
+  }
+  upstream_rq_all_tunnels_draining_ = &info()->statsScope().counterFromStatName(
+      Stats::StatNameManagedStorage("upstream_rq_all_tunnels_draining",
+                                    info()->statsScope().symbolTable())
+          .statName());
+
   // Create the host-id formatter from the format string.
   auto formatter_or_error = Envoy::Formatter::FormatterImpl::create(
       rev_con_config.host_id_format(), /*omit_empty_values=*/false,

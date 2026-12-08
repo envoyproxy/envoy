@@ -993,8 +993,19 @@ Current supported substitution commands include:
   HTTP
     An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
     optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
+    the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. Only the
+    first occurrence of the header is logged. If none of the headers are present ``"-"`` symbol will be in the log.
+
+  TCP/UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
+``%REQUEST_HEADER_MULTI(X?Y):Z%`` / ``%REQ_MULTI(X?Y):Z%``
+  HTTP
+    An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
+    optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
     the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. If
-    none of the headers are present ``"-"`` symbol will be in the log.
+    none of the headers are present ``"-"`` symbol will be in the log. Unlike ``REQUEST_HEADER`` and ``REQ``,
+    this command will log all occurrences of the resolved header delimited by the header name.
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
@@ -1006,9 +1017,23 @@ Current supported substitution commands include:
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
 
+``%RESPONSE_HEADER_MULTI(X?Y):Z%`` / ``%RESP_MULTI(X?Y):Z%``
+  HTTP
+    Same as ``%REQUEST_HEADER_MULTI(X?Y):Z%`` but taken from HTTP response headers.
+
+  TCP/UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
 ``%RESPONSE_TRAILER(X?Y):Z%`` / ``%TRAILER(X?Y):Z%``
   HTTP
     Same as ``%REQUEST_HEADER(X?Y):Z%`` but taken from HTTP response trailers.
+
+  TCP/UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
+``%RESPONSE_TRAILER_MULTI(X?Y):Z%`` / ``%TRAILER_MULTI(X?Y):Z%``
+  HTTP
+    Same as ``%REQUEST_HEADER_MULTI(X?Y):Z%`` but taken from HTTP response trailers.
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
@@ -1451,6 +1476,13 @@ Current supported substitution commands include:
   UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
 
+``%DOWNSTREAM_PEER_CERT_CHAIN%``
+  HTTP/TCP/THRIFT
+    The client certificate chain used to establish the downstream TLS connection in URL-encoded PEM format.
+    The certificate chain includes the leaf certificate.
+  UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
 ``%TLS_JA3_FINGERPRINT%``
   HTTP/TCP/Thrift
     The JA3 fingerprint (MD5 hash) of the TLS Client Hello message from the downstream connection.
@@ -1613,6 +1645,9 @@ Current supported substitution commands include:
 
 ``%HOSTNAME%``
   The system hostname.
+
+``%ENVOY_VERSION%``
+  The version string of the Envoy binary, including the repository revision and the build type.
 
 ``%LOCAL_REPLY_BODY%``
   The body text for the requests rejected by the Envoy.
@@ -1860,6 +1895,11 @@ Current supported substitution commands include:
     * Lists become lists, provided all values can coerce to JSON-representable types.
 
     ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
+
+    Typed dynamic metadata is read through ``metadata.typed_filter_metadata``. For example,
+    ``%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens)%`` logs the
+    output token count published by the :ref:`AI Protocol Manager
+    <config_http_filters_ai_protocol_manager_token_usage_cel>` as a number.
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.

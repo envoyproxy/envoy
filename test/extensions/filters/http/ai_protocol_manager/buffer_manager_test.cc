@@ -10,11 +10,11 @@
 #include "test/extensions/filters/http/ai_protocol_manager/fake_bridge.h"
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-using testing::Invoke;
 using testing::NiceMock;
 
 namespace Envoy {
@@ -160,17 +160,17 @@ public:
   BufferManagerTest() {
     // The in-memory buffer delivers write completions via dispatcher.post().
     // Capture those callbacks so the test can run the event loop deterministically.
-    ON_CALL(dispatcher_, post(testing::_)).WillByDefault(Invoke([this](Event::PostCb cb) {
+    ON_CALL(dispatcher_, post(testing::_)).WillByDefault([this](Event::PostCb cb) {
       posted_.push_back(std::move(cb));
-    }));
+    });
     // The manager creates its replay callback on first replay, so the mock is manufactured on
     // demand: arming a one-shot expectation up front would leave it unmet in every test that
     // never replays.
     ON_CALL(dispatcher_, createSchedulableCallback_(testing::_))
-        .WillByDefault(Invoke([this](std::function<void()> cb) -> Event::SchedulableCallback* {
+        .WillByDefault([this](std::function<void()> cb) -> Event::SchedulableCallback* {
           replay_cb_ = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_, cb);
           return replay_cb_;
-        }));
+        });
     resetManager(factory_);
   }
 
@@ -466,7 +466,7 @@ TEST_F(BufferManagerTest, TerminalReplayDoneDetachesManagerSynchronously) {
 
 // Managers share one bridge and take its replay handler slot only for the duration of a range, so
 // a second manager on the same bridge can replay after the first is done. Holding the slot would
-// trip setReplayHandler()'s ASSERT here.
+// trip setWriteResumeCallback()'s ASSERT here.
 TEST_F(BufferManagerTest, ManagersTakeTheBridgeReplaySlotInTurn) {
   Buffer::OwnedImpl body("first");
   manager_->onData(body);
@@ -485,6 +485,35 @@ TEST_F(BufferManagerTest, ManagersTakeTheBridgeReplaySlotInTurn) {
   drain();
   EXPECT_TRUE(second_done);
   EXPECT_EQ(bridge_->injected_.toString(), "firstsecond");
+}
+
+// Destroying an idle sibling BufferManager on the same bridge must not clear the active manager's
+// write-resume callback while it is paused on write back-pressure.
+TEST_F(BufferManagerTest, DestroyingIdleSiblingDoesNotClearActiveWriteResumeCallback) {
+  bridge_->raiseWriteWatermark();
+
+  Buffer::OwnedImpl body("active");
+  manager_->onData(body);
+  manager_->endStream();
+  replayAll();
+  drain();
+  ASSERT_FALSE(replay_done_);
+  ASSERT_EQ(bridge_->injected_.toString(), "");
+
+  {
+    BufferManager idle_sibling(manager_config_, factory_, *bridge_);
+    Buffer::OwnedImpl other("idle");
+    idle_sibling.onData(other);
+    idle_sibling.endStream();
+    drain();
+  } // ~BufferManager() -> onDestroy() -> cancelReplay() while manager_ owns write_resume_cb_.
+
+  bridge_->lowerWriteWatermark();
+  ASSERT_TRUE(replay_cb_->enabled());
+  replay_cb_->invokeCallback();
+  drain();
+  EXPECT_TRUE(replay_done_);
+  EXPECT_EQ(bridge_->injected_.toString(), "active");
 }
 
 // With no body offloaded the manager reports empty(), so the caller knows there is
@@ -598,6 +627,155 @@ TEST_F(BufferManagerTest, SerializesAndCoalescesQueuedWrites) {
   EXPECT_EQ(bridge_->injected_.toString(), chunk + chunk + chunk);
 }
 
+// The terminal write is the store's commit signal. When the last data write has
+// already drained the backlog before endStream() arrives, the manager still
+// issues one zero-length write carrying end_stream, and replay waits for it.
+TEST_F(BufferManagerTest, EndStreamAfterDrainedBacklogIssuesTerminalWrite) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(buffer->write_calls_, 1);
+  drain();
+
+  manager_->endStream();
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), 0));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
+
+  replayAll();
+  drain();
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_TRUE(replay_done_);
+  EXPECT_EQ(bridge_->injected_.toString(), chunk);
+}
+
+// endStream() while a data write is in flight is carried by one zero-length
+// follow-up write.
+TEST_F(BufferManagerTest, EndStreamDuringInFlightWriteIssuesOneTerminalWrite) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame);
+  manager_->endStream();
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(buffer->write_calls_, 1);
+
+  replayAll();
+  drain();
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), 0));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
+  EXPECT_TRUE(replay_done_);
+}
+
+// A last frame passed with end_stream is written once, carrying end_stream.
+TEST_F(BufferManagerTest, FinalFrameWithEndStreamIsWrittenOnce) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame, /*end_stream=*/true);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  manager_->endStream();
+  EXPECT_EQ(buffer->write_calls_, 1);
+
+  replayAll();
+  drain();
+  EXPECT_EQ(buffer->write_calls_, 1);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size()));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(true));
+  EXPECT_TRUE(replay_done_);
+  EXPECT_EQ(bridge_->injected_.toString(), chunk);
+}
+
+// A last frame passed with end_stream during an in-flight write goes down in the
+// follow-up write, which carries end_stream.
+TEST_F(BufferManagerTest, FinalFrameWithEndStreamDuringInFlightWriteFoldsIntoFollowUp) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  const std::string tail(16, 'y');
+  Buffer::OwnedImpl frame(chunk);
+  Buffer::OwnedImpl last_frame(tail);
+  manager_->onData(frame);
+  manager_->onData(last_frame, /*end_stream=*/true);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(buffer->write_calls_, 1);
+
+  replayAll();
+  drain();
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), tail.size()));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
+  EXPECT_TRUE(replay_done_);
+  EXPECT_EQ(bridge_->injected_.toString(), chunk + tail);
+}
+
+// An empty end_stream frame after the backlog has drained is a zero-length
+// terminal write.
+TEST_F(BufferManagerTest, EmptyFinalFrameAfterDrainedBacklogIssuesTerminalWrite) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+  drain();
+
+  Buffer::OwnedImpl empty;
+  manager_->onData(empty, /*end_stream=*/true);
+  EXPECT_EQ(buffer->write_calls_, 2);
+  EXPECT_THAT(buffer->write_sizes_, testing::ElementsAre(chunk.size(), 0));
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(false, true));
+
+  replayAll();
+  drain();
+  EXPECT_TRUE(replay_done_);
+  EXPECT_EQ(bridge_->injected_.toString(), chunk);
+}
+
+// A small body passed with end_stream stays in memory and creates no store.
+TEST_F(BufferManagerTest, FinalFrameWithEndStreamWithinInMemoryTierCreatesNoStore) {
+  manager_config_.max_in_memory_bytes = 1024;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl body("{}");
+  manager_->onData(body, /*end_stream=*/true);
+  manager_->endStream();
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+
+  replayAll();
+  ASSERT_NE(replay_cb_, nullptr);
+  replay_cb_->invokeCallback();
+  EXPECT_TRUE(replay_done_);
+  EXPECT_EQ(bridge_->injected_.toString(), "{}");
+}
+
+// Data after end of stream is reported and dropped.
+TEST_F(BufferManagerTest, DataAfterEndStreamIsReportedAndDropped) {
+  resetManager(posting_factory_);
+
+  const std::string chunk(64 * 1024, 'x');
+  Buffer::OwnedImpl frame(chunk);
+  manager_->onData(frame, /*end_stream=*/true);
+  PostingExternalBuffer* buffer = posting_factory_.last_;
+  ASSERT_NE(buffer, nullptr);
+
+  Buffer::OwnedImpl late("late");
+  EXPECT_ENVOY_BUG(manager_->onData(late), "data after end of stream");
+  drain();
+  EXPECT_THAT(buffer->write_end_streams_, testing::ElementsAre(true));
+}
+
 // When the chain we replay into is backed up before replay starts, no data is
 // injected until the back-pressure is released.
 TEST_F(BufferManagerTest, ReplayPausesUnderBackPressure) {
@@ -609,7 +787,7 @@ TEST_F(BufferManagerTest, ReplayPausesUnderBackPressure) {
 
   // The chain signals back-pressure before replay begins.
   ASSERT_TRUE(bridge_->subscribed_);
-  bridge_->raiseReplayWatermark();
+  bridge_->raiseWriteWatermark();
 
   // Draining completes the write and starts replay, but replay is paused: no
   // chunk is read or injected while the high watermark is held.
@@ -620,7 +798,7 @@ TEST_F(BufferManagerTest, ReplayPausesUnderBackPressure) {
   // Releasing back-pressure schedules the resume off the watermark callback stack
   // (deferred so we never read/inject reentrantly from within it); firing the
   // continuation runs replay to completion.
-  bridge_->lowerReplayWatermark();
+  bridge_->lowerWriteWatermark();
   ASSERT_TRUE(replay_cb_->enabled());
   replay_cb_->invokeCallback();
   drain();
@@ -635,7 +813,7 @@ TEST_F(BufferManagerTest, ReplayResumesMidStream) {
   const std::string big(200 * 1024, 'x'); // 4 chunks of 64KiB + remainder.
   // The chain raises its replay high watermark right after the first injected
   // chunk; the loop must then stop until it is released.
-  bridge_->raise_replay_watermark_at_inject_ = 1;
+  bridge_->raise_write_watermark_at_inject_ = 1;
   Buffer::OwnedImpl body(big);
   manager_->onData(body);
   manager_->endStream();
@@ -652,7 +830,7 @@ TEST_F(BufferManagerTest, ReplayResumesMidStream) {
   // stack (deferred to avoid reentrant read/inject) and the continuation runs
   // replay to completion.
   ASSERT_TRUE(bridge_->subscribed_);
-  bridge_->lowerReplayWatermark();
+  bridge_->lowerWriteWatermark();
   ASSERT_TRUE(replay_cb_->enabled());
   replay_cb_->invokeCallback();
   EXPECT_TRUE(replay_done_);
@@ -669,20 +847,20 @@ TEST_F(BufferManagerTest, NestedWatermarksRequireBalancedRelease) {
   replayAll();
 
   ASSERT_TRUE(bridge_->subscribed_);
-  bridge_->raiseReplayWatermark();
-  bridge_->raiseReplayWatermark();
+  bridge_->raiseWriteWatermark();
+  bridge_->raiseWriteWatermark();
   drain();
   EXPECT_EQ(bridge_->inject_calls_, 0);
 
   // One release is not enough to resume.
-  bridge_->lowerReplayWatermark();
+  bridge_->lowerWriteWatermark();
   drain();
   EXPECT_EQ(bridge_->inject_calls_, 0);
   EXPECT_FALSE(replay_done_);
 
   // Balanced release schedules the resume off the watermark callback stack; the
   // continuation runs replay to completion.
-  bridge_->lowerReplayWatermark();
+  bridge_->lowerWriteWatermark();
   ASSERT_TRUE(replay_cb_->enabled());
   replay_cb_->invokeCallback();
   drain();
@@ -757,14 +935,16 @@ TEST_F(BufferManagerTest, ResumeSkipsReadWhileOneInFlight) {
   manager_->endStream();
   replayAll();
 
-  // Run just the write completion: replay starts and posts its first read (now in
+  // Run the data write completion, then the zero-length terminal write it
+  // triggers: replay starts after the second and posts its first read (now in
   // flight, not yet completed).
+  runOnePosted();
   runOnePosted();
 
   // A watermark cycle schedules a resume while the read is still in flight.
   ASSERT_TRUE(bridge_->subscribed_);
-  bridge_->raiseReplayWatermark();
-  bridge_->lowerReplayWatermark();
+  bridge_->raiseWriteWatermark();
+  bridge_->lowerWriteWatermark();
   ASSERT_TRUE(replay_cb_->enabled());
   // The continuation finds a read in flight and returns without issuing another.
   replay_cb_->invokeCallback();
@@ -806,7 +986,7 @@ TEST_F(BufferManagerTest, InjectRespectsWatermarkBackpressure) {
   drain();
 
   // Set bridge to raise high watermark on the first injected chunk.
-  bridge_->raise_replay_watermark_at_inject_ = 1;
+  bridge_->raise_write_watermark_at_inject_ = 1;
 
   const std::string big_payload(200 * 1024, 'z'); // Multiple 64KB chunks
   Buffer::OwnedImpl inject_data(big_payload);
@@ -825,7 +1005,7 @@ TEST_F(BufferManagerTest, InjectRespectsWatermarkBackpressure) {
 
   // Now clear the watermark: low watermark schedules continuation to resume draining.
   ASSERT_TRUE(bridge_->subscribed_);
-  bridge_->lowerReplayWatermark();
+  bridge_->lowerWriteWatermark();
   ASSERT_TRUE(replay_cb_->enabled());
   replay_cb_->invokeCallback();
 
@@ -1106,7 +1286,7 @@ TEST_F(BufferManagerTest, SynchronousDeallocationDuringInjectDataDoesNotUAF) {
 
 // When replay has yielded for the per-iteration inject budget, a watermark resume must not
 // overwrite the scheduled next-iteration callback with a current-iteration callback.
-TEST_F(BufferManagerTest, OnReplayResumedWhileBudgetYieldedDoesNotScheduleCurrentIteration) {
+TEST_F(BufferManagerTest, OnWriteResumedWhileBudgetYieldedDoesNotScheduleCurrentIteration) {
   manager_config_.max_in_memory_bytes = 1024 * 1024;
   resetManager(factory_);
 
@@ -1121,9 +1301,9 @@ TEST_F(BufferManagerTest, OnReplayResumedWhileBudgetYieldedDoesNotScheduleCurren
 
   // Capture calls to scheduleCallbackCurrentIteration vs NextIteration during watermark lower.
   int current_iter_calls = 0;
-  ON_CALL(*replay_cb_, scheduleCallbackCurrentIteration()).WillByDefault(Invoke([&]() {
+  ON_CALL(*replay_cb_, scheduleCallbackCurrentIteration()).WillByDefault([&]() {
     ++current_iter_calls;
-  }));
+  });
 
   // First continuation consumes the 8-chunk budget and yields via scheduleCallbackNextIteration().
   replay_cb_->invokeCallback();
@@ -1131,8 +1311,8 @@ TEST_F(BufferManagerTest, OnReplayResumedWhileBudgetYieldedDoesNotScheduleCurren
 
   // Simulate a watermark cycle while budget_yielded_ is true.
   current_iter_calls = 0;
-  bridge_->raiseReplayWatermark();
-  bridge_->lowerReplayWatermark();
+  bridge_->raiseWriteWatermark();
+  bridge_->lowerWriteWatermark();
   EXPECT_EQ(current_iter_calls, 0);
 }
 

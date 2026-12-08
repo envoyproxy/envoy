@@ -59,14 +59,14 @@ pins its own threshold uses that instead.
 Upon stream completion, the parsed document is handed to the configured
 :ref:`AI filters <config_http_filters_ai_protocol_manager_ai_filters>`.
 Holding it to its API's payload schema is the job of the :ref:`schema
-validation <config_http_filters_ai_protocol_manager_schema_validation>` AI filter.
+validation <config_http_ai_filters_schema_validation>` AI filter.
 
 .. note::
 
   On the request path the body is offloaded to an in-memory store. Payloads are
   converted between OpenAI Chat Completions, Anthropic Messages and Gemini
   GenerateContent by the :ref:`transcoder AI filter
-  <envoy_v3_api_msg_extensions.http.ai_filters.transcoder.v3.Transcoder>`.
+  <config_http_ai_filters_transcoder>`.
 
 The filter is a dual filter: besides the downstream HTTP filter chain shown
 below, it can also be placed in a cluster's upstream HTTP filter chain via
@@ -148,17 +148,27 @@ logs read it with
           text_format_source:
             inline_string: "%REQ(x-llm-api)%"
 
-The example reads a request header, which is only safe for a header the edge
-strips from client requests: a caller that can set it picks the API its own
-payload is read and validated as.
+Only read headers stripped at the edge, or clients can pick their own validation
+schema.
 
-The filter-level configuration decides what happens on every other route. By
-default those requests are passed through untouched -- not parsed, and not
-offloaded; setting
-:ref:`parse_unconfigured_routes
+Setting this filter state marks a request as an AI endpoint without per-route
+config (for a static default, use :ref:`RouteConfiguration.typed_per_filter_config
+<envoy_v3_api_field_config.route.v3.RouteConfiguration.typed_per_filter_config>`).
+Unlike per-route config, it only buffers non-streaming JSON requests so streams
+and upgrades never stall. Conversely, route-declared endpoints populate this
+object when unset so upstream filter chains can read the client's API.
+
+Other routes pass through untouched unless :ref:`parse_unconfigured_routes
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>`
-offloads and parses them too, but never fails a request over it -- a payload that
-does not parse is forwarded unchanged.
+is set, which parses them best-effort and forwards unparseable payloads unchanged.
+A payload that parses runs the AI filters with no API declared, so a single
+catch-all route -- a dynamic forward proxy's, say -- can leave the API to the
+:ref:`schema validation filter <config_http_ai_filters_schema_validation>`
+to detect. The response runs the AI filters only when one of them detected
+the request's API; other responses on the route are left untouched. Every
+JSON request on such a route is re-serialized unless :ref:`reserialize_body
+<envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.reserialize_body>`
+is ``DISABLE``, which suits AI filters that only read the request.
 
 .. code-block:: yaml
 
@@ -174,14 +184,14 @@ does not parse is forwarded unchanged.
 AI filters
 ----------
 
-After a declared AI endpoint's payload is parsed, and before it is replayed,
-the filter runs the configured :ref:`AI filters
+After a request's payload is parsed, and before it is replayed, the filter
+runs the configured :ref:`AI filters
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager.filters>`
 in order over the parsed document; they require ``request_handling``. An AI
 filter (category ``envoy.http.ai_filters``)
 may read or modify the document, or reject the request with a local reply.
-Routes without a per-route request declaration, and requests without a body,
-run no AI filters.
+Requests the filter does not parse -- those passed through, those without a
+body, and best-effort payloads that fail to parse -- run no AI filters.
 
 Once the AI filters finish, the parsed document is re-serialized as the
 request body by default. With :ref:`reserialize_body
@@ -190,226 +200,12 @@ set to ``DISABLE``, the received body is forwarded byte for byte instead, and
 edits AI filters make to the document are not sent; use it only with AI filters
 that read the request.
 
-.. _config_http_filters_ai_protocol_manager_schema_validation:
+A response runs the AI filters when its request was an AI call: a declared
+AI endpoint, or one whose API an AI filter detected. Any other response
+passes through untouched.
 
-Schema validation
-~~~~~~~~~~~~~~~~~
-
-The :ref:`schema validation filter
-<envoy_v3_api_msg_extensions.http.ai_filters.schema_validation.v3.SchemaValidation>`
-validates the payload against the payload schema of its wire API, for APIs with
-a defined schema (currently ``OPENAI_CHAT_COMPLETIONS``, ``ANTHROPIC_MESSAGES``
-and ``GEMINI_GENERATE_CONTENT``). Validation checks required fields, data
-types, enum values, and offload rules -- metadata fields such as ``model`` and
-``role`` must stay inline, while large message content may reside in the
-external buffer. A payload that fails is rejected with a 400, or forwarded
-unchanged with :ref:`fail_open
-<envoy_v3_api_field_extensions.http.ai_filters.schema_validation.v3.SchemaValidation.fail_open>`.
-
-Configure it first. The API it resolves is the one the AI filters after it
-read, and they only see a payload that passed.
-
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.ai_protocol_manager
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
-      request_handling: {}
-      filters:
-      - name: envoy.http.ai_filters.schema_validation
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.http.ai_filters.schema_validation.v3.SchemaValidation
-      - name: envoy.http.ai_filters.request_info
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.http.ai_filters.request_info.v3.RequestInfo
-
-The payload is validated against the API the request declares: the
-``envoy.ai.llm_protocol.request`` filter state object, else the route's
-:ref:`llm_protocol
-<envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestPerRoute.llm_protocol>`.
-A request that declares none falls back to :ref:`default_llm_protocol
-<envoy_v3_api_field_extensions.http.ai_filters.schema_validation.v3.SchemaValidation.default_llm_protocol>`,
-and by default the API is detected from the request: its path, matched as a
-suffix against each provider's REST path (``/chat/completions``,
-``/responses``, ``/v1/messages``, ``:generateContent``,
-``:streamGenerateContent``); then the ``anthropic-version`` header; then the
-payload's shape.
-
-Chat Completions and Anthropic Messages share the ``messages[]`` request
-shape, so only keys exclusive to one of them tell the two apart. A payload
-carrying markers of both, or of neither -- including
-``{"model": ..., "messages": [{"role": "user", "content": ...}]}``, which is
-valid under either -- names no API, and is forwarded unvalidated.
-
-The filter outputs statistics in the ``ai_protocol_manager.schema_validation.``
-namespace:
-
-.. csv-table::
-  :header: Name, Type, Description
-  :widths: 1, 1, 2
-
-  valid, Counter, The payload passed its API's schema.
-  invalid, Counter, "The payload violated its API's schema: rejected with a 400, or forwarded with ``fail_open``."
-  skipped, Counter, "No API was resolved, or the resolved one has no payload schema; the payload was forwarded unvalidated."
-  llm_protocol_detected, Counter, The API was detected from the request.
-
-Request info
-~~~~~~~~~~~~
-
-The :ref:`request info filter
-<envoy_v3_api_msg_extensions.http.ai_filters.request_info.v3.RequestInfo>` publishes
-the requested model, streaming preference, output token cap, and message and
-tool counts as :ref:`envoy.data.ai.v3.RequestInfo
-<envoy_v3_api_msg_data.ai.v3.RequestInfo>` typed dynamic metadata, under
-``envoy.ai.request_info`` by default. It never modifies or rejects the request.
-
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.ai_protocol_manager
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
-      request_handling: {}
-      filters:
-      - name: envoy.http.ai_filters.request_info
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.http.ai_filters.request_info.v3.RequestInfo
-
-Attributes are read according to the request's wire API: the one it declares,
-or the one the :ref:`schema validation
-<config_http_filters_ai_protocol_manager_schema_validation>` filter resolved
-when it runs first:
-
-.. csv-table::
-  :header: Attribute, OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini
-  :widths: 1, 1, 1, 1, 1
-
-  ``model``, ``model``, ``model``, ``model``, model segment of the request path
-  ``stream``, ``stream``, ``stream``, ``stream``, "``:generateContent`` (false) or ``:streamGenerateContent`` (true) operation in the request path"
-  ``max_output_tokens``, "``max_completion_tokens``, else ``max_tokens``", ``max_output_tokens``, ``max_tokens``, "``generationConfig.maxOutputTokens`` (camelCase or snake_case)"
-  ``message_count``, ``messages``, "``input`` (a string counts as one message)", ``messages``, ``contents``
-  ``tool_count``, ``tools``, ``tools``, ``tools``, ``tools``
-
-Without an API, only ``model`` and ``stream`` are read. Every value is
-client-declared and optional. A value Envoy cannot use (wrong type, out of
-range, or a string over 256 bytes) is ignored and counted by
-``request_info.partial``.
-
-Token estimation
-^^^^^^^^^^^^^^^^
-
-Configuring :ref:`token_estimation
-<envoy_v3_api_field_extensions.http.ai_filters.request_info.v3.RequestInfo.token_estimation>`
-adds ``estimated_input_tokens`` to the record, for consumers that must budget
-before the provider reports what it charged: a rate limit on tokens per minute,
-or a load balancer weighing queued work. It is ``ceil(tokens_per_byte *
-request payload bytes)`` over the body Envoy buffered, so it reads no JSON and
-is published whatever the route declares:
-
-.. code-block:: yaml
-
-  - name: envoy.http.ai_filters.request_info
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.http.ai_filters.request_info.v3.RequestInfo
-      token_estimation:
-        tokens_per_byte: 0.5
-
-The ratio is a property of the payloads a deployment sees, and a size heuristic
-is not a tokenizer: an estimate does not replace the :ref:`token usage
-<envoy_v3_api_msg_data.ai.v3.TokenUsage>` the response reports. Rounding up
-keeps a sub-token payload from estimating zero.
-
-The record is written before the held request headers are released, so later
-decode filters see it from their first request-headers callback. An
-:ref:`ext_proc <config_http_filters_ext_proc>` filter listed after this one
-receives it through typed namespace forwarding:
-
-.. code-block:: yaml
-
-  metadata_options:
-    forwarding_namespaces:
-      typed:
-      - envoy.ai.request_info
-
-Only typed metadata is published. If the namespace already holds a record for
-the stream, the new one is skipped and counted by ``request_info.duplicate``.
-
-The model is also stored as the ``envoy.ai.model.request`` :ref:`filter state
-object <well_known_filter_state>`, a string, so filters, the router and access
-logs can read it without unpacking the record, e.g. with
-``%FILTER_STATE(envoy.ai.model.request:PLAIN)%``. Nothing is stored when the
-request names no usable model, and an object a filter ahead already set is
-kept.
-
-Transcoder
-~~~~~~~~~~
-
-The :ref:`transcoder filter
-<envoy_v3_api_msg_extensions.http.ai_filters.transcoder.v3.Transcoder>` rewrites the
-parsed payload into the request schema of the AI backend the route targets, so a client
-may speak one vendor's API while the upstream speaks another.
-
-Translation runs through a single canonical schema, OpenAI Chat Completions, rather than
-pairwise between vendors. Supporting a new dialect therefore costs one mapping rather than
-one per pair, and AI filters placed between the two legs only ever see the canonical shape.
-
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.ai_protocol_manager
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
-      request_handling: {}
-      filters:
-      - name: envoy.http.ai_filters.transcoder
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.http.ai_filters.transcoder.v3.Transcoder
-          request_handling: TO_IR
-          response_handling: FROM_IR
-      - name: envoy.http.ai_filters.transcoder
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.http.ai_filters.transcoder.v3.Transcoder
-          request_handling: FROM_IR
-          response_handling: TO_IR
-
-Two instances of the filter bracket the intermediate AI filters across both the request and
-response (unary and SSE streaming) pipelines: the client-boundary instance sets
-``request_handling: TO_IR`` and ``response_handling: FROM_IR`` to convert between the client's
-declared protocol and the canonical OpenAI Chat Completions IR, and the backend-boundary instance
-sets ``request_handling: FROM_IR`` and ``response_handling: TO_IR`` to convert between the
-canonical IR and the target backend's schema. Filters configured between the two therefore only
-ever see the canonical form. Leaving either ``request_handling`` or ``response_handling`` unset
-(``DIRECTION_UNSPECIFIED``) disables transcoding on that leg so payloads pass through untouched.
-
-The client-boundary instance converts from and to the API the route declares for the
-:ref:`request <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.request>`,
-and the backend-boundary instance to and from the one it declares for the
-:ref:`response <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.response>`.
-A leg whose API the route does not declare cannot be transcoded, which is counted by
-``transcoder.unresolved``.
-
-The rewritten request is validated against the target's schema before it is
-replayed, so a document the upstream would reject fails locally rather than over the
-network. Such a rejection is counted by ``transcoder.failed``.
-
-Responses are converted one unary body or one SSE event at a time. An event may become none
-(Anthropic's ``ping``, for example) or several, and a stream that ends without the terminator
-the client's API expects is given one: an OpenAI client of a Gemini backend, whose streams just
-end, still receives ``data: [DONE]``. A response or event that cannot be converted is forwarded
-untranslated, since part of the response may already be on its way to the client, and is
-counted by ``transcoder.failed``.
-
-.. note::
-
-  Gemini carries the model and the streaming mode in the request path rather than the
-  body. The ``TO_IR`` leg lifts both out of the path into the canonical ``model`` and
-  ``stream`` fields, and a ``FROM_IR`` leg targeting Gemini moves them back, setting the
-  path to ``/v1beta/models/{model}:generateContent`` or
-  ``/v1beta/models/{model}:streamGenerateContent?alt=sse``. A route in front of another
-  endpoint layout rewrites that prefix, for example Vertex AI's with ``regex_rewrite``.
-  Other vendor paths and authentication headers are left to the route, for example through
-  ``prefix_rewrite`` and ``request_headers_to_add``.
+The available AI filters are described under :ref:`AI filters
+<config_http_ai_filters>`.
 
 Response token-usage extraction
 -------------------------------
@@ -418,8 +214,9 @@ When :ref:`response_handling.token_usage
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.ResponseHandling.token_usage>`
 is configured, 2xx responses with a ``text/event-stream`` or
 ``application/json`` content type are observed as they stream through the
-filter. Inspection is scoped to routes carrying a per-route configuration;
-setting :ref:`include_unconfigured_routes
+filter. Inspection is scoped to routes carrying a per-route configuration and
+to requests whose ``envoy.ai.llm_protocol.request`` filter state object names
+an API; setting :ref:`include_unconfigured_routes
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.TokenUsageExtraction.include_unconfigured_routes>`
 widens it to every route, for response-only installations whose routes cannot
 be declared (for example a dynamic-forward-proxy cluster). The filter **never stops iteration or modifies the original
@@ -511,11 +308,12 @@ At end of stream the result is published under the metadata namespace
 :ref:`envoy.data.ai.v3.TokenUsage <envoy_v3_api_msg_data.ai.v3.TokenUsage>`
 message with full ``uint64`` precision and enum-typed status fields. No
 untyped ``Struct`` mirror is emitted, so consumers that read only untyped
-metadata (``%DYNAMIC_METADATA%`` access-log formatters, CEL expressions)
-do not see this record; consume it through :ref:`ext_proc
-<config_http_filters_ext_proc>` typed metadata forwarding
-(``metadata_options.forwarding_namespaces.typed``) or a filter reading typed
-dynamic metadata, sharing the proto definition for safe parsing.
+metadata (such as ``%DYNAMIC_METADATA%`` access-log formatters) do not see
+this record. Read it with a :ref:`CEL expression
+<config_http_filters_ai_protocol_manager_token_usage_cel>`, through
+:ref:`ext_proc <config_http_filters_ext_proc>` typed metadata forwarding
+(``metadata_options.forwarding_namespaces.typed``), or with a filter reading
+typed dynamic metadata, sharing the proto definition for safe parsing.
 
 ``llm_protocol`` names the wire API the response spoke, deliberately not a
 provider identity: shape detection cannot distinguish an OpenAI-compatible
@@ -572,6 +370,58 @@ Example configuration:
       "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
       response_handling:
         token_usage: {}
+
+.. _config_http_filters_ai_protocol_manager_token_usage_cel:
+
+Reading token usage with CEL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+CEL expressions see the record as ``metadata.typed_filter_metadata['envoy.ai.token_usage']``,
+unpacked into its ``TokenUsage`` fields (see :ref:`attributes
+<arch_overview_attributes>`). In an access log, ``%TYPED_CEL%`` keeps counts as
+JSON numbers:
+
+.. yamlinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
+    :emphasize:
+       [name=envoy.access_loggers.stdout]
+          typed_config.log_format.json_format
+
+For a response with 12 input and 30 output tokens and no cache details, this
+logs:
+
+.. code-block:: json
+
+  {
+    "model": "gpt-4o",
+    "input_tokens": 12,
+    "output_tokens": 30,
+    "cached_tokens": null,
+    "usage": {
+      "model": "gpt-4o",
+      "input_tokens": "12",
+      "output_tokens": "30",
+      "extraction_status": "COMPLETE"
+    }
+  }
+
+Fields are ``null`` when no record was published, for example when the
+provider supplied no usage. Keep in mind:
+
+* Count fields are ``google.protobuf.UInt64Value`` wrappers. An unset one
+  reads as ``0``, not ``null``, so guard optional counts such as the cache
+  and reasoning details with ``has()`` as ``cached_tokens`` does above.
+* ``extraction_status`` reads as an integer (``1`` is ``COMPLETE``, ``2``
+  ``PARTIAL``, ``3`` ``FAILED``); ``llm_protocol`` likewise.
+* Logging the whole record renders it as protobuf JSON: enum names, and
+  ``uint64`` counts as strings.
+* The record is written at end of stream, so it is visible to access logs but
+  not to CEL evaluated earlier in the request, such as on request or response
+  headers.
 
 Filter ordering
 ~~~~~~~~~~~~~~~
@@ -690,6 +540,7 @@ The filter outputs statistics in the ``ai_protocol_manager.`` namespace.
   request_parsed, Counter, A held request payload was parsed into a document.
   request_parse_error, Counter, A declared AI endpoint's payload was not well-formed JSON and was rejected with a 400.
   request_passthrough, Counter, "A payload on an unconfigured route failed to parse under :ref:`parse_unconfigured_routes <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>` and was forwarded unchanged; never a request failure."
+  route_binding_unused, Counter, "A request on a route that declares a :ref:`binding <config_http_ai_filters_transcoder_instructions>` no AI filter of the chain applies, such as a ``response.binding`` with no transcoder running a request ``FROM_IR`` leg."
   request_external_buffer_error, Counter, The external buffer failed irrecoverably on the request path and the stream was answered with a 500.
   response_external_buffer_error, Counter, The external buffer failed irrecoverably on the response path and the stream was answered with a 500.
   token_usage_found, Counter, A response yielded token usage and metadata was written (includes ``PARTIAL`` records).
@@ -706,9 +557,3 @@ The filter outputs statistics in the ``ai_protocol_manager.`` namespace.
   sse_event_too_large, Counter, Pending or complete SSE event data exceeded ``max_sse_event_size``; that entire event was skipped.
   unsupported_content_encoding, Counter, The response carried a non-identity ``content-encoding``; extraction skipped.
   usage_trailers_synthesized, Counter, Empty response trailers were synthesized at end of stream to carry token usage to a downstream consumer.
-  request_info.published, Counter, The request info AI filter published an ``envoy.data.ai.v3.RequestInfo`` record.
-  request_info.partial, Counter, A published request info record ignored at least one value Envoy could not use.
-  request_info.duplicate, Counter, Request info publication skipped because another installation of the filter had already published the namespace for this stream.
-  transcoder.transcoded, Counter, "The transcoder AI filter converted a payload (a request, a unary response or an SSE event) into or out of the canonical IR."
-  transcoder.unresolved, Counter, "A payload could not be transcoded because the route declared no wire API for its leg. A request is rejected; a response is forwarded untranslated and counted once, however many SSE events it has."
-  transcoder.failed, Counter, "A payload could not be converted: its rules failed, or a converted request failed the target schema. A request is rejected; a response or SSE event is forwarded untranslated."

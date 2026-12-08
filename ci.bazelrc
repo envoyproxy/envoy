@@ -52,11 +52,16 @@ common:rbe --config=remote-exec
 common:remote-cache --config=engflow-common
 common:remote-cache --remote_cache=grpcs://mordenite.cluster.engflow.com
 common:remote-cache --remote_timeout=3600s
+common:remote-cache --experimental_remote_downloader=grpcs://mordenite.cluster.engflow.com
 
 common:remote-exec --remote_executor=grpcs://mordenite.cluster.engflow.com
 common:remote-exec --jobs=200
+# Bazel limits building and uploading remote actions to one per client core, and holds that
+# across the round trip to the remote. With few cores and many jobs this starves the executors.
+common:remote-exec --experimental_throttle_remote_action_building=false
 common:remote-exec --define=engflow_rbe=true
 common:remote-exec --host_platform=@clang_platform
+info:remote-exec --host_platform=@platforms//host
 
 
 #############################################################################

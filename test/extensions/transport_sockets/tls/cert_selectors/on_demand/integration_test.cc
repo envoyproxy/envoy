@@ -24,6 +24,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_replace.h"
 #include "gtest/gtest.h"
 
@@ -281,6 +282,17 @@ protected:
                               : listenerStatPrefix(absl::StrCat("on_demand_secret.", stat));
   }
 
+  // Sums the counters whose name starts with prefix.
+  uint64_t counterSum(absl::string_view prefix) {
+    uint64_t sum = 0;
+    for (const Stats::CounterSharedPtr& counter : test_server_->counters()) {
+      if (absl::StartsWith(counter->name(), prefix)) {
+        sum += counter->value();
+      }
+    }
+    return sum;
+  }
+
   std::vector<FakeStreamPtr> xds_streams_;
 };
 
@@ -310,6 +322,10 @@ TEST_P(OnDemandIntegrationTest, BasicSuccessWithPrefetch) {
   test_server_->waitForCounter("sds.server.update_success", Eq(1));
   test_server_->waitForCounter(onDemandStat("cert_updated"), Eq(1));
   EXPECT_EQ(0, test_server_->counter("sds.server.update_rejected")->value());
+  // The handshake stats of the selected certificate stay on the listener or cluster scope.
+  EXPECT_EQ(2, counterSum(upstream_selector_ ? "cluster.cluster_0.ssl.local_sigalgs."
+                                             : listenerStatPrefix("ssl.local_sigalgs.")));
+  EXPECT_EQ(0, counterSum(onDemandStat("ssl.")));
 }
 
 TEST_P(OnDemandIntegrationTest, BasicSuccessWithoutPrefetch) {
@@ -371,6 +387,91 @@ TEST_P(OnDemandIntegrationTest, BasicSuccessSNI) {
   EXPECT_EQ(1, test_server_->gauge(onDemandStat("cert_active"))->value());
   test_server_->waitForCounter("sds.server.update_success", Eq(1));
   EXPECT_EQ(0, test_server_->counter("sds.server.update_rejected")->value());
+}
+
+TEST_P(OnDemandIntegrationTest, SniNormalizationAndFallback) {
+  if (upstream_selector_) {
+    GTEST_SKIP() << "SNI mapper only works on downstream";
+  }
+  ssl_options_.setSni("SERVER.");
+  setup(R"EOF(
+  certificate_mapper:
+    name: sni
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.sni.v3.SNI
+      default_value: server
+  )EOF");
+
+  // Mixed-case trailing-dot SNI normalizes to "server".
+  auto conn = createClientConnection();
+  waitCertsRequested(1);
+  createXdsConnection();
+  waitSendSdsResponse("server");
+  conn->waitForUpstreamConnection();
+  conn->sendAndReceiveTlsData("hello", "world");
+  conn.reset();
+
+  // Different casing ("Server", "sErVeR.") and absent SNI (default_value: "server") all resolve
+  // to the same cached subscription without triggering additional SDS requests.
+  for (const char* variant : {"Server", "sErVeR.", ""}) {
+    auto options = ssl_options_;
+    options.setSni(variant);
+    context_ = Ssl::createClientSslTransportSocketFactory(options, *context_manager_, *api_,
+                                                          &server_factory_context_.serverScope());
+    auto conn2 = createClientConnection();
+    conn2->waitForUpstreamConnection();
+    conn2->sendAndReceiveTlsData("hello", "world");
+    conn2.reset();
+  }
+  EXPECT_EQ(1, test_server_->counter(onDemandStat("cert_requested"))->value());
+  EXPECT_EQ(1, test_server_->gauge(onDemandStat("cert_active"))->value());
+}
+
+TEST_P(OnDemandIntegrationTest, InvalidSniRejectedWithoutCrashingOrSubscribing) {
+  if (upstream_selector_) {
+    GTEST_SKIP() << "SNI mapper only works on downstream";
+  }
+  setup(R"EOF(
+  certificate_mapper:
+    name: sni
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.sni.v3.SNI
+      default_value: server
+  )EOF");
+
+  for (const char* bad_sni :
+       {"xdstp:x", "xdstp://x", "*", "127.0.0.1", "foo\nbar.com", "\xff\xfe.example"}) {
+    auto options = ssl_options_;
+    options.setSni(bad_sni);
+    context_ = Ssl::createClientSslTransportSocketFactory(options, *context_manager_, *api_,
+                                                          &server_factory_context_.serverScope());
+    auto conn = createClientConnection();
+    conn->waitForDisconnect();
+    // tcp_proxy opens an upstream connection eagerly on accept before TLS fails; drain it so
+    // the subsequent valid connection pops its own FakeRawConnection.
+    FakeRawConnectionPtr discarded_upstream;
+    ASSERT_TRUE(dataStream()->waitForRawConnection(discarded_upstream));
+    ASSERT_TRUE(discarded_upstream->close());
+    ASSERT_TRUE(discarded_upstream->waitForDisconnect());
+    conn.reset();
+  }
+  EXPECT_EQ(0, test_server_->counter(onDemandStat("cert_requested"))->value());
+  EXPECT_EQ(0, test_server_->gauge(onDemandStat("cert_active"))->value());
+
+  // Valid connections continue to succeed after hostile SNIs.
+  auto options = ssl_options_;
+  options.setSni("server");
+  context_ = Ssl::createClientSslTransportSocketFactory(options, *context_manager_, *api_,
+                                                        &server_factory_context_.serverScope());
+  auto good_conn = createClientConnection();
+  waitCertsRequested(1);
+  createXdsConnection();
+  waitSendSdsResponse("server");
+  good_conn->waitForUpstreamConnection();
+  good_conn->sendAndReceiveTlsData("hello", "world");
+  good_conn.reset();
+  EXPECT_EQ(1, test_server_->counter(onDemandStat("cert_requested"))->value());
+  EXPECT_EQ(1, test_server_->gauge(onDemandStat("cert_active"))->value());
 }
 
 TEST_P(OnDemandIntegrationTest, BasicSuccessMixed) {
@@ -449,6 +550,9 @@ TEST_P(OnDemandIntegrationTest, ClientInterruptedHandshake) {
     conn1->waitForUpstreamConnection();
   }
   waitCertsRequested(1);
+  // cert_active is incremented on the main thread right after cert_requested, so it may not be
+  // visible yet when the counter wait returns: establish it before closing the client.
+  test_server_->waitForGauge(onDemandStat("cert_active"), Eq(1));
   conn1->close();
   conn1.reset();
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -735,6 +839,8 @@ TEST_P(OnDemandIntegrationTest, PerCertTlsParamsAppliedAfterAsyncSelection) {
   envoy::extensions::transport_sockets::tls::v3::TlsParameters params;
   params.add_cipher_suites("ECDHE-RSA-AES256-GCM-SHA384");
   cert_tls_params_ = params;
+  // Cipher suites only apply to TLS 1.2.
+  ssl_options_.setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2);
   setup();
 
   auto conn = createClientConnection();

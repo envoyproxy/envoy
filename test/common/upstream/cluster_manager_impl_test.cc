@@ -6,7 +6,9 @@
 #include "envoy/config/core/v3/base.pb.h"
 
 #include "source/common/config/null_grpc_mux_impl.h"
+#include "source/common/config/resource_name.h"
 #include "source/common/config/xds_resource.h"
+#include "source/common/http/message_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/resolver_impl.h"
 #include "source/common/router/context_impl.h"
@@ -18,6 +20,7 @@
 #include "test/config/v2_link_hacks.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/http/conn_pool.h"
+#include "test/mocks/http/mocks.h"
 #include "test/mocks/matcher/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/instance.h"
@@ -39,8 +42,6 @@ using ::testing::_;
 using ::testing::DoAll;
 using ::testing::HasSubstr;
 using ::testing::InSequence;
-using ::testing::Invoke;
-using ::testing::InvokeWithoutArgs;
 using ::testing::Mock;
 using ::testing::NiceMock;
 using ::testing::Return;
@@ -343,6 +344,92 @@ TEST_F(ClusterManagerImplTest, AdsClusterStartsMuxOnlyOnce) {
                    .gauge("cluster_manager.active_clusters", Stats::Gauge::ImportMode::NeverImport)
                    .value());
   EXPECT_EQ(0, factory_.stats_.counter("cluster_manager.cluster_modified").value());
+}
+
+// A CDS update that adds one transport socket match keeps the factories of unchanged matches.
+TEST_F(ClusterManagerImplTest, ClusterUpdateReusesUnchangedTransportSocketFactories) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true"}});
+  create(defaultConfig());
+
+  const std::string cluster_yaml = R"EOF(
+    name: cluster_1
+    connect_timeout: 0.250s
+    type: static
+    lb_policy: round_robin
+    transport_socket_matches:
+{}
+    load_assignment:
+      cluster_name: cluster_1
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  const std::string match_yaml = R"EOF(
+    - name: "{0}"
+      match:
+        pod: "{0}"
+      transport_socket:
+        name: envoy.transport_sockets.raw_buffer
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+)EOF";
+  auto resolve = [this](const std::string& pod) {
+    envoy::config::core::v3::Metadata metadata;
+    TestUtility::loadFromYaml(
+        fmt::format("filter_metadata: {{ envoy.transport_socket_match: {{ pod: \"{}\" }} }}", pod),
+        metadata);
+    return &cluster_manager_->clusters()
+                .active_clusters_.find("cluster_1")
+                ->second.get()
+                .info()
+                ->transportSocketMatcher()
+                .resolve(&metadata, nullptr)
+                .factory_;
+  };
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      parseClusterFromV3Yaml(
+          fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a"))),
+      "v1"));
+  const auto* factory_a = resolve("a");
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(
+      parseClusterFromV3Yaml(
+          fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                      fmt::format(fmt::runtime(match_yaml), "b"))),
+      "v2"));
+  EXPECT_EQ(1, factory_.stats_.counter("cluster_manager.cluster_modified").value());
+  EXPECT_EQ(factory_a, resolve("a"));
+  EXPECT_NE(factory_a, resolve("b"));
+
+  // An endpoint change keeps the match factories.
+  envoy::config::cluster::v3::Cluster v3 = parseClusterFromV3Yaml(
+      fmt::format(fmt::runtime(cluster_yaml), fmt::format(fmt::runtime(match_yaml), "a") +
+                                                  fmt::format(fmt::runtime(match_yaml), "b")));
+  v3.mutable_load_assignment()
+      ->mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_port_value(11002);
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v3, "v3"));
+  EXPECT_EQ(factory_a, resolve("a"));
+
+  // Any other change rebuilds them. The previous version is kept alive so its factory's address
+  // cannot be reused.
+  ClusterInfoConstSharedPtr v3_info =
+      cluster_manager_->clusters().active_clusters_.find("cluster_1")->second.get().info();
+  envoy::config::cluster::v3::Cluster v4 = v3;
+  v4.set_alt_stat_name("renamed");
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(v4, "v4"));
+  EXPECT_NE(factory_a, resolve("a"));
 }
 
 TEST_F(ClusterManagerImplTest, NoSdsConfig) {
@@ -654,6 +741,72 @@ TEST_F(ClusterManagerImplTest, EdsClustersRequireEdsConfig) {
 
   EXPECT_THROW_WITH_MESSAGE(create(parseBootstrapFromV3Yaml(yaml)), EnvoyException,
                             "cannot create an EDS cluster without an EDS config");
+}
+
+// gRPC/OTLP access loggers would recursively log their own async client exports.
+TEST_F(ClusterManagerImplTest, AsyncClientUpstreamLogRejectsUnsupportedLogger) {
+  Bootstrap bootstrap;
+  auto* log = bootstrap.mutable_cluster_manager()->add_async_client_upstream_log();
+  log->set_name("grpc");
+  log->mutable_typed_config()->set_type_url(
+      "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig");
+
+  EXPECT_THROW_WITH_MESSAGE(
+      create(bootstrap), EnvoyException,
+      "async_client_upstream_log: unsupported access logger type "
+      "'envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig'; only file and "
+      "stdout/stderr access loggers are supported");
+}
+
+TEST_F(ClusterManagerImplTest, AsyncClientUpstreamLogTypedStructAndShutdown) {
+  auto bootstrap = parseBootstrapFromV3Json(fmt::sprintf(
+      "{\"static_resources\":{%s}}", clustersJson({defaultStaticClusterJson("cluster_1")})));
+  bootstrap.mutable_cluster_manager()->set_local_cluster_name("cluster_1");
+  TestUtility::loadFromYaml(R"EOF(
+name: envoy.access_loggers.file
+typed_config:
+  "@type": type.googleapis.com/xds.type.v3.TypedStruct
+  type_url: type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+  value:
+    path: async_client.log
+    log_format:
+      text_format_source:
+        inline_string: "async client\n"
+)EOF",
+                            *bootstrap.mutable_cluster_manager()->add_async_client_upstream_log());
+
+  auto& log_manager = factory_.server_context_.access_log_manager_;
+  EXPECT_CALL(log_manager, createAccessLog(_)).WillOnce([&](const auto&) {
+    EXPECT_EQ(cluster_manager_->clusters().active_clusters_.size(), 1);
+    EXPECT_NE(cluster_manager_->getThreadLocalCluster("cluster_1"), nullptr);
+    return log_manager.file_;
+  });
+  create(bootstrap);
+
+  auto* pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _)).WillOnce(Return(pool));
+  testing::StrictMock<ConnectionPool::MockCancellable> pending;
+  EXPECT_CALL(*pool, newStream(_, _, _)).Times(2).WillRepeatedly(Return(&pending));
+  EXPECT_CALL(pending, cancel(_)).Times(2);
+  NiceMock<Http::MockAsyncClientCallbacks> callbacks;
+  auto& client = cluster_manager_->getThreadLocalCluster("cluster_1")->httpAsyncClient();
+  const auto send_request = [&]() {
+    return client.send(std::make_unique<Http::RequestMessageImpl>(
+                           Http::RequestHeaderMapPtr{new Http::TestRequestHeaderMapImpl{
+                               {":method", "GET"}, {":path", "/"}, {":authority", "host"}}}),
+                       callbacks, Http::AsyncClient::RequestOptions());
+  };
+
+  auto* request = send_request();
+  ASSERT_NE(request, nullptr);
+  EXPECT_CALL(*log_manager.file_, write("async client\n"));
+  request->cancel();
+  factory_.tls_.dispatcher_.clearDeferredDeleteList();
+  Mock::VerifyAndClearExpectations(log_manager.file_.get());
+
+  ASSERT_NE(send_request(), nullptr);
+  EXPECT_CALL(*log_manager.file_, write(_)).Times(0);
+  factory_.tls_.shutdownThread();
 }
 
 // Verify that specifying a cluster provided LB, but the cluster doesn't provide one is an error.
@@ -1670,11 +1823,10 @@ TEST_F(ClusterManagerImplTest, SelectOverrideHostTestWithOverrideHost) {
       .WillRepeatedly(
           Return(OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host_11001)));
 
-  EXPECT_CALL(factory_, allocateTcpConnPool_(_))
-      .WillOnce(testing::Invoke([&](HostConstSharedPtr host) {
-        EXPECT_EQ("127.0.0.1:11001", host->address()->asStringView());
-        return to_create;
-      }));
+  EXPECT_CALL(factory_, allocateTcpConnPool_(_)).WillOnce([&](HostConstSharedPtr host) {
+    EXPECT_EQ("127.0.0.1:11001", host->address()->asStringView());
+    return to_create;
+  });
   EXPECT_CALL(*to_create, addIdleCallback(_));
 
   auto opt_cp_1 = cluster_manager_->getThreadLocalCluster("cluster_1")
@@ -1701,12 +1853,11 @@ TEST_F(ClusterManagerImplTest, SelectOverrideHostTestWithNonExistingHost) {
       .WillRepeatedly(Return(
           OptRef<const Upstream::LoadBalancerContext::OverrideHost>(override_host_non_existing)));
 
-  EXPECT_CALL(factory_, allocateTcpConnPool_(_))
-      .WillOnce(testing::Invoke([&](HostConstSharedPtr host) {
-        EXPECT_THAT(host->address()->asStringView(),
-                    testing::AnyOf("127.0.0.1:11001", "127.0.0.1:11002"));
-        return to_create;
-      }));
+  EXPECT_CALL(factory_, allocateTcpConnPool_(_)).WillOnce([&](HostConstSharedPtr host) {
+    EXPECT_THAT(host->address()->asStringView(),
+                testing::AnyOf("127.0.0.1:11001", "127.0.0.1:11002"));
+    return to_create;
+  });
   EXPECT_CALL(*to_create, addIdleCallback(_));
 
   auto opt_cp = cluster_manager_->getThreadLocalCluster("cluster_1")
@@ -2264,9 +2415,9 @@ TEST_F(ClusterManagerInitHelperTest, RemoveClusterWithinInitLoop) {
   // Set up the scenario seen in Issue 903 where initialize() ultimately results
   // in the removeCluster() call. In the real bug this was a long and complex call
   // chain.
-  EXPECT_CALL(cluster.cluster_, initialize(_)).WillOnce(Invoke([&](std::function<void()>) -> void {
+  EXPECT_CALL(cluster.cluster_, initialize(_)).WillOnce([&](std::function<void()>) -> void {
     init_helper_.removeCluster(cluster);
-  }));
+  });
 
   // Now call initializeSecondaryClusters which will exercise maybeFinishInitialize()
   // which calls initialize() on the members of the secondary init list.
@@ -2383,8 +2534,9 @@ TEST_F(ClusterManagerImplTest, ConnectionPoolPerDownstreamConnection) {
     EXPECT_CALL(*conn_pool_vector.back(), addIdleCallback(_));
     EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _))
         .WillOnce(Return(conn_pool_vector.back()));
-    EXPECT_CALL(downstream_connection, hashKey)
-        .WillOnce(Invoke([i](std::vector<uint8_t>& hash_key) { hash_key.push_back(i); }));
+    EXPECT_CALL(downstream_connection, hashKey).WillOnce([i](std::vector<uint8_t>& hash_key) {
+      hash_key.push_back(i);
+    });
     EXPECT_EQ(
         conn_pool_vector.back(),
         HttpPoolDataPeer::getPool(
@@ -2395,9 +2547,9 @@ TEST_F(ClusterManagerImplTest, ConnectionPoolPerDownstreamConnection) {
   }
 
   // Check that the first entry is still in the pool map
-  EXPECT_CALL(downstream_connection, hashKey).WillOnce(Invoke([](std::vector<uint8_t>& hash_key) {
+  EXPECT_CALL(downstream_connection, hashKey).WillOnce([](std::vector<uint8_t>& hash_key) {
     hash_key.push_back(0);
-  }));
+  });
   EXPECT_EQ(
       conn_pool_vector.front(),
       HttpPoolDataPeer::getPool(
@@ -2463,15 +2615,15 @@ TEST_F(ClusterManagerImplTest, PassDownNetworkObserverRegistryToConnectionPool) 
   EXPECT_CALL(*pool, addIdleCallback(_));
   EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _))
       .WillOnce(testing::WithArg<5>(
-          Invoke([pool, created_registry_ptr = &created_registry](
-                     OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry) {
+          [pool, created_registry_ptr = &created_registry](
+              OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry) {
             EXPECT_TRUE(network_observer_registry.has_value());
             *created_registry_ptr = network_observer_registry.ptr();
             return pool;
-          })));
-  EXPECT_CALL(downstream_connection, hashKey).WillOnce(Invoke([](std::vector<uint8_t>& hash_key) {
+          }));
+  EXPECT_CALL(downstream_connection, hashKey).WillOnce([](std::vector<uint8_t>& hash_key) {
     hash_key.push_back(0);
-  }));
+  });
   EXPECT_EQ(pool,
             HttpPoolDataPeer::getPool(cluster1->httpConnPool(
                 cluster_manager_->getThreadLocalCluster("added_via_api")->chooseHost(nullptr).host,
@@ -2481,12 +2633,12 @@ TEST_F(ClusterManagerImplTest, PassDownNetworkObserverRegistryToConnectionPool) 
   EXPECT_CALL(*pool, addIdleCallback(_));
   EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _))
       .WillOnce(testing::WithArg<5>(
-          Invoke([pool, created_registry](
-                     OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry) {
+          [pool, created_registry](
+              OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry) {
             EXPECT_TRUE(network_observer_registry.has_value());
             EXPECT_EQ(created_registry, network_observer_registry.ptr());
             return pool;
-          })));
+          }));
   EXPECT_EQ(pool,
             HttpPoolDataPeer::getPool(cluster_added_via_api->httpConnPool(
                 cluster_manager_->getThreadLocalCluster("added_via_api")->chooseHost(nullptr).host,
@@ -2526,17 +2678,18 @@ TEST_F(ClusterManagerImplTest, ConnectionPoolPerDownstreamConnection_tcp) {
     conn_pool_vector.push_back(new Tcp::ConnectionPool::MockInstance());
     EXPECT_CALL(*conn_pool_vector.back(), addIdleCallback(_));
     EXPECT_CALL(factory_, allocateTcpConnPool_(_)).WillOnce(Return(conn_pool_vector.back()));
-    EXPECT_CALL(downstream_connection, hashKey)
-        .WillOnce(Invoke([i](std::vector<uint8_t>& hash_key) { hash_key.push_back(i); }));
+    EXPECT_CALL(downstream_connection, hashKey).WillOnce([i](std::vector<uint8_t>& hash_key) {
+      hash_key.push_back(i);
+    });
     EXPECT_EQ(conn_pool_vector.back(),
               TcpPoolDataPeer::getPool(cluster_manager_->getThreadLocalCluster("cluster_1")
                                            ->tcpConnPool(ResourcePriority::Default, &lb_context)));
   }
 
   // Check that the first entry is still in the pool map
-  EXPECT_CALL(downstream_connection, hashKey).WillOnce(Invoke([](std::vector<uint8_t>& hash_key) {
+  EXPECT_CALL(downstream_connection, hashKey).WillOnce([](std::vector<uint8_t>& hash_key) {
     hash_key.push_back(0);
-  }));
+  });
   EXPECT_EQ(conn_pool_vector.front(),
             TcpPoolDataPeer::getPool(cluster_manager_->getThreadLocalCluster("cluster_1")
                                          ->tcpConnPool(ResourcePriority::Default, &lb_context)));
@@ -2811,6 +2964,669 @@ TEST_F(ClusterManagerImplTest, LocalInterfaceNameForUpstreamConnectionThrowsInWi
                             "true on Windows platforms");
 }
 #endif
+
+// Helper: return a ScopedResume that flips a bool when destroyed (CDS is resumed).
+Config::ScopedResume makePauseHandle(bool& resumed) {
+  return std::make_unique<Cleanup>([&resumed]() { resumed = true; });
+}
+
+// A normal (no-SDS) warming cluster should acquire a CDS pause until it finishes warming.
+TEST_F(ClusterManagerImplTest, WarmingClusterBlocksCdsUntilWarmed) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  bool cds_resumed = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return makePauseHandle(cds_resumed);
+      });
+
+  // A plain static cluster (no SDS) that will stay warming until we trigger the callback.
+  const std::string cluster_yaml = R"EOF(
+    name: warming_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: warming_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto cluster_config = parseClusterFromV3Yaml(cluster_yaml);
+
+  std::shared_ptr<MockClusterMockPrioritySet> mock_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_cluster->info_->name_ = "warming_cluster";
+  std::function<void()> init_cb;
+  EXPECT_CALL(*mock_cluster, initialize(_)).WillOnce(SaveArg<0>(&init_cb));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config), _, true))
+      .WillOnce(Return(std::make_pair(mock_cluster, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config, "v1"));
+  EXPECT_TRUE(cds_paused);
+  EXPECT_FALSE(cds_resumed);
+
+  // Finish warming. CDS pause should be released.
+  init_cb();
+  EXPECT_TRUE(cds_resumed);
+}
+
+// A cluster with wait_for_warm_on_init: false must NOT pause CDS.
+TEST_F(ClusterManagerImplTest, WarmingClusterWithWaitForWarmOnInitFalseDoesNotBlockCds) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return std::make_unique<Cleanup>([]() {});
+      });
+
+  const std::string cluster_yaml = R"EOF(
+    name: no_wait_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: no_wait_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto cluster_config = parseClusterFromV3Yaml(cluster_yaml);
+  std::shared_ptr<MockClusterMockPrioritySet> mock_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_cluster->info_->name_ = cluster_config.name();
+  ON_CALL(*mock_cluster->info_, waitForWarmOnInit()).WillByDefault(Return(false));
+  EXPECT_CALL(*mock_cluster, initialize(_));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config), _, true))
+      .WillOnce(Return(std::make_pair(mock_cluster, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config, "v1"));
+  EXPECT_FALSE(cds_paused);
+}
+
+// When one cluster has wait_for_warm_on_init: false and another is warming normally,
+// the normal cluster should still be able to pause and then unblock CDS independently.
+TEST_F(ClusterManagerImplTest,
+       WaitForWarmOnInitFalseClusterDoesNotBlockCdsForOtherWarmingClusters) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  bool cds_resumed = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return makePauseHandle(cds_resumed);
+      });
+
+  // Cluster A: wait_for_warm_on_init: false — should not block CDS.
+  const std::string no_wait_cluster_yaml = R"EOF(
+    name: no_wait_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: no_wait_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto no_wait_config = parseClusterFromV3Yaml(no_wait_cluster_yaml);
+  std::shared_ptr<MockClusterMockPrioritySet> no_wait_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  no_wait_cluster->info_->name_ = "no_wait_cluster";
+  ON_CALL(*no_wait_cluster->info_, waitForWarmOnInit()).WillByDefault(Return(false));
+  EXPECT_CALL(*no_wait_cluster, initialize(_)); // never resolves
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(no_wait_config), _, true))
+      .WillOnce(Return(std::make_pair(no_wait_cluster, nullptr)));
+
+  // Cluster B: normal warming cluster.
+  const std::string normal_cluster_yaml = R"EOF(
+    name: normal_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: normal_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11002
+  )EOF";
+  auto normal_config = parseClusterFromV3Yaml(normal_cluster_yaml);
+  std::shared_ptr<MockClusterMockPrioritySet> normal_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  normal_cluster->info_->name_ = "normal_cluster";
+  std::function<void()> normal_init_cb;
+  EXPECT_CALL(*normal_cluster, initialize(_)).WillOnce(SaveArg<0>(&normal_init_cb));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(normal_config), _, true))
+      .WillOnce(Return(std::make_pair(normal_cluster, nullptr)));
+
+  // Add no-wait cluster first. CDS must not be paused for it.
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(no_wait_config, "v1"));
+  EXPECT_FALSE(cds_paused);
+  EXPECT_FALSE(cds_resumed);
+
+  // Add normal cluster, now CDS should be paused.
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(normal_config, "v1"));
+  EXPECT_TRUE(cds_paused);
+  EXPECT_FALSE(cds_resumed);
+
+  // Normal cluster finishes warming. CDS should resume even though no_wait_cluster is still
+  // warming.
+  normal_init_cb();
+  EXPECT_TRUE(cds_resumed);
+}
+
+// A cluster with wait_for_warm_on_init not set (default true) should block CDS.
+TEST_F(ClusterManagerImplTest, WarmingClusterWithDefaultWaitForWarmOnInitBlocksCds) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return std::make_unique<Cleanup>([]() {});
+      });
+
+  // The default waitForWarmOnInit() returns true, so any warming cluster blocks CDS.
+  const std::string cluster_yaml = R"EOF(
+    name: default_wait_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: default_wait_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto cluster_config = parseClusterFromV3Yaml(cluster_yaml);
+
+  std::shared_ptr<MockClusterMockPrioritySet> mock_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_cluster->info_->name_ = "default_wait_cluster";
+  EXPECT_CALL(*mock_cluster, initialize(_));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config), _, true))
+      .WillOnce(Return(std::make_pair(mock_cluster, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config, "v1"));
+  EXPECT_TRUE(cds_paused);
+}
+
+// Removing a warming cluster that was holding a CDS pause handle should release the pause.
+TEST_F(ClusterManagerImplTest, RemovingWarmingClusterReleasesCdsPause) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  bool cds_resumed = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return makePauseHandle(cds_resumed);
+      });
+
+  const std::string cluster_yaml = R"EOF(
+    name: warming_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: warming_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto cluster_config = parseClusterFromV3Yaml(cluster_yaml);
+
+  std::shared_ptr<MockClusterMockPrioritySet> mock_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_cluster->info_->name_ = "warming_cluster";
+  EXPECT_CALL(*mock_cluster, initialize(_)); // never resolves
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config), _, true))
+      .WillOnce(Return(std::make_pair(mock_cluster, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config, "v1"));
+  EXPECT_TRUE(cds_paused);
+  EXPECT_FALSE(cds_resumed);
+
+  // Remove the warming cluster — its CDS pause handle should be released.
+  EXPECT_TRUE(cluster_manager_->removeCluster("warming_cluster"));
+  EXPECT_TRUE(cds_resumed);
+}
+
+// When a warming cluster is updated in-place from wait_for_warm_on_init: true to false,
+// the existing CDS pause handle must be released immediately.
+TEST_F(ClusterManagerImplTest, UpdatingWarmingClusterToSkipCdsPauseReleasesHandle) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  bool cds_resumed = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return makePauseHandle(cds_resumed);
+      });
+
+  // add cluster with wait_for_warm_on_init: true (default), CDS should be paused.
+  const std::string cluster_yaml_v1 = R"EOF(
+    name: cluster_a
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: cluster_a
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto cluster_config_v1 = parseClusterFromV3Yaml(cluster_yaml_v1);
+
+  std::shared_ptr<MockClusterMockPrioritySet> cluster_v1 =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  cluster_v1->info_->name_ = "cluster_a";
+  // wait_for_warm_on_init defaults to true on the mock — cluster blocks CDS.
+  EXPECT_CALL(*cluster_v1, initialize(_));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config_v1), _, true))
+      .WillOnce(Return(std::make_pair(cluster_v1, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config_v1, "v1"));
+  EXPECT_TRUE(cds_paused);
+  EXPECT_FALSE(cds_resumed);
+
+  // update the same cluster with wait_for_warm_on_init: false.
+  auto cluster_config_v2 = parseClusterFromV3Yaml(cluster_yaml_v1);
+  cluster_config_v2.mutable_per_connection_buffer_limit_bytes()->set_value(12345);
+
+  std::shared_ptr<MockClusterMockPrioritySet> cluster_v2 =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  cluster_v2->info_->name_ = "cluster_a";
+  ON_CALL(*cluster_v2->info_, waitForWarmOnInit()).WillByDefault(Return(false));
+  EXPECT_CALL(*cluster_v2, initialize(_));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config_v2), _, true))
+      .WillOnce(Return(std::make_pair(cluster_v2, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config_v2, "v2"));
+  // CDS pause handle must have been released even though the cluster is still warming.
+  EXPECT_TRUE(cds_resumed);
+}
+
+// shutdown() must cancel the CDS pause handle before cds_pauses_.clear() fires the
+// destructor.
+TEST_F(ClusterManagerImplTest, ShutdownCancelsCdsPauseBeforeMuxTeardown) {
+  std::shared_ptr<NiceMock<Config::MockGrpcMux>> ads_mux =
+      std::make_shared<NiceMock<Config::MockGrpcMux>>();
+  ON_CALL(factory_.server_context_.xds_manager_, adsMux()).WillByDefault(Return(ads_mux));
+  create(defaultConfig());
+
+  bool cds_paused = false;
+  bool cds_resumed = false;
+  ON_CALL(factory_.server_context_.xds_manager_,
+          pause(Config::getTypeUrl<envoy::config::cluster::v3::Cluster>()))
+      .WillByDefault([&](const std::string&) -> Config::ScopedResume {
+        cds_paused = true;
+        return makePauseHandle(cds_resumed);
+      });
+
+  // Add a warming cluster so a live CDS pause handle is acquired.
+  const std::string cluster_yaml = R"EOF(
+    name: warming_cluster
+    connect_timeout: 0.250s
+    type: STATIC
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: warming_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 11001
+  )EOF";
+  auto cluster_config = parseClusterFromV3Yaml(cluster_yaml);
+  std::shared_ptr<MockClusterMockPrioritySet> mock_cluster =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  mock_cluster->info_->name_ = "warming_cluster";
+  std::function<void()> init_cb;
+  EXPECT_CALL(*mock_cluster, initialize(_)).WillOnce(SaveArg<0>(&init_cb));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(cluster_config), _, true))
+      .WillOnce(Return(std::make_pair(mock_cluster, nullptr)));
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(cluster_config, "v1"));
+  // Confirm a handle was actually acquired, without this the shutdown assertion is vacuous.
+  EXPECT_TRUE(cds_paused);
+
+  // shutdown() calls cancel() on each handle before cds_pauses_.clear(). cancel() replaces
+  // the resume lambda with a no-op, so when clear() fires the Cleanup destructor the
+  // original resume callback is never invoked.
+  cluster_manager_->shutdown();
+  EXPECT_FALSE(cds_resumed);
+}
+
+TEST_F(ClusterManagerImplTest, StaticClusterWireFormatAny) {
+  time_system_.setSystemTime(std::chrono::milliseconds(1234567891234));
+  const std::string yaml = R"EOF(
+  static_resources:
+    clusters:
+    - name: static_cluster
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: static_cluster
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+  )EOF";
+  const auto bootstrap = parseBootstrapFromV3Yaml(yaml);
+  const auto& expected_cluster = bootstrap.static_resources().clusters(0);
+  create(bootstrap);
+
+  const auto& active_clusters = cluster_manager_->activeClusterData();
+  auto it = active_clusters.find("static_cluster");
+  ASSERT_NE(it, active_clusters.end());
+
+  const Protobuf::Any& cluster_any = it->second->clusterConfigAny();
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster", cluster_any.type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", cluster_any.type_url());
+#endif
+
+  Protobuf::Any expected_any;
+  MessageUtil::packFrom(expected_any, expected_cluster);
+  EXPECT_EQ(expected_any.type_url(), cluster_any.type_url());
+  EXPECT_EQ(expected_any.value(), cluster_any.value());
+
+  checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: static_cluster
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: static_cluster
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+dynamic_warming_clusters:
+)EOF");
+
+  Matchers::MockStringMatcher mock_matcher;
+  EXPECT_CALL(mock_matcher, match("static_cluster")).WillOnce(Return(false));
+  checkConfigDump(R"EOF(
+static_clusters:
+dynamic_active_clusters:
+dynamic_warming_clusters:
+)EOF",
+                  mock_matcher);
+}
+
+TEST_F(ClusterManagerImplTest, DynamicWarmingClusterWireFormatAny) {
+  time_system_.setSystemTime(std::chrono::milliseconds(1234567891234));
+  createWithBasicStaticCluster();
+
+  const std::string warming_cluster_yaml_v1 = R"EOF(
+    name: warming_cluster
+    connect_timeout: 0.25s
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        path_config_source:
+          path: /dev/null
+  )EOF";
+  auto warming_cluster_config_v1 = parseClusterFromV3Yaml(warming_cluster_yaml_v1);
+
+  // Mock the cluster creation for the initial warming cluster.
+  std::shared_ptr<MockClusterMockPrioritySet> warming_cluster_v1 =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  warming_cluster_v1->info_->name_ = "warming_cluster";
+  std::function<void()> cluster_init_callback_v1;
+  EXPECT_CALL(*warming_cluster_v1, initialize(_)).WillOnce(SaveArg<0>(&cluster_init_callback_v1));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(warming_cluster_config_v1), _, true))
+      .WillOnce(Return(std::make_pair(warming_cluster_v1, nullptr)));
+
+  // Add the cluster.
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(warming_cluster_config_v1, "version1"));
+
+  // Verify it is in warmingClusterData().
+  EXPECT_EQ(1, cluster_manager_->warmingClusterData().size());
+  auto it_v1 = cluster_manager_->warmingClusterData().find("warming_cluster");
+  ASSERT_NE(it_v1, cluster_manager_->warmingClusterData().end());
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            it_v1->second->clusterConfigAny().type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", it_v1->second->clusterConfigAny().type_url());
+#endif
+
+  // Replace the already-warming cluster to exercise the cluster_entry_it != cluster_map.end()
+  // branch of loadCluster.
+  const std::string warming_cluster_yaml_v2 = R"EOF(
+    name: warming_cluster
+    connect_timeout: 1s
+    type: EDS
+    eds_cluster_config:
+      eds_config:
+        path_config_source:
+          path: /dev/null
+  )EOF";
+  auto warming_cluster_config_v2 = parseClusterFromV3Yaml(warming_cluster_yaml_v2);
+  std::shared_ptr<MockClusterMockPrioritySet> warming_cluster_v2 =
+      std::make_shared<NiceMock<MockClusterMockPrioritySet>>();
+  warming_cluster_v2->info_->name_ = "warming_cluster";
+  std::function<void()> cluster_init_callback_v2;
+  EXPECT_CALL(*warming_cluster_v2, initialize(_)).WillOnce(SaveArg<0>(&cluster_init_callback_v2));
+  EXPECT_CALL(factory_, clusterFromProto_(ProtoEq(warming_cluster_config_v2), _, true))
+      .WillOnce(Return(std::make_pair(warming_cluster_v2, nullptr)));
+
+  EXPECT_TRUE(*cluster_manager_->addOrUpdateCluster(warming_cluster_config_v2, "version2"));
+
+  // Verify warmingClusterData() holds updated clusterConfigAny().
+  EXPECT_EQ(1, cluster_manager_->warmingClusterData().size());
+  auto it_v2 = cluster_manager_->warmingClusterData().find("warming_cluster");
+  ASSERT_NE(it_v2, cluster_manager_->warmingClusterData().end());
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            it_v2->second->clusterConfigAny().type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", it_v2->second->clusterConfigAny().type_url());
+#endif
+  Protobuf::Any expected_v2_any;
+  MessageUtil::packFrom(expected_v2_any, warming_cluster_config_v2);
+  EXPECT_EQ(expected_v2_any.value(), it_v2->second->clusterConfigAny().value());
+
+  // Verify checkConfigDump outputs dynamic_warming_clusters.
+  checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: cluster_1
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_1
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+dynamic_warming_clusters:
+  - version_info: version2
+    cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: warming_cluster
+      connect_timeout: 1s
+      type: EDS
+      eds_cluster_config:
+        eds_config:
+          path_config_source:
+            path: /dev/null
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+)EOF");
+
+  // Verify name_matcher filtering on warming clusters.
+  {
+    Matchers::MockStringMatcher mock_matcher;
+    EXPECT_CALL(mock_matcher, match("cluster_1")).WillOnce(Return(true));
+    EXPECT_CALL(mock_matcher, match("warming_cluster")).WillOnce(Return(false));
+    checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: cluster_1
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_1
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+dynamic_warming_clusters:
+)EOF",
+                    mock_matcher);
+  }
+
+  // Finish initialization. This moves the cluster from warming to active.
+  cluster_init_callback_v2();
+
+  // Verify warmingClusterData() is now empty and activeClusterData() has warming_cluster.
+  EXPECT_TRUE(cluster_manager_->warmingClusterData().empty());
+  auto active_it = cluster_manager_->activeClusterData().find("warming_cluster");
+  ASSERT_NE(active_it, cluster_manager_->activeClusterData().end());
+#if defined(ENVOY_ENABLE_FULL_PROTOS)
+  EXPECT_EQ("type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            active_it->second->clusterConfigAny().type_url());
+#else
+  EXPECT_EQ("envoy.config.cluster.v3.Cluster", active_it->second->clusterConfigAny().type_url());
+#endif
+  EXPECT_EQ(expected_v2_any.value(), active_it->second->clusterConfigAny().value());
+
+  // Verify checkConfigDump populates dynamic_active_clusters.
+  checkConfigDump(R"EOF(
+static_clusters:
+  - cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: cluster_1
+      connect_timeout: 0.250s
+      type: STATIC
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: cluster_1
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 11001
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_active_clusters:
+  - version_info: version2
+    cluster:
+      "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      name: warming_cluster
+      connect_timeout: 1s
+      type: EDS
+      eds_cluster_config:
+        eds_config:
+          path_config_source:
+            path: /dev/null
+    last_updated:
+      seconds: 1234567891
+      nanos: 234000000
+dynamic_warming_clusters:
+)EOF");
+}
 
 } // namespace
 } // namespace Upstream
