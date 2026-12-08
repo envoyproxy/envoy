@@ -1,10 +1,14 @@
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
+#include "envoy/extensions/access_loggers/file/v3/file.pb.h"
+#include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
+#include "envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3/upstream_reverse_connection_socket_interface.pb.h"
 #include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
 #include "envoy/extensions/filters/http/lua/v3/lua.pb.h"
 #include "envoy/extensions/filters/network/reverse_tunnel/v3/reverse_tunnel.pb.h"
 #include "envoy/extensions/transport_sockets/internal_upstream/v3/internal_upstream.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
+#include "envoy/extensions/upstreams/http/reverse_tunnel/v3/reverse_tunnel_codec.pb.h"
 #include "envoy/extensions/upstreams/http/v3/http_protocol_options.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -17,6 +21,7 @@
 #include "test/test_common/network_utility.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_split.h"
 #include "gtest/gtest.h"
 
 using testing::Eq;
@@ -1703,6 +1708,363 @@ typed_config:
   EXPECT_EQ("200", drain_response->headers().getStatusValue());
   test_server_->waitForCounter("listener_manager.listener_stopped", Eq(2),
                                std::chrono::milliseconds(5000));
+}
+
+// Runs the reverse connection cluster over HTTP/1.1. The initiator's HCM detects the protocol from
+// the first bytes, so only the responder's cluster changes. A tunnel then carries one request at a
+// time, so a request needs an idle pooled connection or a parked tunnel on its worker.
+class ReverseConnectionClusterHttp1IntegrationTest : public ReverseConnectionClusterIntegrationTest {
+protected:
+  using HttpConnectionManager =
+      envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager;
+
+  struct Http1TunnelConfig {
+    // Tunnels the initiator keeps open to the responder.
+    uint32_t connection_count = 1;
+    // Whether the egress route keeps the retry policy the shared setup gives it.
+    bool retry_on_failure = true;
+    uint32_t ping_interval_seconds = 60;
+    // When nonzero, the initiator answers this many requests on a tunnel, the last one with
+    // Connection: close, and then closes it.
+    uint32_t initiator_max_requests_per_tunnel = 0;
+    // Re-checks the initiator's tunnel count every 100ms instead of every 10s.
+    bool fast_initiator_maintenance = false;
+    // When set, the responder writes each lifecycle event name to this file, one per line.
+    std::string lifecycle_log_path;
+    // Attaches the drain-aware upstream codec options with drain signaling on.
+    bool drain_aware_codec = false;
+  };
+
+  static void mutateHcm(envoy::config::listener::v3::Listener& listener,
+                        const std::function<void(HttpConnectionManager&)>& mutate) {
+    auto* filter = listener.mutable_filter_chains(0)->mutable_filters(0);
+    HttpConnectionManager hcm;
+    RELEASE_ASSERT(filter->typed_config().UnpackTo(&hcm), "");
+    mutate(hcm);
+    std::ignore = filter->mutable_typed_config()->PackFrom(hcm);
+  }
+
+  static void useHttp1Tunnels(envoy::config::bootstrap::v3::Bootstrap& bootstrap,
+                              const Http1TunnelConfig& config) {
+    auto* static_resources = bootstrap.mutable_static_resources();
+    for (auto& cluster : *static_resources->mutable_clusters()) {
+      if (cluster.name() != "reverse_connection_cluster") {
+        continue;
+      }
+      auto& protocol_options = *cluster.mutable_typed_extension_protocol_options();
+      envoy::extensions::upstreams::http::v3::HttpProtocolOptions http_options;
+      http_options.mutable_explicit_http_config()->mutable_http_protocol_options();
+      std::ignore = protocol_options["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                        .PackFrom(http_options);
+      if (config.drain_aware_codec) {
+        envoy::extensions::upstreams::http::reverse_tunnel::v3::ReverseTunnelUpstreamCodecOptions
+            codec_options;
+        codec_options.set_enable_drain_with_goaway(true);
+        std::ignore = protocol_options["envoy.extensions.upstreams.http.reverse_tunnel.v3."
+                                       "ReverseTunnelUpstreamCodecOptions"]
+                          .PackFrom(codec_options);
+      }
+    }
+
+    for (auto& listener : *static_resources->mutable_listeners()) {
+      if (listener.name() == "egress_listener" && !config.retry_on_failure) {
+        mutateHcm(listener, [](HttpConnectionManager& hcm) {
+          hcm.mutable_route_config()
+              ->mutable_virtual_hosts(0)
+              ->mutable_routes(0)
+              ->mutable_route()
+              ->clear_retry_policy();
+        });
+      }
+      if (listener.name() == "reverse_conn_listener") {
+        listener.mutable_address()->mutable_socket_address()->set_address(
+            fmt::format("rc://test-node-id:test-cluster-id:test-tenant-id@tunnel_cluster:{}",
+                        config.connection_count));
+        if (config.initiator_max_requests_per_tunnel > 0) {
+          mutateHcm(listener, [&config](HttpConnectionManager& hcm) {
+            hcm.mutable_common_http_protocol_options()->mutable_max_requests_per_connection()->set_value(
+                config.initiator_max_requests_per_tunnel);
+          });
+        }
+      }
+    }
+
+    for (auto& extension : *bootstrap.mutable_bootstrap_extensions()) {
+      if (extension.name() == "envoy.bootstrap.reverse_tunnel.downstream_socket_interface" &&
+          config.fast_initiator_maintenance) {
+        envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+            DownstreamReverseConnectionSocketInterface initiator;
+        RELEASE_ASSERT(extension.typed_config().UnpackTo(&initiator), "");
+        initiator.mutable_maintain_interval()->set_nanos(100000000);
+        std::ignore = extension.mutable_typed_config()->PackFrom(initiator);
+      }
+      if (extension.name() == "envoy.bootstrap.reverse_tunnel.upstream_socket_interface" &&
+          !config.lifecycle_log_path.empty()) {
+        envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+            UpstreamReverseConnectionSocketInterface responder;
+        RELEASE_ASSERT(extension.typed_config().UnpackTo(&responder), "");
+        envoy::extensions::access_loggers::file::v3::FileAccessLog file_log;
+        file_log.set_path(config.lifecycle_log_path);
+        file_log.mutable_log_format()->mutable_text_format_source()->set_inline_string(
+            "%DYNAMIC_METADATA(envoy.reverse_tunnel.lifecycle:event)%\n");
+        auto* access_log = responder.add_access_log();
+        access_log->set_name("envoy.access_loggers.file");
+        std::ignore = access_log->mutable_typed_config()->PackFrom(file_log);
+        std::ignore = extension.mutable_typed_config()->PackFrom(responder);
+      }
+    }
+  }
+
+  // Starts both Envoys and waits until every tunnel is parked on the responder.
+  void initializeHttp1Tunnels(const Http1TunnelConfig& config) {
+    const uint32_t tunnel_listener_port = reserveTunnelListenerPort();
+    const std::string loopback_addr = loopbackAddress();
+    config_helper_.addConfigModifier([this, tunnel_listener_port, loopback_addr,
+                                      config](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      configureReverseTunnelSetup(bootstrap, loopback_addr, tunnel_listener_port, "test-node-id",
+                                  "test-cluster-id", "test-tenant-id", nullptr, nullptr,
+                                  /*add_lua_host_id_filter=*/true, config.ping_interval_seconds);
+      useHttp1Tunnels(bootstrap, config);
+    });
+    initialize();
+    registerTestServerPorts({"tunnel_listener", "egress_listener"});
+    test_server_->waitForCounter("reverse_tunnel.handshake.accepted", Eq(config.connection_count),
+                                 std::chrono::milliseconds(5000));
+    test_server_->waitForGauge("reverse_tunnel_acceptor.nodes.test-node-id",
+                               Eq(config.connection_count));
+    codec_client_ = makeHttpConnection(lookupPort("egress_listener"));
+  }
+
+  uint64_t counterValue(const std::string& name) {
+    const auto counter = test_server_->counter(name);
+    return counter == nullptr ? 0 : counter->value();
+  }
+
+  // Waits until the lifecycle log holds at least `count` lines naming `event`. The server flushes
+  // the file on a timer, so the file is polled until a bounded deadline fails the test.
+  void waitForLifecycleEvents(const std::string& path, absl::string_view event, size_t count) {
+    const MonotonicTime deadline = timeSystem().monotonicTime() + 2 * TestUtility::DefaultTimeout;
+    size_t seen = 0;
+    while (true) {
+      const absl::StatusOr<std::string> contents = api_->fileSystem().fileReadToEnd(path);
+      seen = 0;
+      if (contents.ok()) {
+        for (absl::string_view line : absl::StrSplit(*contents, '\n', absl::SkipEmpty())) {
+          seen += line == event ? 1 : 0;
+        }
+      }
+      if (seen >= count) {
+        return;
+      }
+      ASSERT_LT(timeSystem().monotonicTime(), deadline) << "saw " << seen << " " << event;
+      timeSystem().advanceTimeWait(std::chrono::milliseconds(50));
+    }
+  }
+
+  void drainListeners() {
+    cleanupUpstreamAndDownstream();
+    BufferingStreamDecoderPtr drain_response = IntegrationUtil::makeSingleRequest(
+        lookupPort("admin"), "POST", "/drain_listeners", "", Http::CodecType::HTTP1, GetParam());
+    EXPECT_TRUE(drain_response->complete());
+    EXPECT_EQ("200", drain_response->headers().getStatusValue());
+    test_server_->waitForCounter("listener_manager.listener_stopped", Eq(3),
+                                 std::chrono::milliseconds(5000));
+  }
+
+  const Http::TestRequestHeaderMapImpl post_headers_{{":method", "POST"},
+                                                     {":path", "/test/long/url"},
+                                                     {":scheme", "http"},
+                                                     {":authority", "host"}};
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, ReverseConnectionClusterHttp1IntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// A request and its response, both with bodies, cross one tunnel over HTTP/1.1 at both ends.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestPerTunnel) {
+  DISABLE_IF_ADMIN_DISABLED;
+  initializeHttp1Tunnels({});
+
+  auto response = sendRequestAndWaitForResponse(post_headers_, 1024, default_response_headers_, 512);
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1024U, upstream_request_->bodyLength());
+  EXPECT_EQ(512U, response->body().size());
+
+  EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_cx_http1_total"));
+  EXPECT_EQ(0, counterValue("cluster.reverse_connection_cluster.upstream_cx_http2_total"));
+  EXPECT_EQ(1, counterValue("http.reverse_conn_initiator.downstream_cx_http1_total"));
+  EXPECT_EQ(0, counterValue("http.reverse_conn_initiator.downstream_cx_http2_total"));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_acceptor.fallback_no_reverse_socket"));
+  drainListeners();
+}
+
+// Sequential requests reuse the tunnel, which stays in the cluster's HTTP/1.1 pool.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, SequentialRequestsReuseTunnel) {
+  DISABLE_IF_ADMIN_DISABLED;
+  initializeHttp1Tunnels({});
+
+  for (int i = 0; i < 3; ++i) {
+    auto response =
+        sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+
+  EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_cx_total"));
+  EXPECT_EQ(3, counterValue("cluster.reverse_connection_cluster.upstream_rq_total"));
+  EXPECT_EQ(1, counterValue("http.reverse_conn_initiator.downstream_cx_http1_total"));
+  EXPECT_EQ(3, counterValue("http.reverse_conn_initiator.downstream_rq_http1_total"));
+  EXPECT_EQ(1, counterValue("reverse_tunnel.handshake.accepted"));
+  drainListeners();
+}
+
+// HTTP/1.1 does not multiplex, so requests in flight together each take their own tunnel.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ConcurrentRequestsTakeOneTunnelEach) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  config.connection_count = 3;
+  initializeHttp1Tunnels(config);
+
+  std::vector<IntegrationStreamDecoderPtr> responses;
+  for (int i = 0; i < 3; ++i) {
+    responses.push_back(codec_client_->makeHeaderOnlyRequest(default_request_headers_));
+  }
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  std::vector<FakeStreamPtr> upstream_requests(3);
+  for (auto& upstream_request : upstream_requests) {
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request));
+    ASSERT_TRUE(upstream_request->waitForEndStream(*dispatcher_));
+  }
+
+  // No request has an answer yet, so each holds its own tunnel.
+  test_server_->waitForGauge("cluster.reverse_connection_cluster.upstream_rq_active", Eq(3));
+  test_server_->waitForGauge("cluster.reverse_connection_cluster.upstream_cx_active", Eq(3));
+
+  for (auto& upstream_request : upstream_requests) {
+    upstream_request->encodeHeaders(default_response_headers_, true);
+  }
+  for (auto& response : responses) {
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+
+  EXPECT_EQ(3, counterValue("cluster.reverse_connection_cluster.upstream_cx_http1_total"));
+  EXPECT_EQ(3, counterValue("http.reverse_conn_initiator.downstream_cx_http1_total"));
+  EXPECT_EQ(0, counterValue("cluster.reverse_connection_cluster.upstream_rq_retry"));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_acceptor.fallback_no_reverse_socket"));
+  drainListeners();
+}
+
+// A response with Connection: close retires its tunnel, so the next request rides the tunnel the
+// initiator dials to replace it.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ConnectionCloseRetiresTunnel) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  config.initiator_max_requests_per_tunnel = 1;
+  config.fast_initiator_maintenance = true;
+  initializeHttp1Tunnels(config);
+
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // The responder closes the tunnel itself on Connection: close and never pools it again.
+  test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_cx_close_notify",
+                               Eq(1));
+  test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_cx_destroy", Eq(1));
+  test_server_->waitForCounter("reverse_tunnel.handshake.accepted", Eq(2),
+                               std::chrono::milliseconds(5000));
+  test_server_->waitForGauge("reverse_tunnel_acceptor.nodes.test-node-id", Ge(1));
+
+  response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(2, counterValue("cluster.reverse_connection_cluster.upstream_cx_total"));
+  EXPECT_EQ(0, counterValue("cluster.reverse_connection_cluster.upstream_rq_retry"));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_acceptor.fallback_no_reverse_socket"));
+  drainListeners();
+}
+
+// With the only tunnel busy, a request finds no pooled connection and no parked tunnel. The
+// connection that falls back to a standard socket fails, and the pool fails every pending request.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsEveryPendingRequest) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  config.retry_on_failure = false;
+  initializeHttp1Tunnels(config);
+
+  auto busy_response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+
+  std::vector<IntegrationStreamDecoderPtr> missed_responses;
+  for (int i = 0; i < 3; ++i) {
+    missed_responses.push_back(codec_client_->makeHeaderOnlyRequest(default_request_headers_));
+  }
+  for (auto& response : missed_responses) {
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("503", response->headers().getStatusValue());
+  }
+  EXPECT_EQ(3, counterValue("cluster.reverse_connection_cluster.upstream_rq_pending_failure_eject"));
+  EXPECT_GE(counterValue("cluster.reverse_connection_cluster.upstream_cx_connect_fail"), 1);
+  EXPECT_GE(counterValue("reverse_tunnel_acceptor.fallback_no_reverse_socket"), 1);
+
+  // The busy tunnel is untouched and completes its request.
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(busy_response->waitForEndStream());
+  EXPECT_EQ("200", busy_response->headers().getStatusValue());
+  test_server_->waitForGauge("cluster.reverse_connection_cluster.upstream_cx_active", Eq(1));
+  drainListeners();
+}
+
+// A parked tunnel answers RPING while it waits, whatever protocol its cluster speaks, and the
+// echoes do not disturb the HTTP/1.1 request it serves afterwards.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ParkedTunnelEchoesRping) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  // 1s is the smallest ping interval, since the filter holds it as whole seconds.
+  config.ping_interval_seconds = 1;
+  config.lifecycle_log_path = TestEnvironment::temporaryPath(
+      fmt::format("reverse_tunnel_lifecycle_{}.log", TestUtility::uniqueFilename()));
+  initializeHttp1Tunnels(config);
+
+  ASSERT_NO_FATAL_FAILURE(waitForLifecycleEvents(config.lifecycle_log_path, "idle_ping_ack", 2));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_acceptor.idle_close.idle_ping_timeout"));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_acceptor.idle_close.idle_unexpected_data"));
+
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  ASSERT_NO_FATAL_FAILURE(waitForLifecycleEvents(config.lifecycle_log_path, "socket_handoff", 1));
+  EXPECT_EQ(1, counterValue("http.reverse_conn_initiator.downstream_cx_http1_total"));
+  drainListeners();
+}
+
+// Drain signaling is HTTP/2 only. With the drain-aware codec option set, an HTTP/1.1 cluster still
+// builds the stock HTTP/1.1 codec, and an admin drain leaves its tunnel serving requests.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainSignalingSkipsHttp1Tunnels) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  config.drain_aware_codec = true;
+  initializeHttp1Tunnels(config);
+
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  BufferingStreamDecoderPtr drain_response =
+      IntegrationUtil::makeSingleRequest(lookupPort("admin"), "POST", "/reverse_tunnel/drain_clusters",
+                                         "", Http::CodecType::HTTP1, GetParam());
+  EXPECT_EQ("200", drain_response->headers().getStatusValue());
+
+  response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_cx_total"));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_upstream_codec.drain_started"));
+  EXPECT_EQ(1, counterValue("http.reverse_conn_initiator.downstream_cx_http1_total"));
+  EXPECT_EQ(0, counterValue("http.reverse_conn_initiator.downstream_cx_http2_total"));
+  drainListeners();
 }
 
 } // namespace
