@@ -573,8 +573,17 @@ void ContextImpl::logHandshake(SSL* ssl) const {
 
   const uint16_t curve_id = SSL_get_curve_id(ssl);
   if (curve_id) {
+    const char* curve_name = SSL_get_curve_name(curve_id);
     incCounter(builtin_stat_names_->ssl_curves_, builtin_stat_names_->ssl_curve_tag_name_,
-               SSL_get_curve_name(curve_id), builtin_stat_names_->unknown_ssl_curve_);
+               curve_name, builtin_stat_names_->unknown_ssl_curve_);
+    // The handshake took an extra round trip for a HelloRetryRequest. As a server, BoringSSL only
+    // sends one when the first ClientHello had no key share for this group. A client also counts
+    // one that only asks for a cookie.
+    if (SSL_used_hello_retry_request(ssl)) {
+      incCounter(builtin_stat_names_->ssl_hello_retry_requests_,
+                 builtin_stat_names_->ssl_curve_tag_name_, curve_name,
+                 builtin_stat_names_->unknown_ssl_curve_);
+    }
   }
 
   const uint16_t sigalg_id = SSL_get_peer_signature_algorithm(ssl);

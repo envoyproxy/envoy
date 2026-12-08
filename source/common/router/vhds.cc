@@ -88,6 +88,8 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
     : receiver_(receiver), route_config_name_(route_config.name()),
       use_subscription_selectors_(Envoy::Config::Utility::hasClientFeature(
           factory_context.localInfo().node(), Envoy::Config::SubscriptionSelectorsClientFeature)),
+      wait_for_warm_on_init_(
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(route_config.vhds(), wait_for_warm_on_init, true)),
       scope_(createStatsScope(factory_context.scope(), stat_prefix, from_rds, route_config_name_)),
       stats_({ALL_VHDS_STATS(POOL_COUNTER(*scope_))}),
       init_target_(fmt::format("VhdsConfigSubscription {}", route_config_name_),
@@ -104,6 +106,9 @@ VhdsSubscription::VhdsSubscription(const envoy::config::route::v3::RouteConfigur
                        subscription_->start({emptySubscriptionName(route_config_name_)});
                      } else {
                        subscription_->start({});
+                     }
+                     if (!wait_for_warm_on_init_) {
+                       init_target_.ready();
                      }
                    }),
       resource_type_helper_(factory_context.messageValidationContext().dynamicValidationVisitor(),

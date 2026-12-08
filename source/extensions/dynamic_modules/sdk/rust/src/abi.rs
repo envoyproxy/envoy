@@ -6155,9 +6155,13 @@ unsafe extern "C" {
  downstream connection's transport socket is of startTLS type. At the moment it is the only
  transport socket type which can be programmatically converted from non-secure to secure mode.
 
+ Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ call can run the module's connection event and write buffer watermark hooks, and close the
+ connection before it returns. A false return means that no switch happened and is final when
+ the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the downstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the downstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -6172,9 +6176,13 @@ unsafe extern "C" {
  it is the only transport socket type which can be programmatically converted from non-secure
  mode to secure mode.
 
+ Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ so this call can run connection callbacks, which may reach the module's hooks, and close the
+ upstream connection before it returns. A false return means that no switch happened and is final
+ when the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the upstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the upstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -9469,6 +9477,57 @@ unsafe extern "C" {
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_filter_state_source {
+    Stream = 0,
+    Upstream = 1,
+    Sentinel = 2147483647,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get a string field of a filter state object without serializing the object. The returned buffer
+ is borrowed from the object and may only be used during the current log callback.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the borrowed string, or an empty buffer when this returns false.
+ @return true if the field holds a string. False if the source is not one this Envoy knows, if the
+ source has no filter state, which for the upstream source includes a stream without a selected
+ upstream connection, if no object is stored under the key, if the object does not support field
+ access, if the object has no value for the field, or if the field holds a number.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get an integer field of a filter state object without serializing the object.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the integer. It is left unchanged when this returns false.
+ @return true if the field holds an integer. False in the same cases as
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ field returns false and an integer field returns true.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]

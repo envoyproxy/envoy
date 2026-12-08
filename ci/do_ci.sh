@@ -577,8 +577,19 @@ if [[ $# -ge 1 ]]; then
 else
   COVERAGE_TEST_TARGETS=("//test/...")
   if [[ "${CI_TARGET}" == "release" || "${CI_TARGET}" == "release.test_only" ]]; then
-    # We test contrib on release only.
-    COVERAGE_TEST_TARGETS=("${COVERAGE_TEST_TARGETS[@]}" "//contrib/...")
+    COVERAGE_TEST_TARGETS=(
+        "${COVERAGE_TEST_TARGETS[@]}"
+        # We test contrib on release only.
+        "//contrib/..."
+        # Check ABI callback function visibility on llvm x64
+        //test/extensions/dynamic_modules:abi_exports_test
+    )
+  elif [[ "${CI_TARGET}" == "gcc" || "${CI_TARGET}" == "gcc.test" ]]; then
+    COVERAGE_TEST_TARGETS=(
+        "${COVERAGE_TEST_TARGETS[@]}"
+        # Check ABI callback function visibility with gcc
+        //test/extensions/dynamic_modules:abi_exports_test
+    )
   elif [[ "${CI_TARGET}" == "msan" ]]; then
     COVERAGE_TEST_TARGETS=("${COVERAGE_TEST_TARGETS[@]}" "-//test/extensions/...")
   fi

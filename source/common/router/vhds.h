@@ -86,6 +86,7 @@ private:
   VhdsConfigUpdateReceiver& receiver_;
   const std::string route_config_name_;
   const bool use_subscription_selectors_{false};
+  const bool wait_for_warm_on_init_;
   Stats::ScopeSharedPtr scope_;
   VhdsStats stats_;
   Envoy::Config::SubscriptionPtr subscription_;
