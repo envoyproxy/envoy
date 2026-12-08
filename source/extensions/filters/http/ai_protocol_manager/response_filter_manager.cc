@@ -170,7 +170,7 @@ protected:
   virtual absl::Status decode(const Buffer::Instance& data, std::vector<Item>& out) = 0;
   // Finishes decoding at end of stream, appending any trailing item to `out`.
   virtual absl::Status finishDecode(std::vector<Item>& out) = 0;
-  // Writes one item back out through the buffer manager.
+  // Writes one item back out through `writer_`.
   virtual Coroutine::Task<absl::Status> serializeItem(Item item) = 0;
   // Writes anything the encoding needs after the last item.
   virtual Coroutine::Task<absl::Status> finishSerialize() = 0;

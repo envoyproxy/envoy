@@ -30,8 +30,9 @@ namespace AiProtocolManager {
 // SseEvent and emits it once a full frame is seen.
 //
 // Memory bound: each frame gets BufferManager instances of its own, which hold its bytes in
-// memory up to Config::max_in_memory_frame_bytes and offload beyond that. They are carried on the
-// SseEvent, so references into them stay accessible as long as the event does.
+// memory up to Config::max_in_memory_frame_bytes and offload beyond that. Completed frames export
+// PayloadReaders carried on the SseEvent, so references into them stay accessible as long as the
+// event does.
 //
 // A payload that is not valid JSON is not an error -- `[DONE]`, a binary audio delta and a
 // provider error dump all reach filters through SseEvent::raw_data() (or, once offloaded,
@@ -77,8 +78,8 @@ public:
     JsonWithExtBufParser::Config parser{};
   };
 
-  // `buffer_factory` and `bridge` back the per-frame stores and must outlive every event this
-  // decoder produces.
+  // `buffer_factory` and `bridge` back the per-frame stores and must outlive this decoder (and any
+  // still-flushing handoff exported from it).
   SseEventDecoder(Config config, ExternalBufferFactory& buffer_factory, FilterChainBridge& bridge);
 
   // Decodes `data`, appending every frame completed by it to `out`. `out` is appended to, never

@@ -9,6 +9,7 @@
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer_impl.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 #include "source/extensions/filters/http/ai_protocol_manager/sse/sse_event_codec.h"
 #include "source/extensions/filters/http/ai_protocol_manager/sse/sse_scanner.h"
 
@@ -944,7 +945,7 @@ TEST_F(SseEventDecoderTest, ByteSizeReflectsInMemoryResidenceNotOffloadedStorage
       absl::StrCat(": ", std::string(1024, 'c'), "\ndata: {\"text\":\"", big_text, "\"}\n\n");
 
   // 1) In-memory BufferManager (max_in_memory_frame_bytes = 64 KiB, string threshold = 128 B):
-  //    payload_store_ and extras_store_ stay in memory, so byteSize() includes their lengths.
+  //    payload_reader() and extras_reader() stay in memory, so byteSize() includes their lengths.
   {
     events_.clear();
     SseEventDecoder::Config cfg;
@@ -959,7 +960,7 @@ TEST_F(SseEventDecoderTest, ByteSizeReflectsInMemoryResidenceNotOffloadedStorage
   }
 
   // 2) Offloaded BufferManager (max_in_memory_frame_bytes = 256 B, string threshold = 128 B):
-  //    payload_store_, extras_store_, and the 4 KiB JSON string are offloaded, so byteSize()
+  //    payload_reader(), extras_reader(), and the 4 KiB JSON string are offloaded, so byteSize()
   //    reflects only the small in-memory overhead (< 512 bytes).
   {
     events_.clear();

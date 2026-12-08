@@ -256,9 +256,9 @@ private:
   // so they outlive the ingest managers, writers, and coroutines that reference them.
   FilterChainBridgePtr decode_bridge_;
 
-  // Non-null exactly when decodeHeaders() decided to inspect this stream, so it
-  // doubles as the engaged flag. Outlives request_parser_, which is released as
-  // soon as parsing is done with.
+  // Created when decodeHeaders() decides to inspect this stream and moved into
+  // BufferManager::exportPayloadReader() during finalizeDecode(). Outlives request_parser_, which
+  // is released as soon as parsing is done with.
   BufferManagerPtr decode_manager_;
   PayloadReaderSharedPtr decode_reader_;
   ChainWriterPtr decode_writer_;

@@ -134,6 +134,9 @@ PayloadReaderSharedPtr BufferManager::exportPayloadReader(BufferManagerPtr manag
     return PayloadReader::fromInMemory(manager->pending_);
   }
   if (!manager->write_in_flight_ && manager->pending_.length() == 0) {
+    if (manager->buffer_->length() != manager->total_length_) {
+      return PayloadReader::createFailed(manager->total_length_);
+    }
     return PayloadReader::fromExternalBuffer(std::move(manager->buffer_));
   }
   ASSERT(manager->write_in_flight_);
@@ -177,7 +180,10 @@ void BufferManager::maybeIssueWrite() {
   write_in_flight_ = true;
   end_stream_flushed_ = end_stream_seen_;
   std::shared_ptr<bool> alive = alive_;
-  buffer_->write(std::move(owned), end_stream_seen_, [this, alive](ExternalBufferStatus status) {
+  // Keep the store alive on the stack in case write() invokes its callback synchronously and
+  // triggers buffer_.reset() before write() unwinds.
+  std::shared_ptr<ExternalBuffer> buffer = buffer_;
+  buffer->write(std::move(owned), end_stream_seen_, [this, alive](ExternalBufferStatus status) {
     if (!*alive) {
       return;
     }

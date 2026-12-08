@@ -596,9 +596,18 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
   } else {
     auto executor =
         std::make_shared<Coroutine::DispatcherExecutor>(decoder_callbacks_->dispatcher());
-    passthrough_handle_ = Coroutine::launch(
+    auto completed = std::make_shared<bool>(false);
+    Coroutine::DetachedHandle handle = Coroutine::launch(
         streamPayload(*decode_reader_, 0, decode_reader_->length(), *decode_writer_),
-        std::move(executor), std::move(on_complete), Coroutine::StartMode::Inline);
+        std::move(executor),
+        [completed, on_complete = std::move(on_complete)](absl::Status status) mutable {
+          *completed = true;
+          on_complete(std::move(status));
+        },
+        Coroutine::StartMode::Inline);
+    if (!*completed) {
+      passthrough_handle_ = std::move(handle);
+    }
   }
 }
 

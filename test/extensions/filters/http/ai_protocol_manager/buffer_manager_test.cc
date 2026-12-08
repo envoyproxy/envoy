@@ -885,6 +885,39 @@ TEST_F(BufferManagerTest, SynchronousWriteOkCompletesSelfOwnedFollowUpWrite) {
   EXPECT_EQ(readAll(*reader), part1 + part2);
 }
 
+// If an already-durable ExternalBuffer reports a different length than the bytes accepted,
+// exportPayloadReader() returns a failed reader (matching completeExternalHandoff()).
+TEST_F(BufferManagerTest, ExportDurableExternalBufferWithLengthMismatchReturnsFailedReader) {
+  class ShortLengthBuffer : public ExternalBuffer {
+  public:
+    void write(Buffer::InstancePtr, bool, WriteCallback cb) override {
+      cb(ExternalBufferStatus::Ok);
+    }
+    void read(uint64_t, uint64_t, ReadCallback cb) override {
+      cb(ExternalBufferStatus::Error, nullptr);
+    }
+    uint64_t length() const override { return 1; }
+  };
+  class ShortLengthFactory : public ExternalBufferFactory {
+  public:
+    using ExternalBufferFactory::createBuffer;
+    ExternalBufferPtr createBuffer(Event::Dispatcher&) override {
+      return std::make_unique<ShortLengthBuffer>();
+    }
+  };
+
+  ShortLengthFactory short_factory;
+  manager_config_.max_in_memory_bytes = 0;
+  BufferManagerPtr local_manager = makeManager(short_factory);
+  Buffer::OwnedImpl body("hello world");
+  local_manager->onData(body, /*end_stream=*/true);
+
+  PayloadReaderSharedPtr reader = BufferManager::exportPayloadReader(std::move(local_manager));
+  ASSERT_NE(reader, nullptr);
+  EXPECT_TRUE(reader->hasFailed());
+  EXPECT_EQ(reader->length(), 11);
+}
+
 } // namespace
 } // namespace AiProtocolManager
 } // namespace HttpFilters
