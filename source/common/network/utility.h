@@ -258,8 +258,9 @@ public:
   struct OriginalDstLookup {
     // The original destination, or nullptr if not available.
     Address::InstanceConstSharedPtr address;
-    // The errno of the failed SO_ORIGINAL_DST lookup, or 0 if the lookup succeeded or did not run.
-    // A build without `SOL_IP`, such as on macOS, reports `ENOPROTOOPT`.
+    // The errno of the failed SO_ORIGINAL_DST lookup, or 0 if the lookup succeeded, did not run or
+    // returned an address that could not be read. A build without `SOL_IP`, such as on macOS,
+    // reports `ENOPROTOOPT`.
     int lookup_errno{0};
     // Whether the address is the local address of a transparent socket, which stands in for a
     // failed SO_ORIGINAL_DST lookup.

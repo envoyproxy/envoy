@@ -74,8 +74,8 @@ Statistics
 This filter has a statistics tree rooted at *listener.<address>.original_dst.* (or
 *listener.<stat_prefix>.original_dst.* if the listener's
 :ref:`stat_prefix <envoy_v3_api_field_config.listener.v3.Listener.stat_prefix>` is non-empty). Each
-connection to an IP address that the filter runs on counts in exactly one of the following
-counters, by how the filter's original destination lookup ended. A connection that a
+connection that the filter runs on and whose address is an IP address counts in exactly one of the
+following counters, by how the filter's original destination lookup ended. A connection that a
 :ref:`filter_disabled <envoy_v3_api_field_config.listener.v3.ListenerFilter.filter_disabled>`
 matcher skips, or a connection to an internal listener, counts in none of them.
 

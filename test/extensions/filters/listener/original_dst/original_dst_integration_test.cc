@@ -89,8 +89,8 @@ TEST_P(OriginalDstIntegrationTest, OriginalDstHttpManyConnections) {
   }
 
   // Each connection counts one lookup outcome in the listener's statistics. The connections were
-  // not redirected, so the lookup finds the local address when the host tracks connections and
-  // finds no connection tracking otherwise. The listener is not transparent.
+  // not redirected, so the lookup finds the local address when connection tracking tracks them, and
+  // fails with `ENOENT` or `ENOPROTOOPT` otherwise. The listener is not transparent.
   auto listener_counter = [this](absl::string_view name) {
     uint64_t value = 0;
     for (const Stats::CounterSharedPtr& counter : test_server_->counters()) {
