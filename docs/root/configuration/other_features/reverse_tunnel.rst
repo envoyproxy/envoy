@@ -173,13 +173,14 @@ The example below shows mutual TLS (mTLS) configuration with certificate pinning
           filename: "/etc/ssl/certs/ca-cert.pem"
           verify_certificate_spki:
           - "NdQcW/8B5PcygH/5tnDNXeA2WS/2JzV3K1PKz7xQlKo="
-        alpn_protocols: ["h2", "http/1.1"]
+        alpn_protocols: ["http/1.1"]
       sni: upstream-envoy.example.com
 
 This configuration provides mutual TLS authentication between the initiator and responder Envoys.
 The client certificate authenticates the initiator, while the server certificate and SPKI pinning
-authenticate the responder. The handshake on this connection is an HTTP/1.1 request whatever ALPN
-selects. The reverse connection cluster on the responder selects the protocol of data requests, as
+authenticate the responder. The handshake on this connection is an HTTP/1.1 request, so the example
+offers only ``http/1.1`` in ALPN. ALPN here does not select the protocol of data requests, which the
+reverse connection cluster on the responder sets, as
 :ref:`Protocol <config_reverse_connection_protocol>` describes.
 
 .. _config_reverse_tunnel_responder:
@@ -393,65 +394,87 @@ to set the ``host_id``.
 Protocol
 ^^^^^^^^
 
-The reverse connection cluster speaks HTTP/2 or HTTP/1.1, as its ``explicit_http_config`` in
-``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` selects. The initiator's HTTP connection
-manager must accept the same protocol, and ``codec_type: AUTO`` accepts either. HTTP/2 multiplexes
-every data request to a node over one tunnel. HTTP/1.1 carries one request at a time on each tunnel.
+The reverse connection cluster speaks HTTP/2 or HTTP/1.1, as the ``explicit_http_config`` of its
+``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` selects. A cluster without these options
+speaks HTTP/1.1. ``auto_config`` and ``use_downstream_protocol_config`` are not tested with reverse
+tunnels. Whatever terminates the tunnel on the initiator must accept the same protocol, such as an
+HTTP connection manager with ``codec_type: AUTO``, which accepts either, or a ``tcp_proxy`` to a
+backend that speaks it.
+
+Each responder worker keeps its own tunnels. Under HTTP/2 a worker multiplexes its data requests to a
+node over one of the tunnels it holds to that node. Under HTTP/1.1 each tunnel carries one request at a
+time.
 
 Connection reuse
 ^^^^^^^^^^^^^^^^
 
-A request takes a parked tunnel to its node only when the cluster's connection pool has no connection
-that can carry it. The tunnel then stays in the pool and serves later requests to that node, and it never
-returns to the parked tunnels. Under HTTP/2 each request is a new stream on a pooled tunnel.
+A request takes a parked tunnel to its node only when the cluster's connection pool on its worker has
+no connection that can carry it. The tunnel then stays in the pool and serves later requests to that
+node, and it never returns to the parked tunnels.
 
 .. _config_reverse_connection_http1:
 
 HTTP/1.1 tunnels
 ^^^^^^^^^^^^^^^^
 
-To run data requests over HTTP/1.1, set ``http_protocol_options`` on the reverse connection cluster:
+To run data requests over HTTP/1.1, set ``http_protocol_options`` on the reverse connection cluster.
+The example also sets the short pool ``idle_timeout`` that the keepalive paragraph below asks for:
 
 .. code-block:: yaml
 
   typed_extension_protocol_options:
     envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
       "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+      common_http_protocol_options:
+        idle_timeout: 30s
       explicit_http_config:
         http_protocol_options: {}
 
-If the cluster and the initiator's listener add a TLS transport socket for data requests, offer only
-``http/1.1`` in ALPN, or none, since an initiator with ``codec_type: AUTO`` picks HTTP/2 when ALPN
-selects ``h2``.
-
 **Sizing.** Each tunnel carries one request at a time, so a node serves as many requests in flight as it
-has tunnels free on the responder worker that handles the request. A request never takes a tunnel parked
-on another worker. By default the responder places each new tunnel on the worker with the fewest parked
-tunnels to that node, so set ``connection_count`` to at least the number of responder workers times the
-peak number of requests in flight to the node on one worker.
+has tunnels free on the responder worker that handles the request. A request never takes a tunnel
+parked on another worker. Each initiator worker dials its own ``connection_count`` tunnels to each
+responder host, as :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`
+describes, and by default the responder places each new tunnel on the worker with the fewest parked
+tunnels to that node. So the initiator's worker count times ``connection_count`` must be at least the
+responder's worker count times the peak number of requests in flight to the node on one responder
+worker. A reverse tunnel filter with ``enable_connection_limit`` also caps the tunnels it accepts per
+node at the upstream socket interface's ``max_connections_per_node``.
 
 **A request that finds no tunnel.** A request that finds no free pooled connection and no parked tunnel
-on its worker fails with ``503``, and so does every request waiting in the same connection pool. The
-cluster counts them in ``upstream_cx_connect_fail`` and ``upstream_rq_pending_failure_eject``, and the
-upstream socket interface counts ``<stat_prefix>.fallback_no_reverse_socket``. A route retry policy with
-``connect-failure`` retries such a request.
+on its worker fails with ``503``. The connection pool then fails every request waiting in it, including
+requests that took a tunnel whose connection has not finished connecting, so one miss can fail a whole
+burst. The cluster counts these in ``upstream_cx_connect_fail`` and
+``upstream_rq_pending_failure_eject``, and the upstream socket interface counts
+``<stat_prefix>.fallback_no_reverse_socket``. For bursty traffic, add ``connect-failure`` to the
+route's ``retry_on`` so such requests retry.
 
 **Closing a tunnel.** A response with ``Connection: close`` closes its tunnel, as does a draining
-initiator, which adds that header to its responses. The initiator dials a replacement at its next
-maintenance check, set by ``maintain_interval`` on its downstream socket interface.
+initiator, which adds that header to its responses. By default the initiator dials a replacement at
+its next maintenance check, every ``maintain_interval`` of its downstream socket interface, which
+defaults to 10 seconds. With ``enable_drain_with_goaway`` on the initiator's drain-aware HTTP
+connection manager, a draining tunnel dials its replacement right away. With the
+``envoy.reloadable_features.reverse_tunnel_listener_drain`` guard, a draining listener stops dialing,
+as :ref:`Listener draining <config_reverse_tunnel_listener_drain>` describes.
 
 **Keepalive.** A parked tunnel keeps receiving ``RPING`` whatever the cluster's protocol. Once a request
-takes the tunnel, nothing checks it end to end, since HTTP/1.1 has no ping, and a dead pooled tunnel shows
-only when a request on it fails. Set a short
+takes the tunnel, nothing checks it end to end, since HTTP/1.1 has no ping, and a dead pooled tunnel
+shows only when a request on it fails. Set a short
 :ref:`idle_timeout <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.idle_timeout>` in the
-cluster's ``common_http_protocol_options``, such as ``30s``, so an idle pooled tunnel closes and the
-initiator replaces it with one that ``RPING`` checks. It defaults to one hour. Add ``reset`` to the
-route's ``retry_on`` to retry a request that a dead pooled tunnel resets.
+``common_http_protocol_options`` shown above, so an idle pooled tunnel closes and the initiator
+replaces it with one that ``RPING`` checks. It defaults to one hour. The replacement comes only at the
+initiator's next maintenance check, and a pooled tunnel never returns to the parked tunnels, so a node
+whose tunnels all closed this way has none until then, and its requests fail with ``503``. Pair a
+short ``idle_timeout`` with a shorter ``maintain_interval`` and with more tunnels than the peak number
+of requests in flight per responder worker, or accept that gap. To retry a request that a dead pooled
+tunnel resets, add ``reset`` to the route's ``retry_on``, but only for requests that are safe to send
+twice.
 
-**Drain signaling is HTTP/2 only.** ``GOAWAY`` and the drain ``METADATA`` frame have no HTTP/1.1 form.
-The ``enable_drain_with_goaway`` options of the drain-aware HTTP connection manager and of
-``ReverseTunnelUpstreamCodecOptions``, and ``/reverse_tunnel/drain_clusters``, do nothing for an
-HTTP/1.1 tunnel.
+**Drain signaling is HTTP/2 only.** ``GOAWAY``, the drain ``METADATA`` frame and its delays have no
+HTTP/1.1 form, and ``ReverseTunnelUpstreamCodecOptions`` on the cluster and
+``/reverse_tunnel/drain_clusters`` do nothing for an HTTP/1.1 tunnel. On the initiator, a drain-aware
+HTTP connection manager with ``enable_drain_with_goaway`` still dials a replacement when an HTTP/1.1
+tunnel drains, and the draining tunnel closes after its next response, which carries
+``Connection: close``.
 
 Observing reachable nodes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -538,6 +561,8 @@ The header priority order is:
       If tenant isolation is enabled and ``tenant_id_format`` is configured, but the tenant ID cannot
       be inferred from the request (e.g., the ``x-tenant-id`` header is missing or the formatter
       evaluates to empty), host selection will fail and the request will not be routed.
+
+.. _config_reverse_tunnel_listener_drain:
 
 Listener draining
 -----------------
