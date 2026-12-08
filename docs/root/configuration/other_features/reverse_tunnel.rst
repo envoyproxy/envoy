@@ -94,7 +94,10 @@ The identifiers serve the following purposes:
   each one, so the total for a cluster is ``number_of_resolved_endpoints * connection_count``. For
   example, a cluster that resolves to 2 endpoints (such as a ``STRICT_DNS`` cluster or a headless
   ``Service`` with 2 replicas) with ``connection_count: 4`` establishes 8 connections in total, 4 to
-  each endpoint, not 4 shared across the cluster. Size your socket budget accordingly.
+  each endpoint, not 4 shared across the cluster. Each initiator worker holds its own copy of the
+  listener with its own dial loop, so the initiator as a whole maintains
+  ``workers * number_of_resolved_endpoints * connection_count`` connections. Size your socket budget
+  accordingly.
 
   ``connection_count`` must be between ``0`` and ``1024``. A count of ``0`` keeps the listener idle,
   dialing nothing until a listener update raises the count.
@@ -398,8 +401,8 @@ The reverse connection cluster speaks HTTP/2 or HTTP/1.1, as the ``explicit_http
 ``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` selects. A cluster without these options
 speaks HTTP/1.1. ``auto_config`` and ``use_downstream_protocol_config`` are not tested with reverse
 tunnels. Whatever terminates the tunnel on the initiator must accept the same protocol, such as an
-HTTP connection manager with ``codec_type: AUTO``, which accepts either, or a ``tcp_proxy`` to a
-backend that speaks it.
+HTTP connection manager with ``codec_type: AUTO``, which accepts either unless TLS on data requests
+negotiates ``h2``, or a ``tcp_proxy`` to a backend that speaks it.
 
 Each responder worker keeps its own tunnels. Under HTTP/2 a worker multiplexes its data requests to a
 node over one of the tunnels it holds to that node. Under HTTP/1.1 each tunnel carries one request at a
@@ -434,25 +437,36 @@ The example also sets the short pool ``idle_timeout`` that the keepalive paragra
 has tunnels free on the responder worker that handles the request. A request never takes a tunnel
 parked on another worker. Each initiator worker dials its own ``connection_count`` tunnels to each
 responder host, as :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`
-describes, and by default the responder places each new tunnel on the worker with the fewest parked
-tunnels to that node. So the initiator's worker count times ``connection_count`` must be at least the
-responder's worker count times the peak number of requests in flight to the node on one responder
-worker. A reverse tunnel filter with ``enable_connection_limit`` also caps the tunnels it accepts per
-node at the upstream socket interface's ``max_connections_per_node``.
+describes, and the responder places each new tunnel on the worker with the fewest parked tunnels to
+that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the initiator's worker count
+times ``connection_count`` must be at least the responder's worker count times the peak number of
+requests in flight to the node on one responder worker. A reverse tunnel filter with
+``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream socket
+interface's ``max_connections_per_node``. That cap applies on each responder worker, and it is only
+approximate while rebalancing is on.
+
+Every HTTP/1.1 request in flight holds a connection of the cluster, and so does every idle pooled
+tunnel, so the cluster's circuit breakers ``max_connections``, ``max_pending_requests`` and
+``max_requests``, each 1024 by default, cap the requests in flight across all nodes of the cluster.
+Raise each to at least the total number of tunnels the cluster can hold. ``upstream_cx_overflow``
+counts requests that hit the ``max_connections`` limit.
 
 **A request that finds no tunnel.** A request that finds no free pooled connection and no parked tunnel
-on its worker fails with ``503``. The connection pool then fails every request waiting in it, including
-requests that took a tunnel whose connection has not finished connecting, so one miss can fail a whole
-burst. The cluster counts these in ``upstream_cx_connect_fail`` and
-``upstream_rq_pending_failure_eject``, and the upstream socket interface counts
-``<stat_prefix>.fallback_no_reverse_socket``. For bursty traffic, add ``connect-failure`` to the
-route's ``retry_on`` so such requests retry.
+on its worker fails with ``503``. Its connection attempt falls back to a standard socket that cannot
+connect, and the connect failure then fails every request waiting in the connection pool. That
+includes requests whose tunnel the pool already took but whose connection has not yet reported
+connected, so one miss can fail a whole burst. The cluster counts these in
+``upstream_cx_connect_fail`` and ``upstream_rq_pending_failure_eject``, and the upstream socket
+interface counts ``<stat_prefix>.fallback_no_reverse_socket``. For bursty traffic, add
+``connect-failure`` to the route's ``retry_on``. A retry succeeds only if a tunnel frees or arrives on
+the worker within the retry budget.
 
 **Closing a tunnel.** A response with ``Connection: close`` closes its tunnel, as does a draining
 initiator, which adds that header to its responses. By default the initiator dials a replacement at
 its next maintenance check, every ``maintain_interval`` of its downstream socket interface, which
 defaults to 10 seconds. With ``enable_drain_with_goaway`` on the initiator's drain-aware HTTP
-connection manager, a draining tunnel dials its replacement right away. With the
+connection manager, a draining tunnel dials its replacement when its drain decision fires instead, as
+the last paragraph of this section describes. With the
 ``envoy.reloadable_features.reverse_tunnel_listener_drain`` guard, a draining listener stops dialing,
 as :ref:`Listener draining <config_reverse_tunnel_listener_drain>` describes.
 
@@ -465,16 +479,24 @@ replaces it with one that ``RPING`` checks. It defaults to one hour. The replace
 initiator's next maintenance check, and a pooled tunnel never returns to the parked tunnels, so a node
 whose tunnels all closed this way has none until then, and its requests fail with ``503``. Pair a
 short ``idle_timeout`` with a shorter ``maintain_interval`` and with more tunnels than the peak number
-of requests in flight per responder worker, or accept that gap. To retry a request that a dead pooled
-tunnel resets, add ``reset`` to the route's ``retry_on``, but only for requests that are safe to send
-twice.
+of requests in flight per responder worker, or accept that gap. Keep this ``idle_timeout`` below the
+``idle_timeout`` of the initiator's HTTP connection manager, which also defaults to one hour, so the
+responder closes an idle tunnel before the initiator does.
+
+A request on a dead pooled tunnel that sees no reset waits for the route timeout, so set a
+``per_try_timeout`` on the route's retry policy. To retry a request that a dead pooled tunnel resets,
+add ``reset`` to the route's ``retry_on``, but only for requests that are safe to send twice.
 
 **Drain signaling is HTTP/2 only.** ``GOAWAY``, the drain ``METADATA`` frame and its delays have no
 HTTP/1.1 form, and ``ReverseTunnelUpstreamCodecOptions`` on the cluster and
 ``/reverse_tunnel/drain_clusters`` do nothing for an HTTP/1.1 tunnel. On the initiator, a drain-aware
 HTTP connection manager with ``enable_drain_with_goaway`` still dials a replacement when an HTTP/1.1
-tunnel drains, and the draining tunnel closes after its next response, which carries
-``Connection: close``.
+tunnel drains, and the draining tunnel closes after a later response, which carries
+``Connection: close``. Each happens when the tunnel's drain decision fires. With
+``--drain-strategy immediate`` that is at once. With the default gradual strategy the replacement
+comes at a random point within ``--drain-time-s``, and ``Connection: close`` at a random response
+within its first half. A parked tunnel that never carried a request has no codec yet, so this path
+dials no replacement for it while the listener-drain guard is off.
 
 Observing reachable nodes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -598,9 +620,9 @@ retains its own drain deadline. Further updates can add more overlap until HCM c
 tunnels or the old filter chains are removed. A responder's configured connection limit counts the
 still-open draining tunnels too, so it can reject replacements while those tunnels remain open.
 
-With ``enable_drain_with_goaway``, an established HTTP/2 tunnel also requests a replacement on any
-local drain, including connection rotation, in-place updates and admin drains, unless its listener
-has stopped initiation. This applies with either value of the listener-drain guard; enabling the
+With ``enable_drain_with_goaway``, an established tunnel also requests a replacement on any local
+drain, including connection rotation, in-place updates and admin drains, unless its listener has
+stopped initiation. For HTTP/1.1 tunnels see :ref:`HTTP/1.1 tunnels <config_reverse_connection_http1>`. This applies with either value of the listener-drain guard; enabling the
 guard makes whole-listener draining stop initiation as described above.
 
 Responder exclusion additionally requires ``enable_drain_with_goaway`` in the reverse connection

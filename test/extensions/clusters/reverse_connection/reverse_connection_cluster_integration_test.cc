@@ -1733,6 +1733,11 @@ protected:
     std::string lifecycle_log_path;
     // Attaches the drain-aware upstream codec options with drain signaling on.
     bool drain_aware_codec = false;
+    // Keeps the cluster on HTTP/2, for a control case.
+    bool http2_cluster = false;
+    // When nonzero, the egress route retries only connect failures, this many times, with a backoff
+    // long enough that the retries outlast a request the case holds open.
+    uint32_t connect_failure_retries = 0;
     // Wraps the initiator's HCM in the drain-aware HCM with enable_drain_with_goaway, and marks
     // the initiator listener INBOUND so an inbound-only drain reaches it alone.
     bool drain_aware_initiator = false;
@@ -1760,7 +1765,11 @@ protected:
       }
       auto& protocol_options = *cluster.mutable_typed_extension_protocol_options();
       envoy::extensions::upstreams::http::v3::HttpProtocolOptions http_options;
-      http_options.mutable_explicit_http_config()->mutable_http_protocol_options();
+      if (config.http2_cluster) {
+        http_options.mutable_explicit_http_config()->mutable_http2_protocol_options();
+      } else {
+        http_options.mutable_explicit_http_config()->mutable_http_protocol_options();
+      }
       if (config.pool_idle_timeout_seconds > 0) {
         http_options.mutable_common_http_protocol_options()->mutable_idle_timeout()->set_seconds(
             config.pool_idle_timeout_seconds);
@@ -1786,6 +1795,19 @@ protected:
               ->mutable_routes(0)
               ->mutable_route()
               ->clear_retry_policy();
+        });
+      }
+      if (listener.name() == "egress_listener" && config.connect_failure_retries > 0) {
+        mutateHcm(listener, [&config](HttpConnectionManager& hcm) {
+          auto* retry_policy = hcm.mutable_route_config()
+                                   ->mutable_virtual_hosts(0)
+                                   ->mutable_routes(0)
+                                   ->mutable_route()
+                                   ->mutable_retry_policy();
+          retry_policy->set_retry_on("connect-failure");
+          retry_policy->mutable_num_retries()->set_value(config.connect_failure_retries);
+          retry_policy->mutable_retry_back_off()->mutable_base_interval()->set_nanos(100000000);
+          retry_policy->mutable_retry_back_off()->mutable_max_interval()->set_seconds(1);
         });
       }
       if (listener.name() == "reverse_conn_listener") {
@@ -2056,8 +2078,9 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsRequestsWithou
   drainListeners();
 }
 
-// A parked tunnel answers RPING while it waits, whatever protocol its cluster speaks. The echoes
-// reach the initiator before any request, and its AUTO codec still detects HTTP/1.1 afterwards.
+// A parked tunnel answers RPING while it waits, whatever protocol its cluster speaks. The responder
+// sends the pings and the initiator echoes them before any request, and the initiator's AUTO codec
+// still detects HTTP/1.1 afterwards.
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ParkedTunnelEchoesRping) {
   DISABLE_IF_ADMIN_DISABLED;
   Http1TunnelConfig config;
@@ -2079,10 +2102,31 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ParkedTunnelEchoesRping) {
   drainListeners();
 }
 
+// The control for DrainSignalingSkipsHttp1Tunnels. With an HTTP/2 cluster, the same admin cluster
+// drain starts draining the pooled tunnel's drain-aware codec.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainSignalingReachesHttp2Tunnels) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  config.drain_aware_codec = true;
+  config.http2_cluster = true;
+  initializeHttp1Tunnels(config);
+
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_cx_http2_total"));
+  EXPECT_EQ(0, counterValue("reverse_tunnel_upstream_codec.drain_started"));
+
+  BufferingStreamDecoderPtr drain_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "POST", "/reverse_tunnel/drain_clusters", "", Http::CodecType::HTTP1,
+      GetParam());
+  EXPECT_EQ("200", drain_response->headers().getStatusValue());
+  test_server_->waitForCounter("reverse_tunnel_upstream_codec.drain_started", Eq(1));
+  drainListeners();
+}
+
 // Drain signaling is HTTP/2 only. With the drain-aware codec option set, an HTTP/1.1 cluster still
 // builds the stock HTTP/1.1 codec, and an admin cluster drain leaves its tunnel serving requests.
-// For an HTTP/2 cluster the same admin call moves drain_started, as
-// GrpcClientIntegrationTest.UpstreamAdminDrainMetadata in contrib/reverse_tunnel_reporter shows.
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainSignalingSkipsHttp1Tunnels) {
   DISABLE_IF_ADMIN_DISABLED;
   Http1TunnelConfig config;
@@ -2098,6 +2142,8 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainSignalingSkipsHttp1Tun
       GetParam());
   EXPECT_EQ("200", drain_response->headers().getStatusValue());
 
+  // The admin call only posts the drain to the workers. This round trip runs on the one worker
+  // after that post, so the zero read below sees the drain once it has run.
   response =
       sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
   EXPECT_EQ("200", response->headers().getStatusValue());
@@ -2113,6 +2159,10 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainSignalingSkipsHttp1Tun
 // Connection: close, and the request after that takes the replacement.
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainAwareInitiatorReplacesDrainingTunnel) {
   DISABLE_IF_ADMIN_DISABLED;
+  // With the listener-drain guard on, a whole-listener drain stops the initiator dialing, so the
+  // replacement this case checks would never come.
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.reverse_tunnel_listener_drain",
+                                    "false");
   drain_strategy_ = Server::DrainStrategy::Immediate;
   // A long drain keeps the initiator's HCM from closing the tunnel on its own during the case.
   setDrainTime(std::chrono::seconds(600));
@@ -2203,6 +2253,39 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestUsesOnlyItsWorkersTu
   ASSERT_TRUE(busy_response->waitForEndStream());
   EXPECT_EQ("200", busy_response->headers().getStatusValue());
   EXPECT_EQ(2, counterValue("reverse_tunnel.handshake.accepted"));
+  drainListeners();
+}
+
+// A connect-failure retry turns a pool miss into a success once a tunnel frees within the retry
+// budget. The second request misses while the only tunnel is busy, retries, and rides the tunnel
+// after the first request completes.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, ConnectFailureRetryWaitsForFreeTunnel) {
+  DISABLE_IF_ADMIN_DISABLED;
+  Http1TunnelConfig config;
+  config.connect_failure_retries = 10;
+  initializeHttp1Tunnels(config);
+
+  auto busy_response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+  FakeStreamPtr busy_request = std::move(upstream_request_);
+
+  auto retried_response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_rq_retry", Ge(1));
+  EXPECT_GE(fallbackCount(), 1);
+
+  busy_request->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(busy_response->waitForEndStream());
+  EXPECT_EQ("200", busy_response->headers().getStatusValue());
+
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(retried_response->waitForEndStream());
+  EXPECT_EQ("200", retried_response->headers().getStatusValue());
+  EXPECT_EQ(1, counterValue("cluster.reverse_connection_cluster.upstream_rq_retry_success"));
+  EXPECT_EQ(0,
+            counterValue("cluster.reverse_connection_cluster.upstream_rq_retry_limit_exceeded"));
+  EXPECT_EQ(1, counterValue("reverse_tunnel.handshake.accepted"));
   drainListeners();
 }
 
