@@ -1349,6 +1349,142 @@ TEST_P(QuicHttpIntegrationTest, ConfigureAlpnProtocols) {
   codec_client_->close();
 }
 
+using TlsParameters = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+
+// Sets TlsParameters on the downstream TLS context of the QUIC listener's filter chain.
+void setQuicFilterChainTlsParams(envoy::config::listener::v3::FilterChain& filter_chain,
+                                 const std::function<void(TlsParameters&)>& mutate) {
+  auto* ts = filter_chain.mutable_transport_socket();
+  auto quic_transport_socket_config = MessageUtil::anyConvert<
+      envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+      *ts->mutable_typed_config());
+  mutate(*quic_transport_socket_config.mutable_downstream_tls_context()
+              ->mutable_common_tls_context()
+              ->mutable_tls_params());
+  std::ignore = ts->mutable_typed_config()->PackFrom(quic_transport_socket_config);
+}
+
+void setQuicListenerEcdhCurves(ConfigHelper& config_helper, std::vector<std::string> curves) {
+  config_helper.addConfigModifier([curves](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    setQuicFilterChainTlsParams(
+        *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0),
+        [&curves](TlsParameters& params) {
+          for (const std::string& curve : curves) {
+            params.add_ecdh_curves(curve);
+          }
+        });
+  });
+}
+
+// The client offers X25519MLKEM768, X25519, P-256 and P-384, in that order. The listener's
+// ecdh_curves order decides the group.
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderP384First) {
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderP256First) {
+  setQuicListenerEcdhCurves(config_helper_, {"P-256", "P-384"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-256", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderOverridesClientPreference) {
+  setQuicListenerEcdhCurves(config_helper_, {"X25519", "X25519MLKEM768"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("X25519", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesOrderPostQuantumFirst) {
+  setQuicListenerEcdhCurves(config_helper_, {"X25519MLKEM768", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("X25519MLKEM768", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesIgnoredWithRuntimeGuardOff) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_apply_tls_params", "false");
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("X25519MLKEM768", waitForAccessLog(access_log_name_));
+}
+
+// Session ticket support makes the Envoy handshaker run the handshake, which applies them too.
+TEST_P(QuicHttpIntegrationTest, ListenerEcdhCurvesAppliedByEnvoyHandshaker) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_session_ticket_support",
+                                    "true");
+  setQuicListenerEcdhCurves(config_helper_, {"P-384", "P-256"});
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+// With ecdh_curves unset, the listener uses Envoy's default groups, which leave out P-384.
+TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesRejectP384OnlyClient) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.p384_default_ecdh_curves", "false");
+  initialize();
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
+  EXPECT_TRUE(codec_client_->disconnected());
+  EXPECT_EQ(quic::QUIC_HANDSHAKE_FAILED,
+            static_cast<EnvoyQuicClientSession*>(codec_client_->connection())->error());
+}
+
+TEST_P(QuicHttpIntegrationTest, DefaultEcdhCurvesAcceptP384OnlyClient) {
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  initialize();
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP384R1});
+  testRouterHeaderOnlyRequestAndResponse();
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_));
+}
+
+TEST_P(QuicHttpIntegrationTest, EcdhCurvesPerFilterChain) {
+  useAccessLog("%DOWNSTREAM_TLS_GROUP%");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    auto* filter_chain_0 = listener->mutable_filter_chains(0);
+    auto* filter_chain_1 = listener->mutable_filter_chains()->Add();
+    filter_chain_1->MergeFrom(*filter_chain_0);
+    filter_chain_0->mutable_filter_chain_match()->add_server_names("www.lyft.com");
+    filter_chain_1->mutable_filter_chain_match()->add_server_names("lyft.com");
+    setQuicFilterChainTlsParams(*filter_chain_0,
+                                [](TlsParameters& params) { params.add_ecdh_curves("P-384"); });
+    setQuicFilterChainTlsParams(*filter_chain_1,
+                                [](TlsParameters& params) { params.add_ecdh_curves("P-256"); });
+  });
+  initialize();
+
+  for (const std::string sni : {"www.lyft.com", "lyft.com"}) {
+    codec_client_ = makeHttpConnection(makeClientConnectionWithHost(lookupPort("http"), sni));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest();
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    codec_client_->close();
+  }
+  EXPECT_EQ("P-384", waitForAccessLog(access_log_name_, 0));
+  EXPECT_EQ("P-256", waitForAccessLog(access_log_name_, 1));
+}
+
+TEST_P(QuicHttpIntegrationTest, ListenerCompliancePolicyApplied) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    setQuicFilterChainTlsParams(
+        *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains(0),
+        [](TlsParameters& params) { params.add_compliance_policies(TlsParameters::FIPS_202205); });
+  });
+  useAccessLog("%DOWNSTREAM_TLS_VERSION% %DOWNSTREAM_TLS_GROUP% %DOWNSTREAM_TLS_CIPHER%");
+  testRouterHeaderOnlyRequestAndResponse();
+  // FIPS_202205 limits the groups to P-256 and P-384 and the ciphers to AES-GCM. QUIC stays on
+  // TLS 1.3 although the policy allows TLS 1.2.
+  EXPECT_THAT(waitForAccessLog(access_log_name_),
+              testing::MatchesRegex("TLSv1.3 P-(256|384) TLS_AES_(128_GCM_SHA256|256_GCM_SHA384)"));
+}
+
 TEST_P(QuicHttpIntegrationTest, DisableQpack) {
   initialize();
 

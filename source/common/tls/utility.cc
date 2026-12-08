@@ -15,6 +15,7 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/ssl/ssl.h"
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -113,6 +114,68 @@ bool Utility::dnsNameMatch(absl::string_view dns_name, absl::string_view pattern
   }
 
   return false;
+}
+
+namespace {
+
+constexpr size_t MAX_DNS_HOSTNAME_LENGTH = 253;
+constexpr size_t MAX_DNS_LABEL_LENGTH = 63;
+
+absl::string_view stripOptionalTrailingDot(absl::string_view hostname) {
+  if (!hostname.empty() && hostname.back() == '.') {
+    hostname.remove_suffix(1);
+  }
+  return hostname;
+}
+
+} // namespace
+
+bool Utility::isValidDnsHostname(absl::string_view hostname) {
+  hostname = stripOptionalTrailingDot(hostname);
+  if (hostname.empty() || hostname.size() > MAX_DNS_HOSTNAME_LENGTH) {
+    return false;
+  }
+
+  size_t label_start = 0;
+  bool label_all_digits = true;
+  for (size_t i = 0; i <= hostname.size(); ++i) {
+    const bool at_end = (i == hostname.size());
+    if (at_end || hostname[i] == '.') {
+      const size_t label_len = i - label_start;
+      if (label_len == 0 || label_len > MAX_DNS_LABEL_LENGTH) {
+        return false;
+      }
+      const absl::string_view label = hostname.substr(label_start, label_len);
+      if (!absl::ascii_isalnum(static_cast<unsigned char>(label.front())) ||
+          !absl::ascii_isalnum(static_cast<unsigned char>(label.back()))) {
+        return false;
+      }
+      if (!at_end) {
+        label_all_digits = true;
+      }
+      label_start = i + 1;
+    } else {
+      const auto c = static_cast<unsigned char>(hostname[i]);
+      if (!absl::ascii_isalnum(c) && c != '-') {
+        return false;
+      }
+      if (label_all_digits && !absl::ascii_isdigit(c)) {
+        label_all_digits = false;
+      }
+    }
+  }
+
+  // Per RFC 3696 section 2 and RFC 6066 section 3, reject IP literals: IPv6 addresses are already
+  // rejected by the character set check above; dotted-quad IPv4 and numeric literals always end
+  // with an all-digit label.
+  return !label_all_digits;
+}
+
+std::optional<std::string> Utility::normalizeDnsHostname(absl::string_view hostname) {
+  if (!isValidDnsHostname(hostname)) {
+    return std::nullopt;
+  }
+  return absl::AsciiStrToLower(stripOptionalTrailingDot(hostname));
 }
 
 namespace {
@@ -760,10 +823,62 @@ absl::Status Utility::applyCompliancePolicyToSsl(
     return ssl_policy_or_error.status();
   }
   if (SSL_set_compliance_policy(ssl, *ssl_policy_or_error) != 1) {
-    return absl::InternalError(absl::StrCat("Failed to apply per-cert compliance policy: ",
-                                            getLastCryptoError().value_or("")));
+    return absl::InternalError(
+        absl::StrCat("Failed to apply compliance policy: ", getLastCryptoError().value_or("")));
   }
   return absl::OkStatus();
+}
+
+absl::Status Utility::applyTlsParamsToSsl(const Ssl::TlsParams& params,
+                                          bool provides_ciphers_and_curves, bool provides_sigalgs,
+                                          SSL* ssl) {
+  using TlsProto = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+  if (params.min_protocol_version != TlsProto::TLS_AUTO &&
+      SSL_set_min_proto_version(ssl, tlsVersionFromProto(params.min_protocol_version, 0)) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set min TLS version: ", getLastCryptoError().value_or("")));
+  }
+  if (params.max_protocol_version != TlsProto::TLS_AUTO &&
+      SSL_set_max_proto_version(ssl, tlsVersionFromProto(params.max_protocol_version, 0)) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set max TLS version: ", getLastCryptoError().value_or("")));
+  }
+  const EffectiveTlsParams effective =
+      effectiveTlsParams(params, provides_ciphers_and_curves, provides_sigalgs);
+  if (!effective.cipher_suites.empty() &&
+      SSL_set_strict_cipher_list(ssl, effective.cipher_suites.c_str()) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set cipher suites: ", getLastCryptoError().value_or("")));
+  }
+  if (!effective.ecdh_curves.empty() &&
+      SSL_set1_curves_list(ssl, effective.ecdh_curves.c_str()) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set ECDH curves: ", getLastCryptoError().value_or("")));
+  }
+  if (!effective.signature_algorithms.empty() &&
+      SSL_set1_sigalgs_list(ssl, effective.signature_algorithms.c_str()) != 1) {
+    return absl::InternalError(
+        absl::StrCat("Failed to set signature algorithms: ", getLastCryptoError().value_or("")));
+  }
+  if (params.compliance_policy.has_value()) {
+    return applyCompliancePolicyToSsl(params.compliance_policy.value(), ssl);
+  }
+  return absl::OkStatus();
+}
+
+absl::Status Utility::applyTlsParamsToSslOrFailHandshake(const Ssl::TlsParams& params,
+                                                         bool provides_ciphers_and_curves,
+                                                         bool provides_sigalgs, SSL* ssl) {
+  const absl::Status status =
+      applyTlsParamsToSsl(params, provides_ciphers_and_curves, provides_sigalgs, ssl);
+  if (!status.ok()) {
+    // An empty version range fails the handshake. On QUIC, BoringSSL raises the minimum to TLS 1.3,
+    // which leaves the range empty. The context validated these params at config load, so only a
+    // bug reaches this.
+    SSL_set_min_proto_version(ssl, TLS1_3_VERSION);
+    SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+  }
+  return status;
 }
 
 Utility::EffectiveTlsParams Utility::effectiveTlsParams(const Ssl::TlsParams& params,

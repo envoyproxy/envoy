@@ -638,6 +638,12 @@ Ssl::SelectionResult
 BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client_ocsp_capable,
                                       Ssl::CertificateSelectionCallbackPtr cb,
                                       absl::FunctionRef<FairSieve::TenantId()> extract_tenant) {
+  if (name.empty()) {
+    ENVOY_LOG(debug, "Rejecting empty on-demand certificate name");
+    return Ssl::SelectionResult{
+        .status = Ssl::SelectionResult::SelectionStatus::Failed,
+    };
+  }
   std::optional<FairSieve::TenantId> cached_tenant_id;
   auto get_tenant_id = [&]() -> FairSieve::TenantId {
     if (!cached_tenant_id.has_value()) {
@@ -651,6 +657,7 @@ BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client
   const FairSieve::TenantId hit_tenant_id =
       secret_manager_->activeLimitEnabled() ? get_tenant_id() : FairSieve::kDefaultTenantId;
   auto current_context = secret_manager_->getContext(name, hit_tenant_id);
+  auto current_context = secret_manager_->getContext(name);
   if (current_context) {
     ENVOY_LOG(trace, "Using an existing certificate '{}'", name);
     const Ssl::TlsContext* tls_context = &current_context.value()->tlsContext();

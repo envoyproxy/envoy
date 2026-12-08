@@ -429,8 +429,30 @@ public:
   /**
    * Instructs the connection to start using secure transport.
    * Note: Not all underlying transport sockets support such operation.
-   * @return boolean telling if underlying transport socket was able to
-             start secure transport.
+   *
+   * Bytes written before this call belong to the clear-text phase. Before the first switch the
+   * connection writes any of them that are still buffered, so this call can write to the socket,
+   * run connection callbacks such as bytes-sent and write buffer watermark callbacks, and close
+   * the connection before it returns. Bytes that a write filter still holds after returning
+   * StopIteration are not in the connection's buffer, so they are not written before the switch
+   * and are encrypted when the filter injects them later.
+   *
+   * The call can return false when:
+   * - the connection is not open, including when it was closed during the call, or it is about
+   *   to close after an immediate bind or connect error. This is final.
+   * - the clear-text bytes could not all be written: the socket is not ready to take them, the
+   *   connection is still connecting, or the call came from one of this connection's own write
+   *   callbacks. The bytes stay queued, and the caller may try again once they are written.
+   * - this connection's write filter chain still holds bytes. The caller may try again after the
+   *   write returns.
+   * - the switch is requested again from a callback that runs during the call.
+   * - the underlying transport socket refuses the switch, for example because it does not support
+   *   it or, for starttls, because its clear-text socket is still reading or writing. The caller
+   *   may try again in the second case.
+   *
+   * @return true means that secure transport is active when this call returns, whether this call
+   * or an earlier one started it. False means that no switch happened, so bytes written after it
+   * are not protected unless secure transport was already active.
    */
   virtual bool startSecureTransport() PURE;
 

@@ -107,7 +107,7 @@ envoy.bootstrap.dynamic_modules:
   categories:
   - envoy.bootstrap
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.bootstrap.dynamic_modules.v3.DynamicModuleBootstrapExtension
 envoy.bootstrap.reverse_tunnel.downstream_socket_interface:
@@ -166,6 +166,13 @@ envoy.extensions.network.socket_interface.sockmap:
   status: wip
   type_urls:
   - envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
+envoy.extensions.network.socket_interface.dynamic_modules:
+  categories:
+  - envoy.bootstrap
+  security_posture: requires_trusted_downstream_and_upstream
+  status: alpha
+  type_urls:
+  - envoy.extensions.network.socket_interface.dynamic_modules.v3.DynamicModuleSocketInterface
 envoy.clusters.aggregate:
   categories:
   - envoy.clusters
@@ -729,6 +736,13 @@ envoy.filters.http.on_demand:
   type_urls:
   - envoy.extensions.filters.http.on_demand.v3.OnDemand
   - envoy.extensions.filters.http.on_demand.v3.PerRouteConfig
+envoy.filters.http.orca_reporter:
+  categories:
+  - envoy.filters.http
+  security_posture: robust_to_untrusted_downstream
+  status: wip
+  type_urls:
+  - envoy.extensions.filters.http.orca_reporter.v3.OrcaReporter
 envoy.filters.http.original_src:
   categories:
   - envoy.filters.http
@@ -920,7 +934,7 @@ envoy.filters.listener.dynamic_modules:
   categories:
   - envoy.filters.listener
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.filters.listener.dynamic_modules.v3.DynamicModuleListenerFilter
 envoy.filters.network.connection_limit:
@@ -972,6 +986,13 @@ envoy.filters.network.ext_proc:
   status: stable
   type_urls:
   - envoy.extensions.filters.network.ext_proc.v3.NetworkExternalProcessor
+envoy.filters.network.fault:
+  categories:
+  - envoy.filters.network
+  security_posture: robust_to_untrusted_downstream
+  status: wip
+  type_urls:
+  - envoy.extensions.filters.network.fault.v3.NetworkFault
 envoy.filters.network.reverse_tunnel:
   categories:
   - envoy.filters.network
@@ -1121,7 +1142,7 @@ envoy.filters.udp_listener.dynamic_modules:
   categories:
   - envoy.filters.udp_listener
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.filters.udp.dynamic_modules.v3.DynamicModuleUdpListenerFilter
 envoy.filters.udp_listener.udp_proxy:
@@ -1170,7 +1191,7 @@ envoy.formatter.dynamic_modules:
   categories:
   - envoy.formatter
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.formatter.dynamic_modules.v3.DynamicModuleFormatter
 envoy.formatter.file_content:
@@ -1244,7 +1265,7 @@ envoy.health_checkers.dynamic_modules:
   categories:
   - envoy.health_checkers
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.health_checkers.dynamic_modules.v3.DynamicModuleHealthCheck
 envoy.health_checkers.redis:
@@ -1397,7 +1418,7 @@ envoy.matching.matchers.dynamic_modules:
   categories:
   - envoy.matching.input_matchers
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher
 envoy.matching.matchers.uri_template:
@@ -1521,6 +1542,20 @@ envoy.regex_engines.google_re2:
   status: stable
   type_urls:
   - envoy.extensions.regex_engines.v3.GoogleRE2
+envoy.reverse_tunnel.initiator_handshake.http1:
+  categories:
+  - envoy.reverse_tunnel.initiator_handshake
+  security_posture: unknown
+  status: wip
+  type_urls:
+  - envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface.HttpHandshakeConfig
+envoy.reverse_tunnel.responder_handshake.http1:
+  categories:
+  - envoy.reverse_tunnel.responder_handshake
+  security_posture: unknown
+  status: alpha
+  type_urls:
+  - envoy.extensions.filters.network.reverse_tunnel.v3.HttpHandshakeConfig
 envoy.request_id.uuid:
   categories:
   - envoy.request_id
@@ -1651,7 +1686,7 @@ envoy.stat_sinks.dynamic_modules:
   categories:
   - envoy.stats_sinks
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.stat_sinks.dynamic_modules.v3.DynamicModuleStatsSink
 envoy.stat_sinks.graphite_statsd:
@@ -1724,7 +1759,7 @@ envoy.tracers.dynamic_modules:
   categories:
   - envoy.tracers
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.tracers.dynamic_modules.v3.DynamicModuleTracer
 envoy.tracers.fluentd:
@@ -1833,7 +1868,7 @@ envoy.transport_sockets.dynamic_modules:
   - envoy.transport_sockets.downstream
   - envoy.transport_sockets.upstream
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.transport_sockets.dynamic_modules.v3.DynamicModuleTransportSocket
 envoy.transport_sockets.raw_buffer:
@@ -1911,7 +1946,7 @@ envoy.upstreams.http.dynamic_modules:
   categories:
   - envoy.upstreams
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
 envoy.upstreams.http.reverse_tunnel:
   categories:
   - envoy.upstream_options
@@ -1944,6 +1979,13 @@ envoy.upstream.local_address_selector.default_local_address_selector:
   status: alpha
   type_urls:
   - envoy.config.upstream.local_address_selector.v3.DefaultLocalAddressSelector
+envoy.upstream.local_address_selector.dynamic_modules:
+  categories:
+  - envoy.upstream.local_address_selector
+  security_posture: requires_trusted_downstream_and_upstream
+  status: alpha
+  type_urls:
+  - envoy.extensions.local_address_selectors.dynamic_modules.v3.DynamicModuleLocalAddressSelector
 envoy.upstream.local_address_selector.filter_state_override:
   categories:
   - envoy.upstream.local_address_selector
@@ -2119,7 +2161,7 @@ envoy.matching.inputs.dynamic_module_data_input:
   categories:
   - envoy.matching.http.input
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput
 envoy.matching.inputs.dynamic_module_string_data_input:
@@ -2378,7 +2420,7 @@ envoy.load_balancing_policies.dynamic_modules:
   categories:
   - envoy.load_balancing_policies
   security_posture: requires_trusted_downstream_and_upstream
-  status: alpha
+  status: stable
   type_urls:
   - envoy.extensions.load_balancing_policies.dynamic_modules.v3.DynamicModulesLoadBalancerConfig
 envoy.http.early_header_mutation.dynamic_modules:

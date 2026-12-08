@@ -23,7 +23,7 @@ exports_files([
 # (`<image>.tar`, eg `envoy-distroless.tar`).
 #
 # The `envoy`, `envoy-debug`, `envoy-contrib`, `envoy-contrib-debug` and `envoy-tools` images are
-# based on ubuntu (`@ubuntu_base`), with packages from an Ubuntu snapshot (`@ubuntu_jammy`). The
+# based on ubuntu (`@ubuntu_base`), with packages from an Ubuntu snapshot (`@ubuntu_noble`). The
 # `envoy-distroless` and `envoy-contrib-distroless` images are based on distroless
 # (`@distroless_base_nossl`).
 
@@ -229,18 +229,24 @@ pkg_tar(
 # in a Dockerfile, which can not run in bazel.
 
 # The `envoy` system user and group, as `adduser --group --system envoy` adds them, and the
-# packages, in the dpkg status of the base.
+# packages, in the dpkg status of the base. The id is pinned to the one that the images have always
+# had: the first free system id depends on the base (`100` in Ubuntu 24.04, where `_apt` is `42`).
 oci_base_edit(
     name = "base_edit",
     image = "@ubuntu_base",
     packages = [
-        "@ubuntu_jammy//ca-certificates:control",
-        "@ubuntu_jammy//openssl:control",
-        "@ubuntu_jammy//tzdata:control",
+        "@ubuntu_noble//ca-certificates:control",
+        "@ubuntu_noble//openssl:control",
+        "@ubuntu_noble//tzdata:control",
     ],
+    remove_users = [{
+        "name": "ubuntu",
+        "remove_home": True,
+    }],
     users = [{
         "group": True,
         "name": "envoy",
+        "uid": 101,
     }],
 )
 
@@ -250,15 +256,15 @@ flatten(
     name = "packages_layer",
     deduplicate = True,
     tars = [
-        "@ubuntu_jammy//ca-certificates:data",
-        "@ubuntu_jammy//openssl:data",
-        "@ubuntu_jammy//tzdata:data",
+        "@ubuntu_noble//ca-certificates:data",
+        "@ubuntu_noble//openssl:data",
+        "@ubuntu_noble//tzdata:data",
     ],
 )
 
 cacerts(
     name = "cacerts",
-    package = "@ubuntu_jammy//ca-certificates:data",
+    package = "@ubuntu_noble//ca-certificates:data",
 )
 
 # `/etc/ca-certificates.conf` and `/usr/local/share/ca-certificates`, as the package's `postinst`
@@ -266,7 +272,7 @@ cacerts(
 # certificates (with no conf it rebuilds the bundle from the local certificates alone).
 ca_certificates_conf(
     name = "ca_certificates",
-    package = "@ubuntu_jammy//ca-certificates:data",
+    package = "@ubuntu_noble//ca-certificates:data",
 )
 
 pkg_files(

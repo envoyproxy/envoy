@@ -15,13 +15,14 @@ output token cap, and message and tool counts as :ref:`envoy.data.ai.v3.RequestI
 Configuration
 -------------
 
-.. literalinclude:: _include/request-info.yaml
-    :language: yaml
-    :lines: 31-40
-    :lineno-start: 31
-    :emphasize-lines: 6-8
-    :linenos:
-    :caption: :download:`request-info.yaml <_include/request-info.yaml>`
+.. yamlinclude:: _include/request-info.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
+    :emphasize:
+       typed_config.filters[name=envoy.http.ai_filters.request_info]
 
 Attributes are read according to the request's wire API: the one it declares,
 or the one the :ref:`schema validation
@@ -48,13 +49,13 @@ decode filters see it from their first request-headers callback. An
 :ref:`ext_proc <config_http_filters_ext_proc>` filter listed after this one
 receives it through typed namespace forwarding:
 
-.. literalinclude:: _include/request-info.yaml
-    :language: yaml
-    :lines: 41-53
-    :lineno-start: 41
-    :emphasize-lines: 10-13
-    :linenos:
-    :caption: :download:`request-info.yaml <_include/request-info.yaml>`
+.. yamlinclude:: _include/request-info.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ext_proc]
+    :emphasize: typed_config.metadata_options
 
 Only typed metadata is published. If the namespace already holds a record for
 the stream, the new one is skipped and counted by ``duplicate``.
@@ -77,13 +78,14 @@ or a load balancer weighing queued work. It is ``ceil(tokens_per_byte *
 request payload bytes)`` over the body Envoy buffered, so it reads no JSON and
 is published whatever the route declares:
 
-.. literalinclude:: _include/request-info.yaml
-    :language: yaml
-    :lines: 36-40
-    :lineno-start: 36
-    :emphasize-lines: 4-5
-    :linenos:
-    :caption: :download:`request-info.yaml <_include/request-info.yaml>`
+.. yamlinclude:: _include/request-info.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
+       typed_config.filters[name=envoy.http.ai_filters.request_info]
+    :emphasize: typed_config.token_estimation
 
 The ratio is a property of the payloads a deployment sees, and a size heuristic
 is not a tokenizer: an estimate does not replace the :ref:`token usage

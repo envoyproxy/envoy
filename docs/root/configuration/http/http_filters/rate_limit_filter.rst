@@ -103,12 +103,14 @@ For example, to generate the following descriptor:
 
 The configuration would be:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 26-33
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       typed_per_filter_config
 
 Example 2
 ^^^^^^^^^
@@ -118,12 +120,14 @@ the configuration.
 
 For the following configuration:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 39-47
-    :lineno-start: 39
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[1]
+       typed_per_filter_config
 
 If a request did not set :ref:`x-forwarded-for<config_http_conn_man_headers_x-forwarded-for>`,
 no descriptor is generated.
@@ -157,12 +161,14 @@ Example 3
 
 The following configuration
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 53-65
-    :lineno-start: 53
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[2]
+       typed_per_filter_config
 
 .. _config_http_filters_rate_limit_override_dynamic_metadata:
 
@@ -185,21 +191,25 @@ Rate limit descriptors are extensible with custom descriptors. For example, :ref
 <envoy_v3_api_msg_extensions.rate_limit_descriptors.expr.v3.Descriptor>` extension allows using any of the
 :ref:`request attributes <arch_overview_request_attributes>` as a descriptor value:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 71-81
-    :lineno-start: 71
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[3]
+       typed_per_filter_config
 
 :ref:`HTTP matching input functions <arch_overview_matching_api>` are supported as descriptor producers:
 
-.. literalinclude:: _include/rate-limit-routes.yaml
-    :language: yaml
-    :lines: 87-96
-    :lineno-start: 87
-    :linenos:
-    :caption: :download:`rate-limit-routes.yaml <_include/rate-limit-routes.yaml>`
+.. yamlinclude:: _include/rate-limit-routes.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[4]
+       typed_per_filter_config
 
 The above example produces an entry with the key ``custom`` and the value of
 the request header ``x-header-name``. If the header is absent, then the
