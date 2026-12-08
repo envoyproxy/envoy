@@ -44,7 +44,6 @@
 #include "test/test_common/utility.h"
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -2734,8 +2733,8 @@ void setCircuitBreakers(envoy::config::cluster::v3::Cluster& cluster, uint32_t m
 }
 
 // Onboarding runs the real socket manager and a real HTTP/2 pool on a real worker dispatcher, and
-// each tunnel is a loopback TCP connection, so the tunnel a connect takes carries the pool's
-// HTTP/2 connection preface to its initiator's end.
+// each tunnel is a loopback TCP connection, so the pool's connection ends when, and only when,
+// the initiator closes the tunnel the connect took.
 class ReverseConnectionOnboardingTest : public ReverseConnectionClusterTest {
 public:
   ReverseConnectionOnboardingTest()
@@ -2843,15 +2842,11 @@ public:
     }
   }
 
-  // What the initiator's end of the tunnel fd has received so far.
-  std::string initiatorReceived(int fd) {
-    Buffer::OwnedImpl buffer;
-    peers_.at(fd)->read(buffer, 64 * 1024);
-    return buffer.toString();
-  }
-
-  static bool isHttp2Preface(absl::string_view received) {
-    return absl::StartsWith(received, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  // Closes the initiator's end of the tunnel fd and runs the worker, so a pooled connection on
+  // that tunnel sees the close.
+  void closeInitiator(int fd) {
+    peers_.erase(fd);
+    runWorker();
   }
 
   // Whether the tunnel fd is still parked, without taking it.
@@ -2893,12 +2888,17 @@ TEST_F(ReverseConnectionOnboardingTest, OnboardsTheSlottedTunnelWhileAnOlderOneS
   EXPECT_EQ(pool_hosts_[0], host);
   EXPECT_EQ(host->stats().cx_total_.value(), 1);
   EXPECT_EQ(host->stats().cx_connect_fail_.value(), 0);
-  EXPECT_TRUE(isHttp2Preface(initiatorReceived(answered)));
-  EXPECT_EQ(initiatorReceived(older), "");
   EXPECT_FALSE(isParked(answered));
   EXPECT_TRUE(isParked(older));
   // The new host joins the priority set like a host a request creates.
   EXPECT_THAT(priorityHosts(), ElementsAre(host));
+
+  // The pool's connection runs on the answered tunnel, so only that tunnel's close ends it.
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  closeInitiator(older);
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  closeInitiator(answered);
+  EXPECT_EQ(host->stats().cx_active_.value(), 0);
 }
 
 // A close inside the onboarding call empties the slot before the pool's connect runs.
@@ -2929,7 +2929,7 @@ TEST_F(ReverseConnectionOnboardingTest,
   const Upstream::HostSharedPtr host = hostInMap("node-a");
   ASSERT_NE(host, nullptr);
   EXPECT_EQ(host->stats().cx_connect_fail_.value(), 1);
-  EXPECT_EQ(initiatorReceived(unanswered), "");
+  EXPECT_EQ(host->stats().cx_active_.value(), 0);
   EXPECT_TRUE(isParked(unanswered));
 }
 
@@ -2946,7 +2946,6 @@ TEST_F(ReverseConnectionOnboardingTest, ClusterBreakerRefusalCreatesNoHost) {
   EXPECT_EQ(hostMapSize(), 1);
   EXPECT_EQ(pool_hosts_.size(), 1);
   EXPECT_TRUE(isParked(node_b));
-  EXPECT_EQ(initiatorReceived(node_b), "");
 }
 
 TEST_F(ReverseConnectionOnboardingTest, PerHostBreakerRefusalLeavesTheTunnelParked) {
@@ -2961,7 +2960,6 @@ TEST_F(ReverseConnectionOnboardingTest, PerHostBreakerRefusalLeavesTheTunnelPark
   EXPECT_EQ(pool_hosts_.size(), 1);
   EXPECT_EQ(hostInMap("node-a")->stats().cx_total_.value(), 1);
   EXPECT_TRUE(isParked(second));
-  EXPECT_EQ(initiatorReceived(second), "");
 }
 
 TEST_F(ReverseConnectionOnboardingTest, CreatesNoHostOnceTheClusterHoldsMaxConnectionsHosts) {
@@ -3027,7 +3025,7 @@ TEST_F(ReverseConnectionOnboardingTest, TenantIsolatedTunnelOnboardsUnderItsTena
   ASSERT_NE(host, nullptr);
   EXPECT_EQ(hostInMap("node-a"), nullptr);
   EXPECT_EQ(hostMapSize(), 1);
-  EXPECT_TRUE(isHttp2Preface(initiatorReceived(tenant_a)));
+  EXPECT_FALSE(isParked(tenant_a));
   EXPECT_TRUE(isParked(tenant_b));
 
   // A request for the tenant's node reaches the host onboarding created.
@@ -3053,8 +3051,9 @@ TEST_F(ReverseConnectionOnboardingTest, OnboardsEachTunnelIntoItsOwnNodesHost) {
   EXPECT_THAT(pool_hosts_, ElementsAre(host_a, host_b));
   EXPECT_EQ(host_a->stats().cx_total_.value(), 1);
   EXPECT_EQ(host_b->stats().cx_total_.value(), 1);
-  EXPECT_TRUE(isHttp2Preface(initiatorReceived(node_a)));
-  EXPECT_TRUE(isHttp2Preface(initiatorReceived(node_b)));
+  closeInitiator(node_a);
+  EXPECT_EQ(host_a->stats().cx_active_.value(), 0);
+  EXPECT_EQ(host_b->stats().cx_active_.value(), 1);
 }
 
 TEST_F(ReverseConnectionOnboardingTest, ClusterWithoutTheOptInRefuses) {

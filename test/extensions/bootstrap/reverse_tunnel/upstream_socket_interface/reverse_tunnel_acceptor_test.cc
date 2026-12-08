@@ -272,7 +272,7 @@ TEST_F(TestReverseTunnelAcceptor, OnboardingConnectTakesOnlyTheSlottedSocket) {
 
   auto* upstream_io_handle = dynamic_cast<UpstreamReverseConnectionIOHandle*>(onboarded.get());
   ASSERT_NE(upstream_io_handle, nullptr);
-  EXPECT_EQ(upstream_io_handle->getSocket().ioHandle().fdDoNotUse(), 302);
+  EXPECT_EQ(upstream_io_handle->fdDoNotUse(), 302);
 
   // A connect that finds the slot empty gets an open socket whose connect fails, and neither the
   // older socket nor the fallback to a real connect.
@@ -292,7 +292,7 @@ TEST_F(TestReverseTunnelAcceptor, OnboardingConnectTakesOnlyTheSlottedSocket) {
   auto* request_upstream_io_handle =
       dynamic_cast<UpstreamReverseConnectionIOHandle*>(request_io_handle.get());
   ASSERT_NE(request_upstream_io_handle, nullptr);
-  EXPECT_EQ(request_upstream_io_handle->getSocket().ioHandle().fdDoNotUse(), 301);
+  EXPECT_EQ(request_upstream_io_handle->fdDoNotUse(), 301);
 }
 
 TEST_F(TestReverseTunnelAcceptor, IpFamilySupported) {
