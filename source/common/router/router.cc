@@ -1451,10 +1451,10 @@ void Filter::onRequestComplete() {
   downstream_request_complete_time_ = dispatcher.timeSource().monotonicTime();
 
   // Possible that we got an immediate reset. A retry waiting for its backoff timer still needs the
-  // global timeout, which continueDoRetry() does not arm. cleanup() does not clear
-  // pending_retries_, hence the retry_state_ check.
+  // global timeout, which continueDoRetry() does not arm. completeRetry() cancels the backoff timer
+  // but does not clear pending_retries_, hence the retry_complete_ check.
   const bool retry_pending =
-      pending_retries_ > 0 && retry_state_ != nullptr &&
+      pending_retries_ > 0 && !retry_complete_ &&
       Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.router_arm_global_timeout_during_retry_backoff");
   if (!upstream_requests_.empty() || retry_pending) {
