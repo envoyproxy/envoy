@@ -283,9 +283,24 @@ void ThreadLocalStoreImpl::initializeThreading(Event::Dispatcher& main_thread_di
 }
 
 void ThreadLocalStoreImpl::shutdownThreading() {
-  // This will block both future cache fills as well as cache flushes.
-  shutting_down_ = true;
   ASSERT(!tls_.has_value() || tls_->isShutdown());
+
+  // Set shutting_down_ and mark/clear histogram_set_ together under hist_mutex_
+  // so neither central_cache_entries_to_cleanup_.clear() below nor a concurrent
+  // thread releasing the final ParentHistogramImpl reference can observe
+  // shutting_down_ == true, skip erasing from histogram_set_, and free the
+  // histogram before the loop below marks it as shutting down.
+  {
+    Thread::LockGuard lock(hist_mutex_);
+    // This will block both future cache fills as well as cache flushes.
+    shutting_down_ = true;
+    for (ParentHistogramImpl* histogram : histogram_set_) {
+      histogram->setShuttingDown(true);
+    }
+    histogram_set_.clear();
+    sinked_histograms_.clear();
+    histograms_to_cleanup_.clear();
+  }
 
   // We can't call runOnAllThreads here as global threading has already been shutdown. It is okay
   // to simply clear the scopes and central cache entries here as they will be cleaned up during
@@ -295,14 +310,6 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     scopes_to_cleanup_.clear();
     central_cache_entries_to_cleanup_.clear();
   }
-
-  Thread::LockGuard lock(hist_mutex_);
-  for (ParentHistogramImpl* histogram : histogram_set_) {
-    histogram->setShuttingDown(true);
-  }
-  histogram_set_.clear();
-  sinked_histograms_.clear();
-  histograms_to_cleanup_.clear();
 }
 
 void ThreadLocalStoreImpl::mergeHistograms(PostMergeCb merge_complete_cb) {

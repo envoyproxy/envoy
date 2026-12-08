@@ -3709,5 +3709,35 @@ TEST_F(ThreadLocalStoreExplicitTagsTest, TagStatCreationMatrixOnTaggedScope) {
   ASSERT_EQ(2, c4.tags().size());
 }
 
+// Regression test for shutdownThreading() setting shutting_down_ before
+// marking/clearing histogram_set_: if central_cache_entries_to_cleanup_.clear()
+// drops the last reference to a ParentHistogramImpl, decHistogramRefCount()
+// observes shutting_down_ == true, skips erasing from histogram_set_, and frees
+// the histogram before the subsequent histogram_set_ loop calls setShuttingDown().
+TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingPendingScopeHistogramRelease) {
+  std::vector<Event::PostCb> posted_callbacks;
+  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
+    posted_callbacks.push_back(std::move(cb));
+  });
+
+  // Create a histogram in a temporary scope before initializeThreading() so its
+  // sole reference is held by the scope's CentralCacheEntry (not in TLS cache).
+  ScopeSharedPtr temp_scope = store_->createScope("pending_shutdown.");
+  temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
+  ASSERT_EQ(1, store_->histograms().size());
+
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+
+  // Dropping temp_scope queues its CentralCacheEntry in
+  // central_cache_entries_to_cleanup_ and posts clearScopesFromCaches(), which
+  // has not run yet when shutdownThreading() executes.
+  temp_scope.reset();
+  ASSERT_EQ(1, posted_callbacks.size());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+}
+
 } // namespace Stats
 } // namespace Envoy
