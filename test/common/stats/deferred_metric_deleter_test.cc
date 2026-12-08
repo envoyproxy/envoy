@@ -285,7 +285,7 @@ TEST_F(DeferredMetricDeleterTest, SameIterationRefillSharesDeletionBudget) {
   EXPECT_TRUE(deleter_.empty());
 
   auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
-  EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration()).Times(1);
+  EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration());
   enqueueCountedMetrics(DeferredMetricDeleter::MaxDeletesPerChunk);
   ASSERT_EQ(1, posted_callbacks_.size());
   popPostedCallback()();
@@ -306,7 +306,7 @@ TEST_F(DeferredMetricDeleterTest, ExhaustedBudgetKeepsGateClosedUntilNextIterati
   ASSERT_EQ(1, posted_callbacks_.size());
 
   auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
-  EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration()).Times(1);
+  EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration());
   popPostedCallback()();
   EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_.load());
   EXPECT_TRUE(deleter_.empty());
