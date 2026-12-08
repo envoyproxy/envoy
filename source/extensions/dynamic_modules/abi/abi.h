@@ -9437,6 +9437,7 @@ typedef enum envoy_dynamic_module_type_filter_state_source {
  * upstream connection, if no object is stored under the key, if the object does not support field
  * access, if the object has no value for the field, or if the field holds a number.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_filter_state_source source,
@@ -9455,6 +9456,7 @@ bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
  * envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
  * field returns false and an integer field returns true.
  */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_filter_state_source source,
