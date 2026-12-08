@@ -5225,7 +5225,7 @@ fn test_cert_validator_config_new_and_destroy() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -5259,7 +5259,7 @@ fn test_cert_validator_do_verify_cert_chain_successful() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       certs: &[&[u8]],
       host_name: &str,
       _is_server: bool,
@@ -5322,7 +5322,7 @@ fn test_cert_validator_do_verify_cert_chain_failed() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -5389,7 +5389,7 @@ fn test_cert_validator_do_verify_cert_chain_with_null_certs_and_zero_count() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -5442,7 +5442,7 @@ fn test_cert_validator_do_verify_cert_chain_with_null_certs_and_nonzero_count_is
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -5496,7 +5496,7 @@ fn test_cert_validator_filter_state_methods() {
   // Test that EnvoyCertValidator filter state methods call the ABI functions correctly.
   // In unit tests, the ABI functions are weak stubs that return false, so we verify
   // the methods handle the failure case gracefully.
-  let envoy_validator = cert_validator::EnvoyCertValidator::new(std::ptr::null_mut());
+  let mut envoy_validator = cert_validator::EnvoyCertValidator::new(std::ptr::null_mut());
 
   // set_filter_state should return false because the weak stub returns false.
   let result = envoy_validator.set_filter_state(b"key", b"value");
@@ -5513,7 +5513,7 @@ fn test_cert_validator_get_ssl_verify_mode() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -5554,7 +5554,7 @@ fn test_cert_validator_update_digest() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -9412,7 +9412,7 @@ fn test_cluster_lb_choose_host_with_context() {
   impl cluster::ClusterLb for TestClusterLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       let ctx = context.expect("context should be Some");
@@ -9431,7 +9431,7 @@ fn test_cluster_lb_choose_host_with_context() {
   let mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
 
   let mut lb = TestClusterLb;
-  let result = lb.choose_host(Some(&mock_ctx), Box::new(mock_completion));
+  let result = lb.choose_host(Some(&mut mock_ctx), Box::new(mock_completion));
   match result {
     cluster::HostSelectionResult::Selected(host) => assert_eq!(host, 0x1234 as *mut _),
     _ => panic!("Expected Selected"),
@@ -9444,7 +9444,7 @@ fn test_cluster_lb_choose_host_without_context() {
   impl cluster::ClusterLb for TestClusterLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       assert!(context.is_none());
@@ -9480,7 +9480,7 @@ fn test_cluster_lb_choose_host_async_pending() {
   impl cluster::ClusterLb for TestAsyncLb {
     fn choose_host(
       &mut self,
-      _context: Option<&dyn cluster::ClusterLbContext>,
+      _context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       cluster::HostSelectionResult::AsyncPending(Box::new(TestAsyncHandle {
@@ -9511,7 +9511,7 @@ fn test_cluster_lb_context_full_workflow() {
   impl cluster::ClusterLb for SniBasedLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       let ctx = match context {
@@ -9560,7 +9560,7 @@ fn test_cluster_lb_context_full_workflow() {
 
   let mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
   let mut lb = SniBasedLb;
-  let result = lb.choose_host(Some(&mock_ctx), Box::new(mock_completion));
+  let result = lb.choose_host(Some(&mut mock_ctx), Box::new(mock_completion));
   match result {
     cluster::HostSelectionResult::Selected(host) => assert_eq!(host, 0xABCD as *mut _),
     _ => panic!("Expected Selected"),
@@ -9615,7 +9615,7 @@ fn test_async_host_selection_with_stored_completion() {
   impl cluster::ClusterLb for DnsResolvingLb {
     fn choose_host(
       &mut self,
-      _context: Option<&dyn cluster::ClusterLbContext>,
+      _context: Option<&mut dyn cluster::ClusterLbContext>,
       async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       self.pending_completion = Some(async_completion);
