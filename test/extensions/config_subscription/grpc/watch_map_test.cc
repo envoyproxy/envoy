@@ -985,6 +985,48 @@ TEST(WatchMapTest, AcceptOtherResourcesWildcard) {
   doDeltaUpdate(watch_map, updated_resources, {}, "version1");
 }
 
+TEST(WatchMapTest, AcceptReplacesWildcardWithGlob) {
+  MockSubscriptionCallbacks callbacks;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/false);
+  Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
+
+  watch_map.accept(watch, {"*"});
+  watch_map.accept(watch, {"prefix/*"});
+
+  Protobuf::RepeatedPtrField<Protobuf::Any> updated_resources;
+  std::vector<envoy::config::endpoint::v3::ClusterLoadAssignment> expected_resources;
+  for (const auto& name : {"prefix/a", "other"}) {
+    envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+    cla.set_cluster_name(name);
+    std::ignore = updated_resources.Add()->PackFrom(cla);
+    // "other" was only covered by the replaced "*".
+    if (absl::string_view(name) == "prefix/a") {
+      expected_resources.push_back(cla);
+    }
+  }
+  expectDeltaUpdate(callbacks, expected_resources, {}, "version1");
+  doDeltaUpdate(watch_map, updated_resources, {}, "version1");
+}
+
+TEST(WatchMapTest, AcceptRejectsPlainResourceName) {
+  MockSubscriptionCallbacks callbacks;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
+                     /*is_delta=*/false);
+  Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
+
+  EXPECT_ENVOY_BUG(watch_map.accept(watch, {"plain"}),
+                   "accept() requires the '*' wildcard or a '<prefix>/*' glob");
+}
+
 TEST(WatchMapTest, SubscriptionSelectorsDeltaRouting) {
   MockSubscriptionCallbacks callbacks_glob;
   MockSubscriptionCallbacks callbacks_concrete;
@@ -1721,6 +1763,16 @@ TEST_F(WatchUpdateErrorTest, DeltaFailFastWhenRuntimeGuardDisabled) {
   EXPECT_CALL(callbacks_c_, onConfigUpdateFailed(_, _)).Times(0);
   EXPECT_THROW_WITH_MESSAGE(doDeltaUpdate(watch_map_, resources_, {}, "v1"), EnvoyException, "bad");
   EXPECT_EQ(1, updates);
+}
+
+TEST_F(WatchUpdateErrorTest, SuccessfulUpdatesWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.xds_continue_on_watch_update_error", "false"}});
+  EXPECT_CALL(callbacks_a_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks_b_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(callbacks_c_, onConfigUpdate(_, "v1")).WillOnce(Return(absl::OkStatus()));
+  watch_map_.onConfigUpdate(resources_, "v1");
 }
 
 TEST_F(WatchUpdateErrorTest, FailureNotificationsRunAfterAllWatchUpdates) {

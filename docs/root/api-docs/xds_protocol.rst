@@ -1012,7 +1012,7 @@ and are disabled by default unless explicitly enabled in Envoy's configuration.
 .. _xds_protocol_envoy_subscription_selectors:
 
 Subscription Selectors
-^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~
 
 The extension is enabled by :ref:`enable_xds_subscription_selectors
 <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_xds_subscription_selectors>`, and Envoy then
@@ -1067,7 +1067,7 @@ For non-``xdstp://`` resource names, Envoy reserves two terminal selector tokens
        ``removed_resources``.
 
 Grammar and Matching Rules
-""""""""""""""""""""""""""
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 - Selectors apply **only** to non-``xdstp://`` resource names. ``xdstp://`` URIs are never
   interpreted under these rules.
@@ -1079,7 +1079,7 @@ Grammar and Matching Rules
   ``<prefix>/sub/<item>``).
 
 Delta xDS Semantics
-"""""""""""""""""""
+^^^^^^^^^^^^^^^^^^^
 
 - **Legacy wildcard suppression**: Including ``-``, ``<prefix>/-``, or ``<prefix>/*`` in
   ``resource_names_subscribe`` counts as an explicit subscription, disabling legacy wildcard
@@ -1117,7 +1117,7 @@ Delta xDS Semantics
     expiration.
 
 SotW xDS Semantics
-""""""""""""""""""
+^^^^^^^^^^^^^^^^^^
 
 - In SotW, ``-``, ``<prefix>/-``, and ``<prefix>/*`` are sent in ``DiscoveryRequest.resource_names``
   (suppressing legacy wildcard on the initial request), and Envoy routes concrete resources under
@@ -1131,7 +1131,7 @@ SotW xDS Semantics
   that timeout is disabled. Delta xDS is recommended when using selectors.
 
 On-Demand xDS
-"""""""""""""
+^^^^^^^^^^^^^
 
 When enabled, :ref:`VHDS <envoy_v3_api_msg_config.route.v3.Vhds>` subscriptions start with
 ``<route_config_name>/-`` (or ``-`` if the route configuration name is empty) instead of the legacy
