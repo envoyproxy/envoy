@@ -19,6 +19,7 @@
 
 #include "test/test_common/logging.h"
 
+#include "absl/strings/match.h"
 #include "quiche/quic/core/quic_packet_writer_wrapper.h"
 #include "quiche/quic/test_tools/quic_connection_peer.h"
 
@@ -63,6 +64,18 @@ bool dualStackUdpIsBindable() {
   const auto rc = syscalls.bind(fd, addr->sockAddr(), addr->sockAddrLen()).return_value_;
   syscalls.close(fd);
   return rc == 0;
+}
+
+// Sums the ssl.certificate.<cert_name>.selected counters.
+uint64_t certificateSelections(const std::vector<Stats::CounterSharedPtr>& counters) {
+  uint64_t sum = 0;
+  for (const Stats::CounterSharedPtr& counter : counters) {
+    const std::string name = counter->name();
+    if (absl::StrContains(name, "ssl.certificate.") && absl::EndsWith(name, ".selected")) {
+      sum += counter->value();
+    }
+  }
+  return sum;
 }
 
 } // namespace
@@ -2373,6 +2386,7 @@ TEST_P(QuicHttpIntegrationTest, SessionTicketResumptionWithStaticKeys) {
       static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
   EXPECT_FALSE(quic_session1->IsResumption());
   codec_client_->close();
+  EXPECT_EQ(1, certificateSelections(test_server_->counters()));
 
   // Second connection: should resume via session ticket.
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
@@ -2384,6 +2398,8 @@ TEST_P(QuicHttpIntegrationTest, SessionTicketResumptionWithStaticKeys) {
       static_cast<EnvoyQuicClientSession*>(codec_client_->connection());
   EXPECT_TRUE(quic_session2->IsResumption());
   codec_client_->close();
+  // A resumption also selects a certificate, although it presents none.
+  EXPECT_EQ(2, certificateSelections(test_server_->counters()));
 }
 
 TEST_P(QuicHttpIntegrationTest, NoSessionTicketResumptionWithoutKeys) {

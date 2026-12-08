@@ -33,9 +33,17 @@ public:
 
   void initialize() override;
 
-  std::pair<quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>,
-            std::shared_ptr<quic::CertificatePrivateKey>>
-  getTlsCertificateAndKey(absl::string_view sni, bool* cert_matched_sni) const;
+  // The certificate and private key for a server name, and the ssl.certificate.<cert_name>.selected
+  // counter of the certificate, which is null if the certificate has none.
+  struct CertificateAndKey {
+    quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> cert_;
+    std::shared_ptr<quic::CertificatePrivateKey> private_key_;
+    Stats::Counter* selected_counter_{};
+  };
+
+  // Returns the certificate and private key for `sni`. A caller that selects the certificate for a
+  // connection increments its counter.
+  CertificateAndKey getTlsCertificateAndKey(absl::string_view sni, bool* cert_matched_sni) const;
 
   bool earlyDataEnabled() const { return enable_early_data_; }
   bool resumptionEnabled() const { return enable_resumption_; }
