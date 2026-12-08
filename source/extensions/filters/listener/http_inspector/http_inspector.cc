@@ -136,8 +136,8 @@ ParseState Filter::parseHttpHeader(absl::string_view data) {
           }
 
           // Validate that bytes in the request target prior to CRLF do not contain
-          // invalid control characters (e.g. binary protocols where the length byte happens to be '
-          // ').
+          // invalid control characters (e.g., binary protocols where the length byte
+          // happens to be ' ').
           for (size_t i = bad + 1; i < prefix.size(); ++i) {
             const char c = prefix[i];
             if (c == '\r' || c == '\n') {
