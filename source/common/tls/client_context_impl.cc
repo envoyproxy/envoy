@@ -245,7 +245,9 @@ ClientContextImpl::sessionCacheKey(const Network::TransportSocketOptionsConstSha
     const Network::Address::InstanceConstSharedPtr address = host->address();
     if (address != nullptr && address->ip() != nullptr) {
       // asString() brackets IPv6 addresses and includes the port, which makes
-      // the endpoint identity unambiguous for both IP versions.
+      // the endpoint identity unambiguous for both IP versions. Happy Eyeballs
+      // creates the transport socket without the address it dials, so every
+      // address of a multi-address host uses the primary address as its key.
       key.endpoint = address->asString();
     }
   }
@@ -279,7 +281,9 @@ void ClientContextImpl::setSessionForKey(SSL* ssl, const SessionCacheKey& key) {
 
   // In TLS 1.3, BoringSSL represents resumption tickets as SSL_SESSION objects,
   // and those tickets can be single-use. SSL_set_session() holds its own
-  // reference, so dropping the cache entry here is safe.
+  // reference, so dropping the cache entry here is safe. An endpoint miss can
+  // take another endpoint's last ticket: keeping it for its owner would end
+  // cross-endpoint TLS 1.3 reuse at the default max_session_keys of 1.
   if (SSL_SESSION_should_be_single_use(session)) {
     eraseSession(entry);
   } else {

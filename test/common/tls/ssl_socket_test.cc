@@ -7347,37 +7347,43 @@ session_ticket_keys:
                      tls_version, ticket_key_file);
 }
 
-// A TLS 1.3 server sends two tickets per connection, and an offered ticket leaves the cache even
-// when the server rejects it. Four keys keep both endpoints' tickets for the whole sequence.
-std::string endpointResumptionClientYaml(absl::string_view tls_version) {
+std::string endpointResumptionClientYaml(absl::string_view tls_version, uint32_t max_session_keys) {
   return fmt::format(R"EOF(
 sni: service.example.com
 common_tls_context:
   tls_params:
     tls_minimum_protocol_version: {0}
     tls_maximum_protocol_version: {0}
-max_session_keys: 4
+max_session_keys: {1}
 )EOF",
-                     tls_version);
+                     tls_version, max_session_keys);
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheResumesAcrossIndependentEndpoints) {
+  // A TLS 1.3 server sends two tickets per connection, and an offered ticket leaves the cache even
+  // when the server rejects it. Four keys keep both endpoints' tickets for the whole sequence.
+  constexpr uint32_t kMaxSessionKeys = 4;
   for (const absl::string_view tls_version : kEndpointResumptionTlsVersions) {
     SCOPED_TRACE(tls_version);
     testClientSessionResumptionEndpointSequence(
         endpointResumptionServerYaml(tls_version, "ticket_key_a"),
         endpointResumptionServerYaml(tls_version, "ticket_key_b"),
-        endpointResumptionClientYaml(tls_version), false, version_);
+        endpointResumptionClientYaml(tls_version, kMaxSessionKeys), false, version_);
   }
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheFallsBackAcrossEndpointsWithSharedTicketKeys) {
+  // With the default single key, every cached TLS 1.3 ticket is its owner's last one, so
+  // cross-endpoint reuse depends on an endpoint miss taking another endpoint's last ticket.
+  constexpr std::array<uint32_t, 2> kMaxSessionKeys = {1, 4};
   for (const absl::string_view tls_version : kEndpointResumptionTlsVersions) {
-    SCOPED_TRACE(tls_version);
-    const std::string server_ctx_yaml = endpointResumptionServerYaml(tls_version, "ticket_key_a");
-    testClientSessionResumptionEndpointSequence(server_ctx_yaml, server_ctx_yaml,
-                                                endpointResumptionClientYaml(tls_version), true,
-                                                version_);
+    for (const uint32_t max_session_keys : kMaxSessionKeys) {
+      SCOPED_TRACE(absl::StrCat(tls_version, " max_session_keys=", max_session_keys));
+      const std::string server_ctx_yaml = endpointResumptionServerYaml(tls_version, "ticket_key_a");
+      testClientSessionResumptionEndpointSequence(
+          server_ctx_yaml, server_ctx_yaml,
+          endpointResumptionClientYaml(tls_version, max_session_keys), true, version_);
+    }
   }
 }
 
