@@ -38,7 +38,6 @@ void DeferredMetricDeleter::shutdown() {
     to_delete.swap(queue_);
   }
   next_drain_cb_.reset();
-  deleted_since_yield_ = 0;
   for (const std::vector<Metric*>& batch : to_delete) {
     for (Metric* metric : batch) {
       delete metric;
@@ -104,17 +103,16 @@ void DeferredMetricDeleter::drain() {
   for (Metric* metric : batch) {
     delete metric;
   }
-  deleted_since_yield_ += batch.size();
   OptRef<Event::Dispatcher> next_iteration_dispatcher;
   {
     Thread::LockGuard lock(mutex_);
     if (!active()) {
       return;
     }
-    if (!queue_.empty() || deleted_since_yield_ >= MaxDeletesPerChunk) {
-      // Keep `drain_posted_` true while yielding to the next event-loop
-      // iteration so workers do not post same-iteration callbacks even when
-      // repeated small refills temporarily empty `queue_`.
+    if (!queue_.empty()) {
+      // Keep `drain_posted_` true so workers do not post same-iteration
+      // callbacks while yielding to the next event-loop iteration. Sustained
+      // churn that refills `queue_` during a drain also takes this path.
       next_iteration_dispatcher = main_thread_dispatcher_;
     } else {
       drain_posted_ = false;
@@ -122,10 +120,7 @@ void DeferredMetricDeleter::drain() {
   }
   if (next_iteration_dispatcher.has_value()) {
     if (next_drain_cb_ == nullptr) {
-      next_drain_cb_ = next_iteration_dispatcher->createSchedulableCallback([this]() {
-        deleted_since_yield_ = 0;
-        drain();
-      });
+      next_drain_cb_ = next_iteration_dispatcher->createSchedulableCallback([this]() { drain(); });
     }
     // Schedule for the next event-loop iteration so main-thread I/O and timers
     // can run between deletion chunks.

@@ -270,37 +270,23 @@ TEST_F(DeferredMetricDeleterTest, ReinitializeInvalidatesStaleEpochCallback) {
   EXPECT_EQ(2, destroyed_.load());
 }
 
-TEST_F(DeferredMetricDeleterTest, ExactChunkSizeYieldsBeforeRearming) {
-  // Enqueuing exactly `MaxDeletesPerChunk` metrics fills one chunk; draining it
-  // temporarily empties `queue_`, yet rearming must remain gated until the next
-  // event-loop iteration so subsequent refills do not re-post in the same tick.
-  enqueueCountedMetrics(DeferredMetricDeleter::MaxDeletesPerChunk);
-  ASSERT_EQ(1, posted_callbacks_.size());
+TEST_F(DeferredMetricDeleterTest, InlinePostChurnBeyondChunkSizeNeedsNoSchedulableCallback) {
+  // The default `NiceMock<Event::MockDispatcher>` runs `post()` callbacks inline
+  // and returns nullptr from `createSchedulableCallback()`. Each enqueue below
+  // drains inline and empties the queue, so no continuation callback may be
+  // requested no matter how many metrics are released over the deleter's lifetime.
+  NiceMock<Event::MockDispatcher> inline_dispatcher;
+  EXPECT_CALL(inline_dispatcher, createSchedulableCallback_(_)).Times(0);
+  DeferredMetricDeleter deleter;
+  deleter.initialize(inline_dispatcher);
 
-  auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
-  EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration()).Times(1);
-
-  popPostedCallback()();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_.load());
-  EXPECT_TRUE(deleter_.empty());
-  EXPECT_TRUE(posted_callbacks_.empty());
-  EXPECT_TRUE(next_drain_cb->enabled_);
-
-  // Enqueuing more metrics before the next iteration must not issue `post()`.
-  enqueueCountedMetrics(5);
-  EXPECT_TRUE(posted_callbacks_.empty());
-
-  // On the next iteration, the scheduled callback resets the per-yield budget,
-  // drains the 5 metrics, and rearms `post()` because the queue is now empty
-  // and below `MaxDeletesPerChunk`.
-  next_drain_cb->invokeCallback();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk + 5, destroyed_.load());
-  EXPECT_TRUE(deleter_.empty());
-
-  enqueueCountedMetrics(1);
-  ASSERT_EQ(1, posted_callbacks_.size());
-  popPostedCallback()();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk + 6, destroyed_.load());
+  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 1;
+  for (size_t i = 0; i < TotalMetrics; ++i) {
+    EXPECT_TRUE(
+        deleter.enqueue(new FakeMetric(symbol_table_, [this]() { destroyed_.fetch_add(1); })));
+    EXPECT_EQ(i + 1, destroyed_.load());
+  }
+  EXPECT_TRUE(deleter.empty());
 }
 
 TEST_F(DeferredMetricDeleterRealDispatcherTest, ChunkedDrainingYieldsToEventLoop) {
@@ -326,51 +312,6 @@ TEST_F(DeferredMetricDeleterRealDispatcherTest, ChunkedDrainingYieldsToEventLoop
   EXPECT_TRUE(timer_fired);
   EXPECT_LE(destroyed_when_timer_fired, DeferredMetricDeleter::MaxDeletesPerChunk * 2);
   EXPECT_EQ(TotalMetrics, destroyed_.load());
-}
-
-TEST_F(DeferredMetricDeleterRealDispatcherTest, RepeatedSmallRefillsYieldToEventLoop) {
-  constexpr size_t BatchSize = 10;
-  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 500;
-  size_t enqueued = 0;
-
-  auto enqueue_batch = [&]() {
-    const size_t n = std::min(BatchSize, TotalMetrics - enqueued);
-    for (size_t i = 0; i < n; ++i) {
-      EXPECT_TRUE(
-          deleter_.enqueue(new FakeMetric(symbol_table_, [this]() { destroyed_.fetch_add(1); })));
-    }
-    enqueued += n;
-  };
-
-  enqueue_batch();
-
-  // Enable a 0ms timer during iteration 1's `post()` phase while repeatedly
-  // refilling small batches whenever `queue_` temporarily empties. Once
-  // `MaxDeletesPerChunk` deletions accumulate in the current iteration,
-  // rearming stays gated until the next iteration so the timer is not starved.
-  uint32_t destroyed_when_timer_fired = 0;
-  bool timer_fired = false;
-  Event::TimerPtr timer = main_dispatcher_->createTimer([&]() {
-    timer_fired = true;
-    destroyed_when_timer_fired = destroyed_.load();
-  });
-  main_dispatcher_->post([&]() { timer->enableTimer(std::chrono::milliseconds(0)); });
-
-  std::function<void()> refill;
-  refill = [&]() {
-    if (enqueued < TotalMetrics && deleter_.empty()) {
-      enqueue_batch();
-      main_dispatcher_->post(refill);
-    }
-  };
-  main_dispatcher_->post(refill);
-
-  main_dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  EXPECT_TRUE(timer_fired);
-  EXPECT_LE(destroyed_when_timer_fired, DeferredMetricDeleter::MaxDeletesPerChunk + BatchSize);
-  EXPECT_LT(destroyed_when_timer_fired, TotalMetrics);
-  EXPECT_EQ(enqueued, destroyed_.load());
-  EXPECT_TRUE(deleter_.empty());
 }
 
 TEST_F(DeferredMetricDeleterRealDispatcherTest, ShutdownInterleavingWithPostDrain) {

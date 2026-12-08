@@ -3965,5 +3965,20 @@ TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
   EXPECT_EQ(0, store_->histograms().size());
 }
 
+// The default `NiceMock<Event::MockDispatcher>` runs `post()` callbacks inline and
+// returns nullptr from `createSchedulableCallback()`. Releasing more than
+// `MaxDeletesPerChunk` stats one scope at a time drains each release inline, so
+// no continuation callback may be required.
+TEST_F(StatsThreadLocalStoreTest, InlinePostChurnBeyondChunkSize) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  for (size_t i = 0; i <= DeferredMetricDeleter::MaxDeletesPerChunk; ++i) {
+    ScopeSharedPtr scope = store_->createScope("churn.");
+    scope->counterFromString(absl::StrCat("c", i));
+    scope->histogramFromString(absl::StrCat("h", i), Histogram::Unit::Unspecified);
+  }
+  EXPECT_EQ(0, store_->counters().size());
+  EXPECT_EQ(0, store_->histograms().size());
+}
+
 } // namespace Stats
 } // namespace Envoy

@@ -24,9 +24,8 @@ namespace Stats {
  *
  * Once initialized with the main-thread dispatcher, calls to `enqueue()` buffer
  * `Metric` pointers in FIFO chunks of up to `MaxDeletesPerChunk` and schedule
- * draining on the main thread, yielding to the next event-loop iteration once a
- * chunk remains or `MaxDeletesPerChunk` deletions have run since the previous
- * yield, so sustained stat churn does not starve main-thread I/O or timers.
+ * draining on the main thread, one chunk per event-loop iteration while a
+ * backlog remains, so large stat churn does not starve main-thread I/O or timers.
  *
  * Before `initialize()` or after `shutdown()`, `enqueue()` returns `false` so
  * the caller deletes the `Metric` synchronously.
@@ -91,11 +90,10 @@ private:
   bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
   std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
   // FIFO queue of deletion chunks (each capped at `MaxDeletesPerChunk`), drained
-  // on the main thread while yielding between iterations to avoid starving I/O and timers.
+  // one chunk per main-thread event-loop iteration to avoid starving I/O and timers.
   absl::chunked_queue<std::vector<Metric*>> queue_ ABSL_GUARDED_BY(mutex_);
   // Main-thread only.
   Event::SchedulableCallbackPtr next_drain_cb_;
-  size_t deleted_since_yield_{0};
   Thread::ThreadSynchronizer sync_;
 };
 
