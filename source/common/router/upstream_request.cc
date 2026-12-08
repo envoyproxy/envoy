@@ -168,7 +168,11 @@ UpstreamRequest::UpstreamRequest(RouterFilterInterface& parent,
                    StreamInfo::FilterState::LifeSpan::FilterChain),
       start_time_(parent_.callbacks()->dispatcher().timeSource().monotonicTime()),
       record_timeout_budget_(parent_.cluster()->timeoutBudgetStats().has_value()),
-      stream_options_({can_send_early_data, can_use_http3}), enable_half_close_(enable_half_close) {
+      stream_options_({can_send_early_data, can_use_http3}), enable_half_close_(enable_half_close),
+      route_local_reply_through_filter_chain_(
+          Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain") &&
+          parent_.routeUpstreamLocalReplyThroughFilterChain()) {
   // Get tracing config once and reuse it.
   auto tracing_config = parent_.callbacks()->tracingConfig();
 
@@ -461,12 +465,6 @@ const Route& UpstreamRequest::route() const { return *parent_.callbacks()->route
 
 StreamInfo::StreamInfo& UpstreamRequest::downstreamStreamInfo() {
   return parent_.callbacks()->streamInfo();
-}
-
-bool UpstreamRequest::routeLocalReplyThroughFilterChain() const {
-  return Runtime::runtimeFeatureEnabled(
-             "envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain") &&
-         parent_.routeUpstreamLocalReplyThroughFilterChain();
 }
 
 StreamInfo::StreamInfo& UpstreamRequest::localReplyStreamInfo() {

@@ -182,10 +182,10 @@ public:
   // keeps the filter's response code details. It can still be retried.
   bool sentLocalReply() const { return sent_local_reply_; }
   // Returns true if a local reply from an upstream HTTP filter goes through the upstream HTTP
-  // filter chain and then to the router. This needs both the
+  // filter chain and then to the router. Latched at construction from the
   // `envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain` runtime guard
   // and RouterFilterInterface::routeUpstreamLocalReplyThroughFilterChain().
-  bool routeLocalReplyThroughFilterChain() const;
+  bool routeLocalReplyThroughFilterChain() const { return route_local_reply_through_filter_chain_; }
   // Returns the stream info that records the response flags and details of an upstream HTTP filter
   // local reply. This is the upstream stream info if routeLocalReplyThroughFilterChain() is true,
   // and the downstream stream info otherwise.
@@ -291,6 +291,9 @@ private:
   Http::ConnectionPool::Instance::StreamOptions stream_options_;
   bool grpc_rq_success_deferred_ : 1 = false;
   bool enable_half_close_ : 1;
+  // Latched at construction from the runtime guard and parent_. See
+  // routeLocalReplyThroughFilterChain().
+  const bool route_local_reply_through_filter_chain_ : 1;
   // Set when an upstream HTTP filter sends a local reply through the upstream filter chain. See
   // sentLocalReply().
   bool sent_local_reply_ : 1 = false;

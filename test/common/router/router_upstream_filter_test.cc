@@ -892,6 +892,7 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilterLocalReplyNotChargedToHostOrUpstr
   sendDefaultRequest(true);
   ASSERT_NE(nullptr, response_decoder);
 
+  EXPECT_CALL(*cluster_info_, processHttpForOutlierDetection(_)).Times(0);
   EXPECT_CALL(connPool().host_->outlier_detector_, putResult(_, _)).Times(0);
   EXPECT_CALL(connPool().host_->outlier_detector_, putResponseTime(_)).Times(0);
   EXPECT_CALL(connPool().host_->health_checker_, setUnhealthy(_)).Times(0);
@@ -1705,6 +1706,7 @@ TEST_F(RouterUpstreamFilterTest, NoBodyBufferingAfterLocalReplyCompletedResponse
 
   EXPECT_TRUE(response_completed);
   EXPECT_FALSE(buffered_after_completion);
+  EXPECT_TRUE(router_->downstreamEndStream());
 }
 
 // A request already answered by an upstream filter local reply must not start a shadow stream when

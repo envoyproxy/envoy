@@ -1,5 +1,5 @@
 Local replies from upstream HTTP filters via ``sendLocalReply`` now traverse upstream encoder
-filters and reach the router. The router applies route ``response_headers_to_add``, routing
+filters and reach the router. The router applies route response header mutations, routing
 cookies, and matching retry policies without penalizing host health, outlier detection, or upstream
 stats. Deterministic replies that fail on every attempt now consume configured retries. Downstream
 ``local_reply_config`` rules and downstream ``onLocalReply()`` callbacks no longer run for them, so

@@ -246,10 +246,12 @@ public:
   // Returns a handle to the downstream stream's stream info.
   virtual StreamInfo::StreamInfo& downstreamStreamInfo() PURE;
 
-  // Returns the stream info that records the response flags and details of a local reply sent by
-  // an upstream HTTP filter. This is the upstream stream info when the local reply goes through
-  // the upstream HTTP filter chain, and the downstream stream info otherwise.
-  virtual StreamInfo::StreamInfo& localReplyStreamInfo() PURE;
+  // Returns the stream info that records the DownstreamProtocolError flag before a local reply.
+  // This is the upstream stream info when the local reply goes through the upstream HTTP filter
+  // chain (the router copies DownstreamProtocolError to the downstream stream info when forwarding
+  // or resetting), and the downstream stream info otherwise. This should only be used by the
+  // upstream codec filter.
+  virtual StreamInfo::StreamInfo& localReplyStreamInfo() { return upstreamStreamInfo(); }
 
   // Returns the WebTransport session of the *downstream* stream paired with this upstream request,
   // if any. Used by the upstream WebTransport codec to obtain the downstream session so it can
