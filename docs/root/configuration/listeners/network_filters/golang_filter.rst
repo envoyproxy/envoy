@@ -54,10 +54,9 @@ Configuration
 
 A prebuilt Golang network filter  ``my_plugin.so`` might be configured as follows:
 
-.. literalinclude:: /_configs/go/network.yaml
-   :language: yaml
-   :linenos:
-   :lines: 11-21
-   :lineno-start: 10
-   :emphasize-lines: 2-11
-   :caption: :download:`golang.yaml </_configs/go/network.yaml>`
+.. yamlinclude:: /_configs/go/network.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.golang]
+   :emphasize: typed_config

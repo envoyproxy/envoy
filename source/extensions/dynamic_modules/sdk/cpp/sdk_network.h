@@ -264,7 +264,12 @@ public:
   /** Returns true when an upstream host has been selected. */
   virtual bool hasUpstreamHost() = 0;
 
-  /** Attempts to promote the upstream transport into secure mode. */
+  /**
+   * Attempts to promote the upstream transport into secure mode. Before the first switch, writing
+   * buffered clear-text bytes can run connection callbacks and close the connection. A false
+   * return means that no switch happened and is final when the connection was closed. See
+   * envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
+   */
   virtual bool startUpstreamSecureTransport() = 0;
 
   /** Returns the current connection state. */

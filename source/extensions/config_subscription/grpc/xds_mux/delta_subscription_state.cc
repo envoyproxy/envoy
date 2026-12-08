@@ -14,11 +14,13 @@ namespace XdsMux {
 DeltaSubscriptionState::DeltaSubscriptionState(std::string type_url,
                                                UntypedConfigUpdateCallbacks& watch_map,
                                                Event::Dispatcher& dispatcher,
-                                               XdsConfigTrackerOptRef xds_config_tracker)
+                                               XdsConfigTrackerOptRef xds_config_tracker,
+                                               bool explicit_wildcard_interest)
     : BaseSubscriptionState(std::move(type_url), watch_map, dispatcher, xds_config_tracker),
       // TODO(snowp): Hard coding VHDS here is temporary until we can move it away from relying on
       // empty resources as updates.
-      supports_heartbeats_(type_url_ != "envoy.config.route.v3.VirtualHost") {}
+      supports_heartbeats_(type_url_ != "envoy.config.route.v3.VirtualHost"),
+      explicit_wildcard_interest_(explicit_wildcard_interest) {}
 
 DeltaSubscriptionState::~DeltaSubscriptionState() = default;
 
@@ -85,14 +87,47 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
   // If we unsubscribe from wildcard resource, drop all the resources that came from wildcard from
   // cache.
   if (cur_removed.contains(Wildcard)) {
+    clearTtlsOfWildcardResources();
     wildcard_resource_state_.clear();
     ambiguous_resource_state_.clear();
+  }
+}
+
+void DeltaSubscriptionState::clearTtlsOfWildcardResources() {
+  // A TTL left behind would later fire an empty update for a resource we no longer track.
+  const auto scoped_update = ttl_.scopedTtlUpdate();
+  for (const auto& [name, _] : wildcard_resource_state_) {
+    ttl_.clear(name);
+  }
+  for (const auto& [name, _] : ambiguous_resource_state_) {
+    ttl_.clear(name);
   }
 }
 
 // Not having sent any requests yet counts as an "update pending" since you're supposed to resend
 // the entirety of your interest at the start of a stream, even if nothing has changed.
 bool DeltaSubscriptionState::subscriptionUpdatePending() const {
+  if (!explicit_wildcard_interest_) {
+    return legacySubscriptionUpdatePending();
+  }
+  if (!any_request_sent_yet_in_current_stream_) {
+    // The first request on a stream states the whole interest, and pending unsubscriptions are
+    // dropped from it. So it is only needed if we are interested in some resource; a subscription
+    // to every resource is interest in the wildcard. An empty first request would instead be read
+    // as the legacy wildcard.
+    return !requested_resource_state_.empty();
+  }
+  if (!names_added_.empty() || !names_removed_.empty()) {
+    return true;
+  }
+
+  // Only the dynamic context may have changed. A delta request is a diff, so an empty one doesn't
+  // change the subscription: it can't add a legacy wildcard the server doesn't already assume, as
+  // the first request was sent and was only empty for an interest in the wildcard.
+  return dynamicContextChanged();
+}
+
+bool DeltaSubscriptionState::legacySubscriptionUpdatePending() const {
   if (!names_added_.empty() || !names_removed_.empty()) {
     return true;
   }
@@ -285,6 +320,12 @@ DeltaSubscriptionState::getNextRequestInternal() {
 }
 
 bool DeltaSubscriptionState::isInitialRequestForLegacyWildcard() {
+  if (explicit_wildcard_interest_) {
+    // The first request on a stream states the whole interest. If that is only the wildcard, send
+    // it in the legacy form (no names), which is equivalent and also understood by older servers.
+    return requested_resource_state_.size() == 1 &&
+           requested_resource_state_.begin()->first == Wildcard;
+  }
   if (in_initial_legacy_wildcard_) {
     requested_resource_state_.insert_or_assign(Wildcard, ResourceState::waitingForServer());
     ASSERT(requested_resource_state_.contains(Wildcard));

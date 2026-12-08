@@ -82,11 +82,12 @@ By default, the generic proxy supports following input and matcher:
    to indicate the field does not exist in the protocol. The only drawback is that the generic proxy could not match the request by this field.
 
 
-.. literalinclude:: _include/generic_proxy_filter.yaml
-    :language: yaml
-    :linenos:
-    :lineno-start: 21
-    :lines: 21-53
+.. yamlinclude:: _include/generic_proxy_filter.yaml
+    :path:
+       static_resources.listeners[name=main]
+       filter_chains[0]
+       filters[name=generic_proxy]
+       typed_config.route_config
 
 Asynchronous codec API
 ----------------------
@@ -122,9 +123,12 @@ You could find the dubbo codec implementation in :repo:`source/extensions/filter
 dubbo codec in the generic proxy with the following configuration:
 
 
-.. literalinclude:: _include/generic_proxy_filter.yaml
-    :language: yaml
-    :linenos:
+.. yamlinclude:: _include/generic_proxy_filter.yaml
+    :path:
+       static_resources.listeners[name=main]
+       filter_chains[0]
+       filters[name=generic_proxy]
+    :emphasize: typed_config.codec_config
 
 
 Access logging support
@@ -134,11 +138,12 @@ The generic proxy supports access logging. The developers could configure the ac
 file access log configuration like the HTTP connection manager. Here is an example of the access log configuration:
 
 
-.. literalinclude:: _include/generic_proxy_filter.yaml
-    :language: yaml
-    :linenos:
-    :lineno-start: 55
-    :lines: 55-62
+.. yamlinclude:: _include/generic_proxy_filter.yaml
+    :path:
+       static_resources.listeners[name=main]
+       filter_chains[0]
+       filters[name=generic_proxy]
+       typed_config.access_log
 
 
 All protocol independent fields (like ``%RESPONSE_FLAGS%``, ``%RESPONSE_CODE%``, ``%RESPONSE_CODE_DETAILS%``, ``%DURATION%``, etc.)
