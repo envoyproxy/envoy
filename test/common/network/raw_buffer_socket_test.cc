@@ -1,3 +1,5 @@
+#include "envoy/common/platform.h"
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/network/io_socket_error_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
@@ -40,11 +42,7 @@ protected:
   }
 
   static Api::IoCallUint64Result abortedResult() {
-#ifdef WIN32
-    return {0, IoSocketError::create(WSAECONNABORTED)};
-#else
-    return {0, IoSocketError::create(ECONNABORTED)};
-#endif
+    return {0, IoSocketError::create(SOCKET_ERROR_CONNABORTED)};
   }
 
   testing::StrictMock<MockIoHandle> io_handle_;

@@ -10819,7 +10819,7 @@ TEST_P(SslSocketTest, DrainErrorQueuePrefersOtherTlsErrorOverEconnreset) {
 }
 
 // A TLS socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), fails its
-// read with ECONNABORTED after sending the peer a RST, so it reports a reset like ECONNRESET.
+// read with ECONNABORTED, and it reports a reset like ECONNRESET.
 class SslSocketConnectionAbortedTest : public SslSocketTest {
 protected:
   // Queues the system error, after a TLS protocol error when one is given, and returns the IO

@@ -292,6 +292,7 @@ envoy_cc_test(
     name = "raw_buffer_socket_test",
     srcs = ["raw_buffer_socket_test.cc"],
     deps = [
+        "//envoy/common:base_includes",
         "//source/common/buffer:buffer_lib",
         "//source/common/network:io_socket_error_lib",
         "//source/common/network:raw_buffer_socket_lib",

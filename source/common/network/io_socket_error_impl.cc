@@ -58,11 +58,12 @@ Api::IoError::IoErrorCode IoSocketError::errorCodeFromErrno(int sys_errno) {
   case SOCKET_ERROR_CONNRESET:
     return IoErrorCode::ConnectionReset;
   case SOCKET_ERROR_CONNABORTED:
-    // The host aborted the connection. On Linux a socket that SOCK_DESTROY, ss -K or
-    // bpf_sock_destroy() aborted sent the peer a RST, so the connection ends as a reset.
+    // The host aborted the connection. On Linux SOCK_DESTROY, ss -K and bpf_sock_destroy()
+    // abort a socket this way, and an aborted socket in a connected state sends the peer a RST,
+    // so the connection ends as a reset.
     if (Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.report_connection_aborted_as_reset")) {
-      // The connection reads as a reset from here on, so name the local abort.
+      // Log the local abort, since the connection reports a reset from here on.
       ENVOY_LOG_MISC(debug, "connection aborted by the host, reported as a reset: {}",
                      errorDetails(sys_errno));
       return IoErrorCode::ConnectionReset;

@@ -69,8 +69,8 @@ TEST(IoSocketHandleImpl, TestIoSocketError) {
   EXPECT_EQ(errorDetails(123), error10->getErrorDetails());
 }
 
-// A socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), sent the peer a
-// RST and reports ECONNABORTED, so the error is a reset like ECONNRESET.
+// A socket that the kernel aborted, such as by SOCK_DESTROY or bpf_sock_destroy(), reports
+// ECONNABORTED, and the error is a reset like ECONNRESET.
 TEST(IoSocketHandleImpl, ConnectionAbortedIsConnectionReset) {
   Api::IoErrorPtr error = IoSocketError::create(SOCKET_ERROR_CONNABORTED);
   EXPECT_EQ(IoSocketError::IoErrorCode::ConnectionReset, error->getErrorCode());
