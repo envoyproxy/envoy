@@ -13,11 +13,7 @@ namespace Envoy {
 namespace Http {
 
 bool hasBothAddressFamilies(Upstream::HostConstSharedPtr host) {
-  Upstream::HostDescription::SharedConstAddressVector list_ = host->addressListOrNull();
-  if (!list_ || list_->size() < 2 || !(*list_)[0]->ip() || !(*list_)[1]->ip()) {
-    return false;
-  }
-  return (*list_)[0]->ip()->version() != (*list_)[1]->ip()->version();
+  return Http3::findAlternateFamilyAddress(*host) != nullptr;
 }
 
 namespace {

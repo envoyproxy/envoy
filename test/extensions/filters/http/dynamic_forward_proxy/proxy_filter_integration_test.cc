@@ -1346,6 +1346,41 @@ TEST_P(ProxyFilterIntegrationTest, UseCacheFileAndHttp3) {
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.cache_load")->value());
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
 }
+
+TEST_P(ProxyFilterIntegrationTest, UseCacheFileMultiplePrimaryFamilyAddressesAndHttp3) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.http3_happy_eyeballs", "true"}});
+  upstream_cert_name_ = ""; // Force standard TLS
+  dns_hostname_ = "sni.lyft.com";
+  autonomous_upstream_ = true;
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+
+  use_cache_file_ = true;
+  // Prepend multiple unreachable addresses of the opposite address family before the real upstream
+  // address (matching DNS resolvers that return all AAAA records before A records).
+  if (GetParam() == Network::Address::IpVersion::v6) {
+    cache_file_value_contents_ = "99.99.99.98:1|1000000|0\n99.99.99.99:1|1000000|0\n";
+  } else {
+    cache_file_value_contents_ = "[::98]:1|1000000|0\n[::99]:1|1000000|0\n";
+  }
+
+  initializeWithArgs();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  std::string host =
+      fmt::format("sni.lyft.com:{}", fake_upstreams_[0]->localAddress()->ip()->port());
+  const Http::TestRequestHeaderMapImpl request_headers{
+      {":method", "POST"}, {":path", "/test/long/url"}, {":scheme", "http"}, {":authority", host}};
+
+  auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  // Wait for the request to be received over the alternate-family HTTP/3 pool.
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_total", Eq(1));
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(2, test_server_->counter("cluster.cluster_0.upstream_cx_http3_total")->value());
+  EXPECT_EQ(1, test_server_->counter("dns_cache.foo.cache_load")->value());
+  EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
+}
 #endif
 
 TEST_P(ProxyFilterIntegrationTest, MultipleRequestsLowStreamLimit) {

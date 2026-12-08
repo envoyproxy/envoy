@@ -120,7 +120,7 @@ public:
     EXPECT_EQ(test_address_->ip()->port(), Http3ConnPoolImplPeer::getServerId(*pool_).port());
   }
 
-  void createNewStream();
+  void createNewStream(Network::Address::InstanceConstSharedPtr expected_address = nullptr);
 
   Upstream::MockHost& mockHost() { return static_cast<Upstream::MockHost&>(*host_); }
 
@@ -224,7 +224,8 @@ TEST_F(Http3ConnPoolImplTest, FailWithSecretsBecomeEmpty) {
   EXPECT_EQ(callbacks.host_, host_);
 }
 
-void Http3ConnPoolImplTest::createNewStream() {
+void Http3ConnPoolImplTest::createNewStream(
+    Network::Address::InstanceConstSharedPtr expected_address) {
   EXPECT_CALL(mockHost(), address()).WillRepeatedly(Return(test_address_));
   initialize();
 
@@ -238,7 +239,9 @@ void Http3ConnPoolImplTest::createNewStream() {
       .WillOnce(
           [&](const Network::Address::InstanceConstSharedPtr& address,
               OptRef<const Network::TransportSocketOptions>) -> Upstream::UpstreamLocalAddress {
-            if (happy_eyeballs_ && address_list_->size() == 2) {
+            if (expected_address != nullptr) {
+              EXPECT_EQ(address, expected_address);
+            } else if (happy_eyeballs_ && address_list_->size() == 2) {
               EXPECT_EQ(address, (*address_list_)[1]);
             } else {
               EXPECT_EQ(address, test_address_);
@@ -298,6 +301,72 @@ TEST_F(Http3ConnPoolImplTest, CreationAndFailHappyEyeballs) {
   address_list_->pop_back();
   happy_eyeballs_ = true;
   createNewStream();
+}
+
+TEST_F(Http3ConnPoolImplTest, CreationAndNewHappyEyeballsStreamMultiplePrimaryAddresses) {
+  test_address_ = dummy_peer_v6_->localAddress();
+  address_list_ = std::make_shared<Upstream::HostDescription::AddressVector>(
+      Upstream::HostDescription::AddressVector{
+          dummy_peer_v6_->localAddress(),
+          *Network::Utility::resolveUrl("tcp://[::2]:443"),
+          dummy_peer_v4_->localAddress(),
+          *Network::Utility::resolveUrl("tcp://127.0.0.2:443"),
+      });
+  happy_eyeballs_ = true;
+  createNewStream(dummy_peer_v4_->localAddress());
+}
+
+TEST_F(Http3ConnPoolImplTest, CreationAndFailHappyEyeballsMultipleSameFamilyAddresses) {
+  test_address_ = dummy_peer_v6_->localAddress();
+  address_list_ = std::make_shared<Upstream::HostDescription::AddressVector>(
+      Upstream::HostDescription::AddressVector{
+          dummy_peer_v6_->localAddress(),
+          *Network::Utility::resolveUrl("tcp://[::2]:443"),
+      });
+  happy_eyeballs_ = true;
+  createNewStream(dummy_peer_v6_->localAddress());
+}
+
+TEST_F(Http3ConnPoolImplTest, FindAlternateFamilyAddressEdgeCases) {
+  const auto v4_1 = *Network::Utility::resolveUrl("tcp://127.0.0.1:443");
+  const auto v4_2 = *Network::Utility::resolveUrl("tcp://127.0.0.2:443");
+  const auto v6_1 = *Network::Utility::resolveUrl("tcp://[::1]:443");
+  const auto v6_2 = *Network::Utility::resolveUrl("tcp://[::2]:443");
+  const auto pipe = *Network::Utility::resolveUrl("unix:///tmp/test_http3_he.sock");
+
+  // Null address list.
+  ON_CALL(mockHost(), addressListOrNull).WillByDefault(Return(nullptr));
+  EXPECT_EQ(findAlternateFamilyAddress(mockHost()), nullptr);
+
+  // Single address.
+  ON_CALL(mockHost(), addressListOrNull)
+      .WillByDefault(Return(std::make_shared<Upstream::HostDescription::AddressVector>(
+          Upstream::HostDescription::AddressVector{v6_1})));
+  EXPECT_EQ(findAlternateFamilyAddress(mockHost()), nullptr);
+
+  // Non-IP primary address.
+  ON_CALL(mockHost(), addressListOrNull)
+      .WillByDefault(Return(std::make_shared<Upstream::HostDescription::AddressVector>(
+          Upstream::HostDescription::AddressVector{pipe, v4_1})));
+  EXPECT_EQ(findAlternateFamilyAddress(mockHost()), nullptr);
+
+  // Non-IP entry followed by no alternate IP family.
+  ON_CALL(mockHost(), addressListOrNull)
+      .WillByDefault(Return(std::make_shared<Upstream::HostDescription::AddressVector>(
+          Upstream::HostDescription::AddressVector{v6_1, pipe})));
+  EXPECT_EQ(findAlternateFamilyAddress(mockHost()), nullptr);
+
+  // Non-IP entry between primary IPv6 and secondary IPv4 is skipped.
+  ON_CALL(mockHost(), addressListOrNull)
+      .WillByDefault(Return(std::make_shared<Upstream::HostDescription::AddressVector>(
+          Upstream::HostDescription::AddressVector{v6_1, pipe, v4_1})));
+  EXPECT_EQ(findAlternateFamilyAddress(mockHost()), v4_1);
+
+  // Multiple IPv4 addresses followed by multiple IPv6 addresses picks first IPv6.
+  ON_CALL(mockHost(), addressListOrNull)
+      .WillByDefault(Return(std::make_shared<Upstream::HostDescription::AddressVector>(
+          Upstream::HostDescription::AddressVector{v4_1, v4_2, v6_1, v6_2})));
+  EXPECT_EQ(findAlternateFamilyAddress(mockHost()), v6_1);
 }
 
 TEST_F(Http3ConnPoolImplTest, NewAndCancelStreamBeforeConnect) {
