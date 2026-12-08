@@ -35,7 +35,9 @@ ThreadLocalStoreImpl::ThreadLocalStoreImpl(Allocator& alloc)
       null_counter_(alloc.symbolTable()), null_gauge_(alloc.symbolTable()),
       null_histogram_(alloc.symbolTable()), null_text_readout_(alloc.symbolTable()),
       well_known_tags_(alloc.symbolTable().makeSet("well_known_tags")),
-      histogram_deleter_([this]() { flushHistogramsToCleanup(); }) {
+      histogram_deleter_([this](const std::vector<Metric*>& histograms) {
+        clearHistogramsFromCaches(histograms);
+      }) {
   for (const auto& desc : Config::TagNames::get().descriptorVec()) {
     well_known_tags_->rememberBuiltin(desc.name_);
   }
@@ -60,7 +62,6 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_.empty());
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
-  ASSERT(histograms_to_cleanup_.empty());
   ASSERT(histogram_deleter_.empty());
 }
 
@@ -301,7 +302,6 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     }
     histogram_set_.clear();
     sinked_histograms_.clear();
-    histograms_to_cleanup_.clear();
   }
 
   alloc_.shutdownThreading();
@@ -1188,29 +1188,27 @@ bool ThreadLocalStoreImpl::decHistogramRefCount(ParentHistogramImpl& hist,
     const size_t count = histogram_set_.erase(hist.statName());
     ASSERT(shutting_down_ || count == 1);
     sinked_histograms_.erase(&hist);
-    if (!histogram_deleter_.active()) {
-      return true;
-    }
-    histograms_to_cleanup_.push_back(hist.id());
   }
   return !histogram_deleter_.enqueue(&hist);
 }
 
-void ThreadLocalStoreImpl::flushHistogramsToCleanup() {
+void ThreadLocalStoreImpl::clearHistogramsFromCaches(const std::vector<Metric*>& histograms) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // If we are shutting down we no longer perform cache flushes as workers may be shutting down
+  // at the same time.
+  if (shutting_down_ || tls_cache_ == nullptr) {
+    return;
+  }
+  // Clear only the IDs of the histograms about to be deleted, so per-thread cleanup work is
+  // bounded by `DeferredMetricDeleter::MaxDeletesPerChunk` like the deletions themselves.
   auto histogram_ids = std::make_shared<std::vector<uint64_t>>();
-  {
-    Thread::LockGuard lock(hist_mutex_);
-    if (shutting_down_) {
-      return;
-    }
-    histogram_ids->swap(histograms_to_cleanup_);
+  histogram_ids->reserve(histograms.size());
+  for (Metric* histogram : histograms) {
+    // `histogram_deleter_` only holds `ParentHistogramImpl`s; see `decHistogramRefCount()`.
+    histogram_ids->push_back(static_cast<ParentHistogramImpl*>(histogram)->id());
   }
-  if (!histogram_ids->empty() && tls_cache_ != nullptr) {
-    tls_cache_->runOnAllThreads([histogram_ids](OptRef<TlsCache> tls_cache) {
-      tls_cache->eraseHistograms(*histogram_ids);
-    });
-  }
+  tls_cache_->runOnAllThreads(
+      [histogram_ids](OptRef<TlsCache> tls_cache) { tls_cache->eraseHistograms(*histogram_ids); });
 }
 
 SymbolTable& ParentHistogramImpl::symbolTable() { return thread_local_store_.symbolTable(); }

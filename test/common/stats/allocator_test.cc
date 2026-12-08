@@ -772,9 +772,9 @@ TEST_F(AllocatorTest, ForEachSinkedTextReadout) {
   EXPECT_EQ(num_iterations, 0);
 }
 
-// Wrapper Counter subclass mirroring test/integration/server.h's NotifyingCounter,
+// Wrapper `Counter` subclass mirroring `NotifyingCounter` in test/integration/server.h,
 // verifying that deferred deletion destroys the outer wrapper pointer rather than
-// the inner CounterImpl, and recording which thread ran the destructor.
+// the inner `CounterImpl`, and recording which thread ran the destructor.
 class TrackingCounter : public Counter {
 public:
   TrackingCounter(Counter* inner, std::atomic<uint32_t>& destroyed_count,
@@ -920,23 +920,23 @@ TEST_F(AllocatorTest, DeferredDeleteShutdownInterleaving) {
   alloc_.deferredDeleterSyncForTest().enable();
   alloc_.deferredDeleterSyncForTest().waitOn(DeferredMetricDeleter::PostDrainSyncPoint);
 
-  // Pass by reference (rather than capturing CounterSharedPtr by value in a
-  // copyable std::function) so ref_count_ stays strictly 1 and the worker
+  // Pass by reference (rather than capturing `CounterSharedPtr` by value in a
+  // copyable `std::function`) so `ref_count_` stays strictly 1 and the worker
   // deterministically performs the 1->0 release.
   Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
   Thread::ThreadPtr worker = thread_factory.createThread([&]() { worker_counter.reset(); });
 
-  // Wait until the worker has enqueued the stat in DeferredMetricDeleter,
+  // Wait until the worker has enqueued the stat in `DeferredMetricDeleter`,
   // right before posting the drain callback.
   alloc_.deferredDeleterSyncForTest().barrierOn(DeferredMetricDeleter::PostDrainSyncPoint);
 
   // Main thread shuts down and frees the enqueued stat while the worker is
-  // preempted inside enqueue().
+  // preempted inside `enqueue()`.
   alloc_.shutdownThreading();
   alloc_.deferredDeleterSyncForTest().signal(DeferredMetricDeleter::PostDrainSyncPoint);
   worker->join();
 
-  // Pumping the stale callback posted after shutdownThreading() must be a no-op.
+  // Pumping the stale callback posted after `shutdownThreading()` must be a no-op.
   main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
 }
 
@@ -959,7 +959,7 @@ TEST_F(AllocatorTest, DeferredDeleteRunsOnMainThreadAndKeepsRawPtrValid) {
   ASSERT_NE(nullptr, raw_counter);
 
   // Hand the sole reference to a worker thread and wait for the worker to drop it.
-  // Capture by reference so std::function copying does not bump ref_count_.
+  // Capture by reference so `std::function` copying does not bump `ref_count_`.
   absl::Notification worker_dropped;
   Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
   Thread::ThreadPtr worker = thread_factory.createThread([&]() {
@@ -1023,8 +1023,8 @@ TEST_F(AllocatorTest, DeferredDeleteCrossThreadChurn) {
   go.Notify();
   while (finished_threads.load(std::memory_order_acquire) < NumThreads) {
     // Capture raw pointers in a non-yielding main-thread frame and read them
-    // without taking RefcountPtrs; deferred deletion keeps them valid until
-    // main_dispatcher->run() executes below.
+    // without taking `RefcountPtr` references; deferred deletion keeps them
+    // valid until `main_dispatcher->run()` executes below.
     std::vector<const Counter*> raw_counters;
     alloc_.forEachCounter(nullptr, [&](Counter& c) { raw_counters.push_back(&c); });
     for (const Counter* c : raw_counters) {

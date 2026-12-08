@@ -2564,18 +2564,16 @@ TEST_F(StatsThreadLocalStoreTest, HistogramDestructionShutdownRace) {
     scope1->histogramFromString("h1", Histogram::Unit::Unspecified);
   }
 
-  // Execute posted tasks to run clearScopesFromCaches on the main thread.
-  // This will destroy scope1 and in turn destroy the histogram h1 (since there are no other
-  // references). Destroying the histogram will call releaseHistogramCrossThread and post
-  // clearHistogramsFromCaches to the dispatcher.
+  // Run posted tasks so `clearScopesFromCaches()` drops the last reference to h1,
+  // queueing it on the histogram deleter.
   main_thread_dispatcher_.run(Event::Dispatcher::RunType::NonBlock);
 
-  // Now, without executing the newly posted clearHistogramsFromCaches task, we initiate shutdown.
+  // Initiate shutdown, which deletes any histograms that are still queued.
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
 
-  // ThreadLocalStore should destruct cleanly without any histograms_to_cleanup_.empty() assert
-  // failure.
+  // `ThreadLocalStoreImpl` should destruct cleanly without a `histogram_deleter_.empty()`
+  // assert failure.
   tls_.shutdownThread();
 }
 
@@ -3728,14 +3726,14 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
     EXPECT_EQ(TotalHistograms, store_->histograms().size());
   }
 
-  // First posted callback clears scopes from TLS caches, dropping central_cache_
+  // First posted callback clears scopes from TLS caches, dropping `central_cache_`
   // references to all histograms and posting a single coalesced histogram delete drain.
   ASSERT_EQ(1, posted_callbacks.size());
   auto clear_scopes_cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
   clear_scopes_cb();
 
-  // Histograms are removed from histogram_set_ immediately, but their destruction
+  // Histograms are removed from `histogram_set_` immediately, but their destruction
   // is deferred to the main-thread drain callback.
   EXPECT_EQ(0, store_->histograms().size());
   ASSERT_EQ(1, posted_callbacks.size());
@@ -3745,20 +3743,29 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ("temp.h0", recreated.name());
 
-  // Tick 1 clears all 2,250 histogram IDs from TLS caches, deletes MaxDeletesPerChunk (1,000)
-  // ParentHistogramImpls, and schedules the continuation for the next event-loop iteration
-  // (rather than posting a same-iteration callback).
+  // Each deleted chunk clears only its own histogram IDs from the TLS caches.
+  size_t tls_cleanups = 0;
+  ON_CALL(tls_, runOnAllThreads(_)).WillByDefault([&](std::function<void()> cb) {
+    ++tls_cleanups;
+    cb();
+  });
+
+  // Tick 1 clears 1,000 histogram IDs from the TLS caches, deletes those
+  // `MaxDeletesPerChunk` (1,000) histograms, and schedules the continuation for
+  // the next event-loop iteration (rather than posting a same-iteration callback).
   auto* next_hist_cb = new NiceMock<Event::MockSchedulableCallback>(&main_thread_dispatcher_);
   EXPECT_CALL(*next_hist_cb, scheduleCallbackNextIteration()).Times(2);
   auto drain_cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
   drain_cb();
+  EXPECT_EQ(1, tls_cleanups);
   EXPECT_TRUE(posted_callbacks.empty());
   EXPECT_TRUE(next_hist_cb->enabled_);
 
-  // Tick 2 runs the continuation callback, deletes the next 1,000 histograms, and schedules
-  // one more next-iteration continuation for the remaining 250.
+  // Tick 2 runs the continuation callback, clears and deletes the next 1,000
+  // histograms, and schedules one more continuation for the remaining 250.
   next_hist_cb->invokeCallback();
+  EXPECT_EQ(2, tls_cleanups);
   EXPECT_TRUE(posted_callbacks.empty());
   EXPECT_TRUE(next_hist_cb->enabled_);
 
@@ -3767,12 +3774,12 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   store_->shutdownThreading();
   tls_.shutdownThread();
 
-  // Running a stale posted callback after shutdownThreading() must be a safe no-op.
+  // Running a stale posted callback after `shutdownThreading()` must be a safe no-op.
   drain_cb();
 }
 
-// Regression test for shutdownThreading() racing with a worker releasing the final
-// ParentHistogramImpl reference while alloc_.shutdownThreading() is draining stats.
+// Regression test for `shutdownThreading()` racing with a worker releasing the final
+// `ParentHistogramImpl` reference while `alloc_.shutdownThreading()` is deleting stats.
 TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
   class HookedCounter : public Counter {
   public:
@@ -3845,7 +3852,7 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
 
   // Create a counter and histogram in a temporary scope, keep a sole reference
   // to the histogram, and release the scope so the counter is queued for deferred
-  // deletion while the histogram remains registered in histogram_set_.
+  // deletion while the histogram remains registered in `histogram_set_`.
   ParentHistogramSharedPtr sole_histogram;
   {
     ScopeSharedPtr temp_scope = local_store.createScope("race.");
@@ -3854,16 +3861,16 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
     ASSERT_EQ(1, local_store.histograms().size());
     sole_histogram = local_store.histograms()[0];
   }
-  // Run scope cache cleanup so only sole_histogram keeps the histogram alive and
-  // the counter enters hooked_alloc's stats_to_delete_ queue.
+  // Run scope cache cleanup so only `sole_histogram` keeps the histogram alive and
+  // the counter enters the deferred-deletion queue of `hooked_alloc`.
   ASSERT_EQ(1, posted_callbacks.size());
   auto clear_scopes_cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
   clear_scopes_cb();
 
-  // During hooked_alloc.shutdownThreading(), when the queued counter is deleted,
-  // release sole_histogram on a worker thread (simulating a worker still running
-  // during InstanceBase::terminate()).
+  // During `hooked_alloc.shutdownThreading()`, when the queued counter is deleted,
+  // release `sole_histogram` on a worker thread (simulating a worker still running
+  // during `InstanceBase::terminate()`).
   bool worker_released = false;
   on_counter_destroy = [&]() {
     if (sole_histogram != nullptr) {
@@ -3894,19 +3901,19 @@ TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
   });
   mergeHistograms();
 
-  // Grab sole SharedPtrs and release the scope so only the worker holds the stats.
+  // Grab the sole shared pointers and release the scope so only the worker holds the stats.
   CounterSharedPtr c_ptr = TestUtility::findCounter(*store_, "deferred_mt.c");
   GaugeSharedPtr g_ptr = store_->gauges()[0];
   TextReadoutSharedPtr t_ptr = store_->textReadouts()[0];
   ParentHistogramSharedPtr h_ptr = store_->histograms()[0];
   temp_scope.reset();
-  // Drain the scope cleanup across all worker threads so only the local SharedPtrs remain.
+  // Drain the scope cleanup across all worker threads so only the local shared pointers remain.
   mainDispatchBlock();
   tlsBlock();
   mainDispatchBlock();
 
-  // On the main thread, capture raw pointers without holding RefcountPtrs, let a worker
-  // drop the final references while the main thread has not yielded, and verify all raw
+  // On the main thread, capture raw pointers without holding `RefcountPtr` references, let a
+  // worker drop the final references while the main thread has not yielded, and verify all raw
   // pointers remain valid and readable until the main thread yields back to the dispatcher.
   runOnMainBlocking([&]() {
     const Counter* raw_c = nullptr;

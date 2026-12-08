@@ -599,7 +599,7 @@ private:
 
   std::string getTagsForName(const std::string& name, TagVector& tags) const;
   void clearScopesFromCaches();
-  void flushHistogramsToCleanup();
+  void clearHistogramsFromCaches(const std::vector<Metric*>& histograms);
   void releaseScopeCrossThread(ScopeImpl* scope);
   void mergeInternal(PostMergeCb merge_cb);
   bool slowRejects(StatsMatcher::FastResult fast_reject_result, StatName name) const;
@@ -655,13 +655,10 @@ private:
   StatSet<ParentHistogramImpl> histogram_set_ ABSL_GUARDED_BY(hist_mutex_);
   StatSet<ParentHistogramImpl> sinked_histograms_ ABSL_GUARDED_BY(hist_mutex_);
 
-  // Histograms IDs that are queued for cross-scope release. Because there
-  // can be a large number of histograms, all of which are released at once,
-  // (e.g. when a scope is deleted), it is likely more efficient to batch their
-  // cleanup, which would otherwise entail a post() per histogram per thread.
-  // Declared before `deleted_histograms_` so these fields remain alive while
-  // `deleted_histograms_` destructors call `decHistogramRefCount()`.
-  std::vector<uint64_t> histograms_to_cleanup_ ABSL_GUARDED_BY(hist_mutex_);
+  // Deletes released histograms on the main thread, clearing each chunk's IDs
+  // from the TLS caches first. Declared before `deleted_histograms_` so it
+  // remains alive while `deleted_histograms_` destructors call
+  // `decHistogramRefCount()`.
   DeferredMetricDeleter histogram_deleter_;
 
   // Retain storage for deleted stats; these are no longer in maps because the

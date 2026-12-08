@@ -35,10 +35,14 @@ public:
   void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
 
   /**
-   * Disables deferred deletion and synchronously drains any stats already
-   * queued for main-thread deletion. Must be called on the main thread after
-   * worker threads have stopped (or in single-threaded tests) and before
-   * destroying the `Allocator`.
+   * Disables deferred deletion and synchronously deletes any stats already
+   * queued for main-thread deletion. Must be called on the main thread before
+   * destroying the `Allocator`. Worker threads may still be running, since
+   * `InstanceBase::terminate()` shuts down stats threading before stopping
+   * workers: a worker that releases a stat after deferred deletion is disabled
+   * deletes it synchronously on that worker. The dispatcher passed to
+   * `initializeThreading()` must outlive any release that may still be posting
+   * to it, i.e. until worker threads have been joined.
    */
   void shutdownThreading();
 
@@ -190,7 +194,7 @@ private:
   // but that would be fairly complex to change.
   //
   // Must be declared last so these vectors are destroyed before the stat sets,
-  // mutex, and deferred-deletion state accessed by decRefCount().
+  // mutex, and deferred-deletion state accessed by `decRefCount()`.
   std::vector<CounterSharedPtr> deleted_counters_ ABSL_GUARDED_BY(mutex_);
   std::vector<GaugeSharedPtr> deleted_gauges_ ABSL_GUARDED_BY(mutex_);
   std::vector<TextReadoutSharedPtr> deleted_text_readouts_ ABSL_GUARDED_BY(mutex_);

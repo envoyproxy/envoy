@@ -130,8 +130,8 @@ public:
    * We must atomically remove the counter/gauges from the allocator's sets when
    * our ref-count decrement hits zero. The counters and gauges are held in
    * distinct sets so we virtualize this removal helper. Returns the owning
-   * Metric* stored in the allocator's set (which may wrap `this`, e.g. in test
-   * subclasses overriding makeCounterInternal).
+   * `Metric*` stored in the allocator's set (which may wrap `this`, e.g. in test
+   * subclasses overriding `makeCounterInternal()`).
    */
   virtual Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) PURE;
 
