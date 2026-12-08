@@ -1,9 +1,12 @@
 // Note: this should be run with --compilation_mode=opt, and would benefit from a
 // quiescent system with disabled cstate power management.
 
+#include "envoy/config/metrics/v3/stats.pb.h"
+
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/stats/custom_stat_namespaces_impl.h"
+#include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/server/admin/stats_handler.h"
 
@@ -113,6 +116,13 @@ public:
   static constexpr uint32_t NumClusters = 10000;
 
   void init() {
+    // One CLI fixed tag, so the Prometheus output exercises the fixed tag merge. The default tag
+    // extractors stay off, as with the store's default tag producer.
+    envoy::config::metrics::v3::StatsConfig stats_config;
+    stats_config.mutable_use_all_default_tags()->set_value(false);
+    store_->setTagProducer(
+        Stats::TagProducerImpl::createTagProducer(stats_config, {{"zone", "a"}}).value());
+
     // Benchmark will be 10k clusters each with 100 counters, with 100+
     // character names. The first counter in each scope will be given a value so
     // it will be included in 'usedonly'.
@@ -169,7 +179,6 @@ public:
     ENVOY_LOG_MISC(error, "Initializing cluster info; slow to construct and destruct...");
     endpoint_stats_initialized_ = true;
 
-    cm_.store_.fixed_tags_ = Stats::TagVector{{"fixed-tag", "fixed-value"}};
     for (uint32_t i = 0; i < NumClusters; i++) {
       std::string name = absl::StrCat("cluster_", i);
       cm_.clusters_storage_.push_back(std::make_unique<FastMockCluster>(name, cm_));
@@ -440,9 +449,9 @@ static void BM_PrometheusFull(benchmark::State& state, bool per_endpoint_stats) 
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   params.parse("?format=prometheus", response);
-  // per_endpoint_stats: 418M for true, 261M for false
+  // per_endpoint_stats: 418M for true, 261M for false, before the fixed tag adds ~8 bytes per line.
   const uint64_t lower_limit = per_endpoint_stats ? 400 * 1000 * 1000 : 200 * 1000 * 1000;
-  const uint64_t upper_limit = per_endpoint_stats ? 420 * 1000 * 1000 : 300 * 1000 * 1000;
+  const uint64_t upper_limit = per_endpoint_stats ? 450 * 1000 * 1000 : 300 * 1000 * 1000;
 
   uint64_t count;
   for (auto _ : state) { // NOLINT

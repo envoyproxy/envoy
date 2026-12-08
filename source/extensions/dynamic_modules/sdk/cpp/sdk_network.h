@@ -264,7 +264,12 @@ public:
   /** Returns true when an upstream host has been selected. */
   virtual bool hasUpstreamHost() = 0;
 
-  /** Attempts to promote the upstream transport into secure mode. */
+  /**
+   * Attempts to promote the upstream transport into secure mode. Before the first switch, writing
+   * buffered clear-text bytes can run connection callbacks and close the connection. A false
+   * return means that no switch happened and is final when the connection was closed. See
+   * envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
+   */
   virtual bool startUpstreamSecureTransport() = 0;
 
   /** Returns the current connection state. */
@@ -327,6 +332,16 @@ public:
    * It must be acquired during config creation and may be used later from other threads.
    */
   virtual std::shared_ptr<Scheduler> getScheduler() = 0;
+
+  /**
+   * Returns a load shed point of the overload manager by name, to shed load at the module's own
+   * point of the connection processing.
+   * @param name The name of the load shed point.
+   * @return The load shed point, or nullptr if the overload manager has no load shed point with the
+   * name or the listener of the filter bypasses the overload manager. Filters of a filter chain
+   * that FCDS delivers do not see the bypass and get the load shed point.
+   */
+  virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
 
   /** Returns whether Envoy logging is enabled for the supplied level. */
   virtual bool logEnabled(LogLevel level) = 0;

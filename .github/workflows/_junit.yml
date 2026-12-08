@@ -1,0 +1,284 @@
+name: JUnit
+
+permissions:
+  contents: read
+
+# The JUnit XML of the postsubmit runs of a window, collected from EngFlow, which keeps it for
+# under three weeks, and kept in the postsubmit artifact bucket. Called by the CI report, which
+# keeps it current, and collects a window again when it is asked to.
+on:
+  workflow_call:
+    secrets:
+      gcp-key:
+        required: false
+    inputs:
+      since-hours:
+        description: Collect runs created in the last N hours.
+        type: number
+        default: 30
+      until-hours:
+        description: End the window N hours ago rather than now.
+        type: number
+        default: 0
+      slice-hours:
+        description: >-
+          Split the window into jobs of N hours each (0 for one job). A day of runs takes a
+          job about an hour.
+        type: number
+        default: 6
+      max-parallel:
+        description: How many of the window's jobs to run at once.
+        type: number
+        default: 2
+      collect-again-before:
+        description: >-
+          Collect runs created before this time (ISO 8601, UTC) again, even if they are in the
+          bucket.
+        type: string
+        default: ""
+      workflows:
+        description: Comma-separated workflow names to collect from.
+        type: string
+        default: Envoy/Checks,Envoy/Prechecks
+      upload:
+        description: Upload what is collected to the bucket.
+        type: boolean
+        default: false
+
+env:
+  _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+
+
+jobs:
+  slices:
+    # The window as fixed times, in slices, as the jobs for them do not all start at once.
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      slices: ${{ steps.slices.outputs.slices }}
+      months: ${{ steps.slices.outputs.months }}
+    steps:
+    - id: slices
+      run: |
+        python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+        import datetime
+        import json
+        import os
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        since = now - datetime.timedelta(hours=float(os.environ["SINCE_HOURS"]))
+        until = now - datetime.timedelta(hours=float(os.environ["UNTIL_HOURS"]))
+        size = datetime.timedelta(hours=float(os.environ["SLICE_HOURS"])) or until - since
+        slices = []
+        # Oldest first, as the oldest results are the first to be dropped by EngFlow, which
+        # keeps the XML for under three weeks.
+        while since < until and len(slices) < 256:
+            end = min(until, since + size)
+            slices.append({"since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "until": end.strftime("%Y-%m-%dT%H:%M:%SZ")})
+            since = end
+        print(f"slices={json.dumps(slices)}")
+        # The months of the window, which are indexed again once it is uploaded.
+        months = sorted({s[k][:7] for s in slices for k in ("since", "until")})
+        print(f"months={' '.join(months)}")
+        EOF
+      env:
+        SINCE_HOURS: ${{ inputs.since-hours }}
+        UNTIL_HOURS: ${{ inputs.until-hours }}
+        SLICE_HOURS: ${{ inputs.slice-hours }}
+
+  collect:
+    # Not run on each CI run, so collecting never slows CI down. Each job takes a slice of the
+    # window and pulls the `test.xml` of every test the matched runs' Bazel invocations actually
+    # executed, from EngFlow.
+    needs: slices
+    if: needs.slices.outputs.slices != '[]'
+    name: collect (${{ matrix.slice.since }} to ${{ matrix.slice.until }})
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max-parallel }}
+      matrix:
+        slice: ${{ fromJSON(needs.slices.outputs.slices) }}
+    env:
+      # So that the step logs are timestamped as things happen.
+      PYTHONUNBUFFERED: "1"
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      with:
+        sparse-checkout: ci/junit
+    - name: Collect JUnit XML from EngFlow
+      run: >-
+        python3 ci/junit/collect.py
+        --repo "$REPO"
+        --since "$SINCE"
+        --until "$UNTIL"
+        --workflows "$WORKFLOWS"
+        --bucket "$BUCKET"
+        --collect-again-before "$COLLECT_AGAIN_BEFORE"
+        --out junit
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        COLLECT_AGAIN_BEFORE: ${{ inputs.collect-again-before }}
+        GITHUB_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        SINCE: ${{ matrix.slice.since }}
+        UNTIL: ${{ matrix.slice.until }}
+        WORKFLOWS: ${{ inputs.workflows }}
+    - name: Pack it as it is kept
+      run: python3 ci/junit/pack.py --junit-dir junit --out runs
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      with:
+        name: junit-${{ strategy.job-index }}
+        path: runs
+        if-no-files-found: ignore
+        # Compressed already.
+        compression-level: 0
+        retention-days: 7
+
+  upload:
+    # Kept in the postsubmit artifact bucket, as `junit/runs/<day>/<run id>.*`, with an index of
+    # each month's runs as `junit/months/<month>.json` for the CI site to read, as EngFlow keeps
+    # the XML for under three weeks and GitHub keeps artifacts for not much longer. What is
+    # collected is uploaded also if some of the window could not be. Separate from collecting so
+    # that only this job sees the key.
+    needs:
+    - slices
+    - collect
+    if: >-
+      !cancelled()
+      && needs.collect.result != 'skipped'
+      && inputs.upload
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+      with:
+        sparse-checkout: ci/junit
+        path: source
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        pattern: junit-*
+        path: runs
+        merge-multiple: true
+    - uses: *ts-gcp-setup
+      with:
+        key: ${{ secrets.gcp-key }}
+    - name: Upload to GCS
+      env:
+        BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+        MONTHS: ${{ needs.slices.outputs.months }}
+      run: |
+        mkdir -p runs
+        if [[ -z "$BUCKET" ]]; then
+            echo "::error::No artifact bucket configured"
+            exit 1
+        fi
+        URL="gs://${BUCKET}/junit/runs"
+        cd runs
+        shopt -s nullglob
+        # What is under a prefix, which is nothing, rather than a failure, when nothing is.
+        listing () {
+            local out err
+            err="$(mktemp)"
+            if out="$(gcloud storage ls "$1" 2> "$err")"; then
+                rm -f "$err"
+                printf '%s\n' "$out"
+                return
+            fi
+            if grep -q "matched no objects" "$err"; then
+                rm -f "$err"
+                return
+            fi
+            cat "$err" >&2
+            rm -f "$err"
+            return 1
+        }
+        # What is there already, by day. A listing which fails stops here, as what is uploaded
+        # depends on it.
+        DAYS="$(listing "${URL}/")"
+        for day in */; do
+            day="${day%/}"
+            THERE=""
+            if grep -q "/${day}/$" <<< "$DAYS"; then
+                THERE="$(listing "${URL}/${day}/")"
+            fi
+            there () { grep -qx "${URL}/${day}/$1" <<< "$THERE"; }
+            # A run that is complete in the bucket, and was only partly collected again, is left
+            # as it was rather than replaced with less.
+            for partial in "${day}"/*.partial.json; do
+                id="$(basename "$partial" .partial.json)"
+                if there "${id}.json"; then
+                    echo "${day}/${id}: complete in the bucket already, and partial again, so kept as it was"
+                    rm -f "$partial" "${day}/${id}.tar.gz"
+                fi
+            done
+            # A run collected again in which no XML was found, as when it was rerun with nothing
+            # executed, or its invocations are no longer kept, is left as it was: the archive in
+            # the bucket may be the only copy left, so it is never replaced with nothing.
+            for json in "${day}"/*.json; do
+                id="$(basename "$json" .json)"
+                if [[ "$id" == *.partial ]]; then
+                    continue
+                fi
+                if [[ ! -f "${day}/${id}.tar.gz" ]] && there "${id}.tar.gz"; then
+                    echo "${day}/${id}: nothing collected again, so the archive in the bucket is kept"
+                    rm -f "$json"
+                fi
+            done
+            archives=("${day}"/*.tar.gz)
+            # The archives first, as it is the JSON that says that a run is there. Not cached, as
+            # a run collected again replaces them in place, and the index of the month says what
+            # they are now.
+            if [[ ${#archives[@]} -gt 0 ]]; then
+                gcloud storage cp --content-type=application/gzip --cache-control=no-cache \
+                    "${archives[@]}" "${URL}/${day}/"
+            fi
+            jsons=("${day}"/*.json)
+            if [[ ${#jsons[@]} -gt 0 ]]; then
+                gcloud storage cp --content-type=application/json --cache-control=no-cache \
+                    "${jsons[@]}" "${URL}/${day}/"
+            fi
+            # Partial collections of runs which are complete now, as of this one or of one
+            # before, removed once the complete one is there.
+            stale=()
+            for partial in $(grep -o '[^/]*\.partial\.json$' <<< "$THERE"); do
+                id="${partial%.partial.json}"
+                if [[ -f "${day}/${id}.json" ]] || there "${id}.json"; then
+                    stale+=("${URL}/${day}/${partial}")
+                fi
+            done
+            if [[ ${#stale[@]} -gt 0 ]]; then
+                gcloud storage rm "${stale[@]}"
+            fi
+        done
+        # The index of each month of the window, of all of its runs that are kept, those of
+        # earlier collections too.
+        mkdir -p ../kept ../months
+        # Listed before it is gone over, so that a listing which fails stops here, rather than
+        # an index being made of only some of the month.
+        LISTING="$(listing "${URL}/")"
+        for month in ${MONTHS}; do
+            for day in $(grep -o "/${month}-[0-9][0-9]/$" <<< "$LISTING" | tr -d /); do
+                mkdir -p "../kept/${day}"
+                gcloud storage cp "${URL}/${day}/*.json" "../kept/${day}/"
+            done
+        done
+        python3 ../source/ci/junit/index.py --runs ../kept --out ../months
+        if compgen -G "../months/*.json" > /dev/null; then
+            gcloud storage cp --content-type=application/json --cache-control=no-cache \
+                ../months/*.json "gs://${BUCKET}/junit/months/"
+        fi
+        {
+            echo "### JUnit uploaded to \`${URL}\`"
+            echo
+            echo "$(find . -name '*.json' | wc -l) runs, $(find . -name '*.tar.gz' | wc -l) with XML,"
+            echo "$(du -sh . | cut -f1) in all"
+        } >> "${GITHUB_STEP_SUMMARY}"

@@ -4,6 +4,7 @@
 #include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/ssl_socket.h"
 
@@ -16,6 +17,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
+
+#include "absl/synchronization/notification.h"
 
 using testing::Eq;
 using testing::Ge;
@@ -225,6 +228,7 @@ typed_config:
 name: envoy.clusters.dynamic_forward_proxy
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+  skip_draining_on_resolution: {}
   dns_cache_config:
     dns_min_refresh_rate: 1s
     name: foo
@@ -236,9 +240,9 @@ typed_config:
     dns_cache_circuit_breaker:
       max_pending_requests: {}{}{}
 )EOF",
-        Network::Test::ipVersionToDnsFamily(GetParam()), max_hosts, host_ttl_, dns_query_timeout,
-        disable_dns_refresh_on_failure, max_pending_requests, key_value_config_,
-        typed_dns_resolver_config);
+        skip_draining_on_resolution_, Network::Test::ipVersionToDnsFamily(GetParam()), max_hosts,
+        host_ttl_, dns_query_timeout, disable_dns_refresh_on_failure, max_pending_requests,
+        key_value_config_, typed_dns_resolver_config);
 
     TestUtility::loadFromYaml(use_sub_cluster ? cluster_type_config_use_sub_cluster
                                               : cluster_type_config_use_dns_cache,
@@ -260,7 +264,7 @@ typed_config:
   void createUpstreams() override {
     if (upstream_tls_ && !upstream_cert_name_.empty()) {
       addFakeUpstream(Ssl::createFakeUpstreamSslContext(upstream_cert_name_, context_manager_,
-                                                        factory_context_),
+                                                        factory_context_, upstreamStatsScope()),
                       upstreamProtocol(), /*autonomous_upstream=*/false);
     } else {
       HttpIntegrationTest::createUpstreams();
@@ -418,6 +422,7 @@ typed_config:
   bool use_cache_file_{};
   uint32_t host_ttl_{1};
   uint32_t dns_cache_ttl_{1000000};
+  bool skip_draining_on_resolution_{true};
   std::string filename_;
   std::string key_value_config_;
   std::string dns_hostname_{"localhost"};
@@ -855,6 +860,49 @@ TEST_P(ProxyFilterIntegrationTest, ReloadClusterAndAttachToCache) {
   EXPECT_EQ(1, test_server_->counter("dns_cache.foo.host_added")->value());
 }
 
+// Verify that a cluster reload that is ready by the time the main thread finishes the event loop
+// pass in which it handled a DNS result still drains the connection pool that a request opened to
+// the new host.
+TEST_P(ProxyFilterIntegrationTest, ReloadClusterReadyInDnsResultPass) {
+  Network::OverrideAddrInfoDnsResolverFactory factory;
+  Registry::InjectFactory<Network::DnsResolverFactory> inject_factory(factory);
+  Registry::InjectFactory<Network::DnsResolverFactory>::forceAllowDuplicates();
+
+  initializeWithArgs();
+  // Hold the main thread in the event loop pass in which it handles the DNS result. The worker
+  // serves the request meanwhile, through the cluster's host map.
+  // Shared, so that the main thread can still be leaving the wait when the test body returns.
+  auto release_main_thread = std::make_shared<absl::Notification>();
+  Network::TestResolver::setAfterResolveCallback(
+      [release_main_thread]() { release_main_thread->WaitForNotification(); });
+  Cleanup release_on_exit([release_main_thread]() {
+    Network::TestResolver::setAfterResolveCallback(nullptr);
+    if (!release_main_thread->HasBeenNotified()) {
+      release_main_thread->Notify();
+    }
+  });
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  test_server_->waitForCounter("dns_cache.foo.dns_query_attempt", Eq(1));
+  Network::TestResolver::unblockResolve();
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // Write the cluster update before the main thread polls for events again.
+  cluster_.mutable_circuit_breakers()->add_thresholds()->mutable_max_connections()->set_value(100);
+  cds_helper_.setCds({cluster_});
+  release_main_thread->Notify();
+  test_server_->waitForCounter("cluster_manager.cluster_modified", Eq(1));
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  // The reload drains the pool of the old cluster's host, which closes the idle connection.
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
+}
+
 // Verify that we expire hosts.
 TEST_P(ProxyFilterWithSimtimeIntegrationTest, RemoveHostViaTTL) {
   initializeWithArgs();
@@ -1163,15 +1211,11 @@ const BaseIntegrationTest::InstanceConstSharedPtrFn alternateLoopbackFunction() 
   return [](int) { return Network::Utility::parseInternetAddressNoThrow("127.0.0.2", 0); };
 }
 
-// Make sure that with the legacy in-place address update behavior
-// (envoy.reloadable_features.dfp_cluster_replace_host_on_address_change disabled), even with a
-// resolution success we won't drain the connection.
+// Make sure that even with a resolution success we won't drain the connection.
 TEST_P(ProxyFilterIntegrationTest, StreamPersistAcrossShortTtlResSuccess) {
   if (version_ != Network::Address::IpVersion::v4) {
     return;
   }
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.dfp_cluster_replace_host_on_address_change", "false");
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 
@@ -1700,6 +1744,7 @@ TEST_P(ProxyFilterIntegrationTest, HostReplacementAcrossShortTtlResSuccess) {
   if (version_ != Network::Address::IpVersion::v4) {
     return;
   }
+  skip_draining_on_resolution_ = false;
   setDownstreamProtocol(Http::CodecType::HTTP2);
   setUpstreamProtocol(Http::CodecType::HTTP2);
 

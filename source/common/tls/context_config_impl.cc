@@ -18,6 +18,7 @@
 #include "source/common/ssl/certificate_validation_context_config_impl.h"
 #include "source/common/tls/ssl_handshaker.h"
 
+#include "absl/strings/strip.h"
 #include "openssl/crypto.h"
 #include "openssl/ssl.h"
 
@@ -208,6 +209,7 @@ ContextConfigImpl::ContextConfigImpl(
                                                 default_min_protocol_version)),
       max_protocol_version_(tlsVersionFromProto(config.tls_params().tls_maximum_protocol_version(),
                                                 default_max_protocol_version)),
+      max_send_fragment_(PROTOBUF_GET_OPTIONAL_WRAPPED(config, max_send_fragment)),
       factory_context_(factory_context), tls_keylog_path_(config.key_log().path()),
       compliance_policy_(Utility::compliancePolicyFromProto(config.tls_params())) {
   SET_AND_RETURN_IF_NOT_OK(creation_status, creation_status);
@@ -361,6 +363,13 @@ unsigned ContextConfigImpl::tlsVersionFromProto(
   return Utility::tlsVersionFromProto(version, default_version);
 }
 
+std::string ContextConfigImpl::maybeRemoveP384(const std::string& default_curves) {
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.p384_default_ecdh_curves")) {
+    return default_curves;
+  }
+  return std::string(absl::StripSuffix(default_curves, ":P-384"));
+}
+
 const unsigned ClientContextConfigImpl::DEFAULT_MIN_VERSION = TLS1_2_VERSION;
 const unsigned ClientContextConfigImpl::DEFAULT_MAX_VERSION = TLS1_3_VERSION;
 const unsigned ClientContextConfigImpl::DEFAULT_MAX_VERSION_LEGACY = TLS1_2_VERSION;
@@ -379,15 +388,19 @@ const std::string ClientContextConfigImpl::DEFAULT_CIPHER_SUITES_FIPS =
 
 const std::string ClientContextConfigImpl::DEFAULT_CURVES = "X25519MLKEM768:"
                                                             "X25519:"
-                                                            "P-256";
+                                                            "P-256:"
+                                                            "P-384";
 
 const std::string ClientContextConfigImpl::DEFAULT_CURVES_NO_PQC = "X25519:"
-                                                                   "P-256";
+                                                                   "P-256:"
+                                                                   "P-384";
 
 const std::string ClientContextConfigImpl::DEFAULT_CURVES_FIPS = "X25519MLKEM768:"
-                                                                 "P-256";
+                                                                 "P-256:"
+                                                                 "P-384";
 
-const std::string ClientContextConfigImpl::DEFAULT_CURVES_FIPS_NO_PQC = "P-256";
+const std::string ClientContextConfigImpl::DEFAULT_CURVES_FIPS_NO_PQC = "P-256:"
+                                                                        "P-384";
 
 absl::StatusOr<std::unique_ptr<ClientContextConfigImpl>> ClientContextConfigImpl::create(
     const envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& config,
@@ -410,9 +423,10 @@ ClientContextConfigImpl::ClientContextConfigImpl(
               ? DEFAULT_MAX_VERSION
               : DEFAULT_MAX_VERSION_LEGACY,
           FIPS_mode() ? DEFAULT_CIPHER_SUITES_FIPS : DEFAULT_CIPHER_SUITES,
-          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.pqc_default_ecdh_curves")
-              ? (FIPS_mode() ? DEFAULT_CURVES_FIPS : DEFAULT_CURVES)
-              : (FIPS_mode() ? DEFAULT_CURVES_FIPS_NO_PQC : DEFAULT_CURVES_NO_PQC),
+          maybeRemoveP384(
+              Runtime::runtimeFeatureEnabled("envoy.reloadable_features.pqc_default_ecdh_curves")
+                  ? (FIPS_mode() ? DEFAULT_CURVES_FIPS : DEFAULT_CURVES)
+                  : (FIPS_mode() ? DEFAULT_CURVES_FIPS_NO_PQC : DEFAULT_CURVES_NO_PQC)),
           factory_context, creation_status),
       server_name_indication_(config.sni()), auto_host_sni_(config.auto_host_sni()),
       allow_renegotiation_(config.allow_renegotiation()),

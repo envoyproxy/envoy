@@ -472,6 +472,7 @@ Prereq
 QDCOUNT
 QPACK
 QUIC
+QUIC's
 QUICHE
 QoS
 qat
@@ -559,6 +560,7 @@ SUBCOMMAND
 SVG
 SVID
 SXG
+Sym
 Symbolizer
 TBD
 TCLAP
@@ -580,6 +582,7 @@ TTLs
 TX
 TXT
 UA
+UB
 UAF
 UBSAN
 UDP
@@ -653,7 +656,7 @@ alls
 alphanumerics
 amongst
 anno
-Anthropic
+anthropic
 anonymization
 anonymizing
 anys
@@ -1292,6 +1295,7 @@ precompile
 precompiled
 precompute
 precomputed
+precomputing
 preconnect
 preconnected
 preconnecting
@@ -1569,6 +1573,7 @@ superroot
 superset
 supportability
 svc
+symbolizer
 symlink
 symlinked
 symlinks
@@ -1621,6 +1626,7 @@ tos
 traceid
 traceparent
 tracestate
+tracestates
 transcode
 transcoded
 transcoder
@@ -1781,6 +1787,12 @@ cgroupv1
 cgroupv2
 cgroupsv1
 cgroupsv2
+cgroups
+cgroupfs
+kubelet
+kubepods
+systemd
+burstable
 usage_usec
 usec
 nsec
@@ -1800,6 +1812,8 @@ ztunnel
 UID
 UIDs
 configurability
+configurator
+configurators
 WDS
 OIDC
 Bredband
@@ -1815,6 +1829,7 @@ kbps
 dataset
 datasets
 smartptr
+JA
 JA3
 JA4
 AiProtocolManager
@@ -1858,3 +1873,4 @@ vendored
 reparent
 reparents
 reparenting
+EMFILE
