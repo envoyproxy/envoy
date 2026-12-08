@@ -13,6 +13,7 @@
 
 #include "test/extensions/filters/http/rate_limit_quota/client_test_utils.h"
 #include "test/mocks/http/mocks.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -126,13 +127,17 @@ TEST(RateLimitQuotaFilterConfigTest, RateLimitQuotaFilterWithReportingInterval) 
   Http::FilterFactoryCb cb = std::move(cb_or).value();
   cb(filter_callback);
 
-  // Fetch the TLS store (and RLQS client) that the factory just created.
+  // Fetch the TLS store (and RLQS client) that the factory just created. A
+  // different interval is passed here, so the existing client's interval is
+  // kept and a warning is logged.
   envoy::config::core::v3::GrpcService grpc_service;
   grpc_service.mutable_envoy_grpc()->set_cluster_name("rate_limit_quota_server");
-  auto tls_store_or =
-      GlobalTlsStores::getTlsStore(Grpc::GrpcServiceConfigWithHashKey(grpc_service),
-                                   mock_stream_client->context_.server_factory_context_,
-                                   "rate_limit_quota_server", "test", std::chrono::seconds(30));
+  absl::StatusOr<std::shared_ptr<GlobalTlsStores::TlsStore>> tls_store_or;
+  EXPECT_LOG_CONTAINS("warn", "Ignoring reporting_interval (30000ms)",
+                      tls_store_or = GlobalTlsStores::getTlsStore(
+                          Grpc::GrpcServiceConfigWithHashKey(grpc_service),
+                          mock_stream_client->context_.server_factory_context_,
+                          "rate_limit_quota_server", "test", std::chrono::seconds(30)));
   ASSERT_TRUE(tls_store_or.ok()) << tls_store_or.status();
   std::shared_ptr<GlobalTlsStores::TlsStore> tls_store = std::move(tls_store_or.value());
   ASSERT_NE(tls_store->global_client, nullptr);

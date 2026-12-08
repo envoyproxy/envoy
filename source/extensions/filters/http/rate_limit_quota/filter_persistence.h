@@ -69,7 +69,7 @@ public:
   // Get an existing TLS store by index, or create one if not found. The
   // reporting_interval is only applied when a new store (and its RLQS client) is
   // created; if a store already exists for the index, the existing client's
-  // interval is retained.
+  // interval is retained and a warning is logged when the two differ.
   static absl::StatusOr<std::shared_ptr<TlsStore>>
   getTlsStore(const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
               Server::Configuration::ServerFactoryContext& context,

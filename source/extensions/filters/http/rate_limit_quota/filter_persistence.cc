@@ -68,7 +68,17 @@ GlobalTlsStores::getTlsStore(const Grpc::GrpcServiceConfigWithHashKey& config_wi
   if (it != stores().end()) {
     ENVOY_LOG(debug, "Found existing cache & RLQS client for target ({}) and domain ({}).",
               index.first, index.second);
-    return it->second.lock();
+    std::shared_ptr<TlsStore> existing_store = it->second.lock();
+    if (existing_store != nullptr && existing_store->global_client != nullptr &&
+        existing_store->global_client->sendReportsInterval() != reporting_interval) {
+      ENVOY_LOG(warn,
+                "Ignoring reporting_interval ({}ms) for target ({}) and domain ({}): an existing "
+                "RLQS client is already reporting every {}ms. The new interval only takes effect "
+                "once all filters sharing that client are removed.",
+                reporting_interval.count(), index.first, index.second,
+                existing_store->global_client->sendReportsInterval().count());
+    }
+    return existing_store;
   }
   ENVOY_LOG(debug, "Creating a new cache & RLQS client for target ({}) and domain ({}).",
             index.first, index.second);
