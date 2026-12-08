@@ -94,7 +94,6 @@ private:
  */
 class AsyncStreamImpl : public virtual AsyncClient::Stream,
                         public StreamDecoderFilterCallbacks,
-                        public DownstreamWatermarkCallbacks,
                         public Event::DeferredDeletable,
                         public Logger::Loggable<Logger::Id::http>,
                         public LinkedObject<AsyncStreamImpl>,
@@ -143,15 +142,11 @@ public:
       watermark_callbacks_->onSidestreamBelowLowWatermark();
     }
 
-    auto watermark_callbacks = watermark_callbacks_;
-    watermark_callbacks_.reset();
     if (downstream_watermark_callbacks_ != nullptr) {
-      // Clear after removal: the side-stream's UpstreamRequest is still alive (e.g., during
-      // graceful or deferred close when the stream outlives the filter), so FilterManager's
-      // unwind must be forwarded to re-enable reads.
-      watermark_callbacks->removeDownstreamWatermarkCallbacks(*this);
+      watermark_callbacks_->removeDownstreamWatermarkCallbacks(*downstream_watermark_callbacks_);
       downstream_watermark_callbacks_ = nullptr;
     }
+    watermark_callbacks_.reset();
   }
 
   // Http::AsyncClient::Stream
@@ -251,18 +246,16 @@ private:
       if (watermark_callbacks_.has_value()) {
         ASSERT(downstream_watermark_callbacks_ == nullptr);
         downstream_watermark_callbacks_ = &callbacks;
-        watermark_callbacks_->addDownstreamWatermarkCallbacks(*this);
+        watermark_callbacks_->addDownstreamWatermarkCallbacks(callbacks);
       }
     }
   }
   void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) override {
     if (downstream_watermark_callbacks_ != nullptr) {
       ASSERT(downstream_watermark_callbacks_ == &callbacks);
-      // Clear before removal: UpstreamRequest is being torn down, so FilterManager's unwind
-      // must be swallowed to avoid use-after-free issues.
       downstream_watermark_callbacks_ = nullptr;
       if (watermark_callbacks_.has_value()) {
-        watermark_callbacks_->removeDownstreamWatermarkCallbacks(*this);
+        watermark_callbacks_->removeDownstreamWatermarkCallbacks(callbacks);
       }
     }
   }
@@ -316,18 +309,6 @@ private:
     const char* spaces = spacesForLevel(indent_level);
     os << spaces << "AsyncClient " << this << DUMP_MEMBER(stream_id_) << "\n";
     DUMP_DETAILS(&stream_info_);
-  }
-
-  // Forward downstream watermark events from FilterManager (L7) to Router::UpstreamRequest.
-  void onAboveWriteBufferHighWatermark() override {
-    if (downstream_watermark_callbacks_ != nullptr) {
-      downstream_watermark_callbacks_->onAboveWriteBufferHighWatermark();
-    }
-  }
-  void onBelowWriteBufferLowWatermark() override {
-    if (downstream_watermark_callbacks_ != nullptr) {
-      downstream_watermark_callbacks_->onBelowWriteBufferLowWatermark();
-    }
   }
 
   // AsyncStream only gets 1 set of downstream watermark callbacks.

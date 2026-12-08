@@ -2255,9 +2255,6 @@ void ActiveStreamDecoderFilter::removeSidestreamWatermarkCallbacks(
                    parent_.sidestream_watermark_callbacks_.end(),
                    &watermark_callbacks) != parent_.sidestream_watermark_callbacks_.end());
   parent_.sidestream_watermark_callbacks_.remove(&watermark_callbacks);
-  for (uint32_t i = 0; i < parent_.downstream_high_watermark_count_; ++i) {
-    watermark_callbacks.onBelowWriteBufferLowWatermark();
-  }
 }
 
 void ActiveStreamDecoderFilter::addUpstreamWatermarkCallbacks(

@@ -7762,8 +7762,8 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackModeOverride) {
   // Override both request_body_mode and response_body_mode to FULL_DUPLEX_STREAMED: once request
   // header processing applies the override (and end_stream was true on decodeHeaders), downstream
   // backpressure should be enabled and register the sidestream watermark callbacks.
-  EXPECT_CALL(decoder_callbacks_,
-              addSidestreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   processRequestHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
     auto* mode = resp.mutable_mode_override();
     mode->set_request_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
@@ -7777,8 +7777,8 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackModeOverride) {
   // should be disabled and unregister the sidestream watermark callbacks.
   response_headers_.addCopy(LowerCaseString(":status"), "200");
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, true));
-  EXPECT_CALL(decoder_callbacks_,
-              removeSidestreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   processResponseHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
     resp.mutable_mode_override()->set_response_body_mode(ProcessingMode::STREAMED);
   });
@@ -7886,13 +7886,13 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
 
   // When decodeTrailers is called, the request is complete so downstream backpressure is enabled
   // and registers the sidestream watermark callbacks.
-  EXPECT_CALL(decoder_callbacks_,
-              addSidestreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
   EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
 
-  EXPECT_CALL(decoder_callbacks_,
-              removeSidestreamWatermarkCallbacks(testing::Ref(downstream_watermark_callbacks)));
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
       downstream_watermark_callbacks);
   filter_->onDestroy();

@@ -918,7 +918,6 @@ public:
    * This routine is called by StreamFilterSidestreamWatermarkCallbacks to stop subscribing a
    * side-stream to watermark events on the downstream stream and downstream connection.
    *
-   * Removal synchronously unwinds any outstanding downstream high-watermark callbacks.
    * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
    */
   virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;

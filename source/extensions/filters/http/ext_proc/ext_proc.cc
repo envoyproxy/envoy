@@ -887,6 +887,9 @@ void Filter::halfCloseAndWaitForRemoteClose() {
 
   if (stream_) {
     ENVOY_STREAM_LOG(debug, "Calling half-close on stream", *decoder_callbacks_);
+    // Unwind any active downstream pushback before detaching so the side-stream can read the
+    // remote close while outliving the filter.
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
     if (stream_->halfCloseAndDeleteOnRemoteClose()) {
       stats_.streams_closed_.inc();
     }
@@ -931,8 +934,10 @@ void Filter::onDestroy() {
     // arrives at ext_proc server. In order to prevent the data loss in this case, side stream
     // closure is deferred upon filter destruction with a timer.
 
-    // First, release the referenced filter resource.
+    // First, release the referenced filter resource. Unwind any active downstream pushback before
+    // detaching so the side-stream can continue draining while outliving the filter.
     if (stream_ != nullptr) {
+      watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
       stream_->notifyFilterDestroy();
     }
 

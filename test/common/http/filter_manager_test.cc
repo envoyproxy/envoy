@@ -315,8 +315,9 @@ TEST_F(FilterManagerTest, SidestreamWatermarkReplayOnRegistration) {
   EXPECT_CALL(late_sidestream_callbacks, onAboveWriteBufferHighWatermark());
   decoder_filter->callbacks_->addSidestreamWatermarkCallbacks(late_sidestream_callbacks);
 
-  // Removing a sidestream callback while downstream high watermark is active should unwind it.
-  EXPECT_CALL(late_sidestream_callbacks, onBelowWriteBufferLowWatermark());
+  // Removing a sidestream callback while downstream high watermark is active should not unwind it;
+  // unwinding is owned by StreamFilterSidestreamWatermarkCallbacks.
+  EXPECT_CALL(late_sidestream_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
   decoder_filter->callbacks_->removeSidestreamWatermarkCallbacks(late_sidestream_callbacks);
 
   // Clear downstream watermark.
