@@ -772,7 +772,8 @@ public:
         fake_upstreams_[0]->localAddress()->ip()->port());
     socket_swap.write_matcher_->setWriteOverride(
         Network::IoSocketError::create(SOCKET_ERROR_CONNABORTED));
-    ASSERT_TRUE(tcp_client->write("hello"));
+    // The reset can reach the client before the write returns, so the write is not verified.
+    ASSERT_TRUE(tcp_client->write("hello", false, false));
 
     if (expect_rst) {
       tcp_client->waitForDisconnect();
