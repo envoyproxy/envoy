@@ -27,10 +27,10 @@ The following examples uses :ref:`tls_inspector <config_listener_filters_tls_ins
 whether the transport appears to be TLS, in which case the matcher in the listener selects the filter chain ``tls``.
 Otherwise, the filter chain ``plaintext`` is used.
 
-.. literalinclude:: _include/listener_tls.yaml
-    :language: yaml
-    :lines: 37-56
-    :caption: :download:`listener_tls.yaml <_include/listener_tls.yaml>`
+.. yamlinclude:: _include/listener_tls.yaml
+    :path:
+       static_resources.listeners[name=outbound]
+       filter_chain_matcher
 
 Match Against the Destination IP
 ********************************
@@ -39,10 +39,10 @@ The following example assumes :ref:`PROXY protocol <config_listener_filters_prox
 traffic. If the recovered destination IP is in CIDR ``10.0.0.0/24``, then the filter chain ``vip`` is used. Otherwise,
 the filter chain ``default`` is used.
 
-.. literalinclude:: _include/listener_vip.yaml
-    :language: yaml
-    :lines: 29-48
-    :caption: :download:`listener_vip.yaml <_include/listener_vip.yaml>`
+.. yamlinclude:: _include/listener_vip.yaml
+    :path:
+       static_resources.listeners[name=outbound]
+       filter_chain_matcher
 
 Match Against the Destination Port and the Source IP
 ****************************************************
@@ -57,7 +57,7 @@ and ``tls`` as follows:
   accepts the connection.
 * Otherwise, the connection is rejected, because there is no default filter chain.
 
-.. literalinclude:: _include/listener_complicated.yaml
-    :language: yaml
-    :lines: 58-102
-    :caption: :download:`listener_complicated.yaml <_include/listener_complicated.yaml>`
+.. yamlinclude:: _include/listener_complicated.yaml
+    :path:
+       static_resources.listeners[name=outbound]
+       filter_chain_matcher

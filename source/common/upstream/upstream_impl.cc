@@ -1906,9 +1906,24 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
   if (cluster.has_transport_socket_matcher()) {
     matcher = makeOptRefFromPtr(&cluster.transport_socket_matcher());
   }
+  // The cluster being replaced, if any, is still active while its successor is built on the main
+  // thread, so its unchanged transport socket factories can be reused.
+  const TransportSocketMatcherImpl* previous_matcher = nullptr;
+  uint64_t socket_reuse_key = 0;
+  if (!cluster.transport_socket_matches().empty() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")) {
+    socket_reuse_key = TransportSocketMatcherImpl::reuseKey(cluster);
+    OptRef<const Cluster> previous_cluster =
+        server_context.clusterManager().getActiveCluster(cluster.name());
+    if (previous_cluster.has_value()) {
+      previous_matcher = dynamic_cast<const TransportSocketMatcherImpl*>(
+          &previous_cluster->info()->transportSocketMatcher());
+    }
+  }
   auto socket_matcher_or_error = TransportSocketMatcherImpl::create(
       cluster.transport_socket_matches(), matcher, *transport_factory_context_,
-      socket_factory_or_error.value(), *stats_scope);
+      socket_factory_or_error.value(), *stats_scope, previous_matcher, socket_reuse_key);
   SET_AND_RETURN_IF_NOT_OK(socket_matcher_or_error.status(), creation_status);
   auto socket_matcher = std::move(*socket_matcher_or_error);
   const bool matcher_supports_alpn = socket_matcher->allMatchesSupportAlpn();

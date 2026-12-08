@@ -219,6 +219,7 @@ EXTENSIONS = {
     "envoy.filters.http.lua":                           "//source/extensions/filters/http/lua:config",
     "envoy.filters.http.oauth2":                        "//source/extensions/filters/http/oauth2:config",
     "envoy.filters.http.on_demand":                     "//source/extensions/filters/http/on_demand:config",
+    "envoy.filters.http.orca_reporter":                 "//source/extensions/filters/http/orca_reporter:config",
     "envoy.filters.http.original_src":                  "//source/extensions/filters/http/original_src:config",
     "envoy.filters.http.priority_load_shed":            "//source/extensions/filters/http/priority_load_shed:config",
     "envoy.filters.http.proto_message_extraction":      "//source/extensions/filters/http/proto_message_extraction:config",
@@ -593,6 +594,7 @@ EXTENSIONS = {
     #
 
     "envoy.extensions.network.socket_interface.sockmap": "//source/extensions/network/socket_interface/sockmap:config",
+    "envoy.extensions.network.socket_interface.dynamic_modules": "//source/extensions/network/socket_interface/dynamic_modules:config",
 
     #
     # Address Resolvers

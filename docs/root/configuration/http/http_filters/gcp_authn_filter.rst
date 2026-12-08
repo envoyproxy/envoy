@@ -30,21 +30,13 @@ Configuration example
 
 Resource configuration example:
 
-.. literalinclude:: _include/gcp-authn-filter-configuration.yaml
-   :language: yaml
-   :lines: 35-71
-   :linenos:
-   :lineno-start: 35
-   :caption: :download:`gcp-authn-filter-configuration.yaml <_include/gcp-authn-filter-configuration.yaml>`
+.. yamlinclude:: _include/gcp-authn-filter-configuration.yaml
+   :path: static_resources.clusters
 
 HTTP filter configuration example:
 
-.. literalinclude:: _include/gcp-authn-filter-configuration.yaml
-   :language: yaml
-   :lines: 8-34
-   :linenos:
-   :lineno-start: 8
-   :caption: :download:`gcp-authn-filter-configuration.yaml <_include/gcp-authn-filter-configuration.yaml>`
+.. yamlinclude:: _include/gcp-authn-filter-configuration.yaml
+   :path: static_resources.listeners[0].filter_chains[0]
 
 Statistics
 ----------

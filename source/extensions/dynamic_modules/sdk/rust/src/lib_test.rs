@@ -49,6 +49,45 @@ fn test_log_level_callbacks() {
   assert!(is_log_enabled(Level::Trace));
 }
 
+#[test]
+fn test_socket_interface_ready_handle_mock() {
+  // The readiness handle is a trait so module authors can unit test their off-thread logic with
+  // a mock.
+  use crate::socket_interface::EnvoySocketIoReadyHandle;
+  let mut mock_handle = socket_interface::MockEnvoySocketIoReadyHandle::new();
+  mock_handle.expect_ready().times(1).return_const(());
+  mock_handle.ready(socket_interface::SocketIoEvents::READ);
+}
+
+// Mock readiness-handle callbacks so the socket interface unit tests can exercise the SDK
+// wrappers without the Envoy host symbols. The calls are recorded per handle value so parallel
+// tests with distinct handles do not interfere.
+pub static MOCK_SOCKET_IO_READY_CALLS: std::sync::Mutex<Vec<(usize, u32)>> =
+  std::sync::Mutex::new(Vec::new());
+pub static MOCK_SOCKET_IO_READY_DELETES: std::sync::Mutex<Vec<usize>> =
+  std::sync::Mutex::new(Vec::new());
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready(
+  handle: abi::envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+  events: u32,
+) {
+  MOCK_SOCKET_IO_READY_CALLS
+    .lock()
+    .unwrap()
+    .push((handle as usize, events));
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready_delete(
+  handle: abi::envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+) {
+  MOCK_SOCKET_IO_READY_DELETES
+    .lock()
+    .unwrap()
+    .push(handle as usize);
+}
+
 // Mock runtime backing the runtime callbacks so the unit tests can exercise the SDK wrappers
 // without the Envoy host symbols. Keys absent from the map fall back to the caller's default,
 // mirroring the host behavior for an unknown key or an unreachable runtime.
@@ -6809,6 +6848,36 @@ fn test_lb_get_healthy_host_address() {
   assert_eq!(
     mock_lb.get_healthy_host_address(0, 1).unwrap(),
     b"10.0.0.1:8080"
+  );
+}
+
+#[test]
+fn test_lb_get_healthy_host_stat() {
+  let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
+  mock_lb
+    .expect_get_healthy_host_stat()
+    .withf(|priority, index, stat| {
+      *priority == 0 && *index == 1 && *stat == abi::envoy_dynamic_module_type_host_stat::RqActive
+    })
+    .returning(|_, _, _| 42);
+  assert_eq!(
+    mock_lb.get_healthy_host_stat(0, 1, abi::envoy_dynamic_module_type_host_stat::RqActive),
+    42
+  );
+}
+
+#[test]
+fn test_lb_get_host_stat() {
+  let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
+  mock_lb
+    .expect_get_host_stat()
+    .withf(|priority, index, stat| {
+      *priority == 0 && *index == 1 && *stat == abi::envoy_dynamic_module_type_host_stat::RqActive
+    })
+    .returning(|_, _, _| 42);
+  assert_eq!(
+    mock_lb.get_host_stat(0, 1, abi::envoy_dynamic_module_type_host_stat::RqActive),
+    42
   );
 }
 
@@ -17981,4 +18050,105 @@ fn test_lb_config_timer_and_schedule_forward_to_the_abi() {
   assert!(config.signal_init_complete());
   LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(recorded.get()));
   assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
+}
+
+// The mock reads only the upstream source, key "connection.state", and fields "ip" (the string
+// behind the logger pointer) and "port" (8443).
+fn mock_filter_state_field(
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+) -> Option<String> {
+  if source != abi::envoy_dynamic_module_type_filter_state_source::Upstream
+    || module_buffer_to_string(key) != "connection.state"
+  {
+    return None;
+  }
+  Some(module_buffer_to_string(field))
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+  logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  assert!(!logger.is_null());
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+  }
+  if mock_filter_state_field(source, key, field).as_deref() != Some("ip") {
+    return false;
+  }
+  let value = unsafe { &*(logger as *const String) };
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: value.as_ptr() as *const _,
+      length: value.len(),
+    };
+  }
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+  logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut i64,
+) -> bool {
+  assert!(!logger.is_null());
+  if mock_filter_state_field(source, key, field).as_deref() != Some("port") {
+    return false;
+  }
+  unsafe {
+    *result = 8443;
+  }
+  true
+}
+
+#[test]
+fn test_access_logger_filter_state_fields() {
+  use abi::envoy_dynamic_module_type_filter_state_source::{Stream, Upstream};
+  let key = "connection.state";
+  for ip in ["192.0.2.7", "2001:db8::7", ""] {
+    let mut value = ip.to_owned();
+    let ctx = access_log::LogContext::new(
+      &mut value as *mut String as *mut std::ffi::c_void,
+      access_log::AccessLogType::DownstreamEnd,
+    );
+    let result = ctx
+      .get_filter_state_field_string(Upstream, key, "ip")
+      .unwrap();
+    assert_eq!(ip.as_bytes(), result.as_slice());
+    assert_eq!(value.as_ptr(), result.as_slice().as_ptr());
+    assert_eq!(
+      Some(8443),
+      ctx.get_filter_state_field_int(Upstream, key, "port")
+    );
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "port")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_int(Upstream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "missing")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, "missing", "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Stream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_int(Stream, key, "port")
+      .is_none());
+  }
 }

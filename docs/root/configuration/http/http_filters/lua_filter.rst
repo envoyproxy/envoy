@@ -52,12 +52,12 @@ Configuration
 A simple example of configuring the Lua HTTP filter that contains only :ref:`default source code
 <envoy_v3_api_field_extensions.filters.http.lua.v3.Lua.default_source_code>` is as follows:
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 41-53
-    :lineno-start: 41
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=lua-custom-name]
 
 By default, the Lua script defined in ``default_source_code`` will be treated as a ``default`` script. Envoy will
 execute it for every HTTP request. This ``default`` script is optional.
@@ -79,43 +79,49 @@ LuaPerRoute provides two ways of overriding the ``default`` Lua script:
 
 As a concrete example, given the following Lua filter configuration:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 58-76
-    :lineno-start: 58
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.lua]
 
 The HTTP Lua filter can be disabled on some virtual host, route, or weighted cluster by the
 :ref:`LuaPerRoute <envoy_v3_api_msg_extensions.filters.http.lua.v3.LuaPerRoute>` configuration as
 follows:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 31-34
-    :lineno-start: 31
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[1]
+       typed_per_filter_config
 
 We can also refer to a Lua script in the filter configuration by specifying a name in LuaPerRoute.
 The ``default`` Lua script will be overridden by the referenced script:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 40-43
-    :lineno-start: 40
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[2]
+       typed_per_filter_config
 
 Or we can define a new Lua script in the LuaPerRoute configuration directly to override the ``default``
 Lua script as follows:
 
-.. literalinclude:: _include/lua-filter-override.yaml
-    :language: yaml
-    :lines: 49-56
-    :lineno-start: 49
-    :linenos:
-    :caption: :download:`lua-filter-override.yaml <_include/lua-filter-override.yaml>`
+.. yamlinclude:: _include/lua-filter-override.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[3]
+       typed_per_filter_config
 
 .. _config_http_filters_lua_package_paths:
 
@@ -627,12 +633,14 @@ namespace is returned and neither the filter config name nor the filter canonica
 
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.Route>`.
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 33-39
-    :lineno-start: 33
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       metadata
 
 Returns a :ref:`metadata object <config_http_filters_lua_metadata_wrapper>`.
 
@@ -1959,12 +1967,13 @@ under the :ref:`filter config name
 
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.VirtualHost>`.
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 20-26
-    :lineno-start: 20
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       metadata
 
 Returns a :ref:`metadata object <config_http_filters_lua_metadata_wrapper>`.
 
@@ -1995,12 +2004,14 @@ namespace is returned rather than the metadata under the filter config name.
 
 Below is an example of a ``metadata`` in a :ref:`route entry <envoy_v3_api_msg_config.route.v3.Route>`.
 
-.. literalinclude:: _include/lua-filter.yaml
-    :language: yaml
-    :lines: 33-39
-    :lineno-start: 33
-    :linenos:
-    :caption: :download:`lua-filter.yaml <_include/lua-filter.yaml>`
+.. yamlinclude:: _include/lua-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       metadata
 
 Returns a :ref:`metadata object <config_http_filters_lua_metadata_wrapper>`.
 
