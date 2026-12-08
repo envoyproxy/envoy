@@ -195,10 +195,9 @@ the handshake, since both ends hand the tunnel's socket on without it. To protec
 a TLS transport socket on the reverse connection cluster and on the filter chain of the initiator's
 ``rc://`` listener, the client and the server of a second TLS session over the tunnel. For mutual
 TLS on that session, give the cluster a client certificate, give both ends a ``validation_context``
-with a ``trusted_ca``, and set ``require_client_certificate`` on the ``rc://`` filter chain, since
-without a ``trusted_ca`` there Envoy requests no client certificate. That session's ALPN selects the
-initiator's codec, so leave ``h2`` out of the cluster's ``alpn_protocols`` for an HTTP/1.1 cluster,
-whose pool offers ``http/1.1`` when none is set.
+with a ``trusted_ca``, and set ``require_client_certificate`` on the ``rc://`` filter chain. That
+session's ALPN selects the initiator's codec, so leave ``h2`` out of the cluster's
+``alpn_protocols`` for an HTTP/1.1 cluster, whose pool offers ``http/1.1`` when none is set.
 
 .. _config_reverse_tunnel_responder:
 
@@ -430,8 +429,8 @@ A request takes a parked tunnel to its node only when the cluster's connection p
 has no connection that can carry it. The tunnel then stays in the pool and serves later requests to
 that node, and it never returns to the parked tunnels. With tenant isolation the node is scoped by
 tenant, so a pooled tunnel serves only requests of its own tenant, as the cluster's
-``tenant_id_format`` renders it from the request, so set the header that format reads from a trusted
-source, not from the client.
+``tenant_id_format`` renders it from the request. Derive the value that format reads from a trusted
+source, and overwrite or strip any copy a client sends.
 
 .. _config_reverse_connection_http1:
 
@@ -479,12 +478,10 @@ That includes requests whose tunnel the pool already took but whose connection h
 connected, so one miss can fail a whole burst. The cluster counts these in
 ``upstream_cx_connect_fail`` and ``upstream_rq_pending_failure_eject``, and the upstream socket
 interface counts ``<stat_prefix>.fallback_no_reverse_socket``. For bursty traffic, add
-``connect-failure`` to the route's ``retry_on``, and size its ``num_retries``, which defaults to 1,
-and its ``retry_back_off`` together to outlast a busy tunnel, since each retry waits a random time
-up to an interval that starts at the ``base_interval``, 25 ms by default, and doubles with each
-retry, and raise the cluster's ``max_retries`` circuit breaker, which allows 3 retries in flight by
-default, to the size of the burst. A retry succeeds only if a tunnel frees or arrives on the worker
-before its retries run out.
+``connect-failure`` to the route's ``retry_on``, size its ``num_retries``, which defaults to 1, and
+its ``retry_back_off`` together to outlast a busy tunnel, and raise the cluster's ``max_retries``
+circuit breaker, which allows 3 retries in flight by default, to the size of the burst. A retry
+succeeds only if a tunnel frees or arrives on the worker before its retries run out.
 
 **Closing a tunnel.** A response with ``Connection: close`` closes its tunnel, as does a draining
 initiator, which adds that header to its responses. By default the initiator dials a replacement at
@@ -497,10 +494,10 @@ as :ref:`Listener draining <config_reverse_tunnel_listener_drain>` describes, so
 get no replacement.
 
 **Keepalive.** A parked tunnel keeps receiving ``RPING`` whatever the cluster's protocol. Once a
-request takes the tunnel, nothing checks it end to end, since HTTP/1.1 has no ping, and a pooled
-tunnel that dies without a close shows only when a request on it fails. Set a short
-:ref:`idle_timeout <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.idle_timeout>` in the
-``common_http_protocol_options`` shown above, so an idle pooled tunnel closes and the initiator
+request takes the tunnel, nothing at the HTTP layer checks it end to end, since HTTP/1.1 has no
+ping, and a pooled tunnel that dies without a close shows only when a request on it fails. Set a
+short :ref:`idle_timeout <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.idle_timeout>` in
+the ``common_http_protocol_options`` shown above, so an idle pooled tunnel closes and the initiator
 replaces it with one that ``RPING`` checks. It defaults to one hour. The replacement comes only at
 the initiator's next maintenance check, and a pooled tunnel never returns to the parked tunnels, so
 a node whose tunnels all closed this way has none until then, up to ``maintain_interval`` plus 15
@@ -509,8 +506,7 @@ percent jitter, and its requests fail with ``503``. Pair a short ``idle_timeout`
 worker, or accept that gap. Keep this ``idle_timeout`` below the ``idle_timeout`` of the initiator's
 HTTP connection manager, which also defaults to one hour, so the responder closes an idle tunnel
 before the initiator does. That timeout also closes a parked tunnel, since ``RPING`` does not reset
-it, so an initiator whose tunnels can stay parked that long can set it to ``0s`` on the ``rc://``
-listener and leave idle closes to the responder's pool.
+it, and the initiator redials it at its next maintenance check.
 
 A request on a dead pooled tunnel that sees no reset waits for the route timeout, so set a
 ``per_try_timeout`` on the route's retry policy. To retry a request that a dead pooled tunnel resets,
@@ -790,5 +786,5 @@ Reverse tunnels should be used with appropriate security measures:
 * **Authentication**: Implement proper authentication mechanisms for handshake validation as part of the reverse tunnel handshake protocol.
 * **Authorization**: Validate that downstream nodes are authorized to connect to upstream clusters.
 * **TLS**: TLS can be configured for each upstream cluster that reverse tunnels are established to.
-  That session covers only the handshake, so data requests need their own, as
-  :ref:`TLS configuration <config_reverse_tunnel_tls>` describes.
+  The TLS session that sets up the tunnel covers only the handshake, so data requests need their
+  own, as :ref:`TLS configuration <config_reverse_tunnel_tls>` describes.
