@@ -1202,7 +1202,6 @@ void FcdsSharedFilterChainManager::unsubscribe(const std::string& filter_chain_n
     state.handles_.erase(&handle);
     if (state.handles_.empty()) {
       const bool had_active_filter_chain = state.api_->filterChain() != nullptr;
-      committed_filter_chain_names_.erase(filter_chain_name);
       subscriptions_.erase(iter);
       if (had_active_filter_chain) {
         scheduleTlsUpdate();
