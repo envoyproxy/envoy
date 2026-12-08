@@ -737,9 +737,9 @@ TEST_P(TcpProxyIntegrationTest, DownstreamRstPropagation) {
 class TcpProxyConnectionAbortedIntegrationTest : public TcpProxyIntegrationTest {
 public:
   // Proxies one write that fails on the upstream socket with ECONNABORTED, as a write to a socket
-  // the host aborted does, and returns the upstream detected close type and the response flags.
-  // A reset closes both connections at once, and a normal close half closes each of them.
-  void proxyAbortedUpstreamWrite(bool expect_reset, std::string& log_result) {
+  // the host aborted does, and sets log_result to the upstream detected close type and the
+  // response flags. A RST closes both connections at once, and a FIN half closes each of them.
+  void proxyAbortedUpstreamWrite(bool expect_rst, std::string& log_result) {
     SocketInterfaceSwap socket_swap(Network::Socket::Type::Stream);
     const std::string access_log_path = TestEnvironment::temporaryPath(
         fmt::format("access_log{}{}.txt", version_ == Network::Address::IpVersion::v4 ? "v4" : "v6",
@@ -774,7 +774,7 @@ public:
         Network::IoSocketError::create(SOCKET_ERROR_CONNABORTED));
     ASSERT_TRUE(tcp_client->write("hello"));
 
-    if (expect_reset) {
+    if (expect_rst) {
       tcp_client->waitForDisconnect();
       ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
     } else {
@@ -795,16 +795,18 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, TcpProxyConnectionAbortedIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
-// Only a platform that sends a RST on an abortive close resets the other connection.
-#if ENVOY_PLATFORM_ENABLE_SEND_RST
-// The aborted upstream ends as a reset, so the proxy resets the downstream connection and sets
-// the UR response flag.
+// The aborted upstream ends as a reset, so the proxy sets the UR response flag and closes the
+// downstream connection with an abortive close, which sends a RST only where the platform supports
+// one.
 TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsReset) {
   std::string log_result;
-  proxyAbortedUpstreamWrite(true, log_result);
+  ASSERT_NO_FATAL_FAILURE(
+      proxyAbortedUpstreamWrite(ENVOY_PLATFORM_ENABLE_SEND_RST == 1, log_result));
   EXPECT_EQ("RemoteReset UR", log_result);
 }
 
+// Only a platform that sends a RST on an abortive close propagates a downstream reset upstream.
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
 // The aborted downstream ends as a reset, so the proxy resets the upstream connection.
 TEST_P(TcpProxyConnectionAbortedIntegrationTest, DownstreamAbortResetsUpstream) {
   SocketInterfaceSwap socket_swap(Network::Socket::Type::Stream);
@@ -831,7 +833,7 @@ TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsNotResetWhenGuar
   config_helper_.addRuntimeOverride("envoy.reloadable_features.report_connection_aborted_as_reset",
                                     "false");
   std::string log_result;
-  proxyAbortedUpstreamWrite(false, log_result);
+  ASSERT_NO_FATAL_FAILURE(proxyAbortedUpstreamWrite(false, log_result));
   EXPECT_EQ("Normal -", log_result);
 }
 
