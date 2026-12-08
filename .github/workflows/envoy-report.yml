@@ -440,8 +440,9 @@ jobs:
             echo "\`${URL}/month/${MONTH}.json\` is as it was" >> "${GITHUB_STEP_SUMMARY}"
         fi
         if [[ -d badge ]]; then
-            gcloud storage cp --recursive --content-type=application/json --cache-control="$CACHE" \
-                badge "${URL}/"
+            # Not cached, as GitHub's proxy of the images in the README keeps them as long as it is
+            # told to. Each as what it is, which is said by its extension, as they are JSON and SVG.
+            gcloud storage cp --recursive --cache-control=no-cache badge "${URL}/"
         fi
 
   junit:

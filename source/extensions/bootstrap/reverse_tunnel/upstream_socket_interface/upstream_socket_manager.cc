@@ -135,14 +135,16 @@ void UpstreamSocketManager::onGoAway(int fd) {
 void UpstreamSocketManager::handoffSocketToWorker(
     const std::string& node_id, const std::string& cluster_id, Network::ConnectionSocketPtr socket,
     const std::chrono::seconds& ping_interval, absl::string_view tenant_id,
-    absl::string_view initiator_worker_id, absl::string_view initiator_connection_id) {
+    absl::string_view initiator_worker_id, absl::string_view initiator_connection_id,
+    bool skip_detailed_stats) {
   dispatcher_.post([this, node_id, cluster_id, ping_interval, tenant_id = std::string(tenant_id),
                     initiator_worker_id = std::string(initiator_worker_id),
                     initiator_connection_id = std::string(initiator_connection_id),
-                    socket = std::move(socket)]() mutable -> void {
+                    skip_detailed_stats, socket = std::move(socket)]() mutable -> void {
     this->addConnectionSocket(node_id, cluster_id, std::move(socket), ping_interval,
                               true /* rebalanced */, tenant_id, initiator_worker_id,
-                              initiator_connection_id, true /* counted_for_rebalancing */);
+                              initiator_connection_id, true /* counted_for_rebalancing */,
+                              skip_detailed_stats);
   });
 }
 
@@ -150,7 +152,7 @@ void UpstreamSocketManager::addConnectionSocket(
     const std::string& node_id, const std::string& cluster_id, Network::ConnectionSocketPtr socket,
     const std::chrono::seconds& ping_interval, bool rebalanced, absl::string_view tenant_id,
     absl::string_view initiator_worker_id, absl::string_view initiator_connection_id,
-    bool counted_for_rebalancing) {
+    bool counted_for_rebalancing, bool skip_detailed_stats) {
   // Both node_id and cluster_id are mandatory for consistent state management and stats tracking.
   if (node_id.empty() || cluster_id.empty()) {
     ENVOY_LOG(error,
@@ -174,7 +176,8 @@ void UpstreamSocketManager::addConnectionSocket(
                 "{} cluster: {}",
                 node_id, cluster_id);
       target_manager.handoffSocketToWorker(node_id, cluster_id, std::move(socket), ping_interval,
-                                           tenant_id, initiator_worker_id, initiator_connection_id);
+                                           tenant_id, initiator_worker_id, initiator_connection_id,
+                                           skip_detailed_stats);
       return;
     }
     counted_for_rebalancing = true;
@@ -222,10 +225,15 @@ void UpstreamSocketManager::addConnectionSocket(
   }
   Network::ConnectionSocketPtr& socket_ref = accepted_reverse_connections_[scoped_node_id].back();
 
+  if (skip_detailed_stats) {
+    skip_detailed_stats_fds_.insert(fd);
+  }
+
   // Update stats registry.
   if (auto extension = getUpstreamExtension()) {
     extension->updateConnectionStats(scoped_node_id, scoped_cluster_id, true /* increment */,
-                                     tenant_isolation_enabled_);
+                                     tenant_isolation_enabled_,
+                                     /*emit_detailed_stats=*/!skip_detailed_stats);
     extension->emitSyntheticLifecycleLog(kLifecycleEventTunnelSetup, fd_to_lifecycle_info_[fd],
                                          dispatcher_.timeSource(),
                                          AccessLog::AccessLogType::TcpUpstreamConnected);
@@ -566,10 +574,13 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
               node_id, cluster_id, fd);
   }
 
+  const bool skip_detailed_stats = skip_detailed_stats_fds_.erase(fd) != 0;
+
   // Update Envoy's stats system.
   if (extension != nullptr) {
     extension->updateConnectionStats(node_id, cluster_id, false /* decrement */,
-                                     tenant_isolation_enabled_);
+                                     tenant_isolation_enabled_,
+                                     /*emit_detailed_stats=*/!skip_detailed_stats);
     if (!defer_close_log && !lifecycle.close_log_emitted) {
       if (lifecycle.close_reason.empty()) {
         lifecycle.close_reason = std::string(kLifecycleCloseReasonExplicitClose);
@@ -855,6 +866,7 @@ UpstreamSocketManager::~UpstreamSocketManager() {
     timer.reset();
   }
   fd_to_ping_send_timer_map_.clear();
+  skip_detailed_stats_fds_.clear();
 
   // Emit any deferred close logs before tearing down. If a lifecycle filter never reported
   // a close reason (e.g., connection destroyed without firing callbacks), we emit the
