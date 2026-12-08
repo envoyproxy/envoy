@@ -41,9 +41,9 @@ Both are made of :ref:`command operators <config_access_log_command_operators>`,
 
 .. attention::
 
-  The ``format``, ``json_format`` and ``typed_json_format`` fields of the
-  :ref:`file sink <envoy_v3_api_msg_extensions.access_loggers.file.v3.FileAccessLog>` are
-  deprecated: use ``log_format``.
+  The :ref:`file sink <envoy_v3_api_msg_extensions.access_loggers.file.v3.FileAccessLog>`'s own
+  top-level ``format``, ``json_format`` and ``typed_json_format`` fields are deprecated: use
+  ``log_format``.
 
 .. _config_access_log_format_strings:
 
@@ -79,14 +79,17 @@ For example:
 Format dictionaries
 ^^^^^^^^^^^^^^^^^^^
 
-A format dictionary maps keys to command operators, for structured output, such as JSON. It can be
-nested.
+A format dictionary maps keys to values, for structured output, such as JSON. A value can be a
+string of text, command operators, or both, or a number, a boolean, a list, or a nested dictionary.
 
 With the ``json_format`` of the example above, each entry is written as:
 
 .. code-block:: json
 
-  {"protocol": "HTTP/1.1", "duration": 123, "my_custom_header": "value_of_MY_CUSTOM_HEADER"}
+  {"duration":123,"my_custom_header":"value_of_MY_CUSTOM_HEADER","protocol":"HTTP/1.1"}
+
+Envoy writes each entry on one line, with the keys sorted and no whitespace, and adds the newline
+itself.
 
 Values have types: a command operator gives a number, a boolean, an object or a list where it has
 one. This only applies where the operator is the whole value: ``"%DURATION%"`` gives a number, but
@@ -106,11 +109,12 @@ Command operators are replaced with values for each entry. Most access logs, suc
 share the same operators, though some give different values for each, as their descriptions say.
 
 Some components have their own. The :ref:`DNS filter <envoy_v3_api_field_extensions.filters.udp.dns_filter.v3.DnsFilterConfig.access_log>`
-accepts only its own operators (such as ``%QUERY_NAME%``), and rejects a format with any other.
+currently accepts only its own operators (such as ``%QUERY_NAME%``), and rejects a format with any
+other.
 
 Where a value is not set, Envoy writes ``-``, in text and within a longer JSON string (so
-``"header=%REQ(missing)%"`` gives ``"header=-"``). Where the operator is the whole JSON value, it
-writes ``null``.
+``"header=%REQUEST_HEADER(missing)%"`` gives ``"header=-"``). Where the operator is the whole JSON
+value, it writes ``null``.
 
 With :ref:`omit_empty_values <envoy_v3_api_field_config.core.v3.SubstitutionFormatString.omit_empty_values>`,
 Envoy writes nothing instead of ``-``, and leaves out JSON keys whose whole value is not set.

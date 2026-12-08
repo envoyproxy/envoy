@@ -21,7 +21,7 @@ A sink
 A format
     What each entry has in it, and how it is laid out. See :ref:`config_access_log_format`.
 
-See :ref:`config_access_log` for how to configure them.
+See the :ref:`access log configuration <config_access_log>` for how to configure them.
 
 Where access logs are configured
 --------------------------------
@@ -36,11 +36,21 @@ Where access logs are configured
 :ref:`TCP proxy <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.access_log>`
     An entry for each proxied TCP connection.
 :ref:`UDP proxy <envoy_v3_api_field_extensions.filters.udp.udp_proxy.v3.UdpProxyConfig.access_log>`
-    An entry for each UDP session.
+    An entry for each UDP session. Its
+    :ref:`proxy_access_log <envoy_v3_api_field_extensions.filters.udp.udp_proxy.v3.UdpProxyConfig.proxy_access_log>`
+    has an entry for the proxy as a whole, written when it is removed.
+:ref:`Cluster manager <envoy_v3_api_field_config.bootstrap.v3.ClusterManager.async_client_upstream_log>`
+    An entry for each request to an upstream from Envoy's own HTTP and Envoy gRPC async clients,
+    such as those of ``ext_authz`` and ``ext_proc``. Only the file, stdout and stderr sinks can be
+    used.
 Other components
     The :ref:`Thrift proxy <envoy_v3_api_field_extensions.filters.network.thrift_proxy.v3.ThriftProxy.access_log>`,
     :ref:`generic proxy <envoy_v3_api_field_extensions.filters.network.generic_proxy.v3.GenericProxy.access_log>`,
-    :ref:`DNS filter <envoy_v3_api_field_extensions.filters.udp.dns_filter.v3.DnsFilterConfig.access_log>`
+    :ref:`DNS filter <envoy_v3_api_field_extensions.filters.udp.dns_filter.v3.DnsFilterConfig.access_log>`,
+    :ref:`dynamic modules network filter <envoy_v3_api_field_extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter.access_log>`,
+    the reverse tunnel socket interfaces
+    (:ref:`downstream <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface.access_log>`
+    and :ref:`upstream <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.access_log>`)
     and the :ref:`admin server <envoy_v3_api_field_config.bootstrap.v3.Admin.access_log>` have
     their own access logs.
 
@@ -53,21 +63,21 @@ When entries are written
 
 By default, an entry is written at the end of each HTTP stream, TCP connection or UDP session.
 
-Some components can also write an entry when the stream, connection or session starts, or
-periodically while it lasts, or both:
+Some components can also write an entry when the stream, connection or session starts, when it
+connects upstream, or periodically while it lasts:
 
 .. list-table::
   :header-rows: 1
   :widths: 20 40 40
 
   * - Component
-    - At the start
+    - At the start or on connect
     - Periodically
   * - HTTP connection manager
-    - :ref:`flush_access_log_on_new_request <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.HcmAccessLogOptions.flush_access_log_on_new_request>`:
-      when a request arrives, before the filters run, so before the upstream host is known.
-      :ref:`flush_log_on_tunnel_successfully_established <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.HcmAccessLogOptions.flush_log_on_tunnel_successfully_established>`:
-      when an upgrade or ``CONNECT`` tunnel is established, with the response code
+    - * :ref:`flush_access_log_on_new_request <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.HcmAccessLogOptions.flush_access_log_on_new_request>`:
+        when a request arrives, before the filters run, so before the upstream host is known
+      * :ref:`flush_log_on_tunnel_successfully_established <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.HcmAccessLogOptions.flush_log_on_tunnel_successfully_established>`:
+        when an upgrade or ``CONNECT`` tunnel is established, with the response code
     - :ref:`access_log_flush_interval <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.HcmAccessLogOptions.access_log_flush_interval>`:
       from when the request arrives
   * - Router
@@ -76,10 +86,10 @@ periodically while it lasts, or both:
     - :ref:`upstream_log_flush_interval <envoy_v3_api_field_extensions.filters.http.router.v3.Router.UpstreamAccessLogOptions.upstream_log_flush_interval>`:
       from when each attempt starts
   * - TCP proxy
-    - :ref:`flush_access_log_on_start <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TcpAccessLogOptions.flush_access_log_on_start>`:
-      when the connection is accepted, before connecting upstream.
-      :ref:`flush_access_log_on_connected <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TcpAccessLogOptions.flush_access_log_on_connected>`:
-      when the upstream connection is established
+    - * :ref:`flush_access_log_on_start <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TcpAccessLogOptions.flush_access_log_on_start>`:
+        when the connection is accepted, before connecting upstream
+      * :ref:`flush_access_log_on_connected <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TcpAccessLogOptions.flush_access_log_on_connected>`:
+        when the upstream connection is established
     - :ref:`access_log_flush_interval <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.TcpAccessLogOptions.access_log_flush_interval>`:
       from when the connection is received
   * - UDP proxy
@@ -121,7 +131,8 @@ Access logging sinks
 :ref:`File <envoy_v3_api_msg_extensions.access_loggers.file.v3.FileAccessLog>`
     Writes to a file. Writes are flushed asynchronously, so they never block the network threads.
 :ref:`Stdout <envoy_v3_api_msg_extensions.access_loggers.stream.v3.StdoutAccessLog>` and :ref:`stderr <envoy_v3_api_msg_extensions.access_loggers.stream.v3.StderrAccessLog>`
-    Write to the standard output or error of the process, as the file sink does, on all platforms.
+    Write to the standard output or error of the process, on all platforms. As with the file sink,
+    writes are flushed asynchronously.
 gRPC access log service (ALS)
     Sends entries to a gRPC service, for
     :ref:`HTTP <envoy_v3_api_msg_extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig>` or
