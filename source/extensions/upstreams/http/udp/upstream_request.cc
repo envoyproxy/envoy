@@ -130,12 +130,16 @@ void UdpUpstream::onSocketReadReady() {
     if (!*alive || upstream_to_downstream_ == nullptr) {
       return;
     }
-    std::string data = packet->toString();
-    quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
-    quiche::QuicheBuffer serialized_capsule = SerializeCapsule(
-        quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
-
-    Buffer::OwnedImpl capsule_data(serialized_capsule.AsStringView());
+    Buffer::OwnedImpl capsule_data;
+    {
+      // The serialized capsule references this object's allocator, so it must be released before
+      // the data is delivered downstream.
+      std::string data = packet->toString();
+      quiche::ConnectUdpDatagramUdpPacketPayload payload(data);
+      quiche::QuicheBuffer serialized_capsule = SerializeCapsule(
+          quiche::Capsule::Datagram(payload.Serialize()), &capsule_buffer_allocator_);
+      capsule_data.add(serialized_capsule.AsStringView());
+    }
     bytes_meter_->addWireBytesReceived(capsule_data.length());
     upstream_to_downstream_->decodeData(capsule_data, /*end_stream=*/false);
   }
