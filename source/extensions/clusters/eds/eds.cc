@@ -12,6 +12,9 @@
 #include "source/common/grpc/common.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/algorithm/container.h"
+#include "absl/strings/str_cat.h"
+
 namespace Envoy {
 namespace Upstream {
 
@@ -75,6 +78,13 @@ void EdsClusterImpl::startPreInit() { subscription_->start({edsServiceName()}); 
 void EdsClusterImpl::BatchUpdateHelper::batchUpdate(PrioritySet::HostUpdateCb& host_update_cb) {
   absl::flat_hash_set<std::string> all_new_hosts;
   PriorityStateManager priority_state_manager(parent_, parent_.local_info_, &host_update_cb);
+  // Endpoints can only select different transport sockets if the cluster has transport socket
+  // matches, and only if the selection doesn't depend on the downstream connection.
+  const TransportSocketMatcher& transport_socket_matcher = parent_.info_->transportSocketMatcher();
+  distinct_transport_sockets_ =
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.eds_distinct_hosts_per_transport_socket") &&
+      !transport_socket_matcher.usesFilterState() && !transport_socket_matcher.matchNames().empty();
   // Snapshot of the current hosts, used to reuse hosts for unchanged endpoints.
   const HostLookupMapConstSharedPtr existing_hosts =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.eds_reuse_unchanged_hosts")
@@ -189,26 +199,84 @@ void EdsClusterImpl::BatchUpdateHelper::updateLocalityEndpoints(
     }
   }
 
-  // When the configuration contains duplicate hosts, only the first one will be retained.
+  // Hosts are keyed by address. When more than one endpoint has the same address, only the first
+  // one is kept, unless distinct_transport_sockets_ is set and a later endpoint selects a
+  // different transport socket: that endpoint is kept too, keyed by its address and transport
+  // socket factory identity.
   const auto address_as_string = address->asString();
+  std::string host_map_key_override;
   if (all_new_hosts.contains(address_as_string)) {
-    return;
+    if (distinct_transport_sockets_) {
+      host_map_key_override =
+          hostMapKeyForSharedAddress(address_as_string, lb_endpoint, locality_lb_endpoint);
+    }
+    if (host_map_key_override.empty()) {
+      parent_.info_->configUpdateStats().update_duplicate_host_.inc();
+      ENVOY_LOG_EVERY_POW_2(warn,
+                            "eds: cluster '{}' dropped an endpoint with address {} because an "
+                            "earlier endpoint has the same address",
+                            parent_.edsServiceName(), address_as_string);
+      return;
+    }
+  } else if (distinct_transport_sockets_) {
+    endpoints_by_address_.try_emplace(address_as_string, &lb_endpoint, &locality_lb_endpoint);
   }
+  const std::string& host_map_key =
+      host_map_key_override.empty() ? address_as_string : host_map_key_override;
 
   if (existing_hosts != nullptr) {
-    HostSharedPtr existing_host = existing_hosts->findHost(address_as_string);
+    HostSharedPtr existing_host = existing_hosts->findHost(host_map_key);
     if (existing_host != nullptr &&
         EdsClusterImpl::endpointMatchesHost(lb_endpoint, locality_lb_endpoint, *address,
                                             *existing_host, parent_.constMetadataSharedPool())) {
       priority_state_manager.registerHostForPriority(existing_host, locality_lb_endpoint);
-      all_new_hosts.emplace(address_as_string);
+      all_new_hosts.emplace(host_map_key);
       return;
     }
   }
 
+  all_new_hosts.emplace(host_map_key);
   priority_state_manager.registerHostForPriority(lb_endpoint.endpoint().hostname(), address,
-                                                 address_list, locality_lb_endpoint, lb_endpoint);
-  all_new_hosts.emplace(address_as_string);
+                                                 address_list, locality_lb_endpoint, lb_endpoint,
+                                                 std::move(host_map_key_override));
+}
+
+const Network::UpstreamTransportSocketFactory*
+EdsClusterImpl::BatchUpdateHelper::transportSocketFactory(
+    const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+    const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint) const {
+  // Resolve the same way the host does when it is created, see
+  // HostDescriptionImplBase::resolveTransportSocketFactory().
+  return &parent_.info_->transportSocketMatcher()
+              .resolve(lb_endpoint.has_metadata() ? &lb_endpoint.metadata() : nullptr,
+                       locality_lb_endpoint.has_metadata() ? &locality_lb_endpoint.metadata()
+                                                           : nullptr)
+              .factory_;
+}
+
+std::string EdsClusterImpl::BatchUpdateHelper::hostMapKeyForSharedAddress(
+    const std::string& address, const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+    const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint) {
+  const auto it = endpoints_by_address_.find(address);
+  ASSERT(it != endpoints_by_address_.end());
+  SharedAddress& shared_address = it->second;
+  // The transport socket of the first endpoint is only resolved once its address turns out to be
+  // shared, so updates without shared addresses don't resolve any.
+  if (shared_address.factories_.empty()) {
+    shared_address.factories_.push_back(transportSocketFactory(
+        *shared_address.first_lb_endpoint_, *shared_address.first_locality_lb_endpoint_));
+  }
+  const auto* factory = transportSocketFactory(lb_endpoint, locality_lb_endpoint);
+  if (absl::c_linear_search(shared_address.factories_, factory)) {
+    return {};
+  }
+  // Address strings contain no NUL bytes, including abstract pipe addresses whose NULs are
+  // rendered as '@'. This separates synthetic keys from all real addresses across updates.
+  // The factory identity is unique even when transport socket match names are repeated.
+  std::string key =
+      absl::StrCat(address, absl::string_view("\0", 1), reinterpret_cast<uintptr_t>(factory));
+  shared_address.factories_.push_back(factory);
+  return key;
 }
 
 bool EdsClusterImpl::endpointMatchesHost(

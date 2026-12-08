@@ -402,6 +402,15 @@ public:
   void setDisableActiveHealthCheck(bool disable_active_health_check) override {
     disable_active_health_check_ = disable_active_health_check;
   }
+  absl::string_view hostMapKeyOverride() const override {
+    return host_map_key_override_ != nullptr ? absl::string_view(*host_map_key_override_)
+                                             : absl::string_view();
+  }
+  // Sets the key returned by hostMapKeyOverride(). Must be called before the host is added to a
+  // priority set, since the key of a host in the host map must not change.
+  void setHostMapKeyOverride(std::string key) {
+    host_map_key_override_ = std::make_unique<const std::string>(std::move(key));
+  }
 
   // Upstream::Host
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>
@@ -546,6 +555,8 @@ private:
   std::atomic<uint32_t> health_flags_{0};
   std::atomic<uint32_t> weight_;
   bool disable_active_health_check_;
+  // Null unless the host is keyed by something other than its address in the host map.
+  std::unique_ptr<const std::string> host_map_key_override_;
   // TODO(wbpcode): should we store the EDS health status to health_flags_ to get unified status or
   // flag access? May be we could refactor HealthFlag to contain all these statuses and flags in the
   // future.
@@ -1443,11 +1454,15 @@ public:
   //
   // The specified health_checker_flag is used to set the registered-host's health-flag when the
   // lb_endpoint health status is unhealthy, draining or timeout.
+  //
+  // If host_map_key_override is not empty, it is set as the host's
+  // Host::hostMapKeyOverride().
   void registerHostForPriority(
       const std::string& hostname, Network::Address::InstanceConstSharedPtr address,
       const HostDescription::AddressVector& address_list,
       const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
-      const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint);
+      const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+      std::string host_map_key_override = {});
 
   void registerHostForPriority(
       const HostSharedPtr& host,

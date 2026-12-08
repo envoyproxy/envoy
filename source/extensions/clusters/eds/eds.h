@@ -23,6 +23,10 @@
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/clusters/eds/leds.h"
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
+
 namespace Envoy {
 namespace Upstream {
 
@@ -110,8 +114,40 @@ private:
         PriorityStateManager& priority_state_manager,
         absl::flat_hash_set<std::string>& all_new_hosts, const HostLookupMap* existing_hosts);
 
+    // Returns the transport socket factory the endpoint selects.
+    const Network::UpstreamTransportSocketFactory* transportSocketFactory(
+        const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+        const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint) const;
+
+    // Returns the host map key for an endpoint whose address is already used by an earlier
+    // endpoint of this update, or an empty string if the endpoint selects the same transport
+    // socket as one of those endpoints and must be dropped.
+    std::string hostMapKeyForSharedAddress(
+        const std::string& address, const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+        const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint);
+
+    // The endpoints kept so far at an address. Only tracked when distinct_transport_sockets_ is
+    // set.
+    struct SharedAddress {
+      SharedAddress(
+          const envoy::config::endpoint::v3::LbEndpoint* first_lb_endpoint,
+          const envoy::config::endpoint::v3::LocalityLbEndpoints* first_locality_lb_endpoint)
+          : first_lb_endpoint_(first_lb_endpoint),
+            first_locality_lb_endpoint_(first_locality_lb_endpoint) {}
+
+      const envoy::config::endpoint::v3::LbEndpoint* first_lb_endpoint_;
+      const envoy::config::endpoint::v3::LocalityLbEndpoints* first_locality_lb_endpoint_;
+      // The transport socket factories of the endpoints kept at this address. Empty until a
+      // second endpoint has this address.
+      absl::InlinedVector<const Network::UpstreamTransportSocketFactory*, 2> factories_;
+    };
+
     EdsClusterImpl& parent_;
     const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment_;
+    // Whether endpoints that share an address but select different transport sockets are kept as
+    // separate hosts.
+    bool distinct_transport_sockets_{false};
+    absl::flat_hash_map<std::string, SharedAddress> endpoints_by_address_;
   };
 
   const Config::ResourceTypeHelper<envoy::config::endpoint::v3::ClusterLoadAssignment>

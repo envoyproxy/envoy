@@ -136,6 +136,12 @@ std::string addressToString(Network::Address::InstanceConstSharedPtr address) {
   return address->asString();
 }
 
+// The key of a host in the cross-priority host map and in updateDynamicHostList().
+std::string hostMapKey(const Host& host) {
+  const absl::string_view key_override = host.hostMapKeyOverride();
+  return key_override.empty() ? addressToString(host.address()) : std::string(key_override);
+}
+
 absl::StatusOr<ProtocolOptionsConfigConstSharedPtr>
 createProtocolOptionsConfig(const std::string& name, const Protobuf::Any& typed_config,
                             Server::Configuration::ProtocolOptionsFactoryContext& factory_context) {
@@ -1178,7 +1184,7 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
 
   if (use_persistent_cross_priority_host_map_) {
     for (const auto& host : hosts_removed) {
-      const auto host_address = addressToString(host->address());
+      const auto host_address = hostMapKey(*host);
       const HostSharedPtr* existing_host = persistent_cross_priority_host_map_.find(host_address);
       // Only delete from the current priority to protect from situations where
       // the add operation was already executed and has already moved the metadata of the host
@@ -1196,7 +1202,7 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
     }
 
     for (const auto& host : hosts_added) {
-      const auto host_address = addressToString(host->address());
+      const auto host_address = hostMapKey(*host);
       if (!persistent_cross_priority_host_map_.insert(host_address, host) && batchUpdateActive()) {
         pending_cross_priority_hosts_added_.try_emplace(host_address, host);
       }
@@ -1216,7 +1222,7 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
   }
 
   for (const auto& host : hosts_removed) {
-    const auto host_address = addressToString(host->address());
+    const auto host_address = hostMapKey(*host);
     const auto existing_host = mutable_cross_priority_host_map_->find(host_address);
     if (existing_host != mutable_cross_priority_host_map_->end()) {
       // Only delete from the current priority to protect from situations where
@@ -1236,7 +1242,7 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
   }
 
   for (const auto& host : hosts_added) {
-    const auto host_address = addressToString(host->address());
+    const auto host_address = hostMapKey(*host);
     if (!mutable_cross_priority_host_map_->emplace(host_address, host).second &&
         batchUpdateActive()) {
       pending_cross_priority_hosts_added_.try_emplace(host_address, host);
@@ -2546,7 +2552,7 @@ void PriorityStateManager::registerHostForPriority(
     const std::string& hostname, Network::Address::InstanceConstSharedPtr address,
     const std::vector<Network::Address::InstanceConstSharedPtr>& address_list,
     const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
-    const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint) {
+    const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint, std::string host_map_key_override) {
   auto endpoint_metadata =
       lb_endpoint.has_metadata()
           ? parent_.constMetadataSharedPool()->getObject(lb_endpoint.metadata())
@@ -2563,6 +2569,9 @@ void PriorityStateManager::registerHostForPriority(
           lb_endpoint.endpoint().health_check_config(), locality_lb_endpoint.priority(),
           lb_endpoint.health_status(), address_list, lb_endpoint.endpoint().observability_name()),
       std::unique_ptr<HostImpl>));
+  if (!host_map_key_override.empty()) {
+    host->setHostMapKeyOverride(std::move(host_map_key_override));
+  }
   registerHostForPriority(host, locality_lb_endpoint);
 }
 
@@ -2689,8 +2698,9 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   HostVector final_hosts;
   final_hosts.reserve(new_hosts.size() + current_priority_hosts.size());
   for (const HostSharedPtr& host : new_hosts) {
-    // To match a new host with an existing host means comparing their addresses.
-    const auto host_address_string = addressToString(host->address());
+    // To match a new host with an existing host means comparing their host map keys, which are
+    // their addresses unless the cluster gave them another key.
+    const auto host_address_string = hostMapKey(*host);
     const HostSharedPtr existing_host = host_lookup(host_address_string);
     const bool existing_host_found = existing_host != nullptr;
 
@@ -2824,17 +2834,17 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
 
   // Remove hosts from current_priority_hosts that were matched to an existing host in the
   // previous loop.
-  std::erase_if(
-      current_priority_hosts, [&existing_hosts_for_current_priority](const HostSharedPtr& p) {
-        auto existing_itr = existing_hosts_for_current_priority.find(p->address()->asString());
+  std::erase_if(current_priority_hosts,
+                [&existing_hosts_for_current_priority](const HostSharedPtr& p) {
+                  auto existing_itr = existing_hosts_for_current_priority.find(hostMapKey(*p));
 
-        if (existing_itr != existing_hosts_for_current_priority.end()) {
-          existing_hosts_for_current_priority.erase(existing_itr);
-          return true;
-        }
+                  if (existing_itr != existing_hosts_for_current_priority.end()) {
+                    existing_hosts_for_current_priority.erase(existing_itr);
+                    return true;
+                  }
 
-        return false;
-      });
+                  return false;
+                });
 
   // If we saw existing hosts during this iteration from a different priority, then we've moved
   // a host from another priority into this one, so we should mark the priority as having changed.
@@ -2858,7 +2868,7 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
                                            &hosts_with_updated_locality_for_current_priority,
                                            &hosts_with_active_health_check_flag_changed,
                                            &final_hosts, &max_host_weight](const HostSharedPtr& p) {
-      const auto address_string = addressToString(p->address());
+      const auto address_string = hostMapKey(*p);
       // This host has already been added as a new host in the
       // new_hosts_for_current_priority. Return false here to make sure that host
       // reference with older locality gets cleaned up from the priority.

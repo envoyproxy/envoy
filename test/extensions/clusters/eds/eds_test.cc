@@ -66,8 +66,8 @@ public:
 
   //  Define a cluster with secure and unsecure (default) transport
   //  sockets.
-  void resetClusterWithTransportSockets() {
-    resetCluster(R"EOF(
+  void resetClusterWithTransportSockets(bool repeated_names = false, bool fallback = false) {
+    std::string config = R"EOF(
       name: name
       connect_timeout: 0.25s
       type: EDS
@@ -94,8 +94,15 @@ public:
           name: envoy.transport_sockets.raw_buffer
           typed_config:
             "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
- )EOF",
-                 Cluster::InitializePhase::Secondary);
+ )EOF";
+    if (repeated_names) {
+      config.replace(config.find("secure-mode"), std::string("secure-mode").size(), "default");
+      config.replace(config.find("default-mode"), std::string("default-mode").size(), "default");
+    }
+    if (fallback) {
+      config.erase(config.find("      - match: {}"));
+    }
+    resetCluster(config, Cluster::InitializePhase::Secondary);
   }
 
   void resetClusterDrainOnHostRemoval() {
@@ -2468,6 +2475,227 @@ TEST_F(EdsTest, EndpointCombineDuplicateLocalities) {
     EXPECT_EQ("hello", locality.zone());
     EXPECT_EQ("world", locality.sub_zone());
   }
+}
+
+class EdsDuplicateHostTest : public EdsTest, public testing::WithParamInterface<bool> {
+protected:
+  void SetUp() override {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.eds_distinct_hosts_per_transport_socket",
+          GetParam() ? "true" : "false"}});
+  }
+
+  // Adds an endpoint at <address>:80 in its own locality. If secure is set, the endpoint selects
+  // the "secure-mode" transport socket match of resetClusterWithTransportSockets().
+  void addEndpoint(envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment,
+                   const std::string& region, const std::string& address, bool secure,
+                   bool pipe = false) {
+    auto* endpoints = cluster_load_assignment.add_endpoints();
+    endpoints->mutable_locality()->set_region(region);
+    auto* lb_endpoint = endpoints->add_lb_endpoints();
+    if (pipe) {
+      lb_endpoint->mutable_endpoint()->mutable_address()->mutable_pipe()->set_path(address);
+    } else {
+      auto* socket_address =
+          lb_endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address();
+      socket_address->set_address(address);
+      socket_address->set_port_value(80);
+    }
+    if (secure) {
+      Config::Metadata::mutableMetadataValue(*lb_endpoint->mutable_metadata(),
+                                             "envoy.transport_socket_match", "secure")
+          .set_string_value("enabled");
+    }
+  }
+
+  uint64_t duplicateHostCount() {
+    return stats_.findCounterByString("cluster.name.update_duplicate_host").value().get().value();
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(DistinctHostsPerTransportSocket, EdsDuplicateHostTest, testing::Bool());
+
+// Validate that endpoints sharing an address with an earlier endpoint are dropped when the cluster
+// has no transport socket matches, and that each dropped endpoint is counted.
+TEST_P(EdsDuplicateHostTest, EndpointDuplicateAddressDropped) {
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+
+  const auto add_endpoint = [&cluster_load_assignment](const std::string& region,
+                                                       const std::string& address,
+                                                       const std::string& match_name) {
+    auto* endpoints = cluster_load_assignment.add_endpoints();
+    endpoints->mutable_locality()->set_region(region);
+    auto* lb_endpoint = endpoints->add_lb_endpoints();
+    auto* socket_address =
+        lb_endpoint->mutable_endpoint()->mutable_address()->mutable_socket_address();
+    socket_address->set_address(address);
+    socket_address->set_port_value(80);
+    Config::Metadata::mutableMetadataValue(*lb_endpoint->mutable_metadata(),
+                                           "envoy.transport_socket_match", "name")
+        .set_string_value(match_name);
+  };
+  add_endpoint("backend-0", "1.2.3.4", "tls-0");
+  add_endpoint("backend-1", "1.2.3.4", "tls-1");
+  add_endpoint("backend-2", "2.3.4.5", "tls-2");
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_TRUE(initialized_);
+  EXPECT_EQ(1UL, duplicateHostCount());
+
+  const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(2UL, hosts.size());
+  EXPECT_EQ("1.2.3.4:80", hosts[0]->address()->asString());
+  EXPECT_EQ("backend-0", hosts[0]->locality().region());
+  EXPECT_EQ("tls-0", Config::Metadata::metadataValue(hosts[0]->metadata().get(),
+                                                     "envoy.transport_socket_match", "name")
+                         .string_value());
+  EXPECT_EQ("2.3.4.5:80", hosts[1]->address()->asString());
+
+  // Each update that contains a duplicate is counted again.
+  cluster_load_assignment.mutable_endpoints(2)->mutable_lb_endpoints(0)->set_health_status(
+      envoy::config::core::v3::DRAINING);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(2UL, duplicateHostCount());
+}
+
+// Validate that endpoints sharing an address but selecting different transport sockets are kept as
+// separate hosts when envoy.reloadable_features.eds_distinct_hosts_per_transport_socket is
+// enabled. The first one is keyed by its address and the others by their address and transport
+// socket factory identity. Endpoints that select the same transport socket as an earlier one are
+// still dropped.
+TEST_P(EdsDuplicateHostTest, EndpointsWithDifferentTransportSocketsKept) {
+  const bool distinct = GetParam();
+  resetClusterWithTransportSockets();
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  addEndpoint(cluster_load_assignment, "backend-0", "1.2.3.4", true);
+  addEndpoint(cluster_load_assignment, "backend-1", "1.2.3.4", false);
+  addEndpoint(cluster_load_assignment, "backend-2", "1.2.3.4", true);
+
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_TRUE(initialized_);
+
+  const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  const auto host_map = cluster_->prioritySet().crossPriorityHostMap();
+  if (!distinct) {
+    // Without the runtime feature both later endpoints are dropped.
+    ASSERT_EQ(1UL, hosts.size());
+    EXPECT_EQ(2UL, duplicateHostCount());
+    EXPECT_EQ(1UL, host_map->size());
+    return;
+  }
+
+  ASSERT_EQ(2UL, hosts.size());
+  EXPECT_EQ(1UL, duplicateHostCount());
+  const HostSharedPtr secure_host = hosts[0];
+  const HostSharedPtr default_host = hosts[1];
+  EXPECT_EQ("1.2.3.4:80", secure_host->address()->asString());
+  EXPECT_EQ("backend-0", secure_host->locality().region());
+  EXPECT_EQ("", secure_host->hostMapKeyOverride());
+  EXPECT_EQ("1.2.3.4:80", default_host->address()->asString());
+  EXPECT_EQ("backend-1", default_host->locality().region());
+  EXPECT_FALSE(default_host->hostMapKeyOverride().empty());
+  EXPECT_NE(&secure_host->transportSocketFactory(), &default_host->transportSocketFactory());
+  EXPECT_EQ(2UL, host_map->size());
+  EXPECT_EQ(secure_host, host_map->findHost("1.2.3.4:80"));
+  EXPECT_EQ(default_host, host_map->findHost(default_host->hostMapKeyOverride()));
+
+  // An unchanged update keeps both hosts.
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(2UL, duplicateHostCount());
+  {
+    const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(2UL, hosts.size());
+    EXPECT_EQ(secure_host, hosts[0]);
+    EXPECT_EQ(default_host, hosts[1]);
+  }
+
+  // Remove the secure endpoints, as when rotating to new transport socket settings. The remaining
+  // endpoint is now the first one at its address, so it is keyed by its address and takes over
+  // the host that had that key.
+  envoy::config::endpoint::v3::ClusterLoadAssignment rotated;
+  rotated.set_cluster_name("fare");
+  addEndpoint(rotated, "backend-0", "1.2.3.4", false);
+  doOnConfigUpdateVerifyNoThrow(rotated);
+  EXPECT_EQ(2UL, duplicateHostCount());
+  {
+    const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(1UL, hosts.size());
+    EXPECT_EQ(secure_host, hosts[0]);
+    EXPECT_EQ("", hosts[0]->hostMapKeyOverride());
+    EXPECT_EQ(&default_host->transportSocketFactory(), &hosts[0]->transportSocketFactory());
+    const auto host_map = cluster_->prioritySet().crossPriorityHostMap();
+    EXPECT_EQ(1UL, host_map->size());
+    EXPECT_EQ(secure_host, host_map->findHost("1.2.3.4:80"));
+  }
+}
+
+// Real pipe addresses cannot collide with synthetic host keys in either endpoint order or
+// across successive updates.
+TEST_P(EdsDuplicateHostTest, EndpointHostMapKeysDoNotCollide) {
+  resetClusterWithTransportSockets();
+  initialize();
+  for (const bool pipe_first : {false, true}) {
+    envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+    assignment.set_cluster_name("fare");
+    if (pipe_first) {
+      addEndpoint(assignment, "backend-0", "/tmp/eds#default-mode", false, true);
+    }
+    addEndpoint(assignment, "backend-1", "/tmp/eds", true, true);
+    addEndpoint(assignment, "backend-2", "/tmp/eds", false, true);
+    if (!pipe_first) {
+      addEndpoint(assignment, "backend-0", "/tmp/eds#default-mode", false, true);
+    }
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    const auto hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(GetParam() ? 3UL : 2UL, hosts.size());
+    EXPECT_EQ(hosts.size(), cluster_->prioritySet().crossPriorityHostMap()->size());
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    EXPECT_EQ(hosts, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts());
+  }
+  EXPECT_EQ(GetParam() ? 0UL : 4UL, duplicateHostCount());
+}
+
+TEST_P(EdsDuplicateHostTest, RepeatedMatchNamesKeepDistinctFactories) {
+  resetClusterWithTransportSockets(true);
+  envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+  assignment.set_cluster_name("fare");
+  addEndpoint(assignment, "backend-0", "1.2.3.4", true);
+  addEndpoint(assignment, "backend-1", "1.2.3.4", false);
+  addEndpoint(assignment, "backend-2", "1.2.3.4", false);
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  const auto hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(GetParam() ? 2UL : 1UL, hosts.size());
+  EXPECT_EQ(GetParam() ? 1UL : 2UL, duplicateHostCount());
+  if (GetParam()) {
+    EXPECT_NE(&hosts[0]->transportSocketFactory(), &hosts[1]->transportSocketFactory());
+  }
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  EXPECT_EQ(hosts, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts());
+}
+
+TEST_P(EdsDuplicateHostTest, MatchNamedDefaultDoesNotCollideWithFallback) {
+  resetClusterWithTransportSockets(true, true);
+  envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+  assignment.set_cluster_name("fare");
+  addEndpoint(assignment, "backend-0", "1.2.3.4", true);
+  addEndpoint(assignment, "backend-1", "1.2.3.4", false);
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  const auto hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(GetParam() ? 2UL : 1UL, hosts.size());
+  EXPECT_EQ(GetParam() ? 0UL : 1UL, duplicateHostCount());
+  if (GetParam()) {
+    EXPECT_NE(&hosts[0]->transportSocketFactory(), &hosts[1]->transportSocketFactory());
+  }
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  EXPECT_EQ(hosts, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts());
 }
 
 // Validate that onConfigUpdate() updates the endpoint locality of an existing endpoint.
