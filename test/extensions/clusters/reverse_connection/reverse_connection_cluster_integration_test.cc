@@ -1713,7 +1713,8 @@ typed_config:
 // Runs the reverse connection cluster over HTTP/1.1. The initiator's HCM detects the protocol from
 // the first bytes, so only the responder's cluster changes. A tunnel then carries one request at a
 // time, so a request needs an idle pooled connection or a parked tunnel on its worker.
-class ReverseConnectionClusterHttp1IntegrationTest : public ReverseConnectionClusterIntegrationTest {
+class ReverseConnectionClusterHttp1IntegrationTest
+    : public ReverseConnectionClusterIntegrationTest {
 protected:
   using HttpConnectionManager =
       envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager;
@@ -1782,8 +1783,9 @@ protected:
                         config.connection_count));
         if (config.initiator_max_requests_per_tunnel > 0) {
           mutateHcm(listener, [&config](HttpConnectionManager& hcm) {
-            hcm.mutable_common_http_protocol_options()->mutable_max_requests_per_connection()->set_value(
-                config.initiator_max_requests_per_tunnel);
+            hcm.mutable_common_http_protocol_options()
+                ->mutable_max_requests_per_connection()
+                ->set_value(config.initiator_max_requests_per_tunnel);
           });
         }
       }
@@ -1886,7 +1888,8 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestPerTunnel) {
   DISABLE_IF_ADMIN_DISABLED;
   initializeHttp1Tunnels({});
 
-  auto response = sendRequestAndWaitForResponse(post_headers_, 1024, default_response_headers_, 512);
+  auto response =
+      sendRequestAndWaitForResponse(post_headers_, 1024, default_response_headers_, 512);
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ(1024U, upstream_request_->bodyLength());
@@ -2006,7 +2009,8 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsEveryPendingRe
     ASSERT_TRUE(response->waitForEndStream());
     EXPECT_EQ("503", response->headers().getStatusValue());
   }
-  EXPECT_EQ(3, counterValue("cluster.reverse_connection_cluster.upstream_rq_pending_failure_eject"));
+  EXPECT_EQ(3,
+            counterValue("cluster.reverse_connection_cluster.upstream_rq_pending_failure_eject"));
   EXPECT_GE(counterValue("cluster.reverse_connection_cluster.upstream_cx_connect_fail"), 1);
   EXPECT_GE(counterValue("reverse_tunnel_acceptor.fallback_no_reverse_socket"), 1);
 
@@ -2053,9 +2057,9 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, DrainSignalingSkipsHttp1Tun
       sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
   EXPECT_EQ("200", response->headers().getStatusValue());
 
-  BufferingStreamDecoderPtr drain_response =
-      IntegrationUtil::makeSingleRequest(lookupPort("admin"), "POST", "/reverse_tunnel/drain_clusters",
-                                         "", Http::CodecType::HTTP1, GetParam());
+  BufferingStreamDecoderPtr drain_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "POST", "/reverse_tunnel/drain_clusters", "", Http::CodecType::HTTP1,
+      GetParam());
   EXPECT_EQ("200", drain_response->headers().getStatusValue());
 
   response =
