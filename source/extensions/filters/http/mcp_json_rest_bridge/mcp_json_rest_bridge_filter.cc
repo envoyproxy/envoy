@@ -1112,7 +1112,14 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
   // ToolsListLocal sends a local reply, so the headers are already correct.
   case McpOperation::ToolsListLocal:
     return Http::FilterHeadersStatus::Continue;
-  default:
+  // Local error replies with a body are wrapped into JSON-RPC envelopes in encodeData().
+  // Headers-only replies have no body to wrap, so pass them through without rewriting headers,
+  // adding an empty body, or overwriting request-failure metadata.
+  case McpOperation::OperationFailed:
+    return end_stream ? Http::FilterHeadersStatus::Continue
+                      : Http::FilterHeadersStatus::StopIteration;
+  case McpOperation::ToolsList:
+  case McpOperation::ToolsCall:
     break;
   }
 
@@ -1129,7 +1136,8 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
       synthetic = response.dump();
       setResponseMetadata(is_error ? BridgeStatus::ResponseHttpStatusError : BridgeStatus::Ok,
                           response_code);
-    } else if (mcp_operation_ == McpOperation::ToolsList) {
+    } else {
+      ASSERT(mcp_operation_ == McpOperation::ToolsList);
       // headers-only means no tools list is available; return a server error.
       json ret = {
           {McpConstants::JSONRPC_FIELD, McpConstants::JSONRPC_VERSION},
@@ -2065,6 +2073,9 @@ Http::FilterDataStatus McpJsonRestBridgeFilter::encodeStreamingData(Buffer::Inst
   if (!payload.ok()) {
     ENVOY_STREAM_LOG(error, "Streaming payload preparation error: {}", *encoder_callbacks_,
                      payload.status());
+    // prepareStreamingPayload only fails when SSE event buffering exceeds max_response_body_size.
+    // Reuse backend_response_code_ because encodeHeaders already overwrote response_headers status.
+    setResponseMetadata(BridgeStatus::ResponseTooLarge, backend_response_code_);
     json error_json = {
         {McpConstants::JSONRPC_FIELD, McpConstants::JSONRPC_VERSION},
         {McpConstants::ID_FIELD, session_id_.has_value() ? *session_id_ : json(nullptr)},

@@ -4302,12 +4302,16 @@ TEST_F(McpJsonRestBridgeFilterTest, OperationFailedHeadersOnlyDoesNotOverwriteMe
   EXPECT_EQ(filter_->decodeData(bad_body, /*end_stream=*/true),
             Http::FilterDataStatus::StopIterationNoBuffer);
 
-  // If encodeHeaders is invoked with end_stream=true after OperationFailed, it must not call
-  // setResponseMetadata() or overwrite the request-failure status.
+  // If encodeHeaders is invoked with end_stream=true after OperationFailed, it must pass through
+  // untouched without overwriting metadata, rewriting headers, or injecting an empty body.
   EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
-  response_headers_ = {{":status", "400"}};
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, _)).Times(0);
+  response_headers_ = {{":status", "400"}, {"content-type", "text/plain"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
             Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(response_headers_.getStatusValue(), "400");
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("text/plain"));
+  EXPECT_EQ(response_headers_.ContentLength(), nullptr);
 }
 
 TEST_F(McpJsonRestBridgeFilterTest, DynamicMetadataNotStoredWhenNotConfigured) {
@@ -4835,6 +4839,7 @@ tool_config:
 TEST_F(McpJsonRestBridgeStreamingFilterTest, SseResponseExceedsMaxResponseBodySize) {
   envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge proto_config;
   TestUtility::loadFromYaml(R"yaml(
+    request_storage_mode: DYNAMIC_METADATA
     tool_config:
       tools:
         - name: "get_api_key"
@@ -4851,18 +4856,120 @@ TEST_F(McpJsonRestBridgeStreamingFilterTest, SseResponseExceedsMaxResponseBodySi
 
   sendToolsCallRequest();
 
+  Protobuf::Struct expected_headers_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_headers_metadata);
+
+  Protobuf::Struct expected_error_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_too_large",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_error_metadata);
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_headers_metadata)));
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_error_metadata)));
+    EXPECT_CALL(
+        encoder_callbacks_,
+        sendLocalReply(
+            Eq(Http::Code::InternalServerError),
+            StrEq(
+                R"json({"error":{"code":-32000,"message":"Response body limit exceeded"},"id":123,"jsonrpc":"2.0"})json"),
+            _, Eq(Grpc::Status::WellKnownGrpcStatus::Internal),
+            StrEq("mcp_json_rest_bridge_filter_streaming_payload_preparation_error")));
+  }
+
   response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
   EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
             Http::FilterHeadersStatus::Continue);
 
-  EXPECT_CALL(
-      encoder_callbacks_,
-      sendLocalReply(
-          Eq(Http::Code::InternalServerError),
-          StrEq(
-              R"json({"error":{"code":-32000,"message":"Response body limit exceeded"},"id":123,"jsonrpc":"2.0"})json"),
-          _, Eq(Grpc::Status::WellKnownGrpcStatus::Internal),
-          StrEq("mcp_json_rest_bridge_filter_streaming_payload_preparation_error")));
+  Buffer::OwnedImpl chunk("data: too long payload\n\n");
+  EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+}
+
+TEST_F(McpJsonRestBridgeStreamingFilterTest,
+       SseErrorResponseExceedsMaxResponseBodySizePreservesBackendCode) {
+  envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridge proto_config;
+  TestUtility::loadFromYaml(R"yaml(
+    request_storage_mode: DYNAMIC_METADATA
+    tool_config:
+      tools:
+        - name: "get_api_key"
+          http_rule:
+            get: "/v1/apiKeys"
+          text_content_streaming_enabled: true
+    max_response_body_size: 10
+  )yaml",
+                            proto_config);
+  ASSERT_OK_AND_ASSIGN(config_, McpJsonRestBridgeFilterConfig::create(proto_config));
+  filter_ = std::make_unique<McpJsonRestBridgeFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  sendToolsCallRequest();
+
+  Protobuf::Struct expected_headers_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_http_status_error",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 502
+  })json",
+                            expected_headers_metadata);
+
+  Protobuf::Struct expected_error_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_too_large",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 502
+  })json",
+                            expected_error_metadata);
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_headers_metadata)));
+    EXPECT_CALL(decoder_callbacks_.stream_info_,
+                setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                   ProtoEq(expected_error_metadata)));
+    EXPECT_CALL(
+        encoder_callbacks_,
+        sendLocalReply(
+            Eq(Http::Code::InternalServerError),
+            StrEq(
+                R"json({"error":{"code":-32000,"message":"Response body limit exceeded"},"id":123,"jsonrpc":"2.0"})json"),
+            _, Eq(Grpc::Status::WellKnownGrpcStatus::Internal),
+            StrEq("mcp_json_rest_bridge_filter_streaming_payload_preparation_error")));
+  }
+
+  response_headers_ = {{":status", "502"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(response_headers_.getStatusValue(), "200");
 
   Buffer::OwnedImpl chunk("data: too long payload\n\n");
   EXPECT_EQ(filter_->encodeData(chunk, /*end_stream=*/false),
