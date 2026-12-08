@@ -35,11 +35,12 @@ public:
              Http::RequestHeaderMap* request_headers, LocalReplyFn local_reply_fn,
              bool always_serialize, LLMProtocol request_protocol)
       : TaskGroup(dispatcher), filters_(std::move(filters)),
-        payload_index_(std::move(payload_index)), payload_reader_(payload_index_.payloadReader()),
-        pipeline_(filters_.size()), writer_(writer), stream_info_(stream_info),
-        on_complete_(std::move(on_complete)), request_headers_(request_headers),
-        local_reply_fn_(std::move(local_reply_fn)), always_serialize_(always_serialize),
-        request_protocol_(request_protocol), filter_handoff_status_(filters_.size()) {}
+        payload_index_(std::move(payload_index)),
+        received_payload_reader_(payload_index_.payloadReader()), pipeline_(filters_.size()),
+        writer_(writer), stream_info_(stream_info), on_complete_(std::move(on_complete)),
+        request_headers_(request_headers), local_reply_fn_(std::move(local_reply_fn)),
+        always_serialize_(always_serialize), request_protocol_(request_protocol),
+        filter_handoff_status_(filters_.size()) {}
 
   ~AsyncState() override { cancel(); }
 
@@ -67,7 +68,7 @@ public:
     local_reply_fn_ = nullptr;
     cancelHandles();
     final_req_.reset();
-    payload_reader_.reset();
+    received_payload_reader_.reset();
     pipeline_.closeAndDrain();
   }
 
@@ -176,7 +177,7 @@ private:
 
     auto self = shared_from_this();
     final_req_.reset();
-    payload_reader_.reset();
+    received_payload_reader_.reset();
     markTerminated();
     if (OnCompleteFn on_complete = std::move(on_complete_)) {
       on_complete(absl::OkStatus());
@@ -186,8 +187,8 @@ private:
 
   Coroutine::Task<absl::Status> serializeFinalRequest() {
     JsonWithExtBuf index = final_req_->takeRequestIndex();
-    if (index.payloadReader() == nullptr && payload_reader_ != nullptr) {
-      index.setPayloadReader(payload_reader_);
+    if (index.payloadReader() == nullptr && received_payload_reader_ != nullptr) {
+      index.setPayloadReader(received_payload_reader_);
     }
     ASSIGN_OR_CO_RETURN(Serializer::SerializedOffsets serialized_offsets,
                         co_await Serializer::calculateSerializedOffsets(index));
@@ -199,15 +200,15 @@ private:
 
   // The request's own index already locates its external references in the received body.
   Coroutine::Task<absl::Status> forwardReceivedBody() {
-    if (payload_reader_ == nullptr) {
+    if (received_payload_reader_ == nullptr) {
       co_return absl::InternalError("no payload reader holds the received request body");
     }
-    const uint64_t length = payload_reader_->length();
+    const uint64_t length = received_payload_reader_->length();
     JsonWithExtBuf index = final_req_->takeRequestIndex();
     index.setPayloadReader(nullptr);
     publishPayloadIndex(std::move(index));
     setContentLength(length);
-    PayloadReaderSharedPtr reader = payload_reader_;
+    PayloadReaderSharedPtr reader = received_payload_reader_;
     co_return co_await streamPayload(*reader, 0, length, *writer_);
   }
 
@@ -313,7 +314,11 @@ private:
 
   std::vector<AiFilterSharedPtr> filters_;
   JsonWithExtBuf payload_index_;
-  PayloadReaderSharedPtr payload_reader_;
+  // Retained separately from `payload_index_` before handing ownership to the filter chain:
+  // filters may replace the AiRequest with a fresh JsonWithExtBuf, so we keep the original reader
+  // to preserve verbatim forwarding when `always_serialize_` is false and to reattach it for copied
+  // external references on a replacement document whose `payloadReader()` is unset.
+  PayloadReaderSharedPtr received_payload_reader_;
   FilterPipeline<AiRequestPtr> pipeline_;
   ChainWriter* writer_{nullptr};
   StreamInfo::StreamInfo& stream_info_;
