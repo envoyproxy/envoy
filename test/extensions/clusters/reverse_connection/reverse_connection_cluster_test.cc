@@ -2796,8 +2796,10 @@ public:
     EXPECT_CALL(*cleanup_timer_, disableTimer()).Times(testing::AnyNumber());
     EXPECT_CALL(initialized_, ready());
     setup(cluster_config);
-    ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, info())
-        .WillByDefault(Return(cluster_->info()));
+    // Read at each call, since a copy held by the mock would outlive the stats it names.
+    ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, info()).WillByDefault([this]() {
+      return cluster_->info();
+    });
   }
 
   void onPoolIdle(const Upstream::HostConstSharedPtr& host) {
