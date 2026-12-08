@@ -1950,9 +1950,9 @@ TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionOpensAfterDrainExistingConnectio
 // as on a network namespace bind failure.
 TEST_F(Http2ConnPoolImplTest, OpenIdleConnectionReportsNullConnection) {
   new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
-  ConnectionPool::InstancePtr pool = allocateConnPool(dispatcher_, random_, host_,
-                                                      Upstream::ResourcePriority::Default, nullptr,
-                                                      nullptr, state_, overload_manager_);
+  ConnectionPool::InstancePtr pool =
+      allocateConnPool(dispatcher_, random_, host_, Upstream::ResourcePriority::Default, nullptr,
+                       nullptr, state_, overload_manager_);
   EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(nullptr));
   EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::ConnectionFailure,
             pool->openIdleConnection());
