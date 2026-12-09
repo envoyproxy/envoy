@@ -25,6 +25,7 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//source/common/common:lock_guard_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/extensions/access_loggers/stats:scope_provider_singleton_lib",

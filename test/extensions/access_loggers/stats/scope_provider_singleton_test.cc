@@ -1,3 +1,4 @@
+#include "source/common/common/lock_guard.h"
 #include "source/common/singleton/manager_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/symbol_table.h"
@@ -12,6 +13,21 @@
 #include "gtest/gtest.h"
 
 namespace Envoy {
+namespace Stats {
+
+// Test peer giving access to the private scope cache of `ScopeProviderSingleton`.
+class ScopeProviderSingletonPeer {
+public:
+  // Returns the number of cache entries, including entries whose scope has expired but has not
+  // been erased yet.
+  static size_t cachedScopeCount(const ScopeProviderSingleton& provider) {
+    Thread::LockGuard lock(provider.mutex_);
+    return provider.scopes_.size();
+  }
+};
+
+} // namespace Stats
+
 namespace Extensions {
 namespace AccessLoggers {
 namespace StatsAccessLog {
@@ -29,6 +45,12 @@ public:
         .WillByDefault(ReturnRef(singleton_manager_));
     ON_CALL(factory_context_, serverFactoryContext())
         .WillByDefault(ReturnRef(factory_context_.server_context_));
+  }
+
+  // Returns the provider singleton created by `getScope`.
+  Stats::ScopeProviderSingletonSharedPtr getProvider() {
+    return singleton_manager_.getTyped<Stats::ScopeProviderSingleton>(
+        "stats_access_logger_scope_provider_singleton");
   }
 
   NiceMock<Stats::MockStore> mock_store_;
@@ -292,12 +314,99 @@ TEST_F(ScopeProviderSingletonTest, SharedScopeReleasedOnAnotherThread) {
 
   // Hand the only reference over to another thread and drop it there, which destroys the scope
   // and runs its cleanup callback on that thread.
-  Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread(
-      [scope = std::move(scope)]() mutable { scope.reset(); });
+  Thread::ThreadPtr thread =
+      Thread::threadFactoryForTest().createThread([&scope]() { scope.reset(); });
   thread->join();
 
   // The cached scope is gone, so the next request creates a new one.
   EXPECT_NE(nullptr, Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config));
+}
+
+// Test scope that hands its cleanup callback to the test instead of running it on destruction, so
+// the test decides when (and whether) the callback runs.
+class DeferredCleanupScope : public NiceMock<Stats::MockScope> {
+public:
+  DeferredCleanupScope(Stats::StatName prefix, Stats::MockStore& store,
+                       std::function<void()>& callback_out)
+      : NiceMock<Stats::MockScope>(prefix, store), callback_out_(callback_out) {}
+
+  void setCleanupCallback(std::function<void()> callback) override {
+    callback_out_ = std::move(callback);
+  }
+
+private:
+  std::function<void()>& callback_out_;
+};
+
+// The cleanup callback must erase the cache entry of an expired scope; otherwise expired entries
+// accumulate (getScope would still rebuild them, so only the cache size reveals the leak).
+TEST_F(ScopeProviderSingletonTest, CleanupCallbackErasesExpiredEntry) {
+  envoy::type::v3::Scope scope_config;
+  scope_config.set_sharing_name("erased_on_cleanup");
+
+  EXPECT_CALL(factory_context_.server_context_, serverScope())
+      .WillRepeatedly(ReturnRef(mock_store_.mockScope()));
+  EXPECT_CALL(mock_store_.mockScope(), createScope_(_, _))
+      .WillOnce([&](const std::string& name, const std::string&) {
+        auto scope_name_storage =
+            std::make_unique<Stats::StatNameDynamicStorage>(name, mock_store_.symbolTable());
+        return std::shared_ptr<Stats::Scope>(
+            new NiceMock<Stats::MockScope>(scope_name_storage->statName(), mock_store_));
+      });
+
+  Stats::ScopeSharedPtr scope =
+      Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config);
+  ASSERT_NE(scope, nullptr);
+  Stats::ScopeProviderSingletonSharedPtr provider = getProvider();
+  EXPECT_EQ(1, Stats::ScopeProviderSingletonPeer::cachedScopeCount(*provider));
+
+  scope.reset();
+  EXPECT_EQ(0, Stats::ScopeProviderSingletonPeer::cachedScopeCount(*provider));
+}
+
+// A cleanup callback that runs after a newer scope took over the same cache key must not erase the
+// newer scope's entry, otherwise the live scope is no longer shared and a duplicate gets created.
+TEST_F(ScopeProviderSingletonTest, StaleCleanupCallbackKeepsNewerScopeEntry) {
+  envoy::type::v3::Scope scope_config;
+  scope_config.set_sharing_name("stale_cleanup");
+
+  EXPECT_CALL(factory_context_.server_context_, serverScope())
+      .WillRepeatedly(ReturnRef(mock_store_.mockScope()));
+  std::function<void()> first_callback;
+  std::function<void()> second_callback;
+  int created = 0;
+  EXPECT_CALL(mock_store_.mockScope(), createScope_(_, _))
+      .Times(2)
+      .WillRepeatedly([&](const std::string& name, const std::string&) {
+        auto scope_name_storage =
+            std::make_unique<Stats::StatNameDynamicStorage>(name, mock_store_.symbolTable());
+        std::function<void()>& callback_out = created++ == 0 ? first_callback : second_callback;
+        return std::shared_ptr<Stats::Scope>(
+            new DeferredCleanupScope(scope_name_storage->statName(), mock_store_, callback_out));
+      });
+
+  Stats::ScopeSharedPtr first =
+      Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config);
+  ASSERT_NE(first, nullptr);
+  // The first scope expires, but its cleanup callback has not run yet.
+  first.reset();
+
+  // A newer scope takes over the cache key.
+  Stats::ScopeSharedPtr second =
+      Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config);
+  ASSERT_NE(second, nullptr);
+  Stats::ScopeProviderSingletonSharedPtr provider = getProvider();
+  EXPECT_EQ(1, Stats::ScopeProviderSingletonPeer::cachedScopeCount(*provider));
+
+  // The stale callback of the first scope runs late and must leave the live entry alone.
+  first_callback();
+  EXPECT_EQ(1, Stats::ScopeProviderSingletonPeer::cachedScopeCount(*provider));
+  EXPECT_EQ(second, Stats::ScopeProviderSingleton::getScope(factory_context_, scope_config));
+
+  // The callback of the live scope does erase its entry once it has expired.
+  second.reset();
+  second_callback();
+  EXPECT_EQ(0, Stats::ScopeProviderSingletonPeer::cachedScopeCount(*provider));
 }
 
 } // namespace

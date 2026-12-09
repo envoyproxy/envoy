@@ -4,6 +4,7 @@
 #include "envoy/type/v3/scope.pb.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/lock_guard.h"
 #include "source/common/protobuf/utility.h"
 
 namespace Envoy {
