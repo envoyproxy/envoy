@@ -14,6 +14,7 @@ namespace Http {
 namespace ConnectionPool {
 
 using PoolFailureReason = ::Envoy::ConnectionPool::PoolFailureReason;
+using OpenIdleConnectionResult = ::Envoy::ConnectionPool::OpenIdleConnectionResult;
 using Cancellable = ::Envoy::ConnectionPool::Cancellable;
 
 /**
@@ -113,6 +114,46 @@ public:
    */
   virtual Cancellable* newStream(Http::ResponseDecoder& response_decoder, Callbacks& callbacks,
                                  const StreamOptions& options) PURE;
+
+  /**
+   * Opens exactly one new connection, whatever the pool's current or anticipated load. Unlike
+   * maybePreconnect(), the connection is created even when existing connections have capacity, and
+   * it is created before this call returns. The pool holds it like any other connection, so it is
+   * idle once connected unless streams are pending, which it then serves.
+   *
+   * The pool does not promise to keep the connection. A connect failure purges the pool's pending
+   * streams as any connect failure does, and the cluster's idle_timeout closes the idle connection.
+   * A pool with no pending or active streams can be evicted at the cluster's max_connection_pools
+   * limit whatever idle connections it holds, and eviction destroys it at once, within the call
+   * that fetches another pool. A pool whose last connection closes is erased and deferred-deleted,
+   * while a refused call leaves a freshly fetched pool in place. So a caller fetches the pool
+   * immediately before each call and keeps neither the pool nor the HttpPoolData that wraps it past
+   * the call.
+   *
+   * The per-host and cluster connection circuit breakers apply even when the pool has no
+   * connection, and then the pool's new connection load shed point. The breakers are a backstop,
+   * not a reservation. Their limits are shared by every worker and by all other traffic to the
+   * cluster, the check reserves nothing, so concurrent workers can briefly exceed them, and a
+   * cluster's max_connections defaults to 1024 while the per-host limit defaults to unbounded. So
+   * the caller bounds how often it calls.
+   *
+   * Host health and the cluster's preconnect_enabled_metadata matcher are not read, since they gate
+   * only anticipatory connections, and the caller names the host and asks for this connection. A
+   * host that fails health checking has its HTTP pools drained with DrainExistingConnections, not
+   * DrainAndDelete, so this method still opens a connection to it. A caller that must avoid
+   * unhealthy hosts checks the host's health itself.
+   *
+   * A refusal counts no upstream_cx_overflow and no other pool, host or cluster stat, so the caller
+   * counts it. A LoadShed refusal is counted only by the load shed point's own shed_load_count.
+   *
+   * Only a pool that serves HTTP/2 alone opens a connection. Every other pool returns
+   * NotSupported.
+   *
+   * @return OpenIdleConnectionResult Opened if the connection was created, or why it was not.
+   */
+  virtual OpenIdleConnectionResult openIdleConnection() {
+    return OpenIdleConnectionResult::NotSupported;
+  }
 
   /**
    * Returns a user-friendly protocol description for logging.

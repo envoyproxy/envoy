@@ -71,18 +71,8 @@ The following example configures Envoy to use the original source for all connec
 8888. It uses Proxy Protocol to determine the downstream remote address. All upstream packets are
 marked with 123.
 
-.. code-block:: yaml
-
-  listeners:
-  - address:
-      socket_address:
-        address: 0.0.0.0
-        port_value: 8888
-    listener_filters:
-      - name: envoy.filters.listener.proxy_protocol
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol
-      - name: envoy.filters.listener.original_src
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.listener.original_src.v3.OriginalSrc
-          mark: 123
+.. yamlinclude:: _include/original-src-filter.yaml
+    :path: static_resources.listeners[name=listener_0]
+    :emphasize:
+       address
+       listener_filters
