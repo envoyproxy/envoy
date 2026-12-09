@@ -136,6 +136,25 @@ public:
   virtual Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) PURE;
 
 protected:
+  /**
+   * Implements `removeFromSetLockHeld()` given the allocator's sets for this
+   * stat type: erases this stat from `stats` and `sinked_stats` and returns the
+   * pointer held in `stats`.
+   */
+  Metric* removeFromSetsLockHeldHelper(StatSet<BaseClass>& stats,
+                                       Allocator::StatPointerSet<BaseClass>& sinked_stats)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) {
+    BaseClass* stat = this;
+    auto iter = stats.find(this->statName());
+    ASSERT(iter != stats.end());
+    if (iter != stats.end()) {
+      stat = *iter;
+      stats.erase(iter);
+    }
+    sinked_stats.erase(stat);
+    return stat;
+  }
+
   Allocator& alloc_;
 
   // ref_count_ can be incremented as an atomic, without taking a new lock, as
@@ -160,16 +179,7 @@ public:
       : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
 
   Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
-    auto iter = alloc_.counters_.find(statName());
-    ASSERT(iter != alloc_.counters_.end());
-    if (iter != alloc_.counters_.end()) {
-      Counter* counter = *iter;
-      alloc_.counters_.erase(iter);
-      alloc_.sinked_counters_.erase(counter);
-      return counter;
-    }
-    alloc_.sinked_counters_.erase(this);
-    return this;
+    return removeFromSetsLockHeldHelper(alloc_.counters_, alloc_.sinked_counters_);
   }
 
   // Stats::Counter
@@ -215,17 +225,8 @@ public:
     }
   }
 
-  Metric* removeFromSetLockHeld() override ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) {
-    auto iter = alloc_.gauges_.find(statName());
-    ASSERT(iter != alloc_.gauges_.end());
-    if (iter != alloc_.gauges_.end()) {
-      Gauge* gauge = *iter;
-      alloc_.gauges_.erase(iter);
-      alloc_.sinked_gauges_.erase(gauge);
-      return gauge;
-    }
-    alloc_.sinked_gauges_.erase(this);
-    return this;
+  Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
+    return removeFromSetsLockHeldHelper(alloc_.gauges_, alloc_.sinked_gauges_);
   }
 
   // Stats::Gauge
@@ -305,16 +306,7 @@ public:
       : StatsSharedImpl(name, alloc, tag_extracted_name, stat_name_tags) {}
 
   Metric* removeFromSetLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(alloc_.mutex_) override {
-    auto iter = alloc_.text_readouts_.find(statName());
-    ASSERT(iter != alloc_.text_readouts_.end());
-    if (iter != alloc_.text_readouts_.end()) {
-      TextReadout* text_readout = *iter;
-      alloc_.text_readouts_.erase(iter);
-      alloc_.sinked_text_readouts_.erase(text_readout);
-      return text_readout;
-    }
-    alloc_.sinked_text_readouts_.erase(this);
-    return this;
+    return removeFromSetsLockHeldHelper(alloc_.text_readouts_, alloc_.sinked_text_readouts_);
   }
 
   // Stats::TextReadout
