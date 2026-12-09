@@ -205,10 +205,10 @@ TEST_F(SchemaValidationFilterTest, AcceptsTheModelFromTheClientsPath) {
             nlohmann::json::parse(vertex_payload));
 }
 
-// The same body on the API's own path has no model anywhere.
+// A body missing `model` on the API's own path is still rejected when the schema requires it.
 TEST_F(SchemaValidationFilterTest, StillRequiresTheModelOnTheApisOwnPath) {
-  run(R"({"max_tokens":1024,"messages":[{"role":"user","content":"hi"}]})",
-      LLMProtocol::AnthropicMessages, "/v1/messages");
+  run(R"({"messages":[{"role":"user","content":"hi"}]})", LLMProtocol::OpenAiChatCompletions,
+      "/v1/chat/completions");
   expectRejected();
   EXPECT_THAT(reply_details_, testing::HasSubstr("model"));
 }
