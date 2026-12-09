@@ -347,6 +347,20 @@ func (mr *MockSpanMockRecorder) GetTraceID() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTraceID", reflect.TypeOf((*MockSpan)(nil).GetTraceID))
 }
 
+// IsSampled mocks base method.
+func (m *MockSpan) IsSampled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSampled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSampled indicates an expected call of IsSampled.
+func (mr *MockSpanMockRecorder) IsSampled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSampled", reflect.TypeOf((*MockSpan)(nil).IsSampled))
+}
+
 // Log mocks base method.
 func (m *MockSpan) Log(event string) {
 	m.ctrl.T.Helper()
@@ -512,6 +526,20 @@ func (m *MockChildSpan) GetTraceID() (shared.UnsafeEnvoyBuffer, bool) {
 func (mr *MockChildSpanMockRecorder) GetTraceID() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTraceID", reflect.TypeOf((*MockChildSpan)(nil).GetTraceID))
+}
+
+// IsSampled mocks base method.
+func (m *MockChildSpan) IsSampled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSampled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSampled indicates an expected call of IsSampled.
+func (mr *MockChildSpanMockRecorder) IsSampled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSampled", reflect.TypeOf((*MockChildSpan)(nil).IsSampled))
 }
 
 // Log mocks base method.
