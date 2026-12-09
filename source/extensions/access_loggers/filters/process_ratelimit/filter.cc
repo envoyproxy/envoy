@@ -65,10 +65,10 @@ ProcessRateLimitFilter::~ProcessRateLimitFilter() {
 
 bool ProcessRateLimitFilter::evaluate(const Formatter::Context&,
                                       const StreamInfo::StreamInfo&) const {
-  Extensions::Filters::Common::LocalRateLimit::LocalRateLimiterSharedPtr limiter;
   ENVOY_BUG(rate_limiter_->getLimiter() != nullptr,
             "rate_limiter_.limiter_ should be already set in init callback.");
-  limiter = rate_limiter_->getLimiter();
+  Extensions::Filters::Common::LocalRateLimit::LocalRateLimiterSharedPtr limiter =
+      rate_limiter_->getLimiter();
   auto result = limiter->requestAllowed({});
   if (!result.allowed) {
     stats_.denied_.inc();
