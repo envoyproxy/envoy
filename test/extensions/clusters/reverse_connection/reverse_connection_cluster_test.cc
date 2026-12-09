@@ -3856,10 +3856,11 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
 }
 
 // The onboarding checks were reviewed against every field of these messages, the cluster, its typed
-// HTTP protocol options, and the nested messages whose fields the checks read, other than the
-// transport socket and upstream config, which are checked by type. A field added to any of them
-// fails this test until someone decides whether it splits, drains, retires or evicts the pool
-// onboarding fills or closes its connections, refuses it in validateOnboardingProto() or
+// HTTP protocol options, the nested messages whose fields the checks read, other than the transport
+// socket and upstream config, which are checked by type, and the accepted codec and upstream
+// connection options, whose own nested messages hold no connection lifetime. A field added to any
+// of them fails this test until someone decides whether it splits, drains, retires or evicts the
+// pool onboarding fills or closes its connections, refuses it in validateOnboardingProto() or
 // validateOnboardingInfo() if so, and adds it here.
 TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
   constexpr absl::string_view kClassifyNewField =
