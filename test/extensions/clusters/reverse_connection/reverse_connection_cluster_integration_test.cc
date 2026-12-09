@@ -2211,7 +2211,7 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsRequestsWithou
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, Http1HandoffAfterRping) {
   DISABLE_IF_ADMIN_DISABLED;
   Http1TunnelConfig config;
-  // 1s is the smallest ping interval, since the filter truncates it to whole seconds. The first
+  // 1s is the smallest ping interval the test helper takes. The first
   // ping waits a whole interval, so a case with the default 60s sends its request before any ping.
   config.ping_interval_seconds = 1;
   config.lifecycle_log_path = TestEnvironment::temporaryPath(

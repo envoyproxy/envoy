@@ -3184,6 +3184,11 @@ TEST_F(TestUpstreamSocketManager, MissingPingIntervalIsABug) {
 
   EXPECT_ENVOY_BUG(socket_manager_->sendPingForConnection(211),
                    "reverse_tunnel: no ping interval for fd 211");
+#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
+  // Where ENVOY_BUG only logs, markSocketDead removed 211 from the idle pool.
+  EXPECT_FALSE(verifyFDToSocketItMap(211));
+  EXPECT_EQ(socket_manager_->getConnectionSocket("node-a"), nullptr);
+#endif
 
   auto mock_io = std::make_unique<NiceMock<Network::MockIoHandle>>();
   EXPECT_CALL(*mock_io, fdDoNotUse()).WillRepeatedly(Return(212));
@@ -3194,6 +3199,11 @@ TEST_F(TestUpstreamSocketManager, MissingPingIntervalIsABug) {
   });
   EXPECT_ENVOY_BUG(socket_manager_->onPingResponse(*mock_io),
                    "reverse_tunnel: no ping interval for fd 212");
+#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
+  // Where ENVOY_BUG only logs, markSocketDead removed 212 from the idle pool.
+  EXPECT_FALSE(verifyFDToSocketItMap(212));
+  EXPECT_EQ(socket_manager_->getConnectionSocket("node-b"), nullptr);
+#endif
 }
 
 TEST_F(TestUpstreamSocketManager, ShortAndSubSecondPingIntervalsPreserveMillisecondTimeouts) {

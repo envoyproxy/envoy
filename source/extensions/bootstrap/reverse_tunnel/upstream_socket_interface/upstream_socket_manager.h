@@ -227,7 +227,8 @@ private:
 
   /**
    * Re-arm the per-connection ping send timer for the given fd with jitter.
-   * No-op if the fd has no entry in fd_to_ping_send_timer_map_.
+   * No-op if the fd has no entry in fd_to_ping_send_timer_map_; if it has no entry in
+   * fd_to_ping_interval_map_, raises a bug and marks the socket dead.
    * @param fd the file descriptor whose send timer to re-arm.
    */
   void rearmPingSendTimer(int fd);
