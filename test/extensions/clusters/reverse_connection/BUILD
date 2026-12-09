@@ -16,7 +16,10 @@ envoy_package()
 envoy_extension_cc_test(
     name = "reverse_connection_cluster_test",
     srcs = ["reverse_connection_cluster_test.cc"],
-    extension_names = ["envoy.clusters.reverse_connection"],
+    extension_names = [
+        "envoy.clusters.reverse_connection",
+        "envoy.upstreams.http.reverse_tunnel",
+    ],
     rbe_pool = {
         "default": {"build": "linux_x64_small"},
         "coverage": {
@@ -35,6 +38,7 @@ envoy_extension_cc_test(
         "//source/extensions/load_balancing_policies/cluster_provided:config",
         "//source/extensions/transport_sockets/tls:config",
         "//source/extensions/upstreams/http:config",
+        "//source/extensions/upstreams/http/reverse_tunnel:config",
         "//test/common/upstream:utility_lib",
         "//test/mocks:common_lib",
         "//test/mocks/http:conn_pool_mocks",
@@ -54,7 +58,11 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/extensions/clusters/reverse_connection/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/raw_buffer/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/upstreams/http/generic/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/upstreams/http/http/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/upstreams/http/reverse_tunnel/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/upstreams/http/v3:pkg_cc_proto",
+        "@xds//xds/type/v3:pkg_cc_proto",
     ],
 )
 

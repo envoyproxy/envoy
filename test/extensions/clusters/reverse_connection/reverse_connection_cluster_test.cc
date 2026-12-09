@@ -11,6 +11,9 @@
 #include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
 #include "envoy/extensions/transport_sockets/raw_buffer/v3/raw_buffer.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/tls.pb.h"
+#include "envoy/extensions/upstreams/http/generic/v3/generic_connection_pool.pb.h"
+#include "envoy/extensions/upstreams/http/http/v3/http_connection_pool.pb.h"
+#include "envoy/extensions/upstreams/http/reverse_tunnel/v3/reverse_tunnel_codec.pb.h"
 #include "envoy/extensions/upstreams/http/v3/http_protocol_options.pb.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/stats/scope.h"
@@ -53,6 +56,7 @@
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xds/type/v3/typed_struct.pb.h"
 
 using testing::_;
 using testing::ElementsAre;
@@ -3662,12 +3666,17 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        false},
       {"TypedStructTransportSocket",
        [](Cluster& c) {
+         xds::type::v3::TypedStruct typed_struct;
+         typed_struct.set_type_url("type.googleapis.com/"
+                                   "envoy.extensions.transport_sockets.proxy_protocol.v3."
+                                   "ProxyProtocolUpstreamTransport");
          auto* transport_socket = c.mutable_transport_socket();
-         transport_socket->set_name("envoy.transport_sockets.tls");
-         transport_socket->mutable_typed_config()->set_type_url(
-             "type.googleapis.com/xds.type.v3.TypedStruct");
+         transport_socket->set_name("envoy.transport_sockets.upstream_proxy_protocol");
+         std::ignore = transport_socket->mutable_typed_config()->PackFrom(typed_struct);
        },
-       "must use a raw_buffer or tls transport socket, not xds.type.v3.TypedStruct", false},
+       "must use a raw_buffer or tls transport socket, not "
+       "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport",
+       false},
       {"TcpUpstreamConfig",
        [](Cluster& c) {
          auto* upstream_config = c.mutable_upstream_config();
@@ -3693,6 +3702,14 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
              "DefaultLocalAddressSelector");
        },
        "must not bind a source address or set a local_address_selector"},
+      {"OtherProtocolOptions",
+       [](Cluster& c) {
+         (*c.mutable_typed_extension_protocol_options())["envoy.upstreams.tcp"].set_type_url(
+             "type.googleapis.com/envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions");
+       },
+       "must set only the http and reverse tunnel codec protocol options, not "
+       "envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions",
+       false},
       {"DeprecatedMaxConnectionDuration",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3754,10 +3771,35 @@ TEST_F(ReverseConnectionClusterTest, OnboardingClusterLoads) {
       envoy::extensions::transport_sockets::raw_buffer::v3::RawBuffer());
   EXPECT_OK(loadStatus(raw_buffer));
 
+  // A transport socket wrapped in a TypedStruct is read by the type it wraps.
+  auto wrapped_raw_buffer = onboardingCluster();
+  xds::type::v3::TypedStruct typed_struct;
+  typed_struct.set_type_url(
+      "type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer");
+  wrapped_raw_buffer.mutable_transport_socket()->set_name("envoy.transport_sockets.raw_buffer");
+  std::ignore =
+      wrapped_raw_buffer.mutable_transport_socket()->mutable_typed_config()->PackFrom(typed_struct);
+  EXPECT_OK(loadStatus(wrapped_raw_buffer));
+
+  // The reverse tunnel codec's drain is operator driven, as a cluster update's is.
+  auto drain_codec = onboardingCluster();
+  envoy::extensions::upstreams::http::reverse_tunnel::v3::ReverseTunnelUpstreamCodecOptions
+      codec_options;
+  codec_options.set_enable_drain_with_goaway(true);
+  std::ignore =
+      (*drain_codec.mutable_typed_extension_protocol_options())
+          ["envoy.extensions.upstreams.http.reverse_tunnel.v3.ReverseTunnelUpstreamCodecOptions"]
+              .PackFrom(codec_options);
+  EXPECT_OK(loadStatus(drain_codec));
+
   // Both upstream factories hand a request that is not CONNECT to the HTTP pool.
-  for (const absl::string_view type :
-       {"envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto",
-        "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto"}) {
+  for (const std::string& type :
+       {std::string(envoy::extensions::upstreams::http::generic::v3::GenericConnectionPoolProto::
+                        descriptor()
+                            ->full_name()),
+        std::string(
+            envoy::extensions::upstreams::http::http::v3::HttpConnectionPoolProto::descriptor()
+                ->full_name())}) {
     auto upstream_config = onboardingCluster();
     upstream_config.mutable_upstream_config()->set_name("upstream");
     upstream_config.mutable_upstream_config()->mutable_typed_config()->set_type_url(

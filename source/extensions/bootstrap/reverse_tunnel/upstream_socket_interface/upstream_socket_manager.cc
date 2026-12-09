@@ -818,8 +818,8 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
 
   // Re-arm the per-connection send timer with jitter.
   rearmPingSendTimer(fd);
-  // Nothing below reads the socket's per-fd state, and the re-arm skips an erased event, so the
-  // socket can be handed over from here.
+  // Nothing below reads the socket's per-fd state but the re-arm's lookup, which skips an erased
+  // event, so the socket can be handed over from here.
   fd_in_ping_read_ = previous_fd_in_ping_read;
   rearm_read_event();
 }

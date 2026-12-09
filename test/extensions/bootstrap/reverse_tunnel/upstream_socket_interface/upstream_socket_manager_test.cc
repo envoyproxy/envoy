@@ -3247,7 +3247,8 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPingStillUnanswer
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
 }
 
-// The hand-off removes the socket's read event, so a call from inside that event is refused.
+// The hand-off removes the socket's read event and per-fd state, so a call from inside that
+// event's read, before the read is done with them, is refused.
 TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnReadEvent) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(959),
                                        std::chrono::seconds(30));
@@ -3281,6 +3282,23 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnR
   // Outside the read event, the same socket is handed over.
   EXPECT_EQ(socket_manager_->onboardSocket(959, onboarding), TunnelOnboardingResult::Onboarded);
   EXPECT_NE(taken, nullptr);
+}
+
+// Once the read is done with the socket's state, its final re-arm can hand the socket over.
+TEST_F(TestUpstreamSocketManager, OnboardingIsAllowedFromTheReadEventsFinalRearm) {
+  auto* file_event = new NiceMock<Event::MockFileEvent>();
+  EXPECT_CALL(dispatcher_, createFileEvent_(963, _, Event::PlatformDefaultTriggerType, _))
+      .WillOnce(Return(file_event));
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(963),
+                                       std::chrono::seconds(30));
+  // No connect takes the socket here, so the event is not destroyed inside its own call.
+  FakeTunnelOnboarding onboarding;
+  TunnelOnboardingResult at_rearm = TunnelOnboardingResult::NotEnabled;
+  EXPECT_CALL(*file_event, registerEventIfEmulatedEdge(Event::FileReadyType::Read))
+      .WillOnce([&](uint32_t) { at_rearm = socket_manager_->onboardSocket(963, onboarding); });
+  readOnIdleSocket(963, "RPING");
+  EXPECT_EQ(at_rearm, TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
 }
 
 // A socket that closes with a ping unanswered leaves nothing that refuses a new socket on its FD.

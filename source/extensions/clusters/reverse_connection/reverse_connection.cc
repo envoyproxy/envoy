@@ -650,24 +650,42 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
     return refuseOnboarding(cluster,
                             "must not set transport_socket_matches or transport_socket_matcher");
   }
+  // Each type is read as Envoy reads it to pick the factory, through a TypedStruct.
   if (cluster.has_transport_socket()) {
-    const absl::string_view type =
-        TypeUtil::typeUrlToDescriptorFullName(cluster.transport_socket().typed_config().type_url());
-    if (type != "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer" &&
-        type != "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext") {
+    const absl::StatusOr<std::string> type =
+        Config::Utility::getFactoryTypeOrStatus(cluster.transport_socket().typed_config());
+    RETURN_IF_NOT_OK_REF(type.status());
+    if (*type != "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer" &&
+        *type != "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext") {
       return refuseOnboarding(
-          cluster, absl::StrCat("must use a raw_buffer or tls transport socket, not ", type));
+          cluster, absl::StrCat("must use a raw_buffer or tls transport socket, not ", *type));
     }
   }
   // Only these two factories hand a request whose route has no connect_config to the cluster's
-  // HTTP pool, so any other is refused. A factory is named by its own type URL.
+  // HTTP pool, so any other is refused.
   if (cluster.has_upstream_config()) {
-    const absl::string_view type =
-        TypeUtil::typeUrlToDescriptorFullName(cluster.upstream_config().typed_config().type_url());
-    if (type != "envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto" &&
-        type != "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto") {
+    const absl::StatusOr<std::string> type =
+        Config::Utility::getFactoryTypeOrStatus(cluster.upstream_config().typed_config());
+    RETURN_IF_NOT_OK_REF(type.status());
+    if (*type != "envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto" &&
+        *type != "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto") {
       return refuseOnboarding(
-          cluster, absl::StrCat("must use the generic or http upstream_config, not ", type));
+          cluster, absl::StrCat("must use the generic or http upstream_config, not ", *type));
+    }
+  }
+  // Any protocol options extension can replace the connection's codec, so only the HTTP protocol
+  // options and the reverse tunnel codec, whose drain an operator starts as a cluster update
+  // does, are accepted until another is reviewed.
+  for (const auto& [name, options] : cluster.typed_extension_protocol_options()) {
+    const absl::StatusOr<std::string> type = Config::Utility::getFactoryTypeOrStatus(options);
+    RETURN_IF_NOT_OK_REF(type.status());
+    if (*type != "envoy.extensions.upstreams.http.v3.HttpProtocolOptions" &&
+        *type !=
+            "envoy.extensions.upstreams.http.reverse_tunnel.v3.ReverseTunnelUpstreamCodecOptions") {
+      return refuseOnboarding(
+          cluster,
+          absl::StrCat("must set only the http and reverse tunnel codec protocol options, not ",
+                       *type));
     }
   }
   if (cluster.connection_pool_per_downstream_connection()) {
