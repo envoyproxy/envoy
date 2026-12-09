@@ -56,6 +56,7 @@ MockFilterChainFactory::~MockFilterChainFactory() = default;
 MockUpstreamStreamFilterCallbacks::MockUpstreamStreamFilterCallbacks() {
   ON_CALL(*this, upstreamStreamInfo()).WillByDefault(ReturnRef(upstream_stream_info_));
   ON_CALL(*this, downstreamStreamInfo()).WillByDefault(ReturnRef(downstream_stream_info_));
+  ON_CALL(*this, localReplyStreamInfo()).WillByDefault(ReturnRef(upstream_stream_info_));
   ON_CALL(*this, upstreamStreamOptions()).WillByDefault(ReturnRef(stream_options_));
 }
 

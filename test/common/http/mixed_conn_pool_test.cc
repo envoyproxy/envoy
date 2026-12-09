@@ -75,6 +75,16 @@ public:
   uint32_t expected_capacity_{1024};
 };
 
+// A pool that negotiates HTTP/1 or HTTP/2 by ALPN refuses to open an idle connection and creates
+// none.
+TEST_F(MixedConnPoolImplTest, OpenIdleConnectionNotSupported) {
+  EXPECT_CALL(dispatcher_, createClientConnection_(testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported,
+            conn_pool_->openIdleConnection());
+  EXPECT_TRUE(conn_pool_->isIdle());
+}
+
 TEST_F(MixedConnPoolImplTest, AlpnTest) {
   auto& fallback = conn_pool_->transportSocketOptions()->applicationProtocolFallback();
   ASSERT_EQ(2, fallback.size());

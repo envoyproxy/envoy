@@ -276,26 +276,53 @@ ConnPoolImplBase::tryCreateNewConnection(float global_preconnect_ratio) {
   if (can_create_connection || (ready_clients_.empty() && busy_clients_.empty() &&
                                 connecting_clients_.empty() && early_data_clients_.empty())) {
     ENVOY_LOG(debug, "creating a new connection (connecting={})", connecting_clients_.size());
-    ActiveClientPtr client = instantiateActiveClient();
-    if (client.get() == nullptr) {
-      ENVOY_LOG(trace, "connection creation failed");
+    if (!createNewClient()) {
       return ConnectionResult::FailedToCreateConnection;
     }
-    ASSERT(client->state() == ActiveClient::State::Connecting, dumpState());
-    ENVOY_BUG(std::numeric_limits<uint64_t>::max() - connecting_stream_capacity_ >=
-                  client->currentUnusedCapacity(),
-              dumpState());
-    ASSERT(client->real_host_description_);
-    // Increase the connecting capacity to reflect the streams this connection can serve.
-    incrConnectingAndConnectedStreamCapacity(client->currentUnusedCapacity(), *client);
-    LinkedList::moveIntoList(std::move(client), owningList(client->state()));
-    assertCapacityCountsAreCorrect();
     return can_create_connection ? ConnectionResult::CreatedNewConnection
                                  : ConnectionResult::CreatedButRateLimited;
   } else {
     ENVOY_LOG(trace, "not creating a new connection: connection constrained");
     return ConnectionResult::NoConnectionRateLimited;
   }
+}
+
+bool ConnPoolImplBase::createNewClient() {
+  ActiveClientPtr client = instantiateActiveClient();
+  if (client.get() == nullptr) {
+    ENVOY_LOG(trace, "connection creation failed");
+    return false;
+  }
+  ASSERT(client->state() == ActiveClient::State::Connecting, dumpState());
+  ENVOY_BUG(std::numeric_limits<uint64_t>::max() - connecting_stream_capacity_ >=
+                client->currentUnusedCapacity(),
+            dumpState());
+  ASSERT(client->real_host_description_);
+  // Increase the connecting capacity to reflect the streams this connection can serve.
+  incrConnectingAndConnectedStreamCapacity(client->currentUnusedCapacity(), *client);
+  LinkedList::moveIntoList(std::move(client), owningList(client->state()));
+  assertCapacityCountsAreCorrect();
+  return true;
+}
+
+OpenIdleConnectionResult ConnPoolImplBase::openIdleConnectionImpl() {
+  if (is_draining_for_deletion_ || deferred_deleting_) {
+    return OpenIdleConnectionResult::Draining;
+  }
+  // Unlike tryCreateNewConnection(), an empty pool gets no exception from the connection circuit
+  // breakers, since no pending stream waits on this connection. A refusal counts no overflow, so
+  // the caller counts it. The breakers come before the load shed point, since shouldShedLoad()
+  // counts a shed and reports an accepted load to its feedback triggers.
+  if (!host_->canCreateConnection(priority_)) {
+    return OpenIdleConnectionResult::Overflow;
+  }
+  if (create_new_connection_load_shed_ != nullptr &&
+      create_new_connection_load_shed_->shouldShedLoad()) {
+    return OpenIdleConnectionResult::LoadShed;
+  }
+  ENVOY_LOG(debug, "creating an idle connection (connecting={})", connecting_clients_.size());
+  return createNewClient() ? OpenIdleConnectionResult::Opened
+                           : OpenIdleConnectionResult::ConnectionFailure;
 }
 
 void ConnPoolImplBase::attachStreamToClient(Envoy::ConnectionPool::ActiveClient& client,
