@@ -353,6 +353,7 @@ public:
     const std::string& mirror_prefix = Config::TagNames::get().MIRROR_PREFIX;
     const std::string& response_code_class = Config::TagNames::get().RESPONSE_CODE_CLASS;
     const std::string& tcp_prefix = Config::TagNames::get().TCP_PREFIX;
+    const std::string& transport_socket_match = Config::TagNames::get().TRANSPORT_SOCKET_MATCH;
     const std::string& worker_id = Config::TagNames::get().WORKER_ID;
     const std::string& xds_resource_name = Config::TagNames::get().XDS_RESOURCE_NAME;
 
@@ -364,6 +365,10 @@ public:
         {"cluster.cluster_0.membership_total",
          "cluster.membership_total",
          {{cluster_name, "cluster_0"}}},
+        // Transport socket match scope, `source/common/upstream/transport_socket_match_impl.cc`.
+        {"cluster.cluster_0.transport_socket.default.match_total",
+         "cluster.transport_socket.match_total",
+         {{cluster_name, "cluster_0"}, {transport_socket_match, "default"}}},
         // Listener scope keyed by address, `source/common/listener_manager/listener_impl.cc`.
         {absl::StrCat("listener.", mainListenerScope(), ".downstream_cx_total"),
          "listener.downstream_cx_total",

@@ -1059,6 +1059,56 @@ TEST_F(TransportSocketMatcherReuseTest, ReusedFactoryDoesNotKeepTheBuildingScope
   EXPECT_EQ(first_a, &resolveFactory(*second, "a"));
 }
 
+TEST_F(TransportSocketMatcherReuseTest, MatchStatsUseLegacyNamesWhenGuardDisabled) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.restart_features.transport_socket_match_stats", "false"}});
+  envoy::config::core::v3::Metadata metadata;
+  TestUtility::loadFromYaml(R"EOF(
+filter_metadata:
+  envoy.transport_socket_match: { pod: "a" }
+  envoy.lb: { type: "a" }
+)EOF",
+                            metadata);
+
+  // Legacy transport_socket_matches.
+  auto legacy = build({matchYaml("a", "a1")}, nullptr);
+  Stats::Counter& legacy_matched = legacy->resolve(&metadata, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.a.total_match_count", legacy_matched.name());
+  EXPECT_TRUE(legacy_matched.tags().empty());
+  Stats::Counter& legacy_fallback = legacy->resolve(nullptr, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.default.total_match_count", legacy_fallback.name());
+  EXPECT_TRUE(legacy_fallback.tags().empty());
+
+  // transport_socket_matcher.
+  xds::type::matcher::v3::Matcher matcher;
+  TestUtility::loadFromYaml(R"EOF(
+matcher_tree:
+  input:
+    name: envoy.matching.inputs.endpoint_metadata
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.transport_socket.v3.EndpointMetadataInput
+      filter: envoy.lb
+      path:
+      - key: type
+  exact_match_map:
+    map:
+      "a":
+        action:
+          name: envoy.matching.action.transport_socket.name
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.transport_socket.v3.TransportSocketNameAction
+            name: a
+)EOF",
+                            matcher);
+  auto with_matcher = build({matchYaml("a", "a1")}, nullptr, 0, makeOptRefFromPtr(&matcher));
+  Stats::Counter& matcher_matched = with_matcher->resolve(&metadata, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.a.total_match_count", matcher_matched.name());
+  EXPECT_TRUE(matcher_matched.tags().empty());
+  Stats::Counter& matcher_fallback = with_matcher->resolve(nullptr, nullptr).stats_.match_total_;
+  EXPECT_EQ("transport_socket_match.test.default.total_match_count", matcher_fallback.name());
+  EXPECT_TRUE(matcher_fallback.tags().empty());
+}
+
 // The reuse key covers the cluster config apart from its matches and endpoints.
 TEST(TransportSocketMatcherReuseKeyTest, IgnoresOnlyMatchesAndEndpoints) {
   envoy::config::cluster::v3::Cluster cluster;
