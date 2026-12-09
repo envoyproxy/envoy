@@ -52,30 +52,8 @@ TCP proxy filter to delay upstream connection establishment using
 
 Example configuration:
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.rbac
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC
-        stat_prefix: tcp
-        rules:
-          policies:
-            "require-mtls":
-              permissions:
-              - any: true
-              principals:
-              - authenticated:
-                  principal_name:
-                    exact: "spiffe://cluster.local/ns/default/sa/frontend"
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: backend
-        upstream_connect_mode: ON_DOWNSTREAM_DATA
-        max_early_data_bytes: 8192
+.. yamlinclude:: _include/rbac-filter-tcp-proxy.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
 
 In this configuration:
 
