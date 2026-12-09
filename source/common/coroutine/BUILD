@@ -142,3 +142,22 @@ envoy_cc_library(
         ":task_lib",
     ],
 )
+
+envoy_cc_library(
+    name = "http_client_lib",
+    srcs = [
+        "http_client.cc",
+    ],
+    hdrs = [
+        "http_client.h",
+    ],
+    deps = [
+        ":coroutine_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/http:async_client_interface",
+        "//envoy/stream_info:stream_info_interface",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/types:variant",
+    ],
+)
