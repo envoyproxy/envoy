@@ -26,7 +26,6 @@ namespace RequestInfo {
 
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiRequest;
-using HttpFilters::AiProtocolManager::LlmBindingRead;
 using HttpFilters::AiProtocolManager::LocalReplier;
 namespace FilterStateKeys = HttpFilters::AiProtocolManager::FilterStateKeys;
 
@@ -93,9 +92,8 @@ void RequestInfoFilter::publish(const AiRequest& request) {
 
   // The path names the model, and sometimes the streaming mode, under the binding the request
   // arrived in: Gemini's own, or Vertex AI's for Gemini and Claude.
-  const std::optional<LlmBindingRead>& arrived = request.bindingRead();
-  const RequestAttributes attrs = extractRequestAttributes(
-      request.protocol(), request.json(), arrived.has_value() ? &*arrived : nullptr);
+  const RequestAttributes attrs =
+      extractRequestAttributes(request.protocol(), request.json(), request.bindingRead());
   envoy::data::ai::v3::RequestInfo record = toProto(attrs);
   if (config_->tokensPerByte().has_value()) {
     record.mutable_estimated_input_tokens()->set_value(

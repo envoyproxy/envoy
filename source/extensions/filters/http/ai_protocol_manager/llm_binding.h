@@ -95,6 +95,31 @@ struct LlmBindingRead {
   std::optional<bool> stream;
 };
 
+// The binding a client path matched, before looking at the body or headers.
+struct LlmBindingMatch {
+  LlmBindingConstSharedPtr binding;
+  // The API binding layered under `binding` when the caller named `binding`; null otherwise.
+  LlmBindingConstSharedPtr api_binding;
+  // What the binding's URI pattern matched; empty when the binding has no pattern.
+  UriPattern::Match path_match;
+};
+
+// Matches `path` under `binding` (with `api_binding` filling any empty parts), or under the first
+// of `api_binding` and `client_bindings` when `binding` is null. Returns nullopt if none matches.
+std::optional<LlmBindingMatch>
+matchClientPath(const LlmBindingConstSharedPtr& binding,
+                const LlmBindingConstSharedPtr& api_binding,
+                absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path);
+
+// Evaluates a cached `match` against `body` (and `header` when set) without mutating `body`, so
+// callers see edits made by earlier filters without re-running URI matching.
+LlmBindingRead readMatchedBinding(const LlmBindingMatch& match, const nlohmann::json& body,
+                                  const HeaderLookup& header = {});
+
+// Evaluates `match` against `body` and `header`, then applies the body edits to `body`.
+LlmBindingRead applyMatchedBinding(const LlmBindingMatch& match, nlohmann::json& body,
+                                   const HeaderLookup& header);
+
 // Reads `path` into `body` under `binding`, with `api_binding` filling the parts it leaves empty,
 // or, when `binding` is null, under the first of `api_binding` and `client_bindings` that matches.
 // `{model}` and, where its spellings differ in the path, the `{unary|stream}` choice become the
@@ -106,21 +131,6 @@ std::optional<LlmBindingRead>
 readClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
                absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
                nlohmann::json& body, const HeaderLookup& header);
-
-// What `readClientPath` would read, with `body` left as it is: for a filter that needs the
-// request's model or streaming mode but must not change what goes upstream, which only a
-// transcoder restores. Headers are not read.
-std::optional<LlmBindingRead>
-peekClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
-               absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
-               const nlohmann::json& body);
-
-// Finishes a read `peekClientPath` made under the same `binding` and `api_binding`, leaving
-// `body` and `read` as `readClientPath` would. The headers the binding writes are recorded from
-// `header` now rather than at the peek, since a filter in between may have edited them.
-void applyClientRead(LlmBindingRead& read, const LlmBindingConstSharedPtr& binding,
-                     const LlmBindingConstSharedPtr& api_binding, nlohmann::json& body,
-                     const HeaderLookup& header);
 
 // Renders the path for `body` under `binding`, with `api_binding` filling the parts it leaves
 // empty, and applies its mutations in order: body edits to `body`, header edits to `headers` for

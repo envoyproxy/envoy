@@ -2728,12 +2728,11 @@ absl::Status transcodeRequest(const DialectTranscodePack& pack, TranscodeDirecti
   ctx.unresolved = false;
   const HeaderLookup header = headerLookup(ctx);
   if (direction == TranscodeDirection::ToIr) {
-    // The rules then see what the path names as if the body had named it. The filters ahead read
-    // the same bindings without the edits, and a leg handed their read applies it here.
-    if (ctx.client_read != nullptr) {
-      ctx.read = *ctx.client_read;
-      if (ctx.read.has_value()) {
-        applyClientRead(*ctx.read, ctx.request_binding, pack.binding, json, header);
+    // Rules see what the path names as if the body had named it. Reusing `client_match` avoids
+    // re-running URI matching while still evaluating against the current body and headers.
+    if (ctx.client_match != nullptr) {
+      if (ctx.client_match->has_value()) {
+        ctx.read = applyMatchedBinding(**ctx.client_match, json, header);
       }
     } else {
       ctx.read = readClientPath(ctx.request_binding, pack.binding, pack.client_bindings,

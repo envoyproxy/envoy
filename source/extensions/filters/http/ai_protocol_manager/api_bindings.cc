@@ -94,18 +94,17 @@ const ApiBindings& apiBindings(LLMProtocol protocol) {
   CONSTRUCT_ON_FIRST_USE(ApiBindings);
 }
 
-std::optional<LlmBindingRead> peekClientPath(LLMProtocol protocol,
-                                             const LlmBindingConstSharedPtr& binding,
-                                             absl::string_view path, const nlohmann::json& body) {
+std::optional<LlmBindingMatch> matchClientPath(LLMProtocol protocol,
+                                               const LlmBindingConstSharedPtr& binding,
+                                               absl::string_view path) {
   const ApiBindings& api = apiBindings(protocol);
-  return peekClientPath(binding, api.api, api.client, path, body);
+  return matchClientPath(binding, api.api, api.client, path);
 }
 
-std::function<std::optional<LlmBindingRead>(LLMProtocol protocol, const nlohmann::json& body)>
-clientPathReader(absl::string_view path, LlmBindingConstSharedPtr binding) {
-  return [path = std::string(path), binding = std::move(binding)](LLMProtocol protocol,
-                                                                  const nlohmann::json& body) {
-    return peekClientPath(protocol, binding, path, body);
+std::function<std::optional<LlmBindingMatch>(LLMProtocol protocol)>
+clientPathMatcher(absl::string_view path, LlmBindingConstSharedPtr binding) {
+  return [path = std::string(path), binding = std::move(binding)](LLMProtocol protocol) {
+    return matchClientPath(protocol, binding, path);
   };
 }
 

@@ -74,52 +74,67 @@ TEST(AiRequestTest, ExternalRefsSurviveTheWrapper) {
   EXPECT_EQ(*decoded, ref);
 }
 
-// However many filters ask, the path is read once.
-TEST(AiRequestTest, BindingReadRunsTheReaderOnce) {
+// The path matcher runs once per protocol, while bindingRead() evaluates against the live body.
+TEST(AiRequestTest, BindingMatchRunsOnceAndBindingReadSeesBodyEdits) {
   int runs = 0;
+  const absl::StatusOr<LlmBindingConstSharedPtr> binding =
+      LlmBinding::parse("/gw/{model}/{messages|stream}");
+  ASSERT_OK(binding);
   JsonWithExtBuf index;
   index.setJson(nlohmann::json{{"max_tokens", 8}});
-  AiRequest request(std::move(index), LLMProtocol::GeminiGenerateContent,
-                    [&runs](LLMProtocol protocol, const nlohmann::json& body) {
+  AiRequest request(std::move(index), LLMProtocol::AnthropicMessages,
+                    [&runs, binding = *binding](LLMProtocol protocol) {
                       ++runs;
-                      EXPECT_EQ(protocol, LLMProtocol::GeminiGenerateContent);
-                      EXPECT_EQ(body["max_tokens"], 8);
-                      LlmBindingRead read;
-                      read.model = "gemini-2.5-pro";
-                      return std::make_optional(std::move(read));
+                      EXPECT_EQ(protocol, LLMProtocol::AnthropicMessages);
+                      LlmBindingMatch match;
+                      match.binding = binding;
+                      match.path_match.model = "from-path";
+                      return std::make_optional(std::move(match));
                     });
 
-  const std::optional<LlmBindingRead>& first = request.bindingRead();
-  ASSERT_TRUE(first.has_value());
-  EXPECT_EQ(first->model, "gemini-2.5-pro");
-  EXPECT_EQ(&request.bindingRead(), &first);
+  const std::optional<LlmBindingMatch>& first_match = request.bindingMatch();
+  ASSERT_TRUE(first_match.has_value());
+  EXPECT_EQ(&request.bindingMatch(), &first_match);
+
+  const std::optional<LlmBindingRead> before_edit = request.bindingRead();
+  ASSERT_TRUE(before_edit.has_value());
+  EXPECT_EQ(before_edit->model, "from-path");
+  EXPECT_TRUE(before_edit->model_from_path);
+
+  // Setting `model` in the body must be seen by later bindingRead() calls without re-matching.
+  request.json()["model"] = "from-body";
+  const std::optional<LlmBindingRead> after_edit = request.bindingRead();
+  ASSERT_TRUE(after_edit.has_value());
+  EXPECT_EQ(after_edit->model, "from-path");
+  EXPECT_FALSE(after_edit->model_from_path);
   EXPECT_EQ(runs, 1);
 }
 
-// Another protocol has other bindings, so its read is made afresh; a path that matched nothing is
-// saved like any other read.
-TEST(AiRequestTest, SetProtocolDropsTheSavedRead) {
+// Another protocol has other bindings, so its match is made afresh; a path that matched nothing is
+// saved like any other match.
+TEST(AiRequestTest, SetProtocolDropsTheSavedMatch) {
   std::vector<LLMProtocol> asked;
-  AiRequest request(JsonWithExtBuf(), LLMProtocol::Unspecified,
-                    [&asked](LLMProtocol protocol, const nlohmann::json&) {
-                      asked.push_back(protocol);
-                      return std::optional<LlmBindingRead>();
-                    });
+  AiRequest request(JsonWithExtBuf(), LLMProtocol::Unspecified, [&asked](LLMProtocol protocol) {
+    asked.push_back(protocol);
+    return std::optional<LlmBindingMatch>();
+  });
 
+  EXPECT_FALSE(request.bindingMatch().has_value());
   EXPECT_FALSE(request.bindingRead().has_value());
   request.setProtocol(LLMProtocol::Unspecified);
-  EXPECT_FALSE(request.bindingRead().has_value());
+  EXPECT_FALSE(request.bindingMatch().has_value());
   EXPECT_EQ(asked.size(), 1);
 
   request.setProtocol(LLMProtocol::AnthropicMessages);
-  EXPECT_FALSE(request.bindingRead().has_value());
+  EXPECT_FALSE(request.bindingMatch().has_value());
   ASSERT_EQ(asked.size(), 2);
   EXPECT_EQ(asked[1], LLMProtocol::AnthropicMessages);
 }
 
-// A request built without a reader, as most tests build one, reads nothing.
-TEST(AiRequestTest, BindingReadIsEmptyWithoutAReader) {
+// A request built without a matcher, as most tests build one, matches nothing.
+TEST(AiRequestTest, BindingMatchIsEmptyWithoutAMatcher) {
   AiRequest request{JsonWithExtBuf()};
+  EXPECT_FALSE(request.bindingMatch().has_value());
   EXPECT_FALSE(request.bindingRead().has_value());
 }
 

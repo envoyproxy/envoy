@@ -349,6 +349,7 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   if (!named_binding.ok()) {
     ENVOY_LOG(debug, "ai_protocol_manager: rejecting request: filter state `{}`: {}",
               FilterStateKeys::BindingRequest, named_binding.status().message());
+    config_->stats().request_binding_error_.inc();
     payload_rejected_ = true;
     decoder_callbacks_->sendLocalReply(
         Http::Code::InternalServerError,
@@ -583,7 +584,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
                                              "ai_protocol_manager_filter_rejected");
         },
         config_->alwaysSerializeRequest(), request_protocol_,
-        clientPathReader(request_headers_->getPathValue(), request_binding_));
+        clientPathMatcher(request_headers_->getPathValue(), request_binding_));
   } else {
     decode_manager_->replay(0, decode_manager_->length(), std::move(on_complete));
   }

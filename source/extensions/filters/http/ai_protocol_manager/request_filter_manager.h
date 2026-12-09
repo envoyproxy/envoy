@@ -40,7 +40,7 @@ public:
                        Http::RequestHeaderMap* request_headers = nullptr,
                        LocalReplyFn local_reply_fn = nullptr, bool always_serialize = true,
                        LLMProtocol request_protocol = LLMProtocol::Unspecified,
-                       AiRequest::BindingReader binding_reader = nullptr);
+                       AiRequest::BindingMatcher binding_matcher = nullptr);
   ~RequestFilterManager();
 
   // Starts the request filter pipeline and sink coroutines.

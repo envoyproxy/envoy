@@ -243,86 +243,6 @@ writtenHeaders(const std::vector<const LlmBinding::Mutation*>& edits, const Head
   return written;
 }
 
-// Reads the path and `body` under `binding` without modifying `body`, so `peekClientPath` and
-// `readClientPath` always agree on what matched.
-std::optional<LlmBindingRead> readRequest(const LlmBinding& binding, const LlmBinding* api_binding,
-                                          absl::string_view path, const nlohmann::json& body,
-                                          const HeaderLookup& header) {
-  LlmBindingRead read;
-  const std::vector<const LlmBinding::Mutation*> edits = editsOf(binding, api_binding);
-  if (const UriPattern* pattern = patternOf(binding, api_binding); pattern != nullptr) {
-    std::optional<UriPattern::Match> match = pattern->match(path);
-    if (!match.has_value()) {
-      return std::nullopt;
-    }
-    // A field the binding removes has the path as its only home, so the path's value wins. A path
-    // that does not name the streaming mode leaves the body's.
-    if (body.is_object()) {
-      if (!match->model.empty() && (removes(edits, ModelField) || !body.contains(ModelField))) {
-        read.model_from_path = true;
-      }
-      if (match->stream.has_value()) {
-        if (removes(edits, StreamField)) {
-          read.stream = *match->stream;
-        } else if (*match->stream && !body.contains(StreamField)) {
-          read.stream = true;
-        }
-      }
-    }
-    read.model = std::move(match->model);
-    read.path_variables = std::move(match->variables);
-  }
-  // Record provider-specific body fields and headers so the caller can strip them and avoid
-  // leaking them when routing to a different provider.
-  read.written_headers = writtenHeaders(edits, header);
-  if (body.is_object()) {
-    for (const LlmBinding::Mutation* mutation : edits) {
-      if (mutation->isHeader() || !mutation->value.has_value()) {
-        continue;
-      }
-      // `model` and `stream` belong to the request and were settled above. Stripping them here
-      // would lose the body's values when those are the ones that stand.
-      if (mutation->body_field == ModelField || mutation->body_field == StreamField) {
-        continue;
-      }
-      if (const auto field = body.find(mutation->body_field); field != body.end()) {
-        read.written_fields.emplace(mutation->body_field, *field);
-      }
-    }
-  }
-  return read;
-}
-
-// `readRequest` under the first of the bindings that matches.
-std::optional<LlmBindingRead>
-readFirstMatch(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
-               absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
-               const nlohmann::json& body, const HeaderLookup& header) {
-  const auto read_under = [&](const LlmBindingConstSharedPtr& candidate,
-                              const LlmBinding* api) -> std::optional<LlmBindingRead> {
-    std::optional<LlmBindingRead> read = readRequest(*candidate, api, path, body, header);
-    if (read.has_value()) {
-      read->binding = candidate;
-    }
-    return read;
-  };
-  if (binding != nullptr) {
-    return read_under(binding, api_binding.get());
-  }
-  if (api_binding != nullptr) {
-    if (std::optional<LlmBindingRead> read = read_under(api_binding, nullptr); read.has_value()) {
-      return read;
-    }
-  }
-  for (const LlmBindingConstSharedPtr& client_binding : client_bindings) {
-    if (std::optional<LlmBindingRead> read = read_under(client_binding, nullptr);
-        read.has_value()) {
-      return read;
-    }
-  }
-  return std::nullopt;
-}
-
 // Writes what `read` decided into `body`.
 void editBody(const LlmBindingRead& read, nlohmann::json& body) {
   if (!body.is_object()) {
@@ -404,35 +324,99 @@ absl::StatusOr<LlmBindingConstSharedPtr> LlmBinding::parse(absl::string_view tex
   return create(proto);
 }
 
-std::optional<LlmBindingRead>
-readClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
-               absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
-               nlohmann::json& body, const HeaderLookup& header) {
-  std::optional<LlmBindingRead> read =
-      readFirstMatch(binding, api_binding, client_bindings, path, body, header);
-  if (read.has_value()) {
-    editBody(*read, body);
+std::optional<LlmBindingMatch> matchClientPath(
+    const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
+    absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path) {
+  const auto match_under =
+      [&](const LlmBindingConstSharedPtr& candidate,
+          const LlmBindingConstSharedPtr& api) -> std::optional<LlmBindingMatch> {
+    LlmBindingMatch matched;
+    if (const UriPattern* pattern = patternOf(*candidate, api.get()); pattern != nullptr) {
+      std::optional<UriPattern::Match> path_match = pattern->match(path);
+      if (!path_match.has_value()) {
+        return std::nullopt;
+      }
+      matched.path_match = *std::move(path_match);
+    }
+    matched.binding = candidate;
+    matched.api_binding = api;
+    return matched;
+  };
+  if (binding != nullptr) {
+    return match_under(binding, api_binding);
+  }
+  if (api_binding != nullptr) {
+    if (std::optional<LlmBindingMatch> matched = match_under(api_binding, nullptr);
+        matched.has_value()) {
+      return matched;
+    }
+  }
+  for (const LlmBindingConstSharedPtr& client_binding : client_bindings) {
+    if (std::optional<LlmBindingMatch> matched = match_under(client_binding, nullptr);
+        matched.has_value()) {
+      return matched;
+    }
+  }
+  return std::nullopt;
+}
+
+LlmBindingRead readMatchedBinding(const LlmBindingMatch& match, const nlohmann::json& body,
+                                  const HeaderLookup& header) {
+  LlmBindingRead read;
+  read.binding = match.binding;
+  read.model = match.path_match.model;
+  read.path_variables = match.path_match.variables;
+  const std::vector<const LlmBinding::Mutation*> edits =
+      editsOf(*match.binding, match.api_binding.get());
+  if (body.is_object()) {
+    // A field the binding removes has the path as its only home, so the path wins.
+    if (!match.path_match.model.empty() &&
+        (removes(edits, ModelField) || !body.contains(ModelField))) {
+      read.model_from_path = true;
+    }
+    if (match.path_match.stream.has_value()) {
+      if (removes(edits, StreamField)) {
+        read.stream = *match.path_match.stream;
+      } else if (*match.path_match.stream && !body.contains(StreamField)) {
+        read.stream = true;
+      }
+    }
+    for (const LlmBinding::Mutation* mutation : edits) {
+      if (mutation->isHeader() || !mutation->value.has_value()) {
+        continue;
+      }
+      // `model` and `stream` were settled above; stripping them here would drop body values.
+      if (mutation->body_field == ModelField || mutation->body_field == StreamField) {
+        continue;
+      }
+      if (const auto field = body.find(mutation->body_field); field != body.end()) {
+        read.written_fields.emplace(mutation->body_field, *field);
+      }
+    }
+  }
+  if (header) {
+    read.written_headers = writtenHeaders(edits, header);
   }
   return read;
 }
 
-void applyClientRead(LlmBindingRead& read, const LlmBindingConstSharedPtr& binding,
-                     const LlmBindingConstSharedPtr& api_binding, nlohmann::json& body,
-                     const HeaderLookup& header) {
-  if (read.binding != nullptr) {
-    // As when it was read: only a binding the caller names takes the API's edits too.
-    const LlmBinding* api = binding != nullptr ? api_binding.get() : nullptr;
-    read.written_headers = writtenHeaders(editsOf(*read.binding, api), header);
-  }
+LlmBindingRead applyMatchedBinding(const LlmBindingMatch& match, nlohmann::json& body,
+                                   const HeaderLookup& header) {
+  LlmBindingRead read = readMatchedBinding(match, body, header);
   editBody(read, body);
+  return read;
 }
 
 std::optional<LlmBindingRead>
-peekClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
+readClientPath(const LlmBindingConstSharedPtr& binding, const LlmBindingConstSharedPtr& api_binding,
                absl::Span<const LlmBindingConstSharedPtr> client_bindings, absl::string_view path,
-               const nlohmann::json& body) {
-  const HeaderLookup no_headers = [](absl::string_view) { return std::optional<std::string>(); };
-  return readFirstMatch(binding, api_binding, client_bindings, path, body, no_headers);
+               nlohmann::json& body, const HeaderLookup& header) {
+  std::optional<LlmBindingMatch> matched =
+      matchClientPath(binding, api_binding, client_bindings, path);
+  if (!matched.has_value()) {
+    return std::nullopt;
+  }
+  return applyMatchedBinding(*matched, body, header);
 }
 
 absl::StatusOr<std::optional<std::string>>

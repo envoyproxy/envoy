@@ -36,7 +36,7 @@ namespace {
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
 using HttpFilters::AiProtocolManager::BufferManager;
-using HttpFilters::AiProtocolManager::clientPathReader;
+using HttpFilters::AiProtocolManager::clientPathMatcher;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FilterManager;
 using HttpFilters::AiProtocolManager::InMemoryExternalBufferFactory;
@@ -91,7 +91,7 @@ public:
           completed = true;
         },
         /*request_headers=*/nullptr, /*local_reply_fn=*/nullptr, /*always_serialize=*/true,
-        protocol, clientPathReader(path, request_binding_));
+        protocol, clientPathMatcher(path, request_binding_));
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }

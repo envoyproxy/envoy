@@ -18,11 +18,14 @@ namespace RequestInfo {
 namespace {
 
 using HttpFilters::AiProtocolManager::JsonWithExtBuf;
+using HttpFilters::AiProtocolManager::LlmBindingConstSharedPtr;
+using HttpFilters::AiProtocolManager::LlmBindingMatch;
 using HttpFilters::AiProtocolManager::LlmBindingRead;
 using HttpFilters::AiProtocolManager::LLMProtocol;
 using HttpFilters::AiProtocolManager::llmProtocolName;
+using HttpFilters::AiProtocolManager::matchClientPath;
 using HttpFilters::AiProtocolManager::MaxStringValueSize;
-using HttpFilters::AiProtocolManager::peekClientPath;
+using HttpFilters::AiProtocolManager::readMatchedBinding;
 
 nlohmann::json parse(const std::string& json) {
   nlohmann::json result = nlohmann::json::parse(json, nullptr, /*allow_exceptions=*/false);
@@ -30,11 +33,18 @@ nlohmann::json parse(const std::string& json) {
   return result;
 }
 
+// What `AiRequest::bindingRead()` hands the filter: the path matched, then read against the body.
+std::optional<LlmBindingRead> readPath(LLMProtocol protocol,
+                                       const LlmBindingConstSharedPtr& binding,
+                                       absl::string_view path, const nlohmann::json& json) {
+  const std::optional<LlmBindingMatch> match = matchClientPath(protocol, binding, path);
+  return match.has_value() ? std::make_optional(readMatchedBinding(*match, json)) : std::nullopt;
+}
+
 // As the filter reads: the path under the API's own bindings, then the body.
 RequestAttributes extractJson(LLMProtocol protocol, const nlohmann::json& json,
                               absl::string_view path = "/v1/chat/completions") {
-  const std::optional<LlmBindingRead> arrived = peekClientPath(protocol, nullptr, path, json);
-  return extractRequestAttributes(protocol, json, arrived.has_value() ? &*arrived : nullptr);
+  return extractRequestAttributes(protocol, json, readPath(protocol, nullptr, path, json));
 }
 
 RequestAttributes extract(LLMProtocol protocol, const std::string& json,
@@ -217,10 +227,10 @@ TEST(RequestInfoExtractorTest, GeminiUnderAPrefixReadsOnlyWithABinding) {
           "/gemini/{version}/models/{model}:{generateContent|streamGenerateContent?alt=sse}");
   ASSERT_TRUE(binding.ok());
   const std::optional<LlmBindingRead> arrived =
-      peekClientPath(LLMProtocol::GeminiGenerateContent, *binding, path, json);
+      readPath(LLMProtocol::GeminiGenerateContent, *binding, path, json);
   ASSERT_TRUE(arrived.has_value());
   const RequestAttributes bound =
-      extractRequestAttributes(LLMProtocol::GeminiGenerateContent, json, &*arrived);
+      extractRequestAttributes(LLMProtocol::GeminiGenerateContent, json, arrived);
   EXPECT_EQ(bound.model, "gemini-2.5-pro");
   EXPECT_EQ(bound.stream, false);
   EXPECT_FALSE(bound.malformed);
@@ -259,13 +269,13 @@ TEST(RequestInfoExtractorTest, ReadsTheGivenBinding) {
   ASSERT_TRUE(gateway.ok());
   const nlohmann::json json = parse(R"({"model":"from-body"})");
   std::optional<LlmBindingRead> arrived =
-      peekClientPath(LLMProtocol::OpenAiChatCompletions, *gateway, "/gw/gpt-4o/chat-stream", json);
+      readPath(LLMProtocol::OpenAiChatCompletions, *gateway, "/gw/gpt-4o/chat-stream", json);
   ASSERT_TRUE(arrived.has_value());
   RequestAttributes attrs =
-      extractRequestAttributes(LLMProtocol::OpenAiChatCompletions, json, &*arrived);
+      extractRequestAttributes(LLMProtocol::OpenAiChatCompletions, json, arrived);
   EXPECT_EQ(attrs.model, "from-body"); // The binding keeps `model` in the body.
   EXPECT_EQ(attrs.stream, true);       // The path named it; the body did not.
-  attrs = extractRequestAttributes(LLMProtocol::OpenAiChatCompletions, json, nullptr);
+  attrs = extractRequestAttributes(LLMProtocol::OpenAiChatCompletions, json, std::nullopt);
   EXPECT_FALSE(attrs.stream.has_value());
 }
 

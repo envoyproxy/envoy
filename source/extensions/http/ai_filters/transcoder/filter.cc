@@ -31,6 +31,7 @@ using HttpFilters::AiProtocolManager::FieldPathSegment;
 using HttpFilters::AiProtocolManager::FlattenJsonField;
 using HttpFilters::AiProtocolManager::HeaderMutation;
 using HttpFilters::AiProtocolManager::LlmBindingConstSharedPtr;
+using HttpFilters::AiProtocolManager::LlmBindingMatch;
 using HttpFilters::AiProtocolManager::LlmBindingObject;
 using HttpFilters::AiProtocolManager::LlmBindingRead;
 using HttpFilters::AiProtocolManager::LlmBindingReadObject;
@@ -151,7 +152,7 @@ Coroutine::Task<absl::Status> TranscoderFilter::decode(AiRequestReceiver receive
   }
 
   if (config_->requestHandling() == TranscoderProto::DIRECTION_UNSPECIFIED) {
-    request_model_ = modelFromPath();
+    request_model_ = modelFromPath(*request);
     co_return co_await std::move(propagate_request)(std::move(request));
   }
 
@@ -312,10 +313,14 @@ absl::StatusOr<TranscoderFilter::Instructions> TranscoderFilter::readInstruction
   return instructions;
 }
 
-std::string TranscoderFilter::modelFromPath() const {
+std::string TranscoderFilter::modelFromPath(const AiRequest& request) const {
   if (const LlmBindingRead* read = LlmBindingReadObject::fromFilterState(*filter_state_);
       read != nullptr) {
     return read->model;
+  }
+  if (request.protocol() == source_protocol_) {
+    const std::optional<LlmBindingMatch>& match = request.bindingMatch();
+    return match.has_value() ? match->path_match.model : "";
   }
   return config_->engine().modelFromRequestPath(source_protocol_, request_headers_.getPathValue(),
                                                 request_binding_);
@@ -342,10 +347,10 @@ absl::Status TranscoderFilter::transcodeRequest(AiRequest& request,
     return std::string(values[0]->value().getStringView());
   };
   ctx.request_binding = request_binding_;
-  // The read the filters ahead shared is for the request's protocol, so it is this leg's only
-  // when that is this filter's dialect.
+  // The cached path match is for the request protocol, so reuse it only when it matches our
+  // source dialect.
   if (leg->direction == TranscodeDirection::ToIr && request.protocol() == source_protocol_) {
-    ctx.client_read = &request.bindingRead();
+    ctx.client_match = &request.bindingMatch();
   }
   ctx.arrived = LlmBindingReadObject::fromFilterState(*filter_state_);
   if (instructions.response_binding != nullptr) {
@@ -373,7 +378,7 @@ absl::Status TranscoderFilter::transcodeRequest(AiRequest& request,
     ENVOY_LOG(debug, "transcoder: the request binding does not match the request path `{}`",
               ctx.request_path);
   }
-  request_model_ = !ctx.ir_model.empty() ? std::move(ctx.ir_model) : modelFromPath();
+  request_model_ = !ctx.ir_model.empty() ? std::move(ctx.ir_model) : modelFromPath(request);
   if (ctx.rewritten_path.has_value()) {
     request_headers_.setPath(*ctx.rewritten_path);
   }

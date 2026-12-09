@@ -30,10 +30,9 @@ struct RequestAttributes {
 // readers then go away.
 // `arrived` is what the request's path named under the binding it came in, when one matched:
 // the model and the streaming mode it decided take precedence over the body's.
-RequestAttributes
-extractRequestAttributes(HttpFilters::AiProtocolManager::LLMProtocol protocol,
-                         const nlohmann::json& json,
-                         const HttpFilters::AiProtocolManager::LlmBindingRead* arrived);
+RequestAttributes extractRequestAttributes(
+    HttpFilters::AiProtocolManager::LLMProtocol protocol, const nlohmann::json& json,
+    const std::optional<HttpFilters::AiProtocolManager::LlmBindingRead>& arrived);
 
 } // namespace RequestInfo
 } // namespace AiFilters

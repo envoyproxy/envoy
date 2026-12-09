@@ -54,7 +54,7 @@ using HttpFilters::AiProtocolManager::AiRequestReceiver;
 using HttpFilters::AiProtocolManager::AiResponseStreamPropagator;
 using HttpFilters::AiProtocolManager::AiResponseStreamReceiver;
 using HttpFilters::AiProtocolManager::BufferManager;
-using HttpFilters::AiProtocolManager::clientPathReader;
+using HttpFilters::AiProtocolManager::clientPathMatcher;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FieldPathSegment;
 using HttpFilters::AiProtocolManager::FilterManager;
@@ -201,7 +201,7 @@ public:
           local_reply_code_ = code;
           local_reply_details_ = std::move(details);
         },
-        /*always_serialize=*/true, request_protocol_, binding_reader_);
+        /*always_serialize=*/true, request_protocol_, binding_matcher_);
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
     }
@@ -296,10 +296,10 @@ public:
   // The resolved client binding and the route's backend binding for `makeContext()`.
   LlmBindingConstSharedPtr request_binding_;
   LlmBindingConstSharedPtr route_response_binding_;
-  // What the request itself carries: its protocol and its reader of the client's path. Unset by
+  // What the request itself carries: its protocol and its matcher for the client path. Unset by
   // default, so a filter reads the path itself unless a test sets both.
   LLMProtocol request_protocol_{LLMProtocol::Unspecified};
-  AiRequest::BindingReader binding_reader_;
+  AiRequest::BindingMatcher binding_matcher_;
 
   absl::Status status_;
   bool completed_{false};
@@ -711,12 +711,12 @@ TEST_F(TranscoderFilterTest, RequestBindingLiftsTheModelFromTheClientsPath) {
   EXPECT_EQ(read->model, "claude-sonnet-4-5");
 }
 
-// A `TO_IR` leg applies the read the request already holds instead of matching the path again.
-// The reader here answers for another path, and that answer is the one the body gets.
-TEST_F(TranscoderFilterTest, ToIrAppliesTheReadTheRequestHolds) {
+// A `TO_IR` leg applies the cached path match the request holds instead of matching the path
+// again. The matcher here answers for another path, and that answer is the one the body gets.
+TEST_F(TranscoderFilterTest, ToIrAppliesTheMatchTheRequestHolds) {
   request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
   request_protocol_ = LLMProtocol::AnthropicMessages;
-  binding_reader_ = clientPathReader("/anthropic/from-the-request/stream", request_binding_);
+  binding_matcher_ = clientPathMatcher("/anthropic/from-the-request/stream", request_binding_);
 
   runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
                   R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
@@ -731,11 +731,11 @@ TEST_F(TranscoderFilterTest, ToIrAppliesTheReadTheRequestHolds) {
   EXPECT_EQ(read->model, "from-the-request");
 }
 
-// The request's read is made for the request's protocol. When that is not this filter's dialect,
+// The request's match is made for the request's protocol. When that is not this filter's dialect,
 // the leg reads the path itself.
 TEST_F(TranscoderFilterTest, ToIrReadsThePathItselfForAnotherProtocol) {
   request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
-  binding_reader_ = clientPathReader("/anthropic/from-the-request/stream", request_binding_);
+  binding_matcher_ = clientPathMatcher("/anthropic/from-the-request/stream", request_binding_);
 
   runSingleDecode(TranscoderProto::TO_IR, LLMProtocol::AnthropicMessages,
                   R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})",
@@ -744,6 +744,68 @@ TEST_F(TranscoderFilterTest, ToIrReadsThePathItselfForAnotherProtocol) {
   ASSERT_TRUE(status_.ok()) << status_;
   const nlohmann::json out = forwarded();
   EXPECT_EQ(out["model"], "claude-sonnet-4-5");
+}
+
+// An observer peeking `bindingRead()` before a mutating filter sets `body["model"]` must not cause
+// `TO_IR` to overwrite the mutated body model with the path model when the binding keeps `model`.
+TEST_F(TranscoderFilterTest, ToIrRespectsBodyModelSetAfterEarlierPeek) {
+  class PeekAndMutateFilter : public AiFilter {
+  public:
+    Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
+                                         AiRequestPropagator propagate_request,
+                                         LocalReplier) override {
+      ASSIGN_OR_CO_RETURN(AiRequestPtr request, co_await std::move(receive_request)());
+      const std::optional<LlmBindingRead> before = request->bindingRead();
+      EXPECT_TRUE(before.has_value());
+      EXPECT_TRUE(before->model_from_path);
+      request->json()["model"] = "mutated-in-body";
+      co_return co_await std::move(propagate_request)(std::move(request));
+    }
+  };
+
+  request_binding_ = *LlmBinding::parse("/anthropic/{model}/{messages|stream}");
+  request_protocol_ = LLMProtocol::AnthropicMessages;
+  int matches = 0;
+  binding_matcher_ = [&matches,
+                      matcher = clientPathMatcher("/anthropic/from-path/messages",
+                                                  request_binding_)](LLMProtocol protocol) {
+    ++matches;
+    return matcher(protocol);
+  };
+  request_headers_ = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                    {":path", "/anthropic/from-path/messages"}};
+
+  runDecodeChain({std::make_shared<PeekAndMutateFilter>(),
+                  std::make_shared<TranscoderFilter>(makeConfig(TranscoderProto::TO_IR),
+                                                     makeContext(LLMProtocol::AnthropicMessages))},
+                 R"({"max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]})");
+
+  ASSERT_TRUE(status_.ok()) << status_;
+  EXPECT_EQ(forwarded()["model"], "mutated-in-body");
+  EXPECT_EQ(matches, 1);
+}
+
+// A response only transcoder (`request_handling` unset) reuses the cached path match on
+// `AiRequest` for `modelFromPath` instead of re-matching the request headers.
+TEST_F(TranscoderFilterTest, ResponseOnlyTranscoderReusesCachedPathMatch) {
+  target_protocol_ = LLMProtocol::GeminiGenerateContent;
+  request_protocol_ = LLMProtocol::GeminiGenerateContent;
+  binding_matcher_ =
+      clientPathMatcher("/v1beta/models/cached-model:generateContent", request_binding_);
+  request_headers_ = Http::TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", "/v1beta/models/header-model:generateContent"}};
+
+  auto transcoder = std::make_shared<TranscoderFilter>(
+      makeConfig(TranscoderProto::DIRECTION_UNSPECIFIED, TranscoderProto::TO_IR),
+      makeContext(LLMProtocol::GeminiGenerateContent));
+  FilterManager manager({transcoder});
+  runDecodeChain(manager, R"({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]})");
+  ASSERT_TRUE(status_.ok()) << status_;
+
+  const std::string wire = runResponse(
+      manager, R"({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]})",
+      /*sse=*/false);
+  EXPECT_EQ(nlohmann::json::parse(wire)["model"], "cached-model");
 }
 
 // The bindings an instance applies follow its request leg, so the AI Protocol Manager can count a

@@ -127,7 +127,7 @@ void readGeminiGenerateContent(const nlohmann::json& json, RequestAttributes& at
 } // namespace
 
 RequestAttributes extractRequestAttributes(LLMProtocol protocol, const nlohmann::json& json,
-                                           const LlmBindingRead* arrived) {
+                                           const std::optional<LlmBindingRead>& arrived) {
   RequestAttributes attrs;
   attrs.llm_protocol = protocol;
   switch (protocol) {
@@ -147,7 +147,7 @@ RequestAttributes extractRequestAttributes(LLMProtocol protocol, const nlohmann:
     readCommon(json, attrs);
     break;
   }
-  if (arrived != nullptr) {
+  if (arrived.has_value()) {
     readArrived(*arrived, attrs);
   }
   return attrs;

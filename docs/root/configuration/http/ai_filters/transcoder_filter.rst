@@ -142,8 +142,9 @@ the binding it arrived in gets those fields and headers back as the client sent 
 
 A binding that does not parse, or one that needs a path variable the client's path did not hold,
 is a misconfiguration of the proxy, not of the client: the request fails with a ``500``
-(rejected by the AI Protocol Manager for ``envoy.ai.binding.request``, or counted by
-``unresolved`` for ``envoy.ai.binding.response`` and unresolved variables). A request binding
+(rejected by the AI Protocol Manager and counted by its ``request_binding_error`` for
+``envoy.ai.binding.request``, or counted by ``unresolved`` for ``envoy.ai.binding.response`` and
+unresolved variables). A request binding
 that does not match the path reads nothing and is logged at debug.
 
 ``envoy.ai.binding.request`` is resolved by the AI Protocol Manager before the AI filter chain

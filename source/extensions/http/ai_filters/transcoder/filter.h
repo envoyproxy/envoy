@@ -98,8 +98,9 @@ using TranscoderFilterConfigSharedPtr = std::shared_ptr<const TranscoderFilterCo
 // its API is carried on HTTP. A filter ahead of this one, such as a model router or an ext_proc
 // callout, can override any of that for one request through the transcoding instructions in
 // filter state (`HttpFilters::AiProtocolManager::FilterStateKeys`): the backend's dialect, the
-// binding the client's request arrived in, the binding the backend expects, and the model to send
-// upstream. Whatever is not set keeps its route and built-in default.
+// binding the backend expects, and the model to send upstream. The binding the client's request
+// arrived in is resolved by the AI Protocol Manager before this chain runs, so only an HTTP
+// filter ahead of it can set that one. Whatever is not set keeps its route and built-in default.
 class TranscoderFilter : public HttpFilters::AiProtocolManager::AiFilter,
                          public Logger::Loggable<Logger::Id::ai_protocol_manager> {
 public:
@@ -142,10 +143,10 @@ private:
   // Leaves what a request `ToIr` leg read in this stream's `envoy.ai.binding.read`, for the
   // backend-side leg and for field access.
   void recordRead(HttpFilters::AiProtocolManager::LlmBindingRead&& read);
-  // The model the client's path names, for a request that leaves this instance without the IR's:
-  // what a request leg recorded, or else the path read again under `request_binding_`. Called
-  // before the path is rewritten.
-  std::string modelFromPath() const;
+  // The model the client path names, for a request that leaves this instance without the IR's:
+  // what a request leg recorded, else the cached path match on `request`, or a fallback path read.
+  // Called before the path is rewritten.
+  std::string modelFromPath(const HttpFilters::AiProtocolManager::AiRequest& request) const;
 
   // The engine leg that transcodes this stream's response as `kind`, or `std::nullopt` when the
   // response passes through: response transcoding is off, or the dialect it needs is unknown.

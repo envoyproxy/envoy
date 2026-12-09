@@ -406,19 +406,21 @@ TEST(LlmBindingReadTest, SaysWhatThePathDecided) {
   EXPECT_FALSE(arrived->stream.has_value()); // A unary spelling adds nothing to a body without it.
 }
 
-// `peekClientPath` is `readClientPath` with the body left alone: same read, same first match.
-TEST(LlmBindingReadTest, PeekReadsWithoutEditing) {
+// Reading a match leaves the body alone and says what `readClientPath` would: same first match.
+TEST(LlmBindingReadTest, ReadingAMatchDoesNotEdit) {
   const LlmBindingConstSharedPtr own = parseOk(GeminiApi);
   const std::vector<LlmBindingConstSharedPtr> clients{parseOk(VertexClaude)};
   const nlohmann::json body = nlohmann::json::parse(
       R"({"model": "from-body", "anthropic_version": "vertex-2023-10-16", "max_tokens": 8})");
   const nlohmann::json original = body;
+  const auto peek = [&](absl::string_view path) -> std::optional<LlmBindingRead> {
+    const std::optional<LlmBindingMatch> match = matchClientPath(nullptr, own, clients, path);
+    return match.has_value() ? std::make_optional(readMatchedBinding(*match, body)) : std::nullopt;
+  };
 
   std::optional<LlmBindingRead> peeked =
-      peekClientPath(nullptr, own, clients,
-                     "/v1/projects/acme/locations/us-east5/publishers/anthropic/models/"
-                     "claude-opus-5:streamRawPredict",
-                     body);
+      peek("/v1/projects/acme/locations/us-east5/publishers/anthropic/models/"
+           "claude-opus-5:streamRawPredict");
   ASSERT_TRUE(peeked.has_value());
   EXPECT_EQ(peeked->binding, clients.front());
   EXPECT_EQ(peeked->model, "claude-opus-5");
@@ -429,13 +431,13 @@ TEST(LlmBindingReadTest, PeekReadsWithoutEditing) {
   EXPECT_TRUE(peeked->written_headers.empty()); // Headers are not read.
   EXPECT_EQ(body, original);
 
-  peeked = peekClientPath(nullptr, own, clients, "/v1beta/models/g:generateContent", body);
+  peeked = peek("/v1beta/models/g:generateContent");
   ASSERT_TRUE(peeked.has_value());
   EXPECT_EQ(peeked->binding, own);
   EXPECT_TRUE(peeked->model_from_path);
   EXPECT_EQ(peeked->stream, false);
   EXPECT_EQ(body, original);
-  EXPECT_FALSE(peekClientPath(nullptr, own, clients, "/v1/messages", body).has_value());
+  EXPECT_FALSE(peek("/v1/messages").has_value());
 
   // The same as a read would say, on the same body.
   nlohmann::json edited = body;
@@ -745,9 +747,9 @@ TEST(LlmBindingHeaderTest, TheSameBindingRestoresTheClientsHeader) {
   EXPECT_THAT(describe(headers), ::testing::ElementsAre("anthropic-version: 2023-06-01"));
 }
 
-// A peek applied later leaves the body and the read as a read would, taking the headers as they
-// are by then: a filter between the two may have edited them.
-TEST(LlmBindingHeaderTest, ApplyingAPeekReadsTheHeadersThen) {
+// Applying a cached path match evaluates the live body and headers, so edits made by earlier
+// filters are respected without re-running URI matching.
+TEST(LlmBindingHeaderTest, ApplyingAMatchedBindingReadsLiveBodyAndHeaders) {
   const LlmBindingConstSharedPtr api = parseOk(GeminiApi);
   const LlmBindingConstSharedPtr header_only = parseOk(
       R"({"header_mutations": [{"append": {"header": {"key": "x-goog-user-project", "value": "{project}"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}}]})");
@@ -755,29 +757,44 @@ TEST(LlmBindingHeaderTest, ApplyingAPeekReadsTheHeadersThen) {
   const Headers later{{"x-goog-user-project", "later"}};
 
   nlohmann::json body = nlohmann::json::parse(R"({"model": "from-body"})");
-  std::optional<LlmBindingRead> peeked = peekClientPath(header_only, api, {}, path, body);
-  ASSERT_TRUE(peeked.has_value());
-  EXPECT_TRUE(peeked->written_headers.empty());
-  applyClientRead(*peeked, header_only, api, body, lookup(later));
+  const std::optional<LlmBindingMatch> matched = matchClientPath(header_only, api, {}, path);
+  ASSERT_TRUE(matched.has_value());
+  const LlmBindingRead peeked = readMatchedBinding(*matched, body);
+  EXPECT_TRUE(peeked.written_headers.empty());
+  const LlmBindingRead applied = applyMatchedBinding(*matched, body, lookup(later));
 
   nlohmann::json read_body = nlohmann::json::parse(R"({"model": "from-body"})");
   const std::optional<LlmBindingRead> arrived = read(header_only, path, read_body, api, later);
   ASSERT_TRUE(arrived.has_value());
   EXPECT_EQ(body, read_body);
   EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "m", "stream": false})"));
-  EXPECT_THAT(peeked->written_headers,
+  EXPECT_THAT(applied.written_headers,
               ::testing::ElementsAre(::testing::Pair("x-goog-user-project", "later")));
-  EXPECT_EQ(peeked->written_headers, arrived->written_headers);
+  EXPECT_EQ(applied.written_headers, arrived->written_headers);
 
-  // With no binding of the caller's, the one that matched stands alone, as when it was read.
+  // With no binding of the caller's, the one that matched stands alone.
   const LlmBindingConstSharedPtr anthropic = parseOk(AnthropicApi);
   body = nlohmann::json::parse(R"({"model": "m"})");
-  peeked = peekClientPath(nullptr, anthropic, {}, "/v1/messages", body);
-  ASSERT_TRUE(peeked.has_value());
-  applyClientRead(*peeked, nullptr, anthropic, body, lookup({{"anthropic-version", "2024-01-01"}}));
-  EXPECT_THAT(peeked->written_headers,
+  const std::optional<LlmBindingMatch> anthropic_match =
+      matchClientPath(nullptr, anthropic, {}, "/v1/messages");
+  ASSERT_TRUE(anthropic_match.has_value());
+  const LlmBindingRead anthropic_applied =
+      applyMatchedBinding(*anthropic_match, body, lookup({{"anthropic-version", "2024-01-01"}}));
+  EXPECT_THAT(anthropic_applied.written_headers,
               ::testing::ElementsAre(::testing::Pair("anthropic-version", "2024-01-01")));
   EXPECT_EQ(body, nlohmann::json::parse(R"({"model": "m"})"));
+
+  // A binding that keeps `model` in the body sees a `model` added after an earlier peek.
+  const LlmBindingConstSharedPtr keeps_model = parseOk("/gw/{model}");
+  const std::optional<LlmBindingMatch> gw_match =
+      matchClientPath(keeps_model, nullptr, {}, "/gw/from-path");
+  ASSERT_TRUE(gw_match.has_value());
+  body = nlohmann::json::object();
+  EXPECT_TRUE(readMatchedBinding(*gw_match, body).model_from_path);
+  body["model"] = "set-by-filter";
+  const LlmBindingRead gw_applied = applyMatchedBinding(*gw_match, body, lookup({}));
+  EXPECT_FALSE(gw_applied.model_from_path);
+  EXPECT_EQ(body["model"], "set-by-filter");
 }
 
 // A header edit is handed back whatever the body is; a failure hands back none.

@@ -35,7 +35,7 @@ using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiFilterSharedPtr;
 using HttpFilters::AiProtocolManager::AiRequest;
 using HttpFilters::AiProtocolManager::BufferManager;
-using HttpFilters::AiProtocolManager::clientPathReader;
+using HttpFilters::AiProtocolManager::clientPathMatcher;
 using HttpFilters::AiProtocolManager::FakeBridge;
 using HttpFilters::AiProtocolManager::FilterManager;
 using HttpFilters::AiProtocolManager::InMemoryExternalBufferFactory;
@@ -55,7 +55,7 @@ public:
 
   absl::Status decodeSync(AiRequest& request, LocalReplier) override {
     seen_ = request.protocol();
-    if (const std::optional<LlmBindingRead>& read = request.bindingRead(); read.has_value()) {
+    if (const std::optional<LlmBindingRead> read = request.bindingRead(); read.has_value()) {
       seen_path_model_ = read->model;
     }
     return absl::OkStatus();
@@ -99,10 +99,9 @@ public:
           reply_details_ = std::move(details);
         },
         /*always_serialize=*/true, declared_protocol,
-        [this, read = clientPathReader(path, request_binding_)](LLMProtocol protocol,
-                                                                const nlohmann::json& body) {
+        [this, match = clientPathMatcher(path, request_binding_)](LLMProtocol protocol) {
           ++path_reads_;
-          return read(protocol, body);
+          return match(protocol);
         });
     for (int i = 0; i < 20; ++i) {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);

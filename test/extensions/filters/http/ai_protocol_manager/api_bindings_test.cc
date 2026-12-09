@@ -14,7 +14,8 @@ namespace {
 std::optional<LlmBindingRead> peek(LLMProtocol protocol, absl::string_view path,
                                    const nlohmann::json& body = nlohmann::json::object(),
                                    const LlmBindingConstSharedPtr& binding = nullptr) {
-  return peekClientPath(protocol, binding, path, body);
+  const std::optional<LlmBindingMatch> match = matchClientPath(protocol, binding, path);
+  return match.has_value() ? std::make_optional(readMatchedBinding(*match, body)) : std::nullopt;
 }
 
 TEST(ApiBindingsTest, EachApiHasItsOwnLayouts) {
@@ -138,26 +139,24 @@ TEST(ApiBindingsTest, AGivenBindingReplacesTheApis) {
   EXPECT_EQ(read->binding, *gateway);
 }
 
-// The reader an `AiRequest` runs holds the path and the binding, and peeks under the protocol it
-// is asked for.
-TEST(ApiBindingsTest, ClientPathReaderPeeksTheHeldPath) {
-  const auto own = clientPathReader("/v1beta/models/gemini-2.5-pro:streamGenerateContent", nullptr);
-  const std::optional<LlmBindingRead> read =
-      own(LLMProtocol::GeminiGenerateContent, nlohmann::json::object());
-  ASSERT_TRUE(read.has_value());
-  EXPECT_EQ(read->model, "gemini-2.5-pro");
-  EXPECT_EQ(read->stream, true);
-  EXPECT_TRUE(read->written_headers.empty());
-  EXPECT_FALSE(own(LLMProtocol::AnthropicMessages, nlohmann::json::object()).has_value());
+// The matcher an `AiRequest` runs holds the path and the binding, and matches under the protocol
+// it is asked for.
+TEST(ApiBindingsTest, ClientPathMatcherMatchesTheHeldPath) {
+  const auto own =
+      clientPathMatcher("/v1beta/models/gemini-2.5-pro:streamGenerateContent", nullptr);
+  const std::optional<LlmBindingMatch> match = own(LLMProtocol::GeminiGenerateContent);
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ(match->path_match.model, "gemini-2.5-pro");
+  EXPECT_EQ(match->path_match.stream, true);
+  EXPECT_FALSE(own(LLMProtocol::AnthropicMessages).has_value());
 
   const absl::StatusOr<LlmBindingConstSharedPtr> gateway = LlmBinding::parse("/gw/{model}");
   ASSERT_TRUE(gateway.ok());
-  const auto bound = clientPathReader("/gw/g", *gateway);
-  const std::optional<LlmBindingRead> under_binding =
-      bound(LLMProtocol::GeminiGenerateContent, nlohmann::json::object());
+  const auto bound = clientPathMatcher("/gw/g", *gateway);
+  const std::optional<LlmBindingMatch> under_binding = bound(LLMProtocol::GeminiGenerateContent);
   ASSERT_TRUE(under_binding.has_value());
   EXPECT_EQ(under_binding->binding, *gateway);
-  EXPECT_EQ(under_binding->model, "g");
+  EXPECT_EQ(under_binding->path_match.model, "g");
 }
 
 } // namespace

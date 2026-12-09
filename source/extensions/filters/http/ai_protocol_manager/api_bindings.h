@@ -28,17 +28,15 @@ struct ApiBindings {
 // `protocol`'s bindings; both empty for an API Envoy knows no layout of.
 const ApiBindings& apiBindings(LLMProtocol protocol);
 
-// What `path` names for a `protocol` request under `binding` -- the route's or filter state's,
-// null when neither names one -- or else under the API's own bindings, with `body` left as it is.
-// nullopt when no binding matches.
-std::optional<LlmBindingRead> peekClientPath(LLMProtocol protocol,
-                                             const LlmBindingConstSharedPtr& binding,
-                                             absl::string_view path, const nlohmann::json& body);
+// Matches `path` for a `protocol` request under `binding` (or the API's own bindings when null).
+std::optional<LlmBindingMatch> matchClientPath(LLMProtocol protocol,
+                                               const LlmBindingConstSharedPtr& binding,
+                                               absl::string_view path);
 
-// `peekClientPath` with `path` and `binding` held, for `AiRequest::bindingRead()` to run once per
-// request. `path` is copied so the reader does not depend on the request's headers staying alive.
-std::function<std::optional<LlmBindingRead>(LLMProtocol protocol, const nlohmann::json& body)>
-clientPathReader(absl::string_view path, LlmBindingConstSharedPtr binding);
+// `matchClientPath` with `path` and `binding` held, so `AiRequest` caches one path match per
+// protocol. `path` is copied so the matcher does not depend on the request headers staying alive.
+std::function<std::optional<LlmBindingMatch>(LLMProtocol protocol)>
+clientPathMatcher(absl::string_view path, LlmBindingConstSharedPtr binding);
 
 } // namespace AiProtocolManager
 } // namespace HttpFilters

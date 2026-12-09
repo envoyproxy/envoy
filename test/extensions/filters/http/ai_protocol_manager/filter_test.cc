@@ -1683,6 +1683,7 @@ TEST_F(AiProtocolManagerFilterStateTest, UnparseableRequestBindingFilterStateFai
   EXPECT_EQ(local_reply_calls_, 1);
   EXPECT_EQ(local_reply_code_, Http::Code::InternalServerError);
   EXPECT_EQ(local_reply_details_, "ai_protocol_manager_invalid_request_binding");
+  EXPECT_EQ(counterValue("request_binding_error"), 1);
 
   Buffer::OwnedImpl body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
   EXPECT_EQ(filter_->decodeData(body, true), Http::FilterDataStatus::StopIterationNoBuffer);

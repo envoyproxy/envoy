@@ -52,7 +52,7 @@ absl::Status SchemaValidationFilter::decodeSync(AiRequest& request, LocalReplier
   // TODO(penguingao): validate as the parser streams, rejecting an invalid field before the
   // payload ends.
   constexpr absl::string_view ModelInPath[] = {"model"};
-  const std::optional<LlmBindingRead>& arrived = request.bindingRead();
+  const std::optional<LlmBindingRead> arrived = request.bindingRead();
   const absl::Status status =
       schema->validateRequest(request.json(), arrived.has_value() && arrived->model_from_path
                                                   ? absl::MakeConstSpan(ModelInPath)
