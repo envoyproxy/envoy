@@ -1100,6 +1100,35 @@ TEST(GetThreadLocalSocketManager, ReturnsNullWhenInterfaceMissing) {
   EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
 }
 
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsHonorsEmitDetailedStatsFalse) {
+  setupThreadLocalSlot();
+
+  // Normal cluster emits detailed per-node/per-cluster gauges.
+  extension_->updateConnectionStats("cluster-node", "cluster-a", true, false, true);
+  // Ephemeral node skips detailed gauges while still updating per-worker aggregate totals.
+  extension_->updateConnectionStats("eph-node", "eph-node", true, false, false);
+
+  auto find_gauge = [&](const std::string& suffix) -> Stats::GaugeOptConstRef {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(suffix) != std::string::npos) {
+        return *gauge;
+      }
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_TRUE(find_gauge("reverse_connections.nodes.cluster-node").has_value());
+  EXPECT_EQ(find_gauge("reverse_connections.nodes.cluster-node")->value(), 1);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 2);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 2);
+
+  extension_->updateConnectionStats("eph-node", "eph-node", false, false, false);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 1);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 1);
+}
+
 TEST(GetThreadLocalSocketManager, ReturnsNullWhenFactoryIsNotAcceptor) {
   NonAcceptorSocketInterface factory;
   Registry::InjectFactory<Server::Configuration::BootstrapExtensionFactory> inject(factory);

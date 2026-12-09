@@ -193,6 +193,17 @@ dropped. The default token bucket is consumed only on the request path.
 Missing, empty or invalid formatted usage does not generate a descriptor and logs a warning.
 Negative hits addends refund tokens using the existing local descriptor behavior.
 
+To check the budget on the request path without consuming from it, set the first action's
+``hits_addend`` to ``number: 0``. A cost of zero from the configuration consumes nothing from the
+descriptor bucket and passes while the bucket holds what a cost of one needs. It reserves nothing, so
+streams that start before earlier ones complete all pass, and a configuration that must bound
+concurrent streams keeps a request-path cost of at least one. With
+:ref:`always_consume_default_token_bucket
+<envoy_v3_api_field_extensions.filters.http.local_ratelimit.v3.LocalRateLimit.always_consume_default_token_bucket>`
+set to false, such a check charges no bucket at all. A formatted request-path cost below one, such as
+a request header of ``0``, charges one token, as a cost of one does. Setting the runtime guard ``envoy.reloadable_features.local_ratelimit_zero_cost_probe`` to
+false restores the older behavior, which rejects every request whose cost is zero.
+
 With ``local_cluster_rate_limit``, positive charges are divided by the local cluster's token share
 factor, while refunds add the specified token count without scaling. This matches request-path
 refund behavior. A charge and refund with the same addend do not cancel when the share factor is

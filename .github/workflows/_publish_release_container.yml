@@ -56,13 +56,17 @@ env:
   _TS_2: &ts-oci-collector envoyproxy/toolshed/actions/oci/collector@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
 
 jobs:
+  # Two jobs of the same steps, as the permissions of a job cannot depend on whether it is trusted:
+  # only a trusted one has a token which can write packages, as it logs in to ghcr with it. One
+  # which is not is given what a pull request built, and does not push.
   push-manifests:
-    name: Create manifests (${{ (! inputs.trusted || (inputs.target-branch != 'main' && inputs.dev)) && 'dry run' || 'push' }})
+    name: Create manifests (${{ (inputs.target-branch != 'main' && inputs.dev) && 'dry run' || 'push' }})
+    if: inputs.trusted
     runs-on: ${{ inputs.runs-on }}
     permissions:
       contents: read
-      packages: read
-    steps:
+      packages: write
+    steps: &manifest-steps
     - uses: *ts-diskspace
     - name: Generate manifest configuration (dev)
       id: dev-config
@@ -70,8 +74,9 @@ jobs:
       uses: *ts-jq
       with:
         input-format: yaml
+        # Every image is also published to ghcr, after it is published to Docker Hub.
         filter: >-
-          {manifests: .}
+          {manifests: (. + map(.registry = "ghcr.io/envoyproxy"))}
         input: |
           - name: ${{ inputs.dockerhub-repo }}
             tag: dev
@@ -147,11 +152,11 @@ jobs:
         input-format: yaml
         filter: >-
           .version as $v
-          | {manifests:
-              [.manifests[]
-               | select(
-                   (.tag | test("contrib-distroless") | not)
-                   or ($v.major > 1 or ($v.major == 1 and $v.minor >= 37)))]}
+          | [.manifests[]
+             | select(
+                 (.tag | test("contrib-distroless") | not)
+                 or ($v.major > 1 or ($v.major == 1 and $v.minor >= 37)))]
+          | {manifests: (. + map(.registry = "ghcr.io/envoyproxy"))}
         input: |
           version:
             major: ${{ inputs.version-major }}
@@ -231,3 +236,14 @@ jobs:
         dry-run: ${{ ! inputs.trusted || (inputs.target-branch != 'main' && inputs.dev) }}
         dockerhub-username: ${{ inputs.trusted && inputs.dockerhub-username || '' }}
         dockerhub-password: ${{ inputs.trusted && secrets.dockerhub-write-token || '' }}
+        ghcr-username: ${{ inputs.trusted && github.actor || '' }}
+        ghcr-token: ${{ inputs.trusted && github.token || '' }}
+
+  dry-run-manifests:
+    name: Create manifests (dry run, untrusted)
+    if: ${{ ! inputs.trusted }}
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+      packages: read
+    steps: *manifest-steps

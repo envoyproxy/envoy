@@ -121,7 +121,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-      packages: read
+      packages: write
     if: >-
       !cancelled()
       && (fromJSON(needs.load.outputs.request).run.release

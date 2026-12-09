@@ -320,6 +320,9 @@ is *cluster.<stat_prefix>.on_demand_secret.*.
      cert_updated, Counter, Total number of certificate updates
      cert_active, Gauge, Number of active certificate subscriptions and certificates
 
+The certificate statistics of on-demand certificates, such as
+``ssl.certificate.<cert_name>.selected``, are also in this namespace.
+
 .. note::
 
     Session resumption is currently not supported for on-demand certificates.

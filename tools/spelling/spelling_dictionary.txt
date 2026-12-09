@@ -1874,3 +1874,4 @@ reparent
 reparents
 reparenting
 EMFILE
+lookahead
