@@ -9,7 +9,8 @@
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/http/mocks.h"
-#include "test/mocks/server/server_factory_context.h"
+#include "test/mocks/init/mocks.h"
+#include "test/mocks/server/factory_context.h"
 #include "test/mocks/tracing/mocks.h"
 #include "test/mocks/upstream/thread_local_cluster.h"
 #include "test/test_common/status_utility.h"
@@ -29,6 +30,7 @@ using ::Envoy::StatusHelpers::IsOkAndHolds;
 using ::testing::NiceMock;
 using ::testing::NotNull;
 using ::testing::Return;
+using ::testing::ReturnRef;
 
 class DynamicModuleLbAbiTest : public testing::Test {
 protected:
@@ -95,6 +97,26 @@ protected:
     config.set_lb_policy_name("test_lb");
     Factory factory;
     return factory.loadConfig(factory_context_, config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadWithUpstreamContext(Server::Configuration::UpstreamFactoryContext& context,
+                          const std::string& module_name) {
+    using LbProto = envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig;
+    LbProto config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    Factory factory;
+    return factory.createLoadBalancerConfig(context, config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadWithClusterInit(Init::Manager& cluster_init_manager, const std::string& module_name) {
+    NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+    ON_CALL(upstream_context, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
+    ON_CALL(upstream_context, initManager()).WillByDefault(ReturnRef(cluster_init_manager));
+    return loadWithUpstreamContext(upstream_context, module_name);
   }
 
   DynamicModuleLbConfig* abiConfig(Upstream::LoadBalancerConfig& config) {
@@ -568,7 +590,9 @@ TEST_F(DynamicModuleLbAbiTest, CalloutAndTimerAfterConfigDestroyed) {
   EXPECT_EQ(99, callout_id);
   envoy_dynamic_module_callback_lb_config_enable_timer(shared.get(), 25);
   envoy_dynamic_module_callback_lb_config_disable_timer(shared.get());
-  envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(shared.get());
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      shared.get(), envoy_dynamic_module_type_lb_config_init_mode_AsyncPending));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(shared.get()));
 }
 
 // onSuccess runs before the callout is stored, so the module is not called.
@@ -610,16 +634,157 @@ TEST_F(DynamicModuleLbAbiTest, ScheduleWithoutServerInitializedHookDoesNotRegist
 TEST_F(DynamicModuleLbAbiTest, ScheduleOnServerInitializedAfterArmedReturnsFalse) {
   auto loaded = load("lb_server_initialized_test");
   ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
-  // The hook has already been armed during config creation. Calling it again returns false.
+  // The hook has already been armed during config creation. Calling it again returns false
+  // regardless of the mode.
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
-      abiConfig(*loaded.value())));
+      abiConfig(*loaded.value()), envoy_dynamic_module_type_lb_config_init_mode_Inline));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      abiConfig(*loaded.value()), envoy_dynamic_module_type_lb_config_init_mode_AsyncPending));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      abiConfig(*loaded.value()), envoy_dynamic_module_type_lb_config_init_mode_Sentinel));
+}
+
+TEST_F(DynamicModuleLbAbiTest, ScheduleUnknownModeReturnsFalse) {
+  auto reset_counter =
+      moduleFunction<void (*)()>("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  reset_counter();
+  auto get_called =
+      moduleFunction<int (*)()>("lb_server_initialized_test", "lb_server_initialized_test_called");
+
+  auto set_init_mode = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                     "lb_server_initialized_test_set_init_mode");
+  set_init_mode(envoy_dynamic_module_type_lb_config_init_mode_Sentinel);
+
+  auto loaded = load("lb_server_initialized_test");
+  ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, get_called());
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_lb_config_signal_init_complete(abiConfig(*loaded.value())));
+
+  set_init_mode(envoy_dynamic_module_type_lb_config_init_mode_AsyncPending);
+}
+
+TEST_F(DynamicModuleLbAbiTest, SignalInitCompleteWithoutScheduleReturnsFalse) {
+  auto loaded = load("lb_callout_timer");
+  ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_lb_config_signal_init_complete(abiConfig(*loaded.value())));
+}
+
+TEST_F(DynamicModuleLbAbiTest, SignalInitCompleteTransitionsToReady) {
+  auto set_signal = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                  "lb_server_initialized_test_set_signal_on_init");
+  set_signal(0);
+
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto loaded = loadWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
+
+  Init::ExpectableWatcherImpl watcher;
+  EXPECT_CALL(watcher, ready()).Times(0);
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+
+  watcher.expectReady();
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_lb_config_signal_init_complete(abiConfig(*loaded.value())));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_lb_config_signal_init_complete(abiConfig(*loaded.value())));
+
+  set_signal(0);
+}
+
+TEST_F(DynamicModuleLbAbiTest, TargetReadyPostSurvivesConfigDestruction) {
+  auto set_signal = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                  "lb_server_initialized_test_set_signal_on_init");
+  set_signal(0);
+
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto loaded = loadWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
+
+  Init::ExpectableWatcherImpl watcher;
+  EXPECT_CALL(watcher, ready()).Times(0);
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+
+  // Intercept the posted ready callback so it doesn't execute immediately.
+  Event::PostCb posted_ready;
+  EXPECT_CALL(factory_context_.dispatcher_, post(_)).WillOnce([&](Event::PostCb cb) {
+    posted_ready = std::move(cb);
+  });
+
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_lb_config_signal_init_complete(abiConfig(*loaded.value())));
+  ASSERT_TRUE(posted_ready != nullptr);
+
+  // Destroy the load balancer config before the posted callback executes.
+  loaded.value().reset();
+
+  // Execute the posted callback: protected by alive_, must safely no-op without segfaulting or
+  // calling watcher.ready().
+  EXPECT_NO_THROW(posted_ready());
+
+  set_signal(0);
+}
+
+TEST_F(DynamicModuleLbAbiTest, SignalInitCompleteInsideServerInitializedHook) {
+  auto set_signal = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                  "lb_server_initialized_test_set_signal_on_init");
+  set_signal(1);
+
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto loaded = loadWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
+
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady();
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+
+  // The hook signaled completion from inside on_server_initialized, so later signals return false.
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_lb_config_signal_init_complete(abiConfig(*loaded.value())));
+
+  set_signal(0);
+}
+
+TEST_F(DynamicModuleLbAbiTest, SignalInitCompleteNullConfigReturnsFalse) {
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr));
+}
+
+TEST_F(DynamicModuleLbAbiTest, ScheduleNullConfigReturnsFalse) {
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      nullptr, envoy_dynamic_module_type_lb_config_init_mode_Sentinel));
 }
 
 TEST_F(DynamicModuleLbAbiTest, CalloutsAndTimersOffMainThreadTriggerBug) {
-  auto loaded = load("lb_callout_timer");
-  ASSERT_THAT(loaded, IsOkAndHolds(NotNull()));
-  auto* config = abiConfig(*loaded.value());
-
   const auto run_off_main = [](std::function<void()> fn) {
     std::thread t(std::move(fn));
     t.join();
@@ -631,7 +796,7 @@ TEST_F(DynamicModuleLbAbiTest, CalloutsAndTimersOffMainThreadTriggerBug) {
         auto headers = requiredHeaders();
         EXPECT_EQ(envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest,
                   envoy_dynamic_module_callback_lb_config_http_callout(
-                      config, &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
+                      nullptr, &callout_id, {"test_cluster", 12}, headers.data(), headers.size(),
                       {nullptr, 0}, 1000));
         EXPECT_EQ(99, callout_id);
       }),
@@ -646,9 +811,16 @@ TEST_F(DynamicModuleLbAbiTest, CalloutsAndTimersOffMainThreadTriggerBug) {
       "envoy_dynamic_module_callback_lb_config_disable_timer must be called on the main thread");
 
   EXPECT_ENVOY_BUG(
-      run_off_main(
-          [&] { envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(nullptr); }),
+      run_off_main([&] {
+        envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+            nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending);
+      }),
       "envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized must be called on "
+      "the main thread");
+
+  EXPECT_ENVOY_BUG(
+      run_off_main([&] { envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr); }),
+      "envoy_dynamic_module_callback_lb_config_signal_init_complete must be called on "
       "the main thread");
 }
 
