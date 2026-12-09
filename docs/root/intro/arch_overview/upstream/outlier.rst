@@ -164,8 +164,10 @@ succeeds.
 Only the :ref:`http router <config_http_filters_router>` reports request level failures, and only when the
 ``envoy.reloadable_features.outlier_split_local_origin_request_failures`` runtime guard is on. Other filters, such as
 Redis op timeouts and Dubbo server timeouts, still count as connection level failures. A per try idle timeout that fires
-after the upstream response headers arrived isn't reported, because it can come from downstream backpressure pausing
-upstream reads.
+after the upstream response headers arrived, or a timeout before the first request byte reached the upstream, is counted
+as a connection level failure, so the next successful connection clears it. This keeps downstream backpressure and a
+slow upstream filter from ejecting a healthy host. For the same reason, a host that resets every request it accepts
+still isn't ejected: the reset counts as a connection level failure and the next connection clears it.
 
 Success Rate
 ^^^^^^^^^^^^

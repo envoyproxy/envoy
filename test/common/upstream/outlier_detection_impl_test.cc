@@ -1102,6 +1102,46 @@ TEST_F(OutlierDetectorImplTest, LocalOriginRequestTimeoutsWhileEjectedThenEjecte
   EXPECT_TRUE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
 }
 
+// An ejection that is detected but not enforced still resets the request level count, so the next
+// bout of timeouts is counted from zero.
+TEST_F(OutlierDetectorImplTest, LocalOriginRequestTimeoutsNotEnforcedResetCount) {
+  ON_CALL(runtime_.snapshot_, getInteger(MaxEjectionPercentRuntime, _)).WillByDefault(Return(100));
+  ON_CALL(runtime_.snapshot_, getInteger(ConsecutiveLocalOriginFailureRuntime, _))
+      .WillByDefault(Return(3));
+  EXPECT_CALL(cluster_.prioritySet(), addMemberUpdateCb(_));
+  addHosts({"tcp://127.0.0.1:80"}, true);
+  EXPECT_CALL(*interval_timer_, enableTimer(std::chrono::milliseconds(10000), _));
+  std::shared_ptr<DetectorImpl> detector(DetectorImpl::create(cluster_, outlier_detection_split_,
+                                                              dispatcher_, runtime_, time_system_,
+                                                              event_logger_, random_)
+                                             .value());
+  ON_CALL(runtime_.snapshot_, featureEnabled(EnforcingConsecutiveLocalOriginFailureRuntime, 100))
+      .WillByDefault(Return(false));
+  detector->addChangedStateCb([&](HostSharedPtr host) -> void { checker_.check(host); });
+
+  // Detected but not enforced: logged, the host stays in.
+  EXPECT_CALL(*event_logger_,
+              logEject(std::static_pointer_cast<const HostDescription>(hosts_[0]), _,
+                       envoy::data::cluster::v3::CONSECUTIVE_LOCAL_ORIGIN_FAILURE, false));
+  for (int i = 0; i < 3; i++) {
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestTimeout);
+  }
+  EXPECT_FALSE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+
+  // Once enforcing, three more timeouts eject. Without the reset the count would already be past
+  // the threshold and never hit it again.
+  ON_CALL(runtime_.snapshot_, featureEnabled(EnforcingConsecutiveLocalOriginFailureRuntime, 100))
+      .WillByDefault(Return(true));
+  EXPECT_CALL(checker_, check(hosts_[0]));
+  EXPECT_CALL(*event_logger_,
+              logEject(std::static_pointer_cast<const HostDescription>(hosts_[0]), _,
+                       envoy::data::cluster::v3::CONSECUTIVE_LOCAL_ORIGIN_FAILURE, true));
+  for (int i = 0; i < 3; i++) {
+    hosts_[0]->outlierDetector().putResult(Result::LocalOriginRequestTimeout);
+  }
+  EXPECT_TRUE(hosts_[0]->healthFlagGet(Host::HealthFlag::FAILED_OUTLIER_CHECK));
+}
+
 // Without split mode, LocalOriginRequestTimeout is a 504 like LocalOriginTimeout, and
 // LocalOriginRequestComplete is ignored.
 TEST_F(OutlierDetectorImplTest, LocalOriginRequestResultsNonSplit) {

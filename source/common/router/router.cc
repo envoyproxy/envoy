@@ -1508,7 +1508,8 @@ void Filter::onResponseTimeout() {
       // If this upstream request already hit a "soft" timeout, then it
       // already recorded a timeout into outlier detection. Don't do it again.
       if (!upstream_request->outlierDetectionTimeoutRecorded()) {
-        updateOutlierDetection(requestTimeoutResult(), *upstream_request,
+        updateOutlierDetection(timeoutResult(*upstream_request, /*idle_timeout=*/false),
+                               *upstream_request,
                                std::optional<uint64_t>(enumToInt(timeout_response_code_)));
       }
 
@@ -1527,10 +1528,8 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request, bool idle_ti
   ASSERT(!upstream_request.retried());
   // Track this as a timeout for outlier detection purposes even though we didn't
   // cancel the request yet and might get a 2xx later.
-  if (shouldReportRequestTimeout(upstream_request, idle_timeout)) {
-    updateOutlierDetection(requestTimeoutResult(), upstream_request,
-                           std::optional<uint64_t>(enumToInt(timeout_response_code_)));
-  }
+  updateOutlierDetection(timeoutResult(upstream_request, idle_timeout), upstream_request,
+                         std::optional<uint64_t>(enumToInt(timeout_response_code_)));
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
   if (!downstream_response_started_ && !retry_complete_ && retry_state_) {
@@ -1589,10 +1588,8 @@ void Filter::onPerTryTimeoutCommon(UpstreamRequest& upstream_request, Stats::Cou
 
   upstream_request.resetStream();
 
-  if (shouldReportRequestTimeout(upstream_request, idle_timeout)) {
-    updateOutlierDetection(requestTimeoutResult(), upstream_request,
-                           std::optional<uint64_t>(enumToInt(timeout_response_code_)));
-  }
+  updateOutlierDetection(timeoutResult(upstream_request, idle_timeout), upstream_request,
+                         std::optional<uint64_t>(enumToInt(timeout_response_code_)));
 
   if (maybeRetryReset(Http::StreamResetReason::LocalReset, upstream_request, TimeoutRetry::Yes)) {
     return;
@@ -1631,20 +1628,26 @@ void Filter::onStreamMaxDurationReached(UpstreamRequest& upstream_request) {
       StreamInfo::ResponseCodeDetails::get().UpstreamMaxStreamDurationReached);
 }
 
-Upstream::Outlier::Result Filter::requestTimeoutResult() {
-  return ENVOY_RUNTIME_FEATURE_ENABLED(
-             "envoy.reloadable_features.outlier_split_local_origin_request_failures")
-             ? Upstream::Outlier::Result::LocalOriginRequestTimeout
-             : Upstream::Outlier::Result::LocalOriginTimeout;
-}
-
-bool Filter::shouldReportRequestTimeout(UpstreamRequest& upstream_request, bool idle_timeout) {
-  // After response headers, the per try idle timer can fire because downstream backpressure paused
-  // upstream reads, which says nothing about the host. Only report it when the upstream itself
-  // hasn't answered yet.
-  return !(idle_timeout && !upstream_request.awaitingHeaders() &&
-           ENVOY_RUNTIME_FEATURE_ENABLED(
-               "envoy.reloadable_features.outlier_split_local_origin_request_failures"));
+Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_request,
+                                                bool idle_timeout) {
+  if (!ENVOY_RUNTIME_FEATURE_ENABLED(
+          "envoy.reloadable_features.outlier_split_local_origin_request_failures")) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  // The per try idle timer keeps running after response headers, so it can fire because
+  // downstream backpressure paused upstream reads. That says nothing about the host, so count it
+  // as a connection level failure, which the next successful connection clears.
+  if (idle_timeout && !upstream_request.awaitingHeaders()) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  // If no request byte reached the upstream yet (for example an upstream filter still holds the
+  // headers), the host never saw the request, so this is not a request level failure.
+  const auto upstream_info = upstream_request.streamInfo().upstreamInfo();
+  if (upstream_info == nullptr ||
+      !upstream_info->upstreamTiming().first_upstream_tx_byte_sent_.has_value()) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  return Upstream::Outlier::Result::LocalOriginRequestTimeout;
 }
 
 void Filter::updateOutlierDetection(Upstream::Outlier::Result result,

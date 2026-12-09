@@ -26,7 +26,11 @@ namespace Outlier {
  */
 enum class Result {
   // Local origin errors detected by Envoy.
-  LocalOriginTimeout,             // Timed out while connecting or executing a request.
+  LocalOriginTimeout,             // Timed out while connecting or executing a request. With
+                                  // split_external_local_origin_errors this lands on the
+                                  // connection level count, which a successful connection
+                                  // resets. Use LocalOriginRequestTimeout for a request that
+                                  // timed out after the upstream received it.
   LocalOriginConnectFailed,       // Remote host rejected the connection.
   LocalOriginConnectSuccess,      // Successfully established a connection to upstream host.
                                   // Use this code when there is another protocol on top of

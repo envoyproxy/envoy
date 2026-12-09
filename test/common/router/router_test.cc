@@ -2005,39 +2005,113 @@ TEST_F(RouterRequestCompleteReportTest, NoCompleteReportOnUpstreamReset) {
 }
 
 // After response headers the per try idle timer can fire because downstream backpressure paused
-// upstream reads, so it must not count against the host.
-TEST_F(RouterTest, PerTryIdleTimeoutAfterHeadersIsNotReported) {
-  callbacks_.route_->route_entry_.retry_policy_->per_try_idle_timeout_ =
-      std::chrono::milliseconds(3000);
+// upstream reads. That is reported as LocalOriginTimeout, which the next connection clears in split
+// mode, and never as a request level failure.
+class RouterIdleTimeoutAfterHeadersTest : public RouterTest {
+public:
+  void run(bool hedge) {
+    callbacks_.route_->route_entry_.retry_policy_->per_try_idle_timeout_ =
+        std::chrono::milliseconds(3000);
+    if (hedge) {
+      enableHedgeOnPerTryTimeout();
+    }
 
+    NiceMock<Http::MockRequestEncoder> encoder;
+    Http::ResponseDecoder* response_decoder = nullptr;
+    expectPerTryIdleTimerCreate(std::chrono::milliseconds(3000));
+    expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+    Http::TestRequestHeaderMapImpl headers;
+    HttpTestUtility::addDefaultHeaders(headers);
+    router_->decodeHeaders(headers, false);
+    expectResponseTimerCreate();
+    Buffer::OwnedImpl data;
+    router_->decodeData(data, true);
+
+    EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _))
+        .Times(testing::AnyNumber());
+    response_decoder->decodeHeaders(
+        Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+
+    auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+    EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(outlier_detector,
+                putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+        .Times(0);
+    EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+    EXPECT_CALL(*per_try_idle_timeout_, disableTimer()).Times(testing::AnyNumber());
+    per_try_idle_timeout_->invokeCallback();
+    router_->onDestroy();
+  }
+};
+
+TEST_F(RouterIdleTimeoutAfterHeadersTest, ReportsLocalOriginTimeout) { run(false); }
+
+TEST_F(RouterIdleTimeoutAfterHeadersTest, HedgedReportsLocalOriginTimeout) { run(true); }
+
+// An upstream HTTP filter that holds the request headers, like ext_proc waiting on its server.
+class HoldHeadersFilter : public Http::StreamDecoderFilter {
+public:
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+  Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
+    return Http::FilterDataStatus::StopIterationAndBuffer;
+  }
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+    return Http::FilterTrailersStatus::StopIteration;
+  }
+  void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks&) override {}
+  void onDestroy() override {}
+};
+
+// If an upstream filter still holds the request headers when the response timeout fires, the host
+// never saw the request, so the timeout is not a request level failure.
+TEST_F(RouterTest, TimeoutBeforeFirstRequestByteReportsLocalOriginTimeout) {
+  auto hold_filter = std::make_shared<HoldHeadersFilter>();
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamDecoderFilter(hold_filter);
+        // Fall through to the router-specified chain, which provides the codec filter.
+        return false;
+      });
   NiceMock<Http::MockRequestEncoder> encoder;
   Http::ResponseDecoder* response_decoder = nullptr;
-  expectPerTryIdleTimerCreate(std::chrono::milliseconds(3000));
   expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
-
-  Http::TestRequestHeaderMapImpl headers;
-  HttpTestUtility::addDefaultHeaders(headers);
-  router_->decodeHeaders(headers, false);
   expectResponseTimerCreate();
-  Buffer::OwnedImpl data;
-  router_->decodeData(data, true);
 
-  EXPECT_CALL(*per_try_idle_timeout_, enableTimer(std::chrono::milliseconds(3000), _))
-      .Times(testing::AnyNumber());
-  response_decoder->decodeHeaders(
-      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
 
   auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
   EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
       .Times(0);
-  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _))
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
+// A retried response that ends the stream is not a completed response, so it must not clear the
+// request level failure count.
+TEST_F(RouterTest, RetriedResponseDoesNotReportRequestComplete) {
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder1, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "5xx"}, {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
       .Times(0);
-  EXPECT_CALL(*per_try_idle_timeout_, disableTimer()).Times(testing::AnyNumber());
-  per_try_idle_timeout_->invokeCallback();
-  EXPECT_EQ(1U, cm_.thread_local_cluster_.cluster_.info_->stats_store_
-                    .counter("upstream_rq_per_try_idle_timeout")
-                    .value());
+  router_->retry_state_->expectHeadersRetry();
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  response_decoder->decodeHeaders(std::move(response_headers), true);
   router_->onDestroy();
 }
 
