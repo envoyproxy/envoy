@@ -1507,13 +1507,15 @@ protected:
    * @param host_lookup returns the known host for a host address string across all priorities
    * prior to this host update, or nullptr if there is none.
    * @param all_new_hosts addresses of all hosts in the new configuration across all priorities.
+   * @param obsolete_host_keys old identities of endpoints that now use another key.
    * @return whether the hosts for the priority changed.
    */
   bool updateDynamicHostList(const HostVector& new_hosts, HostVector& current_priority_hosts,
                              HostVector& hosts_added_to_current_priority,
                              HostVector& hosts_removed_from_current_priority,
                              absl::FunctionRef<HostSharedPtr(const std::string&)> host_lookup,
-                             const absl::flat_hash_set<std::string>& all_new_hosts);
+                             const absl::flat_hash_set<std::string>& all_new_hosts,
+                             const absl::flat_hash_set<std::string>& obsolete_host_keys = {});
 };
 
 /**

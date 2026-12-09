@@ -47,6 +47,12 @@ public:
       }
       absl::string_view hash_key = val.string_value();
       if (hash_key.empty()) {
+        // Hosts that share their address and hostname with another host of the cluster, such as
+        // EDS endpoints that select different transport sockets, have a host map key override
+        // that is deterministic across Envoy instances. Hash by it so they get distinct positions.
+        hash_key = host->hostMapKeyOverride();
+      }
+      if (hash_key.empty()) {
         // Hosts in STATIC and EDS clusters are not required to provide a hostname: fall back to
         // the resolved address instead of hashing every such host onto the same empty key.
         hash_key = use_hostname && !host->hostname().empty() ? host->hostname()

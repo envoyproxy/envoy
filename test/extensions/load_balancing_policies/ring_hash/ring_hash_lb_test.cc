@@ -2,6 +2,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -268,6 +269,32 @@ TEST_P(RingHashFailoverTest, BasicFailover) {
   EXPECT_EQ(host_set_.healthy_hosts_[0], lb->chooseHost(nullptr).host);
   EXPECT_CALL(context_.api_.random_, random()).WillOnce(Return(71));
   EXPECT_EQ(failover_host_set_.healthy_hosts_[0], lb->chooseHost(nullptr).host);
+}
+
+// Hosts that share their address and hostname, such as EDS endpoints that select different
+// transport sockets, are hashed by their host map key override, so they get distinct ring
+// positions and both receive traffic.
+TEST_P(RingHashLoadBalancerTest, HostMapKeyOverrideHashedForSharedAddress) {
+  const HostSharedPtr first = makeTestHost(info_, "backend", "tcp://127.0.0.1:90");
+  const HostSharedPtr second = makeTestHost(info_, "backend", "tcp://127.0.0.1:90");
+  std::dynamic_pointer_cast<HostImpl>(second)->setHostMapKeyOverride(
+      std::string("\0007:variant0/127.0.0.1:90", 24));
+  hostSet().hosts_ = {first, second};
+  hostSet().healthy_hosts_ = hostSet().hosts_;
+  hostSet().runCallbacks({}, {});
+
+  config_.mutable_minimum_ring_size()->set_value(64);
+  config_.mutable_consistent_hashing_lb_config()->set_use_hostname_for_hashing(true);
+  init();
+
+  LoadBalancerPtr lb = lb_->factory()->create(lb_params_);
+  std::set<HostConstSharedPtr> chosen;
+  constexpr uint64_t samples = 256;
+  for (uint64_t i = 0; i < samples; ++i) {
+    TestLoadBalancerContext context(i * (std::numeric_limits<uint64_t>::max() / samples));
+    chosen.insert(lb->chooseHost(&context).host);
+  }
+  EXPECT_THAT(chosen, testing::UnorderedElementsAre(first, second));
 }
 
 // Expect reasonable results with Murmur2 hash.

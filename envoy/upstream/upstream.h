@@ -395,6 +395,8 @@ public:
    * @return the key of this host in its cluster's host map, or an empty string if the host is
    *         keyed by its address string. EDS sets a key for an endpoint that shares its address
    *         with an earlier endpoint of the same update but selects a different transport socket.
+   *         The key only depends on configuration, so it is the same on every Envoy instance,
+   *         and it never equals an address string.
    */
   virtual absl::string_view hostMapKeyOverride() const PURE;
 

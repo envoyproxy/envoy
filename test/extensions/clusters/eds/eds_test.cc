@@ -2616,23 +2616,345 @@ TEST_P(EdsDuplicateHostTest, EndpointsWithDifferentTransportSocketsKept) {
   }
 
   // Remove the secure endpoints, as when rotating to new transport socket settings. The remaining
-  // endpoint is now the first one at its address, so it is keyed by its address and takes over
-  // the host that had that key.
+  // endpoint is now the first one at its address, so it is keyed by its address. The host that
+  // had that key selects another transport socket, so it is not updated in place: that would keep
+  // its pooled connections, which use the secure transport socket. It is replaced by a new host,
+  // and both old hosts are removed, which drains their connection pools.
   envoy::config::endpoint::v3::ClusterLoadAssignment rotated;
   rotated.set_cluster_name("fare");
   addEndpoint(rotated, "backend-0", "1.2.3.4", false);
+  HostVector removed_hosts;
+  auto member_update_cb =
+      cluster_->prioritySet().addMemberUpdateCb([&](const auto&, const HostVector& removed) {
+        removed_hosts.insert(removed_hosts.end(), removed.begin(), removed.end());
+        return absl::OkStatus();
+      });
   doOnConfigUpdateVerifyNoThrow(rotated);
   EXPECT_EQ(2UL, duplicateHostCount());
+  EXPECT_THAT(removed_hosts, testing::UnorderedElementsAre(secure_host, default_host));
   {
     const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
     ASSERT_EQ(1UL, hosts.size());
-    EXPECT_EQ(secure_host, hosts[0]);
+    EXPECT_NE(secure_host, hosts[0]);
+    EXPECT_NE(default_host, hosts[0]);
     EXPECT_EQ("", hosts[0]->hostMapKeyOverride());
     EXPECT_EQ(&default_host->transportSocketFactory(), &hosts[0]->transportSocketFactory());
     const auto host_map = cluster_->prioritySet().crossPriorityHostMap();
     EXPECT_EQ(1UL, host_map->size());
-    EXPECT_EQ(secure_host, host_map->findHost("1.2.3.4:80"));
+    EXPECT_EQ(hosts[0], host_map->findHost("1.2.3.4:80"));
   }
+}
+
+// Validate that a host whose endpoint metadata changes to select another transport socket is
+// replaced rather than updated in place, so that its pooled connections are drained. Without
+// envoy.reloadable_features.eds_distinct_hosts_per_transport_socket the host is updated in place.
+TEST_P(EdsDuplicateHostTest, TransportSocketChangeReplacesHost) {
+  resetClusterWithTransportSockets();
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  addEndpoint(cluster_load_assignment, "backend-0", "1.2.3.4", true);
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  const HostSharedPtr secure_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  envoy::config::endpoint::v3::ClusterLoadAssignment rotated;
+  rotated.set_cluster_name("fare");
+  addEndpoint(rotated, "backend-0", "1.2.3.4", false);
+  doOnConfigUpdateVerifyNoThrow(rotated);
+  const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(1UL, hosts.size());
+  EXPECT_EQ(GetParam(), secure_host != hosts[0]);
+  EXPECT_EQ(&cluster_->info()->transportSocketMatcher().resolve(nullptr, nullptr).factory_,
+            &hosts[0]->transportSocketFactory());
+}
+
+TEST_P(EdsDuplicateHostTest, LocalityMetadataTransportSocketChange) {
+  resetClusterWithTransportSockets(false, true);
+  initialize();
+  envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+  assignment.set_cluster_name("fare");
+  addEndpoint(assignment, "backend-0", "1.2.3.4", false);
+  addEndpoint(assignment, "backend-1", "1.2.3.4", true);
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  const auto old_hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+
+  // Locality metadata changes must replace the first host even though endpointMatchesHost
+  // ignores locality metadata.
+  Config::Metadata::mutableMetadataValue(*assignment.mutable_endpoints(0)->mutable_metadata(),
+                                         "envoy.transport_socket_match", "secure")
+      .set_string_value("enabled");
+  assignment.mutable_endpoints(1)->mutable_lb_endpoints(0)->clear_metadata();
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(GetParam() ? 2UL : 1UL, hosts.size());
+  if (GetParam()) {
+    EXPECT_NE(old_hosts[0], hosts[0]);
+    EXPECT_EQ(&old_hosts[1]->transportSocketFactory(), &hosts[0]->transportSocketFactory());
+    EXPECT_EQ(&old_hosts[0]->transportSocketFactory(), &hosts[1]->transportSocketFactory());
+    const auto replacements = hosts;
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    EXPECT_EQ(replacements, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts());
+  } else {
+    EXPECT_EQ(old_hosts[0], hosts[0]);
+  }
+}
+
+TEST_P(EdsDuplicateHostTest, DisableGuardRemovesHealthySyntheticHosts) {
+  if (!GetParam()) {
+    return;
+  }
+  resetClusterWithTransportSockets();
+  initialize();
+  ASSERT_FALSE(cluster_->info()->drainConnectionsOnHostRemoval());
+  auto health_checker = std::make_shared<testing::StrictMock<MockHealthChecker>>();
+  EXPECT_CALL(*health_checker, start());
+  EXPECT_CALL(*health_checker, addHostCheckCompleteCb(_)).Times(2);
+  cluster_->setHealthChecker(health_checker);
+  envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+  assignment.set_cluster_name("fare");
+  addEndpoint(assignment, "backend-0", "1.2.3.4", true);
+  addEndpoint(assignment, "backend-1", "1.2.3.4", false);
+  addEndpoint(assignment, "backend-2", "1.2.3.5", false);
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  const auto old_hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(3UL, old_hosts.size());
+  for (const auto& host : old_hosts) {
+    host->healthFlagClear(Host::HealthFlag::FAILED_ACTIVE_HC);
+    host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
+  }
+  HostVector removed_hosts;
+  auto cb = cluster_->prioritySet().addMemberUpdateCb([&](const auto&, const HostVector& removed) {
+    removed_hosts.insert(removed_hosts.end(), removed.begin(), removed.end());
+    return absl::OkStatus();
+  });
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.eds_distinct_hosts_per_transport_socket", "false"}});
+  assignment.mutable_endpoints()->RemoveLast();
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  EXPECT_THAT(removed_hosts, testing::ElementsAre(old_hosts[1]));
+  EXPECT_FALSE(old_hosts[1]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+  EXPECT_TRUE(old_hosts[2]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THAT(cluster_->prioritySet().hostSetsPerPriority()[0]->hosts(),
+                testing::UnorderedElementsAre(old_hosts[0], old_hosts[2]));
+    EXPECT_EQ(2UL, cluster_->prioritySet().crossPriorityHostMap()->size());
+    doOnConfigUpdateVerifyNoThrow(assignment);
+  }
+}
+
+// Healthy hosts must not retain obsolete transport sockets while waiting for health check failure.
+TEST_P(EdsDuplicateHostTest, TransportSocketChangeRemovesHealthyHost) {
+  resetClusterWithTransportSockets();
+  initialize();
+  ASSERT_FALSE(cluster_->info()->drainConnectionsOnHostRemoval());
+  auto health_checker = std::make_shared<testing::StrictMock<MockHealthChecker>>();
+  EXPECT_CALL(*health_checker, start());
+  EXPECT_CALL(*health_checker, addHostCheckCompleteCb(_)).Times(2);
+  cluster_->setHealthChecker(health_checker);
+
+  envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+  assignment.set_cluster_name("fare");
+  addEndpoint(assignment, "backend-0", "1.2.3.4", true);
+  doOnConfigUpdateVerifyNoThrow(assignment);
+  auto previous_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  previous_host->healthFlagClear(Host::HealthFlag::FAILED_ACTIVE_HC);
+  previous_host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
+
+  HostVector removed_hosts;
+  auto member_update_cb =
+      cluster_->prioritySet().addMemberUpdateCb([&](const auto&, const HostVector& removed) {
+        removed_hosts.insert(removed_hosts.end(), removed.begin(), removed.end());
+        return absl::OkStatus();
+      });
+  for (bool secure : {false, true, false}) {
+    removed_hosts.clear();
+    assignment.clear_endpoints();
+    addEndpoint(assignment, "backend-0", "1.2.3.4", secure);
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(1UL, hosts.size());
+    EXPECT_EQ(GetParam(), previous_host != hosts[0]);
+    if (GetParam()) {
+      EXPECT_THAT(removed_hosts, testing::ElementsAre(previous_host));
+    } else {
+      EXPECT_TRUE(removed_hosts.empty());
+    }
+    EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+    EXPECT_FALSE(previous_host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+    previous_host = hosts[0];
+
+    // An identical update must reuse the replacement from the host lookup map.
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    ASSERT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
+    EXPECT_EQ(previous_host, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0]);
+  }
+}
+
+TEST_P(EdsDuplicateHostTest, HealthySharedAddressRotation) {
+  if (!GetParam()) {
+    return;
+  }
+  for (uint32_t priority : {0, 1}) {
+    resetClusterWithTransportSockets();
+    initialize();
+    auto health_checker = std::make_shared<testing::StrictMock<MockHealthChecker>>();
+    EXPECT_CALL(*health_checker, start());
+    EXPECT_CALL(*health_checker, addHostCheckCompleteCb(_)).Times(2);
+    cluster_->setHealthChecker(health_checker);
+    ASSERT_FALSE(cluster_->info()->drainConnectionsOnHostRemoval());
+
+    envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+    assignment.set_cluster_name("fare");
+    addEndpoint(assignment, "backend-0", "1.2.3.4", true);
+    addEndpoint(assignment, "backend-0", "1.2.3.4", false);
+    // An unrelated removed healthy endpoint must still be retained.
+    addEndpoint(assignment, "backend-0", "1.2.3.5", false);
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    const auto old_hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(3UL, old_hosts.size());
+    for (const auto& host : old_hosts) {
+      host->healthFlagClear(Host::HealthFlag::FAILED_ACTIVE_HC);
+      host->healthFlagClear(Host::HealthFlag::PENDING_ACTIVE_HC);
+    }
+    HostVector removed_hosts;
+    auto cb =
+        cluster_->prioritySet().addMemberUpdateCb([&](const auto&, const HostVector& removed) {
+          removed_hosts.insert(removed_hosts.end(), removed.begin(), removed.end());
+          return absl::OkStatus();
+        });
+    assignment.clear_endpoints();
+    addEndpoint(assignment, "backend-0", "1.2.3.4", false);
+    assignment.mutable_endpoints(0)->set_priority(priority);
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    EXPECT_THAT(removed_hosts, testing::UnorderedElementsAre(old_hosts[0], old_hosts[1]));
+    const auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[priority]->hosts();
+    ASSERT_EQ(priority == 0 ? 2UL : 1UL, hosts.size());
+    const auto replacement = hosts[0];
+    EXPECT_EQ("", replacement->hostMapKeyOverride());
+    EXPECT_FALSE(replacement->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+    EXPECT_TRUE(old_hosts[2]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    EXPECT_EQ(replacement, cluster_->prioritySet().hostSetsPerPriority()[priority]->hosts()[0]);
+    EXPECT_EQ(2UL, cluster_->prioritySet().crossPriorityHostMap()->size());
+  }
+}
+
+// Validate the host map keys of endpoints that share an address: they are built from the
+// transport socket match name, so they are the same on every Envoy instance, and a counter
+// separates matches with repeated names.
+TEST_P(EdsDuplicateHostTest, HostMapKeysUseMatchNames) {
+  resetCluster(R"EOF(
+      name: name
+      connect_timeout: 0.25s
+      type: EDS
+      lb_policy: ROUND_ROBIN
+      eds_cluster_config:
+        service_name: fare
+        eds_config:
+          api_config_source:
+            api_type: REST
+            cluster_names:
+            - eds
+            refresh_delay: 1s
+      transport_socket_matches:
+      - match:
+          mode: a
+        name: same
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+      - match:
+          mode: b
+        name: same
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+      - match:
+          mode: c
+        name: same
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+ )EOF",
+               Cluster::InitializePhase::Secondary);
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  for (const char* mode : {"a", "b", "c"}) {
+    addEndpoint(cluster_load_assignment, absl::StrCat("backend-", mode), "1.2.3.4", false);
+    auto* lb_endpoint =
+        cluster_load_assignment.mutable_endpoints(cluster_load_assignment.endpoints_size() - 1)
+            ->mutable_lb_endpoints(0);
+    Config::Metadata::mutableMetadataValue(*lb_endpoint->mutable_metadata(),
+                                           "envoy.transport_socket_match", "mode")
+        .set_string_value(mode);
+  }
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  const auto hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  if (!GetParam()) {
+    ASSERT_EQ(1UL, hosts.size());
+    return;
+  }
+  ASSERT_EQ(3UL, hosts.size());
+  EXPECT_EQ("", hosts[0]->hostMapKeyOverride());
+  EXPECT_EQ(std::string("\0004:same0/1.2.3.4:80", 19), hosts[1]->hostMapKeyOverride());
+  EXPECT_EQ(std::string("\0004:same1/1.2.3.4:80", 19), hosts[2]->hostMapKeyOverride());
+  EXPECT_NE(&hosts[1]->transportSocketFactory(), &hosts[2]->transportSocketFactory());
+
+  // The keys are stable across updates.
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  EXPECT_EQ(hosts, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts());
+}
+
+// Internal addresses can contain NUL bytes, but no address starts with one, so they never collide
+// with the host map keys of endpoints that share an address.
+TEST_P(EdsDuplicateHostTest, InternalAddressesDoNotCollideWithHostMapKeys) {
+  resetClusterWithTransportSockets();
+  initialize();
+  const std::string synthetic_key = std::string("\00012:default-mode0/envoy://listener/id", 37);
+  const auto add_internal_endpoint = [](envoy::config::endpoint::v3::ClusterLoadAssignment& cla,
+                                        const std::string& region, const std::string& endpoint_id,
+                                        bool secure) {
+    auto* endpoints = cla.add_endpoints();
+    endpoints->mutable_locality()->set_region(region);
+    auto* lb_endpoint = endpoints->add_lb_endpoints();
+    auto* internal_address =
+        lb_endpoint->mutable_endpoint()->mutable_address()->mutable_envoy_internal_address();
+    internal_address->set_server_listener_name("listener");
+    internal_address->set_endpoint_id(endpoint_id);
+    if (secure) {
+      Config::Metadata::mutableMetadataValue(*lb_endpoint->mutable_metadata(),
+                                             "envoy.transport_socket_match", "secure")
+          .set_string_value("enabled");
+    }
+  };
+  for (const bool nul_first : {false, true}) {
+    envoy::config::endpoint::v3::ClusterLoadAssignment assignment;
+    assignment.set_cluster_name("fare");
+    // An endpoint ID that contains the synthetic key of the second endpoint below after a NUL.
+    const std::string nul_id = absl::StrCat("id", synthetic_key);
+    if (nul_first) {
+      add_internal_endpoint(assignment, "backend-0", nul_id, false);
+    }
+    add_internal_endpoint(assignment, "backend-1", "id", true);
+    add_internal_endpoint(assignment, "backend-2", "id", false);
+    if (!nul_first) {
+      add_internal_endpoint(assignment, "backend-0", nul_id, false);
+    }
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    const auto hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(GetParam() ? 3UL : 2UL, hosts.size());
+    EXPECT_EQ(hosts.size(), cluster_->prioritySet().crossPriorityHostMap()->size());
+    if (GetParam()) {
+      EXPECT_NE(nullptr, cluster_->prioritySet().crossPriorityHostMap()->findHost(synthetic_key));
+    }
+    doOnConfigUpdateVerifyNoThrow(assignment);
+    EXPECT_EQ(hosts, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts());
+  }
+  EXPECT_EQ(GetParam() ? 0UL : 4UL, duplicateHostCount());
 }
 
 // Real pipe addresses cannot collide with synthetic host keys in either endpoint order or
@@ -3665,6 +3987,59 @@ public:
 
   Config::SubscriptionCallbacks* leds_callbacks_{};
 };
+
+TEST_F(EdsWithLedsTest, SharedAddressKeysFollowResourceNameOrder) {
+  resetClusterWithTransportSockets();
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(makeLedsClusterLoadAssignment("fare"));
+  ASSERT_NE(nullptr, leds_callbacks_);
+
+  const auto update = [&](bool reverse, bool extra) {
+    Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> resources;
+    for (int i : (reverse ? std::vector<int>{1, 0} : std::vector<int>{0, 1})) {
+      envoy::config::endpoint::v3::LbEndpoint endpoint;
+      auto* address = endpoint.mutable_endpoint()->mutable_address()->mutable_socket_address();
+      address->set_address("1.2.3.4");
+      address->set_port_value(80);
+      if (i == 0) {
+        Config::Metadata::mutableMetadataValue(*endpoint.mutable_metadata(),
+                                               "envoy.transport_socket_match", "secure")
+            .set_string_value("enabled");
+      }
+      auto* resource = resources.Add();
+      resource->set_name(
+          absl::StrCat("xdstp://test/envoy.config.endpoint.v3.LbEndpoint/foo-endpoints/", i));
+      resource->set_version("1");
+      EXPECT_TRUE(resource->mutable_resource()->PackFrom(endpoint));
+    }
+    if (extra) {
+      auto* resource = resources.Add();
+      resource->set_name("xdstp://test/envoy.config.endpoint.v3.LbEndpoint/foo-endpoints/extra");
+      resource->set_version("1");
+      envoy::config::endpoint::v3::LbEndpoint endpoint;
+      auto* address = endpoint.mutable_endpoint()->mutable_address()->mutable_socket_address();
+      address->set_address("1.2.3.5");
+      address->set_port_value(80);
+      EXPECT_TRUE(resource->mutable_resource()->PackFrom(endpoint));
+    }
+    const auto decoded =
+        TestUtility::decodeResources<envoy::config::endpoint::v3::LbEndpoint>(resources);
+    EXPECT_OK(leds_callbacks_->onConfigUpdate(decoded.refvec_, {}, ""));
+  };
+  update(true, false);
+  const auto original = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(2UL, original.size());
+  EXPECT_EQ("", original[0]->hostMapKeyOverride());
+  EXPECT_NE("", original[1]->hostMapKeyOverride());
+  EXPECT_EQ(&cluster_->info()->transportSocketMatcher().resolve(nullptr, nullptr).factory_,
+            &original[1]->transportSocketFactory());
+
+  update(false, true);
+  const auto& updated = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(3UL, updated.size());
+  EXPECT_EQ(original[0], updated[0]);
+  EXPECT_EQ(original[1], updated[1]);
+}
 
 // Regression test: a LEDS callback firing after a subsequent EDS update must
 // not dereference the stale cluster_load_assignment_ pointer.
