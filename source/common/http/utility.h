@@ -25,6 +25,7 @@
 #include "source/common/http/http_option_limits.h"
 #include "source/common/http/status.h"
 
+#include "absl/functional/function_ref.h"
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -382,15 +383,13 @@ struct PreparedLocalReply {
 using PreparedLocalReplyPtr = std::unique_ptr<PreparedLocalReply>;
 
 /**
- * Create a locally generated response using the provided lambdas.
-
- * @param is_reset boolean reference that indicates whether a stream has been reset. It is the
- *                 responsibility of the caller to ensure that this is set to false if onDestroy()
- *                 is invoked in the context of sendLocalReply().
- * @param encode_functions supplies the functions to encode response body and headers.
- * @param local_reply_data struct which keeps data related to generate reply.
+ * This function creates a local reply using the provided functions.
+ *
+ * @param is_aborted supplies a predicate that returns true if the stream is reset or aborted.
+ * @param encode_functions supplies the functions that encode the response headers and body.
+ * @param local_reply_data supplies the data that generates the reply.
  */
-void sendLocalReply(const bool& is_reset, const EncodeFunctions& encode_functions,
+void sendLocalReply(absl::FunctionRef<bool()> is_aborted, const EncodeFunctions& encode_functions,
                     const LocalReplyData& local_reply_data);
 
 /**
@@ -402,13 +401,14 @@ void sendLocalReply(const bool& is_reset, const EncodeFunctions& encode_function
 PreparedLocalReplyPtr prepareLocalReply(const EncodeFunctions& encode_functions,
                                         const LocalReplyData& local_reply_data);
 /**
- * Encodes a prepared local reply.
- * @param is_reset boolean reference that indicates whether a stream has been reset. It is the
- *                 responsibility of the caller to ensure that this is set to false if onDestroy()
- *                 is invoked in the context of sendLocalReply().
+ * This function encodes a prepared local reply.
+ *
+ * @param is_aborted supplies a predicate that returns true if encoding headers reset or aborted the
+ *                   stream.
  * @param prepared_local_reply supplies the local reply to encode.
  */
-void encodeLocalReply(const bool& is_reset, PreparedLocalReplyPtr prepared_local_reply);
+void encodeLocalReply(absl::FunctionRef<bool()> is_aborted,
+                      PreparedLocalReplyPtr prepared_local_reply);
 
 struct GetLastAddressFromXffInfo {
   // Last valid address pulled from the XFF header.

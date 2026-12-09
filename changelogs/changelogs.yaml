@@ -113,6 +113,8 @@ areas:
 
   fault:
     title: fault
+  file_server:
+    title: file_server
   filter_chain:
     title: filter_chain
   formatter:

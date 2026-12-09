@@ -36,84 +36,16 @@ Network namespace matching is configured using the :ref:`filter_chain_matcher
 Basic Configuration
 ~~~~~~~~~~~~~~~~~~~
 
-.. code-block:: yaml
-
-   listeners:
-   - name: ns_aware_listener
-     address:
-       socket_address:
-         protocol: TCP
-         address: 127.0.0.1
-         port_value: 8080
-         network_namespace_filepath: "/var/run/netns/development"
-     additional_addresses:
-     - address:
-         socket_address:
-           protocol: TCP
-           address: 127.0.0.1
-           port_value: 8080
-           network_namespace_filepath: "/var/run/netns/staging"
-     - address:
-         socket_address:
-           protocol: TCP
-           address: 127.0.0.1
-           port_value: 8080
-           network_namespace_filepath: "/var/run/netns/production"
-
-     filter_chain_matcher:
-       matcher_tree:
-         input:
-           name: envoy.matching.inputs.network_namespace
-           typed_config:
-             "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
-         exact_match_map:
-           map:
-             "/var/run/netns/production":
-               action:
-                 name: production_chain
-             "/var/run/netns/staging":
-               action:
-                 name: staging_chain
-             "/var/run/netns/development":
-               action:
-                 name: development_chain
-
-     filter_chains:
-     - name: production_chain
-       # Production-specific filters
-     - name: staging_chain
-       # Staging-specific filters
-     - name: staging_chain
-       # Development-specific filters
-
-     default_filter_chain:
-       # Default chain for unknown namespaces
+.. yamlinclude:: _include/network-namespace-matching.yaml
+    :path: static_resources.listeners[name=ns_aware_listener]
 
 Multiple Listeners Approach
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Alternatively, you can create separate listeners for each network namespace:
 
-.. code-block:: yaml
-
-   listeners:
-   - name: production_listener
-     address:
-       socket_address:
-         address: 127.0.0.1
-         port_value: 8080
-         network_namespace_filepath: "/var/run/netns/production"
-     filter_chains:
-     - # Production-specific configuration
-
-   - name: staging_listener
-     address:
-       socket_address:
-         address: 127.0.0.1
-         port_value: 8080  # Same port, different namespace
-         network_namespace_filepath: "/var/run/netns/staging"
-     filter_chains:
-     - # Staging-specific configuration
+.. yamlinclude:: _include/network-namespace-matching-listeners.yaml
+    :path: static_resources.listeners
 
 Input Behavior
 --------------
@@ -138,49 +70,30 @@ Exact Match
 
 Use exact string matching for specific namespaces:
 
-.. code-block:: yaml
-
-   exact_match_map:
-     map:
-       "/var/run/netns/production": { action: { name: "prod_chain" } }
-       "/var/run/netns/staging": { action: { name: "staging_chain" } }
+.. yamlinclude:: _include/network-namespace-matching-strategies.yaml
+    :path:
+       static_resources.listeners[name=exact_match_listener]
+       filter_chain_matcher.matcher_tree.exact_match_map
 
 Prefix Match
 ~~~~~~~~~~~~
 
 Use prefix matching for namespace hierarchies:
 
-.. code-block:: yaml
-
-   matcher_tree:
-     input:
-       name: envoy.matching.inputs.network_namespace
-     prefix_match_map:
-       map:
-         "/var/run/netns/prod": { action: { name: "production_chain" } }
-         "/var/run/netns/dev": { action: { name: "development_chain" } }
+.. yamlinclude:: _include/network-namespace-matching-strategies.yaml
+    :path:
+       static_resources.listeners[name=prefix_match_listener]
+       filter_chain_matcher.matcher_tree
 
 Complex Matching
 ~~~~~~~~~~~~~~~~
 
 Combine with other inputs for sophisticated routing:
 
-.. code-block:: yaml
-
-   matcher_tree:
-     input:
-       name: envoy.matching.inputs.network_namespace
-     exact_match_map:
-       map:
-         "/var/run/netns/production":
-           matcher:
-             matcher_tree:
-               input:
-                 name: envoy.matching.inputs.destination_port
-               exact_match_map:
-                 map:
-                   "8080": { action: { name: "prod_http_chain" } }
-                   "8443": { action: { name: "prod_https_chain" } }
+.. yamlinclude:: _include/network-namespace-matching-strategies.yaml
+    :path:
+       static_resources.listeners[name=complex_match_listener]
+       filter_chain_matcher.matcher_tree
 
 Use Cases
 ---------
@@ -190,55 +103,24 @@ Multi-Tenant Architecture
 
 Route requests from different tenants to isolated backend services:
 
-.. code-block:: yaml
-
-   filter_chain_matcher:
-     matcher_tree:
-       input:
-         name: envoy.matching.inputs.network_namespace
-       exact_match_map:
-         map:
-           "/var/run/netns/tenant_a":
-             action: { name: "tenant_a_chain" }
-           "/var/run/netns/tenant_b":
-             action: { name: "tenant_b_chain" }
+.. yamlinclude:: _include/network-namespace-matching-strategies.yaml
+    :path: static_resources.listeners[name=multi_tenant_listener].filter_chain_matcher
 
 Environment Isolation
 ~~~~~~~~~~~~~~~~~~~~~
 
 Separate production, staging, and development traffic:
 
-.. code-block:: yaml
-
-   filter_chain_matcher:
-     matcher_tree:
-       input:
-         name: envoy.matching.inputs.network_namespace
-       exact_match_map:
-         map:
-           "/var/run/netns/production":
-             action: { name: "production_chain" }
-           "/var/run/netns/staging":
-             action: { name: "staging_chain" }
-           "/var/run/netns/development":
-             action: { name: "development_chain" }
+.. yamlinclude:: _include/network-namespace-matching.yaml
+    :path: static_resources.listeners[name=ns_aware_listener].filter_chain_matcher
 
 Service Mesh Integration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 Route traffic based on service identity encoded in network namespaces:
 
-.. code-block:: yaml
-
-   filter_chain_matcher:
-     matcher_tree:
-       input:
-         name: envoy.matching.inputs.network_namespace
-       prefix_match_map:
-         map:
-           "/var/run/netns/service-":
-             matcher:
-               # Further routing based on service name extracted from namespace
+.. yamlinclude:: _include/network-namespace-matching-strategies.yaml
+    :path: static_resources.listeners[name=service_mesh_listener].filter_chain_matcher
 
 Statistics
 ----------

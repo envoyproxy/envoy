@@ -44,21 +44,8 @@ Two serialization formats are supported:
 Configuration example
 ---------------------
 
-.. code-block:: yaml
-
-  stats_flush_interval: 10s
-
-  stats_sinks:
-    - name: envoy.stat_sinks.kafka
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.stat_sinks.kafka.v3.KafkaStatsSinkConfig
-        broker_list: "kafka1:9092,kafka2:9092"
-        topic: "envoy-metrics"
-        batch_size: 100
-        format: PROTOBUF
-        emit_tags_as_labels: true
-        report_counters_as_deltas: true
-        buffer_flush_timeout_ms: 500
+.. yamlinclude:: _include/kafka-stat-sink.yaml
+    :path: stats_sinks
 
 Authentication
 --------------
