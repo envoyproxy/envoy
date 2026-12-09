@@ -436,8 +436,8 @@ public:
           //
           // When that guard is disabled the authenticator falls back to the normal
           // verify-then-report path, so we reproduce the original failure-based semantics:
-          // set the header only on a real verification failure. Status::Ok means verification
-          // succeeded and Status::JwtMissed (collapsed by allow_missing) means no token.
+          // set the header only on a real verification failure. `Status::Ok` means verification
+          // succeeded and `Status::JwtMissed` (collapsed by allow_missing) means no token.
           const bool forwards_unverified = Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.jwt_authn_extract_only_forwards_unverified_claims");
           const bool flag_unverified = forwards_unverified

@@ -837,6 +837,95 @@ TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, GuardDisabledStatusH
   EXPECT_EQ(headers.get_("x-jwt-signature-verified"), "false");
 }
 
+// Well-formed JWT whose `alg` ("ES999") is not an algorithm this filter can verify.
+// Header: {"alg":"ES999","typ":"JWT"}
+// Payload: {"iss":"https://example.com","sub":"test@example.com","exp":1}
+constexpr char UnsupportedAlgToken[] =
+    "eyJhbGciOiJFUzk5OSIsInR5cCI6IkpXVCJ9."
+    "eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIiwic3ViIjoidGVzdEBleGFtcGxlLmNvbSIsImV4cCI6MX0."
+    "c2ln";
+
+// extract_only_without_validation decodes without verifying, so an unsupported `alg` must not stop
+// the claims from being forwarded (issue #39930).
+TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, ForwardsClaimsOnUnsupportedAlgJwt) {
+  EXPECT_CALL(mock_cb_, onComplete(Status::Ok));
+  auto headers = Http::TestRequestHeaderMapImpl{{kExampleHeader, UnsupportedAlgToken}};
+  context_ = Verifier::createContext(headers, parent_span_, &mock_cb_);
+  verifier_->verify(context_);
+  EXPECT_THAT(headers, JwtOutputSuccess(kExampleHeader));
+  EXPECT_THAT(headers, JwtClaimForwarded(kExampleHeader));
+  EXPECT_EQ(headers.get_("x-example-claim-sub"), "test@example.com");
+  EXPECT_EQ(headers.get_("x-jwt-signature-verified"), "false");
+}
+
+// With the guard disabled the old behavior returns: the unsupported `alg` is rejected while
+// parsing, so nothing is forwarded.
+TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest,
+       GuardDisabledDropsUnsupportedAlgJwt) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.jwt_authn_extract_only_forwards_unverified_claims", "false"}});
+
+  EXPECT_CALL(mock_cb_, onComplete(Status::Ok));
+  auto headers = Http::TestRequestHeaderMapImpl{{kExampleHeader, UnsupportedAlgToken}};
+  context_ = Verifier::createContext(headers, parent_span_, &mock_cb_);
+  verifier_->verify(context_);
+  EXPECT_THAT(headers, JwtOutputFailedOrIgnore(kExampleHeader));
+}
+
+// A malformed token (not three dot-separated sections) is still not decodable: nothing is
+// forwarded, the request is not rejected, and the token is left in place.
+TEST_F(ExtractOnlyWithoutValidationInSingleRequirementTest, MalformedJwtIsNotForwarded) {
+  EXPECT_CALL(mock_cb_, onComplete(Status::Ok));
+  auto headers = Http::TestRequestHeaderMapImpl{{kExampleHeader, "not-a-jwt"}};
+  context_ = Verifier::createContext(headers, parent_span_, &mock_cb_);
+  verifier_->verify(context_);
+  EXPECT_THAT(headers, JwtOutputFailedOrIgnore(kExampleHeader));
+  EXPECT_EQ(headers.get_(kExampleHeader), "not-a-jwt");
+}
+
+// Providers default to `forward: false`, which strips the token after SUCCESSFUL verification.
+// extract_only_without_validation verifies nothing, so it must never strip the token: a following
+// requirement must still see (and reject) an invalid token rather than treating it as missing.
+class ExtractOnlyWithoutValidationNoForwardTest : public AllVerifierTest {
+protected:
+  void SetUp() override {
+    AllVerifierTest::SetUp();
+    (*proto_config_.mutable_providers())["example_provider"].set_forward(false);
+  }
+};
+
+TEST_F(ExtractOnlyWithoutValidationNoForwardTest, TokenIsNotRemovedFromRequest) {
+  proto_config_.mutable_rules(0)->mutable_requires_()->mutable_extract_only_without_validation();
+  createVerifier();
+
+  EXPECT_CALL(mock_cb_, onComplete(Status::Ok));
+  auto headers = Http::TestRequestHeaderMapImpl{{kExampleHeader, ExpiredToken}};
+  context_ = Verifier::createContext(headers, parent_span_, &mock_cb_);
+  verifier_->verify(context_);
+  // Claims are extracted, and the unverified token is still on the request.
+  EXPECT_THAT(headers, JwtOutputSuccess(kExampleHeader));
+  EXPECT_EQ(headers.get_(kExampleHeader), ExpiredToken);
+}
+
+// Regression test: extract_only_without_validation followed by an enforcing requirement over the
+// same token. The expired token must be rejected, not silently dropped by the extract-only step.
+TEST_F(ExtractOnlyWithoutValidationNoForwardTest, FollowingRequirementStillRejectsInvalidToken) {
+  modifyRequirement(R"(
+requires_all:
+  requirements:
+  - extract_only_without_validation: {}
+  - allow_missing: {}
+)");
+  createVerifier();
+
+  EXPECT_CALL(mock_cb_, onComplete(Status::JwtExpired));
+  auto headers = Http::TestRequestHeaderMapImpl{{kExampleHeader, ExpiredToken}};
+  context_ = Verifier::createContext(headers, parent_span_, &mock_cb_);
+  verifier_->verify(context_);
+  EXPECT_EQ(headers.get_(kExampleHeader), ExpiredToken);
+}
+
 class ExtractOnlyWithoutValidationInOrListTest : public AllVerifierTest {
 protected:
   void SetUp() override {

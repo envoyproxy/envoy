@@ -83,7 +83,10 @@ private:
   // Forward the extracted JWT data (payload header, claim-to-headers, payload/header metadata) and
   // apply forward/clear-route-cache side effects. Does NOT insert into the JWT cache. Shared by the
   // verified-JWT path (handleGoodJwt) and the extract-only-without-validation path (startVerify).
-  void forwardExtractedData();
+  // The JWT is removed from the request (when the provider's `forward` is false) only if
+  // `allow_token_removal` is true. The extract-only path passes false: nothing was verified, so the
+  // token must stay on the request for a downstream verifier to see and reject.
+  void forwardExtractedData(bool allow_token_removal);
 
   // Normalize and set the payload metadata.
   void setPayloadMetadata(const Protobuf::Struct& jwt_payload);
@@ -199,10 +202,19 @@ void AuthenticatorImpl::startVerify() {
     }
   }
 
+  // extract_only_without_validation mode decodes the JWT without verifying it, so (unlike the
+  // verification path) it must not reject a well-formed JWT only because its `alg` is not one this
+  // filter can verify (issue #39930).
+  const bool extract_only =
+      is_extract_only_ &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.jwt_authn_extract_only_forwards_unverified_claims");
+
   if (!use_jwt_cache) {
     ENVOY_LOG(debug, "{}: Parse Jwt {}", name(), curr_token_->token());
     owned_jwt_ = std::make_unique<JwtVerify::Jwt>();
-    status = owned_jwt_->parseFromString(curr_token_->token());
+    status = owned_jwt_->parseFromString(curr_token_->token(),
+                                         /*allow_unimplemented_alg=*/extract_only);
     jwt_ = owned_jwt_.get();
 
     if (status != Status::Ok) {
@@ -216,9 +228,7 @@ void AuthenticatorImpl::startVerify() {
   // always report Ok. This is the documented contract of extract_only_without_validation (issue
   // #39930): the requester may not have a JWKS at all. The token is never inserted into the JWT
   // cache (provider_ is nullopt here, so use_jwt_cache is always false).
-  if (is_extract_only_ &&
-      Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.jwt_authn_extract_only_forwards_unverified_claims")) {
+  if (extract_only) {
     // Extraction is driven by a provider's config. Resolve one without enforcing the issuer:
     // prefer the provider matching the token's `iss` (findByIssuer also falls back to the
     // allow-all empty-issuer provider), otherwise the sole configured provider. If neither
@@ -228,7 +238,9 @@ void AuthenticatorImpl::startVerify() {
       jwks_data_ = jwks_cache_.getSingleProvider();
     }
     if (jwks_data_ != nullptr) {
-      forwardExtractedData();
+      // Never remove the token here: it was not verified, so a downstream verifier (e.g. an RBAC
+      // filter, or another jwt_authn filter) must still be able to see it and reject it.
+      forwardExtractedData(/*allow_token_removal=*/false);
     } else {
       ENVOY_LOG(debug,
                 "{}: extract-only: no provider config resolved for issuer {}; forwarding token "
@@ -431,7 +443,7 @@ bool AuthenticatorImpl::addJWTClaimToHeader(absl::Span<const absl::string_view> 
   return false;
 }
 
-void AuthenticatorImpl::forwardExtractedData() {
+void AuthenticatorImpl::forwardExtractedData(bool allow_token_removal) {
   // Forward the payload
   const auto& provider = jwks_data_->getJwtProvider();
 
@@ -456,7 +468,7 @@ void AuthenticatorImpl::forwardExtractedData() {
     clear_route_cache_ = true;
   }
 
-  if (!provider.forward()) {
+  if (allow_token_removal && !provider.forward()) {
     // Remove the JWT from the header or query parameter it was extracted from.
     curr_token_->removeJwt(*headers_);
   }
@@ -472,7 +484,7 @@ void AuthenticatorImpl::forwardExtractedData() {
 }
 
 void AuthenticatorImpl::handleGoodJwt(bool cache_hit) {
-  forwardExtractedData();
+  forwardExtractedData(/*allow_token_removal=*/true);
 
   if (provider_ && !cache_hit) {
     // move the ownership of "owned_jwt_" into the function.

@@ -204,6 +204,37 @@ TEST(JwtParseTest, TestParseHeaderInvalidAlg) {
   ASSERT_EQ(jwt.parseFromString(jwt_text), Status::JwtHeaderNotImplementedAlg);
 }
 
+TEST(JwtParseTest, TestParseHeaderUnimplementedAlgAllowed) {
+  // Header: {"alg":"InvalidAlg","typ":"JWT"}. Well-formed, but `alg` is not implemented.
+  const std::string jwt_text =
+      "eyJhbGciOiJJbnZhbGlkQWxnIiwidHlwIjoiSldUIn0."
+      "eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIiwic3ViIjoidGVzdEBleGFtcGxlLmNvbSIs"
+      "ImV4cCI6MTUwMTI4MTA1OH0.VGVzdFNpZ25hdHVyZQ";
+
+  Jwt jwt;
+  ASSERT_EQ(jwt.parseFromString(jwt_text, /*allow_unimplemented_alg=*/true), Status::Ok);
+  EXPECT_EQ(jwt.alg_, "InvalidAlg");
+  EXPECT_EQ(jwt.iss_, "https://example.com");
+  EXPECT_EQ(jwt.sub_, "test@example.com");
+
+  // The default stays strict.
+  Jwt strict;
+  ASSERT_EQ(strict.parseFromString(jwt_text, /*allow_unimplemented_alg=*/false),
+            Status::JwtHeaderNotImplementedAlg);
+}
+
+TEST(JwtParseTest, TestParseHeaderMissingAlgRejectedEvenIfUnimplementedAllowed) {
+  // Header: {"alg":256,"typ":"JWT"}: `alg` is not a string, so it is still rejected.
+  const std::string jwt_text =
+      "eyJhbGciOjI1NiwidHlwIjoiSldUIn0."
+      "eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIiwic3ViIjoidGVzdEBleGFtcGxlLmNvbSIs"
+      "ImV4cCI6MTUwMTI4MTA1OH0.VGVzdFNpZ25hdHVyZQ";
+
+  Jwt jwt;
+  ASSERT_EQ(jwt.parseFromString(jwt_text, /*allow_unimplemented_alg=*/true),
+            Status::JwtHeaderBadAlg);
+}
+
 TEST(JwtParseTest, TestParseHeaderBadFormatKid) {
   // JWT with bad-formatted kid
   // Header:  {"alg":"RS256","typ":"JWT","kid":1}

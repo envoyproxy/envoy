@@ -253,6 +253,10 @@ message JwtProvider {
   // If false, the JWT is removed in the request after a success verification. If true, the JWT is
   // not removed in the request. Default value is false.
   // caveat: only works for from_header/from_params & has no effect for JWTs extracted through from_cookies.
+  //
+  // This only applies to JWTs that were successfully verified. With
+  // :ref:`extract_only_without_validation <envoy_v3_api_msg_extensions.filters.http.jwt_authn.v3.ExtractOnlyWithoutValidation>`
+  // nothing is verified, so the JWT is never removed regardless of this setting.
   bool forward = 5;
 
   // Two fields below define where to extract the JWT from an HTTP request.
@@ -681,9 +685,22 @@ message JwtRequirement {
 //
 // When this mode is active, any JWT that is present and can be parsed is decoded
 // and its claims are forwarded (via ``forward_payload_header``, ``claim_to_headers``,
-// ``header_in_metadata`` and ``payload_in_metadata`` of the provider matching the
-// token's issuer) WITHOUT any signature, expiration, audience or issuer validation.
-// No JWKS is required. The request is always allowed to proceed.
+// ``header_in_metadata`` and ``payload_in_metadata``) WITHOUT any signature,
+// expiration, audience or issuer validation. A JWT is decoded even if its ``alg`` is not
+// one this filter can verify. The request is always allowed to proceed.
+//
+// The provider whose extraction settings are used is selected without enforcing the issuer:
+// the provider whose ``issuer`` matches the token's ``iss`` (or, failing that, a provider with
+// no ``issuer`` set) is used; if none matches, the single configured provider is used. If the
+// configuration has several providers and none of them matches, the JWT is still left on the
+// request but no claims are extracted.
+//
+// A JWT is never removed from the request in this mode, regardless of the provider's
+// ``forward`` setting, because nothing was verified: a downstream verifier must still be
+// able to see and reject it.
+//
+// The provider configuration still has to be valid, so a ``local_jwks`` or ``remote_jwks``
+// must still be configured, but it is never used to verify the JWT.
 //
 // Because no verification is ever performed, a verification status header is set on
 // the request whenever a JWT is present, to signal to downstream filters (RBAC,

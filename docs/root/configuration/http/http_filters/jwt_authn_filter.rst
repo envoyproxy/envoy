@@ -299,6 +299,14 @@ Extract-Only Mode Security Considerations
    forwarded without any signature verification and downstream filters
    should not trust them.
 
+   **The JWT is left on the request:**
+
+   Because nothing is verified, the JWT is never removed from the request in
+   this mode, even when the provider's ``forward`` is ``false`` (which only
+   removes a JWT after it has been successfully verified). A downstream
+   verifier, such as another ``jwt_authn`` requirement, can therefore still see
+   an invalid token and reject it instead of mistaking it for a missing one.
+
    **RBAC integration:**
 
    If RBAC policies match on JWT-derived claim headers (e.g.,

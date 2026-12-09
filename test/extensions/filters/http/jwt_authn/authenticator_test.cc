@@ -179,6 +179,46 @@ TEST_F(AuthenticatorTest, TestExtractOnlyWithoutValidationForwardsUnverifiedClai
   EXPECT_EQ(headers.get_("x-jwt-claim-sub"), "test@example.com");
 }
 
+// Well-formed JWT whose `alg` ("ES999") is not an algorithm this filter can verify.
+// Header: {"alg":"ES999","typ":"JWT"}
+// Payload: {"iss":"https://example.com","sub":"test@example.com","exp":1}
+constexpr char kUnsupportedAlgToken[] =
+    "eyJhbGciOiJFUzk5OSIsInR5cCI6IkpXVCJ9."
+    "eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIiwic3ViIjoidGVzdEBleGFtcGxlLmNvbSIsImV4cCI6MX0."
+    "c2ln";
+
+TEST_F(AuthenticatorTest, TestExtractOnlyWithoutValidationDoesNotRemoveToken) {
+  // The example provider uses the default `forward: false`, which would strip the token after a
+  // successful verification. Nothing is verified in extract-only mode, so the token must stay.
+  createAuthenticator(nullptr, std::nullopt, /*allow_failed=*/false, /*allow_missing=*/true,
+                      /*extract_only=*/true);
+  EXPECT_CALL(*raw_fetcher_, fetch(_, _)).Times(0);
+  Http::TestRequestHeaderMapImpl headers{{"Authorization", "Bearer " + std::string(ExpiredToken)}};
+  expectVerifyStatus(Status::Ok, headers);
+  EXPECT_TRUE(headers.has("sec-istio-auth-userinfo"));
+  EXPECT_EQ(headers.get_("Authorization"), "Bearer " + std::string(ExpiredToken));
+}
+
+TEST_F(AuthenticatorTest, TestExtractOnlyWithoutValidationUnsupportedAlg) {
+  createAuthenticator(nullptr, std::nullopt, /*allow_failed=*/false, /*allow_missing=*/true,
+                      /*extract_only=*/true);
+  EXPECT_CALL(*raw_fetcher_, fetch(_, _)).Times(0);
+  Http::TestRequestHeaderMapImpl headers{
+      {"Authorization", "Bearer " + std::string(kUnsupportedAlgToken)}};
+  expectVerifyStatus(Status::Ok, headers);
+  EXPECT_TRUE(headers.has("sec-istio-auth-userinfo"));
+  EXPECT_EQ(headers.get_("x-jwt-claim-sub"), "test@example.com");
+}
+
+// Without extract-only the same token is still rejected: the relaxed parse is opt-in.
+TEST_F(AuthenticatorTest, TestUnsupportedAlgStillRejectedWhenVerifying) {
+  createAuthenticator();
+  EXPECT_CALL(*raw_fetcher_, fetch(_, _)).Times(0);
+  Http::TestRequestHeaderMapImpl headers{
+      {"Authorization", "Bearer " + std::string(kUnsupportedAlgToken)}};
+  expectVerifyStatus(Status::JwtHeaderNotImplementedAlg, headers);
+}
+
 // Test authenticator constraints for algorithms
 TEST_F(AuthenticatorTest, TestAllowedAlgorithms) {
   auto& provider = (*proto_config_.mutable_providers())[std::string(ProviderName)];
