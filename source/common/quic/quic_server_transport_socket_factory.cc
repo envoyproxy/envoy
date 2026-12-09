@@ -9,6 +9,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/server_context_config_impl.h"
 #include "source/common/tls/server_context_impl.h"
+#include "source/common/tls/utility.h"
 
 namespace Envoy {
 namespace Quic {
@@ -48,7 +49,7 @@ QuicServerTransportSocketConfigFactory::createTransportSocketFactory(
   // data therefore default to off on filter chains that validate a client certificate. Operators
   // can still opt into resumption explicitly.
   const bool default_resumption =
-      !(server_config->certificateValidationContext() != nullptr &&
+      !(server_config->validationContextConfigured() &&
         Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.quic_mtls_resumption_disabled_by_default"));
   const bool enable_early_data =
@@ -164,8 +165,9 @@ QuicServerTransportSocketFactory::QuicServerTransportSocketFactory(
     Ssl::ServerContextConfigPtr config, Envoy::Ssl::ContextManager& manager,
     absl::Status& creation_status)
     : QuicTransportSocketFactoryBase(scope, "server"), manager_(manager), stats_scope_(scope),
-      config_(std::move(config)), enable_early_data_(enable_early_data),
-      enable_resumption_(enable_resumption) {
+      config_(std::move(config)), tls_params_{.ecdh_curves = config_->ecdhCurves(),
+                                              .compliance_policy = config_->compliancePolicy()},
+      enable_early_data_(enable_early_data), enable_resumption_(enable_resumption) {
   auto ctx_or_error = createSslServerContext();
   SET_AND_RETURN_IF_NOT_OK(ctx_or_error.status(), creation_status);
   ssl_ctx_ = *ctx_or_error;
@@ -173,6 +175,12 @@ QuicServerTransportSocketFactory::QuicServerTransportSocketFactory(
 
 QuicServerTransportSocketFactory::~QuicServerTransportSocketFactory() {
   manager_.removeContext(ssl_ctx_);
+}
+
+absl::Status QuicServerTransportSocketFactory::applyTlsParams(SSL* ssl) const {
+  return Extensions::TransportSockets::Tls::Utility::applyTlsParamsToSslOrFailHandshake(
+      tls_params_, config_->capabilities().provides_ciphers_and_curves,
+      config_->capabilities().provides_sigalgs, ssl);
 }
 
 absl::StatusOr<Envoy::Ssl::ServerContextSharedPtr>
@@ -207,8 +215,7 @@ void QuicServerTransportSocketFactory::initialize() {
   }
 }
 
-std::pair<quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>,
-          std::shared_ptr<quic::CertificatePrivateKey>>
+QuicServerTransportSocketFactory::CertificateAndKey
 QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
                                                           bool* cert_matched_sni) const {
   // onSecretUpdated() could be invoked in the middle of checking the existence of , and using,
@@ -236,8 +243,9 @@ QuicServerTransportSocketFactory::getTlsCertificateAndKey(absl::string_view sni,
 
   // Thread safety note: accessing the tls_context requires holding a shared_ptr to the ``ssl_ctx``.
   // Both of these members are themselves reference counted, so it is safe to use them after
-  // ``ssl_ctx`` goes out of scope after the function returns.
-  return {tls_context.quic_cert_, tls_context.quic_private_key_};
+  // ``ssl_ctx`` goes out of scope after the function returns. The counter belongs to the stats
+  // scope, which outlives this factory.
+  return {tls_context.quic_cert_, tls_context.quic_private_key_, tls_context.selected_counter_};
 }
 
 absl::Status QuicServerTransportSocketFactory::onSecretUpdated() {

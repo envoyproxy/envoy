@@ -3,562 +3,333 @@
 HTTP header manipulation
 ========================
 
-The HTTP connection manager manipulates several HTTP headers both during decoding (when the request
-is being received) as well as during encoding (when the response is being sent).
+The HTTP connection manager adds, removes and rewrites headers on requests (while decoding) and on
+responses (while encoding).
+
+Much of this depends on where a request came from, and on how far Envoy can trust what earlier
+proxies put in its headers. This is set out first, in :ref:`config_http_conn_man_headers_trust`.
+
+The headers are then grouped by what they are for:
+
+Client address and protocol
+    The address of the client, whether the request is internal, and the protocol, port and host
+    that the client used: ``x-forwarded-for``, ``x-envoy-external-address``, ``x-envoy-internal``,
+    ``x-forwarded-proto``, ``:scheme``, ``x-forwarded-port`` and ``x-forwarded-host``.
+Calling service
+    Which service, node or certificate a request came from: ``user-agent``,
+    ``x-envoy-downstream-service-cluster``, ``x-envoy-downstream-service-node`` and
+    ``x-forwarded-client-cert``.
+Request IDs and tracing
+    ``x-request-id``, the headers that force tracing, and the headers of each tracer.
+Other headers
+    Pseudo-headers, and headers that Envoy sets or cleans for a single purpose.
+Custom headers
+    Headers added to requests and responses by the route configuration.
+
+See also :ref:`config_http_conn_man_header_sanitizing` for the headers that Envoy removes from
+requests that it does not trust.
 
 .. contents::
   :local:
+  :depth: 2
 
-.. _config_http_conn_man_headers_scheme:
+.. _config_http_conn_man_headers_trust:
 
-:scheme
--------
+Trust: the client address and internal requests
+-----------------------------------------------
 
-Envoy will always set the ``:scheme`` header while processing a request. It should always be available to filters, and should be forwarded upstream for HTTP/2 and HTTP/3, where :ref:`config_http_conn_man_headers_x-forwarded-proto` will be sent for HTTP/1.1.
+For each request, Envoy decides:
 
-For HTTP/2, and HTTP/3, incoming ``:scheme`` headers are trusted and propagated through upstream.
-For HTTP/1, the ``:scheme`` header will be set
-1) From the absolute URL if present and valid. An invalid (not "http" or "https") scheme, or an https scheme over an unencrypted connection will result in Envoy rejecting the request. This is the only scheme validation Envoy performs as it avoids a HTTP/1.1-specific privilege escalation attack for edge Envoys [1]_ which doesn't have a comparable vector for HTTP/2 and above [2]_.
-2) From the value of the :ref:`config_http_conn_man_headers_x-forwarded-proto` header after sanitization (to valid ``x-forwarded-proto`` from trusted downstreams, otherwise based on downstream encryption level).
+The trusted client address
+    The earliest address in the request's path that Envoy knows to be accurate.
+Whether the request is internal
+    Whether it came from inside the network that Envoy trusts.
+Whether the request is an edge request
+    Whether Envoy is the first proxy that the request reaches from outside that network.
 
-This default behavior can be overridden via the :ref:`scheme_header_transformation
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.scheme_header_transformation>`
-configuration option.
+These decide how Envoy treats ``x-forwarded-for`` and ``x-forwarded-proto``, whether it sets
+``x-envoy-internal`` and ``x-envoy-external-address``, whether it replaces ``x-request-id``, and
+which headers it :ref:`sanitizes <config_http_conn_man_header_sanitizing>`.
 
-The ``:scheme`` header will be used by Envoy over ``x-forwarded-proto`` where the URI scheme is wanted, for example serving content from cache based on the ``:scheme`` header rather than X-Forwarded-Proto, or setting the scheme of redirects based on the scheme of the original URI. See :ref:`why_is_envoy_using_xfp_or_scheme` for more details.
+Settings
+^^^^^^^^
 
-.. [1] Edge Envoys often have plaintext HTTP/1.1 listeners. If Envoy trusts absolute URL scheme from fully qualfied URLs, a MiTM can adjust relative URLs to https absolute URLs, and inadvertently cause the Envoy's upstream to send PII or other sensitive data over what it then believes is a secure connection.
-.. [2] Unlike HTTP/1.1, HTTP/2 is in practice always served over TLS via ALPN for edge Envoys. In mesh networks using insecure HTTP/2, if the downstream is not trusted to set scheme, the :ref:`scheme_header_transformation <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.scheme_header_transformation>` should be used.
-
-.. _config_http_conn_man_headers_user-agent:
-
-:path
------
-
-The ``:path`` header is a pseudo-header populated by Envoy using the value of the path of the HTTP
-request, including query parameters. E.g. an HTTP request of the form ``GET /docs/thing HTTP/1.1``
-would have a ``:path`` value of ``/docs/thing``.
-
-:method
--------
-
-The ``:method`` header is a pseudo-header populated by Envoy using the value of the method of the HTTP
-request. E.g. an HTTP request of the form ``GET /docs/thing HTTP/1.1`` would have a ``:method`` value
-of ``GET``. Values are in upper-case, e.g. ``GET``, ``PUT``, ``POST``, and ``DELETE``. Other possible
-values are described in `HTTP Methods <https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods>`.
-
-user-agent
-----------
-
-The ``user-agent`` header may be set by the connection manager during decoding if the :ref:`add_user_agent
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.add_user_agent>` option is
-enabled. The header is only modified if it is not already set. If the connection manager does set the header, the value
-is determined by the :option:`--service-cluster` command line option.
-
-.. _config_http_conn_man_headers_server:
-
-server
-------
-
-The ``server`` header will be set during encoding to the value in the :ref:`server_name
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.server_name>` option.
-
-.. _config_http_conn_man_headers_referer:
-
-referer
--------
-
-The ``referer`` header will be sanitized during decoding. Multiple URLs, invalid relative URLs
-containing a fragment component, and valid absolute URLs containing userinfo or a fragment component
-will be removed.
-
-.. _config_http_conn_man_headers_x-client-trace-id:
-
-x-client-trace-id
------------------
-
-If an external client sets this header, Envoy will join the provided trace ID with the internally
-generated :ref:`config_http_conn_man_headers_x-request-id`. x-client-trace-id needs to be globally
-unique and generating a uuid4 is recommended. If this header is set, it has similar effect to
-:ref:`config_http_conn_man_headers_x-envoy-force-trace`. See the :ref:`tracing.client_enabled
-<config_http_conn_man_runtime_client_enabled>` runtime configuration setting.
-
-.. _config_http_conn_man_headers_downstream-service-cluster:
-
-x-envoy-downstream-service-cluster
-----------------------------------
-
-Internal services often want to know which service is calling them. This header is cleaned from
-external requests, but for internal requests will contain the service cluster of the caller. Note
-that in the current implementation, this should be considered a hint as it is set by the caller and
-could be easily spoofed by any internal entity. In the future Envoy will support a mutual
-authentication TLS mesh which will make this header fully secure. Like ``user-agent``, the value
-is determined by the :option:`--service-cluster` command line option. In order to enable this
-feature you need to set the :ref:`user_agent <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.add_user_agent>` option to true.
-
-.. _config_http_conn_man_headers_downstream-service-node:
-
-x-envoy-downstream-service-node
--------------------------------
-
-Internal services may want to know the downstream node request comes from. This header
-is quite similar to :ref:`config_http_conn_man_headers_downstream-service-cluster`, except the value is taken from
-the  :option:`--service-node` option.
-
-.. _config_http_conn_man_headers_x-envoy-external-address:
-
-x-envoy-external-address
-------------------------
-
-It is a common case where a service wants to perform analytics based on the origin client's IP
-address. Per the lengthy discussion on :ref:`XFF <config_http_conn_man_headers_x-forwarded-for>`,
-this can get quite complicated, so Envoy simplifies this by setting ``x-envoy-external-address``
-to the :ref:`trusted client address <config_http_conn_man_headers_x-forwarded-for_trusted_client_address>`
-if the request is from an external client. ``x-envoy-external-address`` is not set or overwritten
-for internal requests. This header can be safely forwarded between internal services for analytics
-purposes without having to deal with the complexities of XFF.
-
-.. _config_http_conn_man_headers_x-envoy-force-trace:
-
-x-envoy-force-trace
--------------------
-
-If an internal request sets this header, Envoy will modify the generated
-:ref:`config_http_conn_man_headers_x-request-id` such that it forces traces to be collected.
-This also forces :ref:`config_http_conn_man_headers_x-request-id` to be returned in the response
-headers. If this request ID is then propagated to other hosts, traces will also be collected on
-those hosts which will provide a consistent trace for an entire request flow. See the
-:ref:`tracing.global_enabled <config_http_conn_man_runtime_global_enabled>` and
-:ref:`tracing.random_sampling <config_http_conn_man_runtime_random_sampling>` runtime
-configuration settings.
-
-.. _config_http_conn_man_headers_x-envoy-internal:
-
-x-envoy-internal
-----------------
-
-It is a common case where a service wants to know whether a request is internal origin or not. Envoy
-uses :ref:`XFF <config_http_conn_man_headers_x-forwarded-for>` to determine this and then will set
-the header value to ``true``.
-
-This is a convenience to avoid having to parse and understand XFF.
-
-.. _config_http_conn_man_headers_x-envoy-original-dst-host:
-
-x-envoy-original-dst-host
--------------------------
-
-The header used to override destination address when using the
-:ref:`Original Destination <arch_overview_load_balancing_types_original_destination>`
-load balancing policy.
-
-It is ignored, unless the use of it is enabled via
-:ref:`use_http_header <envoy_v3_api_field_config.cluster.v3.Cluster.OriginalDstLbConfig.use_http_header>`.
-
-.. _config_http_conn_man_headers_x-forwarded-client-cert:
-
-x-forwarded-client-cert
------------------------
-
-``x-forwarded-client-cert`` (XFCC) is a proxy header which indicates certificate information of part
-or all of the clients or proxies that a request has flowed through, on its way from the client to the
-server. A proxy may choose to sanitize/append/forward the XFCC header before proxying the request.
-
-The XFCC header value can be formatted in either text or JSON format, controlled by the
-:ref:`format<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.SetCurrentClientCertDetails.format>`
-option.
-
-.. _config_http_conn_man_headers_x-forwarded-client-cert_text:
-
-Text format
-^^^^^^^^^^^
-
-The text format is the default.
-
-The XFCC header value is a comma (``,``) separated string. Each substring is an XFCC element, which
-holds information added by a single proxy. A proxy can append the current client certificate
-information as an XFCC element, to the end of the request's XFCC header after a comma.
-
-Each XFCC element is a semicolon ``;`` separated string. Each substring is a key-value pair, grouped
-together by an equals (``=``) sign. The keys are case-insensitive, the values are case-sensitive. If
-``,``, ``;`` or ``=`` appear in a value, the value should be double-quoted. Double-quotes in the
-value should be replaced by backslash-double-quote (``\"``).
-
-The following keys are supported:
-
-1. ``By`` The Subject Alternative Name (URI type) of the current proxy's certificate. The current proxy's certificate may contain multiple URI type Subject Alternative Names, each will be a separate key-value pair.
-2. ``Hash`` The SHA 256 digest of the current client certificate.
-3. ``Cert`` The entire client certificate in URL encoded PEM format.
-4. ``Chain`` The entire client certificate chain (including the leaf certificate) in URL encoded PEM format. Note that this is not the validated chain; it is the original chain provided by the client which may include certificates not in the validated chain.
-5. ``Subject`` The Subject field of the current client certificate, formatted as an `RFC 2253`_ distinguished name string (for example ``CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US``). The value is always double-quoted.
-6. ``URI`` The URI type Subject Alternative Name field of the current client certificate. A client certificate may contain multiple URI type Subject Alternative Names, each will be a separate key-value pair.
-7. ``DNS`` The DNS type Subject Alternative Name field of the current client certificate. A client certificate may contain multiple DNS type Subject Alternative Names, each will be a separate key-value pair.
-8. ``Issuer`` The Issuer field of the current client certificate, formatted as an `RFC 2253`_ distinguished name string. The value is always double-quoted.
-
-A client certificate may contain multiple Subject Alternative Name types. For details on different Subject Alternative Name types, please refer `RFC 5280`_.
-
-.. _RFC 5280: https://tools.ietf.org/html/rfc5280#section-4.2.1.6
-.. _RFC 2253: https://tools.ietf.org/html/rfc2253
-
-Some examples of the XFCC header in text format are:
-
-1. For one client certificate with only URI type Subject Alternative Name: ``x-forwarded-client-cert: By=http://frontend.lyft.com;Hash=468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688;Subject="CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US";URI=http://testclient.lyft.com``
-2. For two client certificates with only URI type Subject Alternative Name: ``x-forwarded-client-cert: By=http://frontend.lyft.com;Hash=468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688;URI=http://testclient.lyft.com,By=http://backend.lyft.com;Hash=9ba61d6425303443c0748a02dd8de688468ed33be74eee6556d90c0149c1309e;URI=http://frontend.lyft.com``
-3. For one client certificate with both URI type and DNS type Subject Alternative Name: ``x-forwarded-client-cert: By=http://frontend.lyft.com;Hash=468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688;Subject="CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US";URI=http://testclient.lyft.com;DNS=lyft.com;DNS=www.lyft.com``
-
-.. _config_http_conn_man_headers_x-forwarded-client-cert_json:
-
-JSON format
-^^^^^^^^^^^
-
-When the JSON format is selected, the XFCC header value is a JSON array of objects. Each object in
-the array represents the certificate information added by a single proxy. The same keys used in the
-text format are available as JSON object fields, but with the following structural differences:
-
-* ``by``, ``uri``, ``dns``, and ``chain`` are JSON arrays of strings (since they can have multiple values).
-  For ``chain``, each string is the PEM-encoded representation of a single certificate
-  in the peer certificate chain. This is the peer provided chain, not the validated chain.
-* ``hash``, ``cert``, ``subject``, and ``issuer`` are JSON strings.
-* Unlike the text format, ``cert`` and ``chain`` PEM values are not URL-encoded; instead,
-  special characters (such as newlines in PEM data) are escaped using standard JSON escaping rules.
-* Only fields with non-empty values are included in the JSON object.
-* Values are escaped according to JSON rules (e.g. ``"`` becomes ``\"``, ``\`` becomes ``\\``).
-
-An example of the XFCC header in JSON format:
-
-.. code-block:: json
-
-  [{"by":["http://frontend.lyft.com"],"hash":"468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688","subject":"CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US","uri":["http://testclient.lyft.com"],"dns":["lyft.com","www.lyft.com"]}]
-
-An example with two proxy hops:
-
-.. code-block:: json
-
-  [{"by":["http://frontend.lyft.com"],"hash":"468ed33be74eee6556d90c0149c1309e","uri":["http://testclient.lyft.com"]},{"by":["http://backend.lyft.com"],"hash":"9ba61d6425303443c0748a02dd8de688","uri":["http://frontend.lyft.com"]}]
-
-Format auto-detection when appending
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-When ``forward_client_cert_details`` is ``APPEND_FORWARD`` and the request already has an XFCC
-header, the format of the existing header value is auto-detected rather than using the configured
-format. This prevents mixing text and JSON formats in the same header value. The detection is
-heuristic: if the existing value starts with ``[`` and ends with ``]``, it is treated as a JSON
-array and the new entry is appended as a new object within that array. Otherwise, the existing value
-is treated as text and the new entry is appended using the text format with a ``,`` delimiter.
-
-The configured format is only used when there is no existing XFCC header value (either because the
-mode is ``SANITIZE_SET``, which always replaces the value, or because the mode is ``APPEND_FORWARD``
-and no prior XFCC header was present).
-
-How Envoy processes XFCC is specified by the
-:ref:`forward_client_cert_details<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.forward_client_cert_details>`,
-the
-:ref:`set_current_client_cert_details<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.set_current_client_cert_details>`,
-HTTP connection manager options. If ``forward_client_cert_details`` is unset, the XFCC header will be sanitized by
-default.
+All of these are options of the
+:ref:`HTTP connection manager <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager>`.
+
+:ref:`use_remote_address <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.use_remote_address>`
+    Trust the address of the downstream connection. Set this to ``true`` on edge proxies (front
+    proxies), where the downstream is a client. Leave it ``false`` (the default) on proxies inside the
+    network, where the downstream is another proxy that has already set ``x-forwarded-for``.
+:ref:`xff_num_trusted_hops <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.xff_num_trusted_hops>`
+    The number of proxies in front of Envoy whose entries in ``x-forwarded-for`` can be trusted,
+    for example a cloud load balancer in front of an edge Envoy. Defaults to ``0``.
+:ref:`original_ip_detection_extensions <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.original_ip_detection_extensions>`
+    Replace the rules below with extensions, for example the
+    :ref:`XFF extension <envoy_v3_api_msg_extensions.http.original_ip_detection.xff.v3.XffConfig>`
+    with ``xff_trusted_cidrs``, to trust proxies by address rather than by count. These cannot be
+    used with ``use_remote_address`` or the connection manager's ``xff_num_trusted_hops``.
+:ref:`internal_address_config <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.internal_address_config>`
+    The addresses that are internal.
+
+.. attention::
+
+  Since Envoy 1.33.0, no address is internal unless ``internal_address_config`` is set. With it set
+  and no ``cidr_ranges``, the internal addresses are the RFC1918 ranges (``10.0.0.0/8``,
+  ``172.16.0.0/12`` and ``192.168.0.0/16``), ``fd00::/8``, and the loopback addresses ``127.0.0.1``
+  and ``::1``.
+
+.. _config_http_conn_man_headers_x-forwarded-for_trusted_client_address:
+
+The trusted client address
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The downstream connection's address can always be trusted. ``x-forwarded-for`` (XFF) can be forged
+by clients, but an entry in it can be trusted if a trusted proxy added it. Envoy reads XFF before it
+appends to it.
+
+``use_remote_address: true``
+    The downstream connection's address. With ``xff_num_trusted_hops`` set to *N*, the *N*\ th
+    address from the right of XFF.
+``use_remote_address: false``
+    The last (rightmost) address in XFF. With ``xff_num_trusted_hops`` set to *N*, the (*N* + 1)th
+    address from the right of XFF.
+``xff_trusted_cidrs`` (XFF extension)
+    If the downstream connection's address is in the trusted CIDRs, the rightmost address in XFF
+    that is not, or the leftmost address if all of them are. Otherwise, the downstream connection's
+    address.
+
+If XFF does not have enough addresses, Envoy uses the downstream connection's address.
+
+.. _config_http_conn_man_headers_x-forwarded-for_internal_origin:
+
+Internal and external requests
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A request is internal if its trusted client address is internal, and:
+
+``use_remote_address: true``
+    The request has no XFF.
+``use_remote_address: false``
+    XFF has exactly one address, and ``xff_num_trusted_hops`` is ``0``. A request without XFF is
+    external, even if the downstream connection's address is internal.
+
+Every other request is external.
+
+A request is an *edge request* if it is external, and ``use_remote_address`` is ``true``.
+
+For an internal request, Envoy sets :ref:`config_http_conn_man_headers_x-envoy-internal`.
+
+For an edge request, Envoy:
+
+* sets :ref:`config_http_conn_man_headers_x-envoy-external-address`
+* replaces :ref:`config_http_conn_man_headers_x-request-id`
+* removes the headers that only Envoy, or the proxies inside the network, should set (see
+  :ref:`config_http_conn_man_header_sanitizing`)
+
+Because internal status is decided from XFF, forwarding XFF changes it:
+
+* If an internal service forwards an external request to another internal service with its XFF,
+  the request stays external. This is usually what is wanted.
+* If an internal service forwards an internal request with its XFF, through a proxy that appends to
+  XFF (with ``use_remote_address: true``), the request becomes external, as XFF then has two
+  addresses. To keep it internal, do not forward XFF: the proxy then sets a new one, with only the
+  service's address.
+
+Examples
+^^^^^^^^
+
+In these examples, 10.0.0.0/8 is internal (set with ``internal_address_config``).
+
+Example 1: Edge proxy, with no proxy in front of it
+    Settings:
+      | use_remote_address = true
+      | xff_num_trusted_hops = 0
+
+    Request:
+      | Downstream address = 192.0.2.5
+      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1"
+
+    Result:
+      | Trusted client address = 192.0.2.5 (XFF is not trusted)
+      | The request is external, and an edge request
+      | x-envoy-external-address is set to 192.0.2.5
+      | XFF is changed to "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
+      | x-envoy-internal is removed
+
+Example 2: Internal proxy, behind the edge proxy of Example 1
+    Settings:
+      | use_remote_address = false
+      | xff_num_trusted_hops = 0
+
+    Request:
+      | Downstream address = 10.11.12.13 (the edge proxy)
+      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
+
+    Result:
+      | Trusted client address = 192.0.2.5 (the last address in XFF)
+      | The request is external
+      | x-envoy-external-address is not changed
+      | XFF is not changed
+      | x-envoy-internal is removed
+
+Example 3: Edge proxy, behind two trusted proxies
+    Settings:
+      | use_remote_address = true
+      | xff_num_trusted_hops = 2
+
+    Request:
+      | Downstream address = 192.0.2.5
+      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1"
+
+    Result:
+      | Trusted client address = 203.0.113.10 (the second address from the right of XFF)
+      | The request is external, and an edge request
+      | x-envoy-external-address is set to 203.0.113.10
+      | XFF is changed to "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
+      | x-envoy-internal is removed
+
+Example 4: Internal proxy, behind the edge proxy of Example 3
+    Settings:
+      | use_remote_address = false
+      | xff_num_trusted_hops = 2
+
+    Request:
+      | Downstream address = 10.11.12.13 (the edge proxy)
+      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
+
+    Result:
+      | Trusted client address = 203.0.113.10 (the third address from the right of XFF)
+      | The request is external
+      | x-envoy-external-address is not changed
+      | x-envoy-internal is removed
+
+Example 5: Internal proxy, with a request straight from an internal client
+    Settings:
+      | use_remote_address = false
+      | xff_num_trusted_hops = 0
+
+    Request:
+      | Downstream address = 10.20.30.40 (the client)
+      | XFF is not present
+
+    Result:
+      | Trusted client address = 10.20.30.40
+      | The request is external, as it has no XFF
+      | x-envoy-internal is removed
+
+Example 6: The internal proxy of Example 5, with a request from another Envoy
+    Settings:
+      | use_remote_address = false
+      | xff_num_trusted_hops = 0
+
+    Request:
+      | Downstream address = 10.20.30.50 (the Envoy in front of this one)
+      | XFF = "10.20.30.40"
+
+    Result:
+      | Trusted client address = 10.20.30.40
+      | The request is internal
+      | x-envoy-internal is set to "true"
+
+Example 7: Edge proxy, behind proxies trusted by address
+    Settings:
+      | XFF extension, with xff_trusted_cidrs = 192.0.2.0/24, 198.51.100.0/24
+
+    Request:
+      | Downstream address = 192.0.2.5
+      | XFF = "203.0.113.128, 203.0.113.10, 198.51.100.1"
+
+    Result:
+      | Trusted client address = 203.0.113.10 (the rightmost address in XFF that is not trusted)
+      | The request is external
+      | XFF is not changed (unless the extension's ``skip_xff_append`` is false)
+      | x-envoy-internal is removed
+
+Client address and protocol
+---------------------------
 
 .. _config_http_conn_man_headers_x-forwarded-for:
 
 x-forwarded-for
----------------
+^^^^^^^^^^^^^^^
 
-``x-forwarded-for`` (XFF) is a standard proxy header which indicates the IP addresses that a request has
-flowed through on its way from the client to the server. A compliant proxy will ``append`` the IP
-address of the nearest client to the XFF list before proxying the request. Some examples of XFF are:
+``x-forwarded-for`` (XFF) is the standard proxy header with the addresses that a request has passed
+through on its way from the client. Each proxy appends the address of the client that it received
+the request from:
 
 1. ``x-forwarded-for: 50.0.0.1`` (single client)
 2. ``x-forwarded-for: 50.0.0.1, 40.0.0.1`` (external proxy hop)
 3. ``x-forwarded-for: 50.0.0.1, 10.0.0.1`` (internal proxy hop)
 
-Envoy will only append to XFF when at least one of the following conditions is met:
-1. The :ref:`use_remote_address
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.use_remote_address>`
-HTTP connection manager option is set to true
-2. The :ref:`skip_xff_append
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.skip_xff_append>`
-is set to false.
+Envoy appends the downstream connection's address to XFF only if ``use_remote_address`` is ``true``,
+and :ref:`skip_xff_append <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.skip_xff_append>`
+is ``false``. With ``use_remote_address: false``, Envoy does not change XFF, unless an
+:ref:`XFF extension <envoy_v3_api_msg_extensions.http.original_ip_detection.xff.v3.XffConfig>` sets
+its own ``skip_xff_append`` to ``false``.
 
-This means that if ``use_remote_address`` is set to false (which is the default) or
-``skip_xff_append`` is set to true, the connection manager operates in a transparent mode where it does not
-modify XFF.
+The XFF extension with ``xff_trusted_cidrs`` always appends when the downstream address is not in
+the trusted CIDRs, whatever its ``skip_xff_append``.
 
-.. attention::
+Envoy reads XFF to find the trusted client address, and to decide whether a request is internal:
+see :ref:`config_http_conn_man_headers_trust`.
 
-  In general, ``use_remote_address`` should be set to true when Envoy is deployed as an edge
-  node (aka a front proxy), whereas it may need to be set to false when Envoy is used as
-  an internal service node in a mesh deployment.
+.. _config_http_conn_man_headers_x-envoy-external-address:
 
-.. _config_http_conn_man_headers_x-forwarded-for_trusted_client_address:
+x-envoy-external-address
+^^^^^^^^^^^^^^^^^^^^^^^^
 
-The value of ``use_remote_address`` controls how Envoy determines the *trusted client address*.
-Given an HTTP request that has traveled through a series of zero or more proxies to reach
-Envoy, the trusted client address is the earliest source IP address that is known to be
-accurate. The source IP address of the immediate downstream node's connection to Envoy is
-trusted. XFF *sometimes* can be trusted. Malicious clients can forge XFF, but the last
-address in XFF can be trusted if it was put there by a trusted proxy.
+Services often need the address of the client, for example for analytics. Envoy sets
+``x-envoy-external-address`` to the
+:ref:`trusted client address <config_http_conn_man_headers_x-forwarded-for_trusted_client_address>`
+of edge requests, so that services do not have to parse XFF.
 
-Alternatively, Envoy supports
-:ref:`extensions <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.original_ip_detection_extensions>`
-for determining the *trusted client address* or original IP address.
+Envoy does not set or change it on other requests, so it can be forwarded between internal
+services.
 
-.. note::
+.. _config_http_conn_man_headers_x-envoy-internal:
 
- The use of such extensions cannot be mixed with ``use_remote_address`` nor ``xff_num_trusted_hops``.
+x-envoy-internal
+^^^^^^^^^^^^^^^^
 
-Envoy's default rules for determining the trusted client address (*before* appending anything
-to XFF) are:
-
-* If ``use_remote_address`` is false and an XFF containing at least one IP address is
-  present in the request, the trusted client address is the *last* (rightmost) IP address in XFF.
-* Otherwise, the trusted client address is the source IP address of the immediate downstream
-  node's connection to Envoy.
-
-In an environment where there are one or more trusted proxies in front of an edge
-Envoy instance, the ``xff_num_trusted_hops`` configuration option can be used to trust
-additional addresses from XFF:
-
-* If ``use_remote_address`` is false and ``xff_num_trusted_hops`` is set to a value *N* that is
-  greater than zero, the trusted client address is the (N+1)th address from the right end of
-  XFF. (If the XFF contains fewer than N+1 addresses, Envoy falls back to using the immediate
-  downstream connection's source address as trusted client address.)
-* If ``use_remote_address`` is true and ``xff_num_trusted_hops`` is set to a value *N* that is
-  greater than zero, the trusted client address is the Nth address from the right end of XFF. (If
-  the XFF contains fewer than N addresses, Envoy falls back to using the immediate downstream
-  connection's source address as trusted client address.)
-
-.. note::
-
- If the trusted client address should be determined from a list of known CIDRs, use the
- :ref:`xff <envoy_v3_api_msg_extensions.http.original_ip_detection.xff.v3.XffConfig>` original IP
- detection option instead.
-
-* If the remote address is contained by an entry in ``xff_trusted_cidrs``, and the *last*
-  (rightmost) entry is also contained by an entry in ``xff_trusted_cidrs``, the trusted client
-  address is *second-last* IP address in XFF.
-* If all entries in XFF are contained by an entry in ``xff_trusted_cidrs``, the trusted client
-  address is the *first* (leftmost) IP address in XFF.
-
-Envoy uses the trusted client address contents to determine whether a request originated
-externally or internally. This influences whether the
-:ref:`config_http_conn_man_headers_x-envoy-internal` header is set.
-
-Example 1: Envoy as edge proxy, without a trusted proxy in front of it
-    Settings:
-      | use_remote_address = true
-      | xff_num_trusted_hops = 0
-
-    Request details:
-      | Downstream IP address = 192.0.2.5
-      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1"
-
-    Result:
-      | Trusted client address = 192.0.2.5 (XFF is ignored)
-      | X-Envoy-External-Address is set to 192.0.2.5
-      | XFF is changed to "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
-      | X-Envoy-Internal is removed (if it was present in the incoming request)
-
-Example 2: Envoy as internal proxy, with the Envoy edge proxy from Example 1 in front of it
-    Settings:
-      | use_remote_address = false
-      | xff_num_trusted_hops = 0
-
-    Request details:
-      | Downstream IP address = 10.11.12.13 (address of the Envoy edge proxy)
-      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
-
-    Result:
-      | Trusted client address = 192.0.2.5 (last address in XFF is trusted)
-      | X-Envoy-External-Address is not modified
-      | X-Envoy-Internal is removed (if it was present in the incoming request)
-
-Example 3: Envoy as edge proxy, with two trusted external proxies in front of it
-    Settings:
-      | use_remote_address = true
-      | xff_num_trusted_hops = 2
-
-    Request details:
-      | Downstream IP address = 192.0.2.5
-      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1"
-
-    Result:
-      | Trusted client address = 203.0.113.10 (2nd to last address in XFF is trusted)
-      | X-Envoy-External-Address is set to 203.0.113.10
-      | XFF is changed to "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
-      | X-Envoy-Internal is removed (if it was present in the incoming request)
-
-Example 4: Envoy as internal proxy, with the edge proxy from Example 3 in front of it
-    Settings:
-      | use_remote_address = false
-      | xff_num_trusted_hops = 2
-
-    Request details:
-      | Downstream IP address = 10.11.12.13 (address of the Envoy edge proxy)
-      | XFF = "203.0.113.128, 203.0.113.10, 203.0.113.1, 192.0.2.5"
-
-    Result:
-      | Trusted client address = 203.0.113.10
-      | X-Envoy-External-Address is not modified
-      | X-Envoy-Internal is removed (if it was present in the incoming request)
-
-Example 5: Envoy as an internal proxy, receiving a request from an internal client
-    Settings:
-      | use_remote_address = false
-      | xff_num_trusted_hops = 0
-
-    Request details:
-      | Downstream IP address = 10.20.30.40 (address of the internal client)
-      | XFF is not present
-
-    Result:
-      | Trusted client address = 10.20.30.40
-      | X-Envoy-External-Address remains unset
-      | X-Envoy-Internal is set to "false"
-
-Example 6: The internal Envoy from Example 5, receiving a request proxied by another Envoy
-    Settings:
-      | use_remote_address = false
-      | xff_num_trusted_hops = 0
-
-    Request details:
-      | Downstream IP address = 10.20.30.50 (address of the Envoy instance proxying to this one)
-      | XFF = "10.20.30.40"
-
-    Result:
-      | Trusted client address = 10.20.30.40
-      | X-Envoy-External-Address remains unset
-      | X-Envoy-Internal is set to "true"
-
-Example 7: Envoy as edge proxy, with one trusted CIDR
-    Settings:
-      | use_remote_address = false
-      | xff_trusted_cidrs = 192.0.2.0/24
-
-    Request details:
-      | Downstream IP address = 192.0.2.5
-      | XFF = "203.0.113.128, 203.0.113.10, 192.0.2.1"
-
-    Result:
-      | Trusted client address = 203.0.113.10
-      | X-Envoy-External-Address remains unset
-      | XFF is changed to "203.0.113.128, 203.0.113.10, 192.0.2.1, 192.0.2.5"
-      | X-Envoy-Internal is removed (if it was present in the incoming request)
-
-Example 8: Envoy as edge proxy, with two trusted CIDRs
-    Settings:
-      | use_remote_address = false
-      | xff_trusted_cidrs = 192.0.2.0/24, 198.51.100.0/24
-
-    Request details:
-      | Downstream IP address = 192.0.2.5
-      | XFF = "203.0.113.128, 203.0.113.10, 198.51.100.1"
-
-    Result:
-      | Trusted client address = 203.0.113.10
-      | X-Envoy-External-Address remains unset
-      | XFF is changed to "203.0.113.128, 203.0.113.10, 198.51.100.1, 192.0.2.5"
-      | X-Envoy-Internal is removed (if it was present in the incoming request)
-
-A few very important notes about XFF:
-
-1. If ``use_remote_address`` is set to true, Envoy sets the
-   :ref:`config_http_conn_man_headers_x-envoy-external-address` header to the trusted
-   client address.
-
-.. _config_http_conn_man_headers_x-forwarded-for_internal_origin:
-
-2. XFF is what Envoy uses to determine whether a request is internal origin or external origin.
-   If ``use_remote_address`` is set to true, the request is internal if and only if the
-   request contains no XFF and the immediate downstream node's connection to Envoy has
-   an internal (RFC1918 or RFC4193) source address. If ``use_remote_address`` is false, the
-   request is internal if and only if XFF contains a single RFC1918 or RFC4193 address.
-
-   * **NOTE**: If an internal service proxies an external request to another internal service, and
-     includes the original XFF header, Envoy will append to it on egress if
-     :ref:`use_remote_address <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.use_remote_address>` is set. This will cause
-     the other side to think the request is external. Generally, this is what is intended if XFF is
-     being forwarded. If it is not intended, do not forward XFF, and forward
-     :ref:`config_http_conn_man_headers_x-envoy-internal` instead.
-   * **NOTE**: If an internal service call is forwarded to another internal service (preserving XFF),
-     Envoy will not consider it internal. This is a known "bug" due to the simplification of how
-     XFF is parsed to determine if a request is internal. In this scenario, do not forward XFF and
-     allow Envoy to generate a new one with a single internal origin IP.
-
-.. _config_http_conn_man_headers_x-forwarded-host:
-
-x-forwarded-host
-----------------
-
-The ``x-forwarded-host`` header is a de-facto standard proxy header which indicates the original
-host requested by the client in the ``:authority`` (``host`` in HTTP1) header. A compliant proxy
-*appends* the original value of the ``:authority`` header to ``x-forwarded-host`` only if the
-``:authority`` header is modified.
-
-Envoy updates the ``:authority`` header if a host rewrite option (one of
-:ref:`host_rewrite_literal <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_literal>`,
-:ref:`auto_host_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.auto_host_rewrite>`,
-:ref:`host_rewrite_header <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_header>`, or
-:ref:`host_rewrite_path_regex <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_path_regex>`)
-is used and appends its original value to ``x-forwarded-host`` if
-:ref:`append_x_forwarded_host <envoy_v3_api_field_config.route.v3.RouteAction.append_x_forwarded_host>`
-is set.
-
-.. _config_http_conn_man_headers_x-forwarded-port:
-
-x-forwarded-port
-----------------
-
-Usually, the ``x-forwarded-port`` header comes with the ``x-forwarded-proto`` header for service to
-know the originating destination port of the connection, which is the listener port in Envoy's side.
-
-Envoy will append the ``x-forwarded-port`` header if :ref:`append_x_forwarded_port
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.append_x_forwarded_port>`
-is set to true and the header has not been set.
-
-Downstream ``x-forwarded-port`` headers will only be trusted if ``xff_num_trusted_hops`` is non-zero.
-If ``xff_num_trusted_hops`` is zero, downstream ``x-forwarded-port`` headers will be overwritten.
+Envoy sets ``x-envoy-internal: true`` on
+:ref:`internal requests <config_http_conn_man_headers_x-forwarded-for_internal_origin>`, and removes
+the header from all other requests, so that services do not have to parse XFF.
 
 .. _config_http_conn_man_headers_x-forwarded-proto:
 
 x-forwarded-proto
------------------
+^^^^^^^^^^^^^^^^^
 
-It is a common case where a service wants to know what the originating protocol (HTTP or HTTPS) was
-of the connection terminated by front/edge Envoy. ``x-forwarded-proto`` contains this information. It
-will be set to either ``http`` or ``https``.
+``x-forwarded-proto`` is the protocol, ``http`` or ``https``, of the client's connection to the edge
+proxy.
 
-Downstream ``x-forwarded-proto`` headers will only be trusted if ``xff_num_trusted_hops`` is non-zero.
-If ``xff_num_trusted_hops`` is zero, downstream ``x-forwarded-proto`` headers and ``:scheme`` headers
-will be set to http or https based on if the downstream connection is TLS or not.
+Envoy sets it from its downstream connection: ``https`` if the connection uses TLS, otherwise
+``http``. It keeps a value from downstream:
 
-If the scheme is changed via the :ref:`scheme_header_transformation
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.scheme_header_transformation>`
-configuration option, ``x-forwarded-proto`` will be updated as well.
+* with ``use_remote_address: true``, only if ``xff_num_trusted_hops`` is greater than ``0``
+* with ``use_remote_address: false``, always
 
-The ``x-forwarded-proto`` header will be used by Envoy over ``:scheme`` where the underlying
-encryption is wanted, for example clearing default ports based on ``x-forwarded-proto``. See
-:ref:`why_is_envoy_using_xfp_or_scheme` for more details.
+If :ref:`scheme_header_transformation <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.scheme_header_transformation>`
+overwrites the scheme (``scheme_to_overwrite``), ``x-forwarded-proto`` is changed to match. With
+``match_upstream``, only the ``:scheme`` sent upstream changes, not ``x-forwarded-proto``.
 
-Inferring x-forwarded-proto from PROXY protocol destination port
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Envoy uses ``x-forwarded-proto`` rather than ``:scheme`` where the encryption of the connection
+matters, for example to clear default ports. See :ref:`why_is_envoy_using_xfp_or_scheme`.
 
-When Envoy is deployed behind a Layer 4 load balancer (such as AWS NLB) that terminates TLS and
-forwards traffic using PROXY protocol, Envoy receives unencrypted traffic but needs to know the
-original protocol for correct redirect behavior and routing decisions.
+Behind a load balancer that terminates TLS
+""""""""""""""""""""""""""""""""""""""""""
 
-The :ref:`forward_proto_config
-<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.forward_proto_config>`
-configuration option allows specifying which destination ports should be treated as HTTPS or HTTP.
-When configured:
+Behind a layer 4 load balancer (such as AWS NLB) that terminates TLS and forwards the connection
+with the PROXY protocol, Envoy's connection is not encrypted, so it would set
+``x-forwarded-proto: http``:
 
-1. If the connection's local address was restored from PROXY protocol (indicated by the
-   :ref:`proxy_protocol <config_listener_filters_proxy_protocol>` listener filter)
-2. And the destination port is in ``https_destination_ports``, ``x-forwarded-proto`` is set to ``https``
-3. Or if the destination port is in ``http_destination_ports``, ``x-forwarded-proto`` is set to ``http``
+.. code-block:: text
 
-If the port is not in either list or the address was not restored from PROXY protocol, the behavior
-falls back to using the current connection's TLS status.
+  Client (HTTPS:443) → L4 Load Balancer (TLS termination) → PROXY protocol → Envoy (HTTP)
 
-Example configuration:
+:ref:`forward_proto_config <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.forward_proto_config>`
+sets it from the original destination port instead:
 
 .. code-block:: yaml
 
@@ -567,301 +338,473 @@ Example configuration:
       https_destination_ports: [443, 8443]
       http_destination_ports: [80, 8080]
 
-This is particularly useful for the following deployment pattern:
+If the local address was restored by the :ref:`proxy_protocol <config_listener_filters_proxy_protocol>`
+listener filter, and its port is in ``https_destination_ports``, Envoy sets ``https``. If it is in
+``http_destination_ports``, Envoy sets ``http``. Otherwise, Envoy uses its own connection.
 
-.. code-block:: text
+.. _config_http_conn_man_headers_scheme:
 
-  Client (HTTPS:443) → L4 Load Balancer (TLS termination) → PROXY protocol → Envoy (HTTP)
+:scheme
+^^^^^^^
 
-In this scenario, without this configuration, Envoy would set ``x-forwarded-proto: http`` because
-it sees an unencrypted connection. With ``https_destination_ports`` configured to include 443,
-Envoy correctly sets ``x-forwarded-proto: https`` based on the original destination port from the
-PROXY protocol header.
+Envoy always sets ``:scheme``, so it is available to filters. It is sent upstream for HTTP/2 and
+HTTP/3. For HTTP/1.1, ``x-forwarded-proto`` is sent instead.
 
-.. _config_http_conn_man_headers_x-envoy-local-overloaded:
+For HTTP/2 and HTTP/3, Envoy trusts and keeps ``:scheme`` from downstream.
 
-x-envoy-local-overloaded
-------------------------
+For HTTP/1, Envoy sets ``:scheme``:
 
-Envoy will set this header on the downstream response
-if a request was dropped due to :ref:`overload manager<arch_overview_overload_manager>` and
-:ref:`configuration option <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.append_local_overload>`
-is set to true.
+1. from the absolute URL of the request, if it has one. Envoy rejects a request with a scheme other
+   than ``http`` or ``https``. If ``use_remote_address`` is ``true`` and ``xff_num_trusted_hops`` is
+   ``0``, it also rejects ``https`` on a connection without TLS [1]_ [2]_.
+2. otherwise, from :ref:`config_http_conn_man_headers_x-forwarded-proto`, after Envoy has set it,
+   if it is ``http`` or ``https``. If it is not (Envoy may keep another value from downstream),
+   from whether the downstream connection uses TLS.
+
+:ref:`scheme_header_transformation <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.scheme_header_transformation>`
+overrides this.
+
+Envoy uses ``:scheme`` rather than ``x-forwarded-proto`` where the scheme of the URL matters, for
+example as a cache key, or for the scheme of redirects. See :ref:`why_is_envoy_using_xfp_or_scheme`.
+
+.. [1] This is the only check that Envoy makes of the scheme. Edge proxies often have plaintext
+   HTTP/1.1 listeners, and if Envoy trusted the scheme of absolute URLs, a man in the middle could
+   change relative URLs to ``https`` absolute URLs, and so cause Envoy's upstream to send sensitive
+   data over what it then believes is a secure connection.
+.. [2] HTTP/2 at the edge is in practice always served over TLS, using ALPN. In a mesh that uses
+   HTTP/2 without TLS, if the downstream is not trusted to set the scheme, use
+   ``scheme_header_transformation``.
+
+.. _config_http_conn_man_headers_x-forwarded-port:
+
+x-forwarded-port
+^^^^^^^^^^^^^^^^
+
+``x-forwarded-port`` is the port that the client connected to, which is the port of Envoy's
+listener. It usually comes with ``x-forwarded-proto``.
+
+If :ref:`append_x_forwarded_port <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.append_x_forwarded_port>`
+is ``true``, Envoy sets it, keeping a value from downstream as for ``x-forwarded-proto``.
+
+.. _config_http_conn_man_headers_x-forwarded-host:
+
+x-forwarded-host
+^^^^^^^^^^^^^^^^
+
+``x-forwarded-host`` is the host that the client requested, in the ``:authority`` header (``host``
+in HTTP/1). A proxy appends the original ``:authority`` to it when it changes ``:authority``.
+
+Envoy changes ``:authority`` when a route rewrites the host (with
+:ref:`host_rewrite_literal <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_literal>`,
+:ref:`auto_host_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.auto_host_rewrite>`,
+:ref:`host_rewrite_header <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_header>` or
+:ref:`host_rewrite_path_regex <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_path_regex>`).
+It appends the original to ``x-forwarded-host`` if the route sets
+:ref:`append_x_forwarded_host <envoy_v3_api_field_config.route.v3.RouteAction.append_x_forwarded_host>`.
+
+Calling service
+---------------
+
+.. _config_http_conn_man_headers_user-agent:
+
+user-agent
+^^^^^^^^^^
+
+If :ref:`add_user_agent <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.add_user_agent>`
+is ``true``, and a request has no ``user-agent``, Envoy sets it to the :option:`--service-cluster`
+of the Envoy.
+
+.. _config_http_conn_man_headers_downstream-service-cluster:
+
+x-envoy-downstream-service-cluster
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Internal services often need to know which service is calling them.
+
+If :ref:`add_user_agent <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.add_user_agent>`
+is ``true``, Envoy sets this header to its :option:`--service-cluster`, replacing any value.
+Without it, Envoy removes the header from edge requests, and keeps it on others.
+
+This is a hint only: any internal service can set it. To know the calling service for certain, use
+mutual TLS, and have Envoy set :ref:`config_http_conn_man_headers_x-forwarded-client-cert` from the
+client certificate (with ``SANITIZE_SET``), rather than trusting a value from downstream.
+
+.. _config_http_conn_man_headers_downstream-service-node:
+
+x-envoy-downstream-service-node
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+As :ref:`config_http_conn_man_headers_downstream-service-cluster`, with the
+:option:`--service-node` of the Envoy. If ``--service-node`` is not set, Envoy does not set the
+header, and keeps any value on requests that are not edge requests.
+
+.. _config_http_conn_man_headers_x-forwarded-client-cert:
+
+x-forwarded-client-cert
+^^^^^^^^^^^^^^^^^^^^^^^
+
+``x-forwarded-client-cert`` (XFCC) has details of the client certificates of some or all of the
+clients and proxies that a request has passed through. Each proxy may sanitize, append to or
+forward it.
+
+What Envoy does with it is set by
+:ref:`forward_client_cert_details <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.forward_client_cert_details>`
+(by default, Envoy removes it), and which details it adds by
+:ref:`set_current_client_cert_details <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.set_current_client_cert_details>`.
+
+The value is text by default, or JSON, set by
+:ref:`format <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.SetCurrentClientCertDetails.format>`.
+
+When ``forward_client_cert_details`` is ``APPEND_FORWARD`` and the request already has XFCC, Envoy
+appends in the format of the value that is there, rather than the configured one: JSON if it starts
+with ``[`` and ends with ``]``, otherwise text. The configured format is used when Envoy sets a new
+value.
+
+.. _config_http_conn_man_headers_x-forwarded-client-cert_text:
+
+Text format
+"""""""""""
+
+The value is a list of elements separated by ``,``, one for each proxy that added one.
+
+Each element is a list of ``key=value`` pairs separated by ``;``. Keys are case-insensitive, and
+values are case-sensitive. A value with ``,``, ``;`` or ``=`` is double-quoted, and a ``"`` in a
+value is escaped as ``\"``.
+
+The keys are:
+
+``By``
+    The URI Subject Alternative Name (SAN) of the current proxy's certificate. A certificate may
+    have several, each in its own pair.
+``Hash``
+    The SHA 256 digest of the client certificate.
+``Cert``
+    The client certificate, URL-encoded PEM.
+``Chain``
+    The client certificate chain, including the client certificate, URL-encoded PEM. This is the
+    chain that the client sent, not the chain that was validated, which may have fewer certificates.
+``Subject``
+    The Subject of the client certificate, as an `RFC 2253`_ distinguished name, for example
+    ``CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US``. Always double-quoted.
+``URI``
+    The URI SANs of the client certificate, each in its own pair.
+``DNS``
+    The DNS SANs of the client certificate, each in its own pair.
+``Issuer``
+    The Issuer of the client certificate, as an `RFC 2253`_ distinguished name. Always
+    double-quoted.
+
+For the types of SAN, see `RFC 5280`_.
+
+.. _RFC 5280: https://tools.ietf.org/html/rfc5280#section-4.2.1.6
+.. _RFC 2253: https://tools.ietf.org/html/rfc2253
+
+For example:
+
+* One client certificate with a URI SAN:
+  ``x-forwarded-client-cert: By=http://frontend.lyft.com;Hash=468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688;Subject="CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US";URI=http://testclient.lyft.com``
+* Two client certificates with URI SANs:
+  ``x-forwarded-client-cert: By=http://frontend.lyft.com;Hash=468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688;URI=http://testclient.lyft.com,By=http://backend.lyft.com;Hash=9ba61d6425303443c0748a02dd8de688468ed33be74eee6556d90c0149c1309e;URI=http://frontend.lyft.com``
+* One client certificate with URI and DNS SANs:
+  ``x-forwarded-client-cert: By=http://frontend.lyft.com;Hash=468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688;Subject="CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US";URI=http://testclient.lyft.com;DNS=lyft.com;DNS=www.lyft.com``
+
+.. _config_http_conn_man_headers_x-forwarded-client-cert_json:
+
+JSON format
+"""""""""""
+
+The value is a JSON array, with an object for each proxy that added one. The objects have the keys
+of the text format, in lower case:
+
+* ``by``, ``uri``, ``dns`` and ``chain`` are arrays of strings. Each string of ``chain`` is a
+  certificate, PEM-encoded.
+* ``hash``, ``cert``, ``subject`` and ``issuer`` are strings.
+* ``cert`` and ``chain`` are not URL-encoded. Like all values, they are escaped by the rules of JSON.
+* Empty values are left out.
+
+For example:
+
+.. code-block:: json
+
+  [{"by":["http://frontend.lyft.com"],"hash":"468ed33be74eee6556d90c0149c1309e9ba61d6425303443c0748a02dd8de688","subject":"CN=Test Client,OU=Lyft,L=San Francisco,ST=CA,C=US","uri":["http://testclient.lyft.com"],"dns":["lyft.com","www.lyft.com"]}]
+
+With two proxies:
+
+.. code-block:: json
+
+  [{"by":["http://frontend.lyft.com"],"hash":"468ed33be74eee6556d90c0149c1309e","uri":["http://testclient.lyft.com"]},{"by":["http://backend.lyft.com"],"hash":"9ba61d6425303443c0748a02dd8de688","uri":["http://frontend.lyft.com"]}]
+
+Request IDs and tracing
+-----------------------
 
 .. _config_http_conn_man_headers_x-request-id:
 
 x-request-id
-------------
+^^^^^^^^^^^^
 
-The ``x-request-id`` header is used by Envoy to uniquely identify a request as well as perform stable
-access logging and tracing. Envoy will generate an ``x-request-id`` header for all external origin
-requests (the header is sanitized). It will also generate an ``x-request-id`` header for internal
-requests that do not already have one. This means that ``x-request-id`` can and should be propagated
-between client applications in order to have stable IDs across the entire mesh. Due to the out of
-process architecture of Envoy, the header can not be automatically forwarded by Envoy itself. This
-is one of the few areas where a thin client library is needed to perform this duty. How that is done
-is out of scope for this documentation. If ``x-request-id`` is propagated across all hosts, the
-following features are available:
+Envoy uses ``x-request-id`` to identify a request, and to make access logging and tracing stable
+across services.
 
-* Stable :ref:`access logging <config_access_log>` via the
-  :ref:`v3 API runtime filter<envoy_v3_api_field_config.accesslog.v3.AccessLogFilter.runtime_filter>`.
-* Stable tracing when performing random sampling via the :ref:`tracing.random_sampling
-  <config_http_conn_man_runtime_random_sampling>` runtime setting or via forced tracing using the
-  :ref:`config_http_conn_man_headers_x-envoy-force-trace` and
-  :ref:`config_http_conn_man_headers_x-client-trace-id` headers.
+Envoy generates it for requests that do not have one, and replaces it on
+:ref:`edge requests <config_http_conn_man_headers_x-forwarded-for_internal_origin>`:
 
-See the architecture overview on
-:ref:`context propagation <arch_overview_tracing_context_propagation>` for more information.
+:ref:`generate_request_id <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.generate_request_id>`
+    Set to ``false`` to turn this off, and save the cost of generating IDs where they are not used.
+:ref:`preserve_external_request_id <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.preserve_external_request_id>`
+    Set to ``true`` to keep the ID of edge requests.
 
-.. note::
+Envoy cannot pass the ID from a request that a service receives to the requests that the service
+makes. The service, usually with a thin client library, has to forward ``x-request-id`` itself.
+When it does, the same ID is used across all services, which gives:
 
- Three configuration settings control ``x-request-id`` generation and preservation:
+* stable :ref:`access logging <config_access_log>`, with the
+  :ref:`runtime filter <envoy_v3_api_field_config.accesslog.v3.AccessLogFilter.runtime_filter>`
+* stable tracing, with random sampling
+  (:ref:`tracing.random_sampling <config_http_conn_man_runtime_random_sampling>`), or forced
+  tracing (:ref:`config_http_conn_man_headers_x-envoy-force-trace` and
+  :ref:`config_http_conn_man_headers_x-client-trace-id`)
 
- :ref:`generate_request_id <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.generate_request_id>`
-  When ``true`` (the default), Envoy generates a new ``x-request-id`` for requests that
-  do not already have one. When ``false``, the entire request ID generation and mutation
-  logic is skipped. Disabling this can reduce overhead in high-throughput scenarios where
-  request ID tracking is not needed.
+See :ref:`context propagation <arch_overview_tracing_context_propagation>`.
 
- :ref:`use_remote_address <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.use_remote_address>`
-  When ``true``, Envoy uses the downstream connection's remote address to determine whether
-  a request is an *edge request* (i.e., from an external client). For edge requests, Envoy
-  replaces any existing ``x-request-id`` with a newly generated value by default. When
-  ``false`` (the default), requests are never treated as edge requests, so any existing
-  ``x-request-id`` is preserved.
+.. _config_http_conn_man_headers_x-client-trace-id:
 
- :ref:`preserve_external_request_id <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.preserve_external_request_id>`
-  When ``true``, Envoy keeps an existing ``x-request-id`` on edge requests rather than
-  replacing it. This setting only has an effect when ``use_remote_address`` is ``true``,
-  since edge requests cannot occur otherwise.
+x-client-trace-id
+^^^^^^^^^^^^^^^^^
 
- The resulting behavior is:
+A client can set ``x-client-trace-id`` to have the request traced, as with
+:ref:`config_http_conn_man_headers_x-envoy-force-trace`. Envoy joins it with the
+:ref:`config_http_conn_man_headers_x-request-id` that it generates.
 
- * **No ``x-request-id`` in the request** -- Envoy generates a new UUID (if
-   ``generate_request_id`` is enabled).
- * **``x-request-id`` present, non-edge request** (``use_remote_address`` is ``false``, or
-   the downstream address is internal) -- Envoy preserves the existing value.
- * **``x-request-id`` present, edge request, ``preserve_external_request_id`` is ``false``**
-   -- Envoy replaces the value with a new UUID.
- * **``x-request-id`` present, edge request, ``preserve_external_request_id`` is ``true``**
-   -- Envoy preserves the existing value.
+It must be globally unique: a UUID4 is recommended. See the
+:ref:`tracing.client_enabled <config_http_conn_man_runtime_client_enabled>` runtime setting.
+
+.. _config_http_conn_man_headers_x-envoy-force-trace:
+
+x-envoy-force-trace
+^^^^^^^^^^^^^^^^^^^
+
+An internal request can set ``x-envoy-force-trace`` to have the request traced. Envoy marks the
+:ref:`config_http_conn_man_headers_x-request-id` so that the trace is collected, and returns it in
+the response. If the ID is forwarded to other services, they collect traces too, giving a trace of
+the whole request.
+
+Envoy removes the header from external requests. See the
+:ref:`tracing.global_enabled <config_http_conn_man_runtime_global_enabled>` and
+:ref:`tracing.random_sampling <config_http_conn_man_runtime_random_sampling>` runtime settings.
+
+Tracer headers
+^^^^^^^^^^^^^^
+
+Each tracer has its own headers to carry the trace context between services. Envoy sets them on
+requests that it sends upstream, and the services have to forward them on the requests that they
+make. See :ref:`arch_overview_tracing`.
 
 .. _config_http_conn_man_headers_x-ot-span-context:
 
 x-ot-span-context
------------------
+"""""""""""""""""
 
-The ``x-ot-span-context`` HTTP header is used by Envoy to establish proper parent-child relationships
-between tracing spans when used with the LightStep tracer.
-For example, an egress span is a child of an ingress
-span (if the ingress span was present). Envoy injects the ``x-ot-span-context`` header on ingress requests and
-forwards it to the local service. Envoy relies on the application to propagate ``x-ot-span-context`` on
-the egress call to an upstream. See more on tracing :ref:`here <arch_overview_tracing>`.
+LightStep. The context of the span, so that the spans of a service's outbound requests are children
+of the span of its inbound request.
 
 .. _config_http_conn_man_headers_x-b3-traceid:
 
 x-b3-traceid
-------------
+""""""""""""
 
-The ``x-b3-traceid`` HTTP header is used by the Zipkin tracer in Envoy.
-The TraceId is 64-bit in length and indicates the overall ID of the
-trace. Every span in a trace shares this ID. See more on zipkin tracing
-`here <https://github.com/openzipkin/b3-propagation>`__.
+Zipkin (`B3 <https://github.com/openzipkin/b3-propagation>`__). The ID of the trace, shared by all
+of its spans: 64 bits, or 128 bits (Envoy generates these with ``trace_id_128bit``).
 
 .. _config_http_conn_man_headers_x-b3-spanid:
 
 x-b3-spanid
------------
+"""""""""""
 
-The ``x-b3-spanid`` HTTP header is used by the Zipkin tracer in Envoy.
-The SpanId is 64-bit in length and indicates the position of the current
-operation in the trace tree. The value should not be interpreted: it may or
-may not be derived from the value of the TraceId. See more on zipkin tracing
-`here <https://github.com/openzipkin/b3-propagation>`__.
+Zipkin (B3). The 64-bit ID of the span. Do not interpret it: it may or may not be derived from the
+trace ID.
 
 .. _config_http_conn_man_headers_x-b3-parentspanid:
 
 x-b3-parentspanid
------------------
+"""""""""""""""""
 
-The ``x-b3-parentspanid`` HTTP header is used by the Zipkin tracer in Envoy.
-The ParentSpanId is 64-bit in length and indicates the position of the
-parent operation in the trace tree. When the span is the root of the trace
-tree, the ParentSpanId is absent. See more on zipkin tracing
-`here <https://github.com/openzipkin/b3-propagation>`__.
+Zipkin (B3). The 64-bit ID of the parent span. Absent for the root span.
 
 .. _config_http_conn_man_headers_x-b3-sampled:
 
 x-b3-sampled
-------------
+""""""""""""
 
-The ``x-b3-sampled`` HTTP header is used by the Zipkin tracer in Envoy.
-When the Sampled flag is either not specified or set to 1, the span will be reported to the tracing
-system. Once Sampled is set to 0 or 1, the same
-value should be consistently sent downstream. See more on zipkin tracing
-`here <https://github.com/openzipkin/b3-propagation>`__.
+Zipkin (B3). Whether the trace is sampled: ``1`` to report the span, ``0`` not to. If absent, the
+decision is deferred, and Envoy makes its own. Once set, the same value should be sent on.
 
 .. _config_http_conn_man_headers_x-b3-flags:
 
 x-b3-flags
-----------
+""""""""""
 
-The ``x-b3-flags`` HTTP header is used by the Zipkin tracer in Envoy.
-The encode one or more options. For example, Debug is encoded as
-``X-B3-Flags: 1``. See more on zipkin tracing
-`here <https://github.com/openzipkin/b3-propagation>`__.
+Zipkin (B3). Options, for example ``x-b3-flags: 1`` for debug.
 
 .. _config_http_conn_man_headers_b3:
 
 b3
-----------
+""
 
-The ``b3`` HTTP header is used by the Zipkin tracer in Envoy.
-Is a more compressed header format. See more on zipkin tracing
-`here <https://github.com/openzipkin/b3-propagation#single-header>`__.
-
-.. _config_http_conn_man_headers_x-datadog-trace-id:
-
-x-datadog-trace-id
-------------------
-
-The ``x-datadog-trace-id`` HTTP header is used by the Datadog tracer in Envoy.
-The 64-bit value represents the ID of the overall trace, and is used to correlate
-the spans.
-
-.. _config_http_conn_man_headers_x-datadog-parent-id:
-
-x-datadog-parent-id
--------------------
-
-The ``x-datadog-parent-id`` HTTP header is used by the Datadog tracer in Envoy.
-The 64-bit value uniquely identifies the span within the trace, and is used to
-create parent-child relationships between spans.
-
-.. _config_http_conn_man_headers_x-datadog-sampling-priority:
-
-x-datadog-sampling-priority
----------------------------
-
-The ``x-datadog-sampling-priority`` HTTP header is used by the Datadog tracer in Envoy.
-The integer value indicates the sampling decision that has been made for this trace.
-A value of 0 indicates that the trace should not be collected, and a value of 1
-requests that spans are sampled and reported.
-
-.. _config_http_conn_man_headers_sw8:
-
-sw8
-----------
-
-The ``sw8`` HTTP header is used by the SkyWalking tracer in Envoy. It contains the key
-tracing context for the SkyWalking tracer and is used to establish the relationship between
-the tracing spans of downstream and Envoy. See more on SkyWalking tracing
-`here <https://github.com/apache/skywalking/blob/v8.1.0/docs/en/protocols/Skywalking-Cross-Process-Propagation-Headers-Protocol-v3.md>`__.
-
-.. _config_http_conn_man_headers_x-amzn-trace-id:
-
-x-amzn-trace-id
----------------
-
-The ``x-amzn-trace-id`` HTTP header is used by the AWS X-Ray tracer in Envoy. The trace ID,
-parent ID and sampling decision are added to HTTP requests in the tracing header. See more on AWS X-Ray tracing
-`here <https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html#xray-concepts-tracingheader>`__.
+Zipkin (B3). All of the above, in a
+`single header <https://github.com/openzipkin/b3-propagation#single-header>`__.
 
 .. _config_http_conn_man_headers_traceparent:
 
 traceparent
------------
+"""""""""""
 
-The ``traceparent`` HTTP header is used for W3C trace context propagation. It contains version, trace ID,
-parent ID, and trace flags in a standardized format. This header is supported by the Zipkin tracer when
-``trace_context_option`` is set to ``USE_B3_WITH_W3C_PROPAGATION``. In this mode, the tracer will extract
-from W3C headers as fallback when B3 headers are not present, and inject both B3 and W3C headers for
-upstream requests. See more on W3C Trace Context `here <https://www.w3.org/TR/trace-context/#traceparent-header>`__.
+W3C `Trace Context <https://www.w3.org/TR/trace-context/#traceparent-header>`__. The version, trace
+ID, parent ID and flags.
+
+The Zipkin tracer uses it when ``trace_context_option`` is ``USE_B3_WITH_W3C_PROPAGATION``: it reads
+the W3C headers when there are no B3 headers, and sends both.
 
 .. _config_http_conn_man_headers_tracestate:
 
 tracestate
-----------
+""""""""""
 
-The ``tracestate`` HTTP header is used for W3C trace context propagation. It carries vendor-specific trace
-identification data as a set of name/value pairs. This header is supported by the Zipkin tracer when
-``trace_context_option`` is set to ``USE_B3_WITH_W3C_PROPAGATION``. In this mode, the tracer will extract
-from W3C headers as fallback when B3 headers are not present, and inject both B3 and W3C headers for
-upstream requests. See more on W3C Trace Context `here <https://www.w3.org/TR/trace-context/#tracestate-header>`__.
+W3C `Trace Context <https://www.w3.org/TR/trace-context/#tracestate-header>`__. Vendor-specific
+trace data, as name/value pairs. The Zipkin tracer does not set it: a value from downstream is
+passed on.
+
+.. _config_http_conn_man_headers_x-datadog-trace-id:
+
+x-datadog-trace-id
+""""""""""""""""""
+
+Datadog. The 64-bit ID of the trace.
+
+.. _config_http_conn_man_headers_x-datadog-parent-id:
+
+x-datadog-parent-id
+"""""""""""""""""""
+
+Datadog. The 64-bit ID of the span, which the next span is a child of.
+
+.. _config_http_conn_man_headers_x-datadog-sampling-priority:
+
+x-datadog-sampling-priority
+"""""""""""""""""""""""""""
+
+Datadog. Whether the trace is sampled: ``0`` to not collect it, ``1`` to collect it.
+
+.. _config_http_conn_man_headers_sw8:
+
+sw8
+"""
+
+SkyWalking. The tracing context, which relates the spans of the downstream to Envoy's. See the
+`SkyWalking propagation protocol <https://github.com/apache/skywalking/blob/v8.1.0/docs/en/protocols/Skywalking-Cross-Process-Propagation-Headers-Protocol-v3.md>`__.
+
+.. _config_http_conn_man_headers_x-amzn-trace-id:
+
+x-amzn-trace-id
+"""""""""""""""
+
+AWS X-Ray. The trace ID, parent ID and sampling decision. See the
+`X-Ray tracing header <https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html#xray-concepts-tracingheader>`__.
+
+Other headers
+-------------
+
+:path
+^^^^^
+
+The path of the request, with its query, for example ``/docs/thing`` for
+``GET /docs/thing HTTP/1.1``.
+
+:method
+^^^^^^^
+
+The method of the request, in upper case, for example ``GET`` for ``GET /docs/thing HTTP/1.1``.
+See `HTTP Methods <https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods>`__.
+
+.. _config_http_conn_man_headers_referer:
+
+referer
+^^^^^^^
+
+Envoy removes ``referer`` from a request if it has more than one URL, a relative URL with a
+fragment, or an absolute URL with userinfo or a fragment.
+
+.. _config_http_conn_man_headers_server:
+
+server
+^^^^^^
+
+Envoy sets ``server`` on responses to
+:ref:`server_name <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.server_name>`.
+To keep the upstream's value instead, set
+:ref:`server_header_transformation <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.server_header_transformation>`.
+
+.. _config_http_conn_man_headers_x-envoy-original-dst-host:
+
+x-envoy-original-dst-host
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The address to send the request to, for a cluster with the
+:ref:`Original Destination <arch_overview_load_balancing_types_original_destination>` load balancing
+policy and :ref:`use_http_header <envoy_v3_api_field_config.cluster.v3.Cluster.OriginalDstLbConfig.use_http_header>`
+set. Otherwise, Envoy ignores it.
+
+.. _config_http_conn_man_headers_x-envoy-local-overloaded:
+
+x-envoy-local-overloaded
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Envoy sets ``x-envoy-local-overloaded`` on responses to requests that the
+:ref:`overload manager <arch_overview_overload_manager>` dropped, if
+:ref:`append_local_overload <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.append_local_overload>`
+is ``true``.
 
 .. _config_http_conn_man_headers_custom_request_headers:
 
 Custom request/response headers
 -------------------------------
 
-Custom request/response headers can be added to a request/response at the weighted cluster,
-route, virtual host, and/or global route configuration level. See the
-:ref:`v3 <envoy_v3_api_msg_config.route.v3.RouteConfiguration>` API documentation.
+The route configuration can add headers to requests and responses, for a weighted cluster, a route,
+a virtual host, or the whole route configuration. See
+:ref:`RouteConfiguration <envoy_v3_api_msg_config.route.v3.RouteConfiguration>`.
 
-Neither ``:``-prefixed pseudo-headers nor the Host: header may be modified via this mechanism. The ``:path``
-and ``:authority`` headers may instead be modified via mechanisms such as
-:ref:`prefix_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.prefix_rewrite>`,
-:ref:`regex_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.regex_rewrite>`, and
-:ref:`host_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_literal>`.
+By default they are added in that order: weighted cluster, route, virtual host, then route
+configuration. :ref:`most_specific_header_mutations_wins <envoy_v3_api_field_config.route.v3.RouteConfiguration.most_specific_header_mutations_wins>`
+reverses the order of the route, virtual host and route configuration, so that the most specific
+value wins where several set the same header.
 
-Headers are appended to requests/responses in the following order: weighted cluster level headers,
-route level headers, virtual host level headers and finally global level headers.
+Pseudo-headers (``:``-prefixed) and ``host`` cannot be changed this way. Change ``:path`` and
+``:authority`` with :ref:`prefix_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.prefix_rewrite>`,
+:ref:`regex_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.regex_rewrite>` or
+:ref:`host_rewrite_literal <envoy_v3_api_field_config.route.v3.RouteAction.host_rewrite_literal>`.
 
-Envoy supports adding dynamic values to request and response headers. The percent symbol (%) is
-used to delimit variable names.
+Values can use the :ref:`command operators <config_access_log_command_operators>` of access logging,
+between ``%`` signs. Write a literal ``%`` as ``%%``, for example ``100%%`` for ``100%``.
 
-.. attention::
+An operator gives an empty or default value if what it needs is not available yet. For example,
+``%RESPONSE_CODE%`` in a request header gives ``0``, as request headers are added before the request
+is sent upstream:
 
-  If a literal percent symbol (%) is desired in a request/response header, it must be escaped by
-  doubling it. For example, to emit a header with the value ``100%``, the custom header value in
-  the Envoy configuration must be ``100%%``.
-
-All HTTP :ref:`Command Operators <config_access_log_command_operators>` used for access logging may
-be specified in custom request/response headers. However, depending where a particular command
-operator is used, the context needed for the operator may not be available and the produced output
-is empty string. For example, the following configuration uses ``%RESPONSE_CODE%`` operator to
-modify request headers using code from the response.  The output is an empty string, because request
-headers are modified before the request is sent upstream and the response is not received yet.
-
-.. literalinclude:: _include/header_formatters.yaml
-    :language: yaml
-    :linenos:
-    :lines: 15-20
-    :emphasize-lines: 3-6
-    :caption: :download:`header_formatters.yaml <_include/header_formatters.yaml>`
+.. yamlinclude:: _include/header_formatters.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[name=http]
+       filters[name=http_connection_manager]
+       typed_config.route_config.request_headers_to_add
 
 .. attention::
 
-  The following legacy header formatters are deprecated and will be removed soon.
-  The equivalent information can be accessed using indicated substitutes.
+  These legacy operators are deprecated, and will be removed:
 
   ``%DYNAMIC_METADATA(["namespace", "key", ...])%``
-    Populates the header with dynamic metadata available in a request
-    (e.g.: added by filters like the header-to-metadata filter).
-
-    This works both on request and response headers.
-
-    Use :ref:`%DYNAMIC_METADATA(namespace:key:…):Z%<config_access_log_format_dynamic_metadata>` instead.
+    Use :ref:`%DYNAMIC_METADATA(namespace:key:…):Z% <config_access_log_format_dynamic_metadata>`.
 
   ``%UPSTREAM_METADATA(["namespace", "key", ...])%``
-    Populates the header with :ref:`EDS endpoint metadata <envoy_v3_api_field_config.endpoint.v3.LbEndpoint.metadata>` from the
-    upstream host selected by the router. Metadata may be selected from any namespace. In general,
-    metadata values may be strings, numbers, booleans, lists, nested structures, or null. Upstream
-    metadata values may be selected from nested structs by specifying multiple keys. Otherwise,
-    only string, boolean, and numeric values are supported. If the namespace or key(s) are not
-    found, or if the selected value is not a supported type, then no header is emitted. The
-    namespace and key(s) are specified as a JSON array of strings. Finally, percent symbols in the
-    parameters **do not** need to be escaped by doubling them.
-
-    Upstream metadata cannot be added to request headers as the upstream host has not been selected
-    when custom request headers are generated.
-
-    Use :ref:`%UPSTREAM_METADATA(namespace:key:…):Z%<config_access_log_format_upstream_host_metadata>` instead.
+    Use :ref:`%UPSTREAM_METADATA(namespace:key:…):Z% <config_access_log_format_upstream_host_metadata>`.
 
   ``%PER_REQUEST_STATE(reverse.dns.data.name)%``
-    Populates the header with values set on the stream info ``filterState()`` object. To be
-    usable in custom request/response headers, these values must be of type
-    ``Envoy::Router::StringAccessor``. These values should be named in standard reverse DNS style,
-    identifying the organization that created the value and ending in a unique name for the data.
-
-    Use :ref:`%FILTER_STATE(reverse.dns.data.name:PLAIN):Z%<config_access_log_format_filter_state>` instead.
+    Use :ref:`%FILTER_STATE(reverse.dns.data.name:PLAIN):Z% <config_access_log_format_filter_state>`.

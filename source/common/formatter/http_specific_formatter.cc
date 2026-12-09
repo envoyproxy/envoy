@@ -103,8 +103,7 @@ std::optional<std::string> HeaderFormatter::format(OptRef<const Http::HeaderMap>
 
   if (multi_value_) {
     // we want to parse all occurrences of header key
-    const auto multiVal =
-        Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName, *headerName);
+    const auto multiVal = Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName);
     if (!multiVal.result().has_value()) {
       return std::nullopt;
     }
@@ -129,8 +128,7 @@ bool HeaderFormatter::formatTo(std::string& sink, OptRef<const Http::HeaderMap> 
 
   if (multi_value_) {
     // we want to parse all occurrences of header key
-    const auto multiVal =
-        Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName, *headerName);
+    const auto multiVal = Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName);
     if (!multiVal.result().has_value()) {
       return false;
     }
@@ -157,8 +155,7 @@ Protobuf::Value HeaderFormatter::formatValue(OptRef<const Http::HeaderMap> heade
 
   if (multi_value_) {
     // we want to parse all occurrences of header key
-    const auto multiVal =
-        Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName, *headerName);
+    const auto multiVal = Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName);
     if (!multiVal.result().has_value()) {
       return SubstitutionFormatUtils::unspecifiedValue();
     }
@@ -183,8 +180,7 @@ void HeaderFormatter::formatValueTo(ValueSink& sink, OptRef<const Http::HeaderMa
 
   if (multi_value_) {
     // we want to parse all occurrences of header key
-    const auto multiVal =
-        Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName, *headerName);
+    const auto multiVal = Http::HeaderUtility::getAllOfHeaderAsString(headers.ref(), *headerName);
     if (!multiVal.result().has_value()) {
       return;
     }

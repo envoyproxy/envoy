@@ -391,6 +391,9 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   void addDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
   void
   removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  void
+  removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   bool recreateStream(const Http::ResponseHeaderMap* original_response_headers) override;
@@ -816,6 +819,7 @@ public:
   ~FilterManager() override {
     ASSERT(state_.destroyed_);
     ASSERT(state_.filter_call_state_ == 0);
+    ASSERT(state_.defer_local_reply_depth_ == 0);
     ASSERT(prepared_local_reply_ == nullptr,
            "Filter Manager destroyed without executing prepared local reply");
   }
@@ -943,12 +947,19 @@ public:
   /**
    * @return bool whether any above high watermark triggers are currently active
    */
-  bool aboveHighWatermark() { return high_watermark_count_ != 0; }
+  bool aboveHighWatermark() const {
+    return downstream_high_watermark_count_ > 0 || encoder_filter_high_watermark_count_ > 0;
+  }
 
   // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark
-  // events for this stream and the downstream connection to the router filter.
+  // events for this stream and the downstream connection to the router filter and side-streams.
   void callHighWatermarkCallbacks();
   void callLowWatermarkCallbacks();
+
+  // Pass on encoder filter watermark callbacks to downstream watermark subscribers (excluding
+  // side-streams).
+  void callEncoderFilterHighWatermarkCallbacks();
+  void callEncoderFilterLowWatermarkCallbacks();
 
   // Pass on upstream-request watermark callbacks to subscribers. These are driven by the aggregate
   // back-pressure raised toward the request source via onDecoderFilterAboveWriteBufferHighWatermark
@@ -1076,7 +1087,8 @@ public:
 
   void sendGoAwayAndClose(bool graceful = false) {
     // Stop filter chain iteration for any active decoder or encoder callbacks.
-    if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
+    if ((state_.filter_call_state_ & FilterCallState::IsDecodingMask) ||
+        state_.defer_local_reply_depth_ > 0) {
       state_.decoder_filter_chain_aborted_ = true;
     }
     if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
@@ -1089,6 +1101,7 @@ protected:
   struct State {
     State() = default;
     uint32_t filter_call_state_{0};
+    uint32_t defer_local_reply_depth_{0};
 
     // Set after decoder filter chain has completed iteration. Prevents further calls to decoder
     // filters. This flag is used to determine stream completion when the independent half-close is
@@ -1159,37 +1172,29 @@ protected:
     ActiveStreamDecoderFilter* latest_data_decoding_filter_{};
   };
 
-  /**
-   * Flags that keep track of which filter calls are currently in progress.
-   */
-  // clang-format off
-  struct FilterCallState {
-    static constexpr uint32_t DecodeHeaders   = 0x01;
-    static constexpr uint32_t DecodeData      = 0x02;
-    static constexpr uint32_t DecodeMetadata  = 0x04;
-    static constexpr uint32_t DecodeTrailers  = 0x08;
-    static constexpr uint32_t EncodeHeaders   = 0x10;
-    static constexpr uint32_t EncodeData      = 0x20;
-    static constexpr uint32_t EncodeMetadata  = 0x40;
-    static constexpr uint32_t EncodeTrailers  = 0x80;
-    // Encode1xxHeaders is a bit of a special state as 1xx
-    // headers may be sent during request processing. This state is only used
-    // to verify we do not encode1xx headers more than once per
-    // filter.
-    static constexpr uint32_t Encode1xxHeaders  = 0x100;
-    // Used to indicate that one of the following conditions is true:
-    // 1. The filter manager is processing the final [En|De]codeData frame.
-    // 2. The filter manager is in [En|De]codeHeaders and is processing a
-    //    header-only request or response.
-    static constexpr uint32_t EndOfStream = 0x200;
+  // This scope defers a local reply sent during an out-of-band filter callback, such as
+  // onHostSelected(), until the outermost scope exits. Unlike setting a FilterCallState bit, it
+  // allows the callback to call continueDecoding().
+  class DeferredLocalReplyScope {
+  public:
+    explicit DeferredLocalReplyScope(FilterManager& manager) : manager_(manager) {
+      ++manager_.state_.defer_local_reply_depth_;
+    }
+    ~DeferredLocalReplyScope() {
+      ASSERT(manager_.state_.defer_local_reply_depth_ > 0);
+      if (--manager_.state_.defer_local_reply_depth_ == 0) {
+        manager_.executeLocalReplyIfPrepared();
+      }
+    }
 
-    // Masks for filter call state.
-    static constexpr uint32_t IsDecodingMask = DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers;
-    static constexpr uint32_t IsEncodingMask = EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers;
+  private:
+    FilterManager& manager_;
   };
-  // clang-format on
 
   State& state() { return state_; }
+  bool streamDestroyedOrReset() const {
+    return state_.destroyed_ || state_.saw_downstream_reset_ || state_.saw_local_reset_;
+  }
 
   // Called by sendLocalReply() before the local reply is built, for example to create the filter
   // chain so that the local reply is access logged. The default implementation does nothing.
@@ -1208,12 +1213,6 @@ protected:
   // downstream `StreamInfo` on retried attempts.
   virtual void rewriteLocalReply(ResponseHeaderMap& response_headers, Code& code, std::string& body,
                                  absl::string_view& content_type);
-
-  /**
-   * Executes a prepared, but not yet propagated, local reply.
-   * Prepared local replies can occur in the decoder filter chain iteration.
-   */
-  void executeLocalReplyIfPrepared();
 
 private:
   friend class DownstreamFilterManager;
@@ -1358,10 +1357,6 @@ private:
     return request_metadata_map_vector_.get();
   }
 
-  bool streamDestroyedOrReset() const {
-    return state_.destroyed_ || state_.saw_downstream_reset_ || state_.saw_local_reset_;
-  }
-
   // Returns true if the decoder filter chain should not process any more frames.
   // This includes cases where the chain was explicitly aborted (e.g., local reply)
   // or where the downstream connection has been reset.
@@ -1397,6 +1392,12 @@ private:
       bool is_grpc_request, Code code, absl::string_view body,
       const std::function<void(ResponseHeaderMap& headers)>& modify_headers, bool is_head_request,
       const std::optional<Grpc::Status::GrpcStatus> grpc_status, absl::string_view details);
+
+  /**
+   * Executes a prepared, but not yet propagated, local reply.
+   * Prepared local replies can occur in the decoder filter chain iteration.
+   */
+  void executeLocalReplyIfPrepared();
 
   /**
    * Sends a local reply by constructing a response and skipping the encoder filters. The
@@ -1457,8 +1458,10 @@ private:
   Buffer::InstancePtr buffered_response_data_;
   Buffer::InstancePtr buffered_request_data_;
   uint64_t buffer_limit_{0};
-  uint32_t high_watermark_count_{0};
+  uint32_t downstream_high_watermark_count_{0};
+  uint32_t encoder_filter_high_watermark_count_{0};
   std::list<DownstreamWatermarkCallbacks*> watermark_callbacks_;
+  std::list<DownstreamWatermarkCallbacks*> sidestream_watermark_callbacks_;
   // Upstream-request watermark subscribers and the count of outstanding high watermarks, so a
   // filter subscribing mid-stream is brought up to the current back-pressure state.
   uint32_t upstream_high_watermark_count_{0};
@@ -1471,6 +1474,36 @@ private:
   friend ActiveStreamFilterBase;
   friend ActiveStreamDecoderFilter;
   friend ActiveStreamEncoderFilter;
+
+  /**
+   * Flags that keep track of which filter calls are currently in progress.
+   */
+  // clang-format off
+  struct FilterCallState {
+    static constexpr uint32_t DecodeHeaders   = 0x01;
+    static constexpr uint32_t DecodeData      = 0x02;
+    static constexpr uint32_t DecodeMetadata  = 0x04;
+    static constexpr uint32_t DecodeTrailers  = 0x08;
+    static constexpr uint32_t EncodeHeaders   = 0x10;
+    static constexpr uint32_t EncodeData      = 0x20;
+    static constexpr uint32_t EncodeMetadata  = 0x40;
+    static constexpr uint32_t EncodeTrailers  = 0x80;
+    // Encode1xxHeaders is a bit of a special state as 1xx
+    // headers may be sent during request processing. This state is only used
+    // to verify we do not encode1xx headers more than once per
+    // filter.
+    static constexpr uint32_t Encode1xxHeaders  = 0x100;
+    // Used to indicate that one of the following conditions is true:
+    // 1. The filter manager is processing the final [En|De]codeData frame.
+    // 2. The filter manager is in [En|De]codeHeaders and is processing a
+    //    header-only request or response.
+    static constexpr uint32_t EndOfStream = 0x200;
+
+    // Masks for filter call state.
+    static constexpr uint32_t IsDecodingMask = DecodeHeaders | DecodeData | DecodeMetadata | DecodeTrailers;
+    static constexpr uint32_t IsEncodingMask = EncodeHeaders | Encode1xxHeaders | EncodeData | EncodeMetadata | EncodeTrailers;
+  };
+  // clang-format on
 
   State state_;
   Utility::PreparedLocalReplyPtr prepared_local_reply_{nullptr};

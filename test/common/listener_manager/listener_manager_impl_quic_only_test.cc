@@ -224,9 +224,12 @@ filter_chain_matcher:
   auto& quic_socket_factory = dynamic_cast<const Quic::QuicServerTransportSocketFactory&>(
       filter_chain->transportSocketFactory());
   EXPECT_TRUE(quic_socket_factory.implementsSecureTransport());
-  auto [cert, key] = quic_socket_factory.getTlsCertificateAndKey("", nullptr);
+  auto [cert, key, selected_counter] = quic_socket_factory.getTlsCertificateAndKey("", nullptr);
   EXPECT_TRUE(cert != nullptr);
   EXPECT_TRUE(key != nullptr);
+  // Looking up the certificate does not count a selection.
+  ASSERT_NE(nullptr, selected_counter);
+  EXPECT_EQ(0, selected_counter->value());
   EXPECT_TRUE(listener_factory_.socket_->socket_is_open_);
 
   // Stop listening shouldn't close the socket.
