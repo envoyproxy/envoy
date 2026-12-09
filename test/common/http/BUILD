@@ -744,6 +744,16 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "sidestream_watermark_test",
+    srcs = ["sidestream_watermark_test.cc"],
+    deps = [
+        "//source/common/http:sidestream_watermark_lib",
+        "//test/mocks/http:http_mocks",
+        "//test/test_common:test_runtime_lib",
+    ],
+)
+
+envoy_cc_test(
     name = "status_test",
     srcs = ["status_test.cc"],
     deps = [
