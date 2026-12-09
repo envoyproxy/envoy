@@ -3284,7 +3284,8 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnR
   EXPECT_NE(taken, nullptr);
 }
 
-// Once the read is done with the socket's state, its final re-arm can hand the socket over.
+// Once the read is done with the socket's state, a hand-off is allowed. The re-arm stands in for
+// the hand-off the listener half makes there, since a real re-arm calls nothing back.
 TEST_F(TestUpstreamSocketManager, OnboardingIsAllowedFromTheReadEventsFinalRearm) {
   auto* file_event = new NiceMock<Event::MockFileEvent>();
   EXPECT_CALL(dispatcher_, createFileEvent_(963, _, Event::PlatformDefaultTriggerType, _))
@@ -3390,6 +3391,32 @@ TEST_F(TestUpstreamSocketManager, OnboardingRecordsNoUpgradeTime) {
   EXPECT_EQ(socket_manager_->onboardSocket(931, onboarding), TunnelOnboardingResult::Onboarded);
   EXPECT_NE(taken, nullptr);
   EXPECT_FALSE(verifyFDToStartTimeMap(931));
+}
+
+// The setup log runs before the socket's read event and send timer exist, so a call from it is
+// refused.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketStillBeingRegistered) {
+  auto access_log = std::make_shared<NiceMock<AccessLog::MockInstance>>();
+  extension_->setTestOnlyAccessLogs({access_log});
+  FakeTunnelOnboarding onboarding;
+  TunnelOnboardingResult during_setup = TunnelOnboardingResult::Onboarded;
+  bool called = false;
+  ON_CALL(*access_log, log(_, _))
+      .WillByDefault([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        if (called || lifecycleMetadata(stream_info).fields().at("event").string_value() !=
+                          kLifecycleEventTunnelSetup) {
+          return;
+        }
+        called = true;
+        during_setup = socket_manager_->onboardSocket(971, onboarding);
+      });
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(971),
+                                       std::chrono::seconds(30));
+  ASSERT_TRUE(called);
+  EXPECT_EQ(during_setup, TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(971));
+  EXPECT_TRUE(verifyFDToEventMap(971));
 }
 
 TEST_F(TestUpstreamSocketManager, OnboardedTunnelLogsItsHandoffAndItsClose) {

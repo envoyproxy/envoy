@@ -62,6 +62,7 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/extensions/upstreams/http/http/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/upstreams/http/reverse_tunnel/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/upstreams/http/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/upstreams/tcp/v3:pkg_cc_proto",
         "@xds//xds/type/v3:pkg_cc_proto",
     ],
 )

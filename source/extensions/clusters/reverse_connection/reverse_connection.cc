@@ -650,7 +650,8 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
     return refuseOnboarding(cluster,
                             "must not set transport_socket_matches or transport_socket_matcher");
   }
-  // Each type is read as Envoy reads it to pick the factory, through a TypedStruct.
+  // The transport socket's and the upstream config's types are read as Envoy reads them to pick
+  // their factories, through a TypedStruct.
   if (cluster.has_transport_socket()) {
     const absl::StatusOr<std::string> type =
         Config::Utility::getFactoryTypeOrStatus(cluster.transport_socket().typed_config());
@@ -674,18 +675,17 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
     }
   }
   // Any protocol options extension can replace the connection's codec, so only the HTTP protocol
-  // options and the reverse tunnel codec, whose drain an operator starts as a cluster update
-  // does, are accepted until another is reviewed.
+  // options and the reverse tunnel codec are accepted until another is reviewed. Envoy picks a
+  // protocol options factory by its key, whatever type the value names.
   for (const auto& [name, options] : cluster.typed_extension_protocol_options()) {
-    const absl::StatusOr<std::string> type = Config::Utility::getFactoryTypeOrStatus(options);
-    RETURN_IF_NOT_OK_REF(type.status());
-    if (*type != "envoy.extensions.upstreams.http.v3.HttpProtocolOptions" &&
-        *type !=
+    if (name != "envoy.extensions.upstreams.http.v3.HttpProtocolOptions" &&
+        name != "envoy.upstreams.http.http_protocol_options" &&
+        name !=
             "envoy.extensions.upstreams.http.reverse_tunnel.v3.ReverseTunnelUpstreamCodecOptions") {
       return refuseOnboarding(
           cluster,
           absl::StrCat("must set only the http and reverse tunnel codec protocol options, not ",
-                       *type));
+                       name));
     }
   }
   if (cluster.connection_pool_per_downstream_connection()) {

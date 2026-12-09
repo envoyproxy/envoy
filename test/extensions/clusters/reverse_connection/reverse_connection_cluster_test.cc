@@ -15,6 +15,7 @@
 #include "envoy/extensions/upstreams/http/http/v3/http_connection_pool.pb.h"
 #include "envoy/extensions/upstreams/http/reverse_tunnel/v3/reverse_tunnel_codec.pb.h"
 #include "envoy/extensions/upstreams/http/v3/http_protocol_options.pb.h"
+#include "envoy/extensions/upstreams/tcp/v3/tcp_protocol_options.pb.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/stats/scope.h"
 
@@ -3704,12 +3705,23 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        "must not bind a source address or set a local_address_selector"},
       {"OtherProtocolOptions",
        [](Cluster& c) {
-         (*c.mutable_typed_extension_protocol_options())["envoy.upstreams.tcp"].set_type_url(
-             "type.googleapis.com/envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions");
+         std::ignore =
+             (*c.mutable_typed_extension_protocol_options())
+                 ["envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions"]
+                     .PackFrom(envoy::extensions::upstreams::tcp::v3::TcpProtocolOptions());
        },
        "must set only the http and reverse tunnel codec protocol options, not "
-       "envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions",
-       false},
+       "envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions"},
+      {"OtherProtocolOptionsNamingAnAcceptedType",
+       [](Cluster& c) {
+         // The key picks the factory, so an accepted type under another key is refused.
+         (*c.mutable_typed_extension_protocol_options())
+             ["envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions"]
+                 .set_type_url("type.googleapis.com/"
+                               "envoy.extensions.upstreams.http.v3.HttpProtocolOptions");
+       },
+       "must set only the http and reverse tunnel codec protocol options, not "
+       "envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions"},
       {"DeprecatedMaxConnectionDuration",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3781,7 +3793,7 @@ TEST_F(ReverseConnectionClusterTest, OnboardingClusterLoads) {
       wrapped_raw_buffer.mutable_transport_socket()->mutable_typed_config()->PackFrom(typed_struct);
   EXPECT_OK(loadStatus(wrapped_raw_buffer));
 
-  // The reverse tunnel codec's drain is operator driven, as a cluster update's is.
+  // The reverse tunnel codec is reviewed for onboarding, its drain included.
   auto drain_codec = onboardingCluster();
   envoy::extensions::upstreams::http::reverse_tunnel::v3::ReverseTunnelUpstreamCodecOptions
       codec_options;
