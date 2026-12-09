@@ -199,20 +199,22 @@ message ReverseTunnel {
   // when non-zero, otherwise :ref:`max_connections_per_node
   // <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.max_connections_per_node>`
   // on the bootstrap extension. A handshake over the cap is answered with ``429`` and live tunnels
-  // stay up. The cap is approximate: a tunnel counts only once its ``200`` response is flushed, so
-  // concurrent handshakes for one node on one worker can all pass it, and with rebalancing it is
+  // stay up. The cap is approximate: a tunnel counts only once its acceptance response is flushed,
+  // so concurrent handshakes for one node on one worker can all pass it, and with rebalancing it is
   // checked on the accepting worker while the tunnel is counted on the worker it is rebalanced to.
   // Default: false.
   bool enable_connection_limit = 9;
 
-  // The per-node concurrent connection cap this filter enforces when ``enable_connection_limit``
-  // is ``true``, in place of :ref:`max_connections_per_node
+  // The per-node concurrent connection cap this filter enforces on each worker thread when
+  // ``enable_connection_limit`` is ``true``, in place of :ref:`max_connections_per_node
   // <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.max_connections_per_node>`
-  // on the bootstrap extension, so a filter chain delivered by ECDS can set its own cap. ``0`` (the
-  // default) uses the bootstrap cap. A non-zero value without ``enable_connection_limit`` is
-  // rejected at load. An older Envoy that does not know this field ignores it in dynamic
-  // configuration by default, so it enforces the bootstrap cap instead, or rejects the filter when
-  // that cap is ``0``.
+  // on the bootstrap extension, so a filter delivered by LDS or ECDS can set its own cap. Because
+  // each worker enforces the cap against its own count, the ceiling is roughly this value
+  // multiplied by the number of workers. ``0`` (the default) uses the bootstrap cap. A non-zero
+  // value without ``enable_connection_limit`` is rejected at load. An Envoy that supports
+  // ``enable_connection_limit`` but not this field ignores it in dynamic configuration by default,
+  // so it enforces the bootstrap cap instead, or rejects the filter when that cap is ``0``; an
+  // older Envoy ignores both fields and applies no cap.
   //
   // .. note::
   //   This changes only the threshold this filter chain admits against. The count of a node's
