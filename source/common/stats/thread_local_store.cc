@@ -1199,8 +1199,8 @@ void ThreadLocalStoreImpl::clearHistogramsFromCaches(const std::vector<Metric*>&
   if (shutting_down_ || tls_cache_ == nullptr) {
     return;
   }
-  // Clear only the IDs of the histograms about to be deleted, so per-thread cleanup work is
-  // bounded by `DeferredMetricDeleter::MaxDeletesPerChunk` like the deletions themselves.
+  // Clear only the IDs of the chunk of histograms about to be deleted, so per-thread cleanup work
+  // is bounded by `DeferredMetricDeleter::FlushChunkSize` like the deletions themselves.
   auto histogram_ids = std::make_shared<std::vector<uint64_t>>();
   histogram_ids->reserve(histograms.size());
   for (Metric* histogram : histograms) {

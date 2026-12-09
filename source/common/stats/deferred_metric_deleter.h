@@ -23,12 +23,12 @@ namespace Stats {
  * Manages deferred, chunked deletion of `Metric` objects on the main thread.
  *
  * Once initialized with the main-thread dispatcher, calls to `enqueue()` buffer
- * `Metric` pointers in FIFO chunks of up to `MaxDeletesPerChunk` and schedule
- * draining on the main thread. Drains delete at most `MaxDeletesPerChunk`
- * metrics per main-thread event-loop iteration, including drains posted for
- * metrics released after an earlier drain in the same iteration, and leave the
- * rest for later iterations, so large stat churn does not starve main-thread
- * I/O or timers.
+ * `Metric` pointers in FIFO chunks of up to `FlushChunkSize` and schedule
+ * draining on the main thread. Each main-thread event-loop iteration deletes
+ * whole chunks for as long as the next chunk fits within
+ * `MaxStatsToFlushPerEvent`, counting drains posted for metrics released after
+ * an earlier drain in the same iteration, and leaves the rest for later
+ * iterations, so large stat churn does not starve main-thread I/O or timers.
  *
  * Before `initialize()` or after `shutdown()`, `enqueue()` returns `false` so
  * the caller deletes the `Metric` synchronously.
@@ -36,13 +36,17 @@ namespace Stats {
 class DeferredMetricDeleter {
 public:
   static const char PostDrainSyncPoint[];
-  static constexpr size_t MaxDeletesPerChunk = 1000;
-  using BeforeChunkCb = std::function<void(const std::vector<Metric*>& batch)>;
+  // Upper bound on metrics deleted per main-thread event-loop iteration.
+  static constexpr size_t MaxStatsToFlushPerEvent = 1000;
+  // Metrics are queued, and deleted, in whole chunks of at most this many.
+  static constexpr size_t FlushChunkSize = 250;
+  static_assert(FlushChunkSize <= MaxStatsToFlushPerEvent);
+  using BeforeChunkCb = std::function<void(const std::vector<Metric*>& chunk)>;
 
   /**
    * @param before_chunk_cb optional callback invoked on the main thread with
-   *     each non-empty batch of metrics right before they are deleted (with the
-   *     internal mutex released).
+   *     each chunk right before its metrics are deleted (with the internal
+   *     mutex released).
    */
   explicit DeferredMetricDeleter(BeforeChunkCb before_chunk_cb = nullptr);
   ~DeferredMetricDeleter();
@@ -93,7 +97,7 @@ private:
   void postDrain(Event::Dispatcher& dispatcher, std::shared_ptr<std::atomic<bool>> alive);
   void drain();
   void drainInline();
-  void deleteBatch(const std::vector<Metric*>& batch);
+  void deleteChunk(const std::vector<Metric*>& chunk);
 
   const BeforeChunkCb before_chunk_cb_;
   mutable Thread::MutexBasicLockable mutex_;
@@ -101,14 +105,14 @@ private:
   std::atomic<bool> active_{false};
   bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
   std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
-  // FIFO queue of deletion chunks (each capped at `MaxDeletesPerChunk`), drained
+  // FIFO queue of deletion chunks (each capped at `FlushChunkSize`), deleted
   // within a per-iteration budget to avoid starving main-thread I/O and timers.
   absl::chunked_queue<std::vector<Metric*>> queue_ ABSL_GUARDED_BY(mutex_);
   // Main-thread only.
   Event::SchedulableCallbackPtr next_drain_cb_;
-  // Metrics deleted by event-loop drains since `next_drain_cb_` last ran, capped
-  // at `MaxDeletesPerChunk`. Main-thread only.
-  size_t deleted_since_yield_{0};
+  // Metrics deleted by event-loop drains since `next_drain_cb_` last ran, at
+  // most `MaxStatsToFlushPerEvent`. Main-thread only.
+  size_t flushed_since_yield_{0};
   Thread::ThreadSynchronizer sync_;
 };
 

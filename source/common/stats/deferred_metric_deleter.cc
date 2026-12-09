@@ -47,7 +47,7 @@ void DeferredMetricDeleter::shutdown() {
     to_delete.swap(queue_);
   }
   next_drain_cb_.reset();
-  deleted_since_yield_ = 0;
+  flushed_since_yield_ = 0;
   for (const std::vector<Metric*>& batch : to_delete) {
     for (Metric* metric : batch) {
       delete metric;
@@ -68,7 +68,7 @@ bool DeferredMetricDeleter::enqueue(Metric* metric) {
     if (!active() || !main_thread_dispatcher_.has_value()) {
       return false;
     }
-    if (queue_.empty() || queue_.back().size() >= MaxDeletesPerChunk) {
+    if (queue_.empty() || queue_.back().size() >= FlushChunkSize) {
       queue_.emplace_back();
     }
     queue_.back().push_back(metric);
@@ -103,55 +103,45 @@ void DeferredMetricDeleter::drain() {
     drainInline();
     return;
   }
-  // Drains posted after an earlier drain in the same event-loop iteration share
-  // its budget. Only `next_drain_cb_`, which runs on a later iteration, resets
-  // `deleted_since_yield_`; without a continuation the count carries over, which
-  // can only make the next yield come sooner.
-  ASSERT(deleted_since_yield_ <= MaxDeletesPerChunk);
-  const size_t budget = MaxDeletesPerChunk - deleted_since_yield_;
-  std::vector<Metric*> batch;
-  {
-    Thread::LockGuard lock(mutex_);
-    if (!active()) {
-      return;
-    }
-    if (!queue_.empty() && budget > 0) {
-      std::vector<Metric*>& front = queue_.front();
-      if (front.size() <= budget) {
-        batch = std::move(front);
-        queue_.pop_front();
-      } else {
-        // Delete the oldest `budget` metrics; the rest keep their FIFO position.
-        batch.assign(front.begin(), front.begin() + budget);
-        front.erase(front.begin(), front.begin() + budget);
-      }
-    }
-  }
-  deleteBatch(batch);
-  deleted_since_yield_ += batch.size();
+  // Delete whole chunks while the next one fits in what is left of this
+  // event-loop iteration's budget. Drains posted after an earlier drain in the
+  // same iteration share that budget: only `next_drain_cb_`, which runs on a
+  // later iteration, resets `flushed_since_yield_`. Without a continuation the
+  // count carries over, which can only make the next yield come sooner.
   OptRef<Event::Dispatcher> next_iteration_dispatcher;
-  {
-    Thread::LockGuard lock(mutex_);
-    if (!active()) {
-      return;
+  while (true) {
+    std::vector<Metric*> chunk;
+    {
+      Thread::LockGuard lock(mutex_);
+      if (!active()) {
+        return;
+      }
+      if (queue_.empty() ||
+          flushed_since_yield_ + queue_.front().size() > MaxStatsToFlushPerEvent) {
+        if (!queue_.empty() || flushed_since_yield_ >= MaxStatsToFlushPerEvent) {
+          // Keep `drain_posted_` true so metrics released before the next
+          // iteration do not post another drain into this one.
+          next_iteration_dispatcher = main_thread_dispatcher_;
+        } else {
+          drain_posted_ = false;
+        }
+        break;
+      }
+      chunk = std::move(queue_.front());
+      queue_.pop_front();
     }
-    if (!queue_.empty() || deleted_since_yield_ == MaxDeletesPerChunk) {
-      // Keep `drain_posted_` true so metrics released before the next iteration
-      // do not post another drain into this one.
-      next_iteration_dispatcher = main_thread_dispatcher_;
-    } else {
-      drain_posted_ = false;
-    }
+    deleteChunk(chunk);
+    flushed_since_yield_ += chunk.size();
   }
   if (next_iteration_dispatcher.has_value()) {
     if (next_drain_cb_ == nullptr) {
       next_drain_cb_ = next_iteration_dispatcher->createSchedulableCallback([this]() {
-        deleted_since_yield_ = 0;
+        flushed_since_yield_ = 0;
         drain();
       });
     }
     // Schedule for the next event-loop iteration so main-thread I/O and timers
-    // can run between deletion chunks.
+    // can run between flushes.
     next_drain_cb_->scheduleCallbackNextIteration();
   }
 }
@@ -161,7 +151,7 @@ void DeferredMetricDeleter::drainInline() {
   // yield to, and such test dispatchers need not support schedulable callbacks,
   // so delete everything queued, including metrics enqueued while deleting.
   while (true) {
-    std::vector<Metric*> batch;
+    std::vector<Metric*> chunk;
     {
       Thread::LockGuard lock(mutex_);
       if (!active()) {
@@ -171,21 +161,18 @@ void DeferredMetricDeleter::drainInline() {
         drain_posted_ = false;
         return;
       }
-      batch = std::move(queue_.front());
+      chunk = std::move(queue_.front());
       queue_.pop_front();
     }
-    deleteBatch(batch);
+    deleteChunk(chunk);
   }
 }
 
-void DeferredMetricDeleter::deleteBatch(const std::vector<Metric*>& batch) {
-  if (batch.empty()) {
-    return;
-  }
+void DeferredMetricDeleter::deleteChunk(const std::vector<Metric*>& chunk) {
   if (before_chunk_cb_) {
-    before_chunk_cb_(batch);
+    before_chunk_cb_(chunk);
   }
-  for (Metric* metric : batch) {
+  for (Metric* metric : chunk) {
     delete metric;
   }
 }

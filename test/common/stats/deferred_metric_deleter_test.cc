@@ -23,7 +23,6 @@
 #include "gtest/gtest.h"
 
 using testing::_;
-using testing::ElementsAre;
 using testing::NiceMock;
 
 namespace Envoy {
@@ -128,7 +127,7 @@ TEST_F(DeferredMetricDeleterTest, CoalescesEnqueuesAndReArmsAfterDrain) {
 }
 
 TEST_F(DeferredMetricDeleterTest, ChunkedDrainingAndShutdown) {
-  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 500;
+  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2 + 500;
   std::atomic<std::thread::id> destroyed_thread{};
   for (size_t i = 0; i < TotalMetrics; ++i) {
     EXPECT_TRUE(deleter_.enqueue(new FakeMetric(symbol_table_, [&]() {
@@ -140,13 +139,13 @@ TEST_F(DeferredMetricDeleterTest, ChunkedDrainingAndShutdown) {
   ASSERT_EQ(1, posted_callbacks_.size());
   EXPECT_EQ(0, destroyed_.load());
 
-  // First tick deletes `MaxDeletesPerChunk` (1,000) metrics and schedules
-  // the continuation for the next event-loop iteration rather than posting.
+  // First tick deletes `MaxStatsToFlushPerEvent` (1,000) metrics as whole chunks
+  // and schedules the continuation for the next event-loop iteration rather than posting.
   auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
   EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration()).Times(2);
   Event::PostCb drain_cb = popPostedCallback();
   drain_cb();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_.load());
+  EXPECT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent, destroyed_.load());
   EXPECT_EQ(std::this_thread::get_id(), destroyed_thread.load());
   EXPECT_TRUE(posted_callbacks_.empty());
   EXPECT_TRUE(next_drain_cb->enabled_);
@@ -154,7 +153,7 @@ TEST_F(DeferredMetricDeleterTest, ChunkedDrainingAndShutdown) {
   // Second tick runs the continuation callback, deletes another 1,000 metrics,
   // and schedules one more next-iteration continuation for the last 500.
   next_drain_cb->invokeCallback();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk * 2, destroyed_.load());
+  EXPECT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2, destroyed_.load());
   EXPECT_TRUE(posted_callbacks_.empty());
   EXPECT_TRUE(next_drain_cb->enabled_);
 
@@ -184,7 +183,7 @@ TEST_F(DeferredMetricDeleterTest, FifoOrderingAcrossChunks) {
     }
   };
 
-  constexpr size_t Batch1Size = DeferredMetricDeleter::MaxDeletesPerChunk + 500;
+  constexpr size_t Batch1Size = DeferredMetricDeleter::MaxStatsToFlushPerEvent + 500;
   enqueue_batch("batch1.", Batch1Size);
   ASSERT_EQ(1, posted_callbacks_.size());
 
@@ -192,21 +191,21 @@ TEST_F(DeferredMetricDeleterTest, FifoOrderingAcrossChunks) {
 
   // Tick 1 deletes the oldest 1,000 entries (batch1.0 .. batch1.999).
   popPostedCallback()();
-  ASSERT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_names.size());
+  ASSERT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent, destroyed_names.size());
   EXPECT_EQ("batch1.0", destroyed_names.front());
-  EXPECT_EQ(absl::StrCat("batch1.", DeferredMetricDeleter::MaxDeletesPerChunk - 1),
+  EXPECT_EQ(absl::StrCat("batch1.", DeferredMetricDeleter::MaxStatsToFlushPerEvent - 1),
             destroyed_names.back());
 
-  // Enqueue 1,200 newer metrics (> `MaxDeletesPerChunk`) while 500 batch1 metrics remain.
-  constexpr size_t Batch2Size = DeferredMetricDeleter::MaxDeletesPerChunk + 200;
+  // Enqueue 1,200 newer metrics (> `MaxStatsToFlushPerEvent`) while 500 batch1 metrics remain.
+  constexpr size_t Batch2Size = DeferredMetricDeleter::MaxStatsToFlushPerEvent + 200;
   enqueue_batch("batch2.", Batch2Size);
 
   // Tick 2 drains the remaining 500 batch1 metrics first (FIFO) rather than
   // starving them behind batch2.
   next_drain_cb->invokeCallback();
-  ASSERT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk * 2, destroyed_names.size());
-  EXPECT_EQ(absl::StrCat("batch1.", DeferredMetricDeleter::MaxDeletesPerChunk),
-            destroyed_names[DeferredMetricDeleter::MaxDeletesPerChunk]);
+  ASSERT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2, destroyed_names.size());
+  EXPECT_EQ(absl::StrCat("batch1.", DeferredMetricDeleter::MaxStatsToFlushPerEvent),
+            destroyed_names[DeferredMetricDeleter::MaxStatsToFlushPerEvent]);
   EXPECT_EQ(absl::StrCat("batch1.", Batch1Size - 1), destroyed_names[Batch1Size - 1]);
   EXPECT_EQ("batch2.0", destroyed_names[Batch1Size]);
 
@@ -215,41 +214,44 @@ TEST_F(DeferredMetricDeleterTest, FifoOrderingAcrossChunks) {
 }
 
 TEST_F(DeferredMetricDeleterTest, BeforeChunkCallbackRunsBeforeEachChunk) {
-  std::vector<std::string> events;
-  DeferredMetricDeleter deleter([&](const std::vector<Metric*>& batch) {
-    events.push_back(absl::StrCat("before_chunk:", batch.size()));
+  // Records each chunk's size and how many metrics were deleted before it.
+  std::vector<std::pair<size_t, size_t>> chunks;
+  DeferredMetricDeleter deleter([&](const std::vector<Metric*>& chunk) {
+    chunks.emplace_back(chunk.size(), destroyed_.load());
   });
   deleter.initialize(dispatcher_);
 
-  // Enqueue two chunks: `MaxDeletesPerChunk` + 2 metrics.
-  for (size_t i = 0; i < DeferredMetricDeleter::MaxDeletesPerChunk; ++i) {
-    EXPECT_TRUE(deleter.enqueue(new FakeMetric(symbol_table_, [&, i]() {
-      if (i == 0) {
-        events.push_back("delete_chunk1_first");
-      }
-    })));
+  // `MaxStatsToFlushPerEvent` + 2 metrics fill whole chunks, then 2 more.
+  constexpr size_t ChunkSize = DeferredMetricDeleter::FlushChunkSize;
+  constexpr size_t ChunksPerEvent = DeferredMetricDeleter::MaxStatsToFlushPerEvent / ChunkSize;
+  for (size_t i = 0; i < DeferredMetricDeleter::MaxStatsToFlushPerEvent + 2; ++i) {
+    EXPECT_TRUE(
+        deleter.enqueue(new FakeMetric(symbol_table_, [this]() { destroyed_.fetch_add(1); })));
   }
-  EXPECT_TRUE(deleter.enqueue(
-      new FakeMetric(symbol_table_, [&]() { events.push_back("delete_chunk2_0"); })));
-  EXPECT_TRUE(deleter.enqueue(
-      new FakeMetric(symbol_table_, [&]() { events.push_back("delete_chunk2_1"); })));
-
   ASSERT_EQ(1, posted_callbacks_.size());
   auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
 
+  // The first event deletes the whole chunks that fit in its budget, running
+  // the callback before each chunk's deletions.
+  std::vector<std::pair<size_t, size_t>> expected;
+  for (size_t i = 0; i < ChunksPerEvent; ++i) {
+    expected.emplace_back(ChunkSize, i * ChunkSize);
+  }
   popPostedCallback()();
-  EXPECT_THAT(events, ElementsAre("before_chunk:1000", "delete_chunk1_first"));
+  EXPECT_EQ(expected, chunks);
 
+  // The next event deletes the final, partial chunk.
   next_drain_cb->invokeCallback();
-  EXPECT_THAT(events, ElementsAre("before_chunk:1000", "delete_chunk1_first", "before_chunk:2",
-                                  "delete_chunk2_0", "delete_chunk2_1"));
+  expected.emplace_back(2, DeferredMetricDeleter::MaxStatsToFlushPerEvent);
+  EXPECT_EQ(expected, chunks);
 
   // `shutdown()` deletes synchronously without invoking the callback.
-  events.clear();
-  EXPECT_TRUE(deleter.enqueue(
-      new FakeMetric(symbol_table_, [&]() { events.push_back("shutdown_delete"); })));
+  chunks.clear();
+  EXPECT_TRUE(
+      deleter.enqueue(new FakeMetric(symbol_table_, [this]() { destroyed_.fetch_add(1); })));
   deleter.shutdown();
-  EXPECT_THAT(events, ElementsAre("shutdown_delete"));
+  EXPECT_TRUE(chunks.empty());
+  EXPECT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent + 3, destroyed_.load());
 }
 
 TEST_F(DeferredMetricDeleterTest, ReinitializeInvalidatesStaleEpochCallback) {
@@ -273,11 +275,14 @@ TEST_F(DeferredMetricDeleterTest, ReinitializeInvalidatesStaleEpochCallback) {
   EXPECT_EQ(2, destroyed_.load());
 }
 
-TEST_F(DeferredMetricDeleterTest, SameIterationRefillSharesDeletionBudget) {
+TEST_F(DeferredMetricDeleterTest, SameIterationRefillSharesFlushBudget) {
   // A drain that leaves part of the per-iteration budget unused reopens the gate.
-  // A refill drained before the next event-loop iteration may only use the rest
-  // of that budget; the remainder waits, in FIFO order, for the next iteration.
-  constexpr size_t FirstBatch = DeferredMetricDeleter::MaxDeletesPerChunk - 1;
+  // A refill drained before the next event-loop iteration deletes whole chunks
+  // only while they fit in the rest of that budget; chunks are never split, and
+  // the ones that do not fit wait, in FIFO order, for the next iteration.
+  constexpr size_t ChunkSize = DeferredMetricDeleter::FlushChunkSize;
+  // Leaves 1.5 chunks of budget: room for one more whole chunk, but not two.
+  constexpr size_t FirstBatch = DeferredMetricDeleter::MaxStatsToFlushPerEvent - ChunkSize * 3 / 2;
   enqueueCountedMetrics(FirstBatch);
   ASSERT_EQ(1, posted_callbacks_.size());
   popPostedCallback()();
@@ -286,29 +291,29 @@ TEST_F(DeferredMetricDeleterTest, SameIterationRefillSharesDeletionBudget) {
 
   auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
   EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration());
-  enqueueCountedMetrics(DeferredMetricDeleter::MaxDeletesPerChunk);
+  enqueueCountedMetrics(2 * ChunkSize);
   ASSERT_EQ(1, posted_callbacks_.size());
   popPostedCallback()();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_.load());
+  EXPECT_EQ(FirstBatch + ChunkSize, destroyed_.load());
   EXPECT_FALSE(deleter_.empty());
   EXPECT_TRUE(next_drain_cb->enabled_);
 
   // The next iteration starts with a full budget and deletes the remaining metrics.
   next_drain_cb->invokeCallback();
-  EXPECT_EQ(FirstBatch + DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_.load());
+  EXPECT_EQ(FirstBatch + 2 * ChunkSize, destroyed_.load());
   EXPECT_TRUE(deleter_.empty());
 }
 
 TEST_F(DeferredMetricDeleterTest, ExhaustedBudgetKeepsGateClosedUntilNextIteration) {
-  // Deleting exactly `MaxDeletesPerChunk` metrics empties the queue but uses the
-  // whole budget, so metrics released before the next iteration must not post.
-  enqueueCountedMetrics(DeferredMetricDeleter::MaxDeletesPerChunk);
+  // Deleting exactly `MaxStatsToFlushPerEvent` metrics empties the queue but uses
+  // the whole budget, so metrics released before the next iteration must not post.
+  enqueueCountedMetrics(DeferredMetricDeleter::MaxStatsToFlushPerEvent);
   ASSERT_EQ(1, posted_callbacks_.size());
 
   auto* next_drain_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
   EXPECT_CALL(*next_drain_cb, scheduleCallbackNextIteration());
   popPostedCallback()();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk, destroyed_.load());
+  EXPECT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent, destroyed_.load());
   EXPECT_TRUE(deleter_.empty());
   EXPECT_TRUE(next_drain_cb->enabled_);
 
@@ -317,7 +322,7 @@ TEST_F(DeferredMetricDeleterTest, ExhaustedBudgetKeepsGateClosedUntilNextIterati
 
   // The next iteration resets the budget, deletes the 5 metrics, and reopens the gate.
   next_drain_cb->invokeCallback();
-  EXPECT_EQ(DeferredMetricDeleter::MaxDeletesPerChunk + 5, destroyed_.load());
+  EXPECT_EQ(DeferredMetricDeleter::MaxStatsToFlushPerEvent + 5, destroyed_.load());
   EXPECT_TRUE(deleter_.empty());
   enqueueCountedMetrics(1);
   EXPECT_EQ(1, posted_callbacks_.size());
@@ -351,7 +356,7 @@ TEST_F(DeferredMetricDeleterTest, InlinePostChurnBeyondChunkSizeNeedsNoSchedulab
   DeferredMetricDeleter deleter;
   deleter.initialize(inline_dispatcher);
 
-  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 1;
+  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2 + 1;
   for (size_t i = 0; i < TotalMetrics; ++i) {
     EXPECT_TRUE(
         deleter.enqueue(new FakeMetric(symbol_table_, [this]() { destroyed_.fetch_add(1); })));
@@ -361,7 +366,7 @@ TEST_F(DeferredMetricDeleterTest, InlinePostChurnBeyondChunkSizeNeedsNoSchedulab
 }
 
 TEST_F(DeferredMetricDeleterRealDispatcherTest, ChunkedDrainingYieldsToEventLoop) {
-  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxDeletesPerChunk * 3 + 500;
+  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxStatsToFlushPerEvent * 3 + 500;
   for (size_t i = 0; i < TotalMetrics; ++i) {
     EXPECT_TRUE(
         deleter_.enqueue(new FakeMetric(symbol_table_, [this]() { destroyed_.fetch_add(1); })));
@@ -381,13 +386,13 @@ TEST_F(DeferredMetricDeleterRealDispatcherTest, ChunkedDrainingYieldsToEventLoop
 
   main_dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_TRUE(timer_fired);
-  EXPECT_LE(destroyed_when_timer_fired, DeferredMetricDeleter::MaxDeletesPerChunk * 2);
+  EXPECT_LE(destroyed_when_timer_fired, DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2);
   EXPECT_EQ(TotalMetrics, destroyed_.load());
 }
 
 TEST_F(DeferredMetricDeleterRealDispatcherTest, SameIterationRefillsYieldToEventLoop) {
   constexpr size_t BatchSize = 10;
-  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 500;
+  constexpr size_t TotalMetrics = DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2 + 500;
   size_t enqueued = 0;
   auto enqueue_batch = [&]() {
     const size_t count = std::min(BatchSize, TotalMetrics - enqueued);
@@ -431,7 +436,7 @@ TEST_F(DeferredMetricDeleterRealDispatcherTest, SameIterationRefillsYieldToEvent
 
   main_dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_TRUE(timer_fired);
-  EXPECT_LE(destroyed_when_timer_fired, DeferredMetricDeleter::MaxDeletesPerChunk + BatchSize);
+  EXPECT_LE(destroyed_when_timer_fired, DeferredMetricDeleter::MaxStatsToFlushPerEvent + BatchSize);
   EXPECT_EQ(TotalMetrics, enqueued);
   EXPECT_EQ(TotalMetrics, destroyed_.load());
   EXPECT_TRUE(deleter_.empty());

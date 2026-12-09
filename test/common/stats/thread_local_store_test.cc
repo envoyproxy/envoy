@@ -3717,7 +3717,7 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   });
   store_->initializeThreading(main_thread_dispatcher_, tls_);
 
-  constexpr size_t TotalHistograms = DeferredMetricDeleter::MaxDeletesPerChunk * 2 + 250;
+  constexpr size_t TotalHistograms = DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2 + 250;
   {
     ScopeSharedPtr temp_scope = store_->createScope("temp.");
     for (size_t i = 0; i < TotalHistograms; ++i) {
@@ -3744,28 +3744,31 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
   EXPECT_EQ("temp.h0", recreated.name());
 
   // Each deleted chunk clears only its own histogram IDs from the TLS caches.
+  constexpr size_t ChunksPerEvent =
+      DeferredMetricDeleter::MaxStatsToFlushPerEvent / DeferredMetricDeleter::FlushChunkSize;
   size_t tls_cleanups = 0;
   ON_CALL(tls_, runOnAllThreads(_)).WillByDefault([&](std::function<void()> cb) {
     ++tls_cleanups;
     cb();
   });
 
-  // Tick 1 clears 1,000 histogram IDs from the TLS caches, deletes those
-  // `MaxDeletesPerChunk` (1,000) histograms, and schedules the continuation for
-  // the next event-loop iteration (rather than posting a same-iteration callback).
+  // Tick 1 deletes `MaxStatsToFlushPerEvent` (1,000) histograms as whole chunks,
+  // clearing each chunk's IDs from the TLS caches first, and schedules the
+  // continuation for the next event-loop iteration (rather than posting a
+  // same-iteration callback).
   auto* next_hist_cb = new NiceMock<Event::MockSchedulableCallback>(&main_thread_dispatcher_);
   EXPECT_CALL(*next_hist_cb, scheduleCallbackNextIteration()).Times(2);
   auto drain_cb = std::move(posted_callbacks.front());
   posted_callbacks.pop_front();
   drain_cb();
-  EXPECT_EQ(1, tls_cleanups);
+  EXPECT_EQ(ChunksPerEvent, tls_cleanups);
   EXPECT_TRUE(posted_callbacks.empty());
   EXPECT_TRUE(next_hist_cb->enabled_);
 
   // Tick 2 runs the continuation callback, clears and deletes the next 1,000
   // histograms, and schedules one more continuation for the remaining 250.
   next_hist_cb->invokeCallback();
-  EXPECT_EQ(2, tls_cleanups);
+  EXPECT_EQ(ChunksPerEvent * 2, tls_cleanups);
   EXPECT_TRUE(posted_callbacks.empty());
   EXPECT_TRUE(next_hist_cb->enabled_);
 
@@ -3974,11 +3977,11 @@ TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
 
 // The default `NiceMock<Event::MockDispatcher>` runs `post()` callbacks inline and
 // returns nullptr from `createSchedulableCallback()`. Releasing more than
-// `MaxDeletesPerChunk` stats one scope at a time drains each release inline, so
+// `MaxStatsToFlushPerEvent` stats one scope at a time drains each release inline, so
 // no continuation callback may be required.
 TEST_F(StatsThreadLocalStoreTest, InlinePostChurnBeyondChunkSize) {
   store_->initializeThreading(main_thread_dispatcher_, tls_);
-  for (size_t i = 0; i <= DeferredMetricDeleter::MaxDeletesPerChunk; ++i) {
+  for (size_t i = 0; i <= DeferredMetricDeleter::MaxStatsToFlushPerEvent; ++i) {
     ScopeSharedPtr scope = store_->createScope("churn.");
     scope->counterFromString(absl::StrCat("c", i));
     scope->histogramFromString(absl::StrCat("h", i), Histogram::Unit::Unspecified);
