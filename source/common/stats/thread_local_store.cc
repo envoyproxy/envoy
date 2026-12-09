@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <string>
@@ -1386,7 +1387,12 @@ struct MetricBag {
 } // namespace
 
 uint64_t ThreadLocalStoreImpl::evictionGeneration() const {
-  if (shutting_down_ || !tls_cache_) {
+  if (shutting_down_) {
+    // Workers keep running callbacks until they stop, so never return a value a thread may have
+    // seen before shutdown: a cache that last saw zero must still drop metrics released earlier.
+    return std::numeric_limits<uint64_t>::max();
+  }
+  if (!tls_cache_) {
     return 0;
   }
   const auto cache = tls_cache_->get();

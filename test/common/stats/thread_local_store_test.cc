@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -783,7 +784,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGenerationWithoutThreading) {
   store_->evictUnused();
   EXPECT_EQ(0, store_->evictionGeneration());
   store_->shutdownThreading();
-  EXPECT_EQ(0, store_->evictionGeneration());
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
 }
 
 TEST_F(StatsThreadLocalStoreTest, EvictionGenerationBeforeTlsInitialization) {
@@ -815,9 +816,10 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGeneration) {
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
-  EXPECT_EQ(0, store_->evictionGeneration());
+  // Shutdown must not move the generation back to a value seen earlier, such as zero.
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
   tls_.shutdownThread();
-  EXPECT_EQ(0, store_->evictionGeneration());
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
 }
 
 class StatsEvictionGenerationThreadTest : public ThreadLocalRealThreadsMixin, public testing::Test {
@@ -878,7 +880,8 @@ TEST_F(StatsEvictionGenerationThreadTest, AdvancesBeforeMetricsAreReleased) {
   runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
   runOnMainBlocking([&]() { scope.reset(); });
   shutdownThreading();
-  runOnAllWorkersBlocking([&]() { EXPECT_EQ(0, store_->evictionGeneration()); });
+  runOnAllWorkersBlocking(
+      [&]() { EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration()); });
 }
 
 TEST_F(StatsThreadLocalStoreTest, Eviction) {

@@ -125,8 +125,9 @@ public:
    * their cache when it changes. References held across dispatcher callbacks still require owning
    * pointers. Generations are local to each thread and must not be compared across threads.
    *
-   * @return uint64_t the generation, or zero for stores without eviction notifications, before
-   * threading is initialized, and after threading shuts down.
+   * @return uint64_t the generation, or zero for stores without eviction notifications and before
+   * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so
+   * a thread's generation never decreases and caches filled before shutdown are discarded.
    */
   virtual uint64_t evictionGeneration() const { return 0; }
 
