@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +34,39 @@ namespace {
 bool canRetainHost(const Host& host) {
   return !host.disableActiveHealthCheck() && !HostSetImpl::excludedByHealthFlags(host) &&
          host.coarseHealth() == Host::Health::Healthy;
+}
+
+// Scales locality weights proportionally into <= UINT32_MAX when combining retained and configured
+// locality weights pushes their sum above the per-priority UINT32_MAX bound enforced by
+// validateEndpoints() for hash-based load balancers.
+void scaleLocalityWeightsIfNeeded(LocalityWeightsMap& locality_weights_map) {
+  constexpr uint64_t max_weight = std::numeric_limits<uint32_t>::max();
+  uint64_t total_weight = 0;
+  uint64_t positive_count = 0;
+  for (const auto& [_, weight] : locality_weights_map) {
+    if (weight != 0) {
+      total_weight += weight;
+      ++positive_count;
+    }
+  }
+  if (total_weight <= max_weight) {
+    return;
+  }
+  if (positive_count >= max_weight) {
+    for (auto& [_, weight] : locality_weights_map) {
+      if (weight != 0) {
+        weight = 1;
+      }
+    }
+    return;
+  }
+  for (auto& [_, weight] : locality_weights_map) {
+    if (weight != 0) {
+      weight = 1 + static_cast<uint32_t>(
+                       (static_cast<uint64_t>(weight - 1) * (max_weight - positive_count)) /
+                       (total_weight - positive_count));
+    }
+  }
 }
 
 struct PriorityWarmupState {
@@ -877,6 +911,7 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
           new_assignment_localities.insert(host->locality());
         }
       }
+      bool preserved_locality_weight = false;
       for (const HostSharedPtr& host : *update.hosts) {
         if (host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL) &&
             !new_assignment_localities.contains(host->locality()) &&
@@ -884,8 +919,12 @@ bool EdsClusterImpl::updatePrioritiesWithGracefulHostRemoval(
           const auto it = locality_weights_map.find(host->locality());
           if (it != locality_weights_map.end()) {
             new_locality_weights_map.emplace(host->locality(), it->second);
+            preserved_locality_weight = true;
           }
         }
+      }
+      if (preserved_locality_weight) {
+        scaleLocalityWeightsIfNeeded(new_locality_weights_map);
       }
     }
     // A priority that had retained hosts is always rebuilt, since its retained hosts may have been

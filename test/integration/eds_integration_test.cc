@@ -1173,5 +1173,51 @@ TEST_P(EdsIntegrationTest, GracefulHostRemovalRingHashLocalityWeightedPartialRep
   cleanupRingHashConnections();
 }
 
+// Verify RING_HASH with locality_weighted_lb_config and graceful_host_removal when rotating
+// between two individually valid high-weight localities whose combined weight exceeds UINT32_MAX.
+TEST_P(EdsIntegrationTest, GracefulHostRemovalRingHashHighLocalityWeights) {
+  initializeRingHashLocalityWeightedTest(/*upstream_count=*/2);
+
+  // Start with upstream 0 in loc_a with weight 3,000,000,000.
+  envoy::config::endpoint::v3::ClusterLoadAssignment cla;
+  cla.set_cluster_name("cluster_0");
+  addLocalityEndpoints(cla, "loc_a", 3000000000U, {0});
+  sendPlainEds(cla);
+  waitForHealthCheck(0);
+  passHealthCheck(0);
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+  waitForLbUpdateOnWorkerThread();
+
+  // Replace loc_a with loc_b (weight 3,000,000,000, warming upstream 1). The combined weight (6e9)
+  // exceeds UINT32_MAX and must be scaled down so RING_HASH builds cleanly without an ENVOY_BUG.
+  cla.clear_endpoints();
+  addLocalityEndpoints(cla, "loc_b", 3000000000U, {1});
+  sendPlainEds(cla);
+  waitForHealthCheck(1);
+  EXPECT_EQ(2, test_server_->gauge("cluster.cluster_0.membership_total")->value());
+  EXPECT_EQ(1, test_server_->gauge("cluster.cluster_0.membership_healthy")->value());
+  EXPECT_EQ(1, test_server_->gauge("cluster.cluster_0.membership_excluded")->value());
+  waitForLbUpdateOnWorkerThread();
+
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(0U, sendHashedRequest(absl::StrCat("highweight-warm-", i), {0}));
+  }
+
+  // Upstream 1 passes HC, dropping retained upstream 0 and pruning loc_a.
+  passHealthCheck(1);
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.membership_healthy", Eq(1));
+  test_server_->waitForGauge("cluster.cluster_0.membership_excluded", Eq(0));
+  waitForLbUpdateOnWorkerThread();
+
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(1U, sendHashedRequest(absl::StrCat("highweight-done-", i), {1}));
+  }
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.lb_healthy_panic")->value());
+
+  cleanupRingHashConnections();
+}
+
 } // namespace
 } // namespace Envoy

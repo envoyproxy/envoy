@@ -1,3 +1,4 @@
+#include <limits>
 #include <memory>
 
 #include "envoy/config/cluster/v3/cluster.pb.h"
@@ -2896,6 +2897,56 @@ TEST_F(EdsGracefulHostRemovalTest, OmittedLocalityWeightNotRestoredDuringRotatio
   const uint64_t update_no_rebuild = updateNoRebuildCount();
   updateEndpoints();
   EXPECT_EQ(update_no_rebuild + 1, updateNoRebuildCount());
+}
+
+// Validate that when preserving weights of absent retained localities pushes the combined locality
+// weight sum above UINT32_MAX, weights are scaled proportionally into <= UINT32_MAX.
+TEST_F(EdsGracefulHostRemovalTest, RetainedLocalityWeightsScaledWhenSumExceedsUint32Max) {
+  initializeCluster();
+  addEndpoint(80, 0, 0, "loc_a", 3000000000U);
+  updateEndpoints();
+  passActiveHealthCheckForAllHosts();
+
+  // Replace loc_a (weight 3e9) with loc_b (weight 3e9) and loc_c (weight 1e9). The incoming
+  // assignment sums to 4e9 <= UINT32_MAX, while the combined sum with retained loc_a is 7e9.
+  cluster_load_assignment_.clear_endpoints();
+  addEndpoint(81, 0, 0, "loc_b", 3000000000U);
+  addEndpoint(82, 0, 0, "loc_c", 1000000000U);
+  updateEndpoints();
+  EXPECT_THAT(retainedHostAddresses(0), testing::ElementsAre("1.2.3.4:80"));
+  ASSERT_EQ(3UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+
+  uint64_t total_weight = 0;
+  uint32_t loc_a_weight = 0;
+  uint32_t loc_b_weight = 0;
+  uint32_t loc_c_weight = 0;
+  for (size_t i = 0; i < hostSet(0).hostsPerLocality().get().size(); ++i) {
+    const std::string& region = hostSet(0).hostsPerLocality().get()[i][0]->locality().region();
+    const uint32_t weight = (*hostSet(0).localityWeights())[i];
+    EXPECT_GE(weight, 1U);
+    total_weight += weight;
+    if (region == "loc_a") {
+      loc_a_weight = weight;
+    } else if (region == "loc_b") {
+      loc_b_weight = weight;
+    } else {
+      EXPECT_EQ("loc_c", region);
+      loc_c_weight = weight;
+    }
+  }
+  EXPECT_LE(total_weight, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(loc_a_weight, loc_b_weight);
+  EXPECT_GT(loc_b_weight, loc_c_weight);
+
+  // Once 81 passes HC (1/2 = 50%), 80 is dropped and loc_a is pruned.
+  Event::MockTimer* timer = expectGracefulHostRemovalTimer();
+  passActiveHealthCheck(findHost("1.2.3.4:81"));
+  timer->invokeCallback();
+  EXPECT_THAT(retainedHostAddresses(0), testing::IsEmpty());
+  ASSERT_EQ(2UL, hostSet(0).hostsPerLocality().get().size());
+  ASSERT_NE(nullptr, hostSet(0).localityWeights());
+  EXPECT_THAT(*hostSet(0).localityWeights(), testing::ElementsAre(loc_b_weight, loc_c_weight));
 }
 
 // Verifies that if an endpoint is moved to a new priority, the active hc status is preserved.
