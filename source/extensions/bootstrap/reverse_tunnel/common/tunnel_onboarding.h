@@ -12,7 +12,8 @@ namespace ReverseConnection {
 /**
  * The outcome of handing a parked reverse tunnel to onboarding. NotEnabled is first, so a
  * value-initialized result reads as a refusal. Every result but Onboarded leaves the tunnel parked,
- * except ConnectFailed after the connect took the tunnel, which then closes with its connection.
+ * except ConnectFailed after the connect took the tunnel, which then belongs to the connection that
+ * took it.
  * Neither the socket manager nor the cluster counts a result in a stat, so the caller that starts
  * onboarding must count each one.
  */
@@ -20,8 +21,8 @@ enum class TunnelOnboardingResult {
   // The cluster did not opt in to onboarding.
   NotEnabled,
   // The socket is not parked on this worker, it is draining, a ping it was sent is unanswered or
-  // a miss is recorded, another onboarding call is running on this worker, or no onboarding slot
-  // is armed for the call.
+  // a miss is recorded, the call comes from inside the socket's own ping read, another onboarding
+  // call is running on this worker, or no onboarding slot is armed for the call.
   NotParked,
   // The cluster's or the node's host's connection circuit breaker is at its limit.
   Overflow,

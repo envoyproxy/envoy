@@ -331,6 +331,10 @@ TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
     ENVOY_LOG(debug, "reverse_tunnel: fd {} is not a parked socket; not onboarding it.", fd);
     return TunnelOnboardingResult::NotParked;
   }
+  if (fd == fd_in_ping_read_) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} is in its own read event; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
   if (draining_fds_.contains(fd)) {
     ENVOY_LOG(debug, "reverse_tunnel: fd {} is draining; not onboarding it.", fd);
     return TunnelOnboardingResult::NotParked;
@@ -735,6 +739,9 @@ void UpstreamSocketManager::cleanStaleNodeEntry(const std::string& node_id) {
 
 void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   const int fd = io_handle.fdDoNotUse();
+  // The hand-off removes this socket's read event, so onboarding refuses the socket meanwhile.
+  fd_in_ping_read_ = fd;
+  Cleanup clear_fd_in_ping_read([this]() { fd_in_ping_read_ = -1; });
   // An emulated edge event drops Read each time it fires, and nothing else re-registers this
   // event, so re-register it after each read that leaves the socket open. The lookup skips a
   // socket a miss just closed. This is a no-op on native edge.

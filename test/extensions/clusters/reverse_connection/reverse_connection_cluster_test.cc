@@ -3097,7 +3097,7 @@ TEST_F(ReverseConnectionOnboardingTest, HostLimitRefusesARequestsHostAtTheBound)
   const int node_a = parkTunnel("node-a");
   const int node_b = parkTunnel("node-b");
   EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
-  // node-a's host counts until cleanup() removes it, so the cluster breaker has room again.
+  // Closing node-a's tunnel frees the cluster breaker, while its host counts until cleanup().
   closeInitiator(node_a);
   ASSERT_NE(chooseNode("node-b"), nullptr);
 
@@ -3683,7 +3683,16 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
          source->set_address("127.0.0.1");
          source->set_port_value(0);
        },
-       "must not bind a source address"},
+       "must not bind a source address or set a local_address_selector"},
+      {"UpstreamBindConfigLocalAddressSelector",
+       [](Cluster& c) {
+         auto* selector = c.mutable_upstream_bind_config()->mutable_local_address_selector();
+         selector->set_name("selector");
+         selector->mutable_typed_config()->set_type_url(
+             "type.googleapis.com/envoy.config.upstream.local_address_selector.v3."
+             "DefaultLocalAddressSelector");
+       },
+       "must not bind a source address or set a local_address_selector", false},
       {"DeprecatedMaxConnectionDuration",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3713,7 +3722,7 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesABootstrapBindConfigWithAS
   server_context_.cluster_manager_.bind_config_ = bind_config;
   EXPECT_EQ(loadStatus(onboardingCluster()).message(),
             "reverse connection cluster 'name' sets onboarding, so it must not bind a source "
-            "address");
+            "address or set a local_address_selector");
 
   // The cluster's own bind config overrides the bootstrap's.
   auto own_bind_config = onboardingCluster();
@@ -3787,8 +3796,8 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
 // typed HTTP protocol options, and the nested messages whose fields the checks read, other than the
 // HTTP/2 options and the transport socket and upstream config, which are checked by type. A field
 // added to any of them fails this test until someone decides whether it splits, drains, retires or
-// evicts the pool onboarding fills, refuses it in validateOnboardingProto() or
-// validateOnboardingInfo() if so, and adds it here.
+// evicts the pool onboarding fills or closes its connections, refuses it in
+// validateOnboardingProto() or validateOnboardingInfo() if so, and adds it here.
 TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
   constexpr absl::string_view kClassifyNewField =
       "classify the new field for reverse connection onboarding, as the comment above says";
@@ -3908,6 +3917,11 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       "update_merge_window",
       "zone_aware_lb_config",
   };
+  const std::set<std::string> reviewed_bind_config_fields = {
+      "additional_source_addresses", "extra_source_addresses", "freebind",
+      "local_address_selector",      "socket_options",         "source_address",
+      "validate_network_namespaces",
+  };
   const std::set<std::string> reviewed_circuit_breakers_fields = {
       "per_host_thresholds",
       "thresholds",
@@ -3929,6 +3943,9 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::descriptor()),
               testing::ContainerEq(reviewed_circuit_breakers_fields))
+      << kClassifyNewField;
+  EXPECT_THAT(field_names(*envoy::config::core::v3::BindConfig::descriptor()),
+              testing::ContainerEq(reviewed_bind_config_fields))
       << kClassifyNewField;
 }
 

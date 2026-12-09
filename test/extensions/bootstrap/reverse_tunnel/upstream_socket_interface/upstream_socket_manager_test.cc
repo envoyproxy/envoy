@@ -3247,6 +3247,34 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPingStillUnanswer
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
 }
 
+// The hand-off removes the socket's read event, so a call from inside that event is refused.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnReadEvent) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(959),
+                                       std::chrono::seconds(30));
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  TunnelOnboardingResult inside = TunnelOnboardingResult::Onboarded;
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(959));
+  EXPECT_CALL(io_handle, read(_, _))
+      .WillOnce([&](Buffer::Instance& buffer, std::optional<uint64_t>) {
+        inside = socket_manager_->onboardSocket(959, onboarding);
+        buffer.add("RPING");
+        return Api::IoCallUint64Result{5, Api::IoError::none()};
+      });
+  socket_manager_->onPingResponse(io_handle);
+  EXPECT_EQ(inside, TunnelOnboardingResult::NotParked);
+  EXPECT_EQ(taken, nullptr);
+  EXPECT_TRUE(verifyFDToSocketItMap(959));
+
+  // Outside the read event, the same socket is handed over.
+  EXPECT_EQ(socket_manager_->onboardSocket(959, onboarding), TunnelOnboardingResult::Onboarded);
+  EXPECT_NE(taken, nullptr);
+}
+
 // A socket that closes with a ping unanswered leaves nothing that refuses a new socket on its FD.
 TEST_F(TestUpstreamSocketManager, ClosedSocketsUnansweredPingDoesNotRefuseItsFdsNextSocket) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(958),

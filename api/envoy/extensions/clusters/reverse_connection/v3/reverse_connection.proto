@@ -105,10 +105,10 @@ message ReverseConnectionClusterConfig {
   // ``transport_socket_matches``, ``transport_socket_matcher``, a bind config of its own or from
   // the bootstrap that binds a source address, or an ``upstream_config`` other than the generic or
   // http one, named by its own type URL, since each splits, drains, retires or evicts the pool
-  // onboarding fills. A runtime override of the circuit breaker keys is not checked at load:
-  // onboarding refuses while a runtime ``max_connection_pools`` is set, and a runtime
-  // ``max_connections`` moves the cluster connection bound and the host bound, while the per-host
-  // bound is fixed at load.
+  // onboarding fills or closes its connections. A runtime override of the circuit breaker keys is
+  // not checked at load: onboarding refuses while a runtime ``max_connection_pools`` is set, and a
+  // runtime ``max_connections`` moves the cluster connection bound and the host bound, while the
+  // per-host bound is fixed at load.
   //
   // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
   // ``idle_timeout``, an hour by default, unless it is set to 0.

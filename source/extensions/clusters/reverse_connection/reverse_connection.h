@@ -224,9 +224,10 @@ private:
     explicit HostEntry(Upstream::HostSharedPtr host) : host_(std::move(host)) {}
 
     const Upstream::HostSharedPtr host_;
-    // Set when the host is created and when chooseHost() returns it, and cleared by cleanup(). A
-    // host chosen since the last round stays one more round, since the worker that chose it may
-    // not have taken its connection pool's handle on it yet, as in OriginalDstCluster.
+    // Set when the host is created, when chooseHost() returns it and when onboarding finds it, and
+    // cleared by cleanup(). A host chosen since the last round stays one more round, since the
+    // worker that chose it may not have taken its connection pool's handle on it yet, as in
+    // OriginalDstCluster.
     std::atomic<bool> chosen_{true};
     // The rest are guarded by the writer lock. Set while the host counts against the onboarding
     // host bound.
@@ -326,8 +327,8 @@ private:
   friend class ReverseConnectionClusterTest;
 
   // Refuse an onboarding cluster whose shape splits, drains, retires or evicts the pool onboarding
-  // fills, or leaves it unbounded: from the proto before the cluster is built, and from the
-  // resolved info after.
+  // fills, closes its connections or leaves it unbounded: from the proto before the cluster is
+  // built, and from the resolved info after.
   static absl::Status validateOnboardingProto(
       const envoy::config::cluster::v3::Cluster& cluster,
       const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config);

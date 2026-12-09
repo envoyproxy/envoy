@@ -183,7 +183,7 @@ Upstream::HostSelectionResponse RevConCluster::checkAndCreateHost(absl::string_v
     // that envoy reuses a conn_pool_container for an endpoint.
     if (Upstream::HostSharedPtr host = findHost(node_id); host != nullptr) {
       ENVOY_LOG(debug, "reverse_connection: reusing existing host for {}.", node_id);
-      return {host};
+      return {std::move(host)};
     }
   }
 
@@ -192,7 +192,7 @@ Upstream::HostSelectionResponse RevConCluster::checkAndCreateHost(absl::string_v
   // Re-check under writer lock to avoid duplicate creation under contention.
   if (Upstream::HostSharedPtr host = findHost(node_id); host != nullptr) {
     ENVOY_LOG(debug, "reverse_connection: host already created for {} during contention.", node_id);
-    return {host};
+    return {std::move(host)};
   }
   return {createHost(node_id, *socket_manager, post_add_pending_hosts)};
 }
@@ -607,8 +607,9 @@ RevConClusterFactory::createClusterWithConfig(
 
 // Onboarding fills one pool per host, the default-priority HTTP/2 pool of a request with no socket
 // or transport socket options, and the breakers bound it. Every option that splits that pool from
-// a request's, drains, retires or evicts it, or leaves it unbounded, must be refused here or in
-// validateOnboardingInfo(). This half reads the proto alone, before the cluster is built.
+// a request's, drains, retires or evicts it, closes its connections or leaves it unbounded, must be
+// refused here or in validateOnboardingInfo(). This half reads the proto alone, before the cluster
+// is built.
 absl::Status RevConClusterFactory::validateOnboardingProto(
     const envoy::config::cluster::v3::Cluster& cluster,
     const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config) {
@@ -683,7 +684,8 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
       (bind_config->has_source_address() || bind_config->additional_source_addresses_size() > 0 ||
        bind_config->extra_source_addresses_size() > 0 ||
        bind_config->has_local_address_selector())) {
-    return refuseOnboarding(cluster, "must not bind a source address");
+    return refuseOnboarding(cluster,
+                            "must not bind a source address or set a local_address_selector");
   }
   if (cluster.common_lb_config().close_connections_on_host_set_change()) {
     return refuseOnboarding(cluster, "must not set close_connections_on_host_set_change");
