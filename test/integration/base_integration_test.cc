@@ -586,6 +586,11 @@ BaseIntegrationTest::waitForAccessLogEntries(const std::string& filename,
   for (int i = 0; i < num_iterations; ++i) {
     contents = TestEnvironment::readFileToStringForTest(filename);
     entries = absl::StrSplit(contents, '\n', absl::SkipEmpty());
+    if (!entries.empty() && contents.back() != '\n') {
+      // Discard partial entry. This can happen if we're reading the file
+      // between two write(2) calls.
+      entries.pop_back();
+    }
     if (min_entries.has_value() && entries.size() >= min_entries.value()) {
       return entries;
     }
