@@ -76,6 +76,7 @@ public:
     auto fs_value =
         filter_manager_->streamInfo().filterState()->getDataReadOnly<LocalReplyOwnerObject>(
             LocalReplyFilterStateKey);
+    EXPECT_EQ(fs_value->filterConfigName(), expected_name);
     EXPECT_EQ(fs_value->serializeAsString(), expected_name);
 
     auto expected = std::make_unique<Protobuf::StringValue>();
@@ -6632,6 +6633,18 @@ TEST_F(BaseFilterManagerTest, DeferredLocalReplyScopeResetStreamDropsPreparedRep
     filter_2_->callbacks_->resetStream(StreamResetReason::LocalReset, "");
   }
   destroyFiltersNow();
+}
+
+// Verify filterConfigName() exposes a zero-copy view of the underlying filter config name.
+TEST(LocalReplyOwnerObjectTest, FilterConfigName) {
+  constexpr absl::string_view kFilterConfigName = "envoy.filters.http.custom";
+  const LocalReplyOwnerObject owner(kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName(), kFilterConfigName);
+  EXPECT_EQ(owner.filterConfigName().data(), kFilterConfigName.data());
+  EXPECT_EQ(owner.serializeAsString(), kFilterConfigName);
+
+  const LocalReplyOwnerObject empty_owner("");
+  EXPECT_TRUE(empty_owner.filterConfigName().empty());
 }
 
 } // namespace
