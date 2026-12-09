@@ -674,8 +674,8 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
     return refuseOnboarding(cluster, "must not set connection_pool_per_downstream_connection");
   }
   // A connection binds its source address before its connect, and binding a connected tunnel
-  // fails, so the connection would close at once. The cluster's bind config overrides the
-  // bootstrap's.
+  // fails, so the connection would close at once. A local address selector can return a source
+  // address too. The cluster's bind config overrides the bootstrap's.
   const envoy::config::core::v3::BindConfig* bind_config =
       cluster.has_upstream_bind_config()
           ? &cluster.upstream_bind_config()

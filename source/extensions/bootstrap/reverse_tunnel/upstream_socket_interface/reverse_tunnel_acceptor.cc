@@ -30,8 +30,7 @@ public:
   }
 };
 
-// Creates sockets as the default socket interface does, non-blocking and close-on-exec, whose
-// connect() fails.
+// Creates sockets as the default socket interface does, whose connect() fails.
 class FailingConnectSocketInterface : public Network::SocketInterfaceImpl {
 protected:
   Network::IoHandlePtr makeSocket(int socket_fd, bool socket_v6only, Network::Socket::Type,

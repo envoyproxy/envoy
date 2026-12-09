@@ -3256,17 +3256,25 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnR
   onboarding.connect_ = [&](const std::string& node_id) {
     taken = socket_manager_->takeOnboardingSocket(node_id);
   };
+  socket_manager_->addConnectionSocket("node-b", "cluster-a", createMockSocket(960),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding other_onboarding;
   TunnelOnboardingResult inside = TunnelOnboardingResult::Onboarded;
+  TunnelOnboardingResult other = TunnelOnboardingResult::NotEnabled;
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(959));
   EXPECT_CALL(io_handle, read(_, _))
       .WillOnce([&](Buffer::Instance& buffer, std::optional<uint64_t>) {
         inside = socket_manager_->onboardSocket(959, onboarding);
+        // Another socket's onboarding is not refused.
+        other = socket_manager_->onboardSocket(960, other_onboarding);
         buffer.add("RPING");
         return Api::IoCallUint64Result{5, Api::IoError::none()};
       });
   socket_manager_->onPingResponse(io_handle);
   EXPECT_EQ(inside, TunnelOnboardingResult::NotParked);
+  EXPECT_EQ(other, TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(other_onboarding.node_ids_, ElementsAre("node-b"));
   EXPECT_EQ(taken, nullptr);
   EXPECT_TRUE(verifyFDToSocketItMap(959));
 

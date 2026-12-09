@@ -104,15 +104,14 @@ public:
    * socket only from there. The slot is disarmed before this returns.
    *
    * A socket with a ping whose response it has not read, or with a miss recorded, is refused, since
-   * a response that arrives after the hand-off split across reads would reach the HTTP/2 codec.
-   * So the caller hands a socket over once every ping it was sent is answered. A read event reads
-   * one response, so a socket whose responses once arrive together can stay refused. The caller
-   * calls this in the same dispatcher callback that found the socket parked, since a closed
-   * socket's FD can name a new socket by the next one. A call from inside that socket's own ping
-   * read, which the hand-off would remove, and a call made while another runs on this worker are
-   * refused. A
-   * socket the connect took belongs to its connection, so the caller uses neither the socket's IO
-   * handle nor a reference to it after the call.
+   * a response that arrives after the hand-off split across reads would reach the HTTP/2 codec. So
+   * the caller hands a socket over once every ping it was sent is answered. A read event reads one
+   * response, so a socket whose responses once arrive together can stay refused. The caller calls
+   * this in the same dispatcher callback that found the socket parked, since a closed socket's FD
+   * can name a new socket by the next one. A call from inside that socket's own ping read before
+   * the read is done with the socket's state, which the hand-off removes, and a call made while
+   * another runs on this worker are refused. A socket the connect took belongs to its connection,
+   * so the caller uses neither the socket's IO handle nor a reference to it after the call.
    * @param fd the FD of the parked socket.
    * @param onboarding the cluster that turns the socket into a pooled connection.
    * @return Onboarded if the pool's connect took the socket and the call opened its connection,
@@ -377,7 +376,7 @@ private:
   // Pings sent per file descriptor whose response has not been read. The late response to a ping
   // that timed out clears its miss while the next ping's response is still to come.
   absl::flat_hash_map<int, uint32_t> fd_to_unanswered_pings_;
-  // The FD whose ping response onPingResponse() is reading, or -1.
+  // The FD whose ping response onPingResponse() is reading and has not finished with, or -1.
   int fd_in_ping_read_{-1};
   // Miss threshold before declaring a socket dead.
   static constexpr uint32_t kDefaultMissThreshold = 3;

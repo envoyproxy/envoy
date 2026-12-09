@@ -3692,7 +3692,7 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
              "type.googleapis.com/envoy.config.upstream.local_address_selector.v3."
              "DefaultLocalAddressSelector");
        },
-       "must not bind a source address or set a local_address_selector", false},
+       "must not bind a source address or set a local_address_selector"},
       {"DeprecatedMaxConnectionDuration",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3792,12 +3792,12 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
   }
 }
 
-// The onboarding checks were reviewed against every field of these messages, the cluster, its
-// typed HTTP protocol options, and the nested messages whose fields the checks read, other than the
-// HTTP/2 options and the transport socket and upstream config, which are checked by type. A field
-// added to any of them fails this test until someone decides whether it splits, drains, retires or
-// evicts the pool onboarding fills or closes its connections, refuses it in
-// validateOnboardingProto() or validateOnboardingInfo() if so, and adds it here.
+// The onboarding checks were reviewed against every field of these messages, the cluster, its typed
+// HTTP protocol options, and the nested messages whose fields the checks read, other than the
+// transport socket and upstream config, which are checked by type. A field added to any of them
+// fails this test until someone decides whether it splits, drains, retires or evicts the pool
+// onboarding fills or closes its connections, refuses it in validateOnboardingProto() or
+// validateOnboardingInfo() if so, and adds it here.
 TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
   constexpr absl::string_view kClassifyNewField =
       "classify the new field for reverse connection onboarding, as the comment above says";
@@ -3917,6 +3917,36 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       "update_merge_window",
       "zone_aware_lb_config",
   };
+  const std::set<std::string> reviewed_http2_protocol_options_fields = {
+      "allow_connect",
+      "allow_metadata",
+      "connection_keepalive",
+      "custom_settings_parameters",
+      "disallow_obs_text",
+      "enable_huffman_encoding",
+      "hpack_table_size",
+      "initial_connection_window_size",
+      "initial_stream_window_size",
+      "max_concurrent_streams",
+      "max_consecutive_inbound_frames_with_empty_payload",
+      "max_header_field_size_kb",
+      "max_inbound_priority_frames_per_stream",
+      "max_inbound_window_update_frames_per_data_frame_sent",
+      "max_metadata_size",
+      "max_outbound_control_frames",
+      "max_outbound_frames",
+      "override_stream_error_on_invalid_http_message",
+      "stream_error_on_invalid_http_messaging",
+      "stream_reset_burst",
+      "stream_reset_rate",
+      "use_oghttp2_codec",
+  };
+  const std::set<std::string> reviewed_keepalive_settings_fields = {
+      "connection_idle_interval",
+      "interval",
+      "interval_jitter",
+      "timeout",
+  };
   const std::set<std::string> reviewed_bind_config_fields = {
       "additional_source_addresses", "extra_source_addresses", "freebind",
       "local_address_selector",      "socket_options",         "source_address",
@@ -3943,6 +3973,12 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::descriptor()),
               testing::ContainerEq(reviewed_circuit_breakers_fields))
+      << kClassifyNewField;
+  EXPECT_THAT(field_names(*envoy::config::core::v3::Http2ProtocolOptions::descriptor()),
+              testing::ContainerEq(reviewed_http2_protocol_options_fields))
+      << kClassifyNewField;
+  EXPECT_THAT(field_names(*envoy::config::core::v3::KeepaliveSettings::descriptor()),
+              testing::ContainerEq(reviewed_keepalive_settings_fields))
       << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::core::v3::BindConfig::descriptor()),
               testing::ContainerEq(reviewed_bind_config_fields))

@@ -739,9 +739,12 @@ void UpstreamSocketManager::cleanStaleNodeEntry(const std::string& node_id) {
 
 void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   const int fd = io_handle.fdDoNotUse();
-  // The hand-off removes this socket's read event, so onboarding refuses the socket meanwhile.
+  // The hand-off removes this socket's read event and per-fd state, so onboarding refuses the
+  // socket until this read is done with them.
+  const int previous_fd_in_ping_read = fd_in_ping_read_;
   fd_in_ping_read_ = fd;
-  Cleanup clear_fd_in_ping_read([this]() { fd_in_ping_read_ = -1; });
+  Cleanup restore_fd_in_ping_read(
+      [this, previous_fd_in_ping_read]() { fd_in_ping_read_ = previous_fd_in_ping_read; });
   // An emulated edge event drops Read each time it fires, and nothing else re-registers this
   // event, so re-register it after each read that leaves the socket open. The lookup skips a
   // socket a miss just closed. This is a no-op on native edge.
@@ -815,6 +818,9 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
 
   // Re-arm the per-connection send timer with jitter.
   rearmPingSendTimer(fd);
+  // Nothing below reads the socket's per-fd state, and the re-arm skips an erased event, so the
+  // socket can be handed over from here.
+  fd_in_ping_read_ = previous_fd_in_ping_read;
   rearm_read_event();
 }
 

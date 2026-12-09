@@ -20,9 +20,10 @@ namespace ReverseConnection {
 enum class TunnelOnboardingResult {
   // The cluster did not opt in to onboarding.
   NotEnabled,
-  // The socket is not parked on this worker, it is draining, a ping it was sent is unanswered or
-  // a miss is recorded, the call comes from inside the socket's own ping read, another onboarding
-  // call is running on this worker, or no onboarding slot is armed for the call.
+  // The socket is not parked on this worker, it is draining, a ping it was sent is unanswered or a
+  // miss is recorded, the call comes from inside the socket's own ping read before it is done,
+  // another onboarding call is running on this worker, or the worker has no socket manager or no
+  // onboarding slot armed for the call.
   NotParked,
   // The cluster's or the node's host's connection circuit breaker is at its limit.
   Overflow,
