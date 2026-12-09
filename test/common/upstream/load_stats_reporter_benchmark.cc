@@ -6,9 +6,9 @@
 //   without periodic take() calls.
 //
 // Run manually with e.g.
-//   bazel run -c opt //test/common/upstream:load_stats_reporter_benchmark \
+//   bazel run -c opt //test/common/upstream:load_stats_reporter_benchmark
 //     -- --benchmark_filter=SendLoadStatsRequest
-//   bazel run -c opt //test/common/upstream:load_stats_reporter_benchmark \
+//   bazel run -c opt //test/common/upstream:load_stats_reporter_benchmark
 //     -- --benchmark_filter=Worker
 //
 // The runtime feature envoy.restart_features.lrs_skip_idle_clusters controls whether the hosts
