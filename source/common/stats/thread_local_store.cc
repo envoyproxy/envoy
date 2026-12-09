@@ -1385,6 +1385,14 @@ struct MetricBag {
 
 } // namespace
 
+uint64_t ThreadLocalStoreImpl::evictionGeneration() const {
+  if (shutting_down_ || !tls_cache_) {
+    return 0;
+  }
+  const auto cache = tls_cache_->get();
+  return cache.has_value() ? cache->eviction_generation_ : 0;
+}
+
 void ThreadLocalStoreImpl::evictUnused() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
@@ -1457,6 +1465,8 @@ void ThreadLocalStoreImpl::evictUnused() {
                              return metrics.histograms_.contains(kv.first);
                            });
           }
+          // Publish invalidation on this thread before the completion callback can release metrics.
+          ++tls_cache->eviction_generation_;
         },
         [evicted_metrics]() {
           // We want to delete stale stats on the main thread since stat
