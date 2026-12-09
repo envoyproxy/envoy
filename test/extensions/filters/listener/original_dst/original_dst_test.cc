@@ -205,6 +205,9 @@ TEST(OriginalDstLocalPortFactoryTest, CreateFromBytes) {
   EXPECT_EQ(nullptr, factory->createFromBytes("0"));
   EXPECT_EQ(nullptr, factory->createFromBytes("65536"));
   EXPECT_EQ(nullptr, factory->createFromBytes("https"));
+  EXPECT_EQ(nullptr, factory->createFromBytes(""));
+  EXPECT_EQ(nullptr, factory->createFromBytes("-1"));
+  EXPECT_EQ(nullptr, factory->createFromBytes("443abc"));
 }
 
 } // namespace
