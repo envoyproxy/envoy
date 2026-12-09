@@ -1370,6 +1370,76 @@ TEST_P(HttpFilterTestParam,
   EXPECT_TRUE(config_->allowedHeadersMatcher()->matches(foo.get()));
 }
 
+// Verifies the request header allowlists used by per-route service overrides when the filter-level
+// service is gRPC with allowed_headers set.
+TEST_P(HttpFilterTestParam, PerRouteServiceTypeRequestHeaderMatchersForGrpcService) {
+  const Http::LowerCaseString foo{"foo"};
+  initialize(R"EOF(
+    grpc_service:
+      envoy_grpc:
+        cluster_name: "ext_authz_server"
+    allowed_headers:
+      patterns:
+      - exact: Foo
+        ignore_case: true
+    )EOF");
+
+  EXPECT_EQ(config_->grpcAllowedHeadersMatcher(), config_->allowedHeadersMatcher());
+  EXPECT_TRUE(config_->grpcAllowedHeadersMatcher()->matches(foo.get()));
+  EXPECT_FALSE(config_->grpcAllowedHeadersMatcher()->matches(Http::Headers::get().Method.get()));
+  EXPECT_FALSE(config_->grpcAllowedHeadersMatcher()->matches(
+      Http::CustomHeaders::get().Authorization.get()));
+
+  ASSERT_NE(config_->httpAllowedHeadersMatcher(), nullptr);
+  EXPECT_TRUE(config_->httpAllowedHeadersMatcher()->matches(foo.get()));
+  EXPECT_TRUE(config_->httpAllowedHeadersMatcher()->matches(Http::Headers::get().Method.get()));
+  EXPECT_TRUE(config_->httpAllowedHeadersMatcher()->matches(Http::Headers::get().Host.get()));
+  EXPECT_TRUE(config_->httpAllowedHeadersMatcher()->matches(Http::Headers::get().Path.get()));
+  EXPECT_TRUE(config_->httpAllowedHeadersMatcher()->matches(
+      Http::CustomHeaders::get().Authorization.get()));
+}
+
+// Verifies the request header allowlists used by per-route service overrides when the filter-level
+// service is HTTP without allowed_headers.
+TEST_P(HttpFilterTestParam, PerRouteServiceTypeRequestHeaderMatchersForHttpService) {
+  initialize(R"EOF(
+    http_service:
+      server_uri:
+        uri: "ext_authz:9000"
+        cluster: "ext_authz"
+        timeout: 0.25s
+    )EOF");
+
+  EXPECT_EQ(config_->httpAllowedHeadersMatcher(), config_->allowedHeadersMatcher());
+  EXPECT_EQ(config_->grpcAllowedHeadersMatcher(), nullptr);
+}
+
+// Verifies that the legacy HTTP allowed_headers field also restricts the request headers sent to a
+// per-route gRPC service override, without the default HTTP headers.
+TEST_P(HttpFilterTestParam,
+       DEPRECATED_FEATURE_TEST(PerRouteServiceTypeRequestHeaderMatchersWithLegacyAllowedHeaders)) {
+  const Http::LowerCaseString foo{"foo"};
+  initialize(R"EOF(
+    http_service:
+      server_uri:
+        uri: "ext_authz:9000"
+        cluster: "ext_authz"
+        timeout: 0.25s
+      authorization_request:
+        allowed_headers:
+          patterns:
+          - exact: Foo
+            ignore_case: true
+    )EOF");
+
+  EXPECT_EQ(config_->httpAllowedHeadersMatcher(), config_->allowedHeadersMatcher());
+  ASSERT_NE(config_->grpcAllowedHeadersMatcher(), nullptr);
+  EXPECT_TRUE(config_->grpcAllowedHeadersMatcher()->matches(foo.get()));
+  EXPECT_FALSE(config_->grpcAllowedHeadersMatcher()->matches(Http::Headers::get().Method.get()));
+  EXPECT_FALSE(config_->grpcAllowedHeadersMatcher()->matches(
+      Http::CustomHeaders::get().Authorization.get()));
+}
+
 TEST_P(HttpFilterTestParam, DEPRECATED_FEATURE_TEST(DuplicateAllowedHeadersConfigIsInvalid)) {
   envoy::extensions::filters::http::ext_authz::v3::ExtAuthz proto_config;
   TestUtility::loadFromYaml(R"EOF(
