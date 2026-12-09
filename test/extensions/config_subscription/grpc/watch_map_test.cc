@@ -295,6 +295,9 @@ TEST(WatchMapTest, CacheResourceAddResource) {
   const std::string eds_type_url =
       Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
   NiceMock<Event::MockDispatcher> dispatcher;
+  // EDS replay is enabled, so the WatchMap creates a schedulable callback and the second watch
+  // joining the already-delivered "alice" below queues a replay on it.
+  new NiceMock<Event::MockSchedulableCallback>(&dispatcher);
   WatchMap watch_map(eds_type_url, &config_validators,
                      makeOptRef<EdsResourcesCache>(eds_resources_cache), dispatcher,
                      /*is_delta=*/false);
@@ -1156,7 +1159,9 @@ TEST_F(WatchMapReplayTest, NoReplayForAlreadyNotifiedWatch) {
   drain(watch2);
 }
 
-TEST_F(WatchMapReplayTest, NoCacheForNonSecretType) {
+// Only the type URLs replayEnabledForType() admits are cached: "ClusterLoadAssignmentType" below
+// is a made-up type URL, not the real ClusterLoadAssignment one.
+TEST_F(WatchMapReplayTest, NoCacheForUnsupportedType) {
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(dispatcher, createSchedulableCallback_(_)).Times(0);
   WatchMap watch_map("ClusterLoadAssignmentType", &config_validators_, {}, dispatcher,
@@ -1405,6 +1410,286 @@ TEST_F(WatchMapDeltaReplayTest, RejectedDeltaResourceIsNotCached) {
   EXPECT_FALSE(watch_map_.hasCachedResourceForTest("bob"));
   drain(watch1);
   drain(watch2);
+}
+
+// The same replay machinery for EDS. Unlike the SDS fixture above, this one also hands the
+// WatchMap the pre-existing eds_resources_cache_, which the two caches must coexist with.
+class WatchMapEdsReplayTest : public testing::Test {
+protected:
+  explicit WatchMapEdsReplayTest(bool is_delta = false)
+      : is_delta_(is_delta), replay_cb_(new NiceMock<Event::MockSchedulableCallback>(&dispatcher_)),
+        watch_map_(getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(),
+                   &config_validators_, makeOptRef<EdsResourcesCache>(eds_resources_cache_),
+                   dispatcher_, is_delta) {
+    alice_.set_cluster_name("alice");
+    std::ignore = resources_.Add()->PackFrom(alice_);
+  }
+
+  // The first watch subscribes to "alice" and receives it, so the name is cached.
+  Watch* subscribeAndDeliver(const std::string& version) {
+    Watch* watch = watch_map_.addWatch(callbacks1_, resource_decoder_);
+    EXPECT_TRUE(watch_map_.updateWatchInterest(watch, {"alice"}).added_.contains("alice"));
+    if (is_delta_) {
+      EXPECT_CALL(callbacks1_, onConfigUpdate(_, _, version));
+      doDeltaUpdate(watch_map_, resources_, {}, version);
+    } else {
+      EXPECT_CALL(callbacks1_, onConfigUpdate(_, version))
+          .WillOnce([](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+            EXPECT_FALSE(resources[0].get().fromCache());
+            return absl::OkStatus();
+          });
+      watch_map_.onConfigUpdate(resources_, version);
+    }
+    EXPECT_TRUE(watch_map_.hasCachedResourceForTest("alice"));
+    return watch;
+  }
+
+  // A second watch joins "alice"; nothing new is added to the subscription. This is the EDS
+  // scenario of a cluster re-created by a CDS update while the previous one is still alive.
+  Watch* joinLate() {
+    Watch* watch = watch_map_.addWatch(callbacks2_, resource_decoder_);
+    EXPECT_TRUE(watch_map_.updateWatchInterest(watch, {"alice"}).added_.empty());
+    return watch;
+  }
+
+  void drain(Watch* watch) {
+    watch_map_.updateWatchInterest(watch, {});
+    watch_map_.removeWatch(watch);
+  }
+
+  const bool is_delta_;
+  NiceMock<MockCustomConfigValidators> config_validators_;
+  NiceMock<MockEdsResourcesCache> eds_resources_cache_;
+  NiceMock<Event::MockDispatcher> dispatcher_;
+  NiceMock<Event::MockSchedulableCallback>* replay_cb_;
+  WatchMap watch_map_;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder_{"cluster_name"};
+  MockSubscriptionCallbacks callbacks1_;
+  MockSubscriptionCallbacks callbacks2_;
+  envoy::config::endpoint::v3::ClusterLoadAssignment alice_;
+  Protobuf::RepeatedPtrField<Protobuf::Any> resources_;
+};
+
+class WatchMapEdsDeltaReplayTest : public WatchMapEdsReplayTest {
+protected:
+  WatchMapEdsDeltaReplayTest() : WatchMapEdsReplayTest(/*is_delta=*/true) {}
+};
+
+TEST_F(WatchMapEdsReplayTest, LateWatchReceivesCachedSotwAssignment) {
+  Watch* watch1 = subscribeAndDeliver("v1");
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration());
+  Watch* watch2 = joinLate();
+
+  // Delivered on the next dispatcher iteration, with the original version, as an owned copy.
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, "v1"))
+      .WillOnce([this](const std::vector<DecodedResourceRef>& resources, const std::string&) {
+        EXPECT_EQ(1, resources.size());
+        EXPECT_EQ("alice", resources[0].get().name());
+        EXPECT_EQ("v1", resources[0].get().version());
+        EXPECT_TRUE(TestUtility::protoEqual(resources[0].get().resource(), alice_));
+        EXPECT_EQ(nullptr, resources[0].get().resource().GetArena());
+        EXPECT_TRUE(resources[0].get().fromCache());
+        return absl::OkStatus();
+      });
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, _)).Times(0);
+  replay_cb_->invokeCallback();
+
+  // A later empty state-of-the-world update must now reach the replayed watch too.
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, "v2"));
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, "v2"));
+  watch_map_.onConfigUpdate(Protobuf::RepeatedPtrField<Protobuf::Any>(), "v2");
+
+  drain(watch1);
+  drain(watch2);
+}
+
+TEST_F(WatchMapEdsDeltaReplayTest, LateWatchReceivesCachedDeltaAssignment) {
+  Watch* watch1 = subscribeAndDeliver("v1");
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration());
+  Watch* watch2 = joinLate();
+
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, _, "v1"))
+      .WillOnce([this](const std::vector<DecodedResourceRef>& added,
+                       const Protobuf::RepeatedPtrField<std::string>& removed, const std::string&) {
+        EXPECT_EQ(1, added.size());
+        EXPECT_EQ("alice", added[0].get().name());
+        EXPECT_TRUE(TestUtility::protoEqual(added[0].get().resource(), alice_));
+        EXPECT_TRUE(added[0].get().fromCache());
+        EXPECT_TRUE(removed.empty());
+        return absl::OkStatus();
+      });
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, _)).Times(0);
+  replay_cb_->invokeCallback();
+
+  drain(watch1);
+  drain(watch2);
+}
+
+// Both caches are written from the same update, and keeping cached_resources_ does not stop
+// eds_resources_cache_ from being maintained.
+TEST_F(WatchMapEdsReplayTest, BothCachesArePopulated) {
+  Watch* watch1 = watch_map_.addWatch(callbacks1_, resource_decoder_);
+  watch_map_.updateWatchInterest(watch1, {"alice"});
+  EXPECT_CALL(eds_resources_cache_, setResource("alice", ProtoEq(alice_)));
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, "v1"));
+  watch_map_.onConfigUpdate(resources_, "v1");
+  EXPECT_TRUE(watch_map_.hasCachedResourceForTest("alice"));
+
+  // Dropping the last watch clears both.
+  EXPECT_CALL(eds_resources_cache_, removeResource("alice"));
+  drain(watch1);
+  EXPECT_FALSE(watch_map_.hasCachedResourceForTest("alice"));
+}
+
+TEST_F(WatchMapEdsReplayTest, ServerResponseBeforeReplayCancelsIt) {
+  Watch* watch1 = subscribeAndDeliver("v1");
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration());
+  Watch* watch2 = joinLate();
+
+  alice_.mutable_policy()->mutable_overprovisioning_factor()->set_value(200);
+  resources_.Clear();
+  std::ignore = resources_.Add()->PackFrom(alice_);
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, "v2"));
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, "v2"));
+  watch_map_.onConfigUpdate(resources_, "v2");
+  // watch2 has been notified by the server, so the pending replay is dropped rather than
+  // overwriting the newer assignment with the stale one.
+  replay_cb_->invokeCallback();
+
+  drain(watch1);
+  drain(watch2);
+}
+
+TEST_F(WatchMapEdsReplayTest, WatchRemovedBeforeReplayReceivesNothing) {
+  Watch* watch1 = subscribeAndDeliver("v1");
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration());
+  Watch* watch2 = joinLate();
+  drain(watch2);
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, _)).Times(0);
+  replay_cb_->invokeCallback();
+  drain(watch1);
+}
+
+TEST_F(WatchMapEdsReplayTest, WatchDroppingNameBeforeReplayReceivesNothing) {
+  Watch* watch1 = subscribeAndDeliver("v1");
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration());
+  Watch* watch2 = joinLate();
+  // The cluster's eds_service_name changed before the replay ran.
+  watch_map_.updateWatchInterest(watch2, {"bob"});
+  EXPECT_CALL(callbacks2_, onConfigUpdate(_, _)).Times(0);
+  replay_cb_->invokeCallback();
+  watch_map_.updateWatchInterest(watch2, {});
+  watch_map_.removeWatch(watch2);
+  drain(watch1);
+}
+
+// The last watch on a name drops the cached assignment, so the next watch on it is a new
+// subscription and the server will send it.
+TEST_F(WatchMapEdsReplayTest, CacheDroppedWithLastWatch) {
+  Watch* watch1 = subscribeAndDeliver("v1");
+  drain(watch1);
+  EXPECT_FALSE(watch_map_.hasCachedResourceForTest("alice"));
+
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration()).Times(0);
+  Watch* watch2 = watch_map_.addWatch(callbacks2_, resource_decoder_);
+  EXPECT_TRUE(watch_map_.updateWatchInterest(watch2, {"alice"}).added_.contains("alice"));
+  drain(watch2);
+}
+
+TEST_F(WatchMapEdsReplayTest, WildcardWatchDoesNotPopulateCache) {
+  Watch* watch = watch_map_.addWatch(callbacks1_, resource_decoder_);
+  EXPECT_CALL(callbacks1_, onConfigUpdate(_, "v1"));
+  watch_map_.onConfigUpdate(resources_, "v1");
+  EXPECT_FALSE(watch_map_.hasCachedResourceForTest("alice"));
+  watch_map_.removeWatch(watch);
+}
+
+// The generic guard still gates EDS: the assignment is cached, but never replayed.
+TEST_F(WatchMapEdsReplayTest, NoReplayWhenGenericGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.xds_replay_cached_resources", "false"}});
+  Watch* watch1 = subscribeAndDeliver("v1");
+  EXPECT_CALL(*replay_cb_, scheduleCallbackNextIteration()).Times(0);
+  Watch* watch2 = joinLate();
+  drain(watch1);
+  drain(watch2);
+}
+
+// Turning off the EDS-specific guard disables the caching too, so no schedulable callback is even
+// created for the type. The runtime value is read when the WatchMap is constructed, hence the
+// standalone test rather than a fixture.
+TEST(WatchMapEdsReplayGuardTest, EdsGuardDisabledCachesNothing) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.xds_replay_cached_eds_resources", "false"}});
+  MockSubscriptionCallbacks callbacks1;
+  MockSubscriptionCallbacks callbacks2;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
+      resource_decoder("cluster_name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, createSchedulableCallback_(_)).Times(0);
+  WatchMap watch_map(getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>(),
+                     &config_validators, {}, dispatcher, /*is_delta=*/false);
+
+  envoy::config::endpoint::v3::ClusterLoadAssignment alice;
+  alice.set_cluster_name("alice");
+  Protobuf::RepeatedPtrField<Protobuf::Any> resources;
+  std::ignore = resources.Add()->PackFrom(alice);
+
+  Watch* watch1 = watch_map.addWatch(callbacks1, resource_decoder);
+  watch_map.updateWatchInterest(watch1, {"alice"});
+  EXPECT_CALL(callbacks1, onConfigUpdate(_, "v1"));
+  watch_map.onConfigUpdate(resources, "v1");
+  EXPECT_FALSE(watch_map.hasCachedResourceForTest("alice"));
+
+  // The late watch gets nothing, and no replay is scheduled.
+  Watch* watch2 = watch_map.addWatch(callbacks2, resource_decoder);
+  EXPECT_CALL(callbacks2, onConfigUpdate(_, _)).Times(0);
+  watch_map.updateWatchInterest(watch2, {"alice"});
+  for (Watch* watch : {watch1, watch2}) {
+    watch_map.updateWatchInterest(watch, {});
+    watch_map.removeWatch(watch);
+  }
+}
+
+// The EDS guard must not touch SDS.
+TEST(WatchMapEdsReplayGuardTest, EdsGuardDisabledLeavesSdsReplayAlone) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.xds_replay_cached_eds_resources", "false"}});
+  MockSubscriptionCallbacks callbacks1;
+  MockSubscriptionCallbacks callbacks2;
+  TestUtility::TestOpaqueResourceDecoderImpl<envoy::extensions::transport_sockets::tls::v3::Secret>
+      resource_decoder("name");
+  NiceMock<MockCustomConfigValidators> config_validators;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  auto* replay_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher);
+  WatchMap watch_map(getTypeUrl<envoy::extensions::transport_sockets::tls::v3::Secret>(),
+                     &config_validators, {}, dispatcher, /*is_delta=*/false);
+
+  envoy::extensions::transport_sockets::tls::v3::Secret alice;
+  alice.set_name("alice");
+  Protobuf::RepeatedPtrField<Protobuf::Any> resources;
+  std::ignore = resources.Add()->PackFrom(alice);
+
+  Watch* watch1 = watch_map.addWatch(callbacks1, resource_decoder);
+  watch_map.updateWatchInterest(watch1, {"alice"});
+  EXPECT_CALL(callbacks1, onConfigUpdate(_, "v1"));
+  watch_map.onConfigUpdate(resources, "v1");
+  EXPECT_TRUE(watch_map.hasCachedResourceForTest("alice"));
+
+  EXPECT_CALL(*replay_cb, scheduleCallbackNextIteration());
+  Watch* watch2 = watch_map.addWatch(callbacks2, resource_decoder);
+  watch_map.updateWatchInterest(watch2, {"alice"});
+  EXPECT_CALL(callbacks2, onConfigUpdate(_, "v1"));
+  replay_cb->invokeCallback();
+
+  for (Watch* watch : {watch1, watch2}) {
+    watch_map.updateWatchInterest(watch, {});
+    watch_map.removeWatch(watch);
+  }
 }
 
 class WatchUpdateErrorTest : public testing::Test {

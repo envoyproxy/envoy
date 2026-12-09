@@ -1557,6 +1557,48 @@ TEST_P(NewGrpcMuxImplTest, ReplaysCachedSecretToLateWatch) {
   replay_cb->invokeCallback();
 }
 
+TEST_P(NewGrpcMuxImplTest, ReplaysCachedClusterLoadAssignmentToLateWatch) {
+  // The pre-existing EDS cache is present too; the two caches are written from the same update.
+  eds_resources_cache_ = new NiceMock<MockEdsResourcesCache>();
+  setup();
+  const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
+  auto* replay_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  NiceMock<MockSubscriptionCallbacks> callbacks1;
+  auto watch1 = grpc_mux_->addWatch(type_url, {"x"}, callbacks1, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  grpc_mux_->start();
+
+  auto response = std::make_unique<envoy::service::discovery::v3::DeltaDiscoveryResponse>();
+  response->set_type_url(type_url);
+  response->set_system_version_info("1");
+  response->set_nonce("n1");
+  envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
+  load_assignment.set_cluster_name("x");
+  auto* resource = response->add_resources();
+  resource->set_name("x");
+  resource->set_version("v1");
+  std::ignore = resource->mutable_resource()->PackFrom(load_assignment);
+  EXPECT_CALL(callbacks1, onConfigUpdate(_, _, "1"));
+  onDiscoveryResponse(std::move(response));
+
+  // A cluster re-created by a CDS update opens a second watch on the same, already-subscribed
+  // name, so no request goes out and the assignment is replayed from the cache.
+  EXPECT_CALL(*replay_cb, scheduleCallbackNextIteration());
+  NiceMock<MockSubscriptionCallbacks> callbacks2;
+  auto watch2 = grpc_mux_->addWatch(type_url, {"x"}, callbacks2, resource_decoder_, {});
+  EXPECT_CALL(callbacks2, onConfigUpdate(_, _, "v1"))
+      .WillOnce([&load_assignment](const std::vector<DecodedResourceRef>& added,
+                                   const Protobuf::RepeatedPtrField<std::string>&,
+                                   const std::string&) {
+        EXPECT_EQ(1, added.size());
+        EXPECT_EQ("x", added[0].get().name());
+        EXPECT_TRUE(TestUtility::protoEqual(added[0].get().resource(), load_assignment));
+        EXPECT_TRUE(added[0].get().fromCache());
+        return absl::OkStatus();
+      });
+  replay_cb->invokeCallback();
+}
+
 } // namespace
 } // namespace Config
 } // namespace Envoy

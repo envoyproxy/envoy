@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 
+#include "envoy/config/endpoint/v3/endpoint.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -610,6 +611,27 @@ WatchMap::findRemovals(const absl::flat_hash_set<std::string>& newly_removed_fro
 const std::string& WatchMap::secretTypeUrl() {
   CONSTRUCT_ON_FIRST_USE(std::string,
                          getTypeUrl<envoy::extensions::transport_sockets::tls::v3::Secret>());
+}
+
+const std::string& WatchMap::clusterLoadAssignmentTypeUrl() {
+  CONSTRUCT_ON_FIRST_USE(std::string,
+                         getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>());
+}
+
+bool WatchMap::replayEnabledForType(const std::string& type_url) {
+  if (type_url == secretTypeUrl()) {
+    return true;
+  }
+  if (type_url != clusterLoadAssignmentTypeUrl()) {
+    return false;
+  }
+  // EDS replay has a much larger blast radius than SDS -- every cluster that is re-created rather
+  // than only the ones whose TLS config changed -- so it carries its own guard, and that guard is
+  // read here rather than in queueReplay() so that turning it off also stops the assignments from
+  // being cached (and paid for in memory), not only from being replayed. The generic
+  // xds_replay_cached_resources guard in queueReplay() still applies on top of this one.
+  return Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.xds_replay_cached_eds_resources");
 }
 
 void WatchMap::cacheResource(const DecodedResource& resource, const std::string& version) {

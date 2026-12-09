@@ -90,12 +90,15 @@ public:
 // up to the specific xDS type subscription handler (i.e., EdsClusterImpl), to fetch
 // the resource from the cache.
 //
-// For SDS only, the WatchMap also keeps the last resource delivered for every explicitly
+// For SDS and EDS, the WatchMap also keeps the last resource delivered for every explicitly
 // watched name while at least one watch is interested in it. When a watch that has never been
 // notified joins a name that is already subscribed (so no new request is sent and the server
 // will not resend an unchanged resource), the cached resource is replayed to that watch on the
 // next dispatcher iteration through its regular onConfigUpdate(). Wildcard and glob interest is
 // never cached.
+//
+// This is separate from eds_resources_cache_ above, which serves the case where the resource was
+// never delivered on this stream at all (e.g. after a reconnect), so cached_resources_ is empty.
 class WatchMap : public UntypedConfigUpdateCallbacks, public Logger::Loggable<Logger::Id::config> {
 public:
   WatchMap(const std::string& type_url, CustomConfigValidators* config_validators,
@@ -103,7 +106,7 @@ public:
            bool is_delta)
       : type_url_(type_url), config_validators_(config_validators),
         eds_resources_cache_(eds_resources_cache), is_delta_(is_delta),
-        replay_enabled_(type_url == secretTypeUrl()),
+        replay_enabled_(replayEnabledForType(type_url)),
         replay_cb_(replay_enabled_
                        ? dispatcher.createSchedulableCallback([this] { replayCachedResources(); })
                        : nullptr) {
@@ -217,6 +220,9 @@ private:
   absl::flat_hash_set<Watch*> watchesInterestedIn(const std::string& resource_name);
 
   static const std::string& secretTypeUrl();
+  static const std::string& clusterLoadAssignmentTypeUrl();
+  // Whether this resource type caches its resources for replay to late watches.
+  static bool replayEnabledForType(const std::string& type_url);
   // Stores a copy of the resource for later replay if its name is explicitly watched.
   void cacheResource(const DecodedResource& resource, const std::string& version);
   // Queues a replay of the cached resource for 'name', if any, to 'watch' if it has never been
@@ -261,7 +267,7 @@ private:
   // Whether the owning mux delivers through the delta form of onConfigUpdate(). A replay uses the
   // same form, so a watch sees exactly what the mux would deliver.
   const bool is_delta_;
-  // Cache and replay are limited to SDS for now.
+  // Cache and replay are limited to SDS and EDS; see replayEnabledForType().
   const bool replay_enabled_;
   // Only created when replay is enabled for this type.
   Event::SchedulableCallbackPtr replay_cb_;
