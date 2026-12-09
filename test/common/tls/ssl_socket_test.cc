@@ -1658,6 +1658,15 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, SslSocketTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
+// Address constructors throw when the host does not support the address family, so each IP
+// version instance of a test uses addresses of only its own family.
+std::string sessionCacheEndpoint(Network::Address::IpVersion version, size_t index,
+                                 uint32_t port = 9000) {
+  return version == Network::Address::IpVersion::v4
+             ? absl::StrCat("10.0.0.", index, ":", port)
+             : absl::StrCat("[2001:db8::", absl::Hex(index), "]:", port);
+}
+
 class ClientSessionCacheTestContext {
 public:
   // Builds the real client TLS context/factory used by ClientContextImpl while
@@ -7286,12 +7295,8 @@ common_tls_context:
 max_session_keys: 2
 )EOF");
 
-  auto host_a = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host_a->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1", 9000);
-  ON_CALL(*host_a, address()).WillByDefault(Return(host_a->address_));
-  auto host_b = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host_b->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.2", 9000);
-  ON_CALL(*host_b, address()).WillByDefault(Return(host_b->address_));
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
 
   auto ssl_a_or_error = context.clientContext().newSsl(nullptr, host_a);
   ASSERT_TRUE(ssl_a_or_error.ok()) << ssl_a_or_error.status();
@@ -7300,7 +7305,7 @@ max_session_keys: 2
             ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_a.get(),
                                                  ClientContextImplPeer::newSession(ssl_a.get())));
   SSL_SESSION* session_a = ClientContextImplPeer::cachedEndpointSession(
-      context.clientContext(), "service.example.com", "10.0.0.1:9000");
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 1));
   ASSERT_NE(nullptr, session_a);
 
   auto ssl_b_or_error = context.clientContext().newSsl(nullptr, host_b);
@@ -7311,7 +7316,7 @@ max_session_keys: 2
             ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_b.get(),
                                                  ClientContextImplPeer::newSession(ssl_b.get())));
   SSL_SESSION* session_b = ClientContextImplPeer::cachedEndpointSession(
-      context.clientContext(), "service.example.com", "10.0.0.2:9000");
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 2));
   ASSERT_NE(nullptr, session_b);
   EXPECT_NE(session_a, session_b);
 
@@ -7406,16 +7411,23 @@ max_session_keys: 3
                                                    ClientContextImplPeer::newSession(ssl.get())));
   };
 
-  add_session(std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1", 9000));
-  add_session(std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1", 9001));
-  add_session(std::make_shared<Network::Address::Ipv6Instance>("2001:db8::1", 9000));
+  // The same address with another port, and another address with the same port, are distinct
+  // endpoints. IPv6 endpoints are bracketed so the port cannot be read as part of the address.
+  const std::vector<std::string> endpoints =
+      version_ == Network::Address::IpVersion::v4
+          ? std::vector<std::string>{"10.0.0.1:9000", "10.0.0.1:9001", "10.0.0.2:9000"}
+          : std::vector<std::string>{"[2001:db8::1]:9000", "[2001:db8::1]:9001",
+                                     "[2001:db8::2]:9000"};
+  for (const std::string& endpoint : endpoints) {
+    add_session(*Network::Utility::resolveUrl(absl::StrCat("tcp://", endpoint)));
+  }
 
-  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
-                                                       "service.example.com", "10.0.0.1:9000"));
-  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
-                                                       "service.example.com", "10.0.0.1:9001"));
-  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(
-      context.clientContext(), "service.example.com", "[2001:db8::1]:9000"));
+  for (const std::string& endpoint : endpoints) {
+    EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
+                                                         "service.example.com", endpoint))
+        << endpoint;
+  }
+  EXPECT_EQ(3, ClientContextImplPeer::cachedSniSessionCount(context.clientContext()));
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheEndpointScopeHandlesEmptySni) {
@@ -7424,12 +7436,8 @@ common_tls_context:
 max_session_keys: 2
 )EOF");
 
-  auto host_a = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host_a->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1", 9000);
-  ON_CALL(*host_a, address()).WillByDefault(Return(host_a->address_));
-  auto host_b = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host_b->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.2", 9000);
-  ON_CALL(*host_b, address()).WillByDefault(Return(host_b->address_));
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
 
   auto ssl_a_or_error = context.clientContext().newSsl(nullptr, host_a);
   ASSERT_TRUE(ssl_a_or_error.ok()) << ssl_a_or_error.status();
@@ -7445,10 +7453,10 @@ max_session_keys: 2
             ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_b.get(),
                                                  ClientContextImplPeer::newSession(ssl_b.get())));
 
-  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(context.clientContext(), "",
-                                                                 "10.0.0.1:9000"));
-  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(context.clientContext(), "",
-                                                                 "10.0.0.2:9000"));
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   context.clientContext(), "", sessionCacheEndpoint(version_, 1)));
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   context.clientContext(), "", sessionCacheEndpoint(version_, 2)));
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheWithoutHostUsesSniFallback) {
@@ -7458,9 +7466,7 @@ common_tls_context:
 max_session_keys: 1
 )EOF");
 
-  auto host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1", 9000);
-  ON_CALL(*host, address()).WillByDefault(Return(host->address_));
+  const auto host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
   auto ssl_with_host_or_error = context.clientContext().newSsl(nullptr, host);
   ASSERT_TRUE(ssl_with_host_or_error.ok()) << ssl_with_host_or_error.status();
   auto ssl_with_host = std::move(ssl_with_host_or_error.value());
@@ -7498,21 +7504,21 @@ max_session_keys: 2
     return host;
   };
 
-  auto host_a = add_session("10.0.0.1:9000");
+  auto host_a = add_session(sessionCacheEndpoint(version_, 1));
   ASSERT_NE(nullptr, host_a);
-  ASSERT_NE(nullptr, add_session("10.0.0.2:9000"));
+  ASSERT_NE(nullptr, add_session(sessionCacheEndpoint(version_, 2)));
 
   auto use_a_or_error = context.clientContext().newSsl(nullptr, host_a);
   ASSERT_TRUE(use_a_or_error.ok()) << use_a_or_error.status();
 
-  add_session("10.0.0.3:9000");
+  add_session(sessionCacheEndpoint(version_, 3));
 
-  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
-                                                       "service.example.com", "10.0.0.1:9000"));
-  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
-                                                        "service.example.com", "10.0.0.2:9000"));
-  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(context.clientContext(),
-                                                       "service.example.com", "10.0.0.3:9000"));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 1)));
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 2)));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 3)));
   EXPECT_EQ(2, ClientContextImplPeer::cachedSniSessionCount(context.clientContext()));
   EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(context.clientContext()));
 }
@@ -7524,9 +7530,9 @@ common_tls_context:
 max_session_keys: 4
 )EOF");
   ClientContextImpl& cache = context.clientContext();
-  const auto host_a = ClientSessionCacheTestContext::hostAt("10.0.0.1:9000");
-  const auto host_b = ClientSessionCacheTestContext::hostAt("10.0.0.2:9000");
-  const auto host_c = ClientSessionCacheTestContext::hostAt("10.0.0.3:9000");
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+  const auto host_c = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 3));
 
   // Open both connections before any ticket arrives, so neither takes a ticket from the cache.
   const auto ssl_a = context.newSsl(host_a);
@@ -7538,16 +7544,16 @@ max_session_keys: 4
   // An endpoint hit takes the endpoint's newest ticket, even though B's ticket is newer for the
   // SNI as a whole, and removes only that ticket.
   EXPECT_EQ(session_a2.get(), context.sessionOffered(host_a).get());
-  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(cache, "service.example.com",
-                                                                 "10.0.0.1:9000"));
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   cache, "service.example.com", sessionCacheEndpoint(version_, 1)));
   EXPECT_EQ(2, ClientContextImplPeer::cachedSessionCount(cache, "service.example.com"));
   EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
 
   // An endpoint miss falls back to the SNI's newest ticket and removes it from the endpoint that
   // learned it.
   EXPECT_EQ(session_b.get(), context.sessionOffered(host_c).get());
-  EXPECT_FALSE(
-      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", "10.0.0.2:9000"));
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                        sessionCacheEndpoint(version_, 2)));
   EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
 
   EXPECT_EQ(session_a1.get(), context.sessionOffered(host_a).get());
@@ -7565,11 +7571,11 @@ common_tls_context:
 max_session_keys: 3
 )EOF");
   ClientContextImpl& cache = context.clientContext();
-  const auto host_a = ClientSessionCacheTestContext::hostAt("10.0.0.1:9000");
-  const auto host_b = ClientSessionCacheTestContext::hostAt("10.0.0.2:9000");
-  const auto host_c = ClientSessionCacheTestContext::hostAt("10.0.0.3:9000");
-  const auto host_d = ClientSessionCacheTestContext::hostAt("10.0.0.4:9000");
-  const auto unseen_host = ClientSessionCacheTestContext::hostAt("10.0.0.5:9000");
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
+  const auto host_c = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 3));
+  const auto host_d = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 4));
+  const auto unseen_host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 5));
 
   const auto session_a = context.learnSession(host_a);
   context.learnSession(host_b);
@@ -7585,14 +7591,14 @@ max_session_keys: 3
 
   // B is now the least recently used session globally, so D's session evicts it rather than A's.
   context.learnSession(host_d);
-  EXPECT_TRUE(
-      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", "10.0.0.1:9000"));
-  EXPECT_FALSE(
-      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", "10.0.0.2:9000"));
-  EXPECT_TRUE(
-      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", "10.0.0.3:9000"));
-  EXPECT_TRUE(
-      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", "10.0.0.4:9000"));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                       sessionCacheEndpoint(version_, 1)));
+  EXPECT_FALSE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                        sessionCacheEndpoint(version_, 2)));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                       sessionCacheEndpoint(version_, 3)));
+  EXPECT_TRUE(ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com",
+                                                       sessionCacheEndpoint(version_, 4)));
   EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
 }
 
@@ -7608,7 +7614,7 @@ max_session_keys: {}
                                                     kMaxSessionKeys));
   ClientContextImpl& cache = context.clientContext();
 
-  auto endpoint = [](size_t index) { return absl::StrCat("10.0.0.", index + 1, ":9000"); };
+  auto endpoint = [this](size_t index) { return sessionCacheEndpoint(version_, index + 1); };
   std::vector<Upstream::HostDescriptionConstSharedPtr> hosts;
   for (size_t i = 0; i < kEndpoints; ++i) {
     hosts.push_back(ClientSessionCacheTestContext::hostAt(endpoint(i)));
@@ -7632,13 +7638,15 @@ max_session_keys: {}
 
   // The reused sessions are now the most recent, so a new endpoint's sessions evict the oldest
   // untouched session of every existing endpoint.
-  const auto new_host = ClientSessionCacheTestContext::hostAt("10.0.1.1:9000");
+  const auto new_host =
+      ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, kEndpoints + 1));
   for (size_t i = 0; i < kEndpoints; ++i) {
     context.learnSession(new_host);
   }
   EXPECT_EQ(kMaxSessionKeys, ClientContextImplPeer::cachedSniSessionCount(cache));
-  EXPECT_EQ(kEndpoints, ClientContextImplPeer::cachedEndpointSessionCount(
-                            cache, "service.example.com", "10.0.1.1:9000"));
+  EXPECT_EQ(kEndpoints,
+            ClientContextImplPeer::cachedEndpointSessionCount(
+                cache, "service.example.com", sessionCacheEndpoint(version_, kEndpoints + 1)));
   for (size_t i = 0; i < kEndpoints; ++i) {
     EXPECT_EQ(kSessionsPerEndpoint - 1, ClientContextImplPeer::cachedEndpointSessionCount(
                                             cache, "service.example.com", endpoint(i)))
@@ -7660,12 +7668,8 @@ common_tls_context:
 max_session_keys: 2
 )EOF");
 
-  auto host_a = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host_a->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.1", 9000);
-  ON_CALL(*host_a, address()).WillByDefault(Return(host_a->address_));
-  auto host_b = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  host_b->address_ = std::make_shared<Network::Address::Ipv4Instance>("10.0.0.2", 9000);
-  ON_CALL(*host_b, address()).WillByDefault(Return(host_b->address_));
+  const auto host_a = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const auto host_b = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 2));
 
   auto ssl_a_or_error = context.clientContext().newSsl(nullptr, host_a);
   ASSERT_TRUE(ssl_a_or_error.ok()) << ssl_a_or_error.status();
@@ -7674,7 +7678,7 @@ max_session_keys: 2
             ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_a.get(),
                                                  ClientContextImplPeer::newSession(ssl_a.get())));
   SSL_SESSION* session_a = ClientContextImplPeer::cachedEndpointSession(
-      context.clientContext(), "service.example.com", "10.0.0.1:9000");
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 1));
 
   auto ssl_b_or_error = context.clientContext().newSsl(nullptr, host_b);
   ASSERT_TRUE(ssl_b_or_error.ok()) << ssl_b_or_error.status();
@@ -7683,7 +7687,7 @@ max_session_keys: 2
             ClientContextImplPeer::newSessionKey(context.clientContext(), ssl_b.get(),
                                                  ClientContextImplPeer::newSession(ssl_b.get())));
   SSL_SESSION* session_b = ClientContextImplPeer::cachedEndpointSession(
-      context.clientContext(), "service.example.com", "10.0.0.2:9000");
+      context.clientContext(), "service.example.com", sessionCacheEndpoint(version_, 2));
   ASSERT_NE(session_a, session_b);
 
   auto ssl_a_again_or_error = context.clientContext().newSsl(nullptr, host_a);
