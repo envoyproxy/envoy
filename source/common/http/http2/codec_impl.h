@@ -745,6 +745,9 @@ protected:
   const bool stream_error_on_invalid_http_messaging_;
   const bool record_http2_histograms_;
   const uint64_t max_cookie_size_bytes_{0};
+  // Latched value of the `http2_reject_frames_after_end_stream` runtime feature, consulted for
+  // every received HEADERS and DATA frame instead of performing a runtime lookup on the data path.
+  const bool reject_frames_after_end_stream_ = false;
 
   // Status for any errors encountered by the nghttp2 callbacks.
   // nghttp2 library uses single return code to indicate callback failure and
