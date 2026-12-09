@@ -624,10 +624,28 @@ public:
   static void redact(Protobuf::Message& message);
 
   /**
+   * Returns true if `str` contains only structurally valid UTF-8.
+   */
+  static bool isValidUtf8(absl::string_view str);
+
+  /**
    * Sanitizes a string to contain only valid UTF-8. Invalid UTF-8 characters will be replaced. If
    * the input string is valid UTF-8, it will be returned unmodified.
    */
   static std::string sanitizeUtf8String(absl::string_view str);
+
+  /**
+   * Sanitizes a string in-place to contain only valid UTF-8. Invalid UTF-8 bytes are replaced
+   * with '!'. If the input string is already valid UTF-8, it is left unmodified.
+   */
+  static void sanitizeUtf8StringInPlace(std::string& str);
+
+  /**
+   * Sanitizes a string in-place to contain only valid UTF-8 and truncates it to at most
+   * `max_bytes` bytes without splitting a multi-byte UTF-8 codepoint. Invalid UTF-8 bytes within
+   * the kept prefix are replaced with '!'.
+   */
+  static void sanitizeAndTruncateUtf8String(std::string& str, size_t max_bytes);
 
   /**
    * Return text proto representation of the `message`.

@@ -11,6 +11,7 @@
 #include "source/common/common/fmt.h"
 #include "source/common/common/hex.h"
 #include "source/common/common/safe_memcpy.h"
+#include "source/common/crypto/utility.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/ssl/ssl.h"
@@ -311,6 +312,11 @@ std::string Utility::getSha1DigestFromCertificate(X509& cert) {
   X509_digest(&cert, EVP_sha1(), computed_hash.data(), &n);
   RELEASE_ASSERT(n == computed_hash.size(), "");
   return Hex::encode(computed_hash);
+}
+
+std::string Utility::generateCertificateHash(absl::string_view data) {
+  return Hex::encode(Envoy::Common::Crypto::UtilitySingleton::get().getSha256Digest(data))
+      .substr(0, 8);
 }
 
 std::vector<std::string> Utility::getSubjectAltNames(X509& cert, int type) {
