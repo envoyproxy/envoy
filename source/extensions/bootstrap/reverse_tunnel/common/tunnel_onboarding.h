@@ -14,14 +14,14 @@ namespace ReverseConnection {
  * value-initialized result reads as a refusal. Every result but Onboarded leaves the tunnel parked,
  * except ConnectFailed after the connect took the tunnel, which then closes with its connection.
  * Neither the socket manager nor the cluster counts a result in a stat, so the caller that starts
- * onboarding counts each one.
+ * onboarding must count each one.
  */
 enum class TunnelOnboardingResult {
   // The cluster did not opt in to onboarding.
   NotEnabled,
-  // The socket is not parked on this worker, it is draining, its ping awaits a response or went
-  // unanswered, another onboarding call is running on this worker, or no onboarding slot is armed
-  // for the call.
+  // The socket is not parked on this worker, it is draining, a ping it was sent is unanswered or
+  // a miss is recorded, another onboarding call is running on this worker, or no onboarding slot
+  // is armed for the call.
   NotParked,
   // The cluster's or the node's host's connection circuit breaker is at its limit.
   Overflow,
@@ -32,7 +32,8 @@ enum class TunnelOnboardingResult {
   PoolUnavailable,
   // The overload manager's connection pool load shed point refused the connection.
   LoadShed,
-  // The pool's connection did not take the tunnel, or the pool could not create the connection.
+  // The pool's connection did not take the tunnel, the pool could not create the connection, or
+  // the connection took the tunnel and the pool then reported a refusal.
   ConnectFailed,
   // The tunnel is a connection in its node's default-priority HTTP/2 pool.
   Onboarded,

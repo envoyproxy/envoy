@@ -3217,6 +3217,34 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingTimedOutUnans
   EXPECT_EQ(socket_manager_->onboardSocket(955, onboarding), TunnelOnboardingResult::NotParked);
   EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
   EXPECT_TRUE(verifyFDToSocketItMap(955));
+
+  // Once the response arrives, the socket can be handed over.
+  readOnIdleSocket(955, "RPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(955, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// The late response to a ping that timed out arrives after the next ping went out, whose own
+// response is still to come.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPingStillUnanswered) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(957),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->sendPingForConnection(957);
+  socket_manager_->onPingTimeout(957);
+  socket_manager_->sendPingForConnection(957);
+  readOnIdleSocket(957, "RPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(957, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+
+  readOnIdleSocket(957, "RPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(957, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
 }
 
 TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallInsideAnother) {

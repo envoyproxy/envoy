@@ -275,6 +275,8 @@ private:
   BootstrapReverseConnection::UpstreamSocketManager* getUpstreamSocketManager() const;
 
   // The calling worker's socket manager, or nullptr if the bootstrap extension has none here.
+  // Unlike getUpstreamSocketManager(), it does not assert one exists, since a call to onboard can
+  // come from any thread.
   BootstrapReverseConnection::UpstreamSocketManager* localSocketManager() const;
 
   // Get the process-wide acceptor extension (for cross-worker stats). Returns nullptr if the

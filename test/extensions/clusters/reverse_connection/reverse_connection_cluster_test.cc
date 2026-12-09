@@ -3637,7 +3637,9 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
              "type.googleapis.com/"
              "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport");
        },
-       "must use a raw_buffer or tls transport socket", false},
+       "must use a raw_buffer or tls transport socket, not "
+       "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport",
+       false},
       {"TypedStructTransportSocket",
        [](Cluster& c) {
          auto* transport_socket = c.mutable_transport_socket();
@@ -3645,7 +3647,7 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
          transport_socket->mutable_typed_config()->set_type_url(
              "type.googleapis.com/xds.type.v3.TypedStruct");
        },
-       "must use a raw_buffer or tls transport socket", false},
+       "must use a raw_buffer or tls transport socket, not xds.type.v3.TypedStruct", false},
       {"TcpUpstreamConfig",
        [](Cluster& c) {
          auto* upstream_config = c.mutable_upstream_config();
@@ -3653,7 +3655,8 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
          upstream_config->mutable_typed_config()->set_type_url(
              "type.googleapis.com/envoy.extensions.upstreams.http.tcp.v3.TcpConnectionPoolProto");
        },
-       "must use the generic or http upstream_config"},
+       "must use the generic or http upstream_config, not "
+       "envoy.extensions.upstreams.http.tcp.v3.TcpConnectionPoolProto"},
       {"DeprecatedMaxConnectionDuration",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3728,10 +3731,10 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
 }
 
 // The onboarding checks were reviewed against every field of these messages, the cluster, its
-// typed HTTP protocol options and the nested messages that hold the connection limits and the
-// options that drain, retire or split a pool. A field added to any of them fails this test until
-// someone decides whether it splits, drains, retires or evicts the pool onboarding fills, refuses
-// it in validateOnboardingProto() or validateOnboardingInfo() if so, and adds it here.
+// typed HTTP protocol options, and the nested messages whose fields the checks read other than the
+// HTTP/2 options. A field added to any of them fails this test until someone decides whether it
+// splits, drains, retires or evicts the pool onboarding fills, refuses it in
+// validateOnboardingProto() or validateOnboardingInfo() if so, and adds it here.
 TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
   const auto field_names = [](const Protobuf::Descriptor& descriptor) {
     std::set<std::string> names;
@@ -3832,12 +3835,37 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       "max_connection_pools", "max_connections", "max_pending_requests", "max_requests",
       "max_retries",          "priority",        "retry_budget",         "track_remaining",
   };
+  const std::set<std::string> reviewed_preconnect_policy_fields = {
+      "per_upstream_preconnect_ratio",
+      "preconnect_enabled_metadata",
+      "predictive_preconnect_ratio",
+  };
+  const std::set<std::string> reviewed_common_lb_config_fields = {
+      "close_connections_on_host_set_change",
+      "consistent_hashing_lb_config",
+      "healthy_panic_threshold",
+      "ignore_new_hosts_until_first_hc",
+      "locality_weighted_lb_config",
+      "override_host_status",
+      "update_merge_window",
+      "zone_aware_lb_config",
+  };
+  const std::set<std::string> reviewed_circuit_breakers_fields = {
+      "per_host_thresholds",
+      "thresholds",
+  };
   EXPECT_THAT(field_names(*envoy::config::core::v3::HttpProtocolOptions::descriptor()),
               testing::ContainerEq(reviewed_common_http_protocol_options_fields));
   EXPECT_THAT(field_names(*envoy::config::core::v3::UpstreamHttpProtocolOptions::descriptor()),
               testing::ContainerEq(reviewed_upstream_http_protocol_options_fields));
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::Thresholds::descriptor()),
               testing::ContainerEq(reviewed_thresholds_fields));
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::PreconnectPolicy::descriptor()),
+              testing::ContainerEq(reviewed_preconnect_policy_fields));
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::CommonLbConfig::descriptor()),
+              testing::ContainerEq(reviewed_common_lb_config_fields));
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::descriptor()),
+              testing::ContainerEq(reviewed_circuit_breakers_fields));
 }
 
 TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {

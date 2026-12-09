@@ -103,9 +103,12 @@ public:
    * this manager's onboarding slot, and a connect through ReverseTunnelAcceptor::socket() takes a
    * socket only from there. The slot is disarmed before this returns.
    *
-   * A socket whose ping awaits its response, or whose last ping went unanswered, is refused, since
-   * its reads strip a response only when it arrives whole at the front of a read, and a split one
-   * would reach the HTTP/2 codec. So the caller hands a socket over once its ping is answered. A
+   * A socket with a ping whose response it has not read, or with a miss recorded, is refused, since
+   * a response that arrives after the hand-off split across reads would reach the HTTP/2 codec.
+   * So the caller hands a socket over once every ping it was sent is answered. The caller calls
+   * this in the same dispatcher callback that found the socket parked, since a closed socket's FD
+   * can name a new socket by the next one, and never from inside that socket's own read event,
+   * which the hand-off removes. A
    * call made while another runs on this worker is refused. A socket the connect took belongs to
    * its connection, so the caller uses neither the socket's IO handle nor a reference to it after
    * the call.
@@ -369,6 +372,9 @@ private:
     bool unexpected_data{false};
   };
   absl::flat_hash_map<int, PingMisses> fd_to_ping_misses_;
+  // Pings sent per file descriptor whose response has not been read. The late response to a ping
+  // that timed out clears its miss while the next ping's response is still to come.
+  absl::flat_hash_map<int, uint32_t> fd_to_unanswered_pings_;
   // Miss threshold before declaring a socket dead.
   static constexpr uint32_t kDefaultMissThreshold = 3;
   uint32_t miss_threshold_{kDefaultMissThreshold};

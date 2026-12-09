@@ -652,16 +652,19 @@ RevConClusterFactory::validateOnboardingProto(const envoy::config::cluster::v3::
         TypeUtil::typeUrlToDescriptorFullName(cluster.transport_socket().typed_config().type_url());
     if (type != "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer" &&
         type != "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext") {
-      return refuseOnboarding(cluster, "must use a raw_buffer or tls transport socket");
+      return refuseOnboarding(
+          cluster, absl::StrCat("must use a raw_buffer or tls transport socket, not ", type));
     }
   }
-  // Every other upstream factory hands a request a TCP, UDP or module pool, never the HTTP pool.
+  // Only these two factories are known to hand a request that is not CONNECT to the cluster's
+  // HTTP pool, so any other is refused. A factory is named by its own type URL.
   if (cluster.has_upstream_config()) {
     const absl::string_view type =
         TypeUtil::typeUrlToDescriptorFullName(cluster.upstream_config().typed_config().type_url());
     if (type != "envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto" &&
         type != "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto") {
-      return refuseOnboarding(cluster, "must use the generic or http upstream_config");
+      return refuseOnboarding(
+          cluster, absl::StrCat("must use the generic or http upstream_config, not ", type));
     }
   }
   if (cluster.connection_pool_per_downstream_connection()) {

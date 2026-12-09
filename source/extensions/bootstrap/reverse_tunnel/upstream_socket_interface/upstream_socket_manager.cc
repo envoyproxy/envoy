@@ -328,7 +328,8 @@ TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
   const auto response_timer_it = fd_to_timer_map_.find(fd);
   if (node_it == fd_to_node_map_.end() || !fd_to_socket_it_map_.contains(fd) ||
       draining_fds_.contains(fd) || response_timer_it == fd_to_timer_map_.end() ||
-      response_timer_it->second->enabled() || fd_to_ping_misses_.contains(fd)) {
+      response_timer_it->second->enabled() || fd_to_ping_misses_.contains(fd) ||
+      fd_to_unanswered_pings_.contains(fd)) {
     ENVOY_LOG(debug, "reverse_tunnel: fd {} is not a parked socket; not onboarding it.", fd);
     return TunnelOnboardingResult::NotParked;
   }
@@ -388,6 +389,7 @@ Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
   fd_to_timer_map_.erase(fd);
   fd_to_ping_send_timer_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
+  fd_to_unanswered_pings_.erase(fd);
   fd_to_socket_it_map_.erase(fd);
 
   auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -591,6 +593,7 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
   fd_to_node_map_.erase(fd);
   fd_to_cluster_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
+  fd_to_unanswered_pings_.erase(fd);
 
   // Decrement the active FD counter for the node.
   auto count_it = node_to_active_fd_count_.find(node_id);
@@ -781,6 +784,10 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
   fd_to_timer_map_[fd]->disableTimer();
   // Reset miss counter on success.
   fd_to_ping_misses_.erase(fd);
+  if (auto unanswered_it = fd_to_unanswered_pings_.find(fd);
+      unanswered_it != fd_to_unanswered_pings_.end() && --unanswered_it->second == 0) {
+    fd_to_unanswered_pings_.erase(unanswered_it);
+  }
 
   if (auto* ext = getUpstreamExtension()) {
     auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -836,6 +843,7 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
       }
     }
   }
+  ++fd_to_unanswered_pings_[fd];
 
   if (auto* ext = getUpstreamExtension()) {
     auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
