@@ -76,6 +76,12 @@ public:
       : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()),
         rds_path_(TestEnvironment::temporaryPath("rds_worker_update.json")) {
     concurrency_ = 4;
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_static_resources()
+          ->mutable_listeners(0)
+          ->mutable_connection_balance_config()
+          ->mutable_exact_balance();
+    });
     config_helper_.addConfigModifier(
         [this](
             envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -117,16 +123,13 @@ public:
     TestEnvironment::renameFile(path, rds_path_);
   }
 
-  // Sends a request on a new connection, which may land on any worker.
-  void expectRoute(absl::string_view version) {
-    auto client = makeHttpConnection(lookupPort("http"));
-    auto response = client->makeHeaderOnlyRequest(default_request_headers_);
+  void expectRoute(IntegrationCodecClient& client, absl::string_view version) {
+    auto response = client.makeHeaderOnlyRequest(default_request_headers_);
     ASSERT_TRUE(response->waitForEndStream());
     EXPECT_EQ("200", response->headers().getStatusValue());
     const auto values = response->headers().get(Http::LowerCaseString(VersionHeader));
     ASSERT_EQ(1, values.size());
     EXPECT_EQ(version, values[0]->value().getStringView());
-    client->close();
   }
 
   static constexpr absl::string_view RouteConfigName = "worker_routes";
@@ -142,7 +145,17 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, RdsWorkerUpdateIntegrationTest,
 TEST_P(RdsWorkerUpdateIntegrationTest, UpdatesAreRoutedOnceInstalledOnAllWorkers) {
   initialize();
   test_server_->waitForCounter(absl::StrCat(StatPrefix, "config_reload_worker_complete"), Eq(1));
-  expectRoute("initial");
+  std::vector<IntegrationCodecClientPtr> clients;
+  for (uint32_t i = 0; i < concurrency_; ++i) {
+    clients.push_back(makeHttpConnection(lookupPort("http")));
+    expectRoute(*clients.back(), "initial");
+  }
+  const std::string listener_address =
+      GetParam() == Network::Address::IpVersion::v4 ? "127.0.0.1_0" : "[__1]_0";
+  for (uint32_t i = 0; i < concurrency_; ++i) {
+    test_server_->waitForGauge(
+        absl::StrCat("listener.", listener_address, ".worker_", i, ".downstream_cx_active"), Eq(1));
+  }
 
   for (uint64_t i = 1; i <= 10; ++i) {
     const std::string version = absl::StrCat("v", i);
@@ -150,7 +163,12 @@ TEST_P(RdsWorkerUpdateIntegrationTest, UpdatesAreRoutedOnceInstalledOnAllWorkers
     test_server_->waitForCounter(absl::StrCat(StatPrefix, "config_reload_worker_complete"),
                                  Eq(i + 1));
     EXPECT_EQ(i + 1, test_server_->counter(absl::StrCat(StatPrefix, "config_reload"))->value());
-    expectRoute(version);
+    for (auto& client : clients) {
+      expectRoute(*client, version);
+    }
+  }
+  for (auto& client : clients) {
+    client->close();
   }
 }
 

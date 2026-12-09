@@ -20,6 +20,12 @@ RDS has a :ref:`statistics <subscription_statistics>` tree rooted at *http.<stat
 Any ``:`` character in the ``route_config_name`` name gets replaced with ``_`` in the
 stats tree.
 
+The worker completion statistic below also applies to Thrift, Dubbo, and generic proxy RDS,
+under their respective ``thrift.<stat_prefix>.trds.<route_config_name>.``,
+``dubbo.<stat_prefix>.drds.<route_config_name>.``, and
+``<stat_prefix>genericrds.<route_config_name>.`` roots. Generic proxy uses its configured
+``stat_prefix`` verbatim as the parent prefix.
+
 In addition to the subscription statistics, RDS has the following statistics in the same tree:
 
 .. csv-table::

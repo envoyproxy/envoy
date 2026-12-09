@@ -31,7 +31,7 @@ public:
           if (!has_resource_) {
             return std::nullopt;
           }
-          return WorkerConfigUpdateTracker::Resource{resource_, version_, 42};
+          return WorkerConfigUpdateTracker::Resource{resource_, version_};
         },
         [this]() { ++workers_updated_; });
   }
@@ -48,15 +48,15 @@ public:
     return tracker_->completionCallback();
   }
 
-  // Watches the resource, recording "<type>/<name>@<version>#<hash>=<value>" for each notified
+  // Watches the resource, recording "<type>/<name>@<version>=<value>" for each notified
   // update in updates_.
   ::Envoy::Common::CallbackHandlePtr subscribe() {
     return WorkerConfigUpdateNotifierImpl::get(singleton_manager_)
-        ->addCallback<Protobuf::StringValue>("foo", [this](const Protobuf::StringValue& value,
-                                                           const WorkerConfigUpdate& update) {
-          updates_.push_back(absl::StrCat(update.resource_type_, "/", update.resource_name_, "@",
-                                          update.version_, "#", update.hash_, "=", value.value()));
-        });
+        ->addCallback<Protobuf::StringValue>(
+            "foo", [this](const Protobuf::StringValue& value, const WorkerConfigUpdate& update) {
+              updates_.push_back(absl::StrCat(update.resource_type_, "/", update.resource_name_,
+                                              "@", update.version_, "=", value.value()));
+            });
   }
 
   Singleton::ManagerImpl singleton_manager_;
@@ -76,7 +76,7 @@ TEST_F(WorkerConfigUpdateTrackerTest, NotifiesOnceWorkersAreUpdated) {
 
   complete();
   EXPECT_EQ(1, workers_updated_);
-  EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@1#42=1"));
+  EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@1=1"));
 }
 
 // A version that is superseded before every worker has installed it is counted, but not notified.
@@ -91,7 +91,7 @@ TEST_F(WorkerConfigUpdateTrackerTest, SupersededVersionIsNotNotified) {
 
   complete_2();
   EXPECT_EQ(2, workers_updated_);
-  EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@2#42=2"));
+  EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@2=2"));
 }
 
 // A late subscriber is told about the version that every worker has installed, and only that one.
@@ -112,7 +112,7 @@ TEST_F(WorkerConfigUpdateTrackerTest, ReportsInstalledVersionToLateSubscribers) 
   complete_1();
   {
     auto handle = subscribe();
-    EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@1#42=1"));
+    EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@1=1"));
   }
 
   // A newer version that fails to be installed on the workers, i.e. whose completion never runs,
@@ -134,6 +134,21 @@ TEST_F(WorkerConfigUpdateTrackerTest, TrackerDestroyed) {
   EXPECT_EQ(1, workers_updated_);
   auto handle = subscribe();
   EXPECT_TRUE(updates_.empty());
+}
+
+// A callback must not destroy the tracker while it runs, since the tracker owns the resource that
+// the callback is being invoked with, whether it is being notified or caught up.
+TEST_F(WorkerConfigUpdateTrackerTest, DestroyingTrackerWhileInvokedIsFatal) {
+  auto notifier = WorkerConfigUpdateNotifierImpl::get(singleton_manager_);
+  auto destroy_tracker = [this](const WorkerConfigUpdate&) { tracker_.reset(); };
+  auto handle = notifier->addCallback(Type, "foo", destroy_tracker);
+  auto complete = publish("1");
+  EXPECT_DEATH(complete(), "source was destroyed while callbacks were being invoked");
+
+  handle.reset();
+  complete();
+  EXPECT_DEATH(notifier->addCallback(Type, "foo", destroy_tracker),
+               "source was destroyed while callbacks were being invoked");
 }
 
 // A version that is installed on every worker but no longer available is a bug.

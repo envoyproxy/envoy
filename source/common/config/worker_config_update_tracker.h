@@ -1,10 +1,8 @@
 #pragma once
 
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
-#include <string>
 
 #include "envoy/common/callback.h"
 #include "envoy/singleton/manager.h"
@@ -43,7 +41,6 @@ public:
   struct Resource {
     const Protobuf::Any& resource_;
     absl::string_view version_;
-    uint64_t hash_;
   };
 
   /**

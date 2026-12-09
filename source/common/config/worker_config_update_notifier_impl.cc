@@ -7,6 +7,22 @@ namespace Config {
 
 SINGLETON_MANAGER_REGISTRATION(worker_config_update_notifier);
 
+namespace {
+
+class RegistrationHandle : public Common::CallbackHandle {
+public:
+  explicit RegistrationHandle(std::function<void()> remove) : remove_(std::move(remove)) {}
+  ~RegistrationHandle() override {
+    ASSERT_IS_MAIN_OR_TEST_THREAD();
+    remove_();
+  }
+
+private:
+  const std::function<void()> remove_;
+};
+
+} // namespace
+
 WorkerConfigUpdateNotifierImplSharedPtr
 WorkerConfigUpdateNotifierImpl::get(Singleton::Manager& singleton_manager) {
   return singleton_manager.getTyped<WorkerConfigUpdateNotifierImpl>(
@@ -18,37 +34,109 @@ Common::CallbackHandlePtr
 WorkerConfigUpdateNotifierImpl::addCallback(absl::string_view resource_type,
                                             absl::string_view resource_name, Callback callback) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  // Catch up with what is already installed, before the callback can be invoked by notify().
-  for (const SourceEntry& entry : sources_) {
-    if (entry.resource_type_ == resource_type && entry.resource_name_ == resource_name) {
-      entry.source_.reportInstalled(callback);
-    }
+  const std::shared_ptr<Registry> registry = registry_;
+  Key key{std::string(resource_type), std::string(resource_name)};
+  CallbackList& callbacks = registry->callbacks_[key];
+  const auto entry = callbacks.insert(callbacks.end(), CallbackEntry{std::move(callback)});
+  auto handle = std::make_unique<RegistrationHandle>(
+      [registry, key, entry]() { registry->removeCallback(key, entry); });
+
+  if (registry->invoking()) {
+    // The callback still receives later updates. It isn't caught up, which could recurse, nor
+    // invoked by the notification that is in progress.
+    IS_ENVOY_BUG("a worker config update callback was added while callbacks were being invoked");
+    return handle;
   }
-  return callbacks_.add([resource_type = std::string(resource_type),
-                         resource_name = std::string(resource_name),
-                         callback = std::move(callback)](const WorkerConfigUpdate& update) {
-    if (update.resource_type_ == resource_type && update.resource_name_ == resource_name) {
-      callback(update);
+  // Catch up with what is already installed, before the callback can be invoked by notify().
+  if (const auto sources = registry->sources_.find(key); sources != registry->sources_.end()) {
+    registry->invoking_ = &*entry;
+    for (const Source* source : sources->second) {
+      source->reportInstalled([&entry = *entry](const WorkerConfigUpdate& update) {
+        if (entry.active_) {
+          entry.callback_(update);
+        }
+      });
     }
-  });
+    registry->endInvoking();
+  }
+  return handle;
 }
 
 Common::CallbackHandlePtr WorkerConfigUpdateNotifierImpl::addSource(absl::string_view resource_type,
                                                                     absl::string_view resource_name,
                                                                     const Source& source) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  sources_.push_back({std::string(resource_type), std::string(resource_name), source});
-  return std::make_unique<SourceHandle>(sources_, std::prev(sources_.end()));
-}
-
-WorkerConfigUpdateNotifierImpl::SourceHandle::~SourceHandle() {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-  sources_.erase(entry_);
+  const std::shared_ptr<Registry> registry = registry_;
+  Key key{std::string(resource_type), std::string(resource_name)};
+  SourceList& sources = registry->sources_[key];
+  const auto entry = sources.insert(sources.end(), &source);
+  return std::make_unique<RegistrationHandle>([registry, key = std::move(key), entry]() {
+    // The callback that is being invoked may be holding a reference to the source's resource, so
+    // there is no safe way to continue.
+    RELEASE_ASSERT(
+        !registry->invoking(),
+        "a worker config update source was destroyed while callbacks were being invoked");
+    auto bucket = registry->sources_.find(key);
+    bucket->second.erase(entry);
+    if (bucket->second.empty()) {
+      registry->sources_.erase(bucket);
+    }
+  });
 }
 
 void WorkerConfigUpdateNotifierImpl::notify(const WorkerConfigUpdate& update) {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  callbacks_.runCallbacks(update);
+  const std::shared_ptr<Registry> registry = registry_;
+  if (registry->invoking()) {
+    // The callbacks that watch the resource receive its next update instead.
+    IS_ENVOY_BUG("a worker config update was notified while callbacks were being invoked");
+    return;
+  }
+  const auto bucket = registry->callbacks_.find(
+      Key{std::string(update.resource_type_), std::string(update.resource_name_)});
+  if (bucket == registry->callbacks_.end()) {
+    return;
+  }
+  // Only the callbacks that were added before this was called are invoked. Entries aren't erased
+  // until endInvoking(), so the iteration stays valid.
+  const size_t count = bucket->second.size();
+  auto next = bucket->second.begin();
+  for (size_t i = 0; i < count; ++i) {
+    CallbackEntry& entry = *(next++);
+    if (entry.active_) {
+      registry->invoking_ = &entry;
+      entry.callback_(update);
+    }
+  }
+  registry->endInvoking();
+}
+
+void WorkerConfigUpdateNotifierImpl::Registry::removeCallback(const Key& key,
+                                                              CallbackList::iterator entry) {
+  entry->active_ = false;
+  if (invoking()) {
+    // The loop that is invoking callbacks holds iterators into the list, and may be invoking this
+    // entry, so it is only erased once the loop is done. A callback may destroy its own handle,
+    // but destroying another one's is a bug, although it is handled the same way.
+    ENVOY_BUG(invoking_ == &*entry, "a worker config update callback's handle was destroyed "
+                                    "while another callback was being invoked");
+    removed_while_invoking_.emplace_back(key, entry);
+    return;
+  }
+  auto bucket = callbacks_.find(key);
+  bucket->second.erase(entry);
+  if (bucket->second.empty()) {
+    callbacks_.erase(bucket);
+  }
+}
+
+void WorkerConfigUpdateNotifierImpl::Registry::endInvoking() {
+  invoking_ = nullptr;
+  std::vector<std::pair<Key, CallbackList::iterator>> removed;
+  removed.swap(removed_while_invoking_);
+  for (auto& [key, entry] : removed) {
+    removeCallback(key, entry);
+  }
 }
 
 } // namespace Config

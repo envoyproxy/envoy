@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -61,6 +62,9 @@ public:
    * failure is only logged as a warning.
    */
   virtual absl::Status onConfigUpdate() PURE;
+
+  /** Posts completion after worker updates queued by the subscription's hooks have run. */
+  virtual void onConfigUpdateComplete(const std::function<void()>&) {}
 };
 
 using RouteConfigProviderPtr = std::unique_ptr<RouteConfigProvider>;

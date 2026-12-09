@@ -234,6 +234,7 @@ envoy_cc_library(
     deps = [
         "//envoy/common:callback",
         "//envoy/common:pure_lib",
+        "//source/common/common:assert_lib",
         "//source/common/protobuf",
         "@abseil-cpp//absl/strings",
     ],

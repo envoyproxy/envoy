@@ -30,11 +30,14 @@ RdsRouteConfigProviderImpl::configInfo() const {
 }
 
 absl::Status RdsRouteConfigProviderImpl::onConfigUpdate() {
-  // Tell the subscription's tracker once every worker has installed this route configuration.
   tls_.runOnAllThreads([new_config = config_update_info_->parsedConfiguration()](
-                           OptRef<ThreadLocalConfig> tls) { tls->config_ = new_config; },
-                       subscription_->workerConfigUpdateTracker().completionCallback());
+                           OptRef<ThreadLocalConfig> tls) { tls->config_ = new_config; });
   return absl::OkStatus();
+}
+
+void RdsRouteConfigProviderImpl::onConfigUpdateComplete(const std::function<void()>& complete) {
+  // FIFO ordering also waits for scoped-route slots updated by the subscription's hooks.
+  tls_.runOnAllThreads([](OptRef<ThreadLocalConfig>) {}, complete);
 }
 
 } // namespace Rds

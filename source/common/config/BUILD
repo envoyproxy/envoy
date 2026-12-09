@@ -396,12 +396,10 @@ envoy_cc_library(
     srcs = ["worker_config_update_notifier_impl.cc"],
     hdrs = ["worker_config_update_notifier_impl.h"],
     deps = [
-        ":resource_name_lib",
         "//envoy/config:worker_config_update_notifier_interface",
         "//envoy/singleton:instance_interface",
         "//envoy/singleton:manager_interface",
         "//source/common/common:assert_lib",
-        "//source/common/common:callback_impl_lib",
     ],
 )
 

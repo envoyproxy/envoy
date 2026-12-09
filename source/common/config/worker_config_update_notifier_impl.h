@@ -1,16 +1,15 @@
 #pragma once
 
 #include <list>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "envoy/config/worker_config_update_notifier.h"
 #include "envoy/singleton/instance.h"
 #include "envoy/singleton/manager.h"
-
-#include "source/common/common/assert.h"
-#include "source/common/common/callback_impl.h"
-#include "source/common/config/resource_name.h"
 
 namespace Envoy {
 namespace Config {
@@ -38,7 +37,8 @@ public:
 
     /**
      * Invokes the callback with the resource if its latest version has been installed on every
-     * worker, and does nothing otherwise.
+     * worker, and does nothing otherwise. The callback runs synchronously, and must not destroy
+     * this source, see WorkerConfigUpdateNotifier.
      */
     virtual void reportInstalled(const Callback& callback) const PURE;
   };
@@ -53,63 +53,48 @@ public:
                                         absl::string_view resource_name,
                                         Callback callback) override;
 
-  template <class Proto>
-  using TypedCallback =
-      std::function<void(const Proto& resource, const WorkerConfigUpdate& update)>;
-
-  /**
-   * Like addCallback() above, for the resource type of the given proto, e.g.
-   * envoy::config::route::v3::RouteConfiguration, with the installed resource unpacked into it.
-   */
-  template <class Proto>
-  Common::CallbackHandlePtr addCallback(absl::string_view resource_name,
-                                        TypedCallback<Proto> callback) {
-    return addCallback(getResourceName<Proto>(), resource_name,
-                       [callback = std::move(callback)](const WorkerConfigUpdate& update) {
-                         Proto resource;
-                         if (!update.resource_.UnpackTo(&resource)) {
-                           // Callbacks are only invoked for the resource type that they watch.
-                           IS_ENVOY_BUG("worker config update doesn't match its resource type");
-                           return;
-                         }
-                         callback(resource, update);
-                       });
-  }
+  using WorkerConfigUpdateNotifier::addCallback;
 
   /**
    * Registers a resource that is installed on the workers. The source must outlive the returned
-   * handle, which unregisters it when destroyed, and the handle must not outlive the notifier.
-   * Main thread only.
+   * handle, which unregisters it when destroyed. The handle must not be destroyed while callbacks
+   * are being invoked, since they may be invoked with the source's resource. Main thread only.
    */
   Common::CallbackHandlePtr addSource(absl::string_view resource_type,
                                       absl::string_view resource_name, const Source& source);
 
   /**
-   * Invokes the callbacks that watch the updated resource. Main thread only.
+   * Invokes the callbacks that watch the updated resource. A notification that is made while
+   * callbacks are being invoked is a bug, and is dropped. Main thread only.
    */
   void notify(const WorkerConfigUpdate& update);
 
 private:
-  struct SourceEntry {
-    const std::string resource_type_;
-    const std::string resource_name_;
-    const Source& source_;
+  using Key = std::pair<std::string, std::string>;
+  struct CallbackEntry {
+    Callback callback_;
+    // Cleared when the handle is destroyed. An entry whose handle is destroyed while callbacks are
+    // being invoked is only erased once they are done.
+    bool active_{true};
   };
-  using SourceList = std::list<SourceEntry>;
+  using CallbackList = std::list<CallbackEntry>;
+  using SourceList = std::list<const Source*>;
 
-  class SourceHandle : public Common::CallbackHandle {
-  public:
-    SourceHandle(SourceList& sources, SourceList::iterator entry)
-        : sources_(sources), entry_(entry) {}
-    ~SourceHandle() override;
+  // Shared with the handles, so that they can outlive the notifier.
+  struct Registry {
+    void removeCallback(const Key& key, CallbackList::iterator entry);
+    bool invoking() const { return invoking_ != nullptr; }
+    // Erases the entries whose handles were destroyed while callbacks were being invoked.
+    void endInvoking();
 
-  private:
-    SourceList& sources_;
-    const SourceList::iterator entry_;
+    // Node-based, so that buckets are stable while their callbacks are invoked.
+    std::map<Key, CallbackList> callbacks_;
+    std::map<Key, SourceList> sources_;
+    // The callback that is being invoked, if any.
+    const CallbackEntry* invoking_{nullptr};
+    std::vector<std::pair<Key, CallbackList::iterator>> removed_while_invoking_;
   };
-
-  Common::CallbackManager<void, const WorkerConfigUpdate&> callbacks_;
-  SourceList sources_;
+  const std::shared_ptr<Registry> registry_{std::make_shared<Registry>()};
 };
 
 } // namespace Config

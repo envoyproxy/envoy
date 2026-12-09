@@ -1,5 +1,7 @@
 #include "source/common/config/worker_config_update_tracker.h"
 
+#include <cstdint>
+
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 
@@ -42,8 +44,7 @@ public:
                                resource_name_));
       return;
     }
-    callback(
-        {resource_type_, resource_name_, resource->version_, resource->resource_, resource->hash_});
+    callback({resource_type_, resource_name_, resource->version_, resource->resource_});
   }
 
   const WorkerConfigUpdateNotifierImplSharedPtr notifier_;

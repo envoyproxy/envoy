@@ -1,11 +1,11 @@
 #pragma once
 
-#include <cstdint>
 #include <functional>
 
 #include "envoy/common/callback.h"
 #include "envoy/common/pure.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/protobuf/protobuf.h"
 
 #include "absl/strings/string_view.h"
@@ -26,9 +26,6 @@ struct WorkerConfigUpdate {
   absl::string_view version_;
   // The installed resource.
   const Protobuf::Any& resource_;
-  // A hash of the installed resource, as computed by the subsystem that installed it. It is only
-  // meaningful for comparing versions of the same resource.
-  uint64_t hash_;
 };
 
 /**
@@ -42,6 +39,14 @@ struct WorkerConfigUpdate {
  *
  * Callbacks are invoked on the main thread. Callbacks must be added, and their handles destroyed,
  * on the main thread as well.
+ *
+ * While a callback runs, it may destroy its own handle, after which it isn't invoked again. It must
+ * not:
+ * - add callbacks, or destroy the handles of other callbacks;
+ * - destroy the resources that are being notified, e.g. by synchronously removing the listener that
+ *   owns an RDS route configuration;
+ * - cause another notification, e.g. by synchronously installing an update.
+ * Post to the main thread's dispatcher to do any of these.
  */
 class WorkerConfigUpdateNotifier {
 public:
@@ -53,7 +58,9 @@ public:
    * Adds a callback that is invoked whenever a new version of the given resource has been
    * installed on every worker. If the latest version of the resource has already been installed on
    * every worker, the callback is also invoked with it before this returns, so that subscribers
-   * that are added late don't have to wait for the next version.
+   * that are added late don't have to wait for the next version. Distinct config sources with the
+   * same type and name fan out to the same subscribers, so a late subscriber can be caught up
+   * once per installed source. See the class comment for what a callback may do while it runs.
    * @param resource_type supplies the type of the resource to watch, without a type URL prefix.
    * @param resource_name supplies the name of the resource to watch.
    * @param callback supplies the callback.
@@ -62,6 +69,26 @@ public:
   virtual Common::CallbackHandlePtr addCallback(absl::string_view resource_type,
                                                 absl::string_view resource_name,
                                                 Callback callback) PURE;
+
+  template <class Proto>
+  using TypedCallback =
+      std::function<void(const Proto& resource, const WorkerConfigUpdate& update)>;
+
+  /** Like addCallback(), with the installed resource unpacked into the given proto type. */
+  template <class Proto>
+  Common::CallbackHandlePtr addCallback(absl::string_view resource_name,
+                                        TypedCallback<Proto> callback) {
+    return addCallback(createReflectableMessage(Proto())->GetDescriptor()->full_name(),
+                       resource_name,
+                       [callback = std::move(callback)](const WorkerConfigUpdate& update) {
+                         Proto resource;
+                         if (!update.resource_.UnpackTo(&resource)) {
+                           IS_ENVOY_BUG("worker config update doesn't match its resource type");
+                           return;
+                         }
+                         callback(resource, update);
+                       });
+  }
 };
 
 } // namespace Config

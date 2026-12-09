@@ -63,12 +63,6 @@ public:
 
   const Init::Target& initTarget() { return parent_init_target_; }
 
-  // Tracks when the route configuration that routeConfigUpdate() holds has been installed on every
-  // worker. The provider passes its completionCallback() when installing it on the workers.
-  Envoy::Config::WorkerConfigUpdateTracker& workerConfigUpdateTracker() {
-    return *worker_config_update_tracker_;
-  }
-
   /**
    * Registers a callback for a delta xDS update that removes this
    * subscription's RouteConfiguration. Nothing is published on removal: the
