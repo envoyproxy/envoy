@@ -4,11 +4,13 @@
 #include "envoy/extensions/load_balancing_policies/dynamic_modules/v3/dynamic_modules.pb.h"
 
 #include "source/common/upstream/upstream_impl.h"
+#include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/config.h"
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
 
 #include "test/extensions/dynamic_modules/util.h"
-#include "test/mocks/server/server_factory_context.h"
+#include "test/mocks/init/mocks.h"
+#include "test/mocks/server/factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/host.h"
 #include "test/mocks/upstream/host_set.h"
@@ -30,15 +32,68 @@ namespace {
 using ::Envoy::StatusHelpers::HasStatusMessage;
 using ::Envoy::StatusHelpers::IsOk;
 using ::Envoy::StatusHelpers::IsOkAndHolds;
+using ::testing::_;
 using ::testing::NiceMock;
 using ::testing::Not;
+using ::testing::NotNull;
 using ::testing::Return;
 using ::testing::ReturnRef;
+
+using ::Envoy::Extensions::DynamicModules::failureCounter;
+using ::Envoy::Extensions::DynamicModules::newDynamicModule;
+using ::Envoy::Extensions::DynamicModules::testSharedObjectPath;
 
 class DynamicModulesLoadBalancerConfigTest : public testing::Test {
 protected:
   DynamicModulesLoadBalancerConfigTest() {
     Envoy::Extensions::DynamicModules::DynamicModulesTestEnvironment::setModulesSearchPath();
+  }
+
+  template <typename FunctionType>
+  FunctionType moduleFunction(const std::string& module_name, const std::string& symbol) {
+    // RTLD_NODELETE so the returned function pointer stays mapped after this handle is closed.
+    auto module = newDynamicModule(testSharedObjectPath(module_name, "c"), true);
+    return module.value()->getFunctionPointer<FunctionType>(symbol).value();
+  }
+
+  void resetModuleCounter(const std::string& module_name, const std::string& reset_symbol) {
+    moduleFunction<void (*)()>(module_name, reset_symbol)();
+  }
+
+  int moduleCounter(const std::string& module_name, const std::string& called_symbol) {
+    return moduleFunction<int (*)()>(module_name, called_symbol)();
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr> loadLbConfig(const std::string& module_name) {
+    envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    Factory factory;
+    return factory.loadConfig(factory_context_, config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadLbConfigWithUpstreamContext(Server::Configuration::UpstreamFactoryContext& context,
+                                  const std::string& module_name) {
+    envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    Factory factory;
+    return factory.createLoadBalancerConfig(context, config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  loadLbConfigWithClusterInit(Init::Manager& cluster_init_manager, const std::string& module_name) {
+    NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+    ON_CALL(upstream_context, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
+    ON_CALL(upstream_context, initManager()).WillByDefault(ReturnRef(cluster_init_manager));
+    return loadLbConfigWithUpstreamContext(upstream_context, module_name);
+  }
+
+  DynamicModuleLbConfig* abiConfig(Upstream::LoadBalancerConfig& config) {
+    return static_cast<TypedDynamicModuleLbConfig&>(config).config().get();
   }
 
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
@@ -53,9 +108,6 @@ protected:
 // Config Tests
 // =============================================================================
 
-// Pull the shared dynamic-modules test helper into scope.
-using ::Envoy::Extensions::DynamicModules::failureCounter;
-
 TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigSuccess) {
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
       config;
@@ -69,6 +121,197 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigSuccess) {
   // The happy path emits no load-failure counters.
   EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "module_load_error", "test_lb"));
   EXPECT_EQ(0U, failureCounter(factory_context_.serverScope(), "config_init_error", "test_lb"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedWithoutScheduleDoesNothing) {
+  resetModuleCounter("lb_server_initialized_no_schedule",
+                     "lb_server_initialized_no_schedule_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_no_schedule");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_no_schedule",
+                             "lb_server_initialized_no_schedule_called"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedRunsHookBeforeReady) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Uninitialized));
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady().WillOnce([&]() {
+    EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  });
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // The startup target already ran and set the state, so a later signal returns false.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedPendingUntilSignaled) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  auto set_signal = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                  "lb_server_initialized_test_set_signal_on_init");
+  set_signal(0);
+
+  // Server is already initialized (simulating runtime CDS).
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // Target remains pending until explicitly signaled.
+  Init::ExpectableWatcherImpl watcher;
+  EXPECT_CALL(watcher, ready()).Times(0);
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  watcher.expectReady();
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  // Subsequent call returns false because it was already signaled.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  set_signal(0);
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedEarlySignalUnblocks) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+
+  // Early signal before target runs: records signal and returns true.
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  // Calling again returns false (already signaled).
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // When the target later runs, on_server_initialized is NOT skipped and ready is called.
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady();
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedInlineModeUnblocks) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  auto set_init_mode = moduleFunction<void (*)(int)>("lb_server_initialized_test",
+                                                     "lb_server_initialized_test_set_init_mode");
+  set_init_mode(envoy_dynamic_module_type_lb_config_init_mode_Inline);
+
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+
+  NiceMock<Init::MockManager> cluster_init_manager;
+  ON_CALL(cluster_init_manager, state()).WillByDefault(Return(Init::Manager::State::Uninitialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+  Init::TargetHandlePtr init_target_handle;
+  EXPECT_CALL(cluster_init_manager, add(_)).WillOnce([&](const Init::Target& target) {
+    EXPECT_EQ(target.name(), "target dynamic_modules_lb_config");
+    init_target_handle = target.createHandle("test");
+  });
+
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(0, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // Target unblocks immediately on initialize because mode is Inline.
+  Init::ExpectableWatcherImpl watcher;
+  watcher.expectReady();
+  ASSERT_TRUE(init_target_handle->initialize(watcher));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+
+  // Calling signal_init_complete returns false because mode is Inline.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+
+  set_init_mode(envoy_dynamic_module_type_lb_config_init_mode_AsyncPending);
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedRunsHookInlineWhenInitializing) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initializing));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, ServerInitializedRunsHookInlineWhenInitialized) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
+}
+
+TEST_F(DynamicModulesLoadBalancerConfigTest, NestedCompositeDoesNotHoldWarming) {
+  resetModuleCounter("lb_server_initialized_test", "lb_server_initialized_test_reset");
+  // Simulate post-startup cluster creation where composite policies call loadConfig(server_context,
+  // ...).
+  ON_CALL(factory_context_.init_manager_, state())
+      .WillByDefault(Return(Init::Manager::State::Initialized));
+  EXPECT_CALL(factory_context_.init_manager_, add(_)).Times(0);
+
+  auto lb_config_or_error = loadLbConfig("lb_server_initialized_test");
+  EXPECT_THAT(lb_config_or_error, IsOkAndHolds(NotNull()));
+  EXPECT_EQ(1, moduleCounter("lb_server_initialized_test", "lb_server_initialized_test_called"));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_signal_init_complete(
+      abiConfig(*lb_config_or_error.value())));
 }
 
 // Load the module via the ``module.local.filename`` data source instead of by name.
@@ -333,6 +576,41 @@ TEST_F(DynamicModulesLoadBalancerTest, RoundRobinHostSelection) {
 
   auto response3 = lb->chooseHost(nullptr);
   EXPECT_EQ(response3.host, host1_);
+}
+
+TEST_F(DynamicModulesLoadBalancerTest, ChooseHostReentrancyReturnsNullptr) {
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  ASSERT_OK(lb_config_or_error);
+
+  auto thread_aware_lb =
+      factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
+                     cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_NE(thread_aware_lb, nullptr);
+  ASSERT_OK(thread_aware_lb->initialize());
+
+  Upstream::LoadBalancerParams params{priority_set_, nullptr};
+  auto lb = thread_aware_lb->factory()->create(params);
+  ASSERT_NE(lb, nullptr);
+  auto* lb_ptr = static_cast<DynamicModuleLoadBalancer*>(lb.get());
+
+  auto response = lb_ptr->chooseHost(nullptr);
+  EXPECT_NE(response.host, nullptr);
+
+  // When a re-entrant callback is in progress, chooseHost returns nullptr without re-entering.
+  {
+    auto guard = lb_ptr->setInCallbackForTest();
+    auto reentrant_response = lb_ptr->chooseHost(nullptr);
+    EXPECT_EQ(reentrant_response.host, nullptr);
+  }
+
+  auto normal_response = lb_ptr->chooseHost(nullptr);
+  EXPECT_NE(normal_response.host, nullptr);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, ChooseHostWithContext) {
@@ -630,6 +908,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithNullPointers) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
@@ -676,6 +957,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 999, 0, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 999, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
@@ -715,6 +999,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
 
   // Test host stat with invalid host index.
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
+                lb_ptr, 0, 999, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
                 lb_ptr, 0, 999, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
 }
@@ -789,6 +1076,12 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksSuccessfulCases) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
+            0);
 
   // Test locality callback.
   envoy_dynamic_module_type_envoy_buffer region_result = {nullptr, 0};
@@ -850,11 +1143,27 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqActive),
             10);
 
+  // Verify active requests via get_healthy_host_stat.
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            5);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
+
   // Verify active connections via get_host_stat.
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
             3);
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
+                lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_CxActive),
+            7);
+
+  // Verify active connections via get_healthy_host_stat.
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
+            3);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_CxActive),
             7);
 
@@ -897,6 +1206,38 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+
+  // Verify healthy host stats (counters).
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxConnectFail),
+            2);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxTotal),
+            100);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqError),
+            3);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqSuccess),
+            42);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTimeout),
+            1);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            46);
+
+  // host3_ is in hosts_ (index 2) but excluded from healthy_hosts_ (size 2).
+  host3_->stats().rq_active_.set(9);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 2, envoy_dynamic_module_type_host_stat_RqActive),
+            0);
+
+  // Healthy index 0 names a different host than index 0 within all hosts.
+  priority_set_.getMockHostSet(0)->healthy_hosts_ = {host2_};
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressSuccess) {

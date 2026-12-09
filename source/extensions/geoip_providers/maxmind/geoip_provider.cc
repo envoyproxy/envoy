@@ -435,14 +435,12 @@ void GeoipProvider::lookupInAsnDb(
     // Used for testing.
     synchronizer_.syncPoint(absl::StrCat(ASN_DB_TYPE, "_lookup_pre_complete"));
     if (!asn_db_ptr) {
-      if (isIspDbSet()) {
-        // ASN information can be looked up from ISP database as well, so we don't need to
-        // throw an error if is not set.
-        return;
-      }
-      if (config_->allowMissingDatabase()) {
+      if (isAsnDbSet() && config_->allowMissingDatabase()) {
         config_->incLookupError(ASN_DB_TYPE);
         config_->incTotal(ASN_DB_TYPE);
+        return;
+      }
+      if (isIspDbSet()) {
         return;
       }
       IS_ENVOY_BUG("Maxmind asn database must be initialised for performing lookups");
@@ -565,14 +563,12 @@ void GeoipProvider::lookupInCountryDb(
     // Used for testing.
     synchronizer_.syncPoint(absl::StrCat(COUNTRY_DB_TYPE, "_lookup_pre_complete"));
     if (!country_db_ptr) {
-      if (isCityDbSet()) {
-        // Country information can be looked up from City database as well, so we don't need to
-        // throw an error if it is not set.
-        return;
-      }
       if (config_->allowMissingDatabase()) {
         config_->incLookupError(COUNTRY_DB_TYPE);
         config_->incTotal(COUNTRY_DB_TYPE);
+        return;
+      }
+      if (isCityDbSet()) {
         return;
       }
       IS_ENVOY_BUG("Maxmind country database must be initialised for performing lookups");

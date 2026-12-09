@@ -1237,6 +1237,29 @@ TEST_F(GeoipProviderTest, AllowsMissingDatabaseAndLoadsItWhenItAppears) {
   expectStats("city_db", 2, 1, 1);
 }
 
+TEST_F(GeoipProviderTest, CountsMissingPrimaryDatabasesWhenFallbackFilesAreConfigured) {
+  const auto config_yaml = absl::StrFormat(R"EOF(
+    common_provider_config:
+      geo_field_keys:
+        country: "x-geo-country"
+        asn: "x-geo-asn"
+    country_db_path: "%s"
+    asn_db_path: "%s"
+    city_db_path: "%s"
+    isp_db_path: "%s"
+    allow_missing_database: true
+  )EOF",
+                                           TestEnvironment::temporaryPath("absent-country.mmdb"),
+                                           TestEnvironment::temporaryPath("absent-asn.mmdb"),
+                                           default_city_db_path, default_isp_db_path);
+  initializeProvider(config_yaml, cb_added_nullopt);
+  Geolocation::LookupRequest request{Network::Utility::parseInternetAddressNoThrow("81.2.69.144")};
+  provider_->lookup(std::move(request),
+                    [](Geolocation::LookupResult&& result) { EXPECT_TRUE(result.empty()); });
+  expectStats("asn_db", 1, 0, 1);
+  expectStats("country_db", 1, 0, 1);
+}
+
 TEST_F(GeoipProviderTest, LoadsDatabaseCreatedDuringWatcherRegistration) {
   const std::string missing_db_path = TestEnvironment::temporaryPath("watch-race-city.mmdb");
   const std::string config_yaml = absl::StrFormat(R"EOF(

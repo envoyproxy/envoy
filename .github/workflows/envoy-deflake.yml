@@ -10,6 +10,13 @@ on:
         description: 'Bazel target to test'
         type: string
         required: true
+      workspace:
+        description: 'Workspace of the target (mobile: eg //test/common/integration:client_integration_test)'
+        type: choice
+        options:
+        - envoy
+        - mobile
+        default: envoy
       test:
         description: 'C++ test'
         type: string
@@ -22,6 +29,22 @@ on:
         description: 'Number of runs to test'
         type: number
         default: 1000
+      pr:
+        description: 'Pull request to test (merge commit); takes precedence over ref'
+        type: string
+        default: ''
+      ref:
+        description: 'Ref to test: full sha, branch, tag or refs/pull/N/head (default: this branch)'
+        type: string
+        default: ''
+      repository:
+        description: 'Repository (owner/name) to fetch ref from (default: this repository); ignored for pr'
+        type: string
+        default: ''
+      timeout-minutes:
+        description: 'Job timeout in minutes'
+        type: number
+        default: 360
 
 
 jobs:
@@ -41,15 +64,24 @@ jobs:
       contents: read
       packages: read
     needs: env
+    if: inputs.workspace != 'mobile'
     uses: ./.github/workflows/_run.yml
     with:
       bazel-extra: >-
         --config=rbe
         ${{ inputs.bazel-args }}
+      checkout-pr: ${{ inputs.pr }}
+      checkout-ref: ${{ inputs.ref }}
+      checkout-repository: ${{ inputs.repository }}
       rbe: true
       request: ${{ needs.env.outputs.request }}
       target: deflake
-      trusted: true
+      timeout-minutes: ${{ fromJSON(inputs.timeout-minutes) }}
+      # Testing a pull request, ref or fork branch runs code that is not on this branch, so the
+      # job is untrusted, as in PR CI: no app token, no deploy key. Unlike PR CI the run keeps
+      # this branch's Actions cache scope, so only dispatch code you would push to this
+      # repository.
+      trusted: ${{ !(inputs.pr || inputs.ref) }}
       steps-pre: |
         - shell: bash
           run: |
@@ -57,3 +89,34 @@ jobs:
             echo ENVOY_DEFLAKE_RUNS=${{ inputs.runs }} >> $GITHUB_ENV
             echo ENVOY_DEFLAKE_TARGET=${{ inputs.target }} >> $GITHUB_ENV
             echo ENVOY_DEFLAKE_TEST=${{ inputs.test }} >> $GITHUB_ENV
+
+  deflake-mobile:
+    secrets:
+      dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    needs: env
+    if: inputs.workspace == 'mobile'
+    uses: ./.github/workflows/_mobile_container_ci.yml
+    with:
+      # The options of the mobile test jobs (see mobile-checks.yml), with those of
+      # `ci/do_ci.sh deflake`. `bazel-args` is the config of the job that failed (eg
+      # `--config=mobile-cc-xds-enabled`), `mobile-cc` if it is not set.
+      args: >-
+        test
+        --config=ci
+        --config=mobile-rbe
+        ${{ inputs.bazel-args || '--config=mobile-cc' }}
+        --test_arg=--gtest_filter=${{ inputs.test }}
+        --runs_per_test=${{ inputs.runs }}
+        --cache_test_results=no
+        --jobs=300
+        ${{ inputs.target }}
+      checkout-pr: ${{ inputs.pr }}
+      checkout-ref: ${{ inputs.ref }}
+      checkout-repository: ${{ inputs.repository }}
+      request: ${{ needs.env.outputs.request }}
+      target: deflake
+      timeout-minutes: ${{ fromJSON(inputs.timeout-minutes) }}

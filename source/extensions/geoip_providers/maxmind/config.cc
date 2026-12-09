@@ -32,8 +32,8 @@ std::string driverKey(const ConfigProto& proto_config, const std::string& stat_p
 
 // Key that identifies one database file. The type is one of a fixed set of tokens that contain no
 // separator, so the first separator always ends it and no path can be confused with another.
-std::string dbFileKey(GeoDbType db_type, const std::string& db_path, bool allow_missing_database) {
-  return absl::StrCat(dbTypeName(db_type), "|", db_path, "|", allow_missing_database);
+std::string dbFileKey(GeoDbType db_type, const std::string& db_path) {
+  return absl::StrCat(dbTypeName(db_type), "|", db_path);
 }
 
 } // namespace
@@ -116,11 +116,15 @@ private:
     if (db_path.empty()) {
       return nullptr;
     }
-    const std::string key = dbFileKey(db_type, db_path, allow_missing_database);
+    const std::string key = dbFileKey(db_type, db_path);
     auto it = db_file_providers_.find(key);
     if (it != db_file_providers_.end()) {
       DbFileProviderSharedPtr db_file_provider = it->second.lock();
       if (db_file_provider != nullptr) {
+        if (!allow_missing_database && db_file_provider->db() == nullptr) {
+          throwEnvoyExceptionOrPanic(absl::StrCat("Unable to open Maxmind database file ", db_path,
+                                                  ": configured database has not loaded"));
+        }
         return db_file_provider;
       }
     }

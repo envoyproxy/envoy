@@ -55,6 +55,10 @@ private:
 /**
  * HeaderView should have the same layout as envoy_dynamic_module_type_module_http_header
  * and envoy_dynamic_module_type_envoy_http_header.
+ *
+ * Envoy does not check the keys and values of the HeaderViews given to it, such as the headers of
+ * local replies, callouts and streams. Check any that come from request data or other untrusted
+ * input with Utility::isValidHeaderName() and Utility::isValidHeaderValue() first.
  */
 class HeaderView {
 public:
@@ -128,7 +132,13 @@ public:
   virtual void append(std::string_view data) = 0;
 };
 
-/** HeaderMap interface */
+/**
+ * HeaderMap interface.
+ *
+ * Envoy does not check the keys and values given to set() and add(). Check any that come from
+ * request data or other untrusted input with Utility::isValidHeaderName() and
+ * Utility::isValidHeaderValue() first.
+ */
 class HeaderMap {
 public:
   virtual ~HeaderMap();
@@ -442,6 +452,28 @@ public:
    * @param func The function to schedule.
    */
   virtual void schedule(std::function<void()> func) = 0;
+};
+
+/**
+ * A load shed point of the overload manager, which a filter config handle returns from
+ * getLoadShedPoint. The module can check it in the callbacks of the filter config that returned it
+ * and of its filters, but not while the config is destroyed or on threads of its own, since Envoy
+ * can destroy the overload manager before the config when it shuts down. A module typically gets it
+ * once while its config is created and keeps it in its own config.
+ */
+class LoadShedPoint {
+public:
+  virtual ~LoadShedPoint();
+
+  /**
+   * Decides whether to shed one unit of load, such as one request. It returns true with the
+   * probability that the triggers of the load shed point give, and counts shed load in the
+   * shed_load_count statistic of the load shed point. It reads the pressure of the synchronous
+   * feedback resource monitors of the triggers and reports accepted load to them on the calling
+   * thread. Checking a load shed point that Envoy also checks counts the same load twice.
+   * @return True if the module should shed the load, false otherwise.
+   */
+  virtual bool shouldShedLoad() = 0;
 };
 
 class DownstreamWatermarkCallbacks {
@@ -1257,6 +1289,18 @@ public:
   virtual std::optional<std::string_view> getGenericSecret(GenericSecretID id) = 0;
 
   /**
+   * Returns a load shed point of the overload manager by name, to shed load at the module's own
+   * point of the request processing.
+   * @param name The name of the load shed point.
+   * @return The load shed point, or nullptr if the overload manager has no load shed point with the
+   * name, the filter is an upstream filter, or the listener of its filter chain bypasses the
+   * overload manager. Filters that the route configuration creates, such as those of a per-route
+   * filter chain, and filters of a filter chain that FCDS delivers do not see the bypass and get
+   * the load shed point.
+   */
+  virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
+
+  /**
    * Checks if logging is enabled for the given log level.
    * @param level The log level to check.
    * @return True if logging is enabled, false otherwise.
@@ -1504,6 +1548,33 @@ std::string readWholeRequestBody(HttpFilterHandle& handle);
  * @return The combined response body as a string.
  */
 std::string readWholeResponseBody(HttpFilterHandle& handle);
+
+/**
+ * Returns whether a name is a header name that Envoy accepts: a non-empty HTTP token, optionally
+ * prefixed with ':' for a pseudo-header. Upper case letters are allowed.
+ *
+ * Envoy does not check the header names that a module passes unless a callback's documentation
+ * says it does, so a module that builds a name from request data or other untrusted input should
+ * check it with this first. This checks syntax only: a pseudo-header such as ":authority", or
+ * "host" or "content-length", passes, so such a name may still need an allowlist.
+ * @param name The header name.
+ * @return Whether Envoy accepts the name.
+ */
+bool isValidHeaderName(std::string_view name);
+
+/**
+ * Returns whether a value is a header value that Envoy accepts: one without a control character
+ * other than horizontal tab. Bytes above 0x7f are allowed. An empty value passes, though the HTTP
+ * filter's HeaderMap::set() removes the header for one and its HeaderMap::add() rejects it.
+ *
+ * Envoy does not check the header values that a module passes unless a callback's documentation
+ * says it does. A CR or LF in a value can end the header and start another on an HTTP/1
+ * connection, so a module that copies request data or other untrusted input into a header should
+ * check it with this first.
+ * @param value The header value.
+ * @return Whether Envoy accepts the value.
+ */
+bool isValidHeaderValue(std::string_view value);
 
 } // namespace Utility
 

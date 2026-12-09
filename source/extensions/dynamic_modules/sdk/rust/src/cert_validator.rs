@@ -228,6 +228,15 @@ pub trait CertValidatorConfig: Send + Sync {
   /// Called during SSL context initialization. The return value should be a combination of
   /// SSL_VERIFY_* flags. For example, `0x03` for `SSL_VERIFY_PEER |
   /// SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+  ///
+  /// On a downstream TLS context Envoy applies this mode, and the listener's
+  /// `require_client_certificate` setting can only add `SSL_VERIFY_PEER` and
+  /// `SSL_VERIFY_FAIL_IF_NO_PEER_CERT` to it, never remove a flag. A validator that returns `0x03`
+  /// rejects a client that sends no certificate whether or not `require_client_certificate` is set.
+  /// A validator that returns `0` gets no client certificate request, and with
+  /// `require_client_certificate` set Envoy requires a certificate but does not call
+  /// `do_verify_cert_chain`, so every client is rejected. A validator of client certificates must
+  /// therefore return at least `SSL_VERIFY_PEER`.
   fn get_ssl_verify_mode(&self, handshaker_provides_certificates: bool) -> i32;
 
   /// Get bytes to contribute to the session context hash.
