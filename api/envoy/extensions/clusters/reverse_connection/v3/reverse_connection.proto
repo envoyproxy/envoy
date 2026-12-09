@@ -4,6 +4,8 @@ package envoy.extensions.clusters.reverse_connection.v3;
 
 import "google/protobuf/duration.proto";
 
+import "xds/annotations/v3/status.proto";
+
 import "udpa/annotations/status.proto";
 import "validate/validate.proto";
 
@@ -71,4 +73,41 @@ message ReverseConnectionClusterConfig {
   // ensure that tenant identifiers and host identifiers do not contain the delimiter character
   // (``:``) to avoid ambiguity.
   string tenant_id_format = 3 [(validate.rules).string = {max_len: 1024 ignore_empty: true}];
+
+  // [#not-implemented-hide:]
+  // Lets a reverse tunnel listener move a parked tunnel into this cluster's pool as an idle
+  // HTTP/2 connection to the tunnel's node, on the worker that holds the tunnel. Unset, or false,
+  // means the cluster onboards no tunnel.
+  //
+  // Onboarding fills the default-priority pool of a request that carries no upstream socket
+  // options and no upstream transport socket options. Other requests open their own connections,
+  // under the same circuit breakers. The default-priority cluster and per-host ``max_connections``
+  // are checked before each onboarded connection and reserve nothing, so concurrent workers can
+  // briefly exceed them. Onboarding counts a host from its first onboarded connection until the
+  // cluster removes the host, and creates no host once it counts the default-priority
+  // ``max_connections`` hosts, which holds exactly across workers. That host budget is one per
+  // cluster, shared by every tenant and node.
+  //
+  // An update or removal of the cluster drains its pools, which closes the idle onboarded
+  // connections, so their initiators redial.
+  //
+  // When set, the cluster fails to load unless it uses explicit HTTP/2 with a
+  // ``connection_keepalive`` whose ``interval`` is at least 1s, sets ``idle_timeout`` to 0, sets a
+  // nonzero ``max_connections`` in both a default-priority ``thresholds`` entry and a
+  // default-priority ``per_host_thresholds`` entry, and uses a ``raw_buffer`` or ``tls`` transport
+  // socket, named by its own type URL, so a ``tls`` socket wrapped in a ``TypedStruct`` fails to
+  // load. It also fails to load if it sets ``max_connection_pools``,
+  // ``max_requests_per_connection``, ``max_connection_duration``, a
+  // ``per_upstream_preconnect_ratio`` or ``predictive_preconnect_ratio`` other than 1, health
+  // checks, outlier detection, ``auto_sni``, ``override_auto_sni_header``,
+  // ``auto_san_validation``, ``connection_pool_per_downstream_connection``,
+  // ``close_connections_on_host_set_change``, ``transport_socket_matches`` or
+  // ``transport_socket_matcher``, since each splits, drains, retires or evicts the pool
+  // onboarding fills. A runtime override of the circuit breaker keys is not checked at load:
+  // onboarding refuses while a runtime ``max_connection_pools`` is set, and a runtime
+  // ``max_connections`` moves both bounds.
+  //
+  // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
+  // ``idle_timeout``, an hour by default, unless it is set to 0.
+  bool onboarding = 4 [(xds.annotations.v3.field_status).work_in_progress = true];
 }

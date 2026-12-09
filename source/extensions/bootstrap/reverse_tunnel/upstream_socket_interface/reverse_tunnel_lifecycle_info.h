@@ -61,6 +61,7 @@ inline constexpr absl::string_view kLifecycleSocketStateHandedOff = "handed_off"
 inline constexpr absl::string_view kLifecycleSocketStateInUse = "in_use";
 
 inline constexpr absl::string_view kLifecycleHandoffKindPoolToUpstream = "pool_to_upstream";
+inline constexpr absl::string_view kLifecycleHandoffKindOnboarded = "onboarded";
 
 inline constexpr absl::string_view kLifecycleCloseReasonIdlePeerClose = "idle_peer_close";
 inline constexpr absl::string_view kLifecycleCloseReasonIdleReadError = "idle_read_error";

@@ -1,5 +1,7 @@
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -7,15 +9,22 @@
 #include "envoy/common/callback.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
+#include "envoy/extensions/transport_sockets/raw_buffer/v3/raw_buffer.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/tls.pb.h"
+#include "envoy/extensions/upstreams/http/v3/http_protocol_options.pb.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/stats/scope.h"
 
 #include "source/common/config/metadata.h"
 #include "source/common/config/utility.h"
 #include "source/common/http/headers.h"
+#include "source/common/http/http2/conn_pool.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_impl.h"
+#include "source/common/network/connection_socket_impl.h"
+#include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_interface.h"
+#include "source/common/network/utility.h"
 #include "source/common/singleton/manager_impl.h"
 #include "source/common/singleton/threadsafe_singleton.h"
 #include "source/common/upstream/upstream_impl.h"
@@ -26,17 +35,21 @@
 
 #include "test/common/upstream/utility.h"
 #include "test/mocks/common.h"
+#include "test/mocks/http/conn_pool.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/server/admin.h"
 #include "test/mocks/server/instance.h"
+#include "test/mocks/server/overload_manager.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/str_cat.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -251,6 +264,41 @@ public:
 
   // Helper method to call cleanup since this class is a friend of RevConCluster.
   void callCleanup() { cluster_->cleanup(); }
+
+  // Returns node_id's host in the cluster's host map, or nullptr.
+  Upstream::HostSharedPtr hostInMap(const std::string& node_id) {
+    absl::ReaderMutexLock lock(cluster_->host_map_lock_);
+    auto it = cluster_->host_map_.find(node_id);
+    return it == cluster_->host_map_.end() ? nullptr : it->second.host_;
+  }
+
+  size_t hostMapSize() {
+    absl::ReaderMutexLock lock(cluster_->host_map_lock_);
+    return cluster_->host_map_.size();
+  }
+
+  uint64_t onboardedHostCount() {
+    absl::ReaderMutexLock lock(cluster_->host_map_lock_);
+    return cluster_->onboarded_hosts_;
+  }
+
+  static absl::Status validateOnboardingInfo(const envoy::config::cluster::v3::Cluster& cluster,
+                                             const Upstream::ClusterInfo& info) {
+    return RevConClusterFactory::validateOnboardingInfo(cluster, info);
+  }
+
+  // Runs the factory on cluster_config and returns whether it loads.
+  absl::Status loadStatus(const envoy::config::cluster::v3::Cluster& cluster_config) {
+    Envoy::Upstream::ClusterFactoryContextImpl factory_context(server_context_, nullptr, nullptr,
+                                                               false);
+    envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+        rev_con_config;
+    THROW_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        cluster_config.cluster_type().typed_config(), validation_visitor_, rev_con_config));
+    RevConClusterFactory factory;
+    return factory.createClusterWithConfig(cluster_config, rev_con_config, factory_context)
+        .status();
+  }
 
   // The hosts each priority set update added and removed, in order.
   struct HostUpdate {
@@ -2648,6 +2696,1085 @@ TEST_F(ReverseConnectionClusterTest, AdminEndpointsSkipNodesWithRealHost) {
   EXPECT_TRUE(cluster_->adminEndpoints().empty());
 }
 
+// --- Onboarding tests ---
+
+namespace {
+
+using BootstrapReverseConnection::TunnelOnboardingResult;
+
+constexpr absl::string_view kHttpProtocolOptionsName =
+    "envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
+
+// The shape of a cluster that opts in to onboarding.
+constexpr absl::string_view kOnboardingClusterYaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    circuit_breakers:
+      thresholds:
+      - priority: DEFAULT
+        max_connections: 8
+      per_host_thresholds:
+      - priority: DEFAULT
+        max_connections: 2
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        common_http_protocol_options:
+          idle_timeout: 0s
+        explicit_http_config:
+          http2_protocol_options:
+            connection_keepalive:
+              interval: 4s
+              timeout: 12s
+    cluster_type:
+      name: envoy.clusters.reverse_connection
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+        cleanup_interval: 10s
+        host_id_format: "%REQ(x-remote-node-id)%"
+        onboarding: true
+)EOF";
+
+envoy::config::cluster::v3::Cluster onboardingCluster() {
+  return Upstream::parseClusterFromV3Yaml(std::string(kOnboardingClusterYaml));
+}
+
+void setCircuitBreakers(envoy::config::cluster::v3::Cluster& cluster, uint32_t max_connections,
+                        uint32_t max_connections_per_host) {
+  cluster.mutable_circuit_breakers()->mutable_thresholds(0)->mutable_max_connections()->set_value(
+      max_connections);
+  cluster.mutable_circuit_breakers()
+      ->mutable_per_host_thresholds(0)
+      ->mutable_max_connections()
+      ->set_value(max_connections_per_host);
+}
+
+// Onboarding runs the real socket manager and a real HTTP/2 pool on a real worker dispatcher, and
+// each tunnel is a loopback TCP connection, so the pool's connection ends when, and only when,
+// the initiator closes the tunnel the connect took.
+class ReverseConnectionOnboardingTest : public ReverseConnectionClusterTest {
+public:
+  ReverseConnectionOnboardingTest()
+      : api_(Api::createApiForTest(simTime())),
+        worker_dispatcher_(api_->allocateDispatcher("worker_0")) {
+    ON_CALL(server_context_.cluster_manager_, getThreadLocalCluster(_))
+        .WillByDefault(Return(&server_context_.cluster_manager_.thread_local_cluster_));
+    ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, httpConnPool(_, _, _, _))
+        .WillByDefault([this](Upstream::HostConstSharedPtr host,
+                              Upstream::ResourcePriority priority, std::optional<Http::Protocol>,
+                              Upstream::LoadBalancerContext* context)
+                           -> std::optional<Upstream::HttpPoolData> {
+          EXPECT_EQ(priority, Upstream::ResourcePriority::Default);
+          EXPECT_EQ(context, nullptr);
+          if (before_pool_) {
+            before_pool_();
+          }
+          pool_hosts_.push_back(host);
+          // As the cluster manager's pool container does, hold a handle on the host for as long
+          // as its pool lives.
+          PoolEntry& entry = pools_[host];
+          if (entry.pool == nullptr) {
+            entry.handle = host->acquireHandle();
+            entry.pool = Http::Http2::allocateConnPool(*worker_dispatcher_, random_, host, priority,
+                                                       nullptr, nullptr, connectivity_state_,
+                                                       server_context_.overload_manager_);
+            // As the cluster manager does, delete an idle pool and release its host handle.
+            entry.pool->addIdleCallback([this, host]() { onPoolIdle(host); });
+          }
+          return Upstream::HttpPoolData([]() {}, entry.pool.get());
+        });
+  }
+
+  void TearDown() override {
+    // The pools close their connections, and so their tunnels, while the socket manager is alive.
+    clearPools();
+    worker_dispatcher_->clearDeferredDeleteList();
+    peers_.clear();
+    ReverseConnectionClusterTest::TearDown();
+  }
+
+  void setupOnboardingCluster(const envoy::config::cluster::v3::Cluster& cluster_config) {
+    setupUpstreamExtension();
+    setupThreadLocalSlot();
+    cleanup_timer_ = new Event::MockTimer(&server_context_.dispatcher_);
+    EXPECT_CALL(*cleanup_timer_, enableTimer(_, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*cleanup_timer_, disableTimer()).Times(testing::AnyNumber());
+    EXPECT_CALL(initialized_, ready());
+    setup(cluster_config);
+    // Read at each call, since a copy held by the mock would outlive the stats it names.
+    ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, info()).WillByDefault([this]() {
+      return cluster_->info();
+    });
+  }
+
+  void onPoolIdle(const Upstream::HostConstSharedPtr& host) {
+    if (clearing_pools_) {
+      return;
+    }
+    auto it = pools_.find(host);
+    if (it == pools_.end()) {
+      return;
+    }
+    worker_dispatcher_->deferredDelete(std::move(it->second.pool));
+    pools_.erase(it);
+  }
+
+  void clearPools() {
+    clearing_pools_ = true;
+    pools_.clear();
+    worker_dispatcher_->clearDeferredDeleteList();
+  }
+
+  BootstrapReverseConnection::UpstreamSocketManager& socketManager() {
+    return *socket_interface_->getLocalRegistry()->socketManager();
+  }
+
+  // Parks a tunnel of node_id on a loopback TCP connection and keeps the initiator's end. Returns
+  // the tunnel's FD.
+  int parkTunnel(const std::string& node_id, absl::string_view tenant_id = {}) {
+    const os_fd_t listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t address_length = sizeof(address);
+    RELEASE_ASSERT(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0,
+                   "bind failed");
+    RELEASE_ASSERT(::listen(listener, 1) == 0, "listen failed");
+    RELEASE_ASSERT(
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_length) == 0,
+        "getsockname failed");
+    const os_fd_t initiator = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int connected =
+        ::connect(initiator, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    RELEASE_ASSERT(connected == 0, "connect failed");
+    const os_fd_t tunnel = ::accept(listener, nullptr, nullptr);
+    RELEASE_ASSERT(tunnel >= 0, "accept failed");
+    ::close(listener);
+
+    auto tunnel_handle = std::make_unique<Network::IoSocketHandleImpl>(tunnel);
+    tunnel_handle->setBlocking(false);
+    auto initiator_handle = std::make_unique<Network::IoSocketHandleImpl>(initiator);
+    initiator_handle->setBlocking(false);
+    peers_[tunnel] = std::move(initiator_handle);
+
+    const auto local_address =
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", ntohs(address.sin_port));
+    const auto remote_address = Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 0);
+    socketManager().addConnectionSocket(
+        node_id, "cluster-a",
+        std::make_unique<Network::ConnectionSocketImpl>(std::move(tunnel_handle), local_address,
+                                                        remote_address),
+        std::chrono::seconds(30), true /* rebalanced */, tenant_id);
+    return tunnel;
+  }
+
+  // Hands the parked tunnel fd to the cluster, as the listener's onboarding does, and runs the
+  // worker until the pool's connection writes what it has.
+  TunnelOnboardingResult onboard(int fd) {
+    RevConCluster::LoadBalancer lb(cluster_);
+    const TunnelOnboardingResult result = socketManager().onboardSocket(fd, lb);
+    runWorker();
+    return result;
+  }
+
+  void runWorker() {
+    for (int i = 0; i < 3; ++i) {
+      worker_dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    }
+  }
+
+  // Closes the initiator's end of the tunnel fd and runs the worker, so a pooled connection on
+  // that tunnel sees the close.
+  void closeInitiator(int fd) {
+    peers_.erase(fd);
+    runWorker();
+  }
+
+  // Whether the tunnel fd is still parked, without taking it.
+  bool isParked(int fd) {
+    struct ParkedProbe : public BootstrapReverseConnection::TunnelOnboarding {
+      TunnelOnboardingResult onboardTunnel(const std::string&) override {
+        return TunnelOnboardingResult::Overflow;
+      }
+    } probe;
+    return socketManager().onboardSocket(fd, probe) != TunnelOnboardingResult::NotParked;
+  }
+
+  Api::ApiPtr api_;
+  Event::DispatcherPtr worker_dispatcher_;
+  NiceMock<Random::MockRandomGenerator> random_;
+  Upstream::ClusterConnectivityState connectivity_state_;
+  struct PoolEntry {
+    // Destroyed after the pool.
+    Upstream::HostHandlePtr handle;
+    Http::ConnectionPool::InstancePtr pool;
+  };
+  absl::flat_hash_map<Upstream::HostConstSharedPtr, PoolEntry> pools_;
+  std::vector<Upstream::HostConstSharedPtr> pool_hosts_;
+  std::function<void()> before_pool_;
+  bool clearing_pools_{false};
+  absl::flat_hash_map<int, Network::IoHandlePtr> peers_;
+};
+
+TEST_F(ReverseConnectionOnboardingTest, OnboardsTheSlottedTunnelWhileAnOlderOneStaysParked) {
+  setupOnboardingCluster(onboardingCluster());
+  const int older = parkTunnel("node-a");
+  const int answered = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(answered), TunnelOnboardingResult::Onboarded);
+
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->address()->logicalName(), "node-a");
+  ASSERT_EQ(pool_hosts_.size(), 1);
+  EXPECT_EQ(pool_hosts_[0], host);
+  EXPECT_EQ(host->stats().cx_total_.value(), 1);
+  EXPECT_EQ(host->stats().cx_connect_fail_.value(), 0);
+  EXPECT_FALSE(isParked(answered));
+  EXPECT_TRUE(isParked(older));
+  // The new host joins the priority set like a host a request creates.
+  EXPECT_THAT(priorityHosts(), ElementsAre(host));
+
+  // The pool's connection runs on the answered tunnel, so only that tunnel's close ends it.
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  closeInitiator(older);
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  closeInitiator(answered);
+  EXPECT_EQ(host->stats().cx_active_.value(), 0);
+}
+
+// A close inside the onboarding call empties the slot before the pool's connect runs.
+TEST_F(ReverseConnectionOnboardingTest,
+       EmptySlotFailsTheConnectWhileAnUnansweredTunnelStaysParked) {
+  setupOnboardingCluster(onboardingCluster());
+  const int unanswered = parkTunnel("node-a");
+  const int answered = parkTunnel("node-a");
+
+  struct CloseThenOnboard : public BootstrapReverseConnection::TunnelOnboarding {
+    CloseThenOnboard(BootstrapReverseConnection::UpstreamSocketManager& manager, int fd,
+                     RevConCluster::LoadBalancer& lb)
+        : manager_(manager), fd_(fd), lb_(lb) {}
+    TunnelOnboardingResult onboardTunnel(const std::string& node_id) override {
+      manager_.markSocketDead(fd_);
+      return lb_.onboardTunnel(node_id);
+    }
+    BootstrapReverseConnection::UpstreamSocketManager& manager_;
+    const int fd_;
+    RevConCluster::LoadBalancer& lb_;
+  };
+  RevConCluster::LoadBalancer lb(cluster_);
+  CloseThenOnboard onboarding(socketManager(), answered, lb);
+  EXPECT_EQ(socketManager().onboardSocket(answered, onboarding),
+            TunnelOnboardingResult::ConnectFailed);
+  runWorker();
+
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->stats().cx_connect_fail_.value(), 1);
+  EXPECT_EQ(host->stats().cx_active_.value(), 0);
+  EXPECT_TRUE(isParked(unanswered));
+  // The failed connect gives back the count its call took.
+  EXPECT_EQ(onboardedHostCount(), 0);
+}
+
+TEST_F(ReverseConnectionOnboardingTest, ClusterBreakerRefusalCreatesNoHost) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 1, 1);
+  setupOnboardingCluster(cluster_config);
+  const int node_a = parkTunnel("node-a");
+  const int node_b = parkTunnel("node-b");
+
+  EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::Overflow);
+  EXPECT_EQ(hostInMap("node-b"), nullptr);
+  EXPECT_EQ(hostMapSize(), 1);
+  EXPECT_EQ(pool_hosts_.size(), 1);
+  EXPECT_TRUE(isParked(node_b));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, PerHostBreakerRefusalLeavesTheTunnelParked) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 8, 1);
+  setupOnboardingCluster(cluster_config);
+  const int first = parkTunnel("node-a");
+  const int second = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(first), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(onboard(second), TunnelOnboardingResult::Overflow);
+  EXPECT_EQ(pool_hosts_.size(), 1);
+  EXPECT_EQ(hostInMap("node-a")->stats().cx_total_.value(), 1);
+  EXPECT_TRUE(isParked(second));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, PoolLoadShedLeavesTheTunnelParked) {
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  ON_CALL(load_shed_point, shouldShedLoad()).WillByDefault(Return(true));
+  ON_CALL(server_context_.overload_manager_, getLoadShedPoint(_))
+      .WillByDefault(Return(&load_shed_point));
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::LoadShed);
+  EXPECT_EQ(hostInMap("node-a")->stats().cx_total_.value(), 0);
+  EXPECT_TRUE(isParked(tunnel));
+  // The pool goes before the load shed point it holds.
+  clearPools();
+}
+
+TEST_F(ReverseConnectionOnboardingTest, CreatesNoHostOnceOnboardingCountsMaxConnectionsHosts) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 2, 1);
+  setupOnboardingCluster(cluster_config);
+  const int node_a = parkTunnel("node-a");
+  const int node_b = parkTunnel("node-b");
+  const int node_c = parkTunnel("node-c");
+  EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::Onboarded);
+
+  // node-a's host counts until cleanup() removes it, after its connection closes.
+  closeInitiator(node_a);
+  EXPECT_EQ(hostInMap("node-a")->stats().cx_active_.value(), 0);
+  EXPECT_EQ(onboard(node_c), TunnelOnboardingResult::HostLimit);
+  EXPECT_EQ(hostInMap("node-c"), nullptr);
+  EXPECT_TRUE(isParked(node_c));
+
+  callCleanup();
+  callCleanup();
+  EXPECT_EQ(hostInMap("node-a"), nullptr);
+  EXPECT_EQ(onboard(node_c), TunnelOnboardingResult::Onboarded);
+  EXPECT_NE(hostInMap("node-c"), nullptr);
+}
+
+// A refusal after the pool's fetch leaves no host that cleanup() cannot remove, and no count on
+// the bound.
+TEST_F(ReverseConnectionOnboardingTest, RefusedOnboardingOfANewNodeLeavesNoHostOnTheBound) {
+  bool shed = true;
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  ON_CALL(load_shed_point, shouldShedLoad()).WillByDefault([&shed]() { return shed; });
+  ON_CALL(server_context_.overload_manager_, getLoadShedPoint(_))
+      .WillByDefault(Return(&load_shed_point));
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 1, 1);
+  setupOnboardingCluster(cluster_config);
+  const int node_a = parkTunnel("node-a");
+  const int node_b = parkTunnel("node-b");
+
+  EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::LoadShed);
+  ASSERT_NE(hostInMap("node-a"), nullptr);
+  EXPECT_FALSE(hostInMap("node-a")->used());
+  EXPECT_TRUE(isParked(node_a));
+
+  // node-a's host counts nothing, so node-b onboards at the bound before any cleanup.
+  shed = false;
+  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::Onboarded);
+  callCleanup();
+  callCleanup();
+  EXPECT_EQ(hostInMap("node-a"), nullptr);
+  EXPECT_NE(hostInMap("node-b"), nullptr);
+  clearPools();
+}
+
+TEST_F(ReverseConnectionOnboardingTest, RequestHostWithoutATunnelCountsNothingOnTheBound) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 1, 1);
+  setupOnboardingCluster(cluster_config);
+  const int node_a = parkTunnel("node-a");
+  // A request names a node with no tunnel, and the cluster creates its host anyway.
+  ASSERT_NE(chooseNode("no-tunnel-node"), nullptr);
+
+  EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(hostMapSize(), 2);
+}
+
+TEST_F(ReverseConnectionOnboardingTest, OnboardsTwoTunnelsIntoOneHostWithinItsPerHostLimit) {
+  setupOnboardingCluster(onboardingCluster());
+  const int first = parkTunnel("node-a");
+  const int second = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(first), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(onboard(second), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(hostMapSize(), 1);
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  EXPECT_EQ(host->stats().cx_total_.value(), 2);
+  EXPECT_THAT(pool_hosts_, ElementsAre(host, host));
+  EXPECT_FALSE(isParked(first));
+  EXPECT_FALSE(isParked(second));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, ThreadLocalClusterOfAnotherClusterRefuses) {
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+  ON_CALL(server_context_.cluster_manager_.thread_local_cluster_, info())
+      .WillByDefault(Return(server_context_.cluster_manager_.thread_local_cluster_.cluster_.info_));
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::PoolUnavailable);
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_TRUE(isParked(tunnel));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, RuntimeConnectionPoolLimitRefuses) {
+  ON_CALL(server_context_.runtime_loader_.snapshot_,
+          getInteger("circuit_breakers.name.default.max_connection_pools", _))
+      .WillByDefault(Return(8));
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::PoolUnavailable);
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_TRUE(pool_hosts_.empty());
+  EXPECT_TRUE(isParked(tunnel));
+}
+
+// Each pool outcome maps to its onboarding result, and a refusal deletes the pool only when it
+// is empty.
+TEST_F(ReverseConnectionOnboardingTest, PoolOutcomesMapToOnboardingResults) {
+  setupOnboardingCluster(onboardingCluster());
+  NiceMock<Http::ConnectionPool::MockInstance> pool;
+  auto& thread_local_cluster = server_context_.cluster_manager_.thread_local_cluster_;
+  EXPECT_CALL(thread_local_cluster, httpConnPool(_, _, _, _))
+      .WillRepeatedly(Return(Upstream::HttpPoolData([]() {}, &pool)));
+  RevConCluster::LoadBalancer lb(cluster_);
+  // Sockets an opened connection took, kept so their FDs stay theirs.
+  std::vector<Network::ConnectionSocketPtr> taken;
+
+  using Opened = Http::ConnectionPool::OpenIdleConnectionResult;
+  const std::vector<std::pair<Opened, TunnelOnboardingResult>> cases = {
+      {Opened::Opened, TunnelOnboardingResult::Onboarded},
+      {Opened::Overflow, TunnelOnboardingResult::Overflow},
+      {Opened::LoadShed, TunnelOnboardingResult::LoadShed},
+      {Opened::ConnectionFailure, TunnelOnboardingResult::ConnectFailed},
+      {Opened::NotSupported, TunnelOnboardingResult::PoolUnavailable},
+      {Opened::Draining, TunnelOnboardingResult::PoolUnavailable},
+  };
+  for (const auto& [opened, expected] : cases) {
+    const int tunnel = parkTunnel("node-a");
+    EXPECT_CALL(pool, openIdleConnection()).WillOnce([&, opened = opened]() {
+      if (opened == Opened::Opened) {
+        taken.push_back(socketManager().takeOnboardingSocket("node-a"));
+      }
+      return opened;
+    });
+    ON_CALL(pool, isIdle()).WillByDefault(Return(true));
+    EXPECT_CALL(pool, drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainAndDelete))
+        .Times(opened == Opened::Opened ? 0 : 1);
+    EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), expected) << static_cast<int>(opened);
+    testing::Mock::VerifyAndClearExpectations(&pool);
+  }
+
+  // A pool that holds a connection stays after a refusal.
+  const int busy = parkTunnel("node-a");
+  EXPECT_CALL(pool, openIdleConnection()).WillOnce(Return(Opened::LoadShed));
+  ON_CALL(pool, isIdle()).WillByDefault(Return(false));
+  EXPECT_CALL(pool, drainConnections(_)).Times(0);
+  EXPECT_EQ(socketManager().onboardSocket(busy, lb), TunnelOnboardingResult::LoadShed);
+  testing::Mock::VerifyAndClearExpectations(&pool);
+
+  // An opened connection that did not take the socket fails, and leaves the pool alone.
+  EXPECT_CALL(pool, openIdleConnection()).WillOnce(Return(Opened::Opened));
+  EXPECT_CALL(pool, drainConnections(_)).Times(0);
+  EXPECT_EQ(socketManager().onboardSocket(busy, lb), TunnelOnboardingResult::ConnectFailed);
+  testing::Mock::VerifyAndClearExpectations(&pool);
+
+  EXPECT_CALL(thread_local_cluster, httpConnPool(_, _, _, _)).WillOnce(Return(std::nullopt));
+  EXPECT_EQ(socketManager().onboardSocket(busy, lb), TunnelOnboardingResult::PoolUnavailable);
+  socketManager().markSocketDead(busy);
+}
+
+// The cluster onboards only the socket a socket manager's slot holds, so a direct call cannot take
+// the node's oldest parked socket.
+TEST_F(ReverseConnectionOnboardingTest, DirectCallWithoutAnArmedSlotRefuses) {
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  EXPECT_EQ(lb.onboardTunnel("node-a"), TunnelOnboardingResult::NotParked);
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_TRUE(pool_hosts_.empty());
+  EXPECT_TRUE(isParked(tunnel));
+
+  // A worker with no socket manager refuses too.
+  auto* registered = const_cast<BootstrapReverseConnection::ReverseTunnelAcceptor*>(
+      dynamic_cast<const BootstrapReverseConnection::ReverseTunnelAcceptor*>(
+          Network::socketInterface("envoy.bootstrap.reverse_tunnel.upstream_socket_interface")));
+  ASSERT_NE(registered, nullptr);
+  registered->extension_ = nullptr;
+  EXPECT_EQ(lb.onboardTunnel("node-a"), TunnelOnboardingResult::NotParked);
+  registered->extension_ = extension_.get();
+  EXPECT_EQ(hostMapSize(), 0);
+}
+
+// Two calls for one new node overlap: the inner one onboards while the outer one is refused, so the
+// outer call's refusal must not give back the count the inner one's connection holds.
+TEST_F(ReverseConnectionOnboardingTest, OverlappingRefusalKeepsAnOnboardedHostCounted) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 2, 1);
+  setupOnboardingCluster(cluster_config);
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  TunnelOnboardingResult inner = TunnelOnboardingResult::NotEnabled;
+  bool inner_ran = false;
+  before_pool_ = [&]() {
+    if (inner_ran) {
+      return;
+    }
+    inner_ran = true;
+    // The inner call opens the host's first connection, filling its per-host limit of 1, so the
+    // outer call's own pool call is refused.
+    inner = lb.onboardTunnel("node-a");
+  };
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::ConnectFailed);
+  runWorker();
+  EXPECT_EQ(inner, TunnelOnboardingResult::Onboarded);
+
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  EXPECT_EQ(onboardedHostCount(), 1);
+}
+
+// The host is created on the worker, and the main thread's cleanup() can run before the pool
+// takes its handle on it.
+TEST_F(ReverseConnectionOnboardingTest, CleanupBetweenHostCreationAndThePoolsHandleKeepsTheHost) {
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+  before_pool_ = [this]() {
+    ASSERT_NE(hostInMap("node-a"), nullptr);
+    EXPECT_FALSE(hostInMap("node-a")->used());
+    callCleanup();
+  };
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::Onboarded);
+  before_pool_ = nullptr;
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_TRUE(host->used());
+  callCleanup();
+  EXPECT_EQ(hostInMap("node-a"), host);
+  EXPECT_THAT(priorityHosts(), ElementsAre(host));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, TenantIsolatedTunnelOnboardsUnderItsTenantScopedHost) {
+  config_.mutable_enable_tenant_isolation()->set_value(true);
+  auto cluster_config = onboardingCluster();
+  envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+      rev_con_config;
+  ASSERT_TRUE(cluster_config.cluster_type().typed_config().UnpackTo(&rev_con_config));
+  rev_con_config.set_tenant_id_format("%REQ(x-tenant-id)%");
+  std::ignore =
+      cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
+  setupOnboardingCluster(cluster_config);
+  const int tenant_a = parkTunnel("node-a", "tenant-a");
+  const int tenant_b = parkTunnel("node-a", "tenant-b");
+
+  EXPECT_EQ(onboard(tenant_a), TunnelOnboardingResult::Onboarded);
+  const std::string scoped_node =
+      BootstrapReverseConnection::ReverseConnectionUtility::buildTenantScopedIdentifier("tenant-a",
+                                                                                        "node-a");
+  const Upstream::HostSharedPtr host = hostInMap(scoped_node);
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(hostInMap("node-a"), nullptr);
+  EXPECT_EQ(hostMapSize(), 1);
+  EXPECT_FALSE(isParked(tenant_a));
+  EXPECT_TRUE(isParked(tenant_b));
+
+  // A request for the tenant's node reaches the host onboarding created.
+  NiceMock<Network::MockConnection> connection;
+  TestLoadBalancerContext lb_context(&connection);
+  lb_context.downstream_headers_ = Http::RequestHeaderMapPtr{new Http::TestRequestHeaderMapImpl{
+      {"x-remote-node-id", "node-a"}, {"x-tenant-id", "tenant-a"}}};
+  EXPECT_EQ(RevConCluster::LoadBalancer(cluster_).chooseHost(&lb_context).host, host);
+}
+
+TEST_F(ReverseConnectionOnboardingTest, OnboardsEachTunnelIntoItsOwnNodesHost) {
+  setupOnboardingCluster(onboardingCluster());
+  const int node_a = parkTunnel("node-a");
+  const int node_b = parkTunnel("node-b");
+
+  EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
+  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::Onboarded);
+
+  const Upstream::HostSharedPtr host_a = hostInMap("node-a");
+  const Upstream::HostSharedPtr host_b = hostInMap("node-b");
+  ASSERT_NE(host_a, nullptr);
+  ASSERT_NE(host_b, nullptr);
+  EXPECT_THAT(pool_hosts_, ElementsAre(host_a, host_b));
+  EXPECT_EQ(host_a->stats().cx_total_.value(), 1);
+  EXPECT_EQ(host_b->stats().cx_total_.value(), 1);
+  closeInitiator(node_a);
+  EXPECT_EQ(host_a->stats().cx_active_.value(), 0);
+  EXPECT_EQ(host_b->stats().cx_active_.value(), 1);
+}
+
+TEST_F(ReverseConnectionOnboardingTest, ClusterWithoutTheOptInRefuses) {
+  auto cluster_config = onboardingCluster();
+  envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+      rev_con_config;
+  ASSERT_TRUE(cluster_config.cluster_type().typed_config().UnpackTo(&rev_con_config));
+  rev_con_config.set_onboarding(false);
+  std::ignore =
+      cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
+  setupOnboardingCluster(cluster_config);
+  const int tunnel = parkTunnel("node-a");
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::NotEnabled);
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_TRUE(pool_hosts_.empty());
+  EXPECT_TRUE(isParked(tunnel));
+}
+
+TEST_F(ReverseConnectionOnboardingTest, ClusterWithNoThreadLocalInstanceRefuses) {
+  setupOnboardingCluster(onboardingCluster());
+  const int tunnel = parkTunnel("node-a");
+  EXPECT_CALL(server_context_.cluster_manager_, getThreadLocalCluster(_)).WillOnce(Return(nullptr));
+
+  EXPECT_EQ(onboard(tunnel), TunnelOnboardingResult::PoolUnavailable);
+  EXPECT_EQ(hostMapSize(), 0);
+  EXPECT_TRUE(isParked(tunnel));
+}
+
+// Each case breaks one invariant of a cluster that onboards, and fails to load.
+struct OnboardingRefusal {
+  std::string name;
+  std::function<void(envoy::config::cluster::v3::Cluster&)> mutate;
+  std::string reason;
+  // False for a shape that the cluster refuses without the opt-in too.
+  bool loads_without_onboarding{true};
+};
+
+// A tls transport socket, which negotiates ALPN.
+void useTlsTransportSocket(envoy::config::cluster::v3::Cluster& cluster) {
+  auto* transport_socket = cluster.mutable_transport_socket();
+  transport_socket->set_name("envoy.transport_sockets.tls");
+  std::ignore = transport_socket->mutable_typed_config()->PackFrom(
+      envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext());
+}
+
+void mutateHttpOptions(
+    envoy::config::cluster::v3::Cluster& cluster,
+    const std::function<void(envoy::extensions::upstreams::http::v3::HttpProtocolOptions&)>&
+        mutate) {
+  auto& any =
+      (*cluster.mutable_typed_extension_protocol_options())[std::string(kHttpProtocolOptionsName)];
+  envoy::extensions::upstreams::http::v3::HttpProtocolOptions options;
+  RELEASE_ASSERT(any.UnpackTo(&options), "unpack failed");
+  mutate(options);
+  std::ignore = any.PackFrom(options);
+}
+
+// The same cluster written with the deprecated cluster-level protocol options.
+void useDeprecatedProtocolOptions(envoy::config::cluster::v3::Cluster& cluster) {
+  cluster.mutable_typed_extension_protocol_options()->clear();
+  auto* keepalive = cluster.mutable_http2_protocol_options()->mutable_connection_keepalive();
+  keepalive->mutable_interval()->set_seconds(4);
+  keepalive->mutable_timeout()->set_seconds(12);
+  cluster.mutable_common_http_protocol_options()->mutable_idle_timeout();
+}
+
+std::vector<OnboardingRefusal> onboardingRefusals() {
+  using HttpProtocolOptions = envoy::extensions::upstreams::http::v3::HttpProtocolOptions;
+  using Cluster = envoy::config::cluster::v3::Cluster;
+  return {
+      {"Http1",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_explicit_http_config()->mutable_http_protocol_options();
+         });
+       },
+       "must use explicit HTTP/2"},
+      {"DownstreamProtocol",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_use_downstream_protocol_config()->mutable_http2_protocol_options();
+         });
+       },
+       "must use explicit HTTP/2"},
+      {"NoKeepalive",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_explicit_http_config()
+               ->mutable_http2_protocol_options()
+               ->clear_connection_keepalive();
+         });
+       },
+       "needs an HTTP/2 connection_keepalive interval of at least 1s"},
+      {"KeepaliveWithoutInterval",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_explicit_http_config()
+               ->mutable_http2_protocol_options()
+               ->mutable_connection_keepalive()
+               ->clear_interval();
+         });
+       },
+       "needs an HTTP/2 connection_keepalive interval of at least 1s"},
+      {"KeepaliveIntervalBelowOneSecond",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           auto* interval = o.mutable_explicit_http_config()
+                                ->mutable_http2_protocol_options()
+                                ->mutable_connection_keepalive()
+                                ->mutable_interval();
+           interval->set_seconds(0);
+           interval->set_nanos(999000000);
+         });
+       },
+       "needs an HTTP/2 connection_keepalive interval of at least 1s"},
+      {"IdleTimeoutUnset",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_common_http_protocol_options()->clear_idle_timeout();
+         });
+       },
+       "needs an idle_timeout of 0"},
+      {"IdleTimeoutSet",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_common_http_protocol_options()->mutable_idle_timeout()->set_seconds(3600);
+         });
+       },
+       "needs an idle_timeout of 0"},
+      {"MaxRequestsPerConnection",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_common_http_protocol_options()
+               ->mutable_max_requests_per_connection()
+               ->set_value(100);
+         });
+       },
+       "must not set max_requests_per_connection"},
+      {"ClusterLevelMaxRequestsPerConnection",
+       [](Cluster& c) { c.mutable_max_requests_per_connection()->set_value(100); },
+       "must not set max_requests_per_connection"},
+      {"MaxConnectionDuration",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_common_http_protocol_options()->mutable_max_connection_duration()->set_seconds(
+               60);
+         });
+       },
+       "must not set max_connection_duration"},
+      {"NoThresholds", [](Cluster& c) { c.mutable_circuit_breakers()->clear_thresholds(); },
+       "needs a default-priority max_connections above 0"},
+      {"HighPriorityThresholdsOnly",
+       [](Cluster& c) {
+         c.mutable_circuit_breakers()->mutable_thresholds(0)->set_priority(
+             envoy::config::core::v3::HIGH);
+       },
+       "needs a default-priority max_connections above 0"},
+      {"DefaultThresholdsWithoutMaxConnections",
+       [](Cluster& c) {
+         auto* thresholds = c.mutable_circuit_breakers()->mutable_thresholds(0);
+         thresholds->clear_max_connections();
+         thresholds->mutable_max_requests()->set_value(8);
+       },
+       "needs a default-priority max_connections above 0"},
+      {"NoPerHostThresholds",
+       [](Cluster& c) { c.mutable_circuit_breakers()->clear_per_host_thresholds(); },
+       "needs a default-priority per_host_thresholds max_connections above 0"},
+      {"HighPriorityPerHostThresholdsOnly",
+       [](Cluster& c) {
+         c.mutable_circuit_breakers()->mutable_per_host_thresholds(0)->set_priority(
+             envoy::config::core::v3::HIGH);
+       },
+       "needs a default-priority per_host_thresholds max_connections above 0"},
+      {"MaxConnectionPools",
+       [](Cluster& c) {
+         c.mutable_circuit_breakers()
+             ->mutable_thresholds(0)
+             ->mutable_max_connection_pools()
+             ->set_value(8);
+       },
+       "must not set max_connection_pools"},
+      {"HighPriorityMaxConnectionPools",
+       [](Cluster& c) {
+         auto* high = c.mutable_circuit_breakers()->add_thresholds();
+         high->set_priority(envoy::config::core::v3::HIGH);
+         high->mutable_max_connection_pools()->set_value(8);
+       },
+       "must not set max_connection_pools"},
+      {"PerUpstreamPreconnectRatio",
+       [](Cluster& c) {
+         c.mutable_preconnect_policy()->mutable_per_upstream_preconnect_ratio()->set_value(2);
+       },
+       "must leave the preconnect ratios at 1"},
+      {"PredictivePreconnectRatio",
+       [](Cluster& c) {
+         c.mutable_preconnect_policy()->mutable_predictive_preconnect_ratio()->set_value(2);
+       },
+       "must leave the preconnect ratios at 1"},
+      {"HealthCheck",
+       [](Cluster& c) {
+         auto* health_check = c.add_health_checks();
+         health_check->mutable_timeout()->set_seconds(1);
+         health_check->mutable_interval()->set_seconds(1);
+         health_check->mutable_unhealthy_threshold()->set_value(1);
+         health_check->mutable_healthy_threshold()->set_value(1);
+         health_check->mutable_tcp_health_check();
+       },
+       "must not set health checks"},
+      {"OutlierDetection", [](Cluster& c) { c.mutable_outlier_detection(); },
+       "must not set outlier detection"},
+      {"AutoSni",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_upstream_http_protocol_options()->set_auto_sni(true);
+         });
+       },
+       "must not set auto_sni, override_auto_sni_header or auto_san_validation"},
+      {"OverrideAutoSniHeader",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_upstream_http_protocol_options()->set_override_auto_sni_header("x-sni");
+         });
+       },
+       "must not set auto_sni, override_auto_sni_header or auto_san_validation"},
+      {"AutoSanValidation",
+       [](Cluster& c) {
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           o.mutable_upstream_http_protocol_options()->set_auto_san_validation(true);
+         });
+       },
+       "must not set auto_sni, override_auto_sni_header or auto_san_validation"},
+      {"ConnectionPoolPerDownstreamConnection",
+       [](Cluster& c) { c.set_connection_pool_per_downstream_connection(true); },
+       "must not set connection_pool_per_downstream_connection"},
+      {"CloseConnectionsOnHostSetChange",
+       [](Cluster& c) {
+         c.mutable_common_lb_config()->set_close_connections_on_host_set_change(true);
+       },
+       "must not set close_connections_on_host_set_change"},
+      {"DeprecatedHttp2WithoutKeepalive",
+       [](Cluster& c) {
+         useDeprecatedProtocolOptions(c);
+         c.mutable_http2_protocol_options()->clear_connection_keepalive();
+       },
+       "needs an HTTP/2 connection_keepalive interval of at least 1s"},
+      {"DeprecatedIdleTimeoutUnset",
+       [](Cluster& c) {
+         useDeprecatedProtocolOptions(c);
+         c.mutable_common_http_protocol_options()->clear_idle_timeout();
+       },
+       "needs an idle_timeout of 0"},
+      {"ZeroMaxConnections",
+       [](Cluster& c) {
+         c.mutable_circuit_breakers()->mutable_thresholds(0)->mutable_max_connections()->set_value(
+             0);
+       },
+       "needs a default-priority max_connections above 0"},
+      {"ZeroPerHostMaxConnections",
+       [](Cluster& c) {
+         c.mutable_circuit_breakers()
+             ->mutable_per_host_thresholds(0)
+             ->mutable_max_connections()
+             ->set_value(0);
+       },
+       "needs a default-priority per_host_thresholds max_connections above 0"},
+      {"AutoConfig",
+       [](Cluster& c) {
+         useTlsTransportSocket(c);
+         mutateHttpOptions(c, [](HttpProtocolOptions& o) {
+           auto http2 = o.explicit_http_config().http2_protocol_options();
+           *o.mutable_auto_config()->mutable_http2_protocol_options() = http2;
+           o.mutable_auto_config()->mutable_http_protocol_options();
+         });
+       },
+       "must not use auto_config"},
+      {"TransportSocketMatches",
+       [](Cluster& c) {
+         auto* match = c.add_transport_socket_matches();
+         match->set_name("raw");
+         match->mutable_transport_socket()->set_name("envoy.transport_sockets.raw_buffer");
+         std::ignore = match->mutable_transport_socket()->mutable_typed_config()->PackFrom(
+             envoy::extensions::transport_sockets::raw_buffer::v3::RawBuffer());
+       },
+       "must not set transport_socket_matches or transport_socket_matcher"},
+      {"TransportSocketMatcher",
+       [](Cluster& c) { c.mutable_transport_socket_matcher()->mutable_on_no_match(); },
+       "must not set transport_socket_matches or transport_socket_matcher", false},
+      {"ProxyProtocolTransportSocket",
+       [](Cluster& c) {
+         auto* transport_socket = c.mutable_transport_socket();
+         transport_socket->set_name("envoy.transport_sockets.upstream_proxy_protocol");
+         transport_socket->mutable_typed_config()->set_type_url(
+             "type.googleapis.com/"
+             "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport");
+       },
+       "must use a raw_buffer or tls transport socket", false},
+      {"DeprecatedAutoSni",
+       [](Cluster& c) {
+         useDeprecatedProtocolOptions(c);
+         c.mutable_upstream_http_protocol_options()->set_auto_sni(true);
+       },
+       "must not set auto_sni, override_auto_sni_header or auto_san_validation"},
+  };
+}
+
+TEST_F(ReverseConnectionClusterTest, OnboardingClusterLoads) {
+  setupUpstreamExtension();
+  EXPECT_OK(loadStatus(onboardingCluster()));
+
+  auto deprecated = onboardingCluster();
+  useDeprecatedProtocolOptions(deprecated);
+  EXPECT_OK(loadStatus(deprecated));
+
+  auto explicit_ratios = onboardingCluster();
+  explicit_ratios.mutable_preconnect_policy()->mutable_per_upstream_preconnect_ratio()->set_value(
+      1);
+  explicit_ratios.mutable_preconnect_policy()->mutable_predictive_preconnect_ratio()->set_value(1);
+  EXPECT_OK(loadStatus(explicit_ratios));
+
+  auto tls = onboardingCluster();
+  useTlsTransportSocket(tls);
+  EXPECT_OK(loadStatus(tls));
+
+  auto raw_buffer = onboardingCluster();
+  raw_buffer.mutable_transport_socket()->set_name("envoy.transport_sockets.raw_buffer");
+  std::ignore = raw_buffer.mutable_transport_socket()->mutable_typed_config()->PackFrom(
+      envoy::extensions::transport_sockets::raw_buffer::v3::RawBuffer());
+  EXPECT_OK(loadStatus(raw_buffer));
+}
+
+// The protocol checks read the resolved features, so a feature set no config produces today, such
+// as HTTP/2 with HTTP/3, is refused too.
+TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHttp2) {
+  using Features = Upstream::ClusterInfo::Features;
+  NiceMock<Upstream::MockClusterInfo> info;
+  const std::vector<std::pair<uint64_t, std::string>> cases = {
+      {Features::HTTP2 | Features::USE_ALPN, "must not use auto_config"},
+      {Features::HTTP2 | Features::HTTP3 | Features::USE_ALPN, "must not use auto_config"},
+      {Features::HTTP2 | Features::HTTP3, "must use explicit HTTP/2"},
+      {Features::HTTP3, "must use explicit HTTP/2"},
+      {Features::HTTP2 | Features::USE_DOWNSTREAM_PROTOCOL, "must use explicit HTTP/2"},
+      {0, "must use explicit HTTP/2"},
+  };
+  for (const auto& [features, reason] : cases) {
+    ON_CALL(info, features()).WillByDefault(Return(features));
+    EXPECT_EQ(validateOnboardingInfo(onboardingCluster(), info).message(),
+              absl::StrCat("reverse connection cluster 'name' sets onboarding, so it ", reason))
+        << features;
+  }
+}
+
+// The onboarding checks were reviewed against every field of these two messages. A field added to
+// either fails this test until someone decides whether it splits, drains, retires or evicts the
+// pool onboarding fills, refuses it in validateOnboardingProto() or validateOnboardingInfo() if so,
+// and adds it here.
+TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
+  const auto field_names = [](const Protobuf::Descriptor& descriptor) {
+    std::set<std::string> names;
+    for (int i = 0; i < descriptor.field_count(); ++i) {
+      names.insert(std::string(descriptor.field(i)->name()));
+    }
+    return names;
+  };
+  const std::set<std::string> reviewed_cluster_fields = {
+      "alt_stat_name",
+      "circuit_breakers",
+      "cleanup_interval",
+      "close_connections_on_host_health_failure",
+      "cluster_type",
+      "common_http_protocol_options",
+      "common_lb_config",
+      "connect_timeout",
+      "connection_pool_per_downstream_connection",
+      "dns_failure_refresh_rate",
+      "dns_jitter",
+      "dns_lookup_family",
+      "dns_refresh_rate",
+      "dns_resolution_config",
+      "dns_resolvers",
+      "eds_cluster_config",
+      "filters",
+      "health_checks",
+      "http2_protocol_options",
+      "http_protocol_options",
+      "ignore_health_on_host_removal",
+      "lb_policy",
+      "lb_subset_config",
+      "least_request_lb_config",
+      "load_assignment",
+      "load_balancing_policy",
+      "lrs_report_endpoint_metrics",
+      "lrs_server",
+      "maglev_lb_config",
+      "max_requests_per_connection",
+      "metadata",
+      "name",
+      "original_dst_lb_config",
+      "outlier_detection",
+      "per_connection_buffer_high_watermark_timeout",
+      "per_connection_buffer_limit_bytes",
+      "preconnect_policy",
+      "protocol_selection",
+      "queuing_policies",
+      "respect_dns_ttl",
+      "ring_hash_lb_config",
+      "round_robin_lb_config",
+      "stats_matcher",
+      "track_cluster_stats",
+      "track_timeout_budgets",
+      "transport_socket",
+      "transport_socket_matcher",
+      "transport_socket_matches",
+      "type",
+      "typed_dns_resolver_config",
+      "typed_extension_protocol_options",
+      "upstream_bind_config",
+      "upstream_config",
+      "upstream_connection_options",
+      "upstream_http_protocol_options",
+      "use_tcp_for_dns_lookups",
+      "wait_for_warm_on_init",
+  };
+  const std::set<std::string> reviewed_http_protocol_options_fields = {
+      "auto_config",
+      "common_http_protocol_options",
+      "explicit_http_config",
+      "hash_policy",
+      "header_validation_config",
+      "http_filters",
+      "outlier_detection",
+      "request_mirror_policies",
+      "retry_policy",
+      "upstream_http_protocol_options",
+      "use_downstream_protocol_config",
+  };
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::descriptor()),
+              testing::ContainerEq(reviewed_cluster_fields));
+  EXPECT_THAT(
+      field_names(*envoy::extensions::upstreams::http::v3::HttpProtocolOptions::descriptor()),
+      testing::ContainerEq(reviewed_http_protocol_options_fields));
+}
+
+TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {
+  setupUpstreamExtension();
+  for (const OnboardingRefusal& refusal : onboardingRefusals()) {
+    auto cluster_config = onboardingCluster();
+    refusal.mutate(cluster_config);
+    const absl::Status status = loadStatus(cluster_config);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument) << refusal.name;
+    EXPECT_EQ(
+        status.message(),
+        absl::StrCat("reverse connection cluster 'name' sets onboarding, so it ", refusal.reason))
+        << refusal.name;
+
+    if (!refusal.loads_without_onboarding) {
+      continue;
+    }
+    // The same shape loads without the opt-in.
+    envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+        rev_con_config;
+    ASSERT_TRUE(cluster_config.cluster_type().typed_config().UnpackTo(&rev_con_config));
+    rev_con_config.set_onboarding(false);
+    std::ignore =
+        cluster_config.mutable_cluster_type()->mutable_typed_config()->PackFrom(rev_con_config);
+    EXPECT_OK(loadStatus(cluster_config)) << refusal.name;
+  }
+}
+
+} // namespace
 } // namespace ReverseConnection
 } // namespace Extensions
 } // namespace Envoy

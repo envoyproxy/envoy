@@ -46,6 +46,12 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "tunnel_onboarding_interface",
+    hdrs = ["tunnel_onboarding.h"],
+    deps = ["//envoy/common:pure_lib"],
+)
+
+envoy_cc_library(
     name = "handshake_initiator_lib",
     hdrs = ["handshake_initiator.h"],
     deps = [
