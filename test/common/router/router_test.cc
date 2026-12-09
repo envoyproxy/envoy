@@ -2161,6 +2161,57 @@ TEST_F(RouterTest, TimeoutBeforeFirstRequestByteReportsLocalOriginTimeout) {
   response_timeout_->invokeCallback();
 }
 
+// An upstream HTTP filter that holds the response headers, like ext_proc waiting on its server.
+class HoldResponseHeadersFilter : public Http::StreamEncoderFilter {
+public:
+  Http::Filter1xxHeadersStatus encode1xxHeaders(Http::ResponseHeaderMap&) override {
+    return Http::Filter1xxHeadersStatus::Continue;
+  }
+  Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap&, bool) override {
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+  Http::FilterDataStatus encodeData(Buffer::Instance&, bool) override {
+    return Http::FilterDataStatus::StopIterationAndBuffer;
+  }
+  Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap&) override {
+    return Http::FilterTrailersStatus::StopIteration;
+  }
+  Http::FilterMetadataStatus encodeMetadata(Http::MetadataMap&) override {
+    return Http::FilterMetadataStatus::Continue;
+  }
+  void setEncoderFilterCallbacks(Http::StreamEncoderFilterCallbacks&) override {}
+  void onDestroy() override {}
+};
+
+// If an upstream filter still holds the response headers when the response timeout fires, the host
+// already answered, so the timeout stays a connection level failure.
+TEST_F(RouterTest, TimeoutWhileFilterHoldsResponseHeadersReportsLocalOriginTimeout) {
+  auto hold_filter = std::make_shared<HoldResponseHeadersFilter>();
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamEncoderFilter(hold_filter);
+        // Fall through to the router-specified chain, which provides the codec filter.
+        return false;
+      });
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  response_decoder->decodeHeaders(
+      Http::ResponseHeaderMapPtr(new Http::TestResponseHeaderMapImpl{{":status", "200"}}), false);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
 // A retried response that ends the stream is not a completed response, so it must not clear the
 // request level failure count.
 TEST_F(RouterTest, RetriedResponseDoesNotReportRequestComplete) {

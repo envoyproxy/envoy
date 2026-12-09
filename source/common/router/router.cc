@@ -1683,11 +1683,18 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
   if (idle_timeout && !upstream_request.awaitingHeaders()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
-  // If no request byte reached the upstream yet (for example an upstream filter still holds the
-  // headers), the host never saw the request, so this is not a request level failure.
+  // A request level failure needs the host to have received the request and not yet answered. If
+  // no request byte reached the upstream (for example an upstream filter still holds the request
+  // headers), the host never saw the request. If the first response byte already arrived (for
+  // example an upstream filter such as ext_proc still holds the response headers), the host did
+  // answer. Both count as connection level failures.
   const auto upstream_info = upstream_request.streamInfo().upstreamInfo();
-  if (upstream_info == nullptr ||
-      !upstream_info->upstreamTiming().first_upstream_tx_byte_sent_.has_value()) {
+  if (upstream_info == nullptr) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  const auto& timing = upstream_info->upstreamTiming();
+  if (!timing.first_upstream_tx_byte_sent_.has_value() ||
+      timing.first_upstream_rx_byte_received_.has_value()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
   return Upstream::Outlier::Result::LocalOriginRequestTimeout;

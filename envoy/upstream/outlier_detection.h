@@ -26,11 +26,16 @@ namespace Outlier {
  */
 enum class Result {
   // Local origin errors detected by Envoy.
-  LocalOriginTimeout,             // Timed out connecting, before the upstream got the request,
-                                  // or idle after response headers. In split mode it lands on the
-                                  // connection level count, which a successful connection resets.
-                                  // Other request timeouts are reported as
-                                  // LocalOriginRequestTimeout.
+  LocalOriginTimeout,             // Timed out connecting, or any other local timeout
+                                  // that is not reported as LocalOriginRequestTimeout.
+                                  // In split mode it lands on the connection level
+                                  // count, which a successful connection resets. Only the
+                                  // http router, with the
+                                  // outlier_split_local_origin_request_failures runtime
+                                  // guard on, reports a timeout as LocalOriginRequestTimeout.
+                                  // Redis op timeouts and Dubbo server timeouts always
+                                  // report this value, even for a request the upstream
+                                  // got.
   LocalOriginConnectFailed,       // Remote host rejected the connection.
   LocalOriginConnectSuccess,      // Successfully established a connection to upstream host.
                                   // Use this code when there is another protocol on top of
