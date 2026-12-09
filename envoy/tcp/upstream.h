@@ -164,6 +164,9 @@ public:
 
   /* Called to convert underlying transport socket from non-secure mode
    * to secure mode. Implemented only by start_tls transport socket.
+   * A TCP upstream calls Network::Connection::startSecureTransport() on the upstream connection,
+   * and returns its result. Before the first switch, writing buffered clear-text bytes can run
+   * connection callbacks and close the connection.
    */
   virtual bool startUpstreamSecureTransport() PURE;
 

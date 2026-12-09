@@ -2,6 +2,8 @@
 
 #include <vector>
 
+#include "source/common/runtime/runtime_features.h"
+
 namespace Envoy {
 namespace Network {
 
@@ -313,6 +315,13 @@ absl::string_view MultiConnectionBaseImpl::localCloseReason() const {
 
 bool MultiConnectionBaseImpl::startSecureTransport() {
   if (!connect_finished_) {
+    if (!secure_transport_started_ && post_connect_state_.write_buffer_.has_value() &&
+        post_connect_state_.write_buffer_.value()->length() > 0 &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
+      // No attempt can flush the deferred bytes until a winner is chosen.
+      return false;
+    }
     per_connection_state_.start_secure_transport_ = true;
   }
   bool ret = true;
@@ -320,6 +329,9 @@ bool MultiConnectionBaseImpl::startSecureTransport() {
     if (!connection->startSecureTransport()) {
       ret = false;
     }
+  }
+  if (ret) {
+    secure_transport_started_ = true;
   }
   return ret;
 }

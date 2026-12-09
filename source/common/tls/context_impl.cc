@@ -233,9 +233,10 @@ ContextImpl::ContextImpl(
       }
 
       // Create and set the certificate expiration gauge.
+      ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, tls_certificate.certificateName());
+              scope, ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -593,9 +594,12 @@ void ContextImpl::logHandshake(SSL* ssl) const {
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
+  // The SSL objects that QUIC uses have no SslExtendedSocketInfo, so only TCP TLS connections count
+  // the local signature algorithm.
   const auto* extended_socket_info = reinterpret_cast<const Envoy::Ssl::SslExtendedSocketInfo*>(
       SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
-  const uint16_t local_sigalg_id = extended_socket_info->localSignatureAlgorithm();
+  const uint16_t local_sigalg_id =
+      extended_socket_info != nullptr ? extended_socket_info->localSignatureAlgorithm() : 0;
   if (local_sigalg_id) {
     incCounter(builtin_stat_names_->ssl_local_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_,
                absl::NullSafeStringView(
@@ -603,8 +607,10 @@ void ContextImpl::logHandshake(SSL* ssl) const {
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
-  bssl::UniquePtr<X509> cert(SSL_get_peer_certificate(ssl));
-  if (!cert.get()) {
+  // Check the CRYPTO_BUFFER chain rather than SSL_get_peer_certificate(): the latter is always
+  // null on the CRYPTO_BUFFER-based SSL objects that QUIC uses. BoringSSL leaves the chain null
+  // when the peer sends no certificate.
+  if (SSL_get0_peer_certificates(ssl) == nullptr) {
     stats_.no_certificate_.inc();
   }
 }
@@ -664,6 +670,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCertChainInformat
 
     auto detail = Utility::certificateDetails(ctx.cert_chain_.get(), ctx.getCertChainFileName(),
                                               factory_context_.timeSource());
+    detail->set_name(ctx.certificate_name_);
     auto ocsp_resp = ctx.ocsp_response_.get();
     if (ocsp_resp) {
       auto* ocsp_details = detail->mutable_ocsp_details();
