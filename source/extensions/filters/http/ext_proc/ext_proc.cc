@@ -723,9 +723,10 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
               : less_specific.processing_request_modifier_factory_cb_) {}
 
 void Filter::updateDownstreamWatermarkPushback() {
+  using PushbackState = Http::StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState;
   // For STREAMED response mode, flow control is handled by the chunk_queue size check.
   if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
-    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
+    watermark_callbacks_.setDownstreamWatermarkPushbackState(PushbackState::Disabled);
     return;
   }
 
@@ -742,14 +743,17 @@ void Filter::updateDownstreamWatermarkPushback() {
   const bool request_end_stream_for_duplex =
       decoding_state_.completeBodyAvailable() &&
       decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED;
-  watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(no_further_request_process ||
-                                                             request_end_stream_for_duplex);
+  watermark_callbacks_.setDownstreamWatermarkPushbackState(
+      (no_further_request_process || request_end_stream_for_duplex) ? PushbackState::Enabled
+                                                                    : PushbackState::Blocked);
 }
 
 void Filter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
   Http::PassThroughFilter::setDecoderFilterCallbacks(callbacks);
   filter_callbacks_ = &callbacks;
   watermark_callbacks_.setDecoderFilterCallbacks(&callbacks);
+  watermark_callbacks_.setDownstreamPushbackSkippedCallback(
+      [this]() { stats_.downstream_flow_control_pushback_skipped_.inc(); });
   decoding_state_.setDecoderFilterCallbacks(callbacks);
   const Envoy::StreamInfo::FilterStateSharedPtr& filter_state =
       callbacks.streamInfo().filterState();

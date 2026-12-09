@@ -150,6 +150,87 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, RuntimeFlagDisabledIsNoOp) {
   watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb);
 }
 
+TEST(StreamFilterSidestreamWatermarkCallbacksTest, BlockedStateSkipsPushbackAndReplaysOnEnable) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+
+  StrictMock<MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_cb;
+
+  int skipped_count = 0;
+  StreamFilterSidestreamWatermarkCallbacks watermark_callbacks;
+  watermark_callbacks.setDecoderFilterCallbacks(&decoder_callbacks);
+  watermark_callbacks.setDownstreamPushbackSkippedCallback([&]() { ++skipped_count; });
+
+  watermark_callbacks.addDownstreamWatermarkCallbacks(sidestream_cb);
+
+  // Transition Disabled -> Blocked subscribes and replays active high watermarks into the skipped
+  // callback without pushing back the side-stream.
+  EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(watermark_callbacks)))
+      .WillOnce([](DownstreamWatermarkCallbacks& cb) { cb.onAboveWriteBufferHighWatermark(); });
+  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark()).Times(0);
+  watermark_callbacks.setDownstreamWatermarkPushbackState(
+      StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState::Blocked);
+  EXPECT_EQ(1, skipped_count);
+
+  // Another high watermark while Blocked increments skipped_count; a low watermark decrements the
+  // internal count (2 -> 1) without calling the side-stream.
+  watermark_callbacks.onAboveWriteBufferHighWatermark();
+  EXPECT_EQ(2, skipped_count);
+  watermark_callbacks.onBelowWriteBufferLowWatermark();
+
+  // Transition Blocked -> Enabled replays the remaining 1 active high watermark to the side-stream
+  // without re-subscribing to decoder_callbacks.
+  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark()).Times(1);
+  watermark_callbacks.setDownstreamWatermarkPushbackState(
+      StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState::Enabled);
+  EXPECT_EQ(2, skipped_count);
+
+  // Further high watermarks while Enabled forward to the side-stream and do not increment skipped.
+  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark()).Times(1);
+  watermark_callbacks.onAboveWriteBufferHighWatermark();
+  EXPECT_EQ(2, skipped_count);
+
+  // Transition Enabled -> Blocked unwinds the 2 active high watermarks on the side-stream while
+  // staying subscribed to decoder_callbacks.
+  EXPECT_CALL(sidestream_cb, onBelowWriteBufferLowWatermark()).Times(2);
+  watermark_callbacks.setDownstreamWatermarkPushbackState(
+      StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState::Blocked);
+
+  // Transition Blocked -> Disabled unsubscribes from decoder_callbacks without unwinding again.
+  EXPECT_CALL(decoder_callbacks, removeSidestreamWatermarkCallbacks(Ref(watermark_callbacks)));
+  watermark_callbacks.setDownstreamWatermarkPushbackState(
+      StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState::Disabled);
+
+  watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb);
+}
+
+TEST(StreamFilterSidestreamWatermarkCallbacksTest, BlockedStateBeforeAddDownstreamCallbacks) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+
+  StrictMock<MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  StrictMock<MockDownstreamWatermarkCallbacks> sidestream_cb;
+
+  int skipped_count = 0;
+  StreamFilterSidestreamWatermarkCallbacks watermark_callbacks;
+  watermark_callbacks.setDecoderFilterCallbacks(&decoder_callbacks);
+  watermark_callbacks.setDownstreamPushbackSkippedCallback([&]() { ++skipped_count; });
+  watermark_callbacks.setDownstreamWatermarkPushbackState(
+      StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState::Blocked);
+
+  EXPECT_CALL(decoder_callbacks, addSidestreamWatermarkCallbacks(Ref(watermark_callbacks)))
+      .WillOnce([](DownstreamWatermarkCallbacks& cb) { cb.onAboveWriteBufferHighWatermark(); });
+  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark()).Times(0);
+  watermark_callbacks.addDownstreamWatermarkCallbacks(sidestream_cb);
+  EXPECT_EQ(1, skipped_count);
+
+  EXPECT_CALL(decoder_callbacks, removeSidestreamWatermarkCallbacks(Ref(watermark_callbacks)));
+  watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb);
+}
+
 } // namespace
 } // namespace Http
 } // namespace Envoy
