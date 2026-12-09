@@ -6155,9 +6155,13 @@ unsafe extern "C" {
  downstream connection's transport socket is of startTLS type. At the moment it is the only
  transport socket type which can be programmatically converted from non-secure to secure mode.
 
+ Before the first switch the connection writes the clear-text bytes it still buffers, so this
+ call can run the module's connection event and write buffer watermark hooks, and close the
+ connection before it returns. A false return means that no switch happened and is final when
+ the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the downstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the downstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -6172,9 +6176,13 @@ unsafe extern "C" {
  it is the only transport socket type which can be programmatically converted from non-secure
  mode to secure mode.
 
+ Before the first switch the upstream connection writes the clear-text bytes it still buffers,
+ so this call can run connection callbacks, which may reach the module's hooks, and close the
+ upstream connection before it returns. A false return means that no switch happened and is final
+ when the connection was closed. See Network::Connection::startSecureTransport() for every case.
+
  @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
- @return true if the upstream transport was successfully converted to secure mode, false
- otherwise.*/
+ @return true if secure transport is active on the upstream connection when this call returns.*/
     pub fn envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
         filter_envoy_ptr: envoy_dynamic_module_type_network_filter_envoy_ptr,
     ) -> bool;
@@ -9469,6 +9477,57 @@ unsafe extern "C" {
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_filter_state_source selects the filter state that the
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_* functions read.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_filter_state_source {
+    Stream = 0,
+    Upstream = 1,
+    Sentinel = 2147483647,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get a string field of a filter state object without serializing the object. The returned buffer
+ is borrowed from the object and may only be used during the current log callback.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the borrowed string, or an empty buffer when this returns false.
+ @return true if the field holds a string. False if the source is not one this Envoy knows, if the
+ source has no filter state, which for the upstream source includes a stream without a selected
+ upstream connection, if no object is stored under the key, if the object does not support field
+ access, if the object has no value for the field, or if the field holds a number.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut envoy_dynamic_module_type_envoy_buffer,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Get an integer field of a filter state object without serializing the object.
+
+ @param logger_envoy_ptr is the pointer to the log context.
+ @param source selects the filter state to read.
+ @param key is the filter state object key.
+ @param field is the field name understood by that object.
+ @param result receives the integer. It is left unchanged when this returns false.
+ @return true if the field holds an integer. False in the same cases as
+ envoy_dynamic_module_callback_access_logger_get_filter_state_field_string, except that a string
+ field returns false and an integer field returns true.*/
+    pub fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+        logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
+        source: envoy_dynamic_module_type_filter_state_source,
+        key: envoy_dynamic_module_type_module_buffer,
+        field: envoy_dynamic_module_type_module_buffer,
+        result: *mut i64,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
@@ -13803,7 +13862,8 @@ unsafe extern "C" {
  @return true if the operation is successful, false otherwise.
 
  Note that the buffer pointed by the pointer stored in result is owned by Envoy, and
- is guaranteed to be valid for the duration of the current host-selection callback.*/
+ is guaranteed to be valid until the end of the current host-selection callback unless the module
+ sets the same key again.*/
     pub fn envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_bytes(
         context_envoy_ptr: envoy_dynamic_module_type_cluster_lb_context_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -14942,6 +15002,23 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_lb_get_healthy_host_stat returns the value of a per-host stat
+ for a healthy host at the given priority and index.
+
+ @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
+ @param priority is the priority level.
+ @param index is the index of the host within healthy hosts.
+ @param stat is the host stat to query.
+ @return the stat value, or 0 if the host was not found or the stat is invalid.*/
+    pub fn envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+        lb_envoy_ptr: envoy_dynamic_module_type_lb_envoy_ptr,
+        priority: u32,
+        index: usize,
+        stat: envoy_dynamic_module_type_host_stat,
+    ) -> u64;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_lb_config_define_counter is called by the module during
  initialization to create a template for generating Stats::Counters with the given name and
  labels during the lifecycle of the module.
@@ -15686,7 +15763,7 @@ unsafe extern "C" {
  @param key is the key string owned by the module.
  @param value is the value string owned by the module.
  @return true if the operation was successful, false otherwise (e.g. no connection context
- available or the key already exists and is read-only).*/
+ available).*/
     pub fn envoy_dynamic_module_callback_cert_validator_set_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
         key: envoy_dynamic_module_type_module_buffer,
@@ -15701,7 +15778,8 @@ unsafe extern "C" {
 
  @param config_envoy_ptr is the verification call pointer provided to do_verify_cert_chain.
  @param key is the key string owned by the module.
- @param value_out is the output buffer where the value owned by Envoy will be stored.
+ @param value_out is the output buffer where the value owned by Envoy will be stored. The value
+ is valid until the module sets the same key again or the hook returns.
  @return true if the value was found, false otherwise.*/
     pub fn envoy_dynamic_module_callback_cert_validator_get_filter_state(
         config_envoy_ptr: envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
@@ -22398,6 +22476,489 @@ unsafe extern "C" {
  envoy_dynamic_module_callback_resource_monitor_config_scheduler_new.*/
     pub fn envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(
         scheduler_module_ptr: envoy_dynamic_module_type_resource_monitor_config_scheduler_module_ptr,
+    );
+}
+/** envoy_dynamic_module_type_socket_interface_config_envoy_ptr is a raw pointer to the
+ DynamicModuleSocketInterfaceConfig class in Envoy.
+
+ OWNERSHIP: Envoy owns the pointer. It remains valid until
+ envoy_dynamic_module_on_socket_interface_config_destroy returns, or until
+ envoy_dynamic_module_on_socket_interface_config_new returns if that returns nullptr.*/
+pub type envoy_dynamic_module_type_socket_interface_config_envoy_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_config_module_ptr is a pointer to an in-module socket
+ interface configuration.
+
+ OWNERSHIP: The module is responsible for managing the lifetime of the pointer.*/
+pub type envoy_dynamic_module_type_socket_interface_config_module_ptr = *const ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_socket_module_ptr is a pointer to the in-module state
+ of one socket the module created. Envoy passes it back on every per-socket hook and to
+ envoy_dynamic_module_on_socket_interface_socket_close. It may be null for a socket that sets no
+ envoy_dynamic_module_type_socket_interface_socket_flag.
+
+ OWNERSHIP: The module is responsible for managing the lifetime of the pointer.*/
+pub type envoy_dynamic_module_type_socket_interface_socket_module_ptr = *const ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr is a handle that reports
+ readiness events of one socket to Envoy with
+ envoy_dynamic_module_callback_socket_interface_io_ready. Envoy hands it to the module with
+ envoy_dynamic_module_on_socket_interface_set_socket_handle.
+
+ OWNERSHIP: The allocation is done by Envoy but the module is responsible for managing the
+ lifetime of the pointer, and must delete it with
+ envoy_dynamic_module_callback_socket_interface_io_ready_delete. Since its lifecycle is owned by
+ the module, this has the _module_ptr suffix.*/
+pub type envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr = *mut ::std::os::raw::c_void;
+/** envoy_dynamic_module_type_socket_interface_io_slice is one writable slice of an Envoy read
+ buffer, passed to envoy_dynamic_module_on_socket_interface_io_read. The module writes the bytes
+ it read into the slice. The memory is owned by Envoy and valid only during the call.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_socket_interface_io_slice {
+    pub ptr: *mut ::std::os::raw::c_char,
+    pub length: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_socket_interface_io_slice",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_socket_interface_io_slice>()
+        - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_socket_interface_io_slice",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_socket_interface_io_slice>()
+        - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_io_slice::ptr",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_io_slice, ptr)
+        - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_io_slice::length",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_io_slice, length)
+        - 8usize];
+};
+/** envoy_dynamic_module_type_socket_interface_address is an address the module reports for a
+ connection it hands Envoy with envoy_dynamic_module_on_socket_interface_accept.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_socket_interface_address {
+    pub address: envoy_dynamic_module_type_module_buffer,
+    pub port: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_socket_interface_address",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_socket_interface_address>()
+        - 24usize];
+    [
+        "Alignment of envoy_dynamic_module_type_socket_interface_address",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_socket_interface_address>()
+        - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_address::address",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_address, address)
+        - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_address::port",
+    ][::std::mem::offset_of!(envoy_dynamic_module_type_socket_interface_address, port)
+        - 16usize];
+};
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_socket_type mirrors the type of sockets Envoy
+ supports.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_socket_type {
+    Stream = 0,
+    Datagram = 1,
+}
+/** envoy_dynamic_module_type_socket_interface_creation_options mirrors the socket creation options
+ Envoy carries for a socket. The module decides how to honor them on its own socket.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_socket_interface_creation_options {
+    pub mptcp_enabled: bool,
+    pub max_addresses_cache_size: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_socket_interface_creation_options",
+    ][::std::mem::size_of::<
+        envoy_dynamic_module_type_socket_interface_creation_options,
+    >() - 16usize];
+    [
+        "Alignment of envoy_dynamic_module_type_socket_interface_creation_options",
+    ][::std::mem::align_of::<
+        envoy_dynamic_module_type_socket_interface_creation_options,
+    >() - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_creation_options::mptcp_enabled",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_socket_interface_creation_options, mptcp_enabled
+    ) - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_socket_interface_creation_options::max_addresses_cache_size",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_socket_interface_creation_options,
+        max_addresses_cache_size
+    ) - 8usize];
+};
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_creation_result is returned by
+ envoy_dynamic_module_on_socket_interface_socket.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_creation_result {
+    UseDefault = 0,
+    Created = 1,
+    AlreadyConnected = 2,
+    Error = 3,
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_socket_flag is a bitmask the module writes for a
+ socket it creates or accepts. A socket sets at most one flag, and only while hot restart is
+ disabled, since a hot-restarted Envoy adopts its parent's listen sockets without their module
+ state; Envoy rejects a socket that sets a flag while hot restart is enabled.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_socket_flag {
+    DelegateIo = 1,
+    HandsOverConnections = 2,
+}
+#[repr(u32)]
+/// envoy_dynamic_module_type_socket_interface_io_status is returned by the per-socket hooks.
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_io_status {
+    Success = 0,
+    Again = 1,
+    Error = 2,
+    NotImplemented = 3,
+}
+#[repr(u32)]
+/** envoy_dynamic_module_type_socket_interface_io_event is a bitmask of the readiness events the
+ module reports with envoy_dynamic_module_callback_socket_interface_io_ready.*/
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum envoy_dynamic_module_type_socket_interface_io_event {
+    Read = 1,
+    Write = 2,
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_config_new is called by the main thread when Envoy
+ creates the socket interface during server initialization, before clusters, listeners and
+ worker threads are created.
+
+ @param config_envoy_ptr is the pointer to the DynamicModuleSocketInterfaceConfig object in Envoy.
+ @param name is the socket_interface_name from the configuration. It is owned by Envoy and valid
+ only for the duration of this call.
+ @param config is the socket interface configuration bytes owned by Envoy and valid only for the
+ duration of this call.
+ @return a pointer to the in-module socket interface configuration. Returning nullptr indicates a
+ failure to initialize the module, and Envoy fails to start.*/
+    pub fn envoy_dynamic_module_on_socket_interface_config_new(
+        config_envoy_ptr: envoy_dynamic_module_type_socket_interface_config_envoy_ptr,
+        name: envoy_dynamic_module_type_envoy_buffer,
+        config: envoy_dynamic_module_type_envoy_buffer,
+    ) -> envoy_dynamic_module_type_socket_interface_config_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_config_destroy is called once the socket interface and
+ every socket the module created are gone, on the thread that releases the last of them, or
+ during startup when Envoy rejects the configuration after the module has created its own. The
+ module may be unloaded once this returns, so it must stop the threads it started before
+ returning.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.*/
+    pub fn envoy_dynamic_module_on_socket_interface_config_destroy(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_ip_family_supported is called on any thread to ask
+ whether the module supports the given address family. Envoy treats the interface as supporting
+ a family the module or the host supports, so a module that declines a family the host supports
+ leaves that family to the standard socket interface rather than disabling it. Envoy still asks
+ the module for the sockets of a family it declines, and the module returns UseDefault for them.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param domain is the address family, such as AF_INET, AF_INET6 or AF_UNIX.
+ @return true if the module supports the address family.*/
+    pub fn envoy_dynamic_module_on_socket_interface_ip_family_supported(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        domain: ::std::os::raw::c_int,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_socket is called when Envoy creates a socket, on the
+ thread that creates it. It runs concurrently on several threads, so implementations must be
+ thread-safe.
+
+ When the module creates the socket, it hands the file descriptor to Envoy, which owns and closes
+ it from the point this returns. The file descriptor must have the requested address family and
+ socket type, and an IP stream socket must take TCP_NODELAY, as TCP does; Envoy rejects one that
+ does not, as it does a flag the socket cannot use, closing
+ the file descriptor and treating the creation as failed. It must also be non-blocking, which
+ Envoy does not check: a blocking one stalls its thread. Envoy does not tell the hook whether the
+ socket becomes a listen or a client socket, and a client socket that sets HandsOverConnections
+ fails its connect at once. On an IPv6 socket, the module sets IPV6_V6ONLY to socket_v6only
+ itself, before binding it, as the standard socket interface does for both values. A module that
+ declines a family in envoy_dynamic_module_on_socket_interface_ip_family_supported is still asked
+ for that family's sockets and returns UseDefault for them.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_type is the type of the socket.
+ @param address is the address the socket is created for: the IP address or, for AF_UNIX, the
+ path, which for an abstract socket is "@" followed by the name. It is empty when Envoy creates
+ the socket without a concrete address.
+ @param port is the port of the address, or 0 for AF_UNIX sockets and empty addresses.
+ @param domain is the address family of the socket, such as AF_INET, AF_INET6 or AF_UNIX.
+ @param socket_v6only is whether the socket must be IPv6-only.
+ @param options are the socket creation options from Envoy.
+ @param fd_out is where the module writes the file descriptor of the created socket before it
+ returns Created or AlreadyConnected.
+ @param flags_out is where the module writes a bitmask of
+ envoy_dynamic_module_type_socket_interface_socket_flag values for the created socket. Envoy
+ initializes it to 0, which leaves the socket's I/O to the kernel.
+ @param socket_module_ptr_out is where the module writes the per-socket state of the created
+ socket. It is required when the socket sets a flag, and may be left null otherwise. Envoy calls
+ envoy_dynamic_module_on_socket_interface_socket_close for a non-null state.
+ @return the outcome of the creation.*/
+    pub fn envoy_dynamic_module_on_socket_interface_socket(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_type: envoy_dynamic_module_type_socket_interface_socket_type,
+        address: envoy_dynamic_module_type_envoy_buffer,
+        port: u32,
+        domain: ::std::os::raw::c_int,
+        socket_v6only: bool,
+        options: *const envoy_dynamic_module_type_socket_interface_creation_options,
+        fd_out: *mut i64,
+        flags_out: *mut u32,
+        socket_module_ptr_out: *mut envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+    ) -> envoy_dynamic_module_type_socket_interface_creation_result;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_socket_close is called on the thread that closes a
+ socket with a non-null per-socket state, after Envoy closed its file descriptor. The module
+ releases its per-socket state here; bytes it took in
+ envoy_dynamic_module_on_socket_interface_io_write and has not sent yet are its own to flush or
+ drop; since the file descriptor number may already belong to another socket, a module that
+ writes them later keeps its own dup(2) of it and closes that once done. This hook must not
+ block.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.*/
+    pub fn envoy_dynamic_module_on_socket_interface_socket_close(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_socket_duplicate is called when Envoy copies a socket
+ that sets a flag, for example a listen socket for each worker when the listener does not use
+ reuse_port, or on a listener update. The module creates the copy's file descriptor, for example
+ with dup(2), and its own per-socket state, and the copy keeps the original's flags. The file
+ descriptor must have the original's address family and type, and an IP one must take
+ TCP_NODELAY. Envoy refuses the original's own file descriptor or per-socket state, which it
+ neither closes nor releases, and closes and releases any other copy it rejects. This hook is
+ required when the module implements the I/O hooks or the accept hook.
+
+ Envoy copies a listen socket on the main thread during a listener update while the socket's
+ worker may be calling envoy_dynamic_module_on_socket_interface_accept on it, so the module
+ synchronizes the listen socket's state between the two hooks. An update that changes only the
+ listener's filter chains keeps the workers accepting on the original socket and never accepts on
+ the copy, so all copies of a listen socket hand over connections from one shared source.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket being copied.
+ @param fd_out is where the module writes the file descriptor of the copy before it returns
+ Success.
+ @param duplicate_socket_module_ptr_out is where the module writes the per-socket state of the
+ copy before it returns Success.
+ @return Success when the copy is created, or Error, in which case the copy is a socket whose
+ operations fail. A failed copy of a listen socket fails the listener that needed it, and on a
+ listener update also removes the listener it replaces.*/
+    pub fn envoy_dynamic_module_on_socket_interface_socket_duplicate(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        fd_out: *mut i64,
+        duplicate_socket_module_ptr_out: *mut envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_set_socket_handle is called for a socket that sets a
+ flag, on the thread that creates the socket, right after Envoy wraps the socket. The module
+ stores the handle, reports readiness with
+ envoy_dynamic_module_callback_socket_interface_io_ready, and deletes it with
+ envoy_dynamic_module_callback_socket_interface_io_ready_delete. This hook is required when the
+ module implements the I/O hooks or the accept hook.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param io_ready_handle_module_ptr is the readiness handle of the socket.*/
+    pub fn envoy_dynamic_module_on_socket_interface_set_socket_handle(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        io_ready_handle_module_ptr: envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_io_read is called by the worker thread of a socket that
+ sets the DelegateIo flag when Envoy reads from it. The module reads however it chooses and fills
+ the slices in order, stopping at the first slice it does not fill completely, since Envoy commits
+ the byte count as one prefix across the slices. The slices are owned by Envoy and valid only
+ during this call. This hook is required when the module implements the I/O hooks.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param slices are the writable slices of the Envoy read buffer.
+ @param num_slices is the number of slices.
+ @param peek is whether Envoy only peeks at the data, as listener filters do with MSG_PEEK, in
+ which case the module copies the bytes without consuming them. A consuming read after a peek
+ returns the peeked bytes at once, since listener filters drain them in a loop that does not
+ expect Again or the end of the stream.
+ @param bytes_transferred is where the module writes the number of bytes it wrote into the
+ slices before it returns Success. Success with 0 bytes means the end of the stream.
+ @return the outcome of the read.*/
+    pub fn envoy_dynamic_module_on_socket_interface_io_read(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        slices: *mut envoy_dynamic_module_type_socket_interface_io_slice,
+        num_slices: usize,
+        peek: bool,
+        bytes_transferred: *mut u64,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_io_write is called by the worker thread of a socket that
+ sets the DelegateIo flag when Envoy writes to it. The module takes a prefix of the bytes, in
+ order across the buffers, and stops at the first buffer it does not take completely. Envoy
+ treats Success with 0 bytes as Again. After Again, the module reports Write readiness with
+ envoy_dynamic_module_callback_socket_interface_io_ready once it can take more bytes, unless the
+ kernel signals it. Bytes the module takes count as sent, so Envoy's write buffer limits no longer
+ bound them; the module bounds what it buffers and returns Again once full. The buffers are owned
+ by Envoy and valid only during this call. This hook is required when the module implements the
+ I/O hooks.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param buffers are the buffers of bytes to write.
+ @param num_buffers is the number of buffers.
+ @param bytes_transferred is where the module writes the number of bytes it took before it
+ returns Success. Envoy clamps it to the total length of the buffers.
+ @return the outcome of the write.*/
+    pub fn envoy_dynamic_module_on_socket_interface_io_write(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        buffers: *const envoy_dynamic_module_type_envoy_buffer,
+        num_buffers: usize,
+        bytes_transferred: *mut u64,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_io_shutdown is called by the worker thread of a socket
+ that sets the DelegateIo flag when Envoy shuts down one side of it. This hook is optional even
+ when the module implements the I/O hooks; without it, Envoy calls shutdown(2) on the file
+ descriptor.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the socket.
+ @param how is the shutdown operation, such as SHUT_RD, SHUT_WR or SHUT_RDWR.
+ @return the outcome of the shutdown, or NotImplemented to have Envoy call shutdown(2) on the
+ file descriptor.*/
+    pub fn envoy_dynamic_module_on_socket_interface_io_shutdown(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        how: ::std::os::raw::c_int,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_on_socket_interface_accept is called by the worker thread of a listen
+ socket that sets the HandsOverConnections flag, in place of accept(2), after the module reported
+ Read readiness on it and while the listener accepts connections. The module hands Envoy the file
+ descriptor of an established connection, for example one it received over its own transport,
+ and Envoy runs it through the listener's filter chains like any accepted connection. Envoy keeps
+ calling this hook until it returns Again or the listener stops accepting.
+
+ From the point this returns Success, Envoy owns the file descriptor and closes it. It must be a
+ connected stream socket of the listen socket's address family, and an IP one must take
+ TCP_NODELAY, as TCP does. An AF_UNIX one needs a name, which Envoy reports as the peer address,
+ unless the module reports the peer address. Envoy rejects a file descriptor that does not, as it
+ does a flag the connection cannot use, closing the file descriptor. It also refuses the listen
+ socket's own file descriptor or per-socket state, which it neither closes nor releases. It must
+ also be non-blocking, which Envoy does not check. After Error, Envoy calls this hook again only
+ once the module reports Read or the listener is re-enabled.
+
+ This hook is optional, and independent of the I/O hooks.
+
+ @param config_module_ptr is the pointer to the in-module socket interface configuration.
+ @param socket_module_ptr is the per-socket state of the listen socket.
+ @param fd_out is where the module writes the file descriptor of the accepted connection before
+ it returns Success.
+ @param flags_out is where the module writes the flags of the accepted connection, where only
+ DelegateIo is valid. Envoy initializes it to 0.
+ @param accepted_socket_module_ptr_out is where the module writes the per-socket state of the
+ accepted connection, which follows the same rules as the state of a created socket.
+ @param local_address_out is where the module writes the local address of the connection, for
+ example the destination of a connection it received over its own transport. Envoy uses it for
+ filter chain matching only when the listener's address is a wildcard IP address or has port 0,
+ since such a listen socket is never bound and reads its address back as the wildcard; otherwise
+ the connection keeps the listener's address. Envoy initializes it to empty.
+ @param peer_address_out is where the module writes the peer address of the connection, which
+ filters such as RBAC and x-forwarded-for handling trust as the client's. On a dual-stack wildcard
+ listener, a v4-mapped peer becomes IPv4 only beside a v4-mapped local address, reported or the
+ file descriptor's, so an IPv4 client reported over a native IPv6 connection stays IPv6 and IPv4
+ rules do not match it. Envoy initializes it to empty. The memory of both addresses must stay
+ valid until the module's next accept call for the listen socket.
+ @return Success when a connection is handed over, Again when no connection is pending, or Error
+ when the accept failed.*/
+    pub fn envoy_dynamic_module_on_socket_interface_accept(
+        config_module_ptr: envoy_dynamic_module_type_socket_interface_config_module_ptr,
+        socket_module_ptr: envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        fd_out: *mut i64,
+        flags_out: *mut u32,
+        accepted_socket_module_ptr_out: *mut envoy_dynamic_module_type_socket_interface_socket_module_ptr,
+        local_address_out: *mut envoy_dynamic_module_type_socket_interface_address,
+        peer_address_out: *mut envoy_dynamic_module_type_socket_interface_address,
+    ) -> envoy_dynamic_module_type_socket_interface_io_status;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_socket_interface_io_ready reports readiness the kernel does not
+ signal, for example bytes the module read ahead into its own buffers, or a connection pending on
+ a listen socket that sets HandsOverConnections. Envoy keeps a reported Read until the matching
+ hook returns Again, and a reported Write until it delivers it, and delivers them on the socket's
+ worker while Envoy wants those events and once a connecting socket has connected, including
+ readiness reported before Envoy registered the socket with its worker.
+
+ This can be called from any thread, and is a no-op once the socket is closed.
+
+ @param io_ready_handle_module_ptr is the readiness handle of the socket handed to the module
+ with envoy_dynamic_module_on_socket_interface_set_socket_handle.
+ @param events is a bitmask of envoy_dynamic_module_type_socket_interface_io_event values.*/
+    pub fn envoy_dynamic_module_callback_socket_interface_io_ready(
+        io_ready_handle_module_ptr: envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+        events: u32,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_socket_interface_io_ready_delete deletes the readiness handle
+ created by Envoy and handed to the module with
+ envoy_dynamic_module_on_socket_interface_set_socket_handle.
+
+ This can be called from any thread, at any time. The handle holds no reference to the socket,
+ so deleting it after the socket closed is harmless, as is reporting readiness on it.
+
+ @param io_ready_handle_module_ptr is the readiness handle of the socket.*/
+    pub fn envoy_dynamic_module_callback_socket_interface_io_ready_delete(
+        io_ready_handle_module_ptr: envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
     );
 }
 /** envoy_dynamic_module_type_local_address_selector_config_envoy_ptr is a raw pointer to the

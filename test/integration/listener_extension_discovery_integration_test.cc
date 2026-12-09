@@ -448,8 +448,11 @@ TEST_P(ListenerExtensionDiscoveryIntegrationTest, BasicFailWithoutDefault) {
   test_server_->waitForCounter(
       "extension_config_discovery.tcp_listener_filter." + filter_name_ + ".config_fail", Ge(1));
   // The config failure completes warming, but the listener only starts listening once the
-  // workers add it, so wait for that before connecting.
+  // workers add it, so wait for that before connecting. The listener comes from LDS, and
+  // `waitUntilListenersReady()` only counts the listeners the server had when it was created, so
+  // it can return before this one exists.
   test_server_->waitUntilListenersReady();
+  test_server_->waitForGauge("listener_manager.workers_started", Ge(1));
   // The missing config filter will be installed and close the connection when a correction is
   // created.
   IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort(port_name_));

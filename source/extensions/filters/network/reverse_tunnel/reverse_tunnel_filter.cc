@@ -194,6 +194,7 @@ ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
               : "envoy.filters.network.reverse_tunnel"),
       required_cluster_name_(proto_config.required_cluster_name()),
       skip_rebalancing_(proto_config.skip_rebalancing()),
+      skip_detailed_stats_(proto_config.skip_detailed_stats()),
       enable_connection_limit_(proto_config.enable_connection_limit()),
       jwt_validator_(std::move(jwt_validator)),
       handshake_configurator_(std::move(handshake_configurator)) {}
@@ -633,7 +634,9 @@ void ReverseTunnelFilter::completeAcceptedConnection() {
   socket_manager->addConnectionSocket(
       pending_node_id_, pending_cluster_id_, std::move(pending_socket_), ping_seconds,
       /* rebalanced= */ config_->skipRebalancing(), pending_tenant_id_,
-      pending_initiator_worker_id_, pending_initiator_connection_id_);
+      pending_initiator_worker_id_, pending_initiator_connection_id_,
+      /* counted_for_rebalancing= */ false,
+      /* skip_detailed_stats= */ config_->skipDetailedStats());
   stats_.accepted_.inc();
   ENVOY_CONN_LOG(debug, "reverse_tunnel: registered tunnel socket for node '{}' cluster '{}'",
                  connection, pending_node_id_, pending_cluster_id_);

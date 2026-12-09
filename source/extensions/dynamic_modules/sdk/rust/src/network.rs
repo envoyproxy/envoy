@@ -671,12 +671,26 @@ pub trait EnvoyNetworkFilter {
 
   /// Signal the downstream connection to enable secure transport mode.
   /// This is done when the downstream connection's transport socket is of startTLS type.
-  /// Returns true if the downstream transport was successfully converted to secure mode.
+  /// Returns true if secure transport is active on the downstream connection.
+  ///
+  /// Before the first switch, writing buffered clear-text bytes can run connection event and
+  /// write buffer watermark hooks on the same filter and close the connection before this call
+  /// returns. Such a hook runs while the calling hook still holds `&mut self`, so two mutable
+  /// references to the filter are live at once, which is undefined behavior in Rust whatever the
+  /// module does with them. A false return means that no switch happened. See
+  /// `envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport`.
   fn start_downstream_secure_transport(&mut self) -> bool;
 
   /// Signal to the filter manager to enable secure transport mode in upstream connection.
   /// This is done when upstream connection's transport socket is of startTLS type.
-  /// Returns true if the upstream transport was successfully converted to secure mode.
+  /// Returns true if secure transport is active on the upstream connection.
+  ///
+  /// If writing buffered clear-text bytes closes the upstream connection, the proxy can close the
+  /// downstream connection and run a connection event hook on the same filter. That hook runs
+  /// while the calling hook still holds `&mut self`, so two mutable references to the filter are
+  /// live at once, which is undefined behavior in Rust whatever the module does with them. A false
+  /// return means that no switch happened. See
+  /// `envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport`.
   fn start_upstream_secure_transport(&mut self) -> bool;
 
   /// Get the current state of the connection (Open, Closing, or Closed).

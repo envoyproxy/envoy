@@ -32,13 +32,15 @@ in the router's upstream HTTP filter chain, ahead of the
 instructions. This is the upstream half of the configuration the
 :ref:`model router <config_http_ai_filters_model_router>` page shows:
 
-.. literalinclude:: _include/model-routing.yaml
-    :language: yaml
-    :lines: 70-94
-    :lineno-start: 70
-    :emphasize-lines: 10-12
-    :linenos:
-    :caption: :download:`model-routing.yaml <_include/model-routing.yaml>`
+.. yamlinclude:: _include/model-routing.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.router]
+    :emphasize:
+       typed_config.upstream_http_filters[name=envoy.filters.http.ai_protocol_manager]
+          typed_config.filters[name=envoy.http.ai_filters.route_selector]
 
 An attempt with no candidate, because the model router did not run or the
 retries outnumber the candidates, fails with a ``500``.
