@@ -420,6 +420,16 @@ TEST_F(RateLimitConfigTest, MultipleActionsAndStringHitsAddend) {
   }
 
   {
+    // A formatted cost below one truncates to zero.
+    std::vector<Envoy::RateLimit::Descriptor> descriptors;
+
+    headers_.setCopy(Http::LowerCaseString("x-test-hits-addend"), "0.5");
+    config_->populateDescriptors(headers_, nullptr, stream_info_, "", descriptors);
+    ASSERT_EQ(1, descriptors.size());
+    EXPECT_EQ(0, descriptors[0].hits_addend_.value());
+  }
+
+  {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
 
     headers_.setCopy(Http::LowerCaseString("x-test-hits-addend"), "-1");

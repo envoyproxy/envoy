@@ -372,6 +372,19 @@ Envoy will track the following statistics in *cluster.<name>.zone.<from_zone>.<t
   upstream_rq_<\*>, Counter, "Specific HTTP response codes (e.g., 201, 302, etc.)"
   upstream_rq_time, Histogram, Request time milliseconds
 
+Transport socket match statistics
+---------------------------------
+
+If a cluster has :ref:`transport_socket_matches
+<envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`, statistics are rooted at
+*cluster.<name>.* and contain the following statistics:
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket_match_reused, Counter, Total matches whose transport socket factory a cluster update reused instead of building a new one
+
 Load balancer statistics
 ------------------------
 

@@ -30,7 +30,8 @@ message UpstreamReverseConnectionSocketInterface {
   google.protobuf.UInt32Value ping_failure_threshold = 2 [(validate.rules).uint32 = {gte: 1}];
 
   // Enable detailed per-node and per-cluster statistics.
-  // When enabled, emits hidden statistics for individual nodes and clusters.
+  // When enabled, emits hidden statistics for individual nodes and clusters, except for tunnels
+  // accepted by a ``reverse_tunnel`` network filter with ``skip_detailed_stats`` set.
   // Defaults to false.
   bool enable_detailed_stats = 3;
 

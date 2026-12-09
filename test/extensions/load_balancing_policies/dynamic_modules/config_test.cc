@@ -908,6 +908,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithNullPointers) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
@@ -954,6 +957,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidPriority) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 999, 0, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 999, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
@@ -993,6 +999,9 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithInvalidHostIndex) {
 
   // Test host stat with invalid host index.
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
+                lb_ptr, 0, 999, envoy_dynamic_module_type_host_stat_RqTotal),
+            0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
                 lb_ptr, 0, 999, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
 }
@@ -1067,6 +1076,12 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksSuccessfulCases) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
             0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            0);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
+            0);
 
   // Test locality callback.
   envoy_dynamic_module_type_envoy_buffer region_result = {nullptr, 0};
@@ -1128,11 +1143,27 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqActive),
             10);
 
+  // Verify active requests via get_healthy_host_stat.
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            5);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
+
   // Verify active connections via get_host_stat.
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
             3);
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
+                lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_CxActive),
+            7);
+
+  // Verify active connections via get_healthy_host_stat.
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxActive),
+            3);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_CxActive),
             7);
 
@@ -1175,6 +1206,38 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksHostStatsAndLocality) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_get_host_stat(
                 lb_ptr, 0, 1, envoy_dynamic_module_type_host_stat_RqTotal),
             0);
+
+  // Verify healthy host stats (counters).
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxConnectFail),
+            2);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_CxTotal),
+            100);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqError),
+            3);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqSuccess),
+            42);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTimeout),
+            1);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal),
+            46);
+
+  // host3_ is in hosts_ (index 2) but excluded from healthy_hosts_ (size 2).
+  host3_->stats().rq_active_.set(9);
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 2, envoy_dynamic_module_type_host_stat_RqActive),
+            0);
+
+  // Healthy index 0 names a different host than index 0 within all hosts.
+  priority_set_.getMockHostSet(0)->healthy_hosts_ = {host2_};
+  EXPECT_EQ(envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                lb_ptr, 0, 0, envoy_dynamic_module_type_host_stat_RqActive),
+            10);
 }
 
 TEST_F(DynamicModulesLoadBalancerTest, HostHealthByAddressSuccess) {
