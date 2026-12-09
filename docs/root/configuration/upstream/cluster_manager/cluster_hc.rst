@@ -15,12 +15,8 @@ TCP health checking
 
 The type of matching performed is the following:
 
-.. code-block:: yaml
-
-
-  tcp_health_check:
-      send: {text: '0101'}
-      receive: [{text: '02'}, {text: '03'}]
+.. yamlinclude:: _include/cluster-hc-tcp.yaml
+    :path: static_resources.clusters[name=service].health_checks[0].tcp_health_check
 
 During each health check cycle, all of the "send" bytes are sent to the target server.
 

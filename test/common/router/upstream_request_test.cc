@@ -100,6 +100,43 @@ public:
     bridge = &pool_callbacks->upstreamToDownstream();
   }
 
+  void expectFilterChain(Http::StreamEncoderFilterSharedPtr encoder_filter,
+                         Http::StreamDecoderFilterSharedPtr decoder_filter) {
+    EXPECT_CALL(*router_filter_interface_.cluster_info_, createFilterChain(_))
+        .WillOnce([encoder_filter, decoder_filter](Http::FilterChainFactoryCallbacks& callbacks) {
+          if (encoder_filter != nullptr) {
+            callbacks.setFilterConfigName("encoder_filter");
+            callbacks.addStreamEncoderFilter(encoder_filter);
+          }
+          if (decoder_filter != nullptr) {
+            callbacks.setFilterConfigName("decoder_filter");
+            callbacks.addStreamDecoderFilter(decoder_filter);
+          }
+          callbacks.setFilterConfigName("codec_filter");
+          callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+          return true;
+        });
+  }
+
+  void startActiveUpstream(Http::StreamEncoderFilterSharedPtr encoder_filter,
+                           Http::StreamDecoderFilterSharedPtr decoder_filter, bool end_stream,
+                           MockGenericUpstream*& mock_upstream,
+                           GenericConnectionPoolCallbacks*& pool_callbacks) {
+    expectFilterChain(encoder_filter, decoder_filter);
+    initialize();
+    EXPECT_CALL(*conn_pool_, newStream(_))
+        .WillOnce([&pool_callbacks](GenericConnectionPoolCallbacks* callbacks) {
+          pool_callbacks = callbacks;
+        });
+    upstream_request_->acceptHeadersFromRouter(end_stream);
+    ASSERT_NE(pool_callbacks, nullptr);
+    auto mock_upstream_unique = std::make_unique<NiceMock<MockGenericUpstream>>();
+    mock_upstream = mock_upstream_unique.get();
+    EXPECT_CALL(*mock_upstream, encodeHeaders(_, end_stream)).WillOnce(Return(Http::okStatus()));
+    pool_callbacks->onPoolReady(std::move(mock_upstream_unique), host_, connection_info_provider_,
+                                stream_info_, std::nullopt);
+  }
+
   Router::MockGenericConnPool* conn_pool_{}; // Owned by the upstream request
   Http::TestRequestHeaderMapImpl downstream_request_header_map_{};
   Stats::TestUtil::TestSymbolTable symbol_table_;
@@ -373,11 +410,108 @@ TEST_F(UpstreamRequestTest, OnHostSelectedRejectionViaSendLocalReply) {
   initialize();
 
   EXPECT_CALL(*conn_pool_, newStream(_)).Times(0);
-  EXPECT_CALL(router_filter_interface_.callbacks_,
-              sendLocalReply(Http::Code::Forbidden, _, _, _, _));
+  EXPECT_CALL(router_filter_interface_.callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  // The rejected host is reported to the router like a failed pool attempt, so that retry host
+  // predicates see it.
+  EXPECT_CALL(router_filter_interface_, onUpstreamHostSelected(_, false))
+      .WillOnce(Invoke([this](Upstream::HostDescriptionConstSharedPtr host, bool) {
+        EXPECT_EQ(host_.get(), host.get());
+      }));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(403, _, _, false));
+  EXPECT_CALL(router_filter_interface_,
+              onUpstreamData(BufferString("Connection rejected"), _, true));
   upstream_request_->acceptHeadersFromRouter(false);
 
   EXPECT_TRUE(filter->on_host_selected_called_);
+  EXPECT_TRUE(upstream_request_->sentLocalReply());
+  EXPECT_TRUE(upstream_request_->routeLocalReplyThroughFilterChain());
+  EXPECT_EQ(&upstream_request_->localReplyStreamInfo(), &upstream_request_->streamInfo());
+  EXPECT_EQ(upstream_request_->streamInfo().responseCodeDetails(), "upstream_filter_rejection");
+  EXPECT_EQ(upstream_request_->upstreamHost().ptr(), host_.get());
+}
+
+// With the runtime guard disabled, an upstream filter local reply goes straight to the downstream
+// filter manager, as before upstream filter local replies were routed through the upstream filter
+// chain.
+TEST_F(UpstreamRequestTest, OnHostSelectedRejectionWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.upstream_filter_local_reply_via_upstream_filter_chain",
+        "false"}});
+  auto filter = std::make_shared<TestUpstreamFilter>();
+  filter->reject_connection_ = true;
+
+  expectFilterChain(nullptr, filter);
+  initialize();
+
+  EXPECT_CALL(*conn_pool_, newStream(_)).Times(0);
+  EXPECT_CALL(router_filter_interface_.callbacks_,
+              sendLocalReply(Http::Code::Forbidden, _, _, _, "upstream_filter_rejection"));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(_, _, _, _)).Times(0);
+  upstream_request_->acceptHeadersFromRouter(false);
+
+  EXPECT_TRUE(filter->on_host_selected_called_);
+  EXPECT_FALSE(upstream_request_->sentLocalReply());
+  EXPECT_FALSE(upstream_request_->routeLocalReplyThroughFilterChain());
+  EXPECT_EQ(&upstream_request_->localReplyStreamInfo(),
+            &router_filter_interface_.callbacks_.streamInfo());
+}
+
+// A router filter interface can opt out of routing upstream filter local replies through the
+// upstream filter chain. The local reply then goes straight to the downstream filter manager, even
+// with the runtime guard enabled.
+TEST_F(UpstreamRequestTest, OnHostSelectedRejectionWithInterfaceOptOut) {
+  EXPECT_CALL(router_filter_interface_, routeUpstreamLocalReplyThroughFilterChain())
+      .WillRepeatedly(Return(false));
+  auto filter = std::make_shared<TestUpstreamFilter>();
+  filter->reject_connection_ = true;
+
+  expectFilterChain(nullptr, filter);
+  initialize();
+
+  EXPECT_CALL(*conn_pool_, newStream(_)).Times(0);
+  EXPECT_CALL(router_filter_interface_.callbacks_,
+              sendLocalReply(Http::Code::Forbidden, _, _, _, "upstream_filter_rejection"));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(_, _, _, _)).Times(0);
+  upstream_request_->acceptHeadersFromRouter(false);
+
+  EXPECT_TRUE(filter->on_host_selected_called_);
+  EXPECT_FALSE(upstream_request_->sentLocalReply());
+  EXPECT_FALSE(upstream_request_->routeLocalReplyThroughFilterChain());
+  EXPECT_EQ(&upstream_request_->localReplyStreamInfo(),
+            &router_filter_interface_.callbacks_.streamInfo());
+}
+
+// With the opt-out, the codec filter records a protocol error on the downstream stream info and
+// its local reply goes to the downstream filter manager.
+TEST_F(UpstreamRequestTest, CodecFilterProtocolErrorWithInterfaceOptOut) {
+  EXPECT_CALL(router_filter_interface_, routeUpstreamLocalReplyThroughFilterChain())
+      .WillRepeatedly(Return(false));
+  expectFilterChain(nullptr, nullptr);
+  initialize();
+
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  EXPECT_CALL(*conn_pool_, newStream(_))
+      .WillOnce([&pool_callbacks](GenericConnectionPoolCallbacks* callbacks) {
+        pool_callbacks = callbacks;
+      });
+  upstream_request_->acceptHeadersFromRouter(true);
+  ASSERT_NE(pool_callbacks, nullptr);
+
+  auto mock_upstream = std::make_unique<NiceMock<MockGenericUpstream>>();
+  EXPECT_CALL(*mock_upstream, encodeHeaders(_, true))
+      .WillOnce(Return(Http::codecClientError("missing required header")));
+  EXPECT_CALL(router_filter_interface_.callbacks_,
+              sendLocalReply(Http::Code::ServiceUnavailable, _, _, _, _));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(_, _, _, _)).Times(0);
+  pool_callbacks->onPoolReady(std::move(mock_upstream), host_, connection_info_provider_,
+                              stream_info_, std::nullopt);
+
+  EXPECT_FALSE(upstream_request_->sentLocalReply());
+  EXPECT_TRUE(router_filter_interface_.callbacks_.streamInfo().hasResponseFlag(
+      StreamInfo::CoreResponseFlag::DownstreamProtocolError));
+  EXPECT_FALSE(upstream_request_->streamInfo().hasResponseFlag(
+      StreamInfo::CoreResponseFlag::DownstreamProtocolError));
 }
 
 TEST_F(UpstreamRequestTest, OnHostSelectedMultipleCallbacksStopsAfterSendLocalReply) {
@@ -397,12 +531,99 @@ TEST_F(UpstreamRequestTest, OnHostSelectedMultipleCallbacksStopsAfterSendLocalRe
   initialize();
 
   EXPECT_CALL(*conn_pool_, newStream(_)).Times(0);
-  EXPECT_CALL(router_filter_interface_.callbacks_,
-              sendLocalReply(Http::Code::Forbidden, _, _, _, _));
+  EXPECT_CALL(router_filter_interface_.callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(403, _, _, false));
+  EXPECT_CALL(router_filter_interface_,
+              onUpstreamData(BufferString("Connection rejected"), _, true));
   upstream_request_->acceptHeadersFromRouter(false);
 
   EXPECT_TRUE(filter1->on_host_selected_called_);
   EXPECT_FALSE(filter2->on_host_selected_called_);
+}
+
+TEST_F(UpstreamRequestTest, DecodeHeadersLocalReplyPassesThroughEncoderFilter) {
+  auto encoder_filter = std::make_shared<NiceMock<Http::MockStreamEncoderFilter>>();
+  auto decoder_filter = std::make_shared<NiceMock<Http::MockStreamDecoderFilter>>();
+
+  expectFilterChain(encoder_filter, decoder_filter);
+  initialize();
+
+  EXPECT_CALL(*conn_pool_, newStream(_));
+  EXPECT_CALL(*conn_pool_, cancelAnyPendingStream()).WillOnce(Return(true));
+  EXPECT_CALL(*decoder_filter, decodeHeaders(_, true)).WillOnce([&](Http::RequestHeaderMap&, bool) {
+    decoder_filter->callbacks_->sendLocalReply(Http::Code::BadRequest, "bad request", nullptr,
+                                               std::nullopt, "decoder_local_reply");
+    return Http::FilterHeadersStatus::StopIteration;
+  });
+  EXPECT_CALL(*encoder_filter, encodeHeaders(_, false))
+      .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
+        headers.addCopy(Http::LowerCaseString("x-upstream-encoder"), "true");
+        return Http::FilterHeadersStatus::Continue;
+      });
+  EXPECT_CALL(*encoder_filter, encodeData(BufferString("bad request"), true))
+      .WillOnce(Return(Http::FilterDataStatus::Continue));
+
+  EXPECT_CALL(router_filter_interface_.callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(400, _, _, false))
+      .WillOnce([](uint64_t, Http::ResponseHeaderMapPtr&& headers, UpstreamRequest&, bool) {
+        EXPECT_EQ(
+            headers->get(Http::LowerCaseString("x-upstream-encoder"))[0]->value().getStringView(),
+            "true");
+      });
+  EXPECT_CALL(router_filter_interface_, onUpstreamData(BufferString("bad request"), _, true));
+
+  upstream_request_->acceptHeadersFromRouter(true);
+
+  EXPECT_TRUE(upstream_request_->sentLocalReply());
+  EXPECT_EQ(0U, upstream_request_->streamInfo().bytesReceived());
+  EXPECT_EQ(upstream_request_->streamInfo().responseCodeDetails(), "decoder_local_reply");
+
+  // A late local reply after cleanUp() destroys the filters is safely ignored.
+  upstream_request_->cleanUp();
+  decoder_filter->callbacks_->sendLocalReply(Http::Code::InternalServerError, "after destroy",
+                                             nullptr, std::nullopt, "ignored_details");
+  EXPECT_EQ(upstream_request_->streamInfo().responseCodeDetails(), "decoder_local_reply");
+}
+
+// An upstream filter local reply in decodeData resets the active upstream stream, drops any
+// deferred readDisable() queued while downstream was above high watermark, and runs upstream
+// encoder filters before forwarding to the router.
+TEST_F(UpstreamRequestTest,
+       DecodeDataLocalReplyResetsUpstreamDropsDeferredReadDisableAndRunsEncoderFilter) {
+  auto encoder_filter = std::make_shared<NiceMock<Http::MockStreamEncoderFilter>>();
+  auto decoder_filter = std::make_shared<NiceMock<Http::MockStreamDecoderFilter>>();
+  EXPECT_CALL(*decoder_filter, decodeHeaders(_, false))
+      .WillOnce(Return(Http::FilterHeadersStatus::Continue));
+
+  MockGenericUpstream* mock_upstream = nullptr;
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  startActiveUpstream(encoder_filter, decoder_filter, false, mock_upstream, pool_callbacks);
+
+  // Queue a deferred upstream readDisable() before the response starts; clearRequestEncoder() must
+  // drop it when the local reply resets the upstream.
+  ASSERT_EQ(1U, router_filter_interface_.callbacks_.callbacks_.size());
+  ON_CALL(router_filter_interface_, downstreamResponseStarted()).WillByDefault(Return(false));
+  EXPECT_CALL(*mock_upstream, readDisable(_)).Times(0);
+  router_filter_interface_.callbacks_.callbacks_.front()->onAboveWriteBufferHighWatermark();
+
+  EXPECT_CALL(*decoder_filter, decodeData(_, true)).WillOnce([&](Buffer::Instance&, bool) {
+    decoder_filter->callbacks_->sendLocalReply(Http::Code::PayloadTooLarge, "too large", nullptr,
+                                               std::nullopt, "data_local_reply");
+    return Http::FilterDataStatus::StopIterationNoBuffer;
+  });
+  EXPECT_CALL(*mock_upstream, resetStream());
+  EXPECT_CALL(*encoder_filter, encodeHeaders(_, false))
+      .WillOnce(Return(Http::FilterHeadersStatus::Continue));
+  EXPECT_CALL(*encoder_filter, encodeData(BufferString("too large"), true))
+      .WillOnce(Return(Http::FilterDataStatus::Continue));
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(413, _, _, false));
+  EXPECT_CALL(router_filter_interface_, onUpstreamData(BufferString("too large"), _, true));
+
+  Buffer::OwnedImpl body("request body");
+  upstream_request_->acceptDataFromRouter(body, true);
+
+  EXPECT_TRUE(upstream_request_->sentLocalReply());
+  EXPECT_EQ(upstream_request_->streamInfo().responseCodeDetails(), "data_local_reply");
 }
 
 TEST_F(UpstreamRequestTest, ReentrantResetDuringDecodeData) {
@@ -493,6 +714,94 @@ TEST_F(UpstreamRequestTest, CompletedCodecStreamIsNotResetOnDestroy) {
                         true);
 
   EXPECT_CALL(*mock_upstream_ptr, resetStream()).Times(0);
+  upstream_request_.reset();
+}
+
+// Upstream filter local replies reset the upstream before the reply is encoded back through the
+// upstream filter chain. Response buffer watermark callbacks raised while encoding that reply must
+// not touch the cleared upstream.
+TEST_F(UpstreamRequestTest, CodecFilterWatermarksAfterUpstreamResetAreNoops) {
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  std::shared_ptr<UpstreamCodecFilter> codec_filter;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, &codec_filter);
+
+  EXPECT_CALL(*mock_upstream_ptr, readDisable(_)).Times(0);
+  EXPECT_CALL(*mock_upstream_ptr, resetStream());
+  upstream_request_->resetStream();
+
+  codec_filter->onAboveWriteBufferHighWatermark();
+  codec_filter->onBelowWriteBufferLowWatermark();
+  upstream_request_.reset();
+}
+
+// When an upstream encoder filter triggers sendLocalReply() inside encodeHeaders(),
+// setResponseHeaders() must retain the superseded header map rather than freeing it while
+// encodeHeaders() still holds a reference on the stack. The superseded map shares the deferred
+// deletion of the current response headers, so it outlives the UpstreamRequest.
+TEST_F(UpstreamRequestTest, EncoderFilterLocalReplyDuringEncodeHeadersKeepsOriginalHeadersAlive) {
+  class DestructionTrackingResponseHeaderMap : public Http::TestResponseHeaderMapImpl {
+  public:
+    DestructionTrackingResponseHeaderMap(
+        std::initializer_list<std::pair<std::string, std::string>> values, bool& destroyed)
+        : Http::TestResponseHeaderMapImpl(values), destroyed_(destroyed) {}
+    ~DestructionTrackingResponseHeaderMap() override { destroyed_ = true; }
+
+  private:
+    bool& destroyed_;
+  };
+
+  auto encoder_filter = std::make_shared<NiceMock<Http::MockStreamEncoderFilter>>();
+  MockGenericUpstream* mock_upstream = nullptr;
+  GenericConnectionPoolCallbacks* pool_callbacks = nullptr;
+  startActiveUpstream(encoder_filter, nullptr, true, mock_upstream, pool_callbacks);
+
+  bool original_headers_destroyed = false;
+  bool destroyed_while_on_stack = false;
+  EXPECT_CALL(*encoder_filter, encodeHeaders(_, false))
+      .WillOnce([&](Http::ResponseHeaderMap&, bool) {
+        encoder_filter->callbacks_->sendLocalReply(Http::Code::BadGateway, "bad response", nullptr,
+                                                   std::nullopt, "encoder_local_reply");
+        destroyed_while_on_stack = original_headers_destroyed;
+        return Http::FilterHeadersStatus::StopIteration;
+      });
+  EXPECT_CALL(*mock_upstream, resetStream());
+  EXPECT_CALL(router_filter_interface_, onUpstreamHeaders(502, _, _, false));
+  EXPECT_CALL(router_filter_interface_, onUpstreamData(BufferString("bad response"), _, true));
+
+  auto original_headers = std::make_unique<DestructionTrackingResponseHeaderMap>(
+      std::initializer_list<std::pair<std::string, std::string>>{{":status", "200"}},
+      original_headers_destroyed);
+  pool_callbacks->upstreamToDownstream().decodeHeaders(std::move(original_headers), false);
+
+  EXPECT_FALSE(destroyed_while_on_stack);
+  upstream_request_.reset();
+  EXPECT_FALSE(original_headers_destroyed);
+  router_filter_interface_.callbacks_.dispatcher_.clearDeferredDeleteList();
+  EXPECT_TRUE(original_headers_destroyed);
+}
+
+// When both last_upstream_tx_byte_sent_ and last_upstream_rx_byte_received_ are set,
+// UpstreamRequest::resetStream() skips resetting the completed codec stream, but must still call
+// clearRequestEncoder() so subsequent callbacks do not access a released upstream.
+TEST_F(UpstreamRequestTest, ResetStreamClearsRequestEncoderAfterUpstreamTxAndRxComplete) {
+  MockGenericUpstream* mock_upstream_ptr = nullptr;
+  UpstreamToDownstream* bridge = nullptr;
+  std::shared_ptr<UpstreamCodecFilter> codec_filter;
+  setupUpstreamAndGetBridge(mock_upstream_ptr, bridge, &codec_filter);
+
+  auto& time_system = router_filter_interface_.callbacks_.dispatcher_.globalTimeSystem();
+  auto& timing = upstream_request_->streamInfo().upstreamInfo()->upstreamTiming();
+  timing.onLastUpstreamTxByteSent(time_system);
+  timing.onFirstUpstreamRxByteReceived(time_system);
+  timing.onLastUpstreamRxByteReceived(time_system);
+
+  EXPECT_CALL(*mock_upstream_ptr, resetStream()).Times(0);
+  EXPECT_CALL(*mock_upstream_ptr, readDisable(_)).Times(0);
+  upstream_request_->resetStream();
+
+  codec_filter->onAboveWriteBufferHighWatermark();
+  codec_filter->onBelowWriteBufferLowWatermark();
   upstream_request_.reset();
 }
 

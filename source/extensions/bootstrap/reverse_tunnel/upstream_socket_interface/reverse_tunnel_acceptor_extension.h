@@ -17,6 +17,7 @@
 #include "envoy/registry/registry.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/stats/scope.h"
+#include "envoy/stats/stats_macros.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/thread_local/thread_local.h"
 
@@ -39,6 +40,21 @@ namespace ReverseConnection {
 class UpstreamSocketManager;
 class ReverseTunnelAcceptorExtension;
 class ReverseTunnelAcceptor;
+
+/**
+ * Closes of idle reverse tunnels, one counter per close reason, named after the reason's
+ * close_reason value in the lifecycle log.
+ */
+#define ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(COUNTER)                                               \
+  COUNTER(idle_peer_close)                                                                         \
+  COUNTER(idle_read_error)                                                                         \
+  COUNTER(idle_ping_write_failure)                                                                 \
+  COUNTER(idle_ping_timeout)                                                                       \
+  COUNTER(idle_unexpected_data)
+
+struct ReverseTunnelIdleCloseStats {
+  ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(GENERATE_COUNTER_STRUCT)
+};
 
 /**
  * Thread local storage for ReverseTunnelAcceptor.
@@ -139,6 +155,11 @@ public:
   uint32_t pingFailureThreshold() const { return ping_failure_threshold_; }
 
   /**
+   * @return the process-wide counters of idle tunnel closes, under <stat_prefix>.idle_close.
+   */
+  ReverseTunnelIdleCloseStats& idleCloseStats() { return idle_close_stats_; }
+
+  /**
    * Synchronous version for admin API endpoints that require immediate response on reverse
    * connection stats.
    * @param timeout_ms maximum time to wait for aggregation completion
@@ -178,7 +199,8 @@ public:
    * @param increment whether to increment (true) or decrement (false) the connection count.
    */
   void updateConnectionStats(const std::string& node_id, const std::string& cluster_id,
-                             bool increment, bool tenant_isolation_enabled = false);
+                             bool increment, bool tenant_isolation_enabled = false,
+                             bool emit_detailed_stats = true);
 
   /**
    * Get per-worker connection stats for debugging.
@@ -304,6 +326,7 @@ private:
   std::unique_ptr<ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>> tls_slot_;
   ReverseTunnelAcceptor* socket_interface_;
   std::string stat_prefix_;
+  ReverseTunnelIdleCloseStats idle_close_stats_;
   uint32_t ping_failure_threshold_{3};
   bool enable_detailed_stats_{false};
   bool enable_tenant_isolation_{false};

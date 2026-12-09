@@ -2,6 +2,7 @@
 // generally should not change or remove existing tests.
 
 #include <algorithm>
+#include <cstddef>
 #include <iostream>
 
 #include "envoy/config/core/v3/base.pb.h"
@@ -1881,6 +1882,14 @@ public:
     }
     EXPECT_TRUE(upstream_request_->complete());
     processResponseHeadersMessage(*grpc_upstreams_[0], true, std::nullopt);
+    // Envoy half closes the stream to the processor of the first attempt, and resets it if the
+    // processor has not closed it by a timeout. Close it, so that it is not reset later on, on
+    // the thread of the fake upstream, while the test frees it.
+    ASSERT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
+    processor_stream_->finishGrpcStream(Grpc::Status::Ok);
+    // The retry has its own stream to the processor. The first is kept until the end of the
+    // test, as the fake upstream may still be closing it.
+    FakeStreamPtr first_processor_stream = std::move(processor_stream_);
     // Upstream receives a retry request and returns a 200 response, which should not trigger a
     // retry.
     ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
@@ -6323,6 +6332,173 @@ TEST_P(ExtProcIntegrationTest, StreamedBodyCompleteBeforeHeadersUnsetChunkSizePa
   verifyDownstreamResponse(*response, 200);
   EXPECT_THAT(response->headers(), ContainsHeader("x-resp-body-header", "from-resp-body"));
   EXPECT_EQ(response->body(), "mutated_response_body");
+}
+
+// In STREAMED mode, downstream high watermark pushes back upstream without pausing the side-stream.
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyInStreamedMode) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::STREAMED);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  processRequestBodyMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+  // Send a small first chunk and mutate it into a large body while downstream reads are disabled
+  // so downstream high watermark fires and pauses upstream (cluster_0), not the side-stream.
+  constexpr size_t kSmallChunkSize = 10;
+  constexpr size_t kLargeDataSize = 128 * 1024;
+  upstream_request_->encodeData(kSmallChunkSize, /*end_stream=*/false);
+
+  const std::string mutated_body(kLargeDataSize, 'a');
+  std::string expected_body;
+  processResponseBodyMessage(*grpc_upstreams_[0], /*first_message=*/false,
+                             [&mutated_body](const HttpBody& body, BodyResponse& body_resp) {
+                               EXPECT_FALSE(body.end_of_stream());
+                               body_resp.mutable_response()->mutable_body_mutation()->set_body(
+                                   mutated_body);
+                               return true;
+                             });
+  expected_body.append(mutated_body);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  // Resume downstream reads so upstream unpauses and can deliver the final chunk.
+  codec_client_->connection()->readDisable(false);
+  upstream_request_->encodeData(kSmallChunkSize, /*end_stream=*/true);
+
+  bool end_stream = false;
+  while (!end_stream) {
+    processResponseBodyMessage(
+        *grpc_upstreams_[0], /*first_message=*/false,
+        [&end_stream, &mutated_body](const HttpBody& body, BodyResponse& body_resp) {
+          end_stream = body.end_of_stream();
+          body_resp.mutable_response()->mutable_body_mutation()->set_body(mutated_body);
+          return true;
+        });
+    expected_body.append(mutated_body);
+  }
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), expected_body);
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyWhenNoBody) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::NONE);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+  constexpr size_t kLargeDataSize = 64 * 1024;
+  const std::string response_body(kLargeDataSize, 'x');
+  upstream_request_->encodeData(response_body, /*end_stream=*/true);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  codec_client_->connection()->readDisable(false);
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), response_body);
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyWithHeadersTrailers) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::NONE, /*send_headers=*/true,
+                                     /*send_trailers=*/true);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+
+  constexpr size_t kLargeDataSize = 96 * 1024;
+  const std::string response_body(kLargeDataSize, 'x');
+  upstream_request_->encodeData(response_body, /*end_stream=*/false);
+  // The response data buffered above won't block the header response.
+  timeSystem().advanceTimeWaitImpl(20ms);
+  processResponseHeadersMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
+
+  upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"x-test-trailers", "Yes"}});
+  processResponseTrailersMessage(*grpc_upstreams_[0], /*first_message=*/false, std::nullopt);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  codec_client_->connection()->readDisable(false);
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), response_body);
+  ASSERT_TRUE(response->trailers());
+  EXPECT_THAT(*(response->trailers()), ContainsHeader("x-test-trailers", "Yes"));
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamWithBodyAndHeaders) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::STREAMED, /*send_headers=*/true,
+                                     /*send_trailers=*/false);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  processRequestBodyMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+
+  constexpr size_t kLargeDataSize = 80 * 1024;
+  const std::string response_body(kLargeDataSize, 'x');
+  upstream_request_->encodeData(response_body, /*end_stream=*/true);
+  timeSystem().advanceTimeWaitImpl(20ms);
+  processResponseHeadersMessage(*grpc_upstreams_[0], /*first_message=*/false, std::nullopt);
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  bool end_stream = false;
+  while (!end_stream) {
+    processResponseBodyMessage(*grpc_upstreams_[0], /*first_message=*/false,
+                               [&end_stream](const HttpBody& body, BodyResponse&) {
+                                 end_stream = body.end_of_stream();
+                                 return true;
+                               });
+  }
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  codec_client_->connection()->readDisable(false);
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), response_body);
+  cleanupUpstreamAndDownstream();
 }
 
 TEST_P(ExtProcIntegrationTest, ThreeExtProcFiltersInRequestProcessingStreamed) {
