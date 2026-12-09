@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -275,6 +276,16 @@ protected:
   }
 
   OptRef<const MonotonicTime> findStartTime(int fd) { return socket_manager_->findStartTime(fd); }
+
+  // Arms or disarms the timer that waits for the response to fd's ping.
+  void setPingResponseTimer(int fd, bool armed) {
+    Event::Timer& timer = *socket_manager_->fd_to_timer_map_.at(fd);
+    if (armed) {
+      timer.enableTimer(std::chrono::seconds(15));
+    } else {
+      timer.disableTimer();
+    }
+  }
 
   // Expects each idle close counter at its count in `expected`, and every other one at zero.
   void expectIdleCloses(const absl::flat_hash_map<std::string, uint64_t>& expected) {
@@ -3065,6 +3076,456 @@ TEST_F(TestUpstreamSocketManager, SkipDetailedStatsCountsOnlyNormalSocketsOfANod
 
   socket_manager_->markSocketDead(402);
   EXPECT_EQ(node_gauge(), 0);
+}
+
+// --- Onboarding tests ---
+
+namespace {
+
+// Stands in for a reverse connection cluster: runs connect_ where the pool's connect would run, and
+// returns result_.
+class FakeTunnelOnboarding : public TunnelOnboarding {
+public:
+  TunnelOnboardingResult onboardTunnel(const std::string& node_id) override {
+    node_ids_.push_back(node_id);
+    if (connect_) {
+      connect_(node_id);
+    }
+    return result_;
+  }
+
+  std::function<void(const std::string&)> connect_;
+  TunnelOnboardingResult result_{TunnelOnboardingResult::Onboarded};
+  std::vector<std::string> node_ids_;
+};
+
+} // namespace
+
+TEST_F(TestUpstreamSocketManager, OnboardingTakesTheSlottedSocketWhileAnOlderOneStaysParked) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(501),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(502),
+                                       std::chrono::seconds(30));
+
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    EXPECT_TRUE(socket_manager_->onboardingSlotArmed());
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+    // A second connect in the same call finds the slot empty.
+    EXPECT_EQ(socket_manager_->takeOnboardingSocket(node_id), nullptr);
+  };
+  EXPECT_EQ(socket_manager_->onboardSocket(502, onboarding), TunnelOnboardingResult::Onboarded);
+  EXPECT_FALSE(socket_manager_->onboardingSlotArmed());
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+
+  ASSERT_NE(taken, nullptr);
+  EXPECT_EQ(taken->ioHandle().fdDoNotUse(), 502);
+  EXPECT_FALSE(verifyFDToSocketItMap(502));
+  EXPECT_FALSE(verifyFDToEventMap(502));
+  EXPECT_FALSE(verifyFDToTimerMap(502));
+  EXPECT_FALSE(verifyFDToPingSendTimerMap(502));
+  // The onboarded socket stays tracked for its node until it closes.
+  EXPECT_TRUE(verifyFDToNodeMap(502));
+  EXPECT_EQ(getNodeToActiveFdCount("node-a"), 2);
+
+  EXPECT_TRUE(verifyFDToSocketItMap(501));
+  EXPECT_EQ(verifyAcceptedReverseConnectionsMap("node-a"), 1);
+  auto parked = socket_manager_->getConnectionSocket("node-a");
+  ASSERT_NE(parked, nullptr);
+  EXPECT_EQ(parked->ioHandle().fdDoNotUse(), 501);
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingHandsNoSocketToAnotherNodesHost) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(601),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-b", "cluster-a", createMockSocket(602),
+                                       std::chrono::seconds(30));
+
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string&) {
+    EXPECT_EQ(socket_manager_->takeOnboardingSocket("node-b"), nullptr);
+    // The refused take empties the slot too.
+    EXPECT_EQ(socket_manager_->takeOnboardingSocket("node-a"), nullptr);
+  };
+  // The pool opened a connection, but it took no socket.
+  EXPECT_EQ(socket_manager_->onboardSocket(601, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_TRUE(verifyFDToSocketItMap(601));
+  EXPECT_TRUE(verifyFDToSocketItMap(602));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingSlotEmptiedByACloseLeavesTheOlderSocketParked) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(701),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(702),
+                                       std::chrono::seconds(30));
+
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    socket_manager_->markSocketDead(702);
+    EXPECT_TRUE(socket_manager_->onboardingSlotArmed());
+    EXPECT_EQ(socket_manager_->takeOnboardingSocket(node_id), nullptr);
+  };
+  EXPECT_EQ(socket_manager_->onboardSocket(702, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_TRUE(verifyFDToSocketItMap(701));
+  EXPECT_EQ(verifyAcceptedReverseConnectionsMap("node-a"), 1);
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketThatIsNotParked) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(801),
+                                       std::chrono::seconds(30));
+  auto checked_out = socket_manager_->getConnectionSocket("node-a");
+  ASSERT_NE(checked_out, nullptr);
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(802),
+                                       std::chrono::seconds(30));
+  socket_manager_->markSocketDraining(802);
+
+  FakeTunnelOnboarding onboarding;
+  for (const int fd : {801, 802, 803}) {
+    EXPECT_EQ(socket_manager_->onboardSocket(fd, onboarding), TunnelOnboardingResult::NotParked)
+        << fd;
+  }
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(802));
+}
+
+// A response that arrives after the hand-off, split across reads, would reach the HTTP/2 codec.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingAwaitsItsResponse) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(951),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  setPingResponseTimer(951, true);
+  EXPECT_EQ(socket_manager_->onboardSocket(951, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(951));
+
+  // Once the ping is answered, the socket can be handed over.
+  setPingResponseTimer(951, false);
+  EXPECT_EQ(socket_manager_->onboardSocket(951, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// A ping that timed out below the miss threshold has no armed response timer, but its response
+// can still arrive.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingTimedOutUnanswered) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(955),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->onPingTimeout(955);
+  ASSERT_TRUE(verifyFDToSocketItMap(955));
+  setPingResponseTimer(955, false);
+  EXPECT_EQ(socket_manager_->onboardSocket(955, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(955));
+
+  // Once the response arrives, the socket can be handed over.
+  readOnIdleSocket(955, "RPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(955, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// The late response to a ping that timed out arrives after the next ping went out, whose own
+// response is still to come.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPingStillUnanswered) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(957),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->sendPingForConnection(957);
+  socket_manager_->onPingTimeout(957);
+  socket_manager_->sendPingForConnection(957);
+  readOnIdleSocket(957, "RPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(957, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+
+  readOnIdleSocket(957, "RPING");
+  EXPECT_EQ(socket_manager_->onboardSocket(957, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// The hand-off removes the socket's read event and per-fd state, so a call from inside that
+// event's read, before the read is done with them, is refused.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnReadEvent) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(959),
+                                       std::chrono::seconds(30));
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  socket_manager_->addConnectionSocket("node-b", "cluster-a", createMockSocket(960),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding other_onboarding;
+  TunnelOnboardingResult inside = TunnelOnboardingResult::Onboarded;
+  TunnelOnboardingResult other = TunnelOnboardingResult::NotEnabled;
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(io_handle, fdDoNotUse()).WillRepeatedly(Return(959));
+  EXPECT_CALL(io_handle, read(_, _))
+      .WillOnce([&](Buffer::Instance& buffer, std::optional<uint64_t>) {
+        inside = socket_manager_->onboardSocket(959, onboarding);
+        // Another socket's onboarding is not refused.
+        other = socket_manager_->onboardSocket(960, other_onboarding);
+        buffer.add("RPING");
+        return Api::IoCallUint64Result{5, Api::IoError::none()};
+      });
+  socket_manager_->onPingResponse(io_handle);
+  EXPECT_EQ(inside, TunnelOnboardingResult::NotParked);
+  EXPECT_EQ(other, TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(other_onboarding.node_ids_, ElementsAre("node-b"));
+  EXPECT_EQ(taken, nullptr);
+  EXPECT_TRUE(verifyFDToSocketItMap(959));
+
+  // Outside the read event, the same socket is handed over.
+  EXPECT_EQ(socket_manager_->onboardSocket(959, onboarding), TunnelOnboardingResult::Onboarded);
+  EXPECT_NE(taken, nullptr);
+}
+
+// Once the read is done with the socket's state, a hand-off is allowed. The re-arm stands in for
+// a caller that hands the socket over there, since a real re-arm calls nothing back.
+TEST_F(TestUpstreamSocketManager, OnboardingIsAllowedFromTheReadEventsFinalRearm) {
+  auto* file_event = new NiceMock<Event::MockFileEvent>();
+  EXPECT_CALL(dispatcher_, createFileEvent_(963, _, Event::PlatformDefaultTriggerType, _))
+      .WillOnce(Return(file_event));
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(963),
+                                       std::chrono::seconds(30));
+  // No connect takes the socket here, so the event is not destroyed inside its own call.
+  FakeTunnelOnboarding onboarding;
+  TunnelOnboardingResult at_rearm = TunnelOnboardingResult::NotEnabled;
+  EXPECT_CALL(*file_event, registerEventIfEmulatedEdge(Event::FileReadyType::Read))
+      .WillOnce([&](uint32_t) { at_rearm = socket_manager_->onboardSocket(963, onboarding); });
+  readOnIdleSocket(963, "RPING");
+  EXPECT_EQ(at_rearm, TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// A socket that closes with a ping unanswered leaves nothing that refuses a new socket on its FD.
+TEST_F(TestUpstreamSocketManager, ClosedSocketsUnansweredPingDoesNotRefuseItsFdsNextSocket) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(958),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  socket_manager_->sendPingForConnection(958);
+  socket_manager_->markSocketDead(958);
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(958),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  EXPECT_EQ(socket_manager_->onboardSocket(958, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallInsideAnother) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(961),
+                                       std::chrono::seconds(30));
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(962),
+                                       std::chrono::seconds(30));
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding inner;
+  FakeTunnelOnboarding outer;
+  outer.connect_ = [&](const std::string& node_id) {
+    EXPECT_EQ(socket_manager_->onboardSocket(962, inner), TunnelOnboardingResult::NotParked);
+    // The refused inner call leaves the outer call's slot as it was.
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  EXPECT_EQ(socket_manager_->onboardSocket(961, outer), TunnelOnboardingResult::Onboarded);
+  EXPECT_THAT(inner.node_ids_, testing::IsEmpty());
+  ASSERT_NE(taken, nullptr);
+  EXPECT_EQ(taken->ioHandle().fdDoNotUse(), 961);
+  EXPECT_TRUE(verifyFDToSocketItMap(962));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingRefusalLeavesTheSocketParked) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(901),
+                                       std::chrono::seconds(30));
+
+  FakeTunnelOnboarding onboarding;
+  onboarding.result_ = TunnelOnboardingResult::Overflow;
+  EXPECT_EQ(socket_manager_->onboardSocket(901, onboarding), TunnelOnboardingResult::Overflow);
+  EXPECT_FALSE(socket_manager_->onboardingSlotArmed());
+  EXPECT_TRUE(verifyFDToSocketItMap(901));
+  EXPECT_TRUE(verifyFDToEventMap(901));
+  EXPECT_TRUE(verifyFDToTimerMap(901));
+  EXPECT_TRUE(verifyFDToPingSendTimerMap(901));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingThatTookTheSocketAndReportsARefusalFailsItsConnect) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(911),
+                                       std::chrono::seconds(30));
+
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.result_ = TunnelOnboardingResult::Overflow;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  EXPECT_EQ(socket_manager_->onboardSocket(911, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_NE(taken, nullptr);
+}
+
+TEST_F(TestUpstreamSocketManager, TakeOutsideOnboardingTakesNothing) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(921),
+                                       std::chrono::seconds(30));
+  EXPECT_FALSE(socket_manager_->onboardingSlotArmed());
+  EXPECT_EQ(socket_manager_->takeOnboardingSocket("node-a"), nullptr);
+  EXPECT_TRUE(verifyFDToSocketItMap(921));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardingRecordsNoUpgradeTime) {
+  setupTLSWithMockHistograms();
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(931),
+                                       std::chrono::seconds(30));
+
+  EXPECT_CALL(mock_cx_upgrade_time_, recordValue(_)).Times(0);
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  EXPECT_EQ(socket_manager_->onboardSocket(931, onboarding), TunnelOnboardingResult::Onboarded);
+  EXPECT_NE(taken, nullptr);
+  EXPECT_FALSE(verifyFDToStartTimeMap(931));
+}
+
+// The setup log runs before the socket's read event and send timer exist, so a call from it is
+// refused.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketStillBeingRegistered) {
+  auto access_log = std::make_shared<NiceMock<AccessLog::MockInstance>>();
+  extension_->setTestOnlyAccessLogs({access_log});
+  FakeTunnelOnboarding onboarding;
+  TunnelOnboardingResult during_setup = TunnelOnboardingResult::Onboarded;
+  bool called = false;
+  ON_CALL(*access_log, log(_, _))
+      .WillByDefault([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        if (called || lifecycleMetadata(stream_info).fields().at("event").string_value() !=
+                          kLifecycleEventTunnelSetup) {
+          return;
+        }
+        called = true;
+        during_setup = socket_manager_->onboardSocket(971, onboarding);
+      });
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(971),
+                                       std::chrono::seconds(30));
+  ASSERT_TRUE(called);
+  EXPECT_EQ(during_setup, TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(971));
+  EXPECT_TRUE(verifyFDToEventMap(971));
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardedTunnelLogsItsHandoffAndItsClose) {
+  auto access_log = std::make_shared<NiceMock<AccessLog::MockInstance>>();
+  extension_->setTestOnlyAccessLogs({access_log});
+
+  const int fd = 941;
+  // Built before the sequence, which would order the mock socket's own expectations too.
+  Network::ConnectionSocketPtr socket = createMockSocket(fd);
+  testing::InSequence sequence;
+  EXPECT_CALL(*access_log, log(_, _))
+      .WillOnce([&](const Formatter::Context&, const StreamInfo::StreamInfo& stream_info) {
+        EXPECT_THAT(lifecycleMetadata(stream_info).fields(),
+                    Contains(IsStructString("event", std::string(kLifecycleEventTunnelSetup))));
+      });
+  EXPECT_CALL(*access_log, log(_, _))
+      .WillOnce([&](const Formatter::Context& context, const StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ(context.accessLogType(), AccessLog::AccessLogType::UpstreamPoolReady);
+        EXPECT_THAT(lifecycleMetadata(stream_info).fields(),
+                    IsSupersetOf(StructMatchers(
+                        IsStructString("event", std::string(kLifecycleEventSocketHandoff)),
+                        IsStructString("handoff_kind", std::string(kLifecycleHandoffKindOnboarded)),
+                        IsStructString("socket_state", std::string(kLifecycleSocketStateHandedOff)),
+                        IsStructNumber("fd", fd))));
+      });
+  // The lifecycle filter of the onboarded connection reports the close.
+  EXPECT_CALL(*access_log, log(_, _))
+      .WillOnce([&](const Formatter::Context& context, const StreamInfo::StreamInfo& stream_info) {
+        EXPECT_EQ(context.accessLogType(), AccessLog::AccessLogType::UpstreamEnd);
+        EXPECT_THAT(
+            lifecycleMetadata(stream_info).fields(),
+            IsSupersetOf(StructMatchers(
+                IsStructString("event", std::string(kLifecycleEventTunnelClosed)),
+                IsStructString("close_reason", std::string(kLifecycleCloseReasonRemoteClose)),
+                IsStructString("socket_state", std::string(kLifecycleSocketStateInUse)))));
+      });
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", std::move(socket),
+                                       std::chrono::seconds(30));
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  ASSERT_EQ(socket_manager_->onboardSocket(fd, onboarding), TunnelOnboardingResult::Onboarded);
+
+  socket_manager_->markUpstreamLifecycleFilterAttached(fd);
+  socket_manager_->markSocketDead(fd);
+  EXPECT_FALSE(verifyFDToNodeMap(fd));
+  socket_manager_->maybeEmitDeferredCloseLog(fd, kLifecycleCloseReasonRemoteClose);
+  EXPECT_EQ(socket_manager_->getLifecycleInfo(fd), nullptr);
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardedSkipDetailedStatsSocketKeepsItsNodeGaugeUntouched) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+  const auto node_gauge = [&]() {
+    return TestUtility::findGauge(stats_store_, "test_scope.test_prefix.nodes.mixed-node")->value();
+  };
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(981),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(982),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  ASSERT_EQ(node_gauge(), 1);
+
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  ASSERT_EQ(socket_manager_->onboardSocket(981, onboarding), TunnelOnboardingResult::Onboarded);
+  ASSERT_NE(taken, nullptr);
+
+  // The onboarded skip socket's close leaves the normal socket's count.
+  socket_manager_->markSocketDead(981);
+  EXPECT_EQ(node_gauge(), 1);
+  socket_manager_->markSocketDead(982);
+  EXPECT_EQ(node_gauge(), 0);
+}
+
+TEST_F(TestUpstreamSocketManagerRebalancing, OnboardedSocketKeepsItsRebalanceCountUntilItCloses) {
+  const std::string node_id = "test-node";
+  socket_manager1_->addConnectionSocket(node_id, "test-cluster", createMockSocket(1401),
+                                        std::chrono::seconds(30), false /* rebalanced */);
+  socket_manager1_->addConnectionSocket(node_id, "test-cluster", createMockSocket(1402),
+                                        std::chrono::seconds(30), true /* rebalanced */);
+  ASSERT_EQ(getNodeConnCount(socket_manager1_.get(), node_id), 1);
+
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& id) {
+    taken = socket_manager1_->takeOnboardingSocket(id);
+  };
+  ASSERT_EQ(socket_manager1_->onboardSocket(1401, onboarding), TunnelOnboardingResult::Onboarded);
+  ASSERT_NE(taken, nullptr);
+  // A redial of the node still sees this worker hold the onboarded socket.
+  EXPECT_EQ(getNodeConnCount(socket_manager1_.get(), node_id), 1);
+
+  // A socket a request checked out and closed releases nothing.
+  ASSERT_NE(socket_manager1_->getConnectionSocket(node_id), nullptr);
+  socket_manager1_->markSocketDead(1402);
+  EXPECT_EQ(getNodeConnCount(socket_manager1_.get(), node_id), 1);
+
+  socket_manager1_->markSocketDead(1401);
+  EXPECT_FALSE(hasNodeConnCount(socket_manager1_.get(), node_id));
 }
 
 } // namespace ReverseConnection.

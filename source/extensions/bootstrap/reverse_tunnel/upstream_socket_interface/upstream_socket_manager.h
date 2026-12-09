@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <list>
+#include <optional>
 
 #include "envoy/event/dispatcher.h"
 #include "envoy/event/timer.h"
@@ -12,6 +13,7 @@
 
 #include "source/common/common/logger.h"
 #include "source/common/common/random_generator.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/tunnel_onboarding.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_lifecycle_info.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -95,6 +97,48 @@ public:
    * @return the connection socket, or nullptr if none available.
    */
   Network::ConnectionSocketPtr getConnectionSocket(const std::string& node_id);
+
+  /**
+   * Hand a parked socket to onboarding on this worker. While the call runs, the socket sits in
+   * this manager's onboarding slot, and a connect through ReverseTunnelAcceptor::socket() takes a
+   * socket only from there. The slot is disarmed before this returns.
+   *
+   * A socket with a ping whose response it has not read, or with a miss recorded, is refused, since
+   * a response that arrives after the hand-off split across reads would reach the HTTP/2 codec. So
+   * the caller hands a socket over once every ping it was sent is answered. A read event reads one
+   * response, so a socket whose responses once arrive together can stay refused. The caller calls
+   * this in the same dispatcher callback that found the socket parked, since a closed socket's FD
+   * can name a new socket by the next one. A call made while addConnectionSocket() still registers
+   * the socket, a call from inside that socket's own ping read before the read is done with the
+   * socket's state, which the hand-off removes, and a call made while another runs on this worker
+   * are refused. A socket the connect took belongs to its connection, so the caller uses neither
+   * the socket's IO handle nor a reference to it after the call.
+   * @param fd the FD of the parked socket.
+   * @param onboarding the cluster that turns the socket into a pooled connection.
+   * @return Onboarded if the pool's connect took the socket and the call opened its connection,
+   * ConnectFailed if the connect took it and the call reported a refusal, or why it was not taken.
+   */
+  TunnelOnboardingResult onboardSocket(int fd, TunnelOnboarding& onboarding);
+
+  /**
+   * @return true while onboardSocket() runs on this worker.
+   */
+  bool onboardingSlotArmed() const { return onboarding_slot_.has_value(); }
+
+  /**
+   * @return true while onboardSocket() runs and a connect has taken its socket.
+   */
+  bool onboardingSlotTaken() const {
+    return onboarding_slot_.has_value() && onboarding_slot_->taken;
+  }
+
+  /**
+   * Take the socket in the onboarding slot if its node is node_id, and empty the slot either way.
+   * The socket keeps its rebalance count until it closes, and its hand-off is logged as onboarded.
+   * @param node_id the node of the host whose connection is connecting.
+   * @return the socket, or nullptr if the slot is empty or holds another node's socket.
+   */
+  Network::ConnectionSocketPtr takeOnboardingSocket(const std::string& node_id);
 
   /**
    * Mark connection socket dead and remove from internal maps.
@@ -232,6 +276,19 @@ private:
   OptRef<const MonotonicTime> findStartTime(int fd) const;
 
   /**
+   * Move an idle socket out of its node's list and record its hand-off. An onboarded socket keeps
+   * its rebalance count and records no upgrade time, since no request has used it.
+   * @param node_id the node ID the socket belongs to.
+   * @param sockets the node's idle sockets.
+   * @param socket_it the socket to check out.
+   * @param onboarded true if onboarding takes the socket.
+   * @return the socket.
+   */
+  Network::ConnectionSocketPtr
+  checkOutSocket(const std::string& node_id, std::list<Network::ConnectionSocketPtr>& sockets,
+                 std::list<Network::ConnectionSocketPtr>::iterator socket_it, bool onboarded);
+
+  /**
    * Count a ping miss for an idle socket and close it once the miss threshold is reached.
    * @param fd the file descriptor that missed a ping.
    * @param unexpected_data true for a read that is not RPING, false for a response timeout.
@@ -259,12 +316,20 @@ private:
   // Map from FD to its iterator in accepted_reverse_connections_, used to avoid linear scans.
   absl::flat_hash_map<int, std::list<Network::ConnectionSocketPtr>::iterator> fd_to_socket_it_map_;
 
-  // Idle sockets included in node_to_conn_count_map_. Listeners that skip rebalancing bypass it.
+  // Idle and onboarded sockets included in node_to_conn_count_map_. Listeners that skip rebalancing
+  // bypass it.
   absl::flat_hash_set<int> counted_idle_fds_;
 
   // Sockets accepted by filters with `skip_detailed_stats` enabled; omitted from per-node/cluster
   // gauges on both registration and close.
   absl::flat_hash_set<int> skip_detailed_stats_fds_;
+
+  // The socket onboardSocket() hands over, set only while it runs. fd is -1 once a take empties it.
+  struct OnboardingSlot {
+    int fd;
+    bool taken{false};
+  };
+  std::optional<OnboardingSlot> onboarding_slot_;
 
   // Map from file descriptor to cluster ID. An entry is added when a reverse tunnel is accepted
   // from a node and is removed when the socket dies.
@@ -309,6 +374,11 @@ private:
     bool unexpected_data{false};
   };
   absl::flat_hash_map<int, PingMisses> fd_to_ping_misses_;
+  // Pings sent per file descriptor whose response has not been read. The late response to a ping
+  // that timed out clears its miss while the next ping's response is still to come.
+  absl::flat_hash_map<int, uint32_t> fd_to_unanswered_pings_;
+  // The FD whose ping response onPingResponse() is reading and has not finished with, or -1.
+  int fd_in_ping_read_{-1};
   // Miss threshold before declaring a socket dead.
   static constexpr uint32_t kDefaultMissThreshold = 3;
   uint32_t miss_threshold_{kDefaultMissThreshold};
@@ -326,9 +396,10 @@ private:
   ReverseTunnelAcceptorExtension* extension_;
 
   // Map of node IDs to the number of idle sockets this worker holds for the node in
-  // accepted_reverse_connections_, plus sockets already picked for it and in flight to its
-  // dispatcher. Requests only take idle sockets from their own worker, so new sockets go to the
-  // worker with the fewest. Guarded by socket_manager_lock since other workers read and write it.
+  // accepted_reverse_connections_, plus its onboarded sockets and sockets already picked for it and
+  // in flight to its dispatcher. Requests only take idle sockets from their own worker, so new
+  // sockets go to the worker with the fewest. Guarded by socket_manager_lock since other workers
+  // read and write it.
   absl::flat_hash_map<std::string, int> node_to_conn_count_map_;
 
   bool tenant_isolation_enabled_{false};

@@ -4,6 +4,8 @@ package envoy.extensions.clusters.reverse_connection.v3;
 
 import "google/protobuf/duration.proto";
 
+import "xds/annotations/v3/status.proto";
+
 import "udpa/annotations/status.proto";
 import "validate/validate.proto";
 
@@ -71,4 +73,54 @@ message ReverseConnectionClusterConfig {
   // ensure that tenant identifiers and host identifiers do not contain the delimiter character
   // (``:``) to avoid ambiguity.
   string tenant_id_format = 3 [(validate.rules).string = {max_len: 1024 ignore_empty: true}];
+
+  // [#not-implemented-hide:]
+  // Lets a reverse tunnel listener move a parked tunnel into this cluster's pool as an idle
+  // HTTP/2 connection to the tunnel's node, on the worker that holds the tunnel. Unset, or false,
+  // means the cluster onboards no tunnel.
+  //
+  // Onboarding fills the default-priority pool of a request that carries no upstream socket
+  // options, its own or its downstream connection's, and no upstream transport socket options.
+  // Other requests open their own connections, under the same circuit breakers. The
+  // default-priority cluster and per-host ``max_connections`` are checked before each onboarded
+  // connection and reserve nothing, so concurrent workers can briefly exceed them. Onboarding
+  // counts a host from its first onboarded connection until the cluster removes the host, and once
+  // it counts the default-priority ``max_connections`` hosts it onboards into no host it does not
+  // already count, a host a request created included, which holds exactly across workers. That host
+  // budget is one per cluster, shared by every tenant and node.
+  //
+  // An update or removal of the cluster drains its pools, which closes the idle onboarded
+  // connections, so their initiators redial. A pool opened for a new node's host before the worker
+  // receives that host is not drained, so its idle onboarded connection stays open until the
+  // initiator closes it.
+  //
+  // When set, the cluster fails to load unless it uses explicit HTTP/2 with a
+  // ``connection_keepalive`` whose ``interval`` is at least 1s, sets ``idle_timeout`` to 0, sets a
+  // nonzero ``max_connections`` in both a default-priority ``thresholds`` entry and a
+  // default-priority ``per_host_thresholds`` entry, and uses a ``raw_buffer`` or ``tls`` transport
+  // socket. It also fails to load if it sets ``max_connection_pools``,
+  // ``max_requests_per_connection``, ``max_connection_duration``, a
+  // ``per_upstream_preconnect_ratio`` or ``predictive_preconnect_ratio`` other than 1, health
+  // checks, outlier detection, ``auto_sni``, ``override_auto_sni_header``, ``auto_san_validation``,
+  // ``connection_pool_per_downstream_connection``, ``close_connections_on_host_set_change``,
+  // ``transport_socket_matches``, ``transport_socket_matcher``, a bind config of its own or from
+  // the bootstrap that binds a source address or sets a ``local_address_selector``, or an
+  // ``upstream_config`` other than the generic or http one, since each splits, drains, retires or
+  // evicts the pool onboarding fills or closes its connections. It also fails to load if a key of
+  // its ``typed_extension_protocol_options`` is not exactly
+  // ``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` or
+  // ``envoy.extensions.upstreams.http.reverse_tunnel.v3.ReverseTunnelUpstreamCodecOptions``, the
+  // HTTP protocol options' deprecated name included, since another extension can replace the
+  // connection's codec. An initiator's GOAWAY closes an idle onboarded connection, as it closes any
+  // idle HTTP/2 connection, and the reverse tunnel codec's drain, which an operator starts, closes
+  // them too. An initiator redials a closed tunnel unless its own listener is draining. The
+  // cluster's upstream network ``filters`` are not checked, so a filter that closes its connection
+  // closes an onboarded one too. A runtime override of the circuit breaker keys is not checked at
+  // load: onboarding refuses while a runtime ``max_connection_pools`` is set, and a runtime
+  // ``max_connections`` moves the cluster connection bound and the host bound, while the per-host
+  // bound is fixed at load.
+  //
+  // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
+  // ``idle_timeout``, an hour by default, unless it is set to 0.
+  bool onboarding = 4 [(xds.annotations.v3.field_status).work_in_progress = true];
 }

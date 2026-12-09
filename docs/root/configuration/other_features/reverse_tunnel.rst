@@ -275,6 +275,13 @@ the handshake (empty when the initiator does not advertise them).
 **Handoff kind values** (the ``handoff_kind`` field, present only in ``socket_handoff`` events):
 
 * ``pool_to_upstream`` – the socket was handed off from the idle cache to the upstream connection pool.
+* ``onboarded`` – the socket was handed off from the idle cache to a reverse connection cluster's
+  pool as an idle connection, before any request used it. It appears only for a cluster that
+  onboards tunnels. Its later ``tunnel_closed`` event reads
+  ``socket_state`` ``in_use``, as for any handed-off socket. It records nothing in the worker's
+  ``<stat_prefix>.<worker>.cx_upgrade_time`` histogram, which measures how long a socket waits for
+  its first request, and records the time from the hand-off to its close in
+  ``<stat_prefix>.<worker>.cx_post_upgrade_lifetime``.
 
 **Close reason values** (the ``close_reason`` field, present only in ``tunnel_closed`` events):
 
@@ -454,8 +461,9 @@ The example also sets the short pool ``idle_timeout`` that the keepalive paragra
 as it has tunnels free on the responder worker that handles the request. A request never takes a
 tunnel parked on another worker. Each initiator worker dials its own ``connection_count`` tunnels to
 each responder host, as :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`
-describes, and the responder places each new tunnel on the worker with the fewest parked tunnels to
-that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the initiator's worker
+describes, and the responder places each new tunnel on the worker with the fewest parked or
+onboarded tunnels to that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the
+initiator's worker
 count times ``connection_count`` must be at least the responder's worker count times the peak number
 of requests in flight to the node on one responder worker. A reverse tunnel filter with
 ``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream socket
