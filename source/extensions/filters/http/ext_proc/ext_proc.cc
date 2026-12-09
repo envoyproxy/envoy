@@ -295,6 +295,7 @@ FilterConfig::FilterConfig(const ExternalProcessor& config,
       disallowed_headers_(initHeaderMatchers(config.forward_rules().disallowed_headers(), context)),
       allowed_override_modes_(config.allowed_override_modes()),
       grpc_service_(getFilterGrpcService(config)),
+      grpc_service_config_with_hash_key_(config.grpc_service()),
       mutation_checker_(config.mutation_rules(), context.regexEngine()),
       filter_metadata_(config.filter_metadata()),
       expression_manager_(builder, context.localInfo(), config.request_attributes(),
@@ -721,6 +722,30 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
               ? more_specific.processing_request_modifier_factory_cb_
               : less_specific.processing_request_modifier_factory_cb_) {}
 
+void Filter::updateDownstreamWatermarkPushback() {
+  // For STREAMED response mode, flow control is handled by the chunk_queue size check.
+  if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
+    return;
+  }
+
+  // Enable downstream watermark push back on the side-stream when it is safe to do so without
+  // causing deadlock. Either `noMoreExternalProcess()` or (`completeBodyAvailable()`
+  // with `Idle` callback state) means there will be no further external processing on the request
+  // path, so enabling push back is safe in such cases.
+  const bool no_further_request_process =
+      decoding_state_.noMoreExternalProcess() ||
+      (decoding_state_.completeBodyAvailable() &&
+       decoding_state_.callbackState() == ProcessorState::CallbackState::Idle);
+  // If request body mode is full duplex, and request end_stream is received, it is
+  // safe to enable push back in this case as well.
+  const bool request_end_stream_for_duplex =
+      decoding_state_.completeBodyAvailable() &&
+      decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED;
+  watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(no_further_request_process ||
+                                                             request_end_stream_for_duplex);
+}
+
 void Filter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
   Http::PassThroughFilter::setDecoderFilterCallbacks(callbacks);
   filter_callbacks_ = &callbacks;
@@ -818,13 +843,13 @@ Filter::StreamOpenState Filter::openStream() {
     auto options = Http::AsyncClient::StreamOptions()
                        .setParentSpan(decoder_callbacks_->activeSpan())
                        .setParentContext(grpc_context)
-                       .setBufferBodyForRetry(grpc_service_.has_retry_policy())
+                       .setBufferBodyForRetry(grpcServiceConfig().has_retry_policy())
                        .setSampled(emit_client_span_ ? std::nullopt : std::make_optional(false))
                        .setRemoteCloseTimeout(config_->remoteCloseTimeout());
 
     ExternalProcessorClient* grpc_client = dynamic_cast<ExternalProcessorClient*>(client_.get());
     ExternalProcessorStreamPtr stream_object =
-        grpc_client->start(*this, config_with_hash_key_, options, watermark_callbacks_);
+        grpc_client->start(*this, grpcServiceConfigWithHashKey(), options, watermark_callbacks_);
 
     if (processing_complete_ || stream_object == nullptr) {
       // Stream failed while starting and either onGrpcError or onGrpcClose was already called.
@@ -862,6 +887,9 @@ void Filter::halfCloseAndWaitForRemoteClose() {
 
   if (stream_) {
     ENVOY_STREAM_LOG(debug, "Calling half-close on stream", *decoder_callbacks_);
+    // Unwind any active downstream push back before detaching so the side-stream can read the
+    // remote close while outliving the filter.
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
     if (stream_->halfCloseAndDeleteOnRemoteClose()) {
       stats_.streams_closed_.inc();
     }
@@ -906,8 +934,10 @@ void Filter::onDestroy() {
     // arrives at ext_proc server. In order to prevent the data loss in this case, side stream
     // closure is deferred upon filter destruction with a timer.
 
-    // First, release the referenced filter resource.
+    // First, release the referenced filter resource. Unwind any active downstream push back before
+    // detaching so the side-stream can continue draining while outliving the filter.
     if (stream_ != nullptr) {
+      watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
       stream_->notifyFilterDestroy();
     }
 
@@ -973,6 +1003,7 @@ FilterHeadersStatus Filter::decodeHeaders(RequestHeaderMap& headers, bool end_st
   if (!processing_complete_ && decoding_state_.shouldRemoveContentLength()) {
     headers.removeContentLength();
   }
+  updateDownstreamWatermarkPushback();
   return status;
 }
 
@@ -1291,6 +1322,7 @@ FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_stream) {
   ENVOY_STREAM_LOG(trace, "decodeData({}): end_stream = {}", *decoder_callbacks_, data.length(),
                    end_stream);
   const auto status = onData(decoding_state_, data, end_stream);
+  updateDownstreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeData returning {}", *decoder_callbacks_, static_cast<int>(status));
   return status;
 }
@@ -1386,6 +1418,7 @@ FilterTrailersStatus Filter::onTrailers(ProcessorState& state, Http::HeaderMap& 
 FilterTrailersStatus Filter::decodeTrailers(RequestTrailerMap& trailers) {
   ENVOY_STREAM_LOG(trace, "decodeTrailers", *decoder_callbacks_);
   const auto status = onTrailers(decoding_state_, trailers);
+  updateDownstreamWatermarkPushback();
   ENVOY_STREAM_LOG(trace, "decodeTrailers returning {}", *decoder_callbacks_,
                    static_cast<int>(status));
   return status;
@@ -1563,10 +1596,10 @@ void Filter::logStreamInfoBase(const Envoy::StreamInfo::StreamInfo* stream_info)
   }
 
   absl::string_view destination = "";
-  if (config_with_hash_key_.config().has_envoy_grpc()) {
-    destination = config_with_hash_key_.config().envoy_grpc().cluster_name();
-  } else if (config_with_hash_key_.config().has_google_grpc()) {
-    destination = config_with_hash_key_.config().google_grpc().target_uri();
+  if (grpcServiceConfig().has_envoy_grpc()) {
+    destination = grpcServiceConfig().envoy_grpc().cluster_name();
+  } else if (grpcServiceConfig().has_google_grpc()) {
+    destination = grpcServiceConfig().google_grpc().target_uri();
   }
   logging_info_->setDestination(destination);
 }
@@ -1578,7 +1611,7 @@ void Filter::logStreamInfo() {
     return;
   }
 
-  if (grpc_service_.has_envoy_grpc()) {
+  if (grpcServiceConfig().has_envoy_grpc()) {
     // Envoy gRPC service
     logStreamInfoBase(stream_ != nullptr ? &stream_->streamInfo() : nullptr);
   } else {
@@ -1787,7 +1820,7 @@ void Filter::handleErrorResponse(absl::Status processing_status) {
   ImmediateResponse invalid_mutation_response;
   invalid_mutation_response.mutable_status()->set_code(
       static_cast<StatusCode>(static_cast<uint32_t>(config_->statusOnError())));
-  invalid_mutation_response.set_details(std::string(processing_status.message()));
+  invalid_mutation_response.set_details(processing_status.message());
   sendImmediateResponse(invalid_mutation_response);
 }
 
@@ -1902,6 +1935,8 @@ void Filter::closeGrpcStreamIfLastRespReceived(const ProcessingResponse& respons
     ENVOY_STREAM_LOG(debug, "Closing gRPC stream after receiving last response",
                      *decoder_callbacks_);
     closeStreamMaybeGraceful();
+  } else {
+    updateDownstreamWatermarkPushback();
   }
 }
 
@@ -1952,6 +1987,7 @@ void Filter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& r) {
       const auto old_decoding_body_mode = decoding_state_.bodyMode();
       decoding_state_.setProcessingMode(mode_override);
       encoding_state_.setProcessingMode(mode_override);
+      updateDownstreamWatermarkPushback();
 
       // If the response case is not set, this response message is for overriding the
       // processing mode only.
@@ -2274,23 +2310,28 @@ void Filter::mergePerRouteConfig() {
     decoding_state_.setProcessingMode(*(merged_config->processingMode()));
     encoding_state_.setProcessingMode(*(merged_config->processingMode()));
   }
+  std::optional<envoy::config::core::v3::GrpcService> grpc_service;
   if (merged_config->grpcService().has_value()) {
     ENVOY_STREAM_LOG(trace, "Setting new GrpcService from per-route configuration",
                      *decoder_callbacks_);
-    grpc_service_ = *merged_config->grpcService();
-    config_with_hash_key_.setConfig(*merged_config->grpcService());
+    grpc_service = *merged_config->grpcService();
   }
   if (!merged_config->grpcInitialMetadata().empty()) {
     ENVOY_STREAM_LOG(trace, "Overriding grpc initial metadata from per-route configuration",
                      *decoder_callbacks_);
-    envoy::config::core::v3::GrpcService config = config_with_hash_key_.config();
-    auto ptr = config.mutable_initial_metadata();
+    if (!grpc_service.has_value()) {
+      grpc_service = grpcServiceConfig();
+    }
+    auto ptr = grpc_service->mutable_initial_metadata();
     for (const auto& header : merged_config->grpcInitialMetadata()) {
       ENVOY_STREAM_LOG(trace, "Setting grpc initial metadata {} = {}", *decoder_callbacks_,
                        header.key(), header.value());
       mergeHeaderValuesField(*ptr, header);
     }
-    config_with_hash_key_.setConfig(config);
+  }
+  if (grpc_service.has_value()) {
+    route_config_with_hash_key_ =
+        std::make_unique<Grpc::GrpcServiceConfigWithHashKey>(std::move(*grpc_service));
   }
 
   // For metadata namespaces, we only override the existing value if we have a

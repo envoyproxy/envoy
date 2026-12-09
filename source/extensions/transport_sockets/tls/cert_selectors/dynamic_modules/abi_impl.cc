@@ -8,17 +8,24 @@
 #include "source/extensions/dynamic_modules/metric_registry.h"
 #include "source/extensions/transport_sockets/tls/cert_selectors/dynamic_modules/tls_certificate_selector.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace TransportSockets {
-namespace Tls {
-namespace CertificateSelectors {
-namespace DynamicModules {
+// NOLINT(namespace-envoy)
+
+namespace {
+
+using Envoy::OptRef;
+using Envoy::Extensions::TransportSockets::Tls::ContextImpl;
+using Envoy::Extensions::TransportSockets::Tls::CertificateSelectors::DynamicModules::
+    DynamicModuleTlsCertificateSelectorConfig;
+using Envoy::Extensions::TransportSockets::Tls::CertificateSelectors::DynamicModules::
+    DynamicModuleTlsCertificateSelectorConfigScheduler;
+using Envoy::Extensions::TransportSockets::Tls::CertificateSelectors::DynamicModules::
+    TlsCertificateSelectionContext;
+namespace Network = Envoy::Network;
+namespace Stats = Envoy::Stats;
+namespace StreamInfo = Envoy::StreamInfo;
 
 using Envoy::Extensions::DynamicModules::ContextAccessor;
 using Envoy::Extensions::DynamicModules::MetricRegistry;
-
-namespace {
 
 DynamicModuleTlsCertificateSelectorConfig*
 toConfig(envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr) {
@@ -153,6 +160,11 @@ void envoy_dynamic_module_callback_tls_certificate_selector_config_remove_certif
   toConfig(config_envoy_ptr)->removeCertificate(toStringView(name));
 }
 
+void envoy_dynamic_module_callback_tls_certificate_selector_config_signal_init_complete(
+    envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr) {
+  toConfig(config_envoy_ptr)->signalInitComplete();
+}
+
 envoy_dynamic_module_type_metrics_result
 envoy_dynamic_module_callback_tls_certificate_selector_config_define_counter(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr,
@@ -275,7 +287,7 @@ envoy_dynamic_module_type_tls_certificate_selector_config_scheduler_module_ptr
 envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_new(
     envoy_dynamic_module_type_tls_certificate_selector_config_envoy_ptr config_envoy_ptr) {
   return new DynamicModuleTlsCertificateSelectorConfigScheduler(
-      toConfig(config_envoy_ptr)->weak_from_this());
+      toConfig(config_envoy_ptr)->scheduler_target_);
 }
 
 void envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_commit(
@@ -293,10 +305,3 @@ void envoy_dynamic_module_callback_tls_certificate_selector_config_scheduler_del
 }
 
 } // extern "C"
-
-} // namespace DynamicModules
-} // namespace CertificateSelectors
-} // namespace Tls
-} // namespace TransportSockets
-} // namespace Extensions
-} // namespace Envoy

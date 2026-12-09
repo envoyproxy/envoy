@@ -443,8 +443,8 @@ void GrpcMuxImpl::onDiscoveryResponse(
                               /*call_delegate=*/true);
 
     // Processing point when resources are successfully ingested.
-    if (xds_config_tracker_.has_value()) {
-      xds_config_tracker_->onConfigAccepted(type_url, resources);
+    if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
+      xds_config_tracker_->onConfigAcceptedWithResponse(*message, resources);
     }
   }
   END_TRY
@@ -458,7 +458,7 @@ void GrpcMuxImpl::onDiscoveryResponse(
     error_detail->set_message(Config::Utility::truncateGrpcStatusMessage(e.what()));
 
     // Processing point when there is any exception during the parse and ingestion process.
-    if (xds_config_tracker_.has_value()) {
+    if (xds_config_tracker_.has_value() && xds_config_tracker_->enabled()) {
       xds_config_tracker_->onConfigRejected(*message, error_detail->message());
     }
   });
@@ -608,7 +608,7 @@ void GrpcMuxImpl::queueDiscoveryRequest(absl::string_view queue_item) {
     api_state.pending_ = true;
     return; // Drop this request; the unpause will enqueue a new one.
   }
-  request_queue_->emplace(std::string(queue_item));
+  request_queue_->emplace(queue_item);
   drainRequests();
 }
 

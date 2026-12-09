@@ -74,6 +74,9 @@ public:
                                           ProcessorState& state, bool end_stream) {
     filter.sendDataInObservabilityMode(data, state, end_stream);
   }
+  static Envoy::Http::StreamFilterSidestreamWatermarkCallbacks& watermarkCallbacks(Filter& filter) {
+    return filter.watermark_callbacks_;
+  }
 };
 
 namespace {
@@ -130,6 +133,7 @@ protected:
     DEFAULT = 1,
     OnGrpcError = 2,
     OnGrpcClose = 3,
+    GrpcAbortiveClose = 4,
   };
   void initialize(std::string&& yaml, bool is_upstream_filter = false) {
     scoped_runtime_.mergeValues(
@@ -267,8 +271,10 @@ protected:
 
   ExternalProcessorStreamPtr doStart(ExternalProcessorCallbacks& callbacks,
                                      const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
-                                     const Envoy::Http::AsyncClient::StreamOptions&,
+                                     const Envoy::Http::AsyncClient::StreamOptions& options,
                                      Envoy::Http::StreamFilterSidestreamWatermarkCallbacks&) {
+    buffer_body_for_retry_ = options.buffer_body_for_retry;
+    started_config_with_hash_key_ = &config_with_hash_key;
     if (do_start_option_ == OnGrpcError) {
       callbacks.onGrpcError(Grpc::Status::Internal, "foo");
       return nullptr;
@@ -293,7 +299,12 @@ protected:
     EXPECT_CALL(*stream, streamInfo()).WillRepeatedly(ReturnRef(async_client_stream_info_));
 
     // close is idempotent and only called once per filter
-    EXPECT_CALL(*stream, close()).WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    if (do_start_option_ == GrpcAbortiveClose) {
+      EXPECT_CALL(*stream, close()).WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    } else {
+      EXPECT_CALL(*stream, halfCloseAndDeleteOnRemoteClose())
+          .WillOnce(Invoke(this, &HttpFilterTest::doSendClose));
+    }
 
     return stream;
   }
@@ -737,6 +748,8 @@ protected:
   TestScopedRuntime scoped_runtime_;
 
   std::optional<envoy::config::core::v3::GrpcService> final_expected_grpc_service_;
+  bool buffer_body_for_retry_ = false;
+  const Grpc::GrpcServiceConfigWithHashKey* started_config_with_hash_key_ = nullptr;
   Grpc::GrpcServiceConfigWithHashKey config_with_hash_key_;
   std::unique_ptr<MockClient> client_;
   MockClient* client_ptr_ = nullptr;
@@ -1811,6 +1824,7 @@ TEST_F(HttpFilterTest, PostAndRespondImmediately) {
 }
 
 TEST_F(HttpFilterTest, PostAndRespondImmediatelyWithDisabledConfig) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -2566,6 +2580,7 @@ TEST_F(HttpFilterTest, StreamingBodyNotMutateLastChunk) {
 
 // gRPC call fails when streaming sends small chunk request data.
 TEST_F(HttpFilterTest, StreamingSendRequestDataGrpcFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestSendAll();
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
@@ -2617,6 +2632,7 @@ TEST_F(HttpFilterTest, StreamingSendRequestDataGrpcFail) {
 
 // gRPC call fails when streaming sends small chunk response data.
 TEST_F(HttpFilterTest, StreamingSendResponseDataGrpcFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestSendAll();
 
   HttpTestUtility::addDefaultHeaders(request_headers_);
@@ -2669,6 +2685,7 @@ TEST_F(HttpFilterTest, StreamingSendResponseDataGrpcFail) {
 
 // Grpc fails when sending request trailer message.
 TEST_F(HttpFilterTest, GrpcFailOnRequestTrailer) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3361,6 +3378,7 @@ TEST_F(HttpFilterTest, RespondImmediatelyGrpcError) {
 // Using the default configuration, test the filter with a processor that
 // returns an error from from the gRPC stream.
 TEST_F(HttpFilterTest, PostAndFail) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3407,6 +3425,7 @@ TEST_F(HttpFilterTest, PostAndFail) {
 // Using the default configuration, test the filter with a processor that
 // returns an error from from the gRPC stream during response header processing.
 TEST_F(HttpFilterTest, PostAndFailOnResponse) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3458,6 +3477,7 @@ TEST_F(HttpFilterTest, PostAndFailOnResponse) {
 // returns an error from the gRPC stream that is ignored because the
 // failure_mode_allow parameter is set.
 TEST_F(HttpFilterTest, PostAndIgnoreFailure) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -3496,6 +3516,7 @@ TEST_F(HttpFilterTest, PostAndIgnoreFailure) {
 // Using the default configuration, test the filter with a processor that
 // replies to the request_headers message by closing the gRPC stream.
 TEST_F(HttpFilterTest, PostAndClose) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -4343,6 +4364,7 @@ TEST_F(HttpFilterTest, ReplaceCompleteResponseBuffered) {
 // request_body message, which should result in the stream being closed
 // and ignored.
 TEST_F(HttpFilterTest, OutOfOrderFailOpen) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   failure_mode_allow: true
   grpc_service:
@@ -4389,6 +4411,7 @@ TEST_F(HttpFilterTest, OutOfOrderFailOpen) {
 // a processor that replies to the request_headers message incorrectly by sending
 // a request_body message, which should result in local reply being sent.
 TEST_F(HttpFilterTest, OutOfOrderFailClose) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   failure_mode_allow: false
   grpc_service:
@@ -4470,6 +4493,7 @@ protected:
 };
 
 TEST_F(HttpFilterTest, OutOfOrderPerRouteOverrideFailOpen) {
+  do_start_option_ = GrpcAbortiveClose;
   // Filter is configured with fail-close.
   initialize(R"EOF(
   failure_mode_allow: false
@@ -4710,6 +4734,7 @@ TEST_F(OverrideTest, MaxStreamedBodyChunkSizeMerge) {
 // Verify that attempts to change headers that are not allowed to be changed
 // are ignored and a counter is incremented.
 TEST_F(HttpFilterTest, IgnoreInvalidHeaderMutations) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -4748,6 +4773,7 @@ TEST_F(HttpFilterTest, IgnoreInvalidHeaderMutations) {
 // Verify that attempts to change headers that are not allowed to be changed
 // can be configured to cause a request failure.
 TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -4785,6 +4811,7 @@ TEST_F(HttpFilterTest, FailOnInvalidHeaderMutations) {
 // Set the HCM max request headers size limit to be 2kb. Test the
 // header mutation end result size check works for the trailer response.
 TEST_F(HttpFilterTest, ResponseTrailerMutationExceedSizeLimit) {
+  do_start_option_ = GrpcAbortiveClose;
   TestResponseTrailerMapImpl resp_trailers_({}, 2, 100);
   initialize(R"EOF(
   grpc_service:
@@ -5923,6 +5950,114 @@ TEST_F(HttpFilterTest, GrpcServiceMetadataOverride) {
   filter_->onDestroy();
 }
 
+// Without a per-route override, the filter uses the gRPC service of the filter config.
+TEST_F(HttpFilterTest, GrpcServiceFromFilterConfig) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  final_expected_grpc_service_.emplace(config_->grpcService().value());
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey().config(), &filter_->grpcServiceConfig());
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey().config(), &filter_->grpcServiceConfig());
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey(), started_config_with_hash_key_);
+
+  filter_->onDestroy();
+}
+
+// A per-route config that overrides only the processing mode keeps the filter config's service.
+TEST_F(HttpFilterTest, ProcessingModeOverrideKeepsGrpcService) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  route_proto.mutable_overrides()->mutable_processing_mode()->set_response_header_mode(
+      ProcessingMode::SKIP);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(&config_->grpcServiceConfigWithHashKey(), started_config_with_hash_key_);
+
+  filter_->onDestroy();
+}
+
+// The per-route initial metadata extends the per-route gRPC service, whose retry policy and
+// cluster the stream uses.
+TEST_F(HttpFilterTest, GrpcServiceAndMetadataOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+    initial_metadata:
+      - key: "a"
+        value: "a"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  auto* route_grpc_service = route_proto.mutable_overrides()->mutable_grpc_service();
+  route_grpc_service->mutable_envoy_grpc()->set_cluster_name("cluster_1");
+  route_grpc_service->mutable_retry_policy()->mutable_num_retries()->set_value(1);
+  *route_proto.mutable_overrides()->mutable_grpc_initial_metadata()->Add() =
+      makeHeaderValue("b", "b");
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  envoy::config::core::v3::GrpcService expected_grpc_service = *route_grpc_service;
+  *expected_grpc_service.add_initial_metadata() = makeHeaderValue("b", "b");
+  final_expected_grpc_service_.emplace(expected_grpc_service);
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  processRequestHeaders(false, std::nullopt);
+
+  EXPECT_THAT(filter_->grpcServiceConfig(), ProtoEq(expected_grpc_service));
+  EXPECT_TRUE(buffer_body_for_retry_);
+  filter_->logStreamInfo();
+  EXPECT_EQ("cluster_1", stream_info_.filterState()
+                             ->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name)
+                             ->destination());
+
+  filter_->onDestroy();
+}
+
+// A per-route Google gRPC service logs no Envoy gRPC stream info for the stream.
+TEST_F(HttpFilterTest, GoogleGrpcServiceOverride) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  )EOF");
+
+  ExtProcPerRoute route_proto;
+  auto* google_grpc =
+      route_proto.mutable_overrides()->mutable_grpc_service()->mutable_google_grpc();
+  google_grpc->set_target_uri("ext_proc_server_uri");
+  google_grpc->set_stat_prefix("ext_proc");
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  filter_->logStreamInfo();
+
+  auto logging_info =
+      stream_info_.filterState()->getDataReadOnly<ExtProcLoggingInfo>(filter_config_name);
+  EXPECT_EQ(logging_info->upstreamHost(), nullptr);
+  EXPECT_EQ(logging_info->destination(), "ext_proc_server_uri");
+
+  filter_->onDestroy();
+}
+
 // Test header mutation errors during response processing
 TEST_F(HttpFilterTest, ResponseHeaderMutationErrors) {
   initialize(R"EOF(
@@ -6514,6 +6649,7 @@ TEST_F(HttpFilterTest, DontSaveImmediateResponse) {
 }
 
 TEST_F(HttpFilterTest, DontSaveImmediateResponseOnError) {
+  do_start_option_ = GrpcAbortiveClose;
   SaveProcessingResponseFactory factory;
   Envoy::Registry::InjectFactory<OnProcessingResponseFactory> registration(factory);
   initialize(R"EOF(
@@ -7118,6 +7254,7 @@ TEST_F(HttpFilterTest, KeepContentLengthFullDuplex) {
 }
 
 TEST_F(HttpFilterTest, HttpEventTrafficStatsTest) {
+  do_start_option_ = GrpcAbortiveClose;
   initializeTestFullDuplex();
 
   // Request Body
@@ -7361,6 +7498,7 @@ TEST_F(HttpFilterTest, CloseGrpcStreamLastRespImmediate) {
 }
 
 TEST_F(HttpFilterTest, HandleStreamingImmediateResponseDefault) {
+  do_start_option_ = GrpcAbortiveClose;
   initialize(R"EOF(
   grpc_service:
     envoy_grpc:
@@ -7615,6 +7753,339 @@ TEST_F(HttpFilterTest, EmitClientSpanPerRouteOverride) {
 
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
   processRequestHeaders(false, std::nullopt);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackModeOverride) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "STREAMED"
+  allow_mode_override: true
+  )EOF");
+
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  // STREAMED body mode does not enable downstream backpressure on the side-stream.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Override both request_body_mode and response_body_mode to FULL_DUPLEX_STREAMED: once request
+  // header processing applies the override (and end_stream was true on decodeHeaders), downstream
+  // backpressure should be enabled and register the sidestream watermark callbacks.
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  processRequestHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    auto* mode = resp.mutable_mode_override();
+    mode->set_request_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+    mode->set_request_trailer_mode(ProcessingMode::SEND);
+    mode->set_response_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+    mode->set_response_trailer_mode(ProcessingMode::SEND);
+  });
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Override response_body_mode back to STREAMED on response headers: downstream backpressure
+  // should be disabled and unregister the sidestream watermark callbacks.
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, true));
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  processResponseHeaders(false, [](const HttpHeaders&, ProcessingResponse& resp, HeadersResponse&) {
+    resp.mutable_mode_override()->set_response_body_mode(ProcessingMode::STREAMED);
+  });
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackAsymmetricResponseFullDuplex) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // While request-phase external processing is still in flight in non-FULL_DUPLEX mode,
+  // downstream push-back stays disabled even after end_stream arrives on decodeHeaders.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once request-phase external processing finishes (noMoreExternalProcess() == true),
+  // downstream push-back is enabled for the FULL_DUPLEX_STREAMED response phase.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackPerRouteOverride) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    response_body_mode: "NONE"
+  )EOF");
+
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  envoy::extensions::filters::http::ext_proc::v3::ExtProcPerRoute route_proto;
+  auto* mode = route_proto.mutable_overrides()->mutable_processing_mode();
+  mode->set_request_header_mode(ProcessingMode::SEND);
+  mode->set_request_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+  mode->set_request_trailer_mode(ProcessingMode::SEND);
+  mode->set_response_body_mode(ProcessingMode::FULL_DUPLEX_STREAMED);
+  mode->set_response_trailer_mode(ProcessingMode::SEND);
+  FilterConfigPerRoute route_config(route_proto, builder_, factory_context_);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillRepeatedly([&]() -> Router::RouteSpecificFilterConfigs { return {&route_config}; });
+
+  // While the request end-of-stream has not been received (end_stream = false), downstream
+  // backpressure stays disabled.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // As soon as the request end-of-stream arrives (end_stream = true), downstream backpressure is
+  // enabled immediately without waiting for the ext_proc server's response.
+  Buffer::OwnedImpl req_data("hello");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  // Headers and body arrive with end_stream = false because trailers follow.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  Buffer::OwnedImpl req_data("hello");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // When decodeTrailers is called, the request is complete so downstream backpressure is enabled
+  // and registers the sidestream watermark callbacks.
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackDisabledWhenRuntimeFlagFalse) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "false"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    request_trailer_mode: "SEND"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  Envoy::Http::MockDownstreamWatermarkCallbacks downstream_watermark_callbacks;
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(_)).Times(0);
+  FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  Buffer::OwnedImpl req_data("hello");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
+      downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledWithoutRequestProcessing) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "NONE"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // With no request-phase external processing configured, downstream push-back is enabled on
+  // decodeHeaders even when the request body is still streaming (end_stream = false).
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestHeadersWithBodyModeNone) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  // While request headers processing is in flight, downstream push-back stays disabled.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once the request headers response arrives, noMoreExternalProcess() becomes true and downstream
+  // push-back is enabled immediately even before the request body finishes (end_stream = false).
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterBufferedRequestBody) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Buffering the request body and sending it to ext_proc keeps push-back disabled while the
+  // BufferedBodyCallback is in flight.
+  Buffer::OwnedImpl buffered_body;
+  setUpDecodingBuffering(buffered_body);
+  Buffer::OwnedImpl body("request-body");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(body, true));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Once the buffered request body response arrives, callback state returns to Idle with
+  // completeBodyAvailable() == true, enabling downstream push-back.
+  auto response = std::make_unique<ProcessingResponse>();
+  response->mutable_request_body();
+  stream_callbacks_->onReceiveMessage(std::move(response));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledForBodylessRequestWithSkipHeaders) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledAfterRequestDataWithoutTrailers) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    request_body_mode: "NONE"
+    request_trailer_mode: "SEND"
+    response_header_mode: "SEND"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+    response_trailer_mode: "SEND"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Headers response arrives before end_stream; trailers may still follow so push-back stays off.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Request completes with end_stream = true and no trailers; decoding state is complete and Idle,
+  // so push-back is enabled.
+  Buffer::OwnedImpl body("request-body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, true));
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
   filter_->onDestroy();
 }
 

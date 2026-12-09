@@ -15,9 +15,6 @@ on:
       branch-name:
         type: string
         default: main
-      cache-docker:
-        type: boolean
-        default: true
       config-file:
         type: string
         default: ./.github/config.yml
@@ -34,8 +31,6 @@ on:
     outputs:
       build-image:
         value: ${{ jobs.request.outputs.build-image }}
-      build-image-mobile:
-        value: ${{ jobs.request.outputs.build-image-mobile }}
       request:
         value: ${{ jobs.request.outputs.request }}
       trusted:
@@ -50,6 +45,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  _TS_0: &ts-checkout envoyproxy/toolshed/actions/github/checkout@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-env-summary envoyproxy/toolshed/actions/github/env/summary@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_2: &ts-envoy-ci-env envoyproxy/toolshed/actions/envoy/ci/env@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   CI_DEBUG: ${{ vars.CI_DEBUG && true || false }}
 
 
@@ -58,22 +57,21 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-image: ${{ toJSON(fromJSON(steps.env.outputs.data).request.build-image) }}
-      build-image-mobile: ${{ fromJSON(steps.env.outputs.data).request.build-image-mobile }}
       request: ${{ steps.env.outputs.data }}
       trusted: true
     steps:
-    - uses: envoyproxy/toolshed/actions/jq@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-jq
       id: started
       name: Create timestamp
       with:
         options: -r
         filter: |
           now
-    - uses: envoyproxy/toolshed/actions/github/checkout@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-checkout
       id: checkout
       name: Checkout Envoy repository
     - name: Generate environment variables
-      uses: envoyproxy/toolshed/actions/envoy/ci/env@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+      uses: *ts-envoy-ci-env
       id: env
       with:
         branch-name: ${{ inputs.branch-name }}
@@ -85,7 +83,7 @@ jobs:
 
     - name: Request summary
       id: summary
-      uses: envoyproxy/toolshed/actions/github/env/summary@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+      uses: *ts-env-summary
       with:
         actor: ${{ toJSON(fromJSON(steps.env.outputs.data).request.actor) }}
         base-sha: ${{ fromJSON(steps.env.outputs.data).request.base-sha }}
@@ -100,14 +98,3 @@ jobs:
         ref: ${{ fromJSON(steps.env.outputs.data).request.ref }}
         sha: ${{ fromJSON(steps.env.outputs.data).request.sha }}
         target-branch: ${{ fromJSON(steps.env.outputs.data).request.target-branch }}
-
-  cache:
-    secrets:
-      app-id: ${{ secrets.lock-app-id }}
-      app-key: ${{ secrets.lock-app-key }}
-    uses: ./.github/workflows/_request_cache_docker.yml
-    needs: request
-    if: ${{ inputs.cache-docker }}
-    with:
-      caches: ${{ needs.request.outputs.caches }}
-      image-tag: ${{ fromJSON(needs.request.outputs.build-image).default }}

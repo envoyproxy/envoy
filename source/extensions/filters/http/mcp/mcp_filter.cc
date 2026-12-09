@@ -27,6 +27,7 @@
 #include "source/extensions/filters/common/mcp/filter_state.h"
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -40,13 +41,11 @@ using FilterStateObject = Filters::Common::Mcp::FilterStateObject;
 
 namespace {
 const Http::LowerCaseString kMcpSessionId{
-    std::string(Filters::Common::Mcp::McpConstants::MCP_SESSION_ID_HEADER)};
+    Filters::Common::Mcp::McpConstants::MCP_SESSION_ID_HEADER};
 
-const Http::LowerCaseString kMcpMethod{
-    std::string(Filters::Common::Mcp::McpConstants::MCP_METHOD_HEADER)};
+const Http::LowerCaseString kMcpMethod{Filters::Common::Mcp::McpConstants::MCP_METHOD_HEADER};
 
-const Http::LowerCaseString kMcpName{
-    std::string(Filters::Common::Mcp::McpConstants::MCP_NAME_HEADER)};
+const Http::LowerCaseString kMcpName{Filters::Common::Mcp::McpConstants::MCP_NAME_HEADER};
 
 const Http::LowerCaseString kMcpProtocolVersion{
     Filters::Common::Mcp::McpConstants::MCP_PROTOCOL_VERSION_HEADER};
@@ -81,7 +80,7 @@ std::optional<std::string> decodeMcpHeaderValue(absl::string_view value) {
       value.substr(kBase64SentinelPrefix.size(),
                    value.size() - kBase64SentinelPrefix.size() - kBase64SentinelSuffix.size());
 
-  const std::string decoded = Base64::decode(encoded);
+  std::string decoded = Base64::decode(encoded);
 
   // Base64::decode() returns an empty string for malformed non-empty input.
   if (!encoded.empty() && decoded.empty()) {
@@ -102,7 +101,7 @@ void setNestedStringValue(Protobuf::Struct& metadata, absl::string_view path,
   }
 
   if (!segments.empty()) {
-    (*current->mutable_fields())[std::string(segments.back())].set_string_value(std::string(value));
+    (*current->mutable_fields())[std::string(segments.back())].set_string_value(value);
   }
 }
 
@@ -243,14 +242,16 @@ bool McpFilter::isValidMcpSseRequest(const Http::RequestHeaderMap& headers) cons
 bool McpFilter::isValidMcpPostRequest(const Http::RequestHeaderMap& headers) const {
   // Check if this is a POST request with JSON content.
   // Content-Type is JSON if it is exactly "application/json" or starts with
-  // "application/json" followed by ';' or ' ' (for parameters like charset).
+  // "application/json" (case-insensitively) followed by ';', ' ', '\t', or ','
+  // (for parameters like charset or coalesced Content-Type headers).
   // This rejects related but distinct types like application/json-patch+json.
   const absl::string_view content_type = headers.getContentTypeValue();
   const auto& json_ct = Http::Headers::get().ContentTypeValues.Json;
   bool is_json_content_type =
-      absl::StartsWith(content_type, json_ct) &&
+      absl::StartsWithIgnoreCase(content_type, json_ct) &&
       (content_type.size() == json_ct.size() || content_type[json_ct.size()] == ';' ||
-       content_type[json_ct.size()] == ' ');
+       content_type[json_ct.size()] == ' ' || content_type[json_ct.size()] == '\t' ||
+       content_type[json_ct.size()] == ',');
   bool is_post_request =
       headers.getMethodValue() == Http::Headers::get().MethodValues.Post && is_json_content_type;
 
@@ -314,8 +315,8 @@ uint32_t McpFilter::getMaxRequestBodySize() const {
 bool McpFilter::clearRouteCache() const {
   const auto* override_config = routeOverride();
 
-  if (override_config) {
-    return override_config->clearRouteCache();
+  if (override_config && override_config->clearRouteCache().has_value()) {
+    return *override_config->clearRouteCache();
   }
 
   return config_->clearRouteCache();
@@ -324,8 +325,8 @@ bool McpFilter::clearRouteCache() const {
 const ParserConfig& McpFilter::parserConfig() const {
   const auto* override_config = routeOverride();
 
-  if (override_config) {
-    return override_config->parserConfig();
+  if (override_config && override_config->parserConfig().has_value()) {
+    return *override_config->parserConfig();
   }
 
   return config_->parserConfig();
@@ -334,10 +335,10 @@ const ParserConfig& McpFilter::parserConfig() const {
 bool McpFilter::shouldStoreToDynamicMetadata() const {
   const auto* override_config = routeOverride();
 
-  if (override_config) {
+  if (override_config && override_config->requestStorageMode() !=
+                             envoy::extensions::filters::http::mcp::v3::Mcp::MODE_UNSPECIFIED) {
     const auto mode = override_config->requestStorageMode();
-    return mode == envoy::extensions::filters::http::mcp::v3::Mcp::MODE_UNSPECIFIED ||
-           mode == envoy::extensions::filters::http::mcp::v3::Mcp::DYNAMIC_METADATA ||
+    return mode == envoy::extensions::filters::http::mcp::v3::Mcp::DYNAMIC_METADATA ||
            mode ==
                envoy::extensions::filters::http::mcp::v3::Mcp::DYNAMIC_METADATA_AND_FILTER_STATE;
   }
@@ -348,7 +349,8 @@ bool McpFilter::shouldStoreToDynamicMetadata() const {
 bool McpFilter::shouldStoreToFilterState() const {
   const auto* override_config = routeOverride();
 
-  if (override_config) {
+  if (override_config && override_config->requestStorageMode() !=
+                             envoy::extensions::filters::http::mcp::v3::Mcp::MODE_UNSPECIFIED) {
     const auto mode = override_config->requestStorageMode();
     return mode == envoy::extensions::filters::http::mcp::v3::Mcp::FILTER_STATE ||
            mode ==
@@ -361,8 +363,8 @@ bool McpFilter::shouldStoreToFilterState() const {
 bool McpFilter::rejectDuplicateKeys() const {
   const auto* override_config = routeOverride();
 
-  if (override_config) {
-    return override_config->rejectDuplicateKeys();
+  if (override_config && override_config->rejectDuplicateKeys().has_value()) {
+    return *override_config->rejectDuplicateKeys();
   }
 
   return config_->rejectDuplicateKeys();
@@ -403,7 +405,7 @@ bool McpFilter::needsBody() {
   }
 
   const auto& parser_config = parserConfig();
-  const std::string name_path = parser_config.getNameAttributePath(header_method_);
+  const absl::string_view name_path = parser_config.getNameAttributePath(header_method_);
 
   for (const auto& rule : parser_config.getFieldsForMethod(header_method_)) {
     if (rule.path != "method" && rule.path != name_path) {
@@ -429,7 +431,7 @@ bool McpFilter::hasCompleteHeaderAttributes() const {
     return false;
   }
 
-  const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+  const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
   return name_path.empty() || !header_name_.empty();
 }
@@ -491,8 +493,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
   if (isValidMcpPostRequest(headers)) {
     is_json_post_request_ = true;
     ENVOY_LOG(debug, "valid MCP Post request");
-    if (use_new_spec_semantics_ ||
-        config_->attributeSource() != envoy::extensions::filters::http::mcp::v3::Mcp::BODY) {
+    if (use_new_spec_semantics_) {
       const auto method_headers = headers.get(kMcpMethod);
       if (!method_headers.empty()) {
         header_method_ = std::string(method_headers[0]->value().getStringView());
@@ -501,25 +502,18 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
       const auto name_headers = headers.get(kMcpName);
       if (!name_headers.empty()) {
         const absl::string_view name_value = name_headers[0]->value().getStringView();
-
-        if (use_new_spec_semantics_) {
-          const auto decoded_name = decodeMcpHeaderValue(name_value);
-          if (!decoded_name.has_value()) {
-            config_->stats().header_mismatch_.inc();
-            if (shouldRejectRequest()) {
-              sendHeaderMismatchReply("Invalid Base64-encoded Mcp-Name header");
-              return Http::FilterHeadersStatus::StopIteration;
-            }
-          } else {
-            header_name_ = *decoded_name;
+        const std::optional<std::string> decoded_name = decodeMcpHeaderValue(name_value);
+        if (!decoded_name.has_value()) {
+          config_->stats().header_mismatch_.inc();
+          if (shouldRejectRequest()) {
+            sendHeaderMismatchReply("Invalid Base64-encoded Mcp-Name header");
+            return Http::FilterHeadersStatus::StopIteration;
           }
         } else {
-          header_name_ = std::string(name_value);
+          header_name_ = *std::move(decoded_name);
         }
       }
-    }
 
-    if (use_new_spec_semantics_) {
       if (header_method_.empty()) {
         config_->stats().header_mismatch_.inc();
         if (shouldRejectRequest()) {
@@ -528,7 +522,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
         }
       }
 
-      const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+      absl::string_view name_path = ParserConfig::getNameAttributePath(header_method_);
 
       if (!name_path.empty() && header_name_.empty()) {
         config_->stats().header_mismatch_.inc();
@@ -553,7 +547,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
 
       // Set the buffer limit.
       const uint32_t max_size = getMaxRequestBodySize();
-      if (max_size > 0) {
+      if (max_size > decoder_callbacks_->bufferLimit()) {
         decoder_callbacks_->setBufferLimit(max_size);
         ENVOY_LOG(debug, "set decoder buffer limit to {} bytes", max_size);
       }
@@ -574,7 +568,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
 }
 
 Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_stream) {
-  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_) {
+  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_ || parsing_complete_) {
     return Http::FilterDataStatus::Continue;
   }
 
@@ -582,9 +576,12 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
     parser_ = std::make_unique<JsonPathParser>(parserConfig());
   }
 
-  if (parsing_complete_) {
-    return Http::FilterDataStatus::Continue;
-  }
+  // The parser is only needed while the body is being parsed.
+  absl::Cleanup release_parser = [this] {
+    if (parsing_complete_ || !is_mcp_request_) {
+      parser_.reset();
+    }
+  };
 
   ENVOY_LOG(trace, "decodeData: buffer_size={}, already_parsed={}, end_stream={}", data.length(),
             bytes_parsed_, end_stream);
@@ -690,7 +687,7 @@ void McpFilter::recordErrorState(absl::string_view error_msg, Filters::Common::M
                                                                 is_exceeding_limit_, status_);
 
     decoder_callbacks_->streamInfo().filterState()->setData(
-        std::string(FilterStateObject::FilterStateKey), std::move(filter_state_obj),
+        FilterStateObject::FilterStateKey, std::move(filter_state_obj),
         StreamInfo::FilterState::LifeSpan::Request,
         StreamInfo::StreamSharingMayImpactPooling::None);
   }
@@ -805,7 +802,7 @@ bool McpFilter::headerAttributesMatch() const {
     return false;
   }
 
-  const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+  const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
   if (!name_path.empty()) {
     const Protobuf::Value* body_name = parser_->getNestedValue(name_path);
@@ -850,7 +847,7 @@ McpFilter::ProtocolVersionValidationResult McpFilter::validateProtocolVersion() 
   }
 
   const Protobuf::Value* meta =
-      parser_->getNestedValue(std::string(Filters::Common::Mcp::McpConstants::Paths::PARAMS_META));
+      parser_->getNestedValue(Filters::Common::Mcp::McpConstants::Paths::PARAMS_META);
 
   if (meta == nullptr || meta->kind_case() != Protobuf::Value::kStructValue) {
     return ProtocolVersionValidationResult::Missing;
@@ -939,22 +936,18 @@ Http::FilterDataStatus McpFilter::completeParsing() {
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
-  if (config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS &&
-      hasCompleteHeaderAttributes() && !headerAttributesMatch()) {
-    config_->stats().header_mismatch_.inc();
-  }
-
   Protobuf::Struct metadata = parser_->metadata();
 
   std::string effective_method = parser_->getMethod();
 
-  if (config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS) {
+  if (use_new_spec_semantics_ &&
+      config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS) {
     if (!header_method_.empty()) {
       effective_method = header_method_;
       (*metadata.mutable_fields())["method"].set_string_value(header_method_);
     }
 
-    const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+    const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
     if (!header_name_.empty() && !name_path.empty()) {
       setNestedStringValue(metadata, name_path, header_name_);
@@ -965,7 +958,7 @@ Http::FilterDataStatus McpFilter::completeParsing() {
   // router can identify and dispatch them.
   if (is_mcp_request_ && parser_->isResponse()) {
     (*metadata.mutable_fields())["method"].set_string_value(
-        std::string(Filters::Common::Mcp::McpConstants::Methods::JSONRPC_RESPONSE));
+        Filters::Common::Mcp::McpConstants::Methods::JSONRPC_RESPONSE);
   }
 
   const ParserConfig& active_parser_config = parserConfig();
@@ -978,8 +971,8 @@ Http::FilterDataStatus McpFilter::completeParsing() {
 
   // Handle tracing field extraction and header injection.
   if (config_->propagateTraceContext().has_value() || config_->propagateBaggage().has_value()) {
-    const Protobuf::Value* meta_value = parser_->getNestedValue(
-        std::string(Filters::Common::Mcp::McpConstants::Paths::PARAMS_META));
+    const Protobuf::Value* meta_value =
+        parser_->getNestedValue(Filters::Common::Mcp::McpConstants::Paths::PARAMS_META);
     auto headers = decoder_callbacks_->requestHeaders();
     if (meta_value != nullptr && meta_value->has_struct_value() && headers.has_value()) {
       const auto& meta_fields = meta_value->struct_value().fields();
@@ -1002,7 +995,7 @@ Http::FilterDataStatus McpFilter::completeParsing() {
       auto filter_state_obj = std::make_shared<FilterStateObject>(
           effective_method, metadata, is_mcp_request_, is_exceeding_limit_, status_);
       decoder_callbacks_->streamInfo().filterState()->setData(
-          std::string(FilterStateObject::FilterStateKey), std::move(filter_state_obj),
+          FilterStateObject::FilterStateKey, std::move(filter_state_obj),
           StreamInfo::FilterState::LifeSpan::Request,
           StreamInfo::StreamSharingMayImpactPooling::None);
     }
@@ -1029,7 +1022,7 @@ void McpFilter::populateMetadataFromHeaders() {
   }
 
   if (!header_name_.empty()) {
-    const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+    const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
     if (!name_path.empty()) {
       setNestedStringValue(metadata, name_path, header_name_);
@@ -1047,7 +1040,7 @@ void McpFilter::populateMetadataFromHeaders() {
         header_method_, metadata, is_mcp_request_, is_exceeding_limit_, status_);
 
     decoder_callbacks_->streamInfo().filterState()->setData(
-        std::string(FilterStateObject::FilterStateKey), std::move(filter_state_obj),
+        FilterStateObject::FilterStateKey, std::move(filter_state_obj),
         StreamInfo::FilterState::LifeSpan::Request,
         StreamInfo::StreamSharingMayImpactPooling::None);
   }
@@ -1066,7 +1059,7 @@ void McpFilter::populateMetadataFromHeaders() {
 
 void McpFilter::setDynamicMetadataStatus(Protobuf::Struct metadata) {
   (*metadata.mutable_fields())[Filters::Common::Mcp::McpConstants::STATUS].set_string_value(
-      std::string(statusToString(status_)));
+      statusToString(status_));
   (*metadata.mutable_fields())[Filters::Common::Mcp::McpConstants::IS_MCP_REQUEST].set_bool_value(
       is_mcp_request_);
   if (is_exceeding_limit_) {
@@ -1075,7 +1068,7 @@ void McpFilter::setDynamicMetadataStatus(Protobuf::Struct metadata) {
   }
   if (passthrough_reason_.has_value()) {
     (*metadata.mutable_fields())[Filters::Common::Mcp::McpConstants::PASSTHROUGH_REASON]
-        .set_string_value(std::string(statusToString(passthrough_reason_.value())));
+        .set_string_value(statusToString(passthrough_reason_.value()));
   }
   decoder_callbacks_->streamInfo().setDynamicMetadata(config_->metadataNamespace(), metadata);
   ENVOY_STREAM_LOG(debug, "MCP filter set dynamic metadata: {}", *decoder_callbacks_,

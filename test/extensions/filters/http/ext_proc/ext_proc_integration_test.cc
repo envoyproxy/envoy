@@ -2,6 +2,7 @@
 // generally should not change or remove existing tests.
 
 #include <algorithm>
+#include <cstddef>
 #include <iostream>
 
 #include "envoy/config/core/v3/base.pb.h"
@@ -574,8 +575,8 @@ TEST_P(ExtProcIntegrationTest, OnlyRequestHeadersResetOnServerMessage) {
 TEST_P(ExtProcIntegrationTest, OnlyRequestHeadersGracefulClose) {
   scoped_runtime_.mergeValues({{"envoy.reloadable_features.ext_proc_graceful_grpc_close", "true"}});
   // Make remote close timeout long, so that test times out and fails if it is hit.
-  scoped_runtime_.mergeValues(
-      {{"envoy.filters.http.ext_proc.remote_close_timeout_milliseconds", "60000"}});
+  config_helper_.addRuntimeOverride("envoy.filters.http.ext_proc.remote_close_timeout_milliseconds",
+                                    "60000");
   // Skip the header processing on response path.
   proto_config_.mutable_processing_mode()->set_response_header_mode(ProcessingMode::SKIP);
   initializeConfig();
@@ -1230,13 +1231,7 @@ TEST_P(ExtProcIntegrationTest, RemoveResponseContentLength) {
   handleUpstreamRequest(/*add_content_length=*/true);
   processResponseHeadersMessage(*grpc_upstreams_[0], true, std::nullopt);
 
-  processResponseBodyMessage(
-      *grpc_upstreams_[0], false, [](const HttpBody& body, BodyResponse& body_resp) {
-        EXPECT_TRUE(body.end_of_stream());
-        auto* body_mut = body_resp.mutable_response()->mutable_body_mutation();
-        body_mut->set_body("Hello, World!");
-        return true;
-      });
+  processStreamedResponseBodyAs("Hello, World!");
 
   verifyDownstreamResponse(*response, 200);
   verifyChunkedEncoding(response->headers());
@@ -1265,13 +1260,7 @@ TEST_P(ExtProcIntegrationTest, RemoveResponseContentLengthAfterBodyProcessing) {
         return true;
       });
 
-  processResponseBodyMessage(
-      *grpc_upstreams_[0], false, [](const HttpBody& body, BodyResponse& body_resp) {
-        EXPECT_TRUE(body.end_of_stream());
-        auto* body_mut = body_resp.mutable_response()->mutable_body_mutation();
-        body_mut->set_body("Hello, World!");
-        return true;
-      });
+  processStreamedResponseBodyAs("Hello, World!");
 
   verifyDownstreamResponse(*response, 200);
   verifyChunkedEncoding(response->headers());
@@ -1893,6 +1882,14 @@ public:
     }
     EXPECT_TRUE(upstream_request_->complete());
     processResponseHeadersMessage(*grpc_upstreams_[0], true, std::nullopt);
+    // Envoy half closes the stream to the processor of the first attempt, and resets it if the
+    // processor has not closed it by a timeout. Close it, so that it is not reset later on, on
+    // the thread of the fake upstream, while the test frees it.
+    ASSERT_TRUE(processor_stream_->waitForEndStream(*dispatcher_));
+    processor_stream_->finishGrpcStream(Grpc::Status::Ok);
+    // The retry has its own stream to the processor. The first is kept until the end of the
+    // test, as the fake upstream may still be closing it.
+    FakeStreamPtr first_processor_stream = std::move(processor_stream_);
     // Upstream receives a retry request and returns a 200 response, which should not trigger a
     // retry.
     ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
@@ -1970,8 +1967,8 @@ TEST_P(ExtProcIntegrationTestUpstream, RouterRetrySendTrailers) {
 TEST_P(ExtProcIntegrationTest, GetAndRespondImmediatelyGracefulClose) {
   scoped_runtime_.mergeValues({{"envoy.reloadable_features.ext_proc_graceful_grpc_close", "true"}});
   // Make remote close timeout long, so that test times out and fails if it is hit.
-  scoped_runtime_.mergeValues(
-      {{"envoy.filters.http.ext_proc.remote_close_timeout_milliseconds", "60000"}});
+  config_helper_.addRuntimeOverride("envoy.filters.http.ext_proc.remote_close_timeout_milliseconds",
+                                    "60000");
   initializeConfig();
   HttpIntegrationTest::initialize();
   auto response = sendDownstreamRequest(std::nullopt);
@@ -2007,9 +2004,6 @@ TEST_P(ExtProcIntegrationTest, GetAndRespondImmediatelyGracefulClose) {
 
 TEST_P(ExtProcIntegrationTest, GetAndRespondImmediatelyGracefulCloseNoServerTrailers) {
   scoped_runtime_.mergeValues({{"envoy.reloadable_features.ext_proc_graceful_grpc_close", "true"}});
-  // Make remote close timeout short, so that test does not time out.
-  scoped_runtime_.mergeValues(
-      {{"envoy.filters.http.ext_proc.remote_close_timeout_milliseconds", "100"}});
   initializeConfig();
   HttpIntegrationTest::initialize();
   auto response = sendDownstreamRequest(std::nullopt);
@@ -5113,6 +5107,9 @@ TEST_P(ExtProcIntegrationTest, StandAloneModeOverrideNormal) {
 }
 
 TEST_P(ExtProcIntegrationTest, StandAloneModeOverrideWithHeaderDelay) {
+  // The header response is delayed past this timeout; FULL_DUPLEX_STREAMED must not have a
+  // message timer running.
+  proto_config_.mutable_message_timeout()->set_nanos(200000000);
   performStandAloneModeOverrideNormal(ProcessingMode::STREAMED, /*delay_header_response=*/true);
 }
 
@@ -5440,6 +5437,47 @@ TEST_P(ExtProcIntegrationTest, ExtProcLoggingInfoGRPCTimeout) {
   auto field_request_header_status = json_log->getString("field_request_header_status");
   // Should be 4:DEADLINE_EXCEEDED instead of 10:ABORTED
   EXPECT_EQ(*field_request_header_status, "4");
+}
+
+TEST_P(ExtProcIntegrationTest, RequestTimeoutWhileWaitingForGracefulClose) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Google gRPC does not have per try timeouts.";
+  }
+  // Enable per try timeout for side stream.
+  per_try_timeout_enabled_ = true;
+  scoped_runtime_.mergeValues({{"envoy.reloadable_features.ext_proc_graceful_grpc_close", "true"}});
+  // Make remote close timeout long, so that test times out and fails if it is hit.
+  config_helper_.addRuntimeOverride("envoy.filters.http.ext_proc.remote_close_timeout_milliseconds",
+                                    "60000");
+  // Skip the header processing on response path.
+  proto_config_.mutable_processing_mode()->set_response_header_mode(ProcessingMode::SKIP);
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+
+  auto encoder_decoder = codec_client_->startRequest(headers);
+  request_encoder_ = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  // Accept the request headers message from ext_proc filter but do not send any response.
+  ProcessingRequest request;
+  ASSERT_TRUE(grpc_upstreams_[0]->waitForHttpConnection(*dispatcher_, processor_connection_));
+  ASSERT_TRUE(processor_connection_->waitForNewStream(*dispatcher_, processor_stream_));
+  ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
+  ASSERT_TRUE(request.has_request_headers());
+  protocolConfigEncoding(request);
+
+  // Reset the client stream. It will put the stream in waiting for graceful close state.
+  // TODO(yavlasov): add ability to detect that the stream
+  // was reset and reset the side stream in this case.
+  codec_client_->sendReset(*request_encoder_);
+
+  // Without any activity side stream should hit per try timeout and try to send error response,
+  // but since the stream is waiting for graceful close, it will get reset.
+  EXPECT_TRUE(processor_stream_->waitForReset());
 }
 
 // Test when ext_proc filter is nested inside a composite filter, the access_log filter
@@ -6294,6 +6332,323 @@ TEST_P(ExtProcIntegrationTest, StreamedBodyCompleteBeforeHeadersUnsetChunkSizePa
   verifyDownstreamResponse(*response, 200);
   EXPECT_THAT(response->headers(), ContainsHeader("x-resp-body-header", "from-resp-body"));
   EXPECT_EQ(response->body(), "mutated_response_body");
+}
+
+// In STREAMED mode, downstream high watermark pushes back upstream without pausing the side-stream.
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyInStreamedMode) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::STREAMED);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  processRequestBodyMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+  // Send a small first chunk and mutate it into a large body while downstream reads are disabled
+  // so downstream high watermark fires and pauses upstream (cluster_0), not the side-stream.
+  constexpr size_t kSmallChunkSize = 10;
+  constexpr size_t kLargeDataSize = 128 * 1024;
+  upstream_request_->encodeData(kSmallChunkSize, /*end_stream=*/false);
+
+  const std::string mutated_body(kLargeDataSize, 'a');
+  std::string expected_body;
+  processResponseBodyMessage(*grpc_upstreams_[0], /*first_message=*/false,
+                             [&mutated_body](const HttpBody& body, BodyResponse& body_resp) {
+                               EXPECT_FALSE(body.end_of_stream());
+                               body_resp.mutable_response()->mutable_body_mutation()->set_body(
+                                   mutated_body);
+                               return true;
+                             });
+  expected_body.append(mutated_body);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  // Resume downstream reads so upstream unpauses and can deliver the final chunk.
+  codec_client_->connection()->readDisable(false);
+  upstream_request_->encodeData(kSmallChunkSize, /*end_stream=*/true);
+
+  bool end_stream = false;
+  while (!end_stream) {
+    processResponseBodyMessage(
+        *grpc_upstreams_[0], /*first_message=*/false,
+        [&end_stream, &mutated_body](const HttpBody& body, BodyResponse& body_resp) {
+          end_stream = body.end_of_stream();
+          body_resp.mutable_response()->mutable_body_mutation()->set_body(mutated_body);
+          return true;
+        });
+    expected_body.append(mutated_body);
+  }
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), expected_body);
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyWhenNoBody) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::NONE);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+  constexpr size_t kLargeDataSize = 64 * 1024;
+  const std::string response_body(kLargeDataSize, 'x');
+  upstream_request_->encodeData(response_body, /*end_stream=*/true);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  codec_client_->connection()->readDisable(false);
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), response_body);
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamOnlyWithHeadersTrailers) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::NONE, /*send_headers=*/true,
+                                     /*send_trailers=*/true);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+
+  constexpr size_t kLargeDataSize = 96 * 1024;
+  const std::string response_body(kLargeDataSize, 'x');
+  upstream_request_->encodeData(response_body, /*end_stream=*/false);
+  // The response data buffered above won't block the header response.
+  timeSystem().advanceTimeWaitImpl(20ms);
+  processResponseHeadersMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
+
+  upstream_request_->encodeTrailers(Http::TestResponseTrailerMapImpl{{"x-test-trailers", "Yes"}});
+  processResponseTrailersMessage(*grpc_upstreams_[0], /*first_message=*/false, std::nullopt);
+
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  codec_client_->connection()->readDisable(false);
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), response_body);
+  ASSERT_TRUE(response->trailers());
+  EXPECT_THAT(*(response->trailers()), ContainsHeader("x-test-trailers", "Yes"));
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, DownstreamPushbackUpstreamWithBodyAndHeaders) {
+  if (!IsEnvoyGrpc()) {
+    GTEST_SKIP() << "Ext_Proc flow control only applies to Envoy gRPC";
+  }
+  initializeDownstreamPushbackConfig(ProcessingMode::STREAMED, /*send_headers=*/true,
+                                     /*send_trailers=*/false);
+
+  auto response = sendDownstreamRequestWithBody("hello world", std::nullopt);
+  processRequestBodyMessage(*grpc_upstreams_[0], /*first_message=*/true, std::nullopt);
+  waitForNextUpstreamRequest();
+
+  // Disable downstream reading so data backs up in socket.
+  codec_client_->connection()->readDisable(true);
+
+  upstream_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-upstream-header", "test-value"}},
+      false);
+
+  constexpr size_t kLargeDataSize = 80 * 1024;
+  const std::string response_body(kLargeDataSize, 'x');
+  upstream_request_->encodeData(response_body, /*end_stream=*/true);
+  timeSystem().advanceTimeWaitImpl(20ms);
+  processResponseHeadersMessage(*grpc_upstreams_[0], /*first_message=*/false, std::nullopt);
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  bool end_stream = false;
+  while (!end_stream) {
+    processResponseBodyMessage(*grpc_upstreams_[0], /*first_message=*/false,
+                               [&end_stream](const HttpBody& body, BodyResponse&) {
+                                 end_stream = body.end_of_stream();
+                                 return true;
+                               });
+  }
+  verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
+
+  codec_client_->connection()->readDisable(false);
+  verifyDownstreamResponse(*response, 200);
+  EXPECT_THAT(response->headers(), ContainsHeader("x-upstream-header", "test-value"));
+  EXPECT_EQ(response->body(), response_body);
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(ExtProcIntegrationTest, ThreeExtProcFiltersInRequestProcessingStreamed) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_per_filter_buffer", "true"}});
+  two_ext_proc_filters_ = true;
+  grpc_upstream_count_ = 3;
+  config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap&) {
+    // Filter-2: only processes the request headers.
+    proto_config_2_.mutable_processing_mode()->Clear();
+    auto* processing_mode_2 = proto_config_2_.mutable_processing_mode();
+    processing_mode_2->set_request_header_mode(ProcessingMode::SEND);
+    processing_mode_2->set_response_header_mode(ProcessingMode::SKIP);
+    addDownstreamExtProcFilter("ext_proc_server_2", grpc_upstreams_[2], proto_config_2_,
+                               "envoy.filters.http.ext_proc_2");
+    // Filter-1: streams the request body.
+    proto_config_1_.mutable_processing_mode()->Clear();
+    auto* processing_mode_1 = proto_config_1_.mutable_processing_mode();
+    processing_mode_1->set_request_header_mode(ProcessingMode::SEND);
+    processing_mode_1->set_response_header_mode(ProcessingMode::SKIP);
+    processing_mode_1->set_request_body_mode(ProcessingMode::STREAMED);
+    addDownstreamExtProcFilter("ext_proc_server_1", grpc_upstreams_[1], proto_config_1_,
+                               "envoy.filters.http.ext_proc_1");
+    // Filter-0: streams the request body.
+    proto_config_.mutable_processing_mode()->Clear();
+    auto* processing_mode = proto_config_.mutable_processing_mode();
+    processing_mode->set_request_header_mode(ProcessingMode::SEND);
+    processing_mode->set_response_header_mode(ProcessingMode::SKIP);
+    processing_mode->set_request_body_mode(ProcessingMode::STREAMED);
+    addDownstreamExtProcFilter("ext_proc_server_0", grpc_upstreams_[0], proto_config_,
+                               "envoy.filters.http.ext_proc");
+  });
+
+  initializeConfig({}, {{0, 1}, {1, 1}, {2, 1}});
+  HttpIntegrationTest::initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl default_headers;
+  HttpTestUtility::addDefaultHeaders(default_headers);
+
+  std::pair<Http::RequestEncoder&, IntegrationStreamDecoderPtr> encoder_decoder =
+      codec_client_->startRequest(default_headers);
+  request_encoder_ = &encoder_decoder.first;
+  IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+
+  ProcessingResponse body_response;
+  body_response.mutable_request_body();
+
+  // The headers pass filter-0 and filter-1 and stop at filter-2.
+  ProcessingRequest header_request;
+  serverReceiveHeaderReq(header_request);
+  serverSendHeaderResp();
+  server1ReceiveHeaderReq(header_request);
+  server1SendHeaderResp();
+  ASSERT_TRUE(grpc_upstreams_[2]->waitForHttpConnection(*dispatcher_, processor_connection_2_));
+  ASSERT_TRUE(processor_connection_2_->waitForNewStream(*dispatcher_, processor_stream_2_));
+  ASSERT_TRUE(processor_stream_2_->waitForGrpcMessage(*dispatcher_, header_request));
+  ASSERT_TRUE(header_request.has_request_headers());
+
+  // "sss" goes through filter-0 and filter-1 and is held by filter-2.
+  codec_client_->sendData(*request_encoder_, "sss", false);
+  processRequestBodyMessage(*grpc_upstreams_[0], false, std::nullopt);
+  ProcessingRequest body_request;
+  ASSERT_TRUE(processor_stream_1_->waitForGrpcMessage(*dispatcher_, body_request));
+  ASSERT_TRUE(body_request.has_request_body());
+  EXPECT_FALSE(body_request.request_body().end_of_stream());
+  processor_stream_1_->sendGrpcMessage(body_response);
+  timeSystem().advanceTimeWaitImpl(50ms);
+
+  // "xxx" with end_stream goes through filter-0 and is held by filter-1.
+  codec_client_->sendData(*request_encoder_, "xxx", true);
+  processRequestBodyMessage(*grpc_upstreams_[0], false, std::nullopt);
+  ASSERT_TRUE(processor_stream_1_->waitForGrpcMessage(*dispatcher_, body_request));
+  ASSERT_TRUE(body_request.has_request_body());
+  EXPECT_TRUE(body_request.request_body().end_of_stream());
+
+  // Filter-2 resumes while filter-1 still holds "xxx", so "sss" must not end the stream.
+  processor_stream_2_->startGrpcStream();
+  ProcessingResponse header_response;
+  header_response.mutable_request_headers();
+  processor_stream_2_->sendGrpcMessage(header_response);
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 3));
+
+  // Filter-1 releases "xxx", which ends the stream.
+  processor_stream_1_->sendGrpcMessage(body_response);
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(upstream_request_->body().toString(), "sssxxx");
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  verifyDownstreamResponse(*response, 200);
+}
+
+TEST_P(ExtProcIntegrationTest, TwoExtProcFiltersInRequestProcessingStreamedWithPerFilterBuffer) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_per_filter_buffer", "true"}});
+  two_ext_proc_filters_ = true;
+  config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap&) {
+    // Filter-1
+    proto_config_1_.mutable_processing_mode()->Clear();
+    auto* processing_mode_1 = proto_config_1_.mutable_processing_mode();
+    processing_mode_1->set_request_header_mode(ProcessingMode::SEND);
+    processing_mode_1->set_response_header_mode(ProcessingMode::SKIP);
+    addDownstreamExtProcFilter("ext_proc_server_1", grpc_upstreams_[1], proto_config_1_,
+                               "envoy.filters.http.ext_proc_1");
+    // Filter-0
+    proto_config_.mutable_processing_mode()->Clear();
+    auto* processing_mode = proto_config_.mutable_processing_mode();
+    processing_mode->set_request_header_mode(ProcessingMode::SEND);
+    processing_mode->set_response_header_mode(ProcessingMode::SKIP);
+    processing_mode->set_request_body_mode(ProcessingMode::STREAMED);
+    addDownstreamExtProcFilter("ext_proc_server_0", grpc_upstreams_[0], proto_config_,
+                               "envoy.filters.http.ext_proc");
+  });
+
+  initializeConfigDuplexStreamed(false);
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl default_headers;
+  HttpTestUtility::addDefaultHeaders(default_headers);
+
+  std::pair<Http::RequestEncoder&, IntegrationStreamDecoderPtr> encoder_decoder =
+      codec_client_->startRequest(default_headers);
+  request_encoder_ = &encoder_decoder.first;
+  IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+
+  // The ext_proc_server_0 receives the headers.
+  ProcessingRequest header_request;
+  serverReceiveHeaderReq(header_request);
+  // The ext_proc_server_0 sends back the header response.
+  serverSendHeaderResp();
+
+  timeSystem().advanceTimeWaitImpl(20ms);
+  codec_client_->sendData(*request_encoder_, "sss", false);
+  codec_client_->sendData(*request_encoder_, "xxx", true);
+
+  processRequestBodyMessage(*grpc_upstreams_[0], false, std::nullopt);
+
+  timeSystem().advanceTimeWaitImpl(20ms);
+  // The ext_proc_server_1 receives the headers.
+  server1ReceiveHeaderReq(header_request);
+  // The ext_proc_server_1 sends back the header response.
+  server1SendHeaderResp();
+
+  timeSystem().advanceTimeWaitImpl(50ms);
+  // The ext_proc_server_0 now sends back the last chunk of the body responses.
+  processRequestBodyMessage(*grpc_upstreams_[0], false, std::nullopt);
+
+  handleUpstreamRequest();
+  EXPECT_THAT(upstream_request_->headers(), ContainsHeader("x-new-header", "new"));
+  EXPECT_EQ(upstream_request_->body().toString(), "sssxxx");
+  verifyDownstreamResponse(*response, 200);
 }
 
 } // namespace ExternalProcessing

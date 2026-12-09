@@ -20,6 +20,8 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "fmt/format.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -51,8 +53,7 @@ protected:
   }
 
   void setupThreadLocalSlot() {
-    thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, extension_.get());
+    thread_local_registry_ = std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *extension_);
     tls_slot_ = ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
     thread_local_.setDispatcher(&dispatcher_);
     tls_slot_->set([registry = thread_local_registry_](Event::Dispatcher&) { return registry; });
@@ -62,7 +63,7 @@ protected:
 
   void setupAnotherThreadLocalSlot() {
     another_thread_local_registry_ =
-        std::make_shared<UpstreamSocketThreadLocal>(another_dispatcher_, extension_.get());
+        std::make_shared<UpstreamSocketThreadLocal>(another_dispatcher_, *extension_);
   }
 
   ReverseTunnelAcceptor& globalAcceptor() {
@@ -131,12 +132,53 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, InitializeWithCustomStatPrefix) {
   EXPECT_EQ(extension_->statPrefix(), "reverse_connections");
 }
 
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleCloseCountersCreatedAtZero) {
+  envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+      UpstreamReverseConnectionSocketInterface empty_config;
+  auto default_prefix_extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, empty_config);
+
+  // The names operators read, spelled out rather than built from the close reason constants.
+  std::vector<std::string> expected;
+  for (absl::string_view prefix : {"reverse_connections", "reverse_tunnel_acceptor"}) {
+    for (absl::string_view reason :
+         {"idle_peer_close", "idle_read_error", "idle_ping_write_failure", "idle_ping_timeout",
+          "idle_unexpected_data"}) {
+      expected.push_back(absl::StrCat("test_scope.", prefix, ".idle_close.", reason));
+    }
+  }
+
+  std::vector<std::string> idle_close_counters;
+  for (const auto& counter : stats_store_.counters()) {
+    if (absl::StrContains(counter->name(), ".idle_close.")) {
+      idle_close_counters.push_back(counter->name());
+      EXPECT_EQ(counter->value(), 0) << counter->name();
+    }
+  }
+  EXPECT_THAT(idle_close_counters, testing::UnorderedElementsAreArray(expected));
+}
+
 TEST_F(ReverseTunnelAcceptorExtensionTest, GetStatsScope) {
   EXPECT_EQ(&extension_->getStatsScope(), stats_scope_.get());
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, OnWorkerThreadInitialized) {
   extension_->onWorkerThreadInitialized();
+  auto* registry = extension_->getLocalRegistry();
+  EXPECT_NE(registry, nullptr);
+
+  extension_->onServerInitialized(server_);
+  EXPECT_EQ(extension_->getLocalRegistry(), registry);
+  EXPECT_EQ(socket_interface_->getExtension(), extension_.get());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, DestructorClearsSocketInterfaceExtension) {
+  auto socket_interface = std::make_unique<ReverseTunnelAcceptor>(context_);
+  auto extension =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface, context_, config_);
+  EXPECT_EQ(socket_interface->getExtension(), extension.get());
+  extension.reset();
+  EXPECT_EQ(socket_interface->getExtension(), nullptr);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, OnServerInitializedSetsExtensionReference) {
@@ -221,7 +263,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsWithDetailedStat
 
   // Set up thread local slot so aggregate metrics can be initialized.
   auto no_stats_registry =
-      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, no_stats_extension.get());
+      std::make_shared<UpstreamSocketThreadLocal>(dispatcher_, *no_stats_extension);
   auto no_stats_tls_slot =
       ThreadLocal::TypedSlot<UpstreamSocketThreadLocal>::makeUnique(thread_local_);
   thread_local_.setDispatcher(&dispatcher_);
@@ -863,7 +905,7 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, ExtensionTenantIsolationPropagatedToS
   extension_ =
       std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
 
-  extension_->onServerInitialized(server_);
+  extension_->onWorkerThreadInitialized();
 
   auto* registry = extension_->getLocalRegistry();
   ASSERT_NE(registry, nullptr);
@@ -1017,7 +1059,7 @@ constexpr absl::string_view kUpstreamSocketInterfaceName =
 class NonSocketInterfaceFactory : public Server::Configuration::BootstrapExtensionFactory {
 public:
   std::string name() const override { return std::string(kUpstreamSocketInterfaceName); }
-  Server::BootstrapExtensionPtr
+  Server::BootstrapExtensionCreationResult
   createBootstrapExtension(const Protobuf::Message&,
                            Server::Configuration::ServerFactoryContext&) override {
     return nullptr;
@@ -1040,7 +1082,7 @@ public:
     return nullptr;
   }
   bool ipFamilySupported(int) override { return false; }
-  Server::BootstrapExtensionPtr
+  Server::BootstrapExtensionCreationResult
   createBootstrapExtension(const Protobuf::Message&,
                            Server::Configuration::ServerFactoryContext&) override {
     return nullptr;
@@ -1056,6 +1098,35 @@ TEST(GetThreadLocalSocketManager, ReturnsNullWhenInterfaceMissing) {
   NonSocketInterfaceFactory factory;
   Registry::InjectFactory<Server::Configuration::BootstrapExtensionFactory> inject(factory);
   EXPECT_EQ(nullptr, ReverseTunnelAcceptorExtension::getThreadLocalSocketManager());
+}
+
+TEST_F(ReverseTunnelAcceptorExtensionTest, UpdateConnectionStatsHonorsEmitDetailedStatsFalse) {
+  setupThreadLocalSlot();
+
+  // Normal cluster emits detailed per-node/per-cluster gauges.
+  extension_->updateConnectionStats("cluster-node", "cluster-a", true, false, true);
+  // Ephemeral node skips detailed gauges while still updating per-worker aggregate totals.
+  extension_->updateConnectionStats("eph-node", "eph-node", true, false, false);
+
+  auto find_gauge = [&](const std::string& suffix) -> Stats::GaugeOptConstRef {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(suffix) != std::string::npos) {
+        return *gauge;
+      }
+    }
+    return std::nullopt;
+  };
+
+  ASSERT_TRUE(find_gauge("reverse_connections.nodes.cluster-node").has_value());
+  EXPECT_EQ(find_gauge("reverse_connections.nodes.cluster-node")->value(), 1);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 2);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 2);
+
+  extension_->updateConnectionStats("eph-node", "eph-node", false, false, false);
+  EXPECT_FALSE(find_gauge("eph-node").has_value());
+  EXPECT_EQ(thread_local_registry_->total_nodes_gauge_->value(), 1);
+  EXPECT_EQ(thread_local_registry_->total_clusters_gauge_->value(), 1);
 }
 
 TEST(GetThreadLocalSocketManager, ReturnsNullWhenFactoryIsNotAcceptor) {

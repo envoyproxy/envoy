@@ -9,11 +9,45 @@
 #include "source/common/common/fmt.h"
 #include "source/common/common/logger.h"
 #include "source/common/config/datasource.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "spdlog/spdlog.h"
 
 namespace Envoy {
 namespace Ssl {
+
+namespace {
+
+// Returns the name of the CA certificates of a validation context that has neither a configured
+// name nor the name of an SDS secret, from the trusted CA data that was loaded for it. The name
+// keys the per-certificate stats, so the validation contexts of a scope must get distinct names.
+std::string generateCaCertName(
+    const envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext& config,
+    absl::string_view ca_cert) {
+  std::string name = "unnamed_ca_cert";
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
+    // Only `inline_bytes` contributes, so CA certificates loaded from a file, an inline string or
+    // an environment variable all get the same name.
+    if (config.has_trusted_ca()) {
+      absl::StrAppend(&name, "_",
+                      Extensions::TransportSockets::Tls::Utility::generateCertificateHash(
+                          config.trusted_ca().inline_bytes()));
+    }
+    return name;
+  }
+  // The trusted CA data, as loaded from any data source type. For `inline_bytes`, this is the same
+  // hash as above. It is only empty without trusted_ca.
+  if (!ca_cert.empty()) {
+    absl::StrAppend(&name, "_",
+                    Extensions::TransportSockets::Tls::Utility::generateCertificateHash(ca_cert));
+  }
+  return name;
+}
+
+} // namespace
 
 static const std::string INLINE_STRING = "<inline>";
 
@@ -24,7 +58,10 @@ CertificateValidationContextConfigImpl::CertificateValidationContextConfigImpl(
     : ca_cert_(ca_cert),
       ca_cert_path_(Config::DataSource::getPath(config.trusted_ca())
                         .value_or(ca_cert_.empty() ? EMPTY_STRING : INLINE_STRING)),
-      ca_cert_name_(ca_cert_name), certificate_revocation_list_(certificate_revocation_list),
+      ca_cert_name_(!config.name().empty()  ? config.name()
+                    : !ca_cert_name.empty() ? ca_cert_name
+                                            : generateCaCertName(config, ca_cert_)),
+      certificate_revocation_list_(certificate_revocation_list),
       certificate_revocation_list_path_(
           Config::DataSource::getPath(config.crl())
               .value_or(certificate_revocation_list_.empty() ? EMPTY_STRING : INLINE_STRING)),

@@ -1,5 +1,6 @@
 #include "source/server/admin/prometheus_stats.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -135,8 +136,10 @@ public:
 
     for (const auto* text_readout : text_readouts) {
       auto tags = text_readout->tags();
+      // Added before formatting, so text_value also takes precedence over a fixed tag.
       tags.push_back(Stats::Tag{"text_value", text_readout->value()});
-      const std::string formattedTags = PrometheusStatsFormatter::formattedTags(std::move(tags));
+      const std::string formattedTags =
+          PrometheusStatsFormatter::formattedTags(std::move(tags), sanitizedFixedTags());
       output.add(fmt::format("{0}{{{1}}} 0\n", prefixed_tag_extracted_name, formattedTags));
     }
   }
@@ -161,7 +164,8 @@ private:
 
     generateTypeOutput(output, type, prefixed_tag_extracted_name);
     for (const auto* metric : metrics) {
-      const std::string formatted_tags = PrometheusStatsFormatter::formattedTags(metric->tags());
+      const std::string formatted_tags =
+          PrometheusStatsFormatter::formattedTags(metric->tags(), sanitizedFixedTags());
       output.add(fmt::format("{0}{{{1}}} {2}\n", prefixed_tag_extracted_name, formatted_tags,
                              metric->value()));
     }
@@ -182,7 +186,7 @@ private:
     generateTypeOutput(output, type, prefixed_tag_extracted_name);
     for (auto* metric : metrics) {
       const std::string formatted_tags =
-          PrometheusStatsFormatter::formattedTags(metric->getAndClearTags());
+          PrometheusStatsFormatter::formattedTags(metric->getAndClearTags(), sanitizedFixedTags());
       output.add(fmt::format("{0}{{{1}}} {2}\n", prefixed_tag_extracted_name, formatted_tags,
                              metric->value()));
     }
@@ -199,11 +203,9 @@ private:
     generateTypeOutput(output, "histogram", prefixed_tag_extracted_name);
 
     for (const auto* histogram : histograms) {
-      auto histogram_tags = histogram->tags();
-      const bool empty_tags = histogram_tags.empty();
-
-      const std::string tags = PrometheusStatsFormatter::formattedTags(std::move(histogram_tags));
-      const std::string hist_tags = empty_tags ? EMPTY_STRING : (tags + ",");
+      const std::string tags =
+          PrometheusStatsFormatter::formattedTags(histogram->tags(), sanitizedFixedTags());
+      const std::string hist_tags = tags.empty() ? EMPTY_STRING : (tags + ",");
 
       const Stats::HistogramStatistics& stats = histogram->cumulativeStatistics();
       Stats::ConstSupportedBuckets& supported_buckets = stats.supportedBuckets();
@@ -240,8 +242,9 @@ private:
     generateTypeOutput(output, "summary", prefixed_tag_extracted_name);
 
     for (const auto* histogram : histograms) {
-      const std::string tags = PrometheusStatsFormatter::formattedTags(histogram->tags());
-      const std::string hist_tags = histogram->tags().empty() ? EMPTY_STRING : (tags + ",");
+      const std::string tags =
+          PrometheusStatsFormatter::formattedTags(histogram->tags(), sanitizedFixedTags());
+      const std::string hist_tags = tags.empty() ? EMPTY_STRING : (tags + ",");
 
       const Stats::HistogramStatistics& stats = histogram->intervalStatistics();
       Stats::ConstSupportedBuckets& supported_quantiles = stats.supportedQuantiles();
@@ -303,12 +306,11 @@ public:
 
     for (const auto* text_readout : text_readouts) {
       auto* metric = metric_family.add_metric();
-      addLabelsToMetric(metric, text_readout->tags());
-
-      // Add text_value tag
-      auto* text_label = metric->add_label();
-      text_label->set_name("text_value");
-      text_label->set_value(sanitizeValue(text_readout->value()));
+      // Add the text_value tag with the metric's tags, so it also takes precedence over a fixed
+      // tag.
+      auto tags = text_readout->tags();
+      tags.push_back(Stats::Tag{"text_value", text_readout->value()});
+      addLabelsToMetric(metric, std::move(tags));
 
       // Set gauge value to 0
       auto* gauge = metric->mutable_gauge();
@@ -351,13 +353,24 @@ public:
   }
 
 private:
-  // Helper method to add labels to a metric from tags.
+  // Helper method to add labels to a metric from the fixed tags that the metric does not
+  // override, followed by the metric's own tags.
   void addLabelsToMetric(io::prometheus::client::Metric* metric,
                          std::vector<Stats::Tag>&& tags) const {
-    metric->mutable_label()->Reserve(tags.size());
+    for (auto& tag : tags) {
+      sanitizeNameInPlace(tag.name_);
+    }
+    const Stats::TagSpan fixed_tags = sanitizedFixedTags();
+    metric->mutable_label()->Reserve(fixed_tags.size() + tags.size());
+    for (const Stats::Tag& fixed_tag : fixed_tags) {
+      if (!Stats::hasTag(tags, fixed_tag.name_)) {
+        auto* label = metric->add_label();
+        label->set_name(fixed_tag.name_);
+        label->set_value(sanitizeValue(fixed_tag.value_));
+      }
+    }
     for (auto& tag : tags) {
       auto* label = metric->add_label();
-      sanitizeNameInPlace(tag.name_);
       label->set_name(std::move(tag.name_));
       label->set_value(sanitizeValue(tag.value_));
     }
@@ -406,9 +419,7 @@ private:
       auto* prom_metric = metric_family.add_metric();
 
       uint64_t value = metric->value();
-      auto tags = metric->getAndClearTags();
-
-      addLabelsToMetric(prom_metric, std::move(tags));
+      addLabelsToMetric(prom_metric, metric->getAndClearTags());
 
       // Set value based on type
       if (type == io::prometheus::client::MetricType::COUNTER) {
@@ -765,8 +776,10 @@ uint64_t outputStatType(Buffer::Instance& response, const StatsParams& params,
   for (const auto& [group, _] : groups) {
     sorted_stat_names.push_back(group);
   }
-  Stats::StatNameLessThan comp(global_symbol_table);
-  std::sort(sorted_stat_names.begin(), sorted_stat_names.end(), comp);
+  if (!params.unordered_) {
+    Stats::StatNameLessThan comp(global_symbol_table);
+    std::sort(sorted_stat_names.begin(), sorted_stat_names.end(), comp);
+  }
 
   auto result = groups.size();
   for (auto& group_name : sorted_stat_names) {
@@ -782,7 +795,9 @@ uint64_t outputStatType(Buffer::Instance& response, const StatsParams& params,
     // Sort before producing the final output to satisfy the "preferred" ordering from the
     // prometheus spec: metrics will be sorted by their tags' textual representation, which will
     // be consistent across calls.
-    std::sort(group.begin(), group.end(), MetricLessThan());
+    if (!params.unordered_) {
+      std::sort(group.begin(), group.end(), MetricLessThan());
+    }
 
     output_format.generateOutput(response, group, prefixed_tag_extracted_name.value());
   }
@@ -832,7 +847,9 @@ uint64_t outputPrimitiveStatType(Buffer::Instance& response, const StatsParams& 
   for (const auto& [group, _] : groups) {
     sorted_group_names.push_back(group);
   }
-  std::sort(sorted_group_names.begin(), sorted_group_names.end());
+  if (!params.unordered_) {
+    std::sort(sorted_group_names.begin(), sorted_group_names.end());
+  }
 
   auto result = groups.size();
   for (auto& group_name : sorted_group_names) {
@@ -847,7 +864,9 @@ uint64_t outputPrimitiveStatType(Buffer::Instance& response, const StatsParams& 
     // Sort before producing the final output to satisfy the "preferred" ordering from the
     // prometheus spec: metrics will be sorted by their tags' textual representation, which will
     // be consistent across calls.
-    std::sort(group.begin(), group.end(), PrimitiveMetricSnapshotLessThan());
+    if (!params.unordered_) {
+      std::sort(group.begin(), group.end(), PrimitiveMetricSnapshotLessThan());
+    }
 
     output_format.generateOutput(response, std::move(group), prefixed_tag_extracted_name.value());
   }
@@ -901,11 +920,19 @@ bool useProtobufFormat(const StatsParams& params, const Http::RequestHeaderMap& 
 
 } // namespace
 
-std::string PrometheusStatsFormatter::formattedTags(std::vector<Stats::Tag>&& tags) {
-  std::vector<std::string> buf;
-  buf.reserve(tags.size());
+std::string PrometheusStatsFormatter::formattedTags(std::vector<Stats::Tag>&& tags,
+                                                    Stats::TagSpan sanitized_fixed_tags) {
   for (Stats::Tag& tag : tags) {
     sanitizeNameInPlace(tag.name_);
+  }
+  std::vector<std::string> buf;
+  buf.reserve(sanitized_fixed_tags.size() + tags.size());
+  for (const Stats::Tag& fixed_tag : sanitized_fixed_tags) {
+    if (!Stats::hasTag(tags, fixed_tag.name_)) {
+      buf.push_back(fmt::format("{}=\"{}\"", fixed_tag.name_, sanitizeValue(fixed_tag.value_)));
+    }
+  }
+  for (const Stats::Tag& tag : tags) {
     buf.push_back(fmt::format("{}=\"{}\"", tag.name_, sanitizeValue(tag.value_)));
   }
   return absl::StrJoin(buf, ",");
@@ -963,6 +990,19 @@ PrometheusStatsFormatter::metricName(std::string&& extracted_name,
   return absl::StrCat("envoy_", extracted_name);
 }
 
+void PrometheusStatsFormatter::OutputFormat::setFixedTags(Stats::TagSpan fixed_tags) {
+  sanitized_fixed_tags_.clear();
+  sanitized_fixed_tags_.reserve(fixed_tags.size());
+  for (const Stats::Tag& fixed_tag : fixed_tags) {
+    std::string name = fixed_tag.name_;
+    sanitizeNameInPlace(name);
+    // Keep the first of the fixed tags whose names collide once sanitized, e.g. "c-d" and "c.d".
+    if (!Stats::hasTag(sanitized_fixed_tags_, name)) {
+      sanitized_fixed_tags_.push_back(Stats::Tag{std::move(name), fixed_tag.value_});
+    }
+  }
+}
+
 uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
     const std::vector<Stats::CounterSharedPtr>& counters,
     const std::vector<Stats::GaugeSharedPtr>& gauges,
@@ -970,7 +1010,7 @@ uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
     const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
-    OutputFormat& output_format) {
+    OutputFormat& output_format, Stats::TagSpan fixed_tags) {
 
   OutputFormat::HistogramType hist_type;
 
@@ -996,6 +1036,7 @@ uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
   }
 
   output_format.setHistogramType(hist_type);
+  output_format.setFixedTags(fixed_tags);
 
   uint64_t metric_name_count = 0;
   metric_name_count +=
@@ -1036,11 +1077,12 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
     const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces) {
+    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
+    Stats::TagSpan fixed_tags) {
 
   TextFormat output_format;
   return generateWithOutputFormat(counters, gauges, histograms, text_readouts, cluster_manager,
-                                  response, params, custom_namespaces, output_format);
+                                  response, params, custom_namespaces, output_format, fixed_tags);
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
@@ -1050,7 +1092,7 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
     Buffer::Instance& response, const StatsParams& params,
-    const Stats::CustomStatNamespaces& custom_namespaces) {
+    const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags) {
 
   response_headers.setReferenceContentType(
       "application/vnd.google.protobuf; "
@@ -1058,7 +1100,7 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
 
   ProtobufFormat output_format(params.native_histogram_max_buckets_);
   return generateWithOutputFormat(counters, gauges, histograms, text_readouts, cluster_manager,
-                                  response, params, custom_namespaces, output_format);
+                                  response, params, custom_namespaces, output_format, fixed_tags);
 }
 
 uint64_t PrometheusStatsFormatter::statsAsPrometheus(
@@ -1068,14 +1110,15 @@ uint64_t PrometheusStatsFormatter::statsAsPrometheus(
     const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
     const Upstream::ClusterManager& cluster_manager, const Http::RequestHeaderMap& request_headers,
     Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces) {
+    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
+    Stats::TagSpan fixed_tags) {
 
   return useProtobufFormat(params, request_headers)
              ? statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
                                          cluster_manager, response_headers, response, params,
-                                         custom_namespaces)
+                                         custom_namespaces, fixed_tags)
              : statsAsPrometheusText(counters, gauges, histograms, text_readouts, cluster_manager,
-                                     response, params, custom_namespaces);
+                                     response, params, custom_namespaces, fixed_tags);
 }
 
 } // namespace Server

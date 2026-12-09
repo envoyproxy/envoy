@@ -7,6 +7,7 @@
 #include "envoy/upstream/locality.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/cleanup.h"
 #include "source/common/common/thread.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/utility.h"
@@ -51,6 +52,15 @@ struct DynamicModuleThreadAwareLoadBalancer : public Upstream::ThreadAwareLoadBa
   DynamicModuleClusterHandleSharedPtr handle_;
 };
 
+/**
+ * Runs a cleanup when the main dispatcher destroys it on the main thread. Unlike posted callbacks,
+ * the dispatcher also destroys these when it shuts down.
+ */
+class MainThreadCleanup : public Event::DispatcherThreadDeletable, public Cleanup {
+public:
+  using Cleanup::Cleanup;
+};
+
 } // namespace
 
 // =================================================================================================
@@ -60,10 +70,22 @@ struct DynamicModuleThreadAwareLoadBalancer : public Upstream::ThreadAwareLoadBa
 absl::StatusOr<std::shared_ptr<DynamicModuleClusterConfig>> DynamicModuleClusterConfig::create(
     const std::string& cluster_name, const std::string& cluster_config,
     Envoy::Extensions::DynamicModules::DynamicModulePtr module, Stats::Scope& stats_scope,
-    bool persistent_host_partitions_allowed) {
+    bool persistent_host_partitions_allowed, Event::Dispatcher& main_thread_dispatcher) {
+  // A worker slot payload or a pending async host selection can release the last reference on a
+  // worker, after the cluster is gone. The config's destroy hook and the module's unload then run
+  // on the main thread, where the config was created. The main dispatcher outlives every config,
+  // since the server stops its workers and destroys its cluster manager before the dispatcher.
   auto config = std::shared_ptr<DynamicModuleClusterConfig>(
       new DynamicModuleClusterConfig(cluster_name, cluster_config, std::move(module), stats_scope,
-                                     persistent_host_partitions_allowed));
+                                     persistent_host_partitions_allowed),
+      [&main_thread_dispatcher](DynamicModuleClusterConfig* config) {
+        if (Thread::MainThread::isMainOrTestThread()) {
+          delete config;
+          return;
+        }
+        main_thread_dispatcher.deleteInDispatcherThread(
+            std::make_unique<MainThreadCleanup>([config]() { delete config; }));
+      });
 
   // Resolve all required function pointers from the dynamic module.
 #define RESOLVE_SYMBOL(name, type, member)                                                         \
@@ -188,20 +210,22 @@ DynamicModuleClusterHandle::~DynamicModuleClusterHandle() {
   }
   Event::Dispatcher& dispatcher = cluster->dispatcher_;
   // The lifecycle handle resets unregister from main-thread-owned notifiers. When the handle is
-  // destroyed on a worker thread, post the full teardown onto the main dispatcher.
+  // destroyed on a worker thread, defer the full teardown to the main dispatcher.
   if (!Thread::MainThread::isMainOrTestThread()) {
-    dispatcher.post([cluster = std::move(cluster)]() mutable {
-      cluster->server_initialized_handle_.reset();
-      cluster->shutdown_handle_.reset();
-      cluster->drain_handle_.reset();
-      cluster.reset();
-    });
+    dispatcher.deleteInDispatcherThread(
+        std::make_unique<MainThreadCleanup>([cluster = std::move(cluster)]() mutable {
+          cluster->server_initialized_handle_.reset();
+          cluster->shutdown_handle_.reset();
+          cluster->drain_handle_.reset();
+          cluster.reset();
+        }));
     return;
   }
   cluster->server_initialized_handle_.reset();
   cluster->shutdown_handle_.reset();
   cluster->drain_handle_.reset();
-  dispatcher.post([cluster = std::move(cluster)]() mutable { cluster.reset(); });
+  dispatcher.deleteInDispatcherThread(std::make_unique<MainThreadCleanup>(
+      [cluster = std::move(cluster)]() mutable { cluster.reset(); }));
 }
 
 // =================================================================================================
@@ -217,38 +241,42 @@ DynamicModuleCluster::DynamicModuleCluster(const envoy::config::cluster::v3::Clu
                                                               : nullptr),
       config_(std::move(config)),
       dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
-      server_context_(context.serverFactoryContext()) {
-  // If the base cluster construction failed, do not run the module hook on an invalid cluster.
-  SET_AND_RETURN_IF_NOT_OK(creation_status, creation_status);
+      server_context_(context.serverFactoryContext()) {}
 
+absl::Status DynamicModuleCluster::initializeInModuleCluster() {
   // Create the in-module cluster instance.
   in_module_cluster_ = config_->on_cluster_new_(config_->in_module_config_, this);
   if (in_module_cluster_ == nullptr) {
-    creation_status = absl::InvalidArgumentError("Failed to create in-module cluster instance");
-    return;
+    return absl::InvalidArgumentError("Failed to create in-module cluster instance");
   }
 
   // Initialize the priority set with an empty host set at priority 0.
   priority_set_.getOrCreateHostSet(0);
   // Allocate and seed the worker slot before worker threads can observe this cluster.
   ensureWorkerSlot();
+  for (const uint64_t event_id : worker_event_ids_from_on_cluster_new_) {
+    runOnAllWorkers(event_id);
+  }
+  worker_event_ids_from_on_cluster_new_.clear();
 
   registerLifecycleCallbacks();
+  return absl::OkStatus();
 }
 
 DynamicModuleCluster::~DynamicModuleCluster() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
-  // Cancel any pending HTTP callouts before destroying the cluster.
+  if (in_module_cluster_ != nullptr && config_->on_cluster_destroy_ != nullptr) {
+    config_->on_cluster_destroy_(in_module_cluster_);
+  }
+
+  // Cancel any pending HTTP callouts before destroying the cluster, including the ones that the
+  // destroy hook started.
   for (auto& callout : http_callouts_) {
     if (callout.second->request_ != nullptr) {
       callout.second->request_->cancel();
     }
   }
   http_callouts_.clear();
-
-  if (in_module_cluster_ != nullptr && config_->on_cluster_destroy_ != nullptr) {
-    config_->on_cluster_destroy_(in_module_cluster_);
-  }
 }
 
 void DynamicModuleCluster::registerLifecycleCallbacks() {
@@ -344,13 +372,46 @@ bool DynamicModuleCluster::applyPersistentHealthChange(const Upstream::HostShare
   return true;
 }
 
+void DynamicModuleCluster::initialize(std::function<absl::Status()> callback) {
+  // The callback refers to cluster manager state for this cluster, which is gone once the cluster
+  // manager released the cluster. Health checks can still finish the initialization after that.
+  ClusterImplBase::initialize([this, callback = std::move(callback)]() -> absl::Status {
+    return released_ || callback == nullptr ? absl::OkStatus() : callback();
+  });
+}
+
 void DynamicModuleCluster::startPreInit() {
   // Call the module's init function. The module is expected to call
   // envoy_dynamic_module_callback_cluster_pre_init_complete when ready.
   config_->on_cluster_init_(this, in_module_cluster_);
+  on_cluster_init_returned_ = true;
+  if (pre_init_complete_pending_) {
+    completePreInit();
+  }
 }
 
-void DynamicModuleCluster::preInitComplete() { onPreInitComplete(); }
+void DynamicModuleCluster::preInitComplete() {
+  // Completing before on_cluster_init returns would create the load balancer while the module is
+  // still running.
+  if (!on_cluster_init_returned_) {
+    pre_init_complete_pending_ = true;
+    return;
+  }
+  // Completing in place can free the cluster that this one replaces while Envoy runs a callback
+  // list that holds it, such as the lifecycle or drain callbacks.
+  dispatcher_.post([weak_cluster = weak_from_this()]() {
+    if (std::shared_ptr<DynamicModuleCluster> cluster = weak_cluster.lock()) {
+      cluster->completePreInit();
+    }
+  });
+}
+
+void DynamicModuleCluster::completePreInit() {
+  // A released cluster must not start its health checks.
+  if (!released_) {
+    onPreInitComplete();
+  }
+}
 
 void DynamicModuleCluster::usePersistentHostMap() {
   priority_set_.usePersistentCrossPriorityHostMap();
@@ -384,15 +445,24 @@ void DynamicModuleCluster::runOnAllWorkers(uint64_t event_id) {
     // no-op: no slot allocation and no fan-out.
     return;
   }
+  // The workers are gone once thread local storage shut down, for example when a cluster is
+  // destroyed at exit.
+  if (server_context_.threadLocal().isShutdown()) {
+    return;
+  }
+  // The workers read in_module_cluster_, which is set once on_cluster_new returns.
+  if (in_module_cluster_ == nullptr) {
+    worker_event_ids_from_on_cluster_new_.push_back(event_id);
+    return;
+  }
 
   ensureWorkerSlot();
 
   // weak_from_this lets workers racing cluster destruction skip safely. The lambda also filters
   // out the main thread because Envoy's TLS engine fires runOnAllThreads on main too.
   auto weak_self = weak_from_this();
-  Event::Dispatcher& main_dispatcher = dispatcher_;
-  worker_slot_->runOnAllThreads([weak_self, event_id, &main_dispatcher](OptRef<WorkerSlotData>) {
-    if (main_dispatcher.isThreadSafe()) {
+  worker_slot_->runOnAllThreads([weak_self, event_id](OptRef<WorkerSlotData>) {
+    if (Thread::MainThread::isMainOrTestThread()) {
       return;
     }
     auto self = weak_self.lock();
@@ -410,13 +480,16 @@ void DynamicModuleCluster::workerSlotSet(
   ASSERT(dispatcher_.isThreadSafe(),
          "envoy_dynamic_module_callback_cluster_worker_slot_set must be called from the main "
          "thread");
-  ensureWorkerSlot();
-
   // Capture the wrapper by value so every thread observes the same shared_ptr (single-pointer
   // semantics); the prior wrapper is released when its last reference drops, firing the module's
   // destroy hook.
   auto wrapper = std::make_shared<WorkerSlotData>(
       data_ptr, config_->on_cluster_worker_slot_data_destroy_, config_);
+  // The workers are gone once thread local storage shut down, so the wrapper releases the data.
+  if (server_context_.threadLocal().isShutdown()) {
+    return;
+  }
+  ensureWorkerSlot();
   worker_slot_->set(
       [wrapper](Event::Dispatcher&) -> std::shared_ptr<WorkerSlotData> { return wrapper; });
 }
@@ -502,16 +575,18 @@ bool DynamicModuleCluster::addHosts(
       continue;
     }
 
-    auto locality = std::make_shared<envoy::config::core::v3::Locality>();
+    envoy::config::core::v3::Locality locality_proto;
     if (!regions[i].empty()) {
-      locality->set_region(regions[i]);
+      locality_proto.set_region(regions[i]);
     }
     if (!zones[i].empty()) {
-      locality->set_zone(zones[i]);
+      locality_proto.set_zone(zones[i]);
     }
     if (!sub_zones[i].empty()) {
-      locality->set_sub_zone(sub_zones[i]);
+      locality_proto.set_sub_zone(sub_zones[i]);
     }
+    // Hosts in the same locality share one Locality object instead of each holding a copy.
+    auto locality = constLocalitySharedPool()->getObject(locality_proto);
 
     // Build endpoint metadata if provided.
     Upstream::MetadataConstSharedPtr endpoint_metadata = nullptr;
@@ -753,7 +828,7 @@ DynamicModuleCluster::sendHttpCallout(uint64_t* callout_id_out, absl::string_vie
 
   const uint64_t callout_id = getNextCalloutId();
   auto http_callout_callback =
-      std::make_unique<DynamicModuleCluster::HttpCalloutCallback>(shared_from_this(), callout_id);
+      std::make_unique<DynamicModuleCluster::HttpCalloutCallback>(*this, callout_id);
   DynamicModuleCluster::HttpCalloutCallback& callback = *http_callout_callback;
 
   auto request = cluster->httpAsyncClient().send(std::move(message), callback, options);
@@ -770,13 +845,16 @@ DynamicModuleCluster::sendHttpCallout(uint64_t* callout_id_out, absl::string_vie
 
 void DynamicModuleCluster::HttpCalloutCallback::onSuccess(const Http::AsyncClient::Request&,
                                                           Http::ResponseMessagePtr&& response) {
-  // Move the cluster and callout id to local scope since on_cluster_http_callout_done_ might
-  // result in operations that affect this callback's lifetime.
-  std::shared_ptr<DynamicModuleCluster> cluster = std::move(cluster_);
+  // Hold the cluster and copy the callout id since on_cluster_http_callout_done_ might result in
+  // operations that affect this callback's lifetime. The lock fails while the cluster waits for the
+  // main thread to destroy it, once a worker dropped the last reference.
+  std::shared_ptr<DynamicModuleCluster> cluster = cluster_.weak_from_this().lock();
   uint64_t callout_id = callout_id_;
 
-  if (!cluster->in_module_cluster_) {
-    cluster->http_callouts_.erase(callout_id);
+  // request_ is set only after the async client accepts the callout. A callout that send completes
+  // inline is already reported by the return code.
+  if (cluster == nullptr || !cluster->in_module_cluster_ || request_ == nullptr) {
+    cluster_.http_callouts_.erase(callout_id);
     return;
   }
 
@@ -802,13 +880,14 @@ void DynamicModuleCluster::HttpCalloutCallback::onSuccess(const Http::AsyncClien
 
 void DynamicModuleCluster::HttpCalloutCallback::onFailure(const Http::AsyncClient::Request&,
                                                           Http::AsyncClient::FailureReason reason) {
-  // Move the cluster and callout id to local scope since on_cluster_http_callout_done_ might
-  // result in operations that affect this callback's lifetime.
-  std::shared_ptr<DynamicModuleCluster> cluster = std::move(cluster_);
+  // Hold the cluster and copy the callout id since on_cluster_http_callout_done_ might result in
+  // operations that affect this callback's lifetime. The lock fails while the cluster waits for the
+  // main thread to destroy it, once a worker dropped the last reference.
+  std::shared_ptr<DynamicModuleCluster> cluster = cluster_.weak_from_this().lock();
   const uint64_t callout_id = callout_id_;
 
-  if (!cluster->in_module_cluster_) {
-    cluster->http_callouts_.erase(callout_id);
+  if (cluster == nullptr || !cluster->in_module_cluster_) {
+    cluster_.http_callouts_.erase(callout_id);
     return;
   }
 
@@ -825,8 +904,16 @@ void DynamicModuleCluster::HttpCalloutCallback::onFailure(const Http::AsyncClien
       result = envoy_dynamic_module_type_http_callout_result_ExceedResponseBufferLimit;
       break;
     }
-    cluster->config_->on_cluster_http_callout_done_(cluster.get(), cluster->in_module_cluster_,
-                                                    callout_id, result, nullptr, 0, nullptr, 0);
+    // This can run inside a cluster manager update, so report it from a posted callback.
+    cluster->dispatcher_.post([weak_cluster = std::weak_ptr<DynamicModuleCluster>(cluster),
+                               callout_id, result]() {
+      std::shared_ptr<DynamicModuleCluster> cluster = weak_cluster.lock();
+      if (cluster == nullptr) {
+        return;
+      }
+      cluster->config_->on_cluster_http_callout_done_(cluster.get(), cluster->in_module_cluster_,
+                                                      callout_id, result, nullptr, 0, nullptr, 0);
+    });
   }
 
   cluster->http_callouts_.erase(callout_id);
@@ -874,7 +961,9 @@ bool DynamicModuleLoadBalancer::withActiveInstance(
 
 DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(
     const DynamicModuleClusterHandleSharedPtr& handle, const Upstream::PrioritySet& priority_set)
-    : handle_(handle), priority_set_(priority_set) {
+    : handle_(handle), priority_set_(priority_set),
+      async_selections_(std::make_shared<DynamicModuleAsyncHostSelectionRegistry>(
+          handle->cluster_->server_context_.threadLocal().dispatcher())) {
   // Register before invoking any module hook so a concurrent async host selection completion can
   // validate its raw pointer against a live instance.
   registerActiveDynamicModuleLoadBalancer(this);
@@ -933,6 +1022,7 @@ DynamicModuleLoadBalancer::~DynamicModuleLoadBalancer() {
   // Unregister before tearing down module-side state so any concurrent async host selection
   // completion observes the instance as gone and drops the event.
   unregisterActiveDynamicModuleLoadBalancer(this);
+  async_selections_->onLoadBalancerDestroyed();
   if (in_module_lb_ != nullptr && handle_->cluster_->config()->on_cluster_lb_destroy_ != nullptr) {
     handle_->cluster_->config()->on_cluster_lb_destroy_(in_module_lb_);
   }
@@ -944,20 +1034,21 @@ DynamicModuleLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
     return {nullptr};
   }
 
-  // Pre-capture the worker dispatcher and register the per-selection cancellation flag before
-  // calling into the module. The module's choose_host may spawn a background thread that calls
-  // async_host_selection_complete, which reads both. Publishing them beforehand establishes a
-  // happens-before relationship via the thread::spawn synchronization in the module.
+  // Capture the worker dispatcher for the worker timer callbacks. Sticky: keep any previously
+  // captured dispatcher when this call has no connection, since the worker dispatcher is stable for
+  // the worker's life.
+  const auto* connection = context != nullptr ? context->downstreamConnection() : nullptr;
+  if (connection != nullptr) {
+    worker_dispatcher_.store(&connection->dispatcher(), std::memory_order_release);
+  }
+  // Register the per-selection cancellation flag before calling into the module. The module's
+  // choose_host may spawn a background thread that calls async_host_selection_complete, which reads
+  // it. Publishing it beforehand establishes a happens-before relationship via the thread::spawn
+  // synchronization in the module.
   //
   // The flag and the registry entry are keyed by `context`, not held in a single slot on this load
   // balancer, because a worker serves many concurrent async selections. A single slot would let a
   // cancellation on one selection suppress the completion of an unrelated one.
-  const auto* connection = context != nullptr ? context->downstreamConnection() : nullptr;
-  // Sticky: keep any previously captured dispatcher when this call has no connection, since the
-  // worker dispatcher is stable for the worker's life.
-  if (connection != nullptr) {
-    worker_dispatcher_.store(&connection->dispatcher(), std::memory_order_release);
-  }
   auto cancelled = std::make_shared<std::atomic<bool>>(false);
   async_selections_->add(context, cancelled);
 
@@ -970,16 +1061,18 @@ DynamicModuleLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
                                                           &async_handle);
 
   if (async_handle != nullptr) {
-    // Async pending: the module will call the completion callback later. The `cancelable` holds the
-    // registry so it can drop its entry even if it outlives this load balancer.
+    // The module completes this selection later. The `cancelable` holds the registry, so it can
+    // drop its entry after this load balancer is gone, and the config, so the module stays loaded.
     auto cancelable = std::make_unique<DynamicModuleAsyncHostSelectionHandle>(
-        async_handle, in_module_lb_,
-        handle_->cluster_->config()->on_cluster_lb_cancel_host_selection_, std::move(cancelled),
+        async_handle, in_module_lb_, handle_->cluster_->config(), std::move(cancelled),
         async_selections_, context);
     return Upstream::HostSelectionResponse{nullptr, std::move(cancelable)};
   }
 
-  // Synchronous result or no host. Nothing will complete for this context, so drop its entry.
+  // Synchronous result or no host. Nothing will complete for this context, so drop its entry. The
+  // flag drops a completion the module made inside choose_host, which posted before this returned,
+  // instead of letting it reach a router that never waited for it.
+  cancelled->store(true, std::memory_order_release);
   async_selections_->remove(context);
 
   if (host_ptr == nullptr) {
@@ -992,15 +1085,17 @@ DynamicModuleLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
 }
 
 DynamicModuleAsyncHostSelectionHandle::~DynamicModuleAsyncHostSelectionHandle() {
-  // Drop the registry entry first. Once it is gone the completion callback drops the event instead
-  // of touching a LoadBalancerContext the router is about to reclaim.
+  // Mark the selection done and drop its entry first, so neither a posted nor a later completion
+  // touches a LoadBalancerContext the router is about to reclaim.
+  cancelled_->store(true, std::memory_order_release);
   if (registry_ != nullptr) {
     registry_->remove(context_);
   }
-  // Free the module-side async handle. The cancel function takes ownership of the handle and
-  // drops it, so this works for both cancellation and normal completion paths.
-  if (async_handle_ != nullptr && cancel_fn_ != nullptr) {
-    cancel_fn_(in_module_lb_, async_handle_);
+  // Release the module-side async handle. The cancel hook runs once for every handle, after a
+  // delivered result as well as on cancellation, and the module releases the handle there.
+  if (async_handle_ != nullptr && config_ != nullptr &&
+      config_->on_cluster_lb_cancel_host_selection_ != nullptr) {
+    config_->on_cluster_lb_cancel_host_selection_(in_module_lb_, async_handle_);
     async_handle_ = nullptr;
   }
 }
@@ -1112,9 +1207,9 @@ DynamicModuleClusterFactory::createClusterWithConfig(
   auto dynamic_module = std::move(load_result->loaded);
 
   // Create the cluster configuration.
-  auto config_or_error =
-      DynamicModuleClusterConfig::create(proto_config.cluster_name(), cluster_config_bytes,
-                                         std::move(dynamic_module), server_scope, is_module_lb);
+  auto config_or_error = DynamicModuleClusterConfig::create(
+      proto_config.cluster_name(), cluster_config_bytes, std::move(dynamic_module), server_scope,
+      is_module_lb, server_context.mainThreadDispatcher());
   if (!config_or_error.ok()) {
     Envoy::Extensions::DynamicModules::incrementLoadFailure(
         server_context, proto_config.cluster_name(),
@@ -1130,11 +1225,22 @@ DynamicModuleClusterFactory::createClusterWithConfig(
                         cluster.name(), envoy::config::cluster::v3::Cluster::LbPolicy_Name(policy));
   }
 
-  // Create the cluster.
+  // Create the cluster. A worker can drop the last reference to it, for example after a worker
+  // event, so the deleter hands the cluster to the main thread.
   absl::Status creation_status = absl::OkStatus();
-  auto new_cluster = std::shared_ptr<DynamicModuleCluster>(new DynamicModuleCluster(
-      cluster, std::move(config_or_error.value()), context, creation_status));
+  auto new_cluster = std::shared_ptr<DynamicModuleCluster>(
+      new DynamicModuleCluster(cluster, std::move(config_or_error.value()), context,
+                               creation_status),
+      [](DynamicModuleCluster* cluster) {
+        if (Thread::MainThread::isMainOrTestThread()) {
+          delete cluster;
+          return;
+        }
+        cluster->dispatcher_.deleteInDispatcherThread(
+            std::unique_ptr<const Event::DispatcherThreadDeletable>(cluster));
+      });
   RETURN_IF_NOT_OK(creation_status);
+  RETURN_IF_NOT_OK(new_cluster->initializeInModuleCluster());
 
   // Create the thread-aware load balancer only if the module provides LB (CLUSTER_PROVIDED).
   // For native LB policies, return nullptr so the cluster manager builds the native factory LB.
@@ -1144,7 +1250,14 @@ DynamicModuleClusterFactory::createClusterWithConfig(
     lb = std::make_unique<DynamicModuleThreadAwareLoadBalancer>(handle);
   }
 
-  return std::make_pair(std::move(new_cluster), std::move(lb));
+  // The cluster manager gets its own pointer, whose deleter tells the cluster that it was released.
+  return std::make_pair(
+      Upstream::ClusterImplBaseSharedPtr(new_cluster.get(),
+                                         [new_cluster](Upstream::ClusterImplBase*) mutable {
+                                           new_cluster->released_ = true;
+                                           new_cluster.reset();
+                                         }),
+      std::move(lb));
 }
 
 REGISTER_FACTORY(DynamicModuleClusterFactory, Upstream::ClusterFactory);

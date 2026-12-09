@@ -14,6 +14,8 @@
 #include "source/common/quic/scone_state.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/types/span.h"
+#include "quiche/quic/core/http/http_frames.h"
 #include "quiche/quic/core/quic_bandwidth.h"
 
 namespace Envoy {
@@ -159,7 +161,9 @@ void EnvoyQuicClientSession::connect() {
           *static_cast<EnvoyQuicClientConnection*>(connection())->connectionSocket(), *this);
   // Start version negotiation and crypto handshake during which the connection may fail if server
   // doesn't support the one and only supported version.
-  CryptoConnect();
+  if (connection()->connected()) {
+    CryptoConnect();
+  }
 }
 
 void EnvoyQuicClientSession::OnConnectionClosed(const quic::QuicConnectionCloseFrame& frame,
@@ -260,8 +264,9 @@ void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
 }
 
-bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame) {
-  if (!quic::QuicSpdyClientSession::OnSettingsFrame(frame)) {
+bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame,
+                                             absl::Span<const uint64_t> wire_order) {
+  if (!quic::QuicSpdyClientSession::OnSettingsFrame(frame, wire_order)) {
     // The base implementation may close the connection on invalid settings.
     return false;
   }
@@ -373,6 +378,15 @@ void EnvoyQuicClientSession::OnConfigNegotiated() {
     received_ipv4_alternate_server_address_ = config()->ReceivedIPv4AlternateServerAddress();
   }
   quic::QuicSpdyClientSession::OnConfigNegotiated();
+  // QUICHE only notifies when the outgoing stream limit increases, and OnTlsHandshakeComplete()
+  // reports the limit only once the handshake completes. During 0-RTT, a limit of zero resumed
+  // from cached transport parameters would otherwise leave the connection pool with its optimistic
+  // initial capacity and let it create a stream QUICHE cannot open.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_report_zero_stream_limit_before_handshake") &&
+      connection()->connected() && streamsAvailable() == 0) {
+    OnCanCreateNewOutgoingStream(false);
+  }
 }
 
 void EnvoyQuicClientSession::registerNetworkObserver(EnvoyQuicNetworkObserverRegistry& registry) {

@@ -247,7 +247,7 @@ struct SyncHostSelectionLb {
 impl ClusterLb for SyncHostSelectionLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let hosts = self.hosts.lock().unwrap();
@@ -351,7 +351,7 @@ impl Drop for AsyncHostSelectionLb {
 impl ClusterLb for AsyncHostSelectionLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let hosts = self.hosts.lock().unwrap();
@@ -461,7 +461,7 @@ struct SchedulerHostUpdateLb {
 impl ClusterLb for SchedulerHostUpdateLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let hosts = self.hosts.lock().unwrap();
@@ -544,7 +544,7 @@ struct LifecycleCallbacksLb {
 impl ClusterLb for LifecycleCallbacksLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let hosts = self.hosts.lock().unwrap();
@@ -649,7 +649,7 @@ struct RunOnAllWorkersLb {
 impl ClusterLb for RunOnAllWorkersLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let hosts = self.hosts.lock().unwrap();
@@ -730,7 +730,7 @@ struct WorkerLocalRebuildLb {
 impl ClusterLb for WorkerLocalRebuildLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     if self.hosts.is_empty() {
@@ -836,7 +836,7 @@ struct PersistentHostMapLb {
 impl ClusterLb for PersistentHostMapLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     match self.host {
@@ -953,7 +953,7 @@ fn packed_matches_string(packed: &PackedAddress, formatted: &str) -> bool {
 impl ClusterLb for MemberUpdatePackedAddressLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     if self.hosts.is_empty() {
@@ -1073,7 +1073,7 @@ struct WorkerTimerLb {
 impl ClusterLb for WorkerTimerLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     if self.timer.is_none() {
@@ -1183,7 +1183,7 @@ struct NativeLbTestLb {
 impl ClusterLb for NativeLbTestLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let hosts = self.hosts.lock().unwrap();
@@ -1267,7 +1267,7 @@ struct HealthyHostsRebuildLb {
 impl ClusterLb for HealthyHostsRebuildLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     if self.hosts.is_empty() {
@@ -1394,7 +1394,7 @@ struct HostChurnLb {
 impl ClusterLb for HostChurnLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     match self.healthy_host {
@@ -1556,7 +1556,7 @@ struct HealthPatchLb {
 impl ClusterLb for HealthPatchLb {
   fn choose_host(
     &mut self,
-    _context: Option<&dyn ClusterLbContext>,
+    _context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     match self.healthy.iter().next() {
