@@ -1224,10 +1224,10 @@ observations
 ocagent
 offloadable
 offsetof
-oneof
-oneway
 onboarded
 onboards
+oneof
+oneway
 oob
 opcode
 openid

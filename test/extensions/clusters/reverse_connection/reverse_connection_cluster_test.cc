@@ -3071,6 +3071,8 @@ TEST_F(ReverseConnectionOnboardingTest, RefusedOnboardingOfANewNodeLeavesNoHostO
   callCleanup();
   EXPECT_EQ(hostInMap("node-a"), nullptr);
   EXPECT_NE(hostInMap("node-b"), nullptr);
+  // Removing the uncounted host leaves node-b's count.
+  EXPECT_EQ(onboardedHostCount(), 1);
   clearPools();
 }
 
@@ -3084,6 +3086,24 @@ TEST_F(ReverseConnectionOnboardingTest, RequestHostWithoutATunnelCountsNothingOn
 
   EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
   EXPECT_EQ(hostMapSize(), 2);
+  EXPECT_EQ(onboardedHostCount(), 1);
+}
+
+// At the bound, onboarding refuses a host a request created, since that host counts nothing yet.
+TEST_F(ReverseConnectionOnboardingTest, HostLimitRefusesARequestsHostAtTheBound) {
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 1, 1);
+  setupOnboardingCluster(cluster_config);
+  const int node_a = parkTunnel("node-a");
+  const int node_b = parkTunnel("node-b");
+  EXPECT_EQ(onboard(node_a), TunnelOnboardingResult::Onboarded);
+  // node-a's host counts until cleanup() removes it, so the cluster breaker has room again.
+  closeInitiator(node_a);
+  ASSERT_NE(chooseNode("node-b"), nullptr);
+
+  EXPECT_EQ(onboard(node_b), TunnelOnboardingResult::HostLimit);
+  EXPECT_TRUE(isParked(node_b));
+  EXPECT_EQ(onboardedHostCount(), 1);
 }
 
 TEST_F(ReverseConnectionOnboardingTest, OnboardsTwoTunnelsIntoOneHostWithinItsPerHostLimit) {
@@ -3657,6 +3677,13 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        },
        "must use the generic or http upstream_config, not "
        "envoy.extensions.upstreams.http.tcp.v3.TcpConnectionPoolProto"},
+      {"UpstreamBindConfigSourceAddress",
+       [](Cluster& c) {
+         auto* source = c.mutable_upstream_bind_config()->mutable_source_address();
+         source->set_address("127.0.0.1");
+         source->set_port_value(0);
+       },
+       "must not bind a source address"},
       {"DeprecatedMaxConnectionDuration",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3671,6 +3698,27 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        },
        "must not set auto_sni, override_auto_sni_header or auto_san_validation"},
   };
+}
+
+// A connection binds its source address before its connect, and binding a connected tunnel
+// fails, so a bind config the cluster inherits from the bootstrap is refused too.
+TEST_F(ReverseConnectionClusterTest, OnboardingRefusesABootstrapBindConfigWithASourceAddress) {
+  setupUpstreamExtension();
+  envoy::config::core::v3::BindConfig bind_config;
+  bind_config.add_socket_options()->set_int_value(1);
+  server_context_.cluster_manager_.bind_config_ = bind_config;
+  EXPECT_OK(loadStatus(onboardingCluster()));
+
+  bind_config.mutable_source_address()->set_address("127.0.0.1");
+  server_context_.cluster_manager_.bind_config_ = bind_config;
+  EXPECT_EQ(loadStatus(onboardingCluster()).message(),
+            "reverse connection cluster 'name' sets onboarding, so it must not bind a source "
+            "address");
+
+  // The cluster's own bind config overrides the bootstrap's.
+  auto own_bind_config = onboardingCluster();
+  own_bind_config.mutable_upstream_bind_config()->add_socket_options()->set_int_value(1);
+  EXPECT_OK(loadStatus(own_bind_config));
 }
 
 TEST_F(ReverseConnectionClusterTest, OnboardingClusterLoads) {
@@ -3721,6 +3769,11 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
       {Features::HTTP3, "must use explicit HTTP/2"},
       {Features::HTTP2 | Features::USE_DOWNSTREAM_PROTOCOL, "must use explicit HTTP/2"},
       {0, "must use explicit HTTP/2"},
+      // A feature bit added later is refused until someone reviews it for onboarding.
+      {Features::HTTP2 | (Features::HTTP3 << 1), "must use explicit HTTP/2"},
+      // The protocol check passes, and the mock's protocol options have no keepalive.
+      {Features::HTTP2 | Features::CLOSE_CONNECTIONS_ON_HOST_HEALTH_FAILURE,
+       "needs an HTTP/2 connection_keepalive interval of at least 1s"},
   };
   for (const auto& [features, reason] : cases) {
     ON_CALL(info, features()).WillByDefault(Return(features));
@@ -3731,11 +3784,14 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
 }
 
 // The onboarding checks were reviewed against every field of these messages, the cluster, its
-// typed HTTP protocol options, and the nested messages whose fields the checks read other than the
-// HTTP/2 options. A field added to any of them fails this test until someone decides whether it
-// splits, drains, retires or evicts the pool onboarding fills, refuses it in
-// validateOnboardingProto() or validateOnboardingInfo() if so, and adds it here.
+// typed HTTP protocol options, and the nested messages whose fields the checks read, other than the
+// HTTP/2 options and the transport socket and upstream config, which are checked by type. A field
+// added to any of them fails this test until someone decides whether it splits, drains, retires or
+// evicts the pool onboarding fills, refuses it in validateOnboardingProto() or
+// validateOnboardingInfo() if so, and adds it here.
 TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
+  constexpr absl::string_view kClassifyNewField =
+      "classify the new field for reverse connection onboarding, as the comment above says";
   const auto field_names = [](const Protobuf::Descriptor& descriptor) {
     std::set<std::string> names;
     for (int i = 0; i < descriptor.field_count(); ++i) {
@@ -3816,10 +3872,12 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       "use_downstream_protocol_config",
   };
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::descriptor()),
-              testing::ContainerEq(reviewed_cluster_fields));
+              testing::ContainerEq(reviewed_cluster_fields))
+      << kClassifyNewField;
   EXPECT_THAT(
       field_names(*envoy::extensions::upstreams::http::v3::HttpProtocolOptions::descriptor()),
-      testing::ContainerEq(reviewed_http_protocol_options_fields));
+      testing::ContainerEq(reviewed_http_protocol_options_fields))
+      << kClassifyNewField;
 
   const std::set<std::string> reviewed_common_http_protocol_options_fields = {
       "headers_with_underscores_action", "idle_timeout",        "max_connection_duration",
@@ -3855,17 +3913,23 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       "thresholds",
   };
   EXPECT_THAT(field_names(*envoy::config::core::v3::HttpProtocolOptions::descriptor()),
-              testing::ContainerEq(reviewed_common_http_protocol_options_fields));
+              testing::ContainerEq(reviewed_common_http_protocol_options_fields))
+      << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::core::v3::UpstreamHttpProtocolOptions::descriptor()),
-              testing::ContainerEq(reviewed_upstream_http_protocol_options_fields));
+              testing::ContainerEq(reviewed_upstream_http_protocol_options_fields))
+      << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::Thresholds::descriptor()),
-              testing::ContainerEq(reviewed_thresholds_fields));
+              testing::ContainerEq(reviewed_thresholds_fields))
+      << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::PreconnectPolicy::descriptor()),
-              testing::ContainerEq(reviewed_preconnect_policy_fields));
+              testing::ContainerEq(reviewed_preconnect_policy_fields))
+      << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::Cluster::CommonLbConfig::descriptor()),
-              testing::ContainerEq(reviewed_common_lb_config_fields));
+              testing::ContainerEq(reviewed_common_lb_config_fields))
+      << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::descriptor()),
-              testing::ContainerEq(reviewed_circuit_breakers_fields));
+              testing::ContainerEq(reviewed_circuit_breakers_fields))
+      << kClassifyNewField;
 }
 
 TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {

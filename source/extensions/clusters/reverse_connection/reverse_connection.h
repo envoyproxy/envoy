@@ -275,8 +275,8 @@ private:
   BootstrapReverseConnection::UpstreamSocketManager* getUpstreamSocketManager() const;
 
   // The calling worker's socket manager, or nullptr if the bootstrap extension has none here.
-  // Unlike getUpstreamSocketManager(), it does not assert one exists, since a call to onboard can
-  // come from any thread.
+  // Unlike getUpstreamSocketManager(), it does not assert one exists, since a call to onboard made
+  // off a worker, against its contract, must refuse rather than assert.
   BootstrapReverseConnection::UpstreamSocketManager* localSocketManager() const;
 
   // Get the process-wide acceptor extension (for cross-worker stats). Returns nullptr if the
@@ -328,7 +328,9 @@ private:
   // Refuse an onboarding cluster whose shape splits, drains, retires or evicts the pool onboarding
   // fills, or leaves it unbounded: from the proto before the cluster is built, and from the
   // resolved info after.
-  static absl::Status validateOnboardingProto(const envoy::config::cluster::v3::Cluster& cluster);
+  static absl::Status validateOnboardingProto(
+      const envoy::config::cluster::v3::Cluster& cluster,
+      const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config);
   static absl::Status validateOnboardingInfo(const envoy::config::cluster::v3::Cluster& cluster,
                                              const Upstream::ClusterInfo& info);
 

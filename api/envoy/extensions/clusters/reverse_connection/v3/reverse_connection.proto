@@ -102,11 +102,13 @@ message ReverseConnectionClusterConfig {
   // ``per_upstream_preconnect_ratio`` or ``predictive_preconnect_ratio`` other than 1, health
   // checks, outlier detection, ``auto_sni``, ``override_auto_sni_header``, ``auto_san_validation``,
   // ``connection_pool_per_downstream_connection``, ``close_connections_on_host_set_change``,
-  // ``transport_socket_matches``, ``transport_socket_matcher`` or an ``upstream_config`` other than
-  // the generic or http one, named by its own type URL, since each splits, drains, retires or
-  // evicts the pool onboarding fills. A runtime override of the circuit breaker keys is not checked
-  // at load: onboarding refuses while a runtime ``max_connection_pools`` is set, and a runtime
-  // ``max_connections`` moves both bounds.
+  // ``transport_socket_matches``, ``transport_socket_matcher``, a bind config of its own or from
+  // the bootstrap that binds a source address, or an ``upstream_config`` other than the generic or
+  // http one, named by its own type URL, since each splits, drains, retires or evicts the pool
+  // onboarding fills. A runtime override of the circuit breaker keys is not checked at load:
+  // onboarding refuses while a runtime ``max_connection_pools`` is set, and a runtime
+  // ``max_connections`` moves the cluster connection bound and the host bound, while the per-host
+  // bound is fixed at load.
   //
   // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
   // ``idle_timeout``, an hour by default, unless it is set to 0.

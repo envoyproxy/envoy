@@ -590,7 +590,8 @@ RevConClusterFactory::createClusterWithConfig(
   }
 
   if (proto_config.onboarding()) {
-    RETURN_IF_NOT_OK(validateOnboardingProto(cluster));
+    RETURN_IF_NOT_OK(validateOnboardingProto(
+        cluster, context.serverFactoryContext().clusterManager().bindConfig()));
   }
 
   absl::Status creation_status = absl::OkStatus();
@@ -608,8 +609,9 @@ RevConClusterFactory::createClusterWithConfig(
 // or transport socket options, and the breakers bound it. Every option that splits that pool from
 // a request's, drains, retires or evicts it, or leaves it unbounded, must be refused here or in
 // validateOnboardingInfo(). This half reads the proto alone, before the cluster is built.
-absl::Status
-RevConClusterFactory::validateOnboardingProto(const envoy::config::cluster::v3::Cluster& cluster) {
+absl::Status RevConClusterFactory::validateOnboardingProto(
+    const envoy::config::cluster::v3::Cluster& cluster,
+    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config) {
   // An unset max_connections resolves to a default, so the proto says whether it is set.
   const auto& breakers = cluster.circuit_breakers();
   const auto* thresholds = defaultPriorityThresholds(breakers.thresholds());
@@ -656,7 +658,7 @@ RevConClusterFactory::validateOnboardingProto(const envoy::config::cluster::v3::
           cluster, absl::StrCat("must use a raw_buffer or tls transport socket, not ", type));
     }
   }
-  // Only these two factories are known to hand a request that is not CONNECT to the cluster's
+  // Only these two factories hand a request whose route has no connect_config to the cluster's
   // HTTP pool, so any other is refused. A factory is named by its own type URL.
   if (cluster.has_upstream_config()) {
     const absl::string_view type =
@@ -669,6 +671,19 @@ RevConClusterFactory::validateOnboardingProto(const envoy::config::cluster::v3::
   }
   if (cluster.connection_pool_per_downstream_connection()) {
     return refuseOnboarding(cluster, "must not set connection_pool_per_downstream_connection");
+  }
+  // A connection binds its source address before its connect, and binding a connected tunnel
+  // fails, so the connection would close at once. The cluster's bind config overrides the
+  // bootstrap's.
+  const envoy::config::core::v3::BindConfig* bind_config =
+      cluster.has_upstream_bind_config()
+          ? &cluster.upstream_bind_config()
+          : (bootstrap_bind_config.has_value() ? &*bootstrap_bind_config : nullptr);
+  if (bind_config != nullptr &&
+      (bind_config->has_source_address() || bind_config->additional_source_addresses_size() > 0 ||
+       bind_config->extra_source_addresses_size() > 0 ||
+       bind_config->has_local_address_selector())) {
+    return refuseOnboarding(cluster, "must not bind a source address");
   }
   if (cluster.common_lb_config().close_connections_on_host_set_change()) {
     return refuseOnboarding(cluster, "must not set close_connections_on_host_set_change");
@@ -686,10 +701,10 @@ RevConClusterFactory::validateOnboardingInfo(const envoy::config::cluster::v3::C
   if ((info.features() & Features::USE_ALPN) != 0) {
     return refuseOnboarding(cluster, "must not use auto_config");
   }
-  // HTTP/2 alone, with neither HTTP/3 nor the downstream's protocol.
-  constexpr uint64_t protocol_features =
-      Features::HTTP2 | Features::HTTP3 | Features::USE_DOWNSTREAM_PROTOCOL | Features::USE_ALPN;
-  if ((info.features() & protocol_features) != Features::HTTP2) {
+  // HTTP/2 alone. Any other feature bit, one added later included, is refused until it is
+  // reviewed for onboarding. Closing connections on a health failure needs health checks or
+  // outlier detection, which are refused.
+  if ((info.features() & ~Features::CLOSE_CONNECTIONS_ON_HOST_HEALTH_FAILURE) != Features::HTTP2) {
     return refuseOnboarding(cluster, "must use explicit HTTP/2");
   }
   const auto& keepalive = info.httpProtocolOptions().http2Options().connection_keepalive();

@@ -327,10 +327,18 @@ TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
   const auto node_it = fd_to_node_map_.find(fd);
   const auto response_timer_it = fd_to_timer_map_.find(fd);
   if (node_it == fd_to_node_map_.end() || !fd_to_socket_it_map_.contains(fd) ||
-      draining_fds_.contains(fd) || response_timer_it == fd_to_timer_map_.end() ||
-      response_timer_it->second->enabled() || fd_to_ping_misses_.contains(fd) ||
-      fd_to_unanswered_pings_.contains(fd)) {
+      response_timer_it == fd_to_timer_map_.end()) {
     ENVOY_LOG(debug, "reverse_tunnel: fd {} is not a parked socket; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  if (draining_fds_.contains(fd)) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} is draining; not onboarding it.", fd);
+    return TunnelOnboardingResult::NotParked;
+  }
+  if (response_timer_it->second->enabled() || fd_to_ping_misses_.contains(fd) ||
+      fd_to_unanswered_pings_.contains(fd)) {
+    ENVOY_LOG(debug, "reverse_tunnel: fd {} has a ping unanswered or missed; not onboarding it.",
+              fd);
     return TunnelOnboardingResult::NotParked;
   }
   // Copied, since the call can close the socket and erase its entry.

@@ -3247,6 +3247,25 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWithAPingStillUnanswer
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
 }
 
+// A socket that closes with a ping unanswered leaves nothing that refuses a new socket on its FD.
+TEST_F(TestUpstreamSocketManager, ClosedSocketsUnansweredPingDoesNotRefuseItsFdsNextSocket) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(958),
+                                       std::chrono::seconds(30));
+  EXPECT_CALL(idleIoHandle("node-a"), write(_)).WillRepeatedly([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  socket_manager_->sendPingForConnection(958);
+  socket_manager_->markSocketDead(958);
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(958),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  EXPECT_EQ(socket_manager_->onboardSocket(958, onboarding), TunnelOnboardingResult::ConnectFailed);
+  EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
 TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallInsideAnother) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(961),
                                        std::chrono::seconds(30));

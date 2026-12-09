@@ -105,13 +105,13 @@ public:
    *
    * A socket with a ping whose response it has not read, or with a miss recorded, is refused, since
    * a response that arrives after the hand-off split across reads would reach the HTTP/2 codec.
-   * So the caller hands a socket over once every ping it was sent is answered. The caller calls
-   * this in the same dispatcher callback that found the socket parked, since a closed socket's FD
-   * can name a new socket by the next one, and never from inside that socket's own read event,
-   * which the hand-off removes. A
-   * call made while another runs on this worker is refused. A socket the connect took belongs to
-   * its connection, so the caller uses neither the socket's IO handle nor a reference to it after
-   * the call.
+   * So the caller hands a socket over once every ping it was sent is answered. A read event reads
+   * one response, so a socket whose responses once arrive together can stay refused. The caller
+   * calls this in the same dispatcher callback that found the socket parked, since a closed
+   * socket's FD can name a new socket by the next one, and never from inside that socket's own read
+   * event, which the hand-off removes. A call made while another runs on this worker is refused. A
+   * socket the connect took belongs to its connection, so the caller uses neither the socket's IO
+   * handle nor a reference to it after the call.
    * @param fd the FD of the parked socket.
    * @param onboarding the cluster that turns the socket into a pooled connection.
    * @return Onboarded if the pool's connect took the socket, or why it did not.
