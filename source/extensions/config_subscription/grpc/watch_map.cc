@@ -657,6 +657,9 @@ void WatchMap::queueReplay(Watch* watch, const std::string& name) {
     return;
   }
   pending_replays_[watch].insert(name);
+  if (replay_cb_ == nullptr) {
+    replay_cb_ = dispatcher_.createSchedulableCallback([this] { replayCachedResources(); });
+  }
   replay_cb_->scheduleCallbackNextIteration();
 }
 

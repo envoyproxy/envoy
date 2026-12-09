@@ -105,11 +105,8 @@ public:
            EdsResourcesCacheOptRef eds_resources_cache, Event::Dispatcher& dispatcher,
            bool is_delta)
       : type_url_(type_url), config_validators_(config_validators),
-        eds_resources_cache_(eds_resources_cache), is_delta_(is_delta),
-        replay_enabled_(replayEnabledForType(type_url)),
-        replay_cb_(replay_enabled_
-                       ? dispatcher.createSchedulableCallback([this] { replayCachedResources(); })
-                       : nullptr) {
+        eds_resources_cache_(eds_resources_cache), dispatcher_(dispatcher), is_delta_(is_delta),
+        replay_enabled_(replayEnabledForType(type_url)) {
     // If eds resources cache is provided, then the type must be ClusterLoadAssignment.
     ASSERT(!eds_resources_cache_.has_value() ||
            (type_url == Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>()));
@@ -264,12 +261,13 @@ private:
   const std::string type_url_;
   CustomConfigValidators* config_validators_;
   EdsResourcesCacheOptRef eds_resources_cache_;
+  Event::Dispatcher& dispatcher_;
   // Whether the owning mux delivers through the delta form of onConfigUpdate(). A replay uses the
   // same form, so a watch sees exactly what the mux would deliver.
   const bool is_delta_;
   // Cache and replay are limited to SDS and EDS; see replayEnabledForType().
   const bool replay_enabled_;
-  // Only created when replay is enabled for this type.
+  // Created when the first replay is queued, so a watch map that never replays never has one.
   Event::SchedulableCallbackPtr replay_cb_;
 };
 
