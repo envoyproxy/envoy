@@ -90,7 +90,8 @@ message ReverseConnectionClusterConfig {
   // budget is one per cluster, shared by every tenant and node.
   //
   // An update or removal of the cluster drains its pools, which closes the idle onboarded
-  // connections, so their initiators redial.
+  // connections, so their initiators redial. A pool opened for a new node's host before the
+  // worker receives that host is not drained.
   //
   // When set, the cluster fails to load unless it uses explicit HTTP/2 with a
   // ``connection_keepalive`` whose ``interval`` is at least 1s, sets ``idle_timeout`` to 0, sets a
@@ -106,13 +107,14 @@ message ReverseConnectionClusterConfig {
   // ``upstream_config`` other than the generic or http one, since each splits, drains, retires or
   // evicts the pool onboarding fills or closes its connections. It also fails to load if its
   // ``typed_extension_protocol_options`` name an extension other than the HTTP protocol options and
-  // the reverse tunnel codec, since an extension can replace the connection's codec. The reverse
-  // tunnel codec's drain, started by an operator or by the initiator's GOAWAY, closes onboarded
-  // connections, and their initiators redial. The cluster's upstream network ``filters`` are not
-  // checked, so a filter that closes its connection closes an onboarded one too. A runtime override
-  // of the circuit breaker keys is not checked at load: onboarding refuses while a runtime
-  // ``max_connection_pools`` is set, and a runtime ``max_connections`` moves the cluster connection
-  // bound and the host bound, while the per-host bound is fixed at load.
+  // the reverse tunnel codec, since an extension can replace the connection's codec. An initiator's
+  // GOAWAY closes an idle onboarded connection, as it closes any idle HTTP/2 connection, and the
+  // reverse tunnel codec's drain, which an operator starts, closes them too, and their initiators
+  // redial. The cluster's upstream network ``filters`` are not checked, so a filter that closes its
+  // connection closes an onboarded one too. A runtime override of the circuit breaker keys is not
+  // checked at load: onboarding refuses while a runtime ``max_connection_pools`` is set, and a
+  // runtime ``max_connections`` moves the cluster connection bound and the host bound, while the
+  // per-host bound is fixed at load.
   //
   // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
   // ``idle_timeout``, an hour by default, unless it is set to 0.

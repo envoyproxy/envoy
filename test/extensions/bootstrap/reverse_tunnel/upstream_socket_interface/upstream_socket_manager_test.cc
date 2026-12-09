@@ -3285,7 +3285,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallFromInsideTheSocketsOwnR
 }
 
 // Once the read is done with the socket's state, a hand-off is allowed. The re-arm stands in for
-// the hand-off the listener half makes there, since a real re-arm calls nothing back.
+// a caller that hands the socket over there, since a real re-arm calls nothing back.
 TEST_F(TestUpstreamSocketManager, OnboardingIsAllowedFromTheReadEventsFinalRearm) {
   auto* file_event = new NiceMock<Event::MockFileEvent>();
   EXPECT_CALL(dispatcher_, createFileEvent_(963, _, Event::PlatformDefaultTriggerType, _))

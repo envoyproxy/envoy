@@ -676,10 +676,10 @@ absl::Status RevConClusterFactory::validateOnboardingProto(
   }
   // Any protocol options extension can replace the connection's codec, so only the HTTP protocol
   // options and the reverse tunnel codec are accepted until another is reviewed. Envoy picks a
-  // protocol options factory by its key, whatever type the value names.
+  // protocol options factory by its key, whatever type the value names, and reads the HTTP
+  // protocol options only under their own name.
   for (const auto& [name, options] : cluster.typed_extension_protocol_options()) {
     if (name != "envoy.extensions.upstreams.http.v3.HttpProtocolOptions" &&
-        name != "envoy.upstreams.http.http_protocol_options" &&
         name !=
             "envoy.extensions.upstreams.http.reverse_tunnel.v3.ReverseTunnelUpstreamCodecOptions") {
       return refuseOnboarding(

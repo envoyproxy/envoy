@@ -108,10 +108,11 @@ public:
    * the caller hands a socket over once every ping it was sent is answered. A read event reads one
    * response, so a socket whose responses once arrive together can stay refused. The caller calls
    * this in the same dispatcher callback that found the socket parked, since a closed socket's FD
-   * can name a new socket by the next one. A call from inside that socket's own ping read before
-   * the read is done with the socket's state, which the hand-off removes, and a call made while
-   * another runs on this worker are refused. A socket the connect took belongs to its connection,
-   * so the caller uses neither the socket's IO handle nor a reference to it after the call.
+   * can name a new socket by the next one. A call made while addConnectionSocket() still registers
+   * the socket, a call from inside that socket's own ping read before the read is done with the
+   * socket's state, which the hand-off removes, and a call made while another runs on this worker
+   * are refused. A socket the connect took belongs to its connection, so the caller uses neither
+   * the socket's IO handle nor a reference to it after the call.
    * @param fd the FD of the parked socket.
    * @param onboarding the cluster that turns the socket into a pooled connection.
    * @return Onboarded if the pool's connect took the socket and the call opened its connection,

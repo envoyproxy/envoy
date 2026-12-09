@@ -326,7 +326,7 @@ TunnelOnboardingResult UpstreamSocketManager::onboardSocket(const int fd,
   }
   const auto node_it = fd_to_node_map_.find(fd);
   const auto response_timer_it = fd_to_timer_map_.find(fd);
-  // A socket is parked once its read event and both ping timers exist, which addConnectionSocket()
+  // A socket is parked once its read event and send timer exist, which addConnectionSocket()
   // creates after its setup log.
   if (node_it == fd_to_node_map_.end() || !fd_to_socket_it_map_.contains(fd) ||
       response_timer_it == fd_to_timer_map_.end() || !fd_to_event_map_.contains(fd) ||

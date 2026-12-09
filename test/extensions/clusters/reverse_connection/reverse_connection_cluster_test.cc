@@ -3712,6 +3712,15 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
        },
        "must set only the http and reverse tunnel codec protocol options, not "
        "envoy.extensions.upstreams.tcp.v3.TcpProtocolOptions"},
+      {"LegacyHttpProtocolOptionsName",
+       [](Cluster& c) {
+         // Envoy parses options under this name and reads none of them.
+         auto& options = *c.mutable_typed_extension_protocol_options();
+         options["envoy.upstreams.http.http_protocol_options"] =
+             options["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"];
+       },
+       "must set only the http and reverse tunnel codec protocol options, not "
+       "envoy.upstreams.http.http_protocol_options"},
       {"OtherProtocolOptionsNamingAnAcceptedType",
        [](Cluster& c) {
          // The key picks the factory, so an accepted type under another key is refused.
@@ -4001,6 +4010,12 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       "interval_jitter",
       "timeout",
   };
+  const std::set<std::string> reviewed_upstream_connection_options_fields = {
+      "happy_eyeballs_config",
+      "set_local_interface_name_on_upstream_connections",
+      "tcp_keepalive",
+  };
+  const std::set<std::string> reviewed_reverse_tunnel_codec_fields = {"enable_drain_with_goaway"};
   const std::set<std::string> reviewed_bind_config_fields = {
       "additional_source_addresses", "extra_source_addresses", "freebind",
       "local_address_selector",      "socket_options",         "source_address",
@@ -4036,6 +4051,13 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
       << kClassifyNewField;
   EXPECT_THAT(field_names(*envoy::config::core::v3::BindConfig::descriptor()),
               testing::ContainerEq(reviewed_bind_config_fields))
+      << kClassifyNewField;
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::UpstreamConnectionOptions::descriptor()),
+              testing::ContainerEq(reviewed_upstream_connection_options_fields))
+      << kClassifyNewField;
+  EXPECT_THAT(field_names(*envoy::extensions::upstreams::http::reverse_tunnel::v3::
+                              ReverseTunnelUpstreamCodecOptions::descriptor()),
+              testing::ContainerEq(reviewed_reverse_tunnel_codec_fields))
       << kClassifyNewField;
 }
 
