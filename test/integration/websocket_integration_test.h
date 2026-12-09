@@ -19,6 +19,8 @@ public:
   void initialize() override;
 
 protected:
+  Http::TestRequestHeaderMapImpl upgradeRequestHeaders(const char* upgrade_type = "websocket",
+                                                       uint32_t content_length = 0) const;
   void performUpgrade(const Http::TestRequestHeaderMapImpl& upgrade_request_headers,
                       const Http::TestResponseHeaderMapImpl& upgrade_response_headers,
                       bool upgrade_should_fail = false);

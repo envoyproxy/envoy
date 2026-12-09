@@ -133,6 +133,17 @@ TEST_F(OnDemandFilterTest, TestDecodeTrailers) {
   EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(headers));
 }
 
+TEST_F(OnDemandFilterTest, DecodeTrailersReturnsStopIterationWhilePaused) {
+  Http::TestRequestHeaderMapImpl headers;
+  Http::TestRequestTrailerMapImpl trailers;
+  Buffer::OwnedImpl buffer;
+  EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, filter_->decodeTrailers(trailers));
+}
+
 // tests onRouteConfigUpdateCompletion() when redirect contains a body with trailers (fully read)
 TEST_F(OnDemandFilterTest, OnRouteConfigUpdateCompletionRestartsActiveStreamWithTrailers) {
   TestScopedRuntime scoped_runtime;

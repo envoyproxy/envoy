@@ -84,9 +84,9 @@ TEST_P(WasmStatSinkConfigTest, CreateWasmFromWASM) {
   EXPECT_TRUE(api_->customStatNamespaces().registered("wasmcustom"));
 
   NiceMock<Stats::MockMetricSnapshot> snapshot;
-  sink_->flush(snapshot);
+  sink_->flush(snapshot, {});
   NiceMock<Stats::MockHistogram> histogram;
-  sink_->onHistogramComplete(histogram, 0);
+  sink_->onHistogramComplete(histogram, 0, {});
 }
 
 } // namespace Wasm

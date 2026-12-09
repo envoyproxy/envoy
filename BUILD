@@ -3,6 +3,7 @@ licenses(["notice"])  # Apache 2
 exports_files([
     "VERSION.txt",
     "API_VERSION.txt",
+    "Cargo.Bazel.envoy.lock",
     "MODULE.bazel",
     "MODULE.bazel.lock",
     ".bazelrc",

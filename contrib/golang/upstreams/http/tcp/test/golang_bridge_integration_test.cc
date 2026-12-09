@@ -60,6 +60,25 @@ public:
     ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_raw_upstream_connection_));
   }
 
+  // Starts a request whose plugin queues LARGE_REQUEST_BYTES for the upstream and ends the response
+  // on the upstream's first reply. The fake upstream stops reading as soon as the test claims the
+  // connection and before the reply, so most of the request is still queued in Envoy when the
+  // response ends and the bridge is destroyed, and what the socket buffers hold at that point
+  // cannot race the test.
+  void startStalledLargeRequest(IntegrationStreamDecoderPtr& response,
+                                FakeRawConnectionPtr& upstream_connection) {
+    initializeConfig(LARGE_REQUEST);
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    response = codec_client_->makeHeaderOnlyRequest(request_headers_);
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream_connection));
+    ASSERT_TRUE(upstream_connection->readDisable(true));
+    ASSERT_TRUE(upstream_connection->write("reply"));
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+
+  static constexpr uint32_t LARGE_REQUEST_BYTES = 8 * 1024 * 1024;
+
   // msg for golang bridge test
   const std::string data_to_upstream_{"data-to-upstream-value"};
   const std::string panic_msg_{"error happened in golang http-tcp bridge\r\n"};
@@ -81,6 +100,7 @@ public:
   const std::string PROPERTY{"property"};
   const std::string PANIC{"panic"};
   const std::string SELF_HALF_CLOSE{"self_half_close"};
+  const std::string LARGE_REQUEST{"large_request"};
 };
 
 // TODO(duxin40): add test for HTTP2.
@@ -233,6 +253,111 @@ TEST_P(GolangBridgeIntegrationTest, SELF_HALF_CLOSE) {
   // Now send a FIN from upstream. This should result in clean shutdown downstream.
   ASSERT_TRUE(fake_raw_upstream_connection_->close());
   ASSERT_TRUE(response_->waitForEndStream());
+}
+
+// The streaming plugin ends each response on the first upstream reply that holds "end", while the
+// upstream connection stays open, so the router finishes both requests without a reset. The bridge
+// used to return that connection to the pool, so the second request met an upstream that still held
+// the first exchange. Each request now gets an upstream connection of its own, which Envoy closes
+// when the request ends, with no request still active on it.
+TEST_P(GolangBridgeIntegrationTest, EachRequestUsesItsOwnUpstreamConnection) {
+  initializeConfig(STREAMING);
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  for (const std::string reply : {"first_reply_end", "second_reply_end"}) {
+    auto response = codec_client_->makeRequestWithBody(request_headers_, "request");
+    FakeRawConnectionPtr upstream_connection;
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream_connection));
+    ASSERT_TRUE(upstream_connection->waitForData(
+        FakeRawConnection::waitForInexactMatch("streaming-http-to-tcp:request")));
+    ASSERT_TRUE(upstream_connection->write(reply));
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("streaming-tcp-to-http:" + reply, response->body());
+    // The fake upstream enables half-close, so it sees Envoy's close as a half-close.
+    ASSERT_TRUE(upstream_connection->waitForHalfClose());
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      test_server_->waitForCounter("cluster.cluster_0.upstream_cx_destroy_local", testing::Eq(2)));
+  EXPECT_EQ(2, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(
+      0,
+      test_server_->counter("cluster.cluster_0.upstream_cx_destroy_local_with_active_rq")->value());
+}
+
+// The upstream resets the connection before it replies, since a FIN would reach the plugin as the
+// end of its data. The router resets the request inside the pool's close callback and destroys the
+// bridge there, where the connection already reports Closed. The reply and the counters show the
+// reset. The test guards that path against a regression, and it passes on the base too.
+TEST_P(GolangBridgeIntegrationTest, UpstreamCloseBeforeTheReplyResetsTheRequest) {
+  initializeConfig(STREAMING);
+  setUpConnection();
+
+  codec_client_->sendData(*request_encoder_, "http_data-1", true);
+  ASSERT_TRUE(fake_raw_upstream_connection_->waitForData(
+      FakeRawConnection::waitForInexactMatch("streaming-http-to-tcp:http_data-1")));
+  ASSERT_TRUE(fake_raw_upstream_connection_->close(Network::ConnectionCloseType::AbortReset));
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_EQ("503", response_->headers().getStatusValue());
+  ASSERT_NO_FATAL_FAILURE(test_server_->waitForCounter(
+      "cluster.cluster_0.upstream_cx_destroy_remote_with_active_rq", testing::Eq(1)));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_cx_destroy_local")->value());
+}
+
+// The response ends while most of the request is still queued in Envoy. Envoy keeps the connection
+// until all of it is written, so the upstream reads the whole request before the half-close
+// instead of a cut one, and the drained connection still holds its request when it closes.
+TEST_P(GolangBridgeIntegrationTest, ReplyBeforeTheUpstreamReadsTheRequestDeliversItWhole) {
+  IntegrationStreamDecoderPtr response;
+  FakeRawConnectionPtr upstream_connection;
+  ASSERT_NO_FATAL_FAILURE(startStalledLargeRequest(response, upstream_connection));
+  ASSERT_TRUE(upstream_connection->readDisable(false));
+  std::string request;
+  ASSERT_TRUE(upstream_connection->waitForData(
+      FakeRawConnection::waitForAtLeastBytes(LARGE_REQUEST_BYTES), &request));
+  EXPECT_EQ(LARGE_REQUEST_BYTES, request.size());
+  EXPECT_EQ(std::string::npos, request.find_first_not_of('x'));
+  ASSERT_TRUE(upstream_connection->waitForHalfClose());
+  ASSERT_NO_FATAL_FAILURE(test_server_->waitForCounter(
+      "cluster.cluster_0.upstream_cx_destroy_local_with_active_rq", testing::Eq(1)));
+}
+
+// An upstream that reads nothing for longer than the drain's one-second bound sees Envoy reset the
+// connection, rather than the bridge holding the connection and the queued request for ever. The
+// fake upstream only notices the reset once it reads again, so the test waits for Envoy to close
+// the connection and then enables reads.
+TEST_P(GolangBridgeIntegrationTest, StalledUpstreamDrainIsReset) {
+  IntegrationStreamDecoderPtr response;
+  FakeRawConnectionPtr upstream_connection;
+  ASSERT_NO_FATAL_FAILURE(startStalledLargeRequest(response, upstream_connection));
+  ASSERT_NO_FATAL_FAILURE(test_server_->waitForCounter(
+      "cluster.cluster_0.upstream_cx_destroy_local_with_active_rq", testing::Eq(1)));
+  ASSERT_TRUE(upstream_connection->readDisable(false));
+  ASSERT_TRUE(upstream_connection->waitForRstDisconnect());
+}
+
+// The downstream goes away while the upstream holds a request that is not whole, so Envoy resets
+// the upstream connection rather than closing it with a FIN that would make the request look whole.
+TEST_P(GolangBridgeIntegrationTest, DownstreamResetResetsTheUpstreamConnection) {
+  initializeConfig(STREAMING);
+  setUpConnection();
+
+  codec_client_->sendData(*request_encoder_, "http_data-1", false);
+  ASSERT_TRUE(fake_raw_upstream_connection_->waitForData(
+      FakeRawConnection::waitForInexactMatch("streaming-http-to-tcp:http_data-1")));
+  codec_client_->close();
+  ASSERT_TRUE(fake_raw_upstream_connection_->waitForRstDisconnect());
+}
+
+// The fake upstream never reads, so the drain is still waiting when Envoy shuts down while the fake
+// upstream is still up. The pool's teardown then closes the connection, which must still reach and
+// delete the drainer.
+TEST_P(GolangBridgeIntegrationTest, DrainInProgressAtShutdownIsReaped) {
+  IntegrationStreamDecoderPtr response;
+  FakeRawConnectionPtr upstream_connection;
+  ASSERT_NO_FATAL_FAILURE(startStalledLargeRequest(response, upstream_connection));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_cx_destroy_local")->value());
+  codec_client_->close();
+  test_server_.reset();
 }
 
 } // namespace

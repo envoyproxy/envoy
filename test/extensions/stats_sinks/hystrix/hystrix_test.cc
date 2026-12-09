@@ -171,7 +171,7 @@ public:
       buffer.drain(buffer.length());
       cluster1_.setCounterReturnValues(i, success_step, error_step, 0, 0, 0, timeout_step, 0, 0);
       cluster2_.setCounterReturnValues(i, success_step2, error_step2, 0, 0, 0, timeout_step2, 0, 0);
-      sink_->flush(snapshot_);
+      sink_->flush(snapshot_, {});
     }
 
     return buildClusterMap(buffer.toString());
@@ -180,7 +180,7 @@ public:
   void removeSecondClusterHelper(Buffer::OwnedImpl& buffer) {
     buffer.drain(buffer.length());
     removeClusterFromMap(cluster2_name_);
-    sink_->flush(snapshot_);
+    sink_->flush(snapshot_, {});
   }
 
   void validateResults(const std::string& data_message, uint64_t success_step, uint64_t error_step,
@@ -258,7 +258,7 @@ TEST_F(HystrixSinkTest, EmptyFlush) {
   createClusterAndCallbacks();
   // Register callback to sink.
   sink_->registerConnection(&callbacks_);
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
   absl::node_hash_map<std::string, std::string> cluster_message_map =
       buildClusterMap(cluster_stats_buffer_.toString());
   validateResults(cluster_message_map[cluster1_name_], 0, 0, 0, 0, 0, window_size_);
@@ -274,12 +274,12 @@ TEST_F(HystrixSinkTest, BasicFlow) {
   // Later in the test we'll "shortcut" by constant traffic
   uint64_t traffic_counter = 0;
 
-  sink_->flush(snapshot_); // init window with 0
+  sink_->flush(snapshot_, {}); // init window with 0
   for (uint64_t i = 0; i < (window_size_ - 1); i++) {
     cluster_stats_buffer_.drain(cluster_stats_buffer_.length());
     traffic_counter += rand_.random() % 1000;
     ON_CALL(cluster1_.success_counter_, value()).WillByDefault(Return(traffic_counter));
-    sink_->flush(snapshot_);
+    sink_->flush(snapshot_, {});
   }
 
   absl::node_hash_map<std::string, std::string> cluster_message_map =
@@ -311,7 +311,7 @@ TEST_F(HystrixSinkTest, BasicFlow) {
     cluster1_.setCounterReturnValues(i, success_step, error_4xx_step, error_4xx_retry_step,
                                      error_5xx_step, error_5xx_retry_step, timeout_step,
                                      timeout_retry_step, rejected_step);
-    sink_->flush(snapshot_);
+    sink_->flush(snapshot_, {});
   }
 
   std::string rolling_map = sink_->printRollingWindows();
@@ -327,7 +327,7 @@ TEST_F(HystrixSinkTest, BasicFlow) {
   // Check the values are reset.
   cluster_stats_buffer_.drain(cluster_stats_buffer_.length());
   sink_->resetRollingWindow();
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
   cluster_message_map = buildClusterMap(cluster_stats_buffer_.toString());
   validateResults(cluster_message_map[cluster1_name_], 0, 0, 0, 0, 0, window_size_);
 }
@@ -337,7 +337,7 @@ TEST_F(HystrixSinkTest, Disconnect) {
   InSequence s;
   createClusterAndCallbacks();
 
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
   EXPECT_EQ(cluster_stats_buffer_.length(), 0);
 
   // Register callback to sink.
@@ -349,7 +349,7 @@ TEST_F(HystrixSinkTest, Disconnect) {
   for (uint64_t i = 0; i < (window_size_ + 1); i++) {
     cluster_stats_buffer_.drain(cluster_stats_buffer_.length());
     ON_CALL(cluster1_.success_counter_, value()).WillByDefault(Return((i + 1) * success_step));
-    sink_->flush(snapshot_);
+    sink_->flush(snapshot_, {});
   }
 
   EXPECT_NE(cluster_stats_buffer_.length(), 0);
@@ -362,14 +362,14 @@ TEST_F(HystrixSinkTest, Disconnect) {
   // Disconnect.
   cluster_stats_buffer_.drain(cluster_stats_buffer_.length());
   sink_->unregisterConnection(&callbacks_);
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
   EXPECT_EQ(cluster_stats_buffer_.length(), 0);
 
   // Reconnect.
   cluster_stats_buffer_.drain(cluster_stats_buffer_.length());
   sink_->registerConnection(&callbacks_);
   ON_CALL(cluster1_.success_counter_, value()).WillByDefault(Return(success_step));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
   EXPECT_NE(cluster_stats_buffer_.length(), 0);
   cluster_message_map = buildClusterMap(cluster_stats_buffer_.toString());
   json_buffer = Json::Factory::loadFromString(cluster_message_map[cluster1_name_]).value();
@@ -444,7 +444,7 @@ TEST_F(HystrixSinkTest, AddAndRemoveClusters) {
   // Add cluster again and flush data to sink.
   addSecondClusterHelper(cluster_stats_buffer_);
 
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   // Check that add worked.
   cluster_message_map = buildClusterMap(cluster_stats_buffer_.toString());
@@ -484,7 +484,7 @@ TEST_F(HystrixSinkTest, HistogramTest) {
   createClusterAndCallbacks();
   // Register callback to sink.
   sink_->registerConnection(&callbacks_);
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   absl::node_hash_map<std::string, std::string> cluster_message_map =
       buildClusterMap(cluster_stats_buffer_.toString());
