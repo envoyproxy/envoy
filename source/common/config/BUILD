@@ -400,6 +400,8 @@ envoy_cc_library(
         "//envoy/singleton:instance_interface",
         "//envoy/singleton:manager_interface",
         "//source/common/common:assert_lib",
+        "//source/common/common:cleanup_lib",
+        "@abseil-cpp//absl/base:core_headers",
     ],
 )
 

@@ -236,6 +236,7 @@ envoy_cc_library(
         "//envoy/common:pure_lib",
         "//source/common/common:assert_lib",
         "//source/common/protobuf",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/strings",
     ],
 )

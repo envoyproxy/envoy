@@ -32,4 +32,4 @@ In addition to the subscription statistics, RDS has the following statistics in 
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  config_reload_worker_complete, Counter, "Total config reloads that have been installed on every worker thread, after which new streams on any worker are routed using them. ``config_reload`` minus this value is the number of config reloads that are still being propagated to the workers."
+  config_reload_worker_complete, Counter, "Total config reloads that have been installed on every worker thread, after which new streams on any worker are routed using them. ``config_reload`` minus this value is the number of config reloads that are still being propagated to the workers. Config reloads during server initialization are only counted once the workers have started."

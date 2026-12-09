@@ -27,8 +27,10 @@ namespace Config {
  * - It calls publish() whenever the resource that current_resource returns changes to a new
  *   version, which it then installs on the workers. That includes a version that fails to be
  *   installed, since the workers no longer have what current_resource returns.
- * - It passes completionCallback() as the completion callback of the runOnAllThreads() call that
- *   installs that version on the workers.
+ * - It passes completionCallback() as the completion callback of a runOnAllThreads() call that is
+ *   issued after every call that installs that version on the workers, e.g. a no-op one. Since each
+ *   worker runs what is posted to it in order, the completion callback only runs once every worker
+ *   has installed the version.
  *
  * The completion callback does nothing once the tracker is destroyed, so it can safely outlive it.
  */

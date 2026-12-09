@@ -1,6 +1,7 @@
 #include "source/common/config/worker_config_update_notifier_impl.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/cleanup.h"
 
 namespace Envoy {
 namespace Config {
@@ -47,17 +48,16 @@ WorkerConfigUpdateNotifierImpl::addCallback(absl::string_view resource_type,
     IS_ENVOY_BUG("a worker config update callback was added while callbacks were being invoked");
     return handle;
   }
-  // Catch up with what is already installed, before the callback can be invoked by notify().
+  // Catch up with what is already installed, before the callback can be invoked by notify(). The
+  // callback can't destroy its handle, which it doesn't have yet, so it's invoked unconditionally.
   if (const auto sources = registry->sources_.find(key); sources != registry->sources_.end()) {
-    registry->invoking_ = &*entry;
+    registry->beginInvoking(sources->first, *entry);
+    // Ends the invocation even if the callback throws, e.g. when it is added by a listener whose
+    // creation fails. Declared after the handle, so that it runs first.
+    Cleanup end_invoking([&registry]() { registry->endInvoking(); });
     for (const Source* source : sources->second) {
-      source->reportInstalled([&entry = *entry](const WorkerConfigUpdate& update) {
-        if (entry.active_) {
-          entry.callback_(update);
-        }
-      });
+      source->reportInstalled(entry->callback_);
     }
-    registry->endInvoking();
   }
   return handle;
 }
@@ -72,9 +72,9 @@ Common::CallbackHandlePtr WorkerConfigUpdateNotifierImpl::addSource(absl::string
   const auto entry = sources.insert(sources.end(), &source);
   return std::make_unique<RegistrationHandle>([registry, key = std::move(key), entry]() {
     // The callback that is being invoked may be holding a reference to the source's resource, so
-    // there is no safe way to continue.
+    // there is no safe way to continue. Sources of other resources are unaffected.
     RELEASE_ASSERT(
-        !registry->invoking(),
+        !registry->invoking() || *registry->invoking_key_ != key,
         "a worker config update source was destroyed while callbacks were being invoked");
     auto bucket = registry->sources_.find(key);
     bucket->second.erase(entry);
@@ -98,17 +98,17 @@ void WorkerConfigUpdateNotifierImpl::notify(const WorkerConfigUpdate& update) {
     return;
   }
   // Only the callbacks that were added before this was called are invoked. Entries aren't erased
-  // until endInvoking(), so the iteration stays valid.
+  // until endInvoking(), so the iteration stays valid. It's ended even if a callback throws.
+  Cleanup end_invoking([&registry]() { registry->endInvoking(); });
   const size_t count = bucket->second.size();
   auto next = bucket->second.begin();
   for (size_t i = 0; i < count; ++i) {
     CallbackEntry& entry = *(next++);
     if (entry.active_) {
-      registry->invoking_ = &entry;
+      registry->beginInvoking(bucket->first, entry);
       entry.callback_(update);
     }
   }
-  registry->endInvoking();
 }
 
 void WorkerConfigUpdateNotifierImpl::Registry::removeCallback(const Key& key,
@@ -130,8 +130,15 @@ void WorkerConfigUpdateNotifierImpl::Registry::removeCallback(const Key& key,
   }
 }
 
+void WorkerConfigUpdateNotifierImpl::Registry::beginInvoking(const Key& key,
+                                                             const CallbackEntry& entry) {
+  invoking_key_ = &key;
+  invoking_ = &entry;
+}
+
 void WorkerConfigUpdateNotifierImpl::Registry::endInvoking() {
   invoking_ = nullptr;
+  invoking_key_ = nullptr;
   std::vector<std::pair<Key, CallbackList::iterator>> removed;
   removed.swap(removed_while_invoking_);
   for (auto& [key, entry] : removed) {

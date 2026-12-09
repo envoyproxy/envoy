@@ -1182,8 +1182,9 @@ TEST_F(RdsWorkerConfigUpdateTest, DestroyingSubscriptionWhileInvokedIsFatal) {
   // While being caught up.
   handle.reset();
   completeWorkerUpdates();
-  EXPECT_DEATH(notifier.addCallback(RouteConfigType, "test_route", destroy_provider),
-               "source was destroyed while callbacks were being invoked");
+  EXPECT_DEATH(
+      { auto caught_up = notifier.addCallback(RouteConfigType, "test_route", destroy_provider); },
+      "source was destroyed while callbacks were being invoked");
 }
 
 // RDS route configurations of a type other than the HTTP one, here Thrift's, are notified with

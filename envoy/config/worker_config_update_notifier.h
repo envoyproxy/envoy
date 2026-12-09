@@ -8,6 +8,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/protobuf/protobuf.h"
 
+#include "absl/base/attributes.h"
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -40,8 +41,14 @@ struct WorkerConfigUpdate {
  * Callbacks are invoked on the main thread. Callbacks must be added, and their handles destroyed,
  * on the main thread as well.
  *
- * While a callback runs, it may destroy its own handle, after which it isn't invoked again. It must
- * not:
+ * Versions that are installed at startup are only notified once the workers have started, after
+ * server initialization, since the workers only install them then. A subscriber must therefore not
+ * hold up initialization, e.g. with an init target, until it is notified.
+ *
+ * While a callback runs, it may destroy its own handle, after which it isn't invoked again. A
+ * callback that is being caught up by addCallback() doesn't have its handle yet, though: to stop
+ * receiving updates from then on, it must e.g. set a flag that the caller checks once it has the
+ * handle, or post the handle's destruction to the main thread's dispatcher. A callback must not:
  * - add callbacks, or destroy the handles of other callbacks;
  * - destroy the resources that are being notified, e.g. by synchronously removing the listener that
  *   owns an RDS route configuration;
@@ -66,9 +73,9 @@ public:
    * @param callback supplies the callback.
    * @return a handle that removes the callback when destroyed.
    */
-  virtual Common::CallbackHandlePtr addCallback(absl::string_view resource_type,
-                                                absl::string_view resource_name,
-                                                Callback callback) PURE;
+  ABSL_MUST_USE_RESULT virtual Common::CallbackHandlePtr
+  addCallback(absl::string_view resource_type, absl::string_view resource_name,
+              Callback callback) PURE;
 
   template <class Proto>
   using TypedCallback =
@@ -76,8 +83,8 @@ public:
 
   /** Like addCallback(), with the installed resource unpacked into the given proto type. */
   template <class Proto>
-  Common::CallbackHandlePtr addCallback(absl::string_view resource_name,
-                                        TypedCallback<Proto> callback) {
+  ABSL_MUST_USE_RESULT Common::CallbackHandlePtr addCallback(absl::string_view resource_name,
+                                                             TypedCallback<Proto> callback) {
     return addCallback(createReflectableMessage(Proto())->GetDescriptor()->full_name(),
                        resource_name,
                        [callback = std::move(callback)](const WorkerConfigUpdate& update) {

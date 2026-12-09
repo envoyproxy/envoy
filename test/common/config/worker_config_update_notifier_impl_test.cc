@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -174,14 +175,81 @@ TEST_F(WorkerConfigUpdateNotifierImplTest, DestroyingSourceWhileInvokedIsFatal) 
   auto destroy_source = [&](const WorkerConfigUpdate&) { source_handle.reset(); };
 
   // While being caught up.
-  EXPECT_DEATH(notifier_->addCallback(TypeA, "foo", destroy_source),
-               "source was destroyed while callbacks were being invoked");
+  EXPECT_DEATH(
+      { auto handle = notifier_->addCallback(TypeA, "foo", destroy_source); },
+      "source was destroyed while callbacks were being invoked");
 
   // While being notified.
   source.installed_ = false;
   auto handle = notifier_->addCallback(TypeA, "foo", destroy_source);
   EXPECT_DEATH(notifier_->notify(source.update()),
                "source was destroyed while callbacks were being invoked");
+}
+
+// Sources of other resources may be destroyed while a callback runs, whether it is being caught up
+// or notified, since the callback isn't invoked with their resources.
+TEST_F(WorkerConfigUpdateNotifierImplTest, DestroyingOtherSourceWhileInvoked) {
+  TestSource foo(TypeA, "foo");
+  foo.installed_ = true;
+  TestSource bar(TypeA, "bar");
+  bar.installed_ = true;
+  TestSource b_foo(TypeB, "foo");
+  b_foo.installed_ = true;
+  auto foo_source = notifier_->addSource(TypeA, "foo", foo);
+  auto bar_source = notifier_->addSource(TypeA, "bar", bar);
+  auto b_foo_source = notifier_->addSource(TypeB, "foo", b_foo);
+  int calls = 0;
+  auto handle = notifier_->addCallback(TypeA, "foo", [&](const WorkerConfigUpdate&) {
+    ++calls;
+    if (calls == 1) {
+      bar_source.reset();
+    } else {
+      b_foo_source.reset();
+    }
+  });
+  EXPECT_EQ(1, calls);
+  EXPECT_EQ(nullptr, bar_source);
+
+  notifier_->notify(foo.update());
+  EXPECT_EQ(2, calls);
+  EXPECT_EQ(nullptr, b_foo_source);
+
+  // The destroyed sources are no longer reported.
+  auto bar_handle = subscribe(TypeA, "bar");
+  auto b_foo_handle = subscribe(TypeB, "foo");
+  EXPECT_TRUE(updates_.empty());
+}
+
+// A callback that throws ends the invocation, whether it is being caught up or notified, so that
+// later notifications are delivered and sources can be destroyed.
+TEST_F(WorkerConfigUpdateNotifierImplTest, ThrowingCallback) {
+  TestSource source(TypeA, "foo");
+  source.installed_ = true;
+  auto source_handle = notifier_->addSource(TypeA, "foo", source);
+  const auto throw_update = [](const WorkerConfigUpdate&) {
+    throw std::runtime_error("callback failed");
+  };
+
+  // While being caught up. The handle is destroyed while the exception propagates.
+  Common::CallbackHandlePtr thrown;
+  EXPECT_THROW(thrown = notifier_->addCallback(TypeA, "foo", throw_update), std::runtime_error);
+  EXPECT_EQ(nullptr, thrown);
+  auto handle = subscribe(TypeA, "foo");
+  EXPECT_THAT(updates_, testing::ElementsAre("test.TypeA/foo@1"));
+
+  // While being notified. The callbacks after the one that threw aren't invoked.
+  source.installed_ = false;
+  handle.reset();
+  updates_.clear();
+  auto throwing = notifier_->addCallback(TypeA, "foo", throw_update);
+  handle = subscribe(TypeA, "foo");
+  EXPECT_THROW(notifier_->notify(source.update()), std::runtime_error);
+  EXPECT_TRUE(updates_.empty());
+
+  throwing.reset();
+  notifier_->notify(source.update());
+  EXPECT_THAT(updates_, testing::ElementsAre("test.TypeA/foo@1"));
+  source_handle.reset();
 }
 
 // A callback must not add callbacks while it runs, whether it is being caught up or notified. The

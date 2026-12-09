@@ -147,8 +147,9 @@ TEST_F(WorkerConfigUpdateTrackerTest, DestroyingTrackerWhileInvokedIsFatal) {
 
   handle.reset();
   complete();
-  EXPECT_DEATH(notifier->addCallback(Type, "foo", destroy_tracker),
-               "source was destroyed while callbacks were being invoked");
+  EXPECT_DEATH(
+      { auto caught_up = notifier->addCallback(Type, "foo", destroy_tracker); },
+      "source was destroyed while callbacks were being invoked");
 }
 
 // A version that is installed on every worker but no longer available is a bug.
