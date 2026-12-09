@@ -8,24 +8,21 @@
 
 #include "access_log.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace AccessLoggers {
-namespace DynamicModules {
-
-using Envoy::Extensions::DynamicModules::ContextAccessor;
-using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
+// NOLINT(namespace-envoy)
 
 namespace {
 
-// Helper to convert MonotonicTime to nanoseconds duration from start time.
-int64_t monotonicTimeToNanos(const std::optional<MonotonicTime>& time,
-                             const MonotonicTime& start_time) {
-  if (!time.has_value()) {
-    return -1;
-  }
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(time.value() - start_time).count();
-}
+namespace Http = Envoy::Http;
+namespace Network = Envoy::Network;
+namespace StreamInfo = Envoy::StreamInfo;
+namespace Stats = Envoy::Stats;
+namespace Tracing = Envoy::Tracing;
+
+using Envoy::Extensions::AccessLoggers::DynamicModules::DynamicModuleAccessLogConfig;
+using Envoy::Extensions::AccessLoggers::DynamicModules::ThreadLocalLogger;
+using Envoy::Extensions::DynamicModules::ContextAccessor;
+using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
+using Envoy::Extensions::DynamicModules::MetricRegistry;
 
 } // namespace
 
@@ -86,46 +83,14 @@ void envoy_dynamic_module_callback_access_logger_get_timing_info(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_timing_info* timing_out) {
   auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
-  const auto& info = *logger->stream_info_;
-  const MonotonicTime start_time = info.startTimeMonotonic();
+  ContextAccessor::getTimingInfo(logger->stream_info_, timing_out);
+}
 
-  timing_out->start_time_unix_ns =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(info.startTime().time_since_epoch())
-          .count();
-
-  auto duration = info.requestComplete();
-  timing_out->request_complete_duration_ns = duration.has_value() ? duration->count() : -1;
-
-  // Downstream timing.
-  const auto downstream = info.downstreamTiming();
-  if (downstream.has_value()) {
-    timing_out->first_downstream_tx_byte_sent_ns =
-        monotonicTimeToNanos(downstream->firstDownstreamTxByteSent(), start_time);
-    timing_out->last_downstream_tx_byte_sent_ns =
-        monotonicTimeToNanos(downstream->lastDownstreamTxByteSent(), start_time);
-  } else {
-    timing_out->first_downstream_tx_byte_sent_ns = -1;
-    timing_out->last_downstream_tx_byte_sent_ns = -1;
-  }
-
-  // Upstream timing.
-  const auto upstream = info.upstreamInfo();
-  if (upstream.has_value()) {
-    const auto& upstream_timing = upstream->upstreamTiming();
-    timing_out->first_upstream_tx_byte_sent_ns =
-        monotonicTimeToNanos(upstream_timing.first_upstream_tx_byte_sent_, start_time);
-    timing_out->last_upstream_tx_byte_sent_ns =
-        monotonicTimeToNanos(upstream_timing.last_upstream_tx_byte_sent_, start_time);
-    timing_out->first_upstream_rx_byte_received_ns =
-        monotonicTimeToNanos(upstream_timing.first_upstream_rx_byte_received_, start_time);
-    timing_out->last_upstream_rx_byte_received_ns =
-        monotonicTimeToNanos(upstream_timing.last_upstream_rx_byte_received_, start_time);
-  } else {
-    timing_out->first_upstream_tx_byte_sent_ns = -1;
-    timing_out->last_upstream_tx_byte_sent_ns = -1;
-    timing_out->first_upstream_rx_byte_received_ns = -1;
-    timing_out->last_upstream_rx_byte_received_ns = -1;
-  }
+void envoy_dynamic_module_callback_access_logger_get_timing_info_v2(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_timing_info_v2* timing_out) {
+  auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  ContextAccessor::getTimingInfoV2(logger->stream_info_, timing_out);
 }
 
 void envoy_dynamic_module_callback_access_logger_get_bytes_info(
@@ -143,6 +108,20 @@ void envoy_dynamic_module_callback_access_logger_get_bytes_info(
   } else {
     bytes_out->wire_bytes_received = 0;
     bytes_out->wire_bytes_sent = 0;
+  }
+}
+
+void envoy_dynamic_module_callback_access_logger_get_downstream_wire_bytes(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_downstream_wire_bytes* bytes_out) {
+  auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto& downstream = logger->stream_info_->getDownstreamBytesMeter();
+  if (downstream) {
+    bytes_out->bytes_received = downstream->wireBytesReceived();
+    bytes_out->bytes_sent = downstream->wireBytesSent();
+  } else {
+    bytes_out->bytes_received = 0;
+    bytes_out->bytes_sent = 0;
   }
 }
 
@@ -772,6 +751,39 @@ bool envoy_dynamic_module_callback_access_logger_get_local_reply_body(
   return ContextAccessor::getLocalReplyBody(*logger->log_context_, result);
 }
 
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  *result = {nullptr, 0};
+  const auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto value =
+      ContextAccessor::getFilterStateField(*logger->stream_info_, source, key, field);
+  const auto* string_value = absl::get_if<absl::string_view>(&value);
+  if (string_value == nullptr) {
+    return false;
+  }
+  *result = {string_value->data(), string_value->size()};
+  return true;
+}
+
+bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+    envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+    envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field,
+    int64_t* result) {
+  const auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  const auto value =
+      ContextAccessor::getFilterStateField(*logger->stream_info_, source, key, field);
+  const auto* number_value = absl::get_if<int64_t>(&value);
+  if (number_value == nullptr) {
+    return false;
+  }
+  *result = *number_value;
+  return true;
+}
+
 // -----------------------------------------------------------------------------
 // Access Logger Callbacks - Tracing
 // -----------------------------------------------------------------------------
@@ -897,7 +909,8 @@ bool envoy_dynamic_module_callback_access_logger_get_attribute_int(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result) {
   auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
-  return ContextAccessor::getAttributeInt(*logger->stream_info_, attribute_id, result);
+  return ContextAccessor::getAttributeInt(*logger->stream_info_, *logger->log_context_,
+                                          attribute_id, result);
 }
 
 bool envoy_dynamic_module_callback_access_logger_get_attribute_bool(
@@ -949,7 +962,7 @@ bool envoy_dynamic_module_callback_access_logger_get_virtual_cluster_name(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result) {
   return envoy_dynamic_module_callback_access_logger_get_attribute_string(
-      logger_envoy_ptr, envoy_dynamic_module_type_attribute_id_XdsVirtualHostName, result);
+      logger_envoy_ptr, envoy_dynamic_module_type_attribute_id_XdsVirtualClusterName, result);
 }
 
 uint32_t envoy_dynamic_module_callback_access_logger_get_attempt_count(
@@ -1101,9 +1114,10 @@ envoy_dynamic_module_callback_access_logger_config_define_counter(
     return envoy_dynamic_module_type_metrics_result_Frozen;
   }
   Stats::StatName main_stat_name =
-      config->stat_name_pool_.add(absl::string_view(name.ptr, name.length));
-  Stats::Counter& c = Stats::Utility::counterFromStatNames(*config->stats_scope_, {main_stat_name});
-  *counter_id_ptr = config->addCounter({c});
+      config->metrics().statNamePool().add(absl::string_view(name.ptr, name.length));
+  Stats::Counter& c =
+      Stats::Utility::counterFromStatNames(config->metrics().scope(), {main_stat_name});
+  *counter_id_ptr = config->metrics().addCounter(MetricRegistry::CounterHandle(c));
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1112,7 +1126,7 @@ envoy_dynamic_module_callback_access_logger_increment_counter(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value) {
   auto* config = static_cast<DynamicModuleAccessLogConfig*>(config_envoy_ptr);
-  auto counter = config->getCounterById(id);
+  auto counter = config->metrics().getCounterById(id);
   if (!counter.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
@@ -1129,10 +1143,10 @@ envoy_dynamic_module_callback_access_logger_config_define_gauge(
     return envoy_dynamic_module_type_metrics_result_Frozen;
   }
   Stats::StatName main_stat_name =
-      config->stat_name_pool_.add(absl::string_view(name.ptr, name.length));
-  Stats::Gauge& g = Stats::Utility::gaugeFromStatNames(*config->stats_scope_, {main_stat_name},
+      config->metrics().statNamePool().add(absl::string_view(name.ptr, name.length));
+  Stats::Gauge& g = Stats::Utility::gaugeFromStatNames(config->metrics().scope(), {main_stat_name},
                                                        Stats::Gauge::ImportMode::Accumulate);
-  *gauge_id_ptr = config->addGauge({g});
+  *gauge_id_ptr = config->metrics().addGauge(MetricRegistry::GaugeHandle(g));
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1140,7 +1154,7 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_access_lo
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value) {
   auto* config = static_cast<DynamicModuleAccessLogConfig*>(config_envoy_ptr);
-  auto gauge = config->getGaugeById(id);
+  auto gauge = config->metrics().getGaugeById(id);
   if (!gauge.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
@@ -1153,11 +1167,11 @@ envoy_dynamic_module_callback_access_logger_increment_gauge(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value) {
   auto* config = static_cast<DynamicModuleAccessLogConfig*>(config_envoy_ptr);
-  auto gauge = config->getGaugeById(id);
+  auto gauge = config->metrics().getGaugeById(id);
   if (!gauge.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  gauge->add(value);
+  gauge->increase(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1166,11 +1180,11 @@ envoy_dynamic_module_callback_access_logger_decrement_gauge(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value) {
   auto* config = static_cast<DynamicModuleAccessLogConfig*>(config_envoy_ptr);
-  auto gauge = config->getGaugeById(id);
+  auto gauge = config->metrics().getGaugeById(id);
   if (!gauge.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  gauge->sub(value);
+  gauge->decrease(value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1183,10 +1197,10 @@ envoy_dynamic_module_callback_access_logger_config_define_histogram(
     return envoy_dynamic_module_type_metrics_result_Frozen;
   }
   Stats::StatName main_stat_name =
-      config->stat_name_pool_.add(absl::string_view(name.ptr, name.length));
+      config->metrics().statNamePool().add(absl::string_view(name.ptr, name.length));
   Stats::Histogram& h = Stats::Utility::histogramFromStatNames(
-      *config->stats_scope_, {main_stat_name}, Stats::Histogram::Unit::Unspecified);
-  *histogram_id_ptr = config->addHistogram({h});
+      config->metrics().scope(), {main_stat_name}, Stats::Histogram::Unit::Unspecified);
+  *histogram_id_ptr = config->metrics().addHistogram(MetricRegistry::HistogramHandle(h));
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1195,7 +1209,7 @@ envoy_dynamic_module_callback_access_logger_record_histogram_value(
     envoy_dynamic_module_type_access_logger_config_envoy_ptr config_envoy_ptr, size_t id,
     uint64_t value) {
   auto* config = static_cast<DynamicModuleAccessLogConfig*>(config_envoy_ptr);
-  auto histogram = config->getHistogramById(id);
+  auto histogram = config->metrics().getHistogramById(id);
   if (!histogram.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
@@ -1213,8 +1227,3 @@ uint32_t envoy_dynamic_module_callback_access_logger_get_worker_index(
 }
 
 } // extern "C"
-
-} // namespace DynamicModules
-} // namespace AccessLoggers
-} // namespace Extensions
-} // namespace Envoy

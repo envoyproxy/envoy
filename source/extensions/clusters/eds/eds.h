@@ -18,6 +18,7 @@
 #include "envoy/upstream/locality.h"
 
 #include "source/common/config/resource_type_helper.h"
+#include "source/common/protobuf/arena_wrapped_proto.h"
 #include "source/common/upstream/cluster_factory_impl.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/clusters/eds/leds.h"
@@ -40,6 +41,16 @@ public:
   // Upstream::Cluster
   InitializePhase initializePhase() const override { return initialize_phase_; }
 
+  /**
+   * @return true only if updateDynamicHostList() would keep the given host and take nothing from
+   * a newly built one, so the host can be registered instead. A false result costs a build.
+   */
+  static bool
+  endpointMatchesHost(const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
+                      const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
+                      const Network::Address::Instance& address, const Host& host,
+                      Config::ConstMetadataSharedPoolSharedPtr metadata_pool);
+
 protected:
   EdsClusterImpl(const envoy::config::cluster::v3::Cluster& cluster,
                  ClusterFactoryContext& cluster_context, absl::Status& creation_status);
@@ -60,7 +71,7 @@ private:
                               LocalityWeightsMap& locality_weights_map,
                               LocalityWeightsMap& new_locality_weights_map,
                               PriorityStateManager& priority_state_manager,
-                              const HostMap& all_hosts,
+                              const HostLookupMap& all_hosts,
                               const absl::flat_hash_set<std::string>& all_new_hosts);
   bool validateUpdateSize(int num_resources);
   const std::string& edsServiceName() const {
@@ -69,7 +80,7 @@ private:
   }
 
   // Updates the internal data structures with a given cluster load assignment.
-  void update(envoy::config::endpoint::v3::ClusterLoadAssignment&& cluster_load_assignment);
+  void update(const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment);
 
   // EdsResourceRemovalCallback
   void onCachedResourceRemoved(absl::string_view resource_name) override;
@@ -97,7 +108,7 @@ private:
         const envoy::config::endpoint::v3::LbEndpoint& lb_endpoint,
         const envoy::config::endpoint::v3::LocalityLbEndpoints& locality_lb_endpoint,
         PriorityStateManager& priority_state_manager,
-        absl::flat_hash_set<std::string>& all_new_hosts);
+        absl::flat_hash_set<std::string>& all_new_hosts, const HostLookupMap* existing_hosts);
 
     EdsClusterImpl& parent_;
     const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment_;
@@ -120,7 +131,7 @@ private:
   // TODO(adisuissa): Avoid saving the entire cluster load assignment, only the
   // relevant parts of the config for each locality. Note that this field must
   // be set when LEDS is used.
-  std::unique_ptr<envoy::config::endpoint::v3::ClusterLoadAssignment> cluster_load_assignment_;
+  ArenaWrappedProto<envoy::config::endpoint::v3::ClusterLoadAssignment> cluster_load_assignment_;
 
   // An optional cache for the EDS resources.
   // Upon a (warming) timeout, a cached resource will be used.

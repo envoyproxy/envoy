@@ -69,9 +69,6 @@ public:
                            OpaqueResourceDecoderSharedPtr resource_decoder,
                            const SubscriptionOptions& options) override;
 
-  void requestOnDemandUpdate(const std::string&, const absl::flat_hash_set<std::string>&) override {
-  }
-
   EdsResourcesCacheOptRef edsResourcesCache() override {
     return makeOptRefFromPtr(eds_resources_cache_.get());
   }
@@ -149,7 +146,7 @@ private:
         if (eds_resources_cache_.has_value()) {
           removeResourcesFromCache(resources_);
         }
-        if (parent_.xds_config_tracker_.has_value()) {
+        if (parent_.xds_config_tracker_.has_value() && parent_.xds_config_tracker_->enabled()) {
           notifyUnsubscribedResources(resources_);
         }
       }
@@ -163,6 +160,12 @@ private:
       updateResources(resources);
       parent_.queueDiscoveryRequest(type_url_);
     }
+
+    // On-demand and glob watch interest are only supported by the delta muxes; this legacy
+    // state-of-the-world mux does not implement them.
+    void update(const absl::flat_hash_set<std::string>&,
+                const absl::flat_hash_set<std::string>&) override {}
+    void accept(const absl::flat_hash_set<std::string>&) override {}
 
     // Maintain deterministic wire ordering via ordered std::set.
     std::set<std::string> resources_;
@@ -197,8 +200,10 @@ private:
             }
             return resource_name;
           });
+      const bool track_unsubscriptions =
+          parent_.xds_config_tracker_.has_value() && parent_.xds_config_tracker_->enabled();
       std::vector<std::string> removed_resources;
-      if (eds_resources_cache_.has_value() || parent_.xds_config_tracker_.has_value()) {
+      if (eds_resources_cache_.has_value() || track_unsubscriptions) {
         // Computes the removed resources.
         std::set_difference(previous_resources.begin(), previous_resources.end(),
                             resources_.begin(), resources_.end(),
@@ -209,7 +214,7 @@ private:
         // Removes the computed resources from cache.
         removeResourcesFromCache(removed_resources);
       }
-      if (parent_.xds_config_tracker_.has_value()) {
+      if (track_unsubscriptions) {
         // Notifies the config tracker, if present.
         notifyUnsubscribedResources(removed_resources);
       }

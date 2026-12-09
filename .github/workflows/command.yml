@@ -11,6 +11,9 @@ on:
     - created
 
 env:
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-command envoyproxy/toolshed/actions/github/command@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_2: &ts-envoy-retest envoyproxy/toolshed/actions/envoy/retest@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   CI_DEBUG: ${{ vars.CI_DEBUG }}
 
 
@@ -28,32 +31,30 @@ jobs:
          && github.actor != 'dependabot[bot]'
       }}
     steps:
-    - uses: envoyproxy/toolshed/actions/github/command@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-command
       name: Parse command from comment
       id: command
       with:
         text: ${{ github.event.comment.body }}
         matching: >-
-          ^/(retest)
+          ^/(retest)([[:space:]]|$)
 
     # /retest
-    - uses: envoyproxy/toolshed/actions/appauth@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
-      if: ${{ steps.command.outputs.command == 'retest' }}
+    # The command parser may retain a carriage return in the command for CRLF comments.
+    - uses: *ts-appauth
+      if: ${{ startsWith(steps.command.outputs.command, 'retest') }}
       id: appauth-retest
       name: Appauth (retest)
       with:
         key: ${{ secrets.ENVOY_CI_APP_KEY }}
         app_id: ${{ secrets.ENVOY_CI_APP_ID }}
-    - uses: envoyproxy/toolshed/actions/retest@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
-      if: ${{ steps.command.outputs.command == 'retest' }}
+    - uses: *ts-envoy-retest
+      if: ${{ startsWith(steps.command.outputs.command, 'retest') }}
       name: Retest
       with:
         token: ${{ steps.appauth-retest.outputs.token }}
-        azp_org: cncf
-        azp_token: ${{ secrets.AZP_TOKEN }}
         comment-id: ${{ github.event.comment.id }}
         pr-url: ${{ github.event.issue.pull_request.url }}
-        args: ${{ steps.command.outputs.args }}
         app-owner: ci-envoy
 
   # ACK /gemini commands with a rocket emoji reaction.

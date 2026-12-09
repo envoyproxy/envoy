@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <fstream>
+#include <thread>
 
 #include "envoy/common/exception.h"
 
@@ -106,6 +107,36 @@ TEST_F(WatcherImplTest, Create) {
                                  TestEnvironment::temporaryPath("envoy_test/watcher_new_link"));
   TestEnvironment::renameFile(TestEnvironment::temporaryPath("envoy_test/watcher_new_link"),
                               TestEnvironment::temporaryPath("envoy_test/watcher_link"));
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+}
+
+TEST_F(WatcherImplTest, Created) {
+  Filesystem::WatcherPtr watcher = dispatcher_->createFilesystemWatcher();
+
+  const std::string dir = TestEnvironment::temporaryPath("envoy_test/watcher_created");
+  TestEnvironment::createPath(dir);
+
+  WatchCallback created_callback;
+  // Watchers that don't request Created observe no change for the same event.
+  WatchCallback unrequested_callback;
+  EXPECT_CALL(unrequested_callback, called(testing::_)).Times(0);
+  ASSERT_OK(watcher->addWatch(dir + "/", Watcher::Events::Modified | Watcher::Events::MovedTo,
+                              [&](uint32_t events) {
+                                unrequested_callback.called(events);
+                                return absl::OkStatus();
+                              }));
+  ASSERT_OK(watcher->addWatch(dir + "/", Watcher::Events::Created, [&](uint32_t events) {
+    created_callback.called(events);
+    dispatcher_->exit();
+    return absl::OkStatus();
+  }));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  // Creating a file without writing it generates only IN_CREATE.
+  EXPECT_CALL(created_callback, called(Watcher::Events::Created));
+  {
+    std::ofstream file(dir + "/new_file");
+  }
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -262,7 +293,9 @@ TEST_F(WatcherImplTest, MultipleCallbacksWithErrors) {
   Filesystem::WatcherPtr watcher = dispatcher_->createFilesystemWatcher();
 
   TestEnvironment::createPath(TestEnvironment::temporaryPath("envoy_test"));
-  std::ofstream file(TestEnvironment::temporaryPath("envoy_test/watcher_target"));
+  {
+    std::ofstream file(TestEnvironment::temporaryPath("envoy_test/watcher_target"));
+  }
 
   int callback_count = 0;
   ASSERT_OK(watcher->addWatch(TestEnvironment::temporaryPath("envoy_test/watcher_target"),
@@ -280,12 +313,19 @@ TEST_F(WatcherImplTest, MultipleCallbacksWithErrors) {
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
   // Trigger first modification. The first callback returns error, but watcher continues.
-  file << "text1" << std::flush;
+  {
+    std::ofstream file(TestEnvironment::temporaryPath("envoy_test/watcher_target"), std::ios::app);
+    file << "text1";
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100)); // NO_CHECK_FORMAT(real_time)
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 
+  std::this_thread::sleep_for(std::chrono::milliseconds(100)); // NO_CHECK_FORMAT(real_time)
   // Trigger second modification. It should still work.
-  file << "text2" << std::flush;
-  file.close();
+  {
+    std::ofstream file(TestEnvironment::temporaryPath("envoy_test/watcher_target"), std::ios::app);
+    file << "text2";
+  }
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_EQ(2, callback_count);

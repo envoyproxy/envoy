@@ -1,17 +1,23 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
-#include <vector>
 
-#include "envoy/common/optref.h"
+#include "envoy/event/dispatcher.h"
+#include "envoy/event/timer.h"
+#include "envoy/http/async_client.h"
+#include "envoy/server/factory_context.h"
 #include "envoy/stats/scope.h"
-#include "envoy/stats/stats.h"
+#include "envoy/upstream/load_balancer.h"
 
 #include "source/common/common/logger.h"
-#include "source/common/stats/utility.h"
+#include "source/common/init/target_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/metric_registry.h"
+
+#include "absl/container/flat_hash_map.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -23,6 +29,7 @@ namespace DynamicModules {
 constexpr absl::string_view DefaultMetricsNamespace = "dynamicmodulescustom";
 
 class DynamicModuleLbConfig;
+class TypedDynamicModuleLbConfig;
 using DynamicModuleLbConfigSharedPtr = std::shared_ptr<DynamicModuleLbConfig>;
 
 /**
@@ -35,6 +42,11 @@ using OnLbChooseHostType = decltype(&envoy_dynamic_module_on_lb_choose_host);
 using OnLbOnHostMembershipUpdateType =
     decltype(&envoy_dynamic_module_on_lb_on_host_membership_update);
 using OnLbDestroyType = decltype(&envoy_dynamic_module_on_lb_destroy);
+using OnLbConfigHttpCalloutDoneType =
+    decltype(&envoy_dynamic_module_on_lb_config_http_callout_done);
+using OnLbConfigTimerType = decltype(&envoy_dynamic_module_on_lb_config_timer);
+using OnLbConfigServerInitializedType =
+    decltype(&envoy_dynamic_module_on_lb_config_server_initialized);
 
 /**
  * Configuration for a dynamic module load balancer. This holds the loaded dynamic module and
@@ -43,7 +55,7 @@ using OnLbDestroyType = decltype(&envoy_dynamic_module_on_lb_destroy);
 class DynamicModuleLbConfig : public Logger::Loggable<Logger::Id::dynamic_modules> {
 public:
   /**
-   * Creates a new DynamicModuleLbConfig.
+   * Creates a DynamicModuleLbConfig and resolves ABI symbols.
    *
    * @param lb_policy_name the name identifying the load balancer implementation in the module.
    * @param lb_config the configuration bytes to pass to the module.
@@ -58,6 +70,11 @@ public:
          Envoy::Extensions::DynamicModules::DynamicModulePtr dynamic_module,
          Stats::Scope& stats_scope);
 
+  /**
+   * Initializes the in-module configuration by invoking on_lb_config_new.
+   */
+  absl::Status initializeInModuleConfig();
+
   ~DynamicModuleLbConfig();
 
   // Function pointers resolved from the dynamic module.
@@ -67,176 +84,40 @@ public:
   OnLbChooseHostType on_choose_host_;
   OnLbOnHostMembershipUpdateType on_host_membership_update_;
   OnLbDestroyType on_lb_destroy_;
+  // Optional. Null when the module does not implement them.
+  OnLbConfigHttpCalloutDoneType on_http_callout_done_ = nullptr;
+  OnLbConfigTimerType on_timer_ = nullptr;
+  OnLbConfigServerInitializedType on_server_initialized_ = nullptr;
 
   // The in-module configuration pointer.
   envoy_dynamic_module_type_lb_config_module_ptr in_module_config_{nullptr};
 
+  // Main-thread HTTP callout and timer support.
+  void setMainThreadState(TypedDynamicModuleLbConfig* main_thread_state) {
+    main_thread_state_ = main_thread_state;
+  }
+  TypedDynamicModuleLbConfig* mainThreadState() const { return main_thread_state_; }
+
+  envoy_dynamic_module_type_http_callout_init_result
+  sendHttpCallout(uint64_t* callout_id_out, absl::string_view cluster_name,
+                  Http::RequestMessagePtr&& message, uint64_t timeout_milliseconds);
+  void enableTimer(uint64_t interval_milliseconds);
+  void disableTimer();
+  bool scheduleOnServerInitialized(envoy_dynamic_module_type_lb_config_init_mode mode);
+  bool signalInitComplete();
+
   // ----------------------------- Metrics Support -----------------------------
+  // The shared registry holding all module-defined metrics.
+  Extensions::DynamicModules::MetricRegistry& metrics() { return metrics_; }
 
-  class ModuleCounterHandle {
-  public:
-    ModuleCounterHandle(Stats::Counter& counter) : counter_(counter) {}
-    void add(uint64_t value) const { counter_.add(value); }
-
-  private:
-    Stats::Counter& counter_;
-  };
-
-  class ModuleCounterVecHandle {
-  public:
-    ModuleCounterVecHandle(Stats::StatName name, Stats::StatNameVec label_names)
-        : name_(name), label_names_(label_names) {}
-    const Stats::StatNameVec& getLabelNames() const { return label_names_; }
-    void add(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::counterFromElements(scope, {name_}, tags).add(amount);
-    }
-
-  private:
-    Stats::StatName name_;
-    Stats::StatNameVec label_names_;
-  };
-
-  class ModuleGaugeHandle {
-  public:
-    ModuleGaugeHandle(Stats::Gauge& gauge) : gauge_(gauge) {}
-    void add(uint64_t value) const { gauge_.add(value); }
-    void sub(uint64_t value) const { gauge_.sub(value); }
-    void set(uint64_t value) const { gauge_.set(value); }
-
-  private:
-    Stats::Gauge& gauge_;
-  };
-
-  class ModuleGaugeVecHandle {
-  public:
-    ModuleGaugeVecHandle(Stats::StatName name, Stats::StatNameVec label_names,
-                         Stats::Gauge::ImportMode import_mode)
-        : name_(name), label_names_(label_names), import_mode_(import_mode) {}
-    const Stats::StatNameVec& getLabelNames() const { return label_names_; }
-    void add(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::gaugeFromElements(scope, {name_}, import_mode_, tags).add(amount);
-    }
-    void sub(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::gaugeFromElements(scope, {name_}, import_mode_, tags).sub(amount);
-    }
-    void set(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::gaugeFromElements(scope, {name_}, import_mode_, tags).set(amount);
-    }
-
-  private:
-    Stats::StatName name_;
-    Stats::StatNameVec label_names_;
-    Stats::Gauge::ImportMode import_mode_;
-  };
-
-  class ModuleHistogramHandle {
-  public:
-    ModuleHistogramHandle(Stats::Histogram& histogram) : histogram_(histogram) {}
-    void recordValue(uint64_t value) const { histogram_.recordValue(value); }
-
-  private:
-    Stats::Histogram& histogram_;
-  };
-
-  class ModuleHistogramVecHandle {
-  public:
-    ModuleHistogramVecHandle(Stats::StatName name, Stats::StatNameVec label_names,
-                             Stats::Histogram::Unit unit)
-        : name_(name), label_names_(label_names), unit_(unit) {}
-    const Stats::StatNameVec& getLabelNames() const { return label_names_; }
-    void recordValue(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags,
-                     uint64_t value) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::histogramFromElements(scope, {name_}, unit_, tags).recordValue(value);
-    }
-
-  private:
-    Stats::StatName name_;
-    Stats::StatNameVec label_names_;
-    Stats::Histogram::Unit unit_;
-  };
-
-// We use 1-based IDs for the metrics in the ABI, so we need to convert them to 0-based indices
-// for our internal storage. These helper functions do that conversion.
-#define ID_TO_INDEX(id) ((id) - 1)
-
-  size_t addCounter(ModuleCounterHandle&& counter) {
-    counters_.push_back(std::move(counter));
-    return counters_.size();
-  }
-  size_t addCounterVec(ModuleCounterVecHandle&& counter) {
-    counter_vecs_.push_back(std::move(counter));
-    return counter_vecs_.size();
-  }
-
-  size_t addGauge(ModuleGaugeHandle&& gauge) {
-    gauges_.push_back(std::move(gauge));
-    return gauges_.size();
-  }
-  size_t addGaugeVec(ModuleGaugeVecHandle&& gauge) {
-    gauge_vecs_.push_back(std::move(gauge));
-    return gauge_vecs_.size();
-  }
-
-  size_t addHistogram(ModuleHistogramHandle&& histogram) {
-    histograms_.push_back(std::move(histogram));
-    return histograms_.size();
-  }
-  size_t addHistogramVec(ModuleHistogramVecHandle&& histogram) {
-    histogram_vecs_.push_back(std::move(histogram));
-    return histogram_vecs_.size();
-  }
-
-  OptRef<const ModuleCounterHandle> getCounterById(size_t id) const {
-    if (id == 0 || id > counters_.size()) {
-      return {};
-    }
-    return counters_[ID_TO_INDEX(id)];
-  }
-  OptRef<const ModuleCounterVecHandle> getCounterVecById(size_t id) const {
-    if (id == 0 || id > counter_vecs_.size()) {
-      return {};
-    }
-    return counter_vecs_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleGaugeHandle> getGaugeById(size_t id) const {
-    if (id == 0 || id > gauges_.size()) {
-      return {};
-    }
-    return gauges_[ID_TO_INDEX(id)];
-  }
-  OptRef<const ModuleGaugeVecHandle> getGaugeVecById(size_t id) const {
-    if (id == 0 || id > gauge_vecs_.size()) {
-      return {};
-    }
-    return gauge_vecs_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleHistogramHandle> getHistogramById(size_t id) const {
-    if (id == 0 || id > histograms_.size()) {
-      return {};
-    }
-    return histograms_[ID_TO_INDEX(id)];
-  }
-  OptRef<const ModuleHistogramVecHandle> getHistogramVecById(size_t id) const {
-    if (id == 0 || id > histogram_vecs_.size()) {
-      return {};
-    }
-    return histogram_vecs_[ID_TO_INDEX(id)];
-  }
-
-#undef ID_TO_INDEX
-
+  // Owns the scope the registry references. Must precede metrics_ so it initializes first.
   const Stats::ScopeSharedPtr stats_scope_;
-  Stats::StatNamePool stat_name_pool_;
+  // Shared metrics registry composed from stats_scope_.
+  Extensions::DynamicModules::MetricRegistry metrics_;
   // We only allow the module to create stats during on_lb_config_new, and not later from worker
-  // threads, so that we don't have to wrap stat_name_pool_ in a lock. Per-request label values
-  // use a stack-local Stats::StatNameDynamicPool in the increment callbacks (see abi_impl.cc).
+  // threads, so that we don't have to wrap the metrics registry pool in a lock.
+  // Per-request label values use a stack-local Stats::StatNameDynamicPool in the increment
+  // callbacks (see abi_impl.cc).
   bool stat_creation_frozen_ = false;
 
 private:
@@ -249,12 +130,92 @@ private:
   const std::string lb_config_;
   Envoy::Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
 
-  std::vector<ModuleCounterHandle> counters_;
-  std::vector<ModuleCounterVecHandle> counter_vecs_;
-  std::vector<ModuleGaugeHandle> gauges_;
-  std::vector<ModuleGaugeVecHandle> gauge_vecs_;
-  std::vector<ModuleHistogramHandle> histograms_;
-  std::vector<ModuleHistogramVecHandle> histogram_vecs_;
+  // Dereferenced only on the main thread, where the owner is alive.
+  TypedDynamicModuleLbConfig* main_thread_state_ = nullptr;
+};
+
+/**
+ * Main-thread load balancer config. Owns the timer and HTTP callouts.
+ *
+ * Timers and in-flight callouts remain active until this config is destroyed with its parent
+ * ClusterInfo, including while existing connections drain.
+ */
+class TypedDynamicModuleLbConfig : public Upstream::LoadBalancerConfig,
+                                   public Logger::Loggable<Logger::Id::dynamic_modules> {
+public:
+  /**
+   * Creates a TypedDynamicModuleLbConfig and initializes the in-module configuration.
+   */
+  static absl::StatusOr<std::unique_ptr<TypedDynamicModuleLbConfig>>
+  create(DynamicModuleLbConfigSharedPtr config,
+         Server::Configuration::ServerFactoryContext& server_context, Init::Manager& init_manager);
+
+  ~TypedDynamicModuleLbConfig() override;
+
+  const DynamicModuleLbConfigSharedPtr& config() const { return config_; }
+  envoy_dynamic_module_type_http_callout_init_result
+  sendHttpCallout(uint64_t* callout_id_out, absl::string_view cluster_name,
+                  Http::RequestMessagePtr&& message, uint64_t timeout_milliseconds);
+  void enableTimer(uint64_t interval_milliseconds);
+  void disableTimer();
+  bool scheduleOnServerInitialized(envoy_dynamic_module_type_lb_config_init_mode mode);
+  bool signalInitComplete();
+
+private:
+  TypedDynamicModuleLbConfig(DynamicModuleLbConfigSharedPtr config,
+                             Server::Configuration::ServerFactoryContext& server_context);
+
+  uint64_t getNextCalloutId() { return next_callout_id_++; }
+  void armServerInitializedHook(Init::Manager& init_manager);
+  void postInitTargetReady();
+  void onTimer();
+
+  /**
+   * Callback for HTTP callouts initiated from the load balancer config.
+   */
+  class HttpCalloutCallback : public Http::AsyncClient::Callbacks {
+  public:
+    HttpCalloutCallback(TypedDynamicModuleLbConfig& parent, uint64_t id,
+                        Event::Dispatcher& dispatcher)
+        : parent_(parent), callout_id_(id), dispatcher_(dispatcher) {}
+    ~HttpCalloutCallback() override = default;
+
+    void onSuccess(const Http::AsyncClient::Request& request,
+                   Http::ResponseMessagePtr&& response) override;
+    void onFailure(const Http::AsyncClient::Request& request,
+                   Http::AsyncClient::FailureReason reason) override;
+    void onBeforeFinalizeUpstreamSpan(Envoy::Tracing::Span&,
+                                      const Http::ResponseHeaderMap*) override {};
+
+    Http::AsyncClient::Request* request_ = nullptr;
+
+  private:
+    TypedDynamicModuleLbConfig& parent_;
+    const uint64_t callout_id_{};
+    Event::Dispatcher& dispatcher_;
+  };
+
+  enum class InitState {
+    Uninitialized,
+    Initializing,
+    Initialized,
+  };
+
+  const DynamicModuleLbConfigSharedPtr config_;
+  Server::Configuration::ServerFactoryContext& server_context_;
+  Event::Dispatcher& dispatcher_;
+  std::unique_ptr<Init::TargetImpl> init_target_;
+  bool server_initialized_armed_{false};
+  std::optional<envoy_dynamic_module_type_lb_config_init_mode> init_mode_;
+  InitState init_state_{InitState::Uninitialized};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+
+  Event::TimerPtr timer_;
+  std::chrono::milliseconds timer_interval_{0};
+  bool timer_enabled_{false};
+
+  uint64_t next_callout_id_{1}; // 0 is reserved as an invalid id.
+  absl::flat_hash_map<uint64_t, std::unique_ptr<HttpCalloutCallback>> http_callouts_;
 };
 
 } // namespace DynamicModules

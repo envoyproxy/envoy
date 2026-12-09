@@ -25,7 +25,7 @@
 //! impl CertValidatorConfig for MyCertValidatorConfig {
 //!   fn do_verify_cert_chain(
 //!     &self,
-//!     _envoy_cert_validator: &EnvoyCertValidator,
+//!     _envoy_cert_validator: &mut EnvoyCertValidator,
 //!     certs: &[&[u8]],
 //!     host_name: &str,
 //!     is_server: bool,
@@ -63,9 +63,35 @@ impl EnvoyCertValidator {
 
   /// Set a string value in the connection's filter state with Connection life span.
   ///
+  /// Setting a key replaces its value, which frees the value that [`Self::get_filter_state`]
+  /// returned for it, so this takes `&mut self` and cannot run while such a view is held. Setting
+  /// the key after the view is dropped compiles:
+  ///
+  /// ```
+  /// use envoy_proxy_dynamic_modules_rust_sdk::cert_validator::EnvoyCertValidator;
+  ///
+  /// fn set_a_key_after_the_view(validator: &mut EnvoyCertValidator) {
+  ///   let view = validator.get_filter_state(b"key");
+  ///   drop(view);
+  ///   validator.set_filter_state(b"key", b"new value");
+  /// }
+  /// ```
+  ///
+  /// Holding the view across the setter does not:
+  ///
+  /// ```compile_fail,E0502
+  /// use envoy_proxy_dynamic_modules_rust_sdk::cert_validator::EnvoyCertValidator;
+  ///
+  /// fn use_a_view_after_the_setter(validator: &mut EnvoyCertValidator) {
+  ///   let view = validator.get_filter_state(b"key");
+  ///   validator.set_filter_state(b"key", b"new value");
+  ///   drop(view);
+  /// }
+  /// ```
+  ///
   /// Returns true if the operation was successful, false otherwise (e.g. no connection
-  /// context available or the key already exists and is read-only).
-  pub fn set_filter_state(&self, key: &[u8], value: &[u8]) -> bool {
+  /// context available).
+  pub fn set_filter_state(&mut self, key: &[u8], value: &[u8]) -> bool {
     unsafe {
       abi::envoy_dynamic_module_callback_cert_validator_set_filter_state(
         self.raw,
@@ -76,6 +102,9 @@ impl EnvoyCertValidator {
   }
 
   /// Get a string value from the connection's filter state.
+  ///
+  /// The returned buffer borrows from Envoy, so it ends before the next call of
+  /// [`Self::set_filter_state`].
   ///
   /// Returns `None` if the key is not found or no connection context is available.
   pub fn get_filter_state<'a>(&'a self, key: &[u8]) -> Option<EnvoyBuffer<'a>> {
@@ -208,7 +237,8 @@ pub trait CertValidatorConfig: Send + Sync {
   /// Each certificate in `certs` is DER-encoded, with the first entry being the leaf certificate.
   ///
   /// The `envoy_cert_validator` provides access to Envoy-side operations such as reading and
-  /// writing filter state on the connection. It is only valid for the duration of this call.
+  /// writing filter state on the connection. It is only valid for the duration of this call, and
+  /// a value read from the filter state is not valid after the module writes that key again.
   ///
   /// # Arguments
   /// * `envoy_cert_validator` - The Envoy cert validator handle for accessing filter state.
@@ -217,7 +247,7 @@ pub trait CertValidatorConfig: Send + Sync {
   /// * `is_server` - True if validating client certificates on the server side.
   fn do_verify_cert_chain(
     &self,
-    envoy_cert_validator: &EnvoyCertValidator,
+    envoy_cert_validator: &mut EnvoyCertValidator,
     certs: &[&[u8]],
     host_name: &str,
     is_server: bool,
@@ -228,6 +258,15 @@ pub trait CertValidatorConfig: Send + Sync {
   /// Called during SSL context initialization. The return value should be a combination of
   /// SSL_VERIFY_* flags. For example, `0x03` for `SSL_VERIFY_PEER |
   /// SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+  ///
+  /// On a downstream TLS context Envoy applies this mode, and the listener's
+  /// `require_client_certificate` setting can only add `SSL_VERIFY_PEER` and
+  /// `SSL_VERIFY_FAIL_IF_NO_PEER_CERT` to it, never remove a flag. A validator that returns `0x03`
+  /// rejects a client that sends no certificate whether or not `require_client_certificate` is set.
+  /// A validator that returns `0` gets no client certificate request, and with
+  /// `require_client_certificate` set Envoy requires a certificate but does not call
+  /// `do_verify_cert_chain`, so every client is rejected. A validator of client certificates must
+  /// therefore return at least `SSL_VERIFY_PEER`.
   fn get_ssl_verify_mode(&self, handshaker_provides_certificates: bool) -> i32;
 
   /// Get bytes to contribute to the session context hash.
@@ -242,19 +281,23 @@ pub trait CertValidatorConfig: Send + Sync {
 // FFI trampolines
 // =============================================================================
 
-use crate::{drop_wrapped_c_void_ptr, wrap_into_c_void_ptr, NEW_CERT_VALIDATOR_CONFIG_FUNCTION};
+use crate::{
+  drop_wrapped_c_void_ptr,
+  ffi_export,
+  wrap_into_c_void_ptr,
+  NEW_CERT_VALIDATOR_CONFIG_FUNCTION,
+};
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_config_new(
-  _config_envoy_ptr: abi::envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
-  name: abi::envoy_dynamic_module_type_envoy_buffer,
-  config: abi::envoy_dynamic_module_type_envoy_buffer,
-) -> abi::envoy_dynamic_module_type_cert_validator_config_module_ptr {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_cert_validator_config_new(
+    _config_envoy_ptr: abi::envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
+    name: abi::envoy_dynamic_module_type_envoy_buffer,
+    config: abi::envoy_dynamic_module_type_envoy_buffer,
+  ) -> abi::envoy_dynamic_module_type_cert_validator_config_module_ptr {
     let name_str =
       unsafe { crate::ffi_helpers::str_lossy_from_raw(name.ptr as *const u8, name.length) };
     let config_slice = unsafe {
@@ -267,11 +310,8 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_config_new(
         .get()
         .expect("NEW_CERT_VALIDATOR_CONFIG_FUNCTION must be set"),
     )
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_cert_validator_config_new", panic);
-    std::ptr::null()
-  })
+  }
+  on_panic = std::ptr::null()
 }
 
 pub(crate) fn init_cert_validator_config(
@@ -285,45 +325,37 @@ pub(crate) fn init_cert_validator_config(
   }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_config_destroy(
-  config_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_cert_validator_config_destroy(
+    config_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
+  ) {
     drop_wrapped_c_void_ptr!(config_ptr, CertValidatorConfig);
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_cert_validator_config_destroy",
-      panic,
-    );
-  });
+  }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_do_verify_cert_chain(
-  config_envoy_ptr: abi::envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
-  config_module_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
-  certs: *mut abi::envoy_dynamic_module_type_envoy_buffer,
-  certs_count: usize,
-  host_name: abi::envoy_dynamic_module_type_envoy_buffer,
-  is_server: bool,
-) -> abi::envoy_dynamic_module_type_cert_validator_validation_result {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_cert_validator_do_verify_cert_chain(
+    config_envoy_ptr: abi::envoy_dynamic_module_type_cert_validator_config_envoy_ptr,
+    config_module_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
+    certs: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+    certs_count: usize,
+    host_name: abi::envoy_dynamic_module_type_envoy_buffer,
+    is_server: bool,
+  ) -> abi::envoy_dynamic_module_type_cert_validator_validation_result {
     let config = {
       let raw = config_module_ptr as *const *const dyn CertValidatorConfig;
       &**raw
     };
 
-    let envoy_cert_validator = EnvoyCertValidator::new(config_envoy_ptr);
+    let mut envoy_cert_validator = EnvoyCertValidator::new(config_envoy_ptr);
 
     // `certs` may be null when `certs_count` is 0 (for example, a TLS handshake with no
     // client certificate). `slice_from_raw_or_empty` returns an empty slice for null without
@@ -339,7 +371,7 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_do_verify_cert_c
       crate::ffi_helpers::str_lossy_from_raw(host_name.ptr as *const u8, host_name.length);
 
     let result = config.do_verify_cert_chain(
-      &envoy_cert_validator,
+      &mut envoy_cert_validator,
       &cert_slices,
       host_name_str.as_ref(),
       is_server,
@@ -359,51 +391,38 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_do_verify_cert_c
     }
 
     abi::envoy_dynamic_module_type_cert_validator_validation_result::from(&result)
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_cert_validator_do_verify_cert_chain",
-      panic,
-    );
-    // Fail-closed: a panic during cert validation must not appear as success.
-    abi::envoy_dynamic_module_type_cert_validator_validation_result::from(
-      &ValidationResult::failed(ClientValidationStatus::Failed, None, None),
-    )
-  })
+  }
+  // Fail-closed: a panic during cert validation must not appear as success.
+  on_panic = abi::envoy_dynamic_module_type_cert_validator_validation_result::from(
+    &ValidationResult::failed(ClientValidationStatus::Failed, None, None),
+  )
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_get_ssl_verify_mode(
-  config_module_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
-  handshaker_provides_certificates: bool,
-) -> std::os::raw::c_int {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_cert_validator_get_ssl_verify_mode(
+    config_module_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
+    handshaker_provides_certificates: bool,
+  ) -> std::os::raw::c_int {
     let config = {
       let raw = config_module_ptr as *const *const dyn CertValidatorConfig;
       &**raw
     };
     config.get_ssl_verify_mode(handshaker_provides_certificates)
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_cert_validator_get_ssl_verify_mode",
-      panic,
-    );
-    // Fail-closed: SSL_VERIFY_PEER (0x01) | SSL_VERIFY_FAIL_IF_NO_PEER_CERT (0x02) = 0x03,
-    // the strictest mode. A panic must not silently degrade to SSL_VERIFY_NONE (0x00).
-    0x03
-  })
+  }
+  // Fail-closed: SSL_VERIFY_PEER (0x01) | SSL_VERIFY_FAIL_IF_NO_PEER_CERT (0x02) = 0x03,
+  // the strictest mode. A panic must not silently degrade to SSL_VERIFY_NONE (0x00).
+  on_panic = 0x03
 }
 
 /// # Safety
 ///
 /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
 /// by the Envoy dynamic module ABI.
-#[no_mangle]
+#[export_name = crate::__export_name!("envoy_dynamic_module_on_cert_validator_update_digest")]
 pub unsafe extern "C" fn envoy_dynamic_module_on_cert_validator_update_digest(
   config_module_ptr: abi::envoy_dynamic_module_type_cert_validator_config_module_ptr,
   out_data: *mut abi::envoy_dynamic_module_type_module_buffer,

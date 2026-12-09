@@ -11,6 +11,7 @@
 #include "source/common/protobuf/utility.h"
 
 #include "test/integration/utility.h"
+#include "test/integration/websocket_handshake_test_utility.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/test_runtime.h"
@@ -21,19 +22,9 @@
 
 using testing::Eq;
 using testing::Ge;
+using testing::HasSubstr;
 namespace Envoy {
 namespace {
-
-Http::TestRequestHeaderMapImpl upgradeRequestHeaders(const char* upgrade_type = "websocket",
-                                                     uint32_t content_length = 0) {
-  return Http::TestRequestHeaderMapImpl{{":authority", "sni.lyft.com"},
-                                        {"content-length", fmt::format("{}", content_length)},
-                                        {":path", "/websocket/test"},
-                                        {":method", "GET"},
-                                        {":scheme", "http"},
-                                        {"upgrade", upgrade_type},
-                                        {"connection", "keep-alive, upgrade"}};
-}
 
 Http::TestResponseHeaderMapImpl upgradeResponseHeaders(const char* upgrade_type = "websocket") {
   return Http::TestResponseHeaderMapImpl{
@@ -69,6 +60,20 @@ void commonValidate(ProxiedHeaders& proxied_headers, const OriginalHeaders& orig
 
 } // namespace
 
+Http::TestRequestHeaderMapImpl
+WebsocketIntegrationTest::upgradeRequestHeaders(const char* upgrade_type,
+                                                uint32_t content_length) const {
+  return withClientWebSocketKey(
+      downstreamProtocol(),
+      Http::TestRequestHeaderMapImpl{{":authority", "sni.lyft.com"},
+                                     {"content-length", fmt::format("{}", content_length)},
+                                     {":path", "/websocket/test"},
+                                     {":method", "GET"},
+                                     {":scheme", "http"},
+                                     {"upgrade", upgrade_type},
+                                     {"connection", "keep-alive, upgrade"}});
+}
+
 void WebsocketIntegrationTest::validateUpgradeRequestHeaders(
     const Http::RequestHeaderMap& original_proxied_request_headers,
     const Http::RequestHeaderMap& original_request_headers) {
@@ -97,6 +102,8 @@ void WebsocketIntegrationTest::validateUpgradeRequestHeaders(
     proxied_request_headers.setContentLength(size_t(0));
   }
 
+  removeGeneratedWebSocketKey(proxied_request_headers, original_request_headers,
+                              upstreamProtocol());
   commonValidate(proxied_request_headers, original_request_headers);
   proxied_request_headers.removeRequestId();
 
@@ -200,12 +207,19 @@ void WebsocketIntegrationTest::performUpgrade(
   validateUpgradeRequestHeaders(upstream_request_->headers(), upgrade_request_headers);
 
   // Send the upgrade response
-  upstream_request_->encodeHeaders(upgrade_response_headers, false);
+  const Http::TestResponseHeaderMapImpl upstream_response_headers = withWebSocketAccept(
+      upstreamProtocol(), upstream_request_->headers(), upgrade_response_headers);
+  upstream_request_->encodeHeaders(upstream_response_headers, false);
 
   // Verify the upgrade response was received downstream.
   response_->waitForHeaders();
   if (!upgrade_should_fail) {
-    validateUpgradeResponseHeaders(response_->headers(), upgrade_response_headers);
+    // Envoy strips the accept for a key it generated, but forwards the accept for a client's key.
+    validateUpgradeResponseHeaders(
+        response_->headers(),
+        upgrade_request_headers.get(Http::Headers::get().SecWebSocketKey).empty()
+            ? upgrade_response_headers
+            : upstream_response_headers);
   }
 }
 
@@ -238,6 +252,44 @@ TEST_P(WebsocketIntegrationTest, WebSocketConnectionDownstreamDisconnect) {
 
   ASSERT_TRUE(waitForUpstreamDisconnectOrReset());
   test_server_->waitForGauge("http.config_test.downstream_cx_upgrades_active", Eq(0));
+}
+
+TEST_P(WebsocketIntegrationTest, ExtendedConnectToHttp1RejectsUpstreamWithoutMatchingAccept) {
+  if (downstreamProtocol() == Http::CodecType::HTTP1 ||
+      upstreamProtocol() != Http::CodecType::HTTP1) {
+    return;
+  }
+  useAccessLog("%RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%");
+  config_helper_.addConfigModifier(setRouteUsingWebsocket());
+  config_helper_.addConfigModifier(setRouteRetryOn5xxPolicy());
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto encoder_decoder = codec_client_->startRequest(upgradeRequestHeaders());
+  request_encoder_ = &encoder_decoder.first;
+  response_ = std::move(encoder_decoder.second);
+
+  // Both the original attempt and the retry get a 101 without an accept for their key.
+  std::vector<std::string> keys;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+    const auto key = upstream_request_->headers().get(Http::Headers::get().SecWebSocketKey);
+    ASSERT_EQ(key.size(), 1);
+    keys.emplace_back(key[0]->value().getStringView());
+    upstream_request_->encodeHeaders(upgradeResponseHeaders(), false);
+    ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  }
+  EXPECT_NE(keys[0], keys[1]);
+
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_EQ("502", response_->headers().getStatusValue());
+  EXPECT_EQ(response_->headers().Upgrade(), nullptr);
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_retry", Eq(1));
+  EXPECT_THAT(waitForAccessLog(access_log_name_),
+              HasSubstr("UPE upstream_reset_before_response_started{protocol_error}"));
+  codec_client_->close();
 }
 
 TEST_P(WebsocketIntegrationTest, PortStrippingForHttp2) {
@@ -313,6 +365,154 @@ TEST_P(WebsocketIntegrationTest, NonWebsocketUpgrade) {
   auto upgrade_response_headers(upgradeResponseHeaders("foo"));
   validateUpgradeResponseHeaders(response_->headers(), upgrade_response_headers);
   codec_client_->close();
+}
+
+// Verify that extended CONNECT payload is not forwarded to an HTTP/1 upstream before the upstream
+// accepts a generic upgrade. On a rejected upgrade the upstream connection must not be reused.
+TEST_P(WebsocketIntegrationTest, NonWebsocketUpgradeWithPrePayloadDoesNotPoisonConnection) {
+  if (downstreamProtocol() != Http::CodecType::HTTP2 ||
+      upstreamProtocol() != Http::CodecType::HTTP1) {
+    return;
+  }
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http_pause_generic_upgrade_request_body", "true"}});
+
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void { hcm.add_upgrade_configs()->set_upgrade_type("foo"); });
+  initialize();
+
+  constexpr char smuggled_request[] = "GET /smuggled HTTP/1.1\r\nHost: sni.lyft.com\r\n\r\n";
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto request_headers = upgradeRequestHeaders("foo");
+  request_headers.removeContentLength();
+  auto encoder_decoder = codec_client_->startRequest(request_headers);
+  request_encoder_ = &encoder_decoder.first;
+  response_ = std::move(encoder_decoder.second);
+  codec_client_->sendData(*request_encoder_, smuggled_request, true);
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  ASSERT_NE(fake_upstream_connection, nullptr);
+  std::string upstream_data;
+  ASSERT_TRUE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("\r\n\r\n"), &upstream_data));
+
+  ASSERT_FALSE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch(smuggled_request), nullptr,
+      std::chrono::milliseconds(100)));
+
+  ASSERT_TRUE(
+      fake_upstream_connection->write("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nouter", false));
+  ASSERT_TRUE(response_->waitForEndStream());
+  // The downstream codec represents a successful extended CONNECT response as an H1 upgrade.
+  EXPECT_EQ("101", response_->headers().getStatusValue());
+  EXPECT_EQ("outer", response_->body());
+
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+
+  IntegrationCodecClientPtr victim_client = makeHttpConnection(lookupPort("http"));
+  auto victim_headers = default_request_headers_;
+  victim_headers.setPath("/victim");
+  IntegrationStreamDecoderPtr victim_response =
+      victim_client->makeHeaderOnlyRequest(victim_headers);
+
+  FakeRawConnectionPtr victim_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(victim_upstream_connection));
+  ASSERT_NE(victim_upstream_connection, nullptr);
+  ASSERT_TRUE(victim_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("GET /victim HTTP/1.1")));
+
+  ASSERT_TRUE(victim_upstream_connection->write(
+      "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nvictim", false));
+  ASSERT_TRUE(victim_response->waitForEndStream());
+  EXPECT_EQ("200", victim_response->headers().getStatusValue());
+  EXPECT_EQ("victim", victim_response->body());
+
+  victim_client->close();
+  codec_client_->close();
+  ASSERT_TRUE(victim_upstream_connection->close());
+  ASSERT_TRUE(victim_upstream_connection->waitForDisconnect());
+}
+
+TEST_P(WebsocketIntegrationTest, NonWebsocketUpgradeBuffersPrePayloadUntilAccepted) {
+  if (downstreamProtocol() != Http::CodecType::HTTP2 ||
+      upstreamProtocol() != Http::CodecType::HTTP1) {
+    return;
+  }
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http_pause_generic_upgrade_request_body", "true"}});
+
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void { hcm.add_upgrade_configs()->set_upgrade_type("foo"); });
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto request_headers = upgradeRequestHeaders("foo");
+  request_headers.removeContentLength();
+  auto encoder_decoder = codec_client_->startRequest(request_headers);
+  request_encoder_ = &encoder_decoder.first;
+  response_ = std::move(encoder_decoder.second);
+  codec_client_->sendData(*request_encoder_, "hello", false);
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  ASSERT_NE(fake_upstream_connection, nullptr);
+  ASSERT_TRUE(
+      fake_upstream_connection->waitForData(FakeRawConnection::waitForInexactMatch("\r\n\r\n")));
+  ASSERT_FALSE(fake_upstream_connection->waitForData(
+      FakeRawConnection::waitForInexactMatch("hello"), nullptr, std::chrono::milliseconds(100)));
+
+  ASSERT_TRUE(fake_upstream_connection->write(
+      "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: foo\r\n\r\n", false));
+  response_->waitForHeaders();
+  EXPECT_EQ("101", response_->headers().getStatusValue());
+  ASSERT_TRUE(
+      fake_upstream_connection->waitForData(FakeRawConnection::waitForInexactMatch("hello")));
+
+  codec_client_->close();
+  ASSERT_TRUE(fake_upstream_connection->close());
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+}
+
+TEST_P(WebsocketIntegrationTest, NonWebsocketUpgradePrePayloadRuntimeGuardDisabled) {
+  if (downstreamProtocol() != Http::CodecType::HTTP2 ||
+      upstreamProtocol() != Http::CodecType::HTTP1) {
+    return;
+  }
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http_pause_generic_upgrade_request_body", "false"}});
+
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void { hcm.add_upgrade_configs()->set_upgrade_type("foo"); });
+  initialize();
+
+  constexpr char payload[] = "GET /legacy HTTP/1.1\r\nHost: sni.lyft.com\r\n\r\n";
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto request_headers = upgradeRequestHeaders("foo");
+  request_headers.removeContentLength();
+  auto encoder_decoder = codec_client_->startRequest(request_headers);
+  request_encoder_ = &encoder_decoder.first;
+  response_ = std::move(encoder_decoder.second);
+  codec_client_->sendData(*request_encoder_, payload, true);
+
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  ASSERT_NE(fake_upstream_connection, nullptr);
+  ASSERT_TRUE(fake_upstream_connection->waitForData(FakeRawConnection::waitForInexactMatch(payload),
+                                                    nullptr, std::chrono::milliseconds(100)));
+
+  codec_client_->close();
+  ASSERT_TRUE(fake_upstream_connection->close());
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
 }
 
 TEST_P(WebsocketIntegrationTest, RouteSpecificUpgrade) {
@@ -432,8 +632,9 @@ TEST_P(WebsocketIntegrationTest, BidirectionalNoContentLengthNoTransferEncoding)
 
   // Send upgrade request without CL and TE headers
   ASSERT_TRUE(tcp_client->write(
-      "GET / HTTP/1.1\r\nHost: host\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n", false,
-      false));
+      "GET / HTTP/1.1\r\nHost: host\r\nconnection: upgrade\r\nupgrade: websocket\r\n"
+      "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+      false, false));
 
   FakeRawConnectionPtr fake_upstream_connection;
   ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
@@ -479,7 +680,8 @@ TEST_P(WebsocketIntegrationTest, BidirectionalUpgradeWithTransferEncoding) {
 
   // Send upgrade request with TE: chunked header
   ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\nconnection: upgrade\r\nupgrade: "
-                                "websocket\r\ntransfer-encoding: chunked\r\n\r\n",
+                                "websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                "transfer-encoding: chunked\r\n\r\n",
                                 false, false));
 
   FakeRawConnectionPtr fake_upstream_connection;
@@ -527,7 +729,8 @@ TEST_P(WebsocketIntegrationTest, BidirectionalUpgradeWithContentLength) {
 
   // Send upgrade request with TE: chunked header
   ASSERT_TRUE(tcp_client->write("GET / HTTP/1.1\r\nHost: host\r\nconnection: upgrade\r\nupgrade: "
-                                "websocket\r\ncontent-length: 7\r\n\r\n",
+                                "websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                "content-length: 7\r\n\r\n",
                                 false, false));
 
   FakeRawConnectionPtr fake_upstream_connection;
@@ -681,35 +884,6 @@ TEST_P(WebsocketIntegrationTest, NoHttp1UpstreamUpgradeStatus201) {
 
 // Test Websocket Upgrade in HTTP1 with 426 response code.
 // Upgrade is a HTTP1 header.
-TEST_P(WebsocketIntegrationTest, Http1UpgradeStatusCodeUpgradeRequired) {
-  if (downstreamProtocol() != Http::CodecType::HTTP1 ||
-      upstreamProtocol() != Http::CodecType::HTTP1) {
-    return;
-  }
-
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.websocket_allow_4xx_5xx_through_filter_chain", "false"}});
-
-  useAccessLog("%RESPONSE_CODE_DETAILS%");
-  config_helper_.addConfigModifier(setRouteUsingWebsocket());
-  initialize();
-
-  auto in_correct_status_response_headers = upgradeResponseHeaders();
-  in_correct_status_response_headers.setStatus(426);
-
-  // The upgrade should be paused, but the response header is proxied back to downstream.
-  performUpgrade(upgradeRequestHeaders(), in_correct_status_response_headers, true);
-  EXPECT_EQ("426", response_->headers().Status()->value().getStringView());
-  EXPECT_EQ("upgrade", response_->headers().Connection()->value().getStringView());
-  EXPECT_EQ("websocket", response_->headers().Upgrade()->value().getStringView());
-
-  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_destroy", Eq(1));
-  test_server_->waitForGauge("http.config_test.downstream_cx_upgrades_active", Eq(0));
-  ASSERT_TRUE(codec_client_->waitForDisconnect());
-  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
-}
-
 // Test Websocket Upgrade in HTTP1 with 500 response code.
 // Upgrade is a HTTP1 header.
 TEST_P(WebsocketIntegrationTest, Http1UpgradeStatus5OOWithFilterChain) {
@@ -719,10 +893,7 @@ TEST_P(WebsocketIntegrationTest, Http1UpgradeStatus5OOWithFilterChain) {
   }
 
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.websocket_allow_4xx_"
-                               "5xx_through_filter_chain",
-                               "true"},
-                              {"envoy.reloadable_features.strip_upgrade_header_"
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.strip_upgrade_header_"
                                "on_failed_websocket_upgrades",
                                "true"}});
 
@@ -776,10 +947,7 @@ TEST_P(WebsocketIntegrationTest, Http1UpgradeStatus5OOWithUpgradeHeadersWithFilt
   }
 
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.websocket_allow_4xx_"
-                               "5xx_through_filter_chain",
-                               "true"},
-                              {"envoy.reloadable_features.strip_upgrade_header_"
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.strip_upgrade_header_"
                                "on_failed_websocket_upgrades",
                                "true"}});
 
@@ -842,10 +1010,6 @@ TEST_P(WebsocketIntegrationTest, Http1UpgradeRetryWithFilterChain) {
     return;
   }
 
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.websocket_allow_4xx_5xx_through_filter_chain", "true"}});
-
   useAccessLog("%RESPONSE_CODE_DETAILS%");
   config_helper_.addConfigModifier(setRouteUsingWebsocket());
   config_helper_.addConfigModifier(setRouteRetryOn5xxPolicy());
@@ -883,7 +1047,8 @@ TEST_P(WebsocketIntegrationTest, Http1UpgradeRetryWithFilterChain) {
   test_server_->waitForCounter("cluster.cluster_0.upstream_rq_retry", Eq(1));
 
   // Send the successful 101 upgrade response on the second try
-  auto success_response_headers = upgradeResponseHeaders();
+  const auto success_response_headers = withWebSocketAccept(
+      upstreamProtocol(), upstream_request_->headers(), upgradeResponseHeaders());
   upstream_request_->encodeHeaders(success_response_headers, false);
 
   // Verify the successful upgrade response was received downstream.
@@ -910,10 +1075,6 @@ TEST_P(WebsocketIntegrationTest, BidirectionalUpgradeFailedWithPrePayload) {
       upstreamProtocol() != Http::CodecType::HTTP1) {
     return;
   }
-
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.websocket_allow_4xx_5xx_through_filter_chain", "true"}});
 
   config_helper_.addConfigModifier(setRouteUsingWebsocket());
   initialize();
@@ -950,10 +1111,6 @@ TEST_P(WebsocketIntegrationTest, BidirectionalUpgradeFailedWithPrePayload) {
 
 // Test websocket upgrade per-try timeout
 TEST_P(WebsocketIntegrationTest, WebSocketUpgradePerTryTimeout) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.websocket_enable_timeout_on_upgrade_response", "true"}});
-
   config_helper_.addConfigModifier(setRouteUsingWebsocket());
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -986,10 +1143,6 @@ TEST_P(WebsocketIntegrationTest, WebSocketUpgradePerTryTimeout) {
 
 // Test websocket upgrade route timeout
 TEST_P(WebsocketIntegrationTest, WebSocketUpgradeRouteTimeout) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.websocket_enable_timeout_on_upgrade_response", "true"}});
-
   config_helper_.addConfigModifier(setRouteUsingWebsocket());
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -1021,10 +1174,6 @@ TEST_P(WebsocketIntegrationTest, WebSocketUpgradeRouteTimeout) {
 
 // Test websocket upgrade route timeout is maintained with retries
 TEST_P(WebsocketIntegrationTest, WebSocketUpgradeRouteTimeoutWithRetries) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.websocket_enable_timeout_on_upgrade_response", "true"}});
-
   config_helper_.addConfigModifier(setRouteUsingWebsocket());
   config_helper_.addConfigModifier(setRouteRetryOn5xxPolicy());
   config_helper_.addConfigModifier(

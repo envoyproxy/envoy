@@ -4,6 +4,8 @@
 
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <string>
 
 #include "envoy/registry/registry.h"
 
@@ -14,7 +16,14 @@
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/router/string_accessor_impl.h"
 #include "source/extensions/clusters/dynamic_modules/cluster.h"
+#include "source/extensions/clusters/dynamic_modules/persistent_host_set.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/abi_context_accessors.h"
+
+using Envoy::Extensions::Clusters::DynamicModules::PersistentHostSet;
+using Envoy::Extensions::DynamicModules::ContextAccessor;
+using Envoy::Extensions::DynamicModules::isValidModuleBuffer;
+using Envoy::Extensions::DynamicModules::MetricRegistry;
 
 namespace {
 
@@ -97,8 +106,8 @@ getClusterHostMetadataValue(envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_en
   return &field_it->second;
 }
 
-// Builds the tag vector using a caller-owned stack-local pool so the shared `stat_name_pool_`
-// is not mutated from worker threads. Returned tags borrow storage from `dynamic_pool`.
+// Builds the tag vector using a caller-owned stack-local pool so the registry's shared stat name
+// pool is not mutated from worker threads. Returned tags borrow storage from `dynamic_pool`.
 Envoy::Stats::StatNameTagVector buildTagsForClusterMetric(
     Envoy::Stats::StatNameDynamicPool& dynamic_pool, const Envoy::Stats::StatNameVec& label_names,
     envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length) {
@@ -111,6 +120,30 @@ Envoy::Stats::StatNameTagVector buildTagsForClusterMetric(
     tags.push_back(Envoy::Stats::StatNameTag(label_names[i], label_value));
   }
   return tags;
+}
+
+// Shared preamble for the three resolve callbacks. Validates the id and the label count, then hands
+// the built tag vector to `resolver`. The dynamic pool is stack local, so it releases the
+// label-value storage on return, which is fine because `resolver` only needs it to look the child
+// metric up.
+template <typename VecHandleGetter, typename Resolver>
+envoy_dynamic_module_type_metrics_result
+resolveClusterMetric(envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr,
+                     size_t id, envoy_dynamic_module_type_module_buffer* label_values,
+                     size_t label_values_length, VecHandleGetter get_vec, Resolver resolver) {
+  auto* config = getConfig(cluster_config_envoy_ptr);
+  auto vec = get_vec(*config, id);
+  if (!vec.has_value()) {
+    return envoy_dynamic_module_type_metrics_result_MetricNotFound;
+  }
+  if (label_values_length != vec->labelNames().size()) {
+    return envoy_dynamic_module_type_metrics_result_InvalidLabels;
+  }
+  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->metrics().scope().symbolTable());
+  auto tags =
+      buildTagsForClusterMetric(dynamic_pool, vec->labelNames(), label_values, label_values_length);
+  resolver(*vec, config->metrics().scope(), tags);
+  return envoy_dynamic_module_type_metrics_result_Success;
 }
 
 bool addHosts(envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uint32_t priority,
@@ -176,7 +209,34 @@ bool addHosts(envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr, uin
   return true;
 }
 
+// Host selection runs serially per worker thread, so a thread local deque gives each serialized
+// filter state value a stable address for the duration of the host selection callback. A deque is
+// used because it never relocates existing elements. The depth counter clears the storage when the
+// outermost callback is entered and again when it returns.
+thread_local std::deque<std::string> cluster_lb_filter_state_scratch;
+thread_local uint32_t cluster_lb_hook_depth = 0;
+
 } // namespace
+
+namespace Envoy {
+namespace Extensions {
+namespace Clusters {
+namespace DynamicModules {
+ClusterLbFilterStateScratchGuard::ClusterLbFilterStateScratchGuard() {
+  if (++cluster_lb_hook_depth == 1) {
+    cluster_lb_filter_state_scratch.clear();
+  }
+}
+ClusterLbFilterStateScratchGuard::~ClusterLbFilterStateScratchGuard() {
+  if (--cluster_lb_hook_depth == 0) {
+    cluster_lb_filter_state_scratch.clear();
+  }
+}
+size_t clusterLbFilterStateScratchSizeForTest() { return cluster_lb_filter_state_scratch.size(); }
+} // namespace DynamicModules
+} // namespace Clusters
+} // namespace Extensions
+} // namespace Envoy
 
 extern "C" {
 
@@ -280,6 +340,40 @@ void envoy_dynamic_module_callback_cluster_pre_init_complete(
   getCluster(cluster_envoy_ptr)->preInitComplete();
 }
 
+void envoy_dynamic_module_callback_cluster_use_persistent_host_map(
+    envoy_dynamic_module_type_cluster_envoy_ptr cluster_envoy_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_cluster_use_persistent_host_map must be called on "
+                 "the main thread");
+    return;
+  }
+  getCluster(cluster_envoy_ptr)->usePersistentHostMap();
+}
+
+bool envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions(
+    envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr) {
+  if (cluster_config_envoy_ptr == nullptr) {
+    return false;
+  }
+  auto* config = getConfig(cluster_config_envoy_ptr);
+  // The cluster creates its host sets right after on_cluster_config_new returns, which is also when
+  // stat creation freezes.
+  if (config->stat_creation_frozen_) {
+    return false;
+  }
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_cluster_config_use_persistent_host_partitions must "
+                 "be called on the main thread");
+    return false;
+  }
+  if (!config->persistent_host_partitions_allowed_) {
+    config->persistent_host_partitions_refused_ = true;
+    return false;
+  }
+  config->use_persistent_host_partitions_ = true;
+  return true;
+}
+
 size_t envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(
     envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority) {
   if (lb_envoy_ptr == nullptr) {
@@ -289,7 +383,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_healthy_host_count(
   if (priority >= host_sets.size()) {
     return 0;
   }
-  return host_sets[priority]->healthyHosts().size();
+  return host_sets[priority]->hostCounts().healthy;
 }
 
 envoy_dynamic_module_type_cluster_host_envoy_ptr
@@ -307,6 +401,48 @@ envoy_dynamic_module_callback_cluster_lb_get_healthy_host(
     return nullptr;
   }
   return const_cast<Envoy::Upstream::Host*>(healthy_hosts[index].get());
+}
+
+bool envoy_dynamic_module_callback_cluster_lb_get_healthy_hosts(
+    envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, uint32_t priority,
+    envoy_dynamic_module_type_cluster_host_envoy_ptr* hosts_out, size_t hosts_capacity,
+    size_t* hosts_size_out) {
+  if (hosts_size_out == nullptr) {
+    return false;
+  }
+  *hosts_size_out = 0;
+  if (lb_envoy_ptr == nullptr) {
+    return false;
+  }
+  const auto& host_sets = getLb(lb_envoy_ptr)->prioritySet().hostSetsPerPriority();
+  if (priority >= host_sets.size()) {
+    return false;
+  }
+  const auto& host_set = *host_sets[priority];
+  const size_t healthy_count = host_set.hostCounts().healthy;
+  *hosts_size_out = healthy_count;
+  // Write nothing when the buffer is too small so a caller cannot act on a partial healthy set.
+  if (healthy_count > hosts_capacity) {
+    return false;
+  }
+  // The fill loop writes through hosts_out, so reject a null buffer that claims nonzero capacity.
+  if (hosts_out == nullptr && healthy_count != 0) {
+    return false;
+  }
+  // A persistent host set is walked directly, so this does not build its flat healthy view.
+  if (const auto* persistent = dynamic_cast<const PersistentHostSet*>(&host_set);
+      persistent != nullptr) {
+    size_t i = 0;
+    persistent->forEachHealthyHost([&](const Envoy::Upstream::HostSharedPtr& host) {
+      hosts_out[i++] = const_cast<Envoy::Upstream::Host*>(host.get());
+    });
+    return true;
+  }
+  const auto& healthy_hosts = host_set.healthyHosts();
+  for (size_t i = 0; i < healthy_hosts.size(); i++) {
+    hosts_out[i] = const_cast<Envoy::Upstream::Host*>(healthy_hosts[i].get());
+  }
+  return true;
 }
 
 // =============================================================================
@@ -337,7 +473,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_hosts_count(
   if (priority >= host_sets.size()) {
     return 0;
   }
-  return host_sets[priority]->hosts().size();
+  return host_sets[priority]->hostCounts().hosts;
 }
 
 size_t envoy_dynamic_module_callback_cluster_lb_get_degraded_hosts_count(
@@ -349,7 +485,7 @@ size_t envoy_dynamic_module_callback_cluster_lb_get_degraded_hosts_count(
   if (priority >= host_sets.size()) {
     return 0;
   }
-  return host_sets[priority]->degradedHosts().size();
+  return host_sets[priority]->hostCounts().degraded;
 }
 
 size_t envoy_dynamic_module_callback_cluster_lb_get_priority_set_size(
@@ -444,12 +580,11 @@ bool envoy_dynamic_module_callback_cluster_lb_get_host_health_by_address(
   if (host_map == nullptr) {
     return false;
   }
-  std::string address_str(address.ptr, address.length);
-  const auto it = host_map->find(address_str);
-  if (it == host_map->end()) {
+  const auto& host = host_map->findHost(absl::string_view(address.ptr, address.length));
+  if (host == nullptr) {
     return false;
   }
-  switch (it->second->coarseHealth()) {
+  switch (host->coarseHealth()) {
   case Envoy::Upstream::Host::Health::Unhealthy:
     *result = envoy_dynamic_module_type_host_health_Unhealthy;
     break;
@@ -474,12 +609,11 @@ envoy_dynamic_module_callback_cluster_lb_find_host_by_address(
   if (host_map == nullptr) {
     return nullptr;
   }
-  std::string address_str(address.ptr, address.length);
-  const auto it = host_map->find(address_str);
-  if (it == host_map->end()) {
+  const auto& host = host_map->findHost(absl::string_view(address.ptr, address.length));
+  if (host == nullptr) {
     return nullptr;
   }
-  return const_cast<Envoy::Upstream::Host*>(it->second.get());
+  return const_cast<Envoy::Upstream::Host*>(host.get());
 }
 
 envoy_dynamic_module_type_cluster_host_envoy_ptr envoy_dynamic_module_callback_cluster_lb_get_host(
@@ -946,13 +1080,12 @@ bool envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
     return false;
   }
 
-  // Cluster host selection runs on a worker thread serially per request. We stash the
-  // serialized buffer on a thread-local so its address survives until the next call to
-  // this function on the same thread (matching the documented lifetime in abi.h).
-  thread_local std::string last_serialized_filter_state;
-  last_serialized_filter_state = std::move(serialized.value());
-  result->ptr = const_cast<char*>(last_serialized_filter_state.data());
-  result->length = last_serialized_filter_state.size();
+  // Stash the serialized value so its address stays valid for the whole host selection callback.
+  // ClusterLbFilterStateScratchGuard clears the storage when the callback returns.
+  const std::string& stored =
+      cluster_lb_filter_state_scratch.emplace_back(std::move(serialized.value()));
+  result->ptr = const_cast<char*>(stored.data());
+  result->length = stored.size();
   return true;
 }
 
@@ -968,12 +1101,10 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_bytes(
                         "stream info is not available");
     return false;
   }
-  absl::string_view key_view(key.ptr, key.length);
-  absl::string_view value_view(value.ptr, value.length);
-  stream_info->filterState()->setData(
-      key_view, std::make_unique<Envoy::Router::StringAccessorImpl>(value_view),
+  return ContextAccessor::setFilterStateBytes(
+      *stream_info, absl::string_view(key.ptr, key.length),
+      absl::string_view(value.ptr, value.length),
       Envoy::StreamInfo::FilterState::LifeSpan::FilterChain);
-  return true;
 }
 
 bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
@@ -989,29 +1120,10 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_filter_state_typed(
     return false;
   }
 
-  absl::string_view key_view(key.ptr, key.length);
-  absl::string_view value_view(value.ptr, value.length);
-
-  auto* factory =
-      Envoy::Registry::FactoryRegistry<Envoy::StreamInfo::FilterState::ObjectFactory>::getFactory(
-          key_view);
-  if (factory == nullptr) {
-    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
-                        "no ObjectFactory registered for filter state key '{}'", key_view);
-    return false;
-  }
-
-  auto object = factory->createFromBytes(value_view);
-  if (object == nullptr) {
-    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
-                        "ObjectFactory failed to create object for filter state key '{}'",
-                        key_view);
-    return false;
-  }
-
-  stream_info->filterState()->setData(key_view, std::move(object),
-                                      Envoy::StreamInfo::FilterState::LifeSpan::FilterChain);
-  return true;
+  return ContextAccessor::setFilterStateTyped(
+      *stream_info, absl::string_view(key.ptr, key.length),
+      absl::string_view(value.ptr, value.length),
+      Envoy::StreamInfo::FilterState::LifeSpan::FilterChain);
 }
 
 uint64_t envoy_dynamic_module_callback_cluster_lb_context_get_host_stat(
@@ -1038,10 +1150,8 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_numbe
                         "stream info is not available");
     return false;
   }
-  absl::string_view key_view(key.ptr, key.length);
-  Envoy::Protobuf::Struct metadata_value;
-  (*metadata_value.mutable_fields())[key_view].set_number_value(value);
-  stream_info->setDynamicMetadata(std::string(ns.ptr, ns.length), metadata_value);
+  ContextAccessor::setDynamicMetadataNumber(*stream_info, absl::string_view(ns.ptr, ns.length),
+                                            absl::string_view(key.ptr, key.length), value);
   return true;
 }
 
@@ -1058,12 +1168,70 @@ bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_strin
                         "stream info is not available");
     return false;
   }
-  absl::string_view key_view(key.ptr, key.length);
-  absl::string_view value_view(value.ptr, value.length);
-  Envoy::Protobuf::Struct metadata_value;
-  (*metadata_value.mutable_fields())[key_view].set_string_value(value_view);
-  stream_info->setDynamicMetadata(std::string(ns.ptr, ns.length), metadata_value);
+  ContextAccessor::setDynamicMetadataString(*stream_info, absl::string_view(ns.ptr, ns.length),
+                                            absl::string_view(key.ptr, key.length),
+                                            absl::string_view(value.ptr, value.length));
   return true;
+}
+
+bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_string_batch(
+    envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer ns,
+    const envoy_dynamic_module_type_module_key_value_pair* entries, size_t entries_size) {
+  if (context_envoy_ptr == nullptr) {
+    return false;
+  }
+  auto* stream_info = getContext(context_envoy_ptr)->requestStreamInfo();
+  if (!stream_info) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "stream info is not available");
+    return false;
+  }
+  ContextAccessor::setDynamicMetadataStringBatch(*stream_info, absl::string_view(ns.ptr, ns.length),
+                                                 entries, entries_size);
+  return true;
+}
+
+bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_metadata_struct(
+    envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer ns,
+    envoy_dynamic_module_type_module_buffer serialized_struct) {
+  if (context_envoy_ptr == nullptr) {
+    return false;
+  }
+  auto* stream_info = getContext(context_envoy_ptr)->requestStreamInfo();
+  if (!stream_info) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "stream info is not available");
+    return false;
+  }
+  if (!isValidModuleBuffer(ns) || !isValidModuleBuffer(serialized_struct)) {
+    return false;
+  }
+  return ContextAccessor::setDynamicMetadataStruct(
+      *stream_info, absl::string_view(ns.ptr, ns.length),
+      absl::string_view(serialized_struct.ptr, serialized_struct.length));
+}
+
+bool envoy_dynamic_module_callback_cluster_lb_context_set_dynamic_typed_metadata(
+    envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer ns,
+    envoy_dynamic_module_type_module_buffer serialized_any) {
+  if (context_envoy_ptr == nullptr) {
+    return false;
+  }
+  auto* stream_info = getContext(context_envoy_ptr)->requestStreamInfo();
+  if (!stream_info) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "stream info is not available");
+    return false;
+  }
+  if (!isValidModuleBuffer(ns) || !isValidModuleBuffer(serialized_any)) {
+    return false;
+  }
+  return ContextAccessor::setDynamicTypedMetadata(
+      *stream_info, absl::string_view(ns.ptr, ns.length),
+      absl::string_view(serialized_any.ptr, serialized_any.length));
 }
 
 envoy_dynamic_module_type_cluster_scheduler_module_ptr
@@ -1218,22 +1386,23 @@ envoy_dynamic_module_callback_cluster_config_define_counter(
     return envoy_dynamic_module_type_metrics_result_Frozen;
   }
   absl::string_view name_view(name.ptr, name.length);
-  Envoy::Stats::StatName main_stat_name = config->stat_name_pool_.add(name_view);
+  Envoy::Stats::StatName main_stat_name = config->metrics().statNamePool().add(name_view);
 
   // Handle the special case where the labels size is zero.
   if (label_names_length == 0) {
     Envoy::Stats::Counter& c =
-        Envoy::Stats::Utility::counterFromStatNames(*config->stats_scope_, {main_stat_name});
-    *counter_id_ptr = config->addCounter({c});
+        Envoy::Stats::Utility::counterFromStatNames(config->metrics().scope(), {main_stat_name});
+    *counter_id_ptr = config->metrics().addCounter(MetricRegistry::CounterHandle(c));
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
   Envoy::Stats::StatNameVec label_names_vec;
   for (size_t i = 0; i < label_names_length; i++) {
     absl::string_view label_name_view(label_names[i].ptr, label_names[i].length);
-    label_names_vec.push_back(config->stat_name_pool_.add(label_name_view));
+    label_names_vec.push_back(config->metrics().statNamePool().add(label_name_view));
   }
-  *counter_id_ptr = config->addCounterVec({main_stat_name, label_names_vec});
+  *counter_id_ptr = config->metrics().addCounterVec(
+      MetricRegistry::CounterVecHandle(main_stat_name, std::move(label_names_vec)));
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1245,9 +1414,9 @@ envoy_dynamic_module_callback_cluster_config_increment_counter(
   auto* config = getConfig(cluster_config_envoy_ptr);
 
   if (label_values_length == 0) {
-    auto counter = config->getCounterById(id);
+    auto counter = config->metrics().getCounterById(id);
     if (!counter.has_value()) {
-      if (config->getCounterVecById(id).has_value()) {
+      if (config->metrics().getCounterVecById(id).has_value()) {
         return envoy_dynamic_module_type_metrics_result_InvalidLabels;
       }
       return envoy_dynamic_module_type_metrics_result_MetricNotFound;
@@ -1256,18 +1425,110 @@ envoy_dynamic_module_callback_cluster_config_increment_counter(
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
-  auto counter = config->getCounterVecById(id);
+  auto counter = config->metrics().getCounterVecById(id);
   if (!counter.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  if (label_values_length != counter->getLabelNames().size()) {
+  if (label_values_length != counter->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->stats_scope_->symbolTable());
-  auto tags = buildTagsForClusterMetric(dynamic_pool, counter->getLabelNames(), label_values,
+  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->metrics().scope().symbolTable());
+  auto tags = buildTagsForClusterMetric(dynamic_pool, counter->labelNames(), label_values,
                                         label_values_length);
-  counter->add(*config->stats_scope_, tags, value);
+  counter->add(config->metrics().scope(), tags, value);
   return envoy_dynamic_module_type_metrics_result_Success;
+}
+
+// -----------------------------------------------------------------------------
+// Resolved metric handles
+// -----------------------------------------------------------------------------
+// Resolve a label tuple once to a child metric reference, then record by handle with no per-call
+// allocation or name build. See abi.h for the lifetime contract.
+
+envoy_dynamic_module_type_metrics_result
+envoy_dynamic_module_callback_cluster_config_resolve_counter_vec(
+    envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
+    envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
+    envoy_dynamic_module_type_cluster_metric_counter_envoy_ptr* counter_ptr) {
+  return resolveClusterMetric(
+      cluster_config_envoy_ptr, id, label_values, label_values_length,
+      [](const auto& config, size_t metric_id) {
+        return config.metrics().getCounterVecById(metric_id);
+      },
+      [counter_ptr](const auto& vec, Envoy::Stats::Scope& scope, const auto& tags) {
+        *counter_ptr = &vec.resolve(scope, tags);
+      });
+}
+
+envoy_dynamic_module_type_metrics_result
+envoy_dynamic_module_callback_cluster_config_resolve_gauge_vec(
+    envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
+    envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
+    envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr* gauge_ptr) {
+  return resolveClusterMetric(
+      cluster_config_envoy_ptr, id, label_values, label_values_length,
+      [](const auto& config, size_t metric_id) {
+        return config.metrics().getGaugeVecById(metric_id);
+      },
+      [gauge_ptr](const auto& vec, Envoy::Stats::Scope& scope, const auto& tags) {
+        *gauge_ptr = &vec.resolve(scope, tags);
+      });
+}
+
+envoy_dynamic_module_type_metrics_result
+envoy_dynamic_module_callback_cluster_config_resolve_histogram_vec(
+    envoy_dynamic_module_type_cluster_config_envoy_ptr cluster_config_envoy_ptr, size_t id,
+    envoy_dynamic_module_type_module_buffer* label_values, size_t label_values_length,
+    envoy_dynamic_module_type_cluster_metric_histogram_envoy_ptr* histogram_ptr) {
+  return resolveClusterMetric(
+      cluster_config_envoy_ptr, id, label_values, label_values_length,
+      [](const auto& config, size_t metric_id) {
+        return config.metrics().getHistogramVecById(metric_id);
+      },
+      [histogram_ptr](const auto& vec, Envoy::Stats::Scope& scope, const auto& tags) {
+        *histogram_ptr = &vec.resolve(scope, tags);
+      });
+}
+
+void envoy_dynamic_module_callback_cluster_metric_counter_add(
+    envoy_dynamic_module_type_cluster_metric_counter_envoy_ptr counter_envoy_ptr, uint64_t value) {
+  if (counter_envoy_ptr == nullptr) {
+    return;
+  }
+  static_cast<Envoy::Stats::Counter*>(counter_envoy_ptr)->add(value);
+}
+
+void envoy_dynamic_module_callback_cluster_metric_gauge_set(
+    envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge_envoy_ptr, uint64_t value) {
+  if (gauge_envoy_ptr == nullptr) {
+    return;
+  }
+  static_cast<Envoy::Stats::Gauge*>(gauge_envoy_ptr)->set(value);
+}
+
+void envoy_dynamic_module_callback_cluster_metric_gauge_add(
+    envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge_envoy_ptr, uint64_t value) {
+  if (gauge_envoy_ptr == nullptr) {
+    return;
+  }
+  static_cast<Envoy::Stats::Gauge*>(gauge_envoy_ptr)->add(value);
+}
+
+void envoy_dynamic_module_callback_cluster_metric_gauge_sub(
+    envoy_dynamic_module_type_cluster_metric_gauge_envoy_ptr gauge_envoy_ptr, uint64_t value) {
+  if (gauge_envoy_ptr == nullptr) {
+    return;
+  }
+  static_cast<Envoy::Stats::Gauge*>(gauge_envoy_ptr)->sub(value);
+}
+
+void envoy_dynamic_module_callback_cluster_metric_histogram_record(
+    envoy_dynamic_module_type_cluster_metric_histogram_envoy_ptr histogram_envoy_ptr,
+    uint64_t value) {
+  if (histogram_envoy_ptr == nullptr) {
+    return;
+  }
+  static_cast<Envoy::Stats::Histogram*>(histogram_envoy_ptr)->recordValue(value);
 }
 
 envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_config_define_gauge(
@@ -1280,23 +1541,24 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_c
     return envoy_dynamic_module_type_metrics_result_Frozen;
   }
   absl::string_view name_view(name.ptr, name.length);
-  Envoy::Stats::StatName main_stat_name = config->stat_name_pool_.add(name_view);
+  Envoy::Stats::StatName main_stat_name = config->metrics().statNamePool().add(name_view);
   Envoy::Stats::Gauge::ImportMode import_mode = Envoy::Stats::Gauge::ImportMode::Accumulate;
 
   // Handle the special case where the labels size is zero.
   if (label_names_length == 0) {
     Envoy::Stats::Gauge& g = Envoy::Stats::Utility::gaugeFromStatNames(
-        *config->stats_scope_, {main_stat_name}, import_mode);
-    *gauge_id_ptr = config->addGauge({g});
+        config->metrics().scope(), {main_stat_name}, import_mode);
+    *gauge_id_ptr = config->metrics().addGauge(MetricRegistry::GaugeHandle(g));
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
   Envoy::Stats::StatNameVec label_names_vec;
   for (size_t i = 0; i < label_names_length; i++) {
     absl::string_view label_name_view(label_names[i].ptr, label_names[i].length);
-    label_names_vec.push_back(config->stat_name_pool_.add(label_name_view));
+    label_names_vec.push_back(config->metrics().statNamePool().add(label_name_view));
   }
-  *gauge_id_ptr = config->addGaugeVec({main_stat_name, label_names_vec, import_mode});
+  *gauge_id_ptr = config->metrics().addGaugeVec(
+      MetricRegistry::GaugeVecHandle(main_stat_name, std::move(label_names_vec), import_mode));
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1307,9 +1569,9 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_c
   auto* config = getConfig(cluster_config_envoy_ptr);
 
   if (label_values_length == 0) {
-    auto gauge = config->getGaugeById(id);
+    auto gauge = config->metrics().getGaugeById(id);
     if (!gauge.has_value()) {
-      if (config->getGaugeVecById(id).has_value()) {
+      if (config->metrics().getGaugeVecById(id).has_value()) {
         return envoy_dynamic_module_type_metrics_result_InvalidLabels;
       }
       return envoy_dynamic_module_type_metrics_result_MetricNotFound;
@@ -1318,17 +1580,17 @@ envoy_dynamic_module_type_metrics_result envoy_dynamic_module_callback_cluster_c
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
-  auto gauge = config->getGaugeVecById(id);
+  auto gauge = config->metrics().getGaugeVecById(id);
   if (!gauge.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  if (label_values_length != gauge->getLabelNames().size()) {
+  if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->stats_scope_->symbolTable());
-  auto tags = buildTagsForClusterMetric(dynamic_pool, gauge->getLabelNames(), label_values,
+  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->metrics().scope().symbolTable());
+  auto tags = buildTagsForClusterMetric(dynamic_pool, gauge->labelNames(), label_values,
                                         label_values_length);
-  gauge->set(*config->stats_scope_, tags, value);
+  gauge->set(config->metrics().scope(), tags, value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1340,28 +1602,28 @@ envoy_dynamic_module_callback_cluster_config_increment_gauge(
   auto* config = getConfig(cluster_config_envoy_ptr);
 
   if (label_values_length == 0) {
-    auto gauge = config->getGaugeById(id);
+    auto gauge = config->metrics().getGaugeById(id);
     if (!gauge.has_value()) {
-      if (config->getGaugeVecById(id).has_value()) {
+      if (config->metrics().getGaugeVecById(id).has_value()) {
         return envoy_dynamic_module_type_metrics_result_InvalidLabels;
       }
       return envoy_dynamic_module_type_metrics_result_MetricNotFound;
     }
-    gauge->add(value);
+    gauge->increase(value);
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
-  auto gauge = config->getGaugeVecById(id);
+  auto gauge = config->metrics().getGaugeVecById(id);
   if (!gauge.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  if (label_values_length != gauge->getLabelNames().size()) {
+  if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->stats_scope_->symbolTable());
-  auto tags = buildTagsForClusterMetric(dynamic_pool, gauge->getLabelNames(), label_values,
+  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->metrics().scope().symbolTable());
+  auto tags = buildTagsForClusterMetric(dynamic_pool, gauge->labelNames(), label_values,
                                         label_values_length);
-  gauge->add(*config->stats_scope_, tags, value);
+  gauge->increase(config->metrics().scope(), tags, value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1373,28 +1635,28 @@ envoy_dynamic_module_callback_cluster_config_decrement_gauge(
   auto* config = getConfig(cluster_config_envoy_ptr);
 
   if (label_values_length == 0) {
-    auto gauge = config->getGaugeById(id);
+    auto gauge = config->metrics().getGaugeById(id);
     if (!gauge.has_value()) {
-      if (config->getGaugeVecById(id).has_value()) {
+      if (config->metrics().getGaugeVecById(id).has_value()) {
         return envoy_dynamic_module_type_metrics_result_InvalidLabels;
       }
       return envoy_dynamic_module_type_metrics_result_MetricNotFound;
     }
-    gauge->sub(value);
+    gauge->decrease(value);
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
-  auto gauge = config->getGaugeVecById(id);
+  auto gauge = config->metrics().getGaugeVecById(id);
   if (!gauge.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  if (label_values_length != gauge->getLabelNames().size()) {
+  if (label_values_length != gauge->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->stats_scope_->symbolTable());
-  auto tags = buildTagsForClusterMetric(dynamic_pool, gauge->getLabelNames(), label_values,
+  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->metrics().scope().symbolTable());
+  auto tags = buildTagsForClusterMetric(dynamic_pool, gauge->labelNames(), label_values,
                                         label_values_length);
-  gauge->sub(*config->stats_scope_, tags, value);
+  gauge->decrease(config->metrics().scope(), tags, value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1409,23 +1671,24 @@ envoy_dynamic_module_callback_cluster_config_define_histogram(
     return envoy_dynamic_module_type_metrics_result_Frozen;
   }
   absl::string_view name_view(name.ptr, name.length);
-  Envoy::Stats::StatName main_stat_name = config->stat_name_pool_.add(name_view);
+  Envoy::Stats::StatName main_stat_name = config->metrics().statNamePool().add(name_view);
   Envoy::Stats::Histogram::Unit unit = Envoy::Stats::Histogram::Unit::Unspecified;
 
   // Handle the special case where the labels size is zero.
   if (label_names_length == 0) {
     Envoy::Stats::Histogram& h = Envoy::Stats::Utility::histogramFromStatNames(
-        *config->stats_scope_, {main_stat_name}, unit);
-    *histogram_id_ptr = config->addHistogram({h});
+        config->metrics().scope(), {main_stat_name}, unit);
+    *histogram_id_ptr = config->metrics().addHistogram(MetricRegistry::HistogramHandle(h));
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
   Envoy::Stats::StatNameVec label_names_vec;
   for (size_t i = 0; i < label_names_length; i++) {
     absl::string_view label_name_view(label_names[i].ptr, label_names[i].length);
-    label_names_vec.push_back(config->stat_name_pool_.add(label_name_view));
+    label_names_vec.push_back(config->metrics().statNamePool().add(label_name_view));
   }
-  *histogram_id_ptr = config->addHistogramVec({main_stat_name, label_names_vec, unit});
+  *histogram_id_ptr = config->metrics().addHistogramVec(
+      MetricRegistry::HistogramVecHandle(main_stat_name, std::move(label_names_vec), unit));
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1437,9 +1700,9 @@ envoy_dynamic_module_callback_cluster_config_record_histogram_value(
   auto* config = getConfig(cluster_config_envoy_ptr);
 
   if (label_values_length == 0) {
-    auto histogram = config->getHistogramById(id);
+    auto histogram = config->metrics().getHistogramById(id);
     if (!histogram.has_value()) {
-      if (config->getHistogramVecById(id).has_value()) {
+      if (config->metrics().getHistogramVecById(id).has_value()) {
         return envoy_dynamic_module_type_metrics_result_InvalidLabels;
       }
       return envoy_dynamic_module_type_metrics_result_MetricNotFound;
@@ -1448,17 +1711,17 @@ envoy_dynamic_module_callback_cluster_config_record_histogram_value(
     return envoy_dynamic_module_type_metrics_result_Success;
   }
 
-  auto histogram = config->getHistogramVecById(id);
+  auto histogram = config->metrics().getHistogramVecById(id);
   if (!histogram.has_value()) {
     return envoy_dynamic_module_type_metrics_result_MetricNotFound;
   }
-  if (label_values_length != histogram->getLabelNames().size()) {
+  if (label_values_length != histogram->labelNames().size()) {
     return envoy_dynamic_module_type_metrics_result_InvalidLabels;
   }
-  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->stats_scope_->symbolTable());
-  auto tags = buildTagsForClusterMetric(dynamic_pool, histogram->getLabelNames(), label_values,
+  Envoy::Stats::StatNameDynamicPool dynamic_pool(config->metrics().scope().symbolTable());
+  auto tags = buildTagsForClusterMetric(dynamic_pool, histogram->labelNames(), label_values,
                                         label_values_length);
-  histogram->recordValue(*config->stats_scope_, tags, value);
+  histogram->recordValue(config->metrics().scope(), tags, value);
   return envoy_dynamic_module_type_metrics_result_Success;
 }
 
@@ -1467,7 +1730,7 @@ void envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
     envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_cluster_host_envoy_ptr host,
     envoy_dynamic_module_type_module_buffer details) {
-  using Envoy::Extensions::Clusters::DynamicModules::DynamicModuleClusterHandleSharedPtr;
+  using Envoy::Extensions::Clusters::DynamicModules::DynamicModuleCluster;
   using Envoy::Extensions::Clusters::DynamicModules::DynamicModuleLoadBalancer;
   auto* lb_raw = static_cast<DynamicModuleLoadBalancer*>(lb_envoy_ptr);
 
@@ -1477,45 +1740,63 @@ void envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
     details_str.assign(details.ptr, details.length);
   }
 
-  // The module may invoke this callback on any thread and race the load balancer destructor.
-  // Validate the raw pointer against the live registry and snapshot the state we need under the
-  // registry lock.
-  std::shared_ptr<std::atomic<bool>> cancelled;
-  Envoy::Event::Dispatcher* dispatcher = nullptr;
-  DynamicModuleClusterHandleSharedPtr handle;
+  // The module may invoke this callback on any thread and race the load balancer destructor, so
+  // the raw pointer is validated against the live registry before anything is read through it.
+  Envoy::Extensions::Clusters::DynamicModules::DynamicModuleAsyncHostSelectionRegistrySharedPtr
+      selections;
+  std::weak_ptr<DynamicModuleCluster> cluster;
   const bool found = DynamicModuleLoadBalancer::withActiveInstance(
       lb_raw, [&](const DynamicModuleLoadBalancer& lb) {
-        cancelled = lb.activeAsyncCancelled();
-        dispatcher = lb.activeAsyncDispatcher();
-        handle = lb.handle();
+        selections = lb.asyncSelections();
+        cluster = lb.handle()->cluster()->weak_from_this();
       });
   if (!found) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "async host selection for context {} completed after its load balancer "
+                        "was destroyed, dropped",
+                        context_envoy_ptr);
     return;
   }
 
-  if (dispatcher != nullptr) {
-    // Post to the worker thread. The handle keeps the cluster alive until the callback runs.
-    dispatcher->post([context_envoy_ptr, host, details_str = std::move(details_str),
-                      cancelled = std::move(cancelled), handle = std::move(handle)]() {
-      if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) {
-        return;
-      }
-      auto* context = getContext(context_envoy_ptr);
-      Envoy::Upstream::HostConstSharedPtr host_shared;
-      if (host != nullptr) {
-        host_shared = handle->cluster()->findHost(host);
-      }
-      context->onAsyncHostSelection(std::move(host_shared), std::string(details_str));
-    });
-  } else {
-    // No worker dispatcher. Complete inline on the calling thread.
-    auto* context = getContext(context_envoy_ptr);
-    Envoy::Upstream::HostConstSharedPtr host_shared;
-    if (host != nullptr) {
-      host_shared = handle->cluster()->findHost(host);
-    }
-    context->onAsyncHostSelection(std::move(host_shared), std::move(details_str));
+  // Look the completing selection up by its own context. A load balancer serves many concurrent
+  // selections, so reading a single shared flag here would let a cancellation on one selection
+  // drop the completion of another. An absent entry means this selection was already completed or
+  // cancelled and its `cancelable` destroyed, so the context must not be touched.
+  std::shared_ptr<std::atomic<bool>> cancelled = selections->find(context_envoy_ptr);
+  if (cancelled == nullptr) {
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "async host selection for context {} completed with no selection in "
+                        "flight, dropped",
+                        context_envoy_ptr);
+    return;
   }
+
+  // Post even when the module completes on the load balancer's thread, so the router never runs on
+  // a module thread or inside choose_host. The post claims the selection when it runs, since the
+  // router may cancel first and the module may complete twice, and the cluster is held weakly, so a
+  // post destroyed unrun at server teardown cannot tear it down.
+  selections->postToLoadBalancerThread(
+      [context_envoy_ptr, host, details_str = std::move(details_str),
+       cancelled = std::move(cancelled), cluster = std::move(cluster)]() mutable {
+        if (cancelled->exchange(true, std::memory_order_acq_rel)) {
+          ENVOY_LOG_TO_LOGGER(
+              Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+              "async host selection for context {} ended before its result ran, dropped",
+              context_envoy_ptr);
+          return;
+        }
+        // A cluster destroyed before the post ran resolves no host, and the router fails the
+        // request.
+        Envoy::Upstream::HostConstSharedPtr host_shared;
+        if (host != nullptr) {
+          if (const std::shared_ptr<DynamicModuleCluster> cluster_shared = cluster.lock();
+              cluster_shared != nullptr) {
+            host_shared = cluster_shared->findHost(host);
+          }
+        }
+        getContext(context_envoy_ptr)
+            ->onAsyncHostSelection(std::move(host_shared), std::move(details_str));
+      });
 }
 
 // =============================================================================
@@ -1528,6 +1809,11 @@ envoy_dynamic_module_callback_cluster_http_callout(
     envoy_dynamic_module_type_module_buffer cluster_name,
     envoy_dynamic_module_type_module_http_header* headers, size_t headers_size,
     envoy_dynamic_module_type_module_buffer body, uint64_t timeout_milliseconds) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_cluster_http_callout must be called on the main "
+                 "thread");
+    return envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest;
+  }
   auto* cluster = getCluster(cluster_envoy_ptr);
 
   Envoy::Http::RequestHeaderMapPtr header_map = Envoy::Http::RequestHeaderMapImpl::create();
@@ -1629,6 +1915,46 @@ bool envoy_dynamic_module_callback_cluster_lb_get_member_update_host_packed_addr
   }
   result->port = static_cast<uint16_t>(ip->port());
   return true;
+}
+
+bool envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host_count(
+    envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t* result) {
+  if (lb_envoy_ptr == nullptr || result == nullptr) {
+    return false;
+  }
+  const auto* hosts = getLb(lb_envoy_ptr)->healthChangedHosts();
+  if (hosts == nullptr) {
+    return false;
+  }
+  *result = hosts->size();
+  return true;
+}
+
+envoy_dynamic_module_type_cluster_host_envoy_ptr
+envoy_dynamic_module_callback_cluster_lb_get_member_update_health_changed_host(
+    envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr, size_t index, uint32_t* priority,
+    envoy_dynamic_module_type_host_health* health) {
+  if (lb_envoy_ptr == nullptr || priority == nullptr || health == nullptr) {
+    return nullptr;
+  }
+  const auto* hosts = getLb(lb_envoy_ptr)->healthChangedHosts();
+  if (hosts == nullptr || index >= hosts->size()) {
+    return nullptr;
+  }
+  const auto& host = (*hosts)[index];
+  *priority = host->priority();
+  switch (host->coarseHealth()) {
+  case Envoy::Upstream::Host::Health::Unhealthy:
+    *health = envoy_dynamic_module_type_host_health_Unhealthy;
+    break;
+  case Envoy::Upstream::Host::Health::Degraded:
+    *health = envoy_dynamic_module_type_host_health_Degraded;
+    break;
+  case Envoy::Upstream::Host::Health::Healthy:
+    *health = envoy_dynamic_module_type_host_health_Healthy;
+    break;
+  }
+  return const_cast<Envoy::Upstream::Host*>(host.get());
 }
 
 } // extern "C"

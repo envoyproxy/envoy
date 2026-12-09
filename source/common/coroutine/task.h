@@ -10,6 +10,7 @@
 #include "source/common/coroutine/context.h"
 #include "source/common/coroutine/status_macros.h"
 
+#include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 
@@ -34,6 +35,57 @@ namespace Coroutine {
  * only live until C++26 is widely adopted, which provides STL support of
  * coroutine in `std::execution`. It is intentionally kept small and lean so
  * that it is easier to maintain and migrate off eventually.
+ *
+ * ===========================================================================
+ * Core Architectural & Lifecycle Design Invariants:
+ * ===========================================================================
+ * Coroutines in Envoy are NEVER destroyed while suspended.
+ *
+ * External handles (such as `DetachedHandle`) never invoke `destroy()` on suspended
+ * frames. Instead, cancellation in Envoy coroutines operates strictly via
+ * cooperative cancellation with structured synchronous stack unwinding:
+ *
+ * 1. Cooperative Cancellation:
+ *    When cancellation is requested (e.g. via `DetachedHandle::cancel()` or
+ *    `CancellationState::cancel()`), cancellation invokes the pending leaf awaitable's
+ *    `onCancel()` hook to cancel/disarm the underlying asynchronous operation (e.g.
+ *    disarming a timer), completes the awaitable with an aborted status
+ *    (`absl::CancelledError`), and resumes the coroutine synchronously via
+ *    `continuation_.resume()`.
+ *
+ * 2. Structured Synchronous Stack Unwinding:
+ *    Upon resumption, the coroutine receives the aborted status and unwinds through
+ *    standard structured C++ control flow (such as `CO_RETURN_IF_ERROR` or
+ *    `ASSIGN_OR_CO_RETURN`). As the call stack unwinds, all local variables and
+ *    RAII objects (including awaitables, cleanup guards, and locks) have
+ *    their destructors executed deterministically in reverse order of declaration,
+ *    propagating up to `co_return` and reaching `final_suspend()`.
+ *
+ * 3. Awaitable Lifecycle Implications:
+ *    - Awaitable destructors NEVER run mid-suspension: Because coroutine frames are
+ *      never destroyed while suspended, an awaitable object's destructor only runs
+ *      after the coroutine has resumed (either via normal event completion or via
+ *      cancellation resumption) and control flow leaves its lexical scope.
+ *    - Soundness of Defaulted Destructors: Because awaitables never destruct while
+ *      suspended waiting for an event, defaulted virtual destructors on awaitables
+ *      (`virtual ~LeafAwaitable() = default;`) are sound. Derived awaitables do not
+ *      need complex destructor logic to unhook themselves from event sources or
+ *      cancel in-flight operations during destruction; all cancellation and resource
+ *      disarming are handled cleanly through `onCancel()`.
+ *
+ * 4. Handle Ownership & Frame Management:
+ *    - DetachedHandle: `DetachedHandle` (returned by `launch()`) does not own the
+ *      coroutine frame; it only holds a shared reference to the `CancellationState`.
+ *      Dropping a `DetachedHandle` at any time is completely safe: it does not cancel
+ *      the coroutine nor destroy the suspended frame. The coroutine continues
+ *      executing to completion.
+ *    - RootTask: The root coroutine frame is self-owning and destroys itself only
+ *      when it completes at `final_suspend` (via `std::suspend_never` in
+ *      `RootTask::promise_type`), ensuring `on_done` always runs with the final status.
+ *    - Task<T>: For `Task<T>`, the only times `handle_.destroy()` is invoked are when
+ *      an unstarted `Task` is discarded before launch/await (at `initial_suspend()`),
+ *      or when an awaiting caller destroys a completed frame that has already reached
+ *      `final_suspend()`.
  */
 
 // ---------------------------------------------------------------------------
@@ -100,6 +152,30 @@ concept CoroAwaitable = TaskAwaitable<A> || LeafAwaitable_<A>;
 // fallback overload is actually selected.
 template <class> inline constexpr bool dependent_false = false;
 
+struct PromiseBase;
+// Backtracing support: pointer to the active coroutine running on the current thread.
+// nullptr if no coroutines are running.
+constinit inline thread_local std::atomic<PromiseBase*> current_coroutine = nullptr;
+
+inline void on_coroutine_suspend(PromiseBase& promise) {
+  ASSERT(current_coroutine.load(std::memory_order_relaxed) == &promise);
+  current_coroutine.store(nullptr, std::memory_order_relaxed);
+}
+
+inline void on_coroutine_resume(PromiseBase& promise) {
+  ASSERT(current_coroutine.load(std::memory_order_relaxed) == nullptr);
+  current_coroutine.store(&promise, std::memory_order_relaxed);
+}
+
+// Temporarily clear current coroutine handle, resume another coroutine and then restore the handle.
+// Use when coroutine is/could be resumed from another coroutine via the handle, without co_await
+// to preserve backtrace stack. It is safe to call from both sync and async functions.
+inline void resume_handle(std::coroutine_handle<> handle) {
+  PromiseBase* promise_ = current_coroutine.exchange(nullptr, std::memory_order_relaxed);
+  handle.resume();
+  current_coroutine.store(promise_, std::memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // Promise machinery shared by every coroutine type (Task<T> and the detached
 // RootTask). Holds the two things propagated down the chain -- the context and
@@ -110,7 +186,19 @@ template <class> inline constexpr bool dependent_false = false;
 struct PromiseBase {
   // Always lazy start: the frame suspends at creation so its context can be set
   // before it runs (a child inherits it at `co_await`; a root gets it from launch()).
-  std::suspend_always initial_suspend() noexcept { return {}; }
+  // Do not inline this method to allow getting correct caller address.
+  ABSL_ATTRIBUTE_NOINLINE auto initial_suspend() noexcept {
+    struct InitialAwaiter : public std::suspend_always {
+      PromiseBase& promise;
+
+      InitialAwaiter(PromiseBase& promise) : promise(promise) {}
+      void await_resume() { on_coroutine_resume(promise); }
+    };
+
+    caller_ = __builtin_return_address(0);
+
+    return InitialAwaiter(*this);
+  }
 
   // No exceptions on the data plane: errors travel as absl::Status values. A
   // coroutine that throws terminates the process.
@@ -140,6 +228,8 @@ struct PromiseBase {
   // Where to resume to once the current coroutine `co_return`s. Generally pointing to a caller
   // that called `co_await` on the current coroutine (null for a root coroutine).
   std::coroutine_handle<> continuation_{};
+  // Caller address for stack backtracing.
+  void* caller_ = nullptr;
 };
 
 // Recover the shared `PromiseBase` from a type-erased coroutine handle. Valid
@@ -162,6 +252,7 @@ struct FinalAwaiter {
   // resume the awaiting caller coroutine if it exists, or suspend.
   template <typename P>
   std::coroutine_handle<> await_suspend(std::coroutine_handle<P> me) noexcept {
+    on_coroutine_suspend(me.promise());
     std::coroutine_handle<> cont = me.promise().continuation_;
     return cont ? cont : std::noop_coroutine();
   }
@@ -190,13 +281,17 @@ template <TaskReturnType T> struct TaskAwaiter {
     // Context was already injected into the child by the parent promise's
     // await_transform (the single propagation choke point). Here we only record
     // where the child returns to and hand it control.
+    on_coroutine_suspend(parent.promise());
     child_.promise().continuation_ = parent;
     return child_;
   }
 
   // [[nodiscard]]: the result carries success/failure/cancellation, so a
   // `co_await task;` that drops it is almost always a bug.
-  [[nodiscard]] T await_resume() { return std::move(*child_.promise().result_); }
+  [[nodiscard]] T await_resume() {
+    on_coroutine_resume(promiseBase(child_.promise().continuation_));
+    return std::move(*child_.promise().result_);
+  }
 };
 
 /**

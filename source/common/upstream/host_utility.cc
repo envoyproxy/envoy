@@ -138,7 +138,7 @@ HostUtility::HostStatusSet HostUtility::createOverrideHostStatus(
 }
 
 HostUtility::OverrideHostSelectionResult
-HostUtility::selectOverrideHost(const HostMap* host_map, HostStatusSet status,
+HostUtility::selectOverrideHost(const HostLookupMap* host_map, HostStatusSet status,
                                 LoadBalancerContext* context) {
   if (context == nullptr) {
     return {};
@@ -156,15 +156,12 @@ HostUtility::selectOverrideHost(const HostMap* host_map, HostStatusSet status,
     return {nullptr, strict_mode, OverrideHostSelectionStatus::NotFound};
   }
 
-  auto host_iter = host_map->find(override_host->host);
+  HostConstSharedPtr host = host_map->findHost(override_host->host);
 
   // The override host cannot be found in the host map.
-  if (host_iter == host_map->end()) {
+  if (host == nullptr) {
     return {nullptr, strict_mode, OverrideHostSelectionStatus::NotFound};
   }
-
-  HostConstSharedPtr host = host_iter->second;
-  ASSERT(host != nullptr);
 
   if (status[static_cast<uint32_t>(host->healthStatus())]) {
     return {host, strict_mode, OverrideHostSelectionStatus::Success};
@@ -182,8 +179,6 @@ void HostUtility::forEachHostMetric(
       const std::string cluster_name =
           Stats::Utility::sanitizeStatsName(cluster_info->observabilityName());
 
-      const Stats::TagVector& fixed_tags = cluster_info->statsScope().store().fixedTags();
-
       for (auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
         for (auto& host : host_set->hosts()) {
           absl::string_view endpoint_observability_name = host->observabilityName();
@@ -195,8 +190,7 @@ void HostUtility::forEachHostMetric(
           }
 
           Stats::TagVector tags;
-          tags.reserve(fixed_tags.size() + 3);
-          tags.insert(tags.end(), fixed_tags.begin(), fixed_tags.end());
+          tags.reserve(3);
           tags.emplace_back(Stats::Tag{Envoy::Config::TagNames::get().CLUSTER_NAME, cluster_name});
           tags.emplace_back(
               Stats::Tag{"envoy.endpoint_address", std::string(endpoint_observability_name)});

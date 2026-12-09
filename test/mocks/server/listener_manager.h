@@ -26,6 +26,8 @@ public:
   MOCK_METHOD(void, stopListeners,
               (StopListenersType listeners_type,
                const Network::ExtraShutdownListenerOptions& options));
+  MOCK_METHOD(void, onServerDrainStart,
+              (Network::DrainDirection direction, Network::ConnectionDrainEvent drain_event));
   MOCK_METHOD(void, stopWorkers, ());
   MOCK_METHOD(void, beginListenerUpdate, ());
   MOCK_METHOD(void, endListenerUpdate, (ListenerManager::FailureStates&&));
@@ -39,6 +41,9 @@ public:
   }
   MOCK_METHOD(ListenerUpdateCallbacksHandle*, addListenerUpdateCallbacks_,
               (ListenerUpdateCallbacks & callbacks));
+  MOCK_METHOD(absl::StatusOr<bool>, addOrUpdateFilterChain,
+              (const envoy::config::listener::v3::FilterChain& filter_chain));
+  MOCK_METHOD(bool, removeFilterChain, (absl::string_view name));
 };
 } // namespace Server
 } // namespace Envoy

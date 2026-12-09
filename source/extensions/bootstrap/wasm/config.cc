@@ -17,11 +17,10 @@ void WasmServiceExtension::onServerInitialized(Server::Instance&) { createWasm(c
 
 void WasmServiceExtension::createWasm(Server::Configuration::ServerFactoryContext& context) {
   plugin_config_ = std::make_unique<Common::Wasm::PluginConfig>(
-      config_.config(), context, context.scope(), context.initManager(),
-      envoy::config::core::v3::TrafficDirection::UNSPECIFIED, config_.singleton());
+      config_.config(), context, context.scope(), context.initManager(), config_.singleton());
 }
 
-Server::BootstrapExtensionPtr
+Server::BootstrapExtensionCreationResult
 WasmFactory::createBootstrapExtension(const Protobuf::Message& config,
                                       Server::Configuration::ServerFactoryContext& context) {
   const auto& typed_config =

@@ -2,81 +2,28 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 #include "envoy/buffer/buffer.h"
-#include "envoy/common/pure.h"
-#include "envoy/event/dispatcher.h"
 #include "envoy/event/schedulable_cb.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
+#include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 
 #include "absl/functional/any_invocable.h"
+#include "absl/status/status.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace AiProtocolManager {
 
-// Invoked once a replay() range has been fully injected into the filter chain. The
+// Invoked once a replay() range has been fully injected into the filter chain (or on error). The
 // caller can start to stream further sub-ranges or to terminate the stream.
-using ReplayDoneCallback = absl::AnyInvocable<void()>;
-
-// Replay-side flow-control sink. The BufferManager implements this so a
-// FilterChainBridge can forward the path-specific Envoy watermark callback
-// (UpstreamWatermarkCallbacks on the decode path, DownstreamWatermarkCallbacks
-// on the encode path) into the manager without the manager having to inherit
-// either of those identically-named-but-distinct interfaces.
-class ReplayWatermarkHandler {
-public:
-  virtual ~ReplayWatermarkHandler() = default;
-
-  // The chain we replay into is backed up; pause issuing reads/injects.
-  virtual void onReplayAboveHighWatermark() PURE;
-
-  // The chain has drained; replay may resume.
-  virtual void onReplayBelowLowWatermark() PURE;
-};
-
-// Path-agnostic view of the Envoy filter chain. The BufferManager talks only to
-// this interface, so the same offload/replay logic serves both the decode and
-// encode paths; each path supplies a concrete adapter (see filter_chain_bridge.h)
-// that maps these methods onto the corresponding decoder/encoder callbacks.
-//
-// A bridge is owned by the BufferManager it serves, so it always outlives the
-// manager's async callbacks.
-class FilterChainBridge {
-public:
-  virtual ~FilterChainBridge() = default;
-
-  // Dispatcher the external buffer should use for completion/watermark callbacks.
-  virtual Event::Dispatcher& dispatcher() PURE;
-
-  // High watermark for in-flight ingest data (the configured decoder/encoder
-  // buffer limit).
-  virtual uint32_t bufferLimit() PURE;
-
-  // Re-injects a replayed data frame into the filter chain. Always a non-terminal
-  // frame: end-of-stream is the caller's concern (see ReplayDoneCallback).
-  virtual void injectData(Buffer::Instance& data) PURE;
-
-  // Pushes ingest back-pressure toward the data source (the filter's own
-  // write-buffer high/low watermark on this path).
-  virtual void pauseSource() PURE;
-
-  virtual void resumeSource() PURE;
-
-  // Subscribes/unsubscribes `handler` to the path's replay back-pressure
-  // (upstream watermarks on decode, downstream watermarks on encode).
-  virtual void registerReplayWatermarks(ReplayWatermarkHandler& handler) PURE;
-
-  virtual void unregisterReplayWatermarks() PURE;
-
-  // Fails the stream after an unrecoverable external-buffer error.
-  virtual void onUnrecoverableError() PURE;
-};
-using FilterChainBridgePtr = std::unique_ptr<FilterChainBridge>;
+using ReplayDoneCallback = absl::AnyInvocable<void(absl::Status)>;
 
 // Owns the "offload the payload into an ExternalBuffer, then replay ranges of it
 // back into the filter chain" pipeline, with flow control in both directions.
@@ -92,24 +39,47 @@ using FilterChainBridgePtr = std::unique_ptr<FilterChainBridge>;
 //   - Ingest: the manager serializes writes (at most one outstanding) and queues
 //     the backlog itself, batching small frames into chunk-sized writes
 //     (WriteFlushThreshold) so a store that keeps up does not get a stream of tiny
-//     writes. It tracks the not-yet-durable byte count (queued plus in-flight)
-//     against the configured buffer limit and pushes back on the data source via
-//     the bridge when the backing store cannot keep up. Because the manager owns
-//     the queue, the external buffer needs no flow-control surface of its own.
-//   - Replay: re-injected data is paced against the chain's back-pressure,
-//     delivered through ReplayWatermarkHandler. We pause issuing reads/injects
-//     while the chain is backed up.
-class BufferManager : public ReplayWatermarkHandler, Logger::Loggable<Logger::Id::filter> {
+//     writes. It reports the not-yet-durable byte count (queued plus in-flight)
+//     to the bridge, which pushes back on the data source when the backing store
+//     cannot keep up. Because the manager owns the queue, the external buffer
+//     needs no flow-control surface of its own.
+//   - Replay: re-injected data is paced against the chain's back-pressure, which
+//     the bridge tracks. We pause issuing reads/injects while the chain is backed
+//     up and resume on the bridge's WriteResumeCallback.
+//
+// TODO(penguingao): Decouple passive storage from active filter-chain replay/injection.
+// Currently BufferManager combines a passive payload store (in-memory queue + ExternalBuffer)
+// with a callback-driven injection state machine (replay/inject -> bridge_.injectData). When
+// short-lived values like SseEvent own BufferManager instances, child-to-parent callback
+// reentrancy during injectData() can cancel the parent coroutine while BufferManager methods
+// are still on the stack, requiring shared_ptr/weak_from_this() lifetime pinning and bridge
+// registration. Refactoring replay/injection into a coroutine loop on the stream writer while
+// keeping SseEvent stores purely passive (exposing async readChunk()) will restore strict
+// std::unique_ptr lexical ownership without callback reentrancy.
+class BufferManager : public std::enable_shared_from_this<BufferManager>,
+                      Logger::Loggable<Logger::Id::filter> {
 public:
-  BufferManager(ExternalBufferFactory& buffer_factory, FilterChainBridgePtr bridge);
+  struct Config {
+    // Bytes the manager will hold in memory before it creates an external buffer at all. A
+    // payload that never crosses this does no storage IO: it is replayed straight out of the
+    // ingest queue. Zero offloads from the first byte.
+    //
+    // This decides only whether storage is created. Once it is, the resident footprint is bounded
+    // as before, by write batching and the bridge's ingest watermark.
+    uint64_t max_in_memory_bytes{0};
+  };
+
+  // `bridge` is shared by every BufferManager on the path and must outlive them all.
+  BufferManager(Config config, ExternalBufferFactory& buffer_factory, FilterChainBridge& bridge);
 
   // onDestroy() must run before destruction (see onDestroy()): it detaches the
   // manager so nothing touches a half-torn-down bridge/buffer.
-  ~BufferManager() override { ASSERT(destroyed_); }
+  ~BufferManager() { onDestroy(); }
 
   // Offloads `data` into the external buffer (batching small frames). The caller
   // holds the filter chain (returns StopIteration*) while the body is buffered.
-  void onData(Buffer::Instance& data);
+  // `end_stream` marks `data` as the last frame of the body.
+  void onData(Buffer::Instance& data, bool end_stream = false);
 
   // Signals that the full body has been offloaded, flushing any batched backlog to
   // the buffer so all of it becomes durable, and is ready to replay.
@@ -118,10 +88,19 @@ public:
   // Replays the byte range [offset, offset+length) back into the filter chain as
   // data frames, invoking `done` once the whole range has been injected. The
   // caller may stream further sub-ranges with another replay(). Only one replay may be in flight
-  // at a time. The range must lie within length().
+  // at a time. The range must lie within length(). Must not be called after cancelReplay().
   //
-  // Only call after endStream(). It may wait until all write is done before start streaming.
+  // Must follow endStream(): this reads bytes back, and a caller reads a payload it has finished
+  // writing. The range is made durable first, so the caller need not wait for the offload itself.
   void replay(uint64_t offset, uint64_t length, ReplayDoneCallback done);
+
+  // Emits caller-supplied `data` (e.g. the serializer's small buffer) into the filter chain as
+  // data frames, pacing against watermark flow control and burst limits, invoking `done` once all
+  // bytes have been drained. `data` is moved from. Must not be called after cancelReplay().
+  //
+  // Shares the one-operation-at-a-time slot with replay(), but reads nothing back, so unlike
+  // replay() it may precede endStream() and does not touch the store at all.
+  void inject(Buffer::Instance& data, ReplayDoneCallback done);
 
   // Total number of bytes offloaded so far (durable, queued, and in-flight). The
   // caller uses this to size replay ranges; it is final once endStream() has been
@@ -131,28 +110,36 @@ public:
   }
 
   // True until the first onData().
-  bool empty() const {
-    return buffer_ == nullptr || buffer_->length() + pending_.length() + in_flight_write_size_ == 0;
-  }
+  bool empty() const { return length() == 0; }
 
-  // Detaches the manager from the filter chain: releases the external buffer,
-  // unsubscribes from replay watermarks, and cancels the pending replay
-  // continuation, so async completions and replay reentrancy become inert (they
-  // early-out on destroyed_). Must be called before the manager is destroyed, and
-  // must NOT be followed by a synchronous destruction from within a replay callback:
-  // onDestroy() can run on-stack while a replay is mid-inject (a downstream filter
-  // may answer an injected frame with a stream-ending local reply), and the replay
-  // machinery relies on the manager still being alive-but-detached when that inject
-  // returns. Callers therefore detach here and free later (the owning filter frees
-  // it at its own deferred destruction). Idempotent.
+  // Every accepted byte, while the payload is still within the in-memory tier; nullptr once it has
+  // been offloaded, from which point the bytes are reachable only through replay().
+  const Buffer::Instance* inMemoryBytes() const { return buffer_ == nullptr ? &pending_ : nullptr; }
+
+  // Cancels any in-flight or requested replay() or inject() and disarms callbacks.
+  // Permanent: once cancelled, no further replay operations may be started on this manager.
+  void cancelReplay();
+
+  // Detaches the manager from the filter chain: releases the external buffer, releases the
+  // bridge's replay handler slot, and cancels the pending replay continuation, so async
+  // completions and replay reentrancy become inert (they early-out on destroyed_). Idempotent.
+  // Re-entrant replay/inject methods pin a shared_ptr via weak_from_this() so dropping the
+  // external BufferManagerPtr synchronously during injectData() or replay completion is safe.
   void onDestroy();
 
-  // ReplayWatermarkHandler (replay side: filter-chain back-pressure).
-  void onReplayAboveHighWatermark() override;
-
-  void onReplayBelowLowWatermark() override;
-
 private:
+  class BridgeAdapter : public FilterChainBridge::Client {
+  public:
+    explicit BridgeAdapter(BufferManager& owner) : owner_(owner) {}
+    void onBridgeDetached() override { owner_.onDestroy(); }
+    void onIngestPaused() override { owner_.maybeIssueWrite(); }
+
+  private:
+    BufferManager& owner_;
+  };
+
+  void onWriteResumed();
+  void armWriteResumeCallback();
   // Issues a write of the queued backlog when one is warranted: no write is in
   // flight and the backlog has reached WriteFlushThreshold, the stream has ended,
   // or the source is paused. Hands the whole backlog to the buffer as a single
@@ -165,17 +152,17 @@ private:
   // begins it.
   void onWriteComplete(ExternalBufferStatus status);
 
-  // Begins the requested replay range if every accepted byte is durable (no write
-  // in flight, nothing queued). Idempotent. Starts replay synchronously, so it
+  // True when every accepted byte can be read back right now: either the payload is
+  // still in the in-memory tier, or the store holds all of it (nothing queued, no
+  // write in flight).
+  bool allBytesReadable() const;
+
+  // Begins a requested replay, once every accepted byte is readable if it reads the store.
+  // Idempotent. Starts replay synchronously, so it
   // must only be called from a context where injecting into the filter chain is
   // safe: a write completion or the scheduled continuation, never directly from
   // replay(), which can be called in decodeData or encodeData of a filter.
   void maybeStartReplay();
-
-  // Recomputes ingest back-pressure from the not-yet-durable byte count (queued
-  // plus in-flight write) and pauses/resumes the data source via the bridge as
-  // it crosses the high/low watermark.
-  void updateIngestBackpressure();
 
   // Ends the current replay range: clears the active flag and invokes the caller's
   // done callback (which may start the next range or terminate the stream).
@@ -183,10 +170,13 @@ private:
 
   // Issues the next replay read and injects it (via onReadComplete). A
   // synchronous store completes the read on-stack and re-enters here, chaining
-  // chunks until the burst hits ReplayChunksPerIteration, at which point it yields
-  // via replay_cb_ and resumes next iteration. An asynchronous store drives one
-  // chunk per completion and paces itself.
+  // chunks until the bridge's inject budget is spent, at which point it yields via
+  // replay_cb_ and resumes next iteration. An asynchronous store drives one chunk
+  // per completion and paces itself.
   void maybeReadNextChunk();
+
+  // Drains the bytes handed to inject() into the filter chain, respecting watermark flow control.
+  void maybeDrainInjected();
 
   // Target of replay_cb_. Runs off the caller's stack to either start replay
   // deferred from replay() (the caller may invoke it from a data callback, where
@@ -198,20 +188,15 @@ private:
   // Completion handler for a read() issued during replay.
   void onReadComplete(ExternalBufferStatus status, Buffer::InstancePtr data);
 
+  // replay_cb_, created on first use.
+  Event::SchedulableCallback& replayCallback();
+
   // Fails the stream when an external-buffer operation errors out.
   void onExternalBufferError();
 
   // Size of each chunk streamed back to the filter chain during replay. Keeps
   // the replay footprint bounded regardless of total payload size.
   static constexpr uint64_t ReadChunkSize = 64 * 1024;
-  // Maximum number of chunks to replay in one synchronous burst before yielding
-  // to the event loop. Only a store that completes reads synchronously (e.g. the
-  // in-memory buffer) can drive the read->inject loop back-to-back; without a cap
-  // it would replay the entire payload in one iteration, starving other
-  // connections/timers on this worker. ReadChunkSize * this bounds the bytes
-  // injected per iteration. A store that completes reads asynchronously paces
-  // itself one chunk per completion and never reaches this cap.
-  static constexpr uint32_t ReplayChunksPerIteration = 8;
   // Minimum queued backlog that triggers a write while the stream is still open
   // and the source is flowing. Because only one write is outstanding at a time, a
   // store that keeps up would otherwise get one tiny write per arriving frame;
@@ -222,8 +207,10 @@ private:
   // threshold).
   static constexpr uint64_t WriteFlushThreshold = ReadChunkSize;
 
+  Config config_;
   ExternalBufferFactory& buffer_factory_;
-  FilterChainBridgePtr bridge_;
+  FilterChainBridge& bridge_;
+  BridgeAdapter bridge_adapter_{*this};
   ExternalBufferPtr buffer_;
   // Reschedules replay work out of the current call stack: starts it when replay()
   // is requested after the offload is already durable (deferred to later in the
@@ -234,9 +221,13 @@ private:
   // we never inject/error reentrantly from within it).
   Event::SchedulableCallbackPtr replay_cb_;
 
-  // True once endStream() has been called; gates flushing the batched backlog (the
+  // True once the body has ended; gates flushing the batched backlog (the
   // tail is written even if it is below WriteFlushThreshold).
   bool end_stream_seen_{false};
+  // True once a write carrying end_stream has been issued.
+  bool end_stream_flushed_{false};
+  // True once cancelReplay() has been called. Permanent: disables all subsequent replay attempts.
+  bool replay_cancelled_{false};
   // True once replay() has been requested by the caller and not yet started.
   // Replay starts once this is set and the write queue has fully drained (no write
   // in flight, nothing pending).
@@ -252,15 +243,11 @@ private:
   // back-pressure until onWriteComplete() fires. Zero when no write is in flight.
   uint64_t in_flight_write_size_{0};
 
-  // Ingest back-pressure thresholds (bytes), derived from the configured buffer
-  // limit. The source is paused when not-yet-durable bytes (pending_ plus the
-  // in-flight write) exceed high_watermark_ and resumed once they fall to
-  // low_watermark_. A high_watermark_ of 0 disables ingest flow control.
-  uint32_t high_watermark_{0};
-  uint32_t low_watermark_{0};
-  // True while the data source is paused for ingest back-pressure; tracked so we
-  // pause/resume the source exactly once per crossing.
-  bool source_paused_{false};
+  // Keep track of where the current in-progress replay is sourced from: replay() or inject().
+  // None means there isn't an on going replay.
+  enum class ReplaySource { None, ExternalBuffer, Injected };
+  ReplaySource replay_source_{ReplaySource::None};
+  Buffer::OwnedImpl inject_data_;
 
   // True while a replay range is actively being streamed (from maybeStartReplay()
   // until finishReplay()).
@@ -274,10 +261,9 @@ private:
   // with this set -- that is how a synchronous burst is detected and bounded; an
   // asynchronous completion re-enters with it clear and so paces itself.
   bool in_read_{false};
-  // Length of the current synchronous replay burst, capped at
-  // ReplayChunksPerIteration. A fresh (non-reentrant) entry restarts it at 1; a
-  // reentrant (synchronous) chunk increments it and yields once it hits the cap.
-  uint32_t replay_sync_chunks_{0};
+  // True between yielding for a spent inject budget and the continuation that refills it, so only
+  // that continuation refills -- a same-pass resume must not.
+  bool budget_yielded_{false};
   // Cursor for the active replay range: next offset to read and the end offset
   // (the requested offset + length). Reading is done when replay_offset_ reaches
   // replay_end_.
@@ -285,11 +271,6 @@ private:
   uint64_t replay_end_{0};
   // Invoked when the active replay range is fully injected; set by replay().
   ReplayDoneCallback replay_done_;
-
-  // Depth of unmatched replay high-watermark callbacks. The connection manager
-  // may raise the watermark more than once (stream and connection), so we resume
-  // replay only when this returns to zero. Non-zero => replay paused.
-  uint32_t replay_high_watermark_count_{0};
 
   // Detachment latch: set in onDestroy(), which releases the bridge and buffer but
   // not the manager itself (see onDestroy()), so the object stays alive-but-detached
@@ -304,7 +285,7 @@ private:
   bool destroyed_{false};
 };
 
-using BufferManagerPtr = std::unique_ptr<BufferManager>;
+using BufferManagerPtr = std::shared_ptr<BufferManager>;
 
 } // namespace AiProtocolManager
 } // namespace HttpFilters

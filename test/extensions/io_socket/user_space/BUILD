@@ -15,7 +15,6 @@ envoy_extension_cc_test(
     name = "file_event_impl_test",
     srcs = ["file_event_impl_test.cc"],
     extension_names = ["envoy.io_socket.user_space"],
-    rbe_pool = "6gig",
     deps = [
         "//envoy/event:file_event_interface",
         "//source/common/event:dispatcher_includes",
@@ -32,7 +31,6 @@ envoy_extension_cc_test(
     name = "io_handle_impl_test",
     srcs = ["io_handle_impl_test.cc"],
     extension_names = ["envoy.io_socket.user_space"],
-    rbe_pool = "6gig",
     deps = [
         "//source/common/common:utility_lib",
         "//source/common/network:address_lib",
@@ -40,14 +38,18 @@ envoy_extension_cc_test(
         "//source/extensions/io_socket/user_space:io_handle_impl_lib",
         "//test/mocks/event:event_mocks",
         "//test/test_common:logging_lib",
+        "//test/test_common:test_runtime_lib",
     ],
 )
 
 envoy_extension_cc_test(
-    name = "connection_compatbility_test",
-    srcs = ["connection_compatbility_test.cc"],
+    name = "connection_compatibility_test",
+    srcs = ["connection_compatibility_test.cc"],
     extension_names = ["envoy.io_socket.user_space"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         "//source/common/buffer:buffer_lib",
         "//source/common/common:utility_lib",
@@ -59,5 +61,6 @@ envoy_extension_cc_test(
         "//test/mocks/event:event_mocks",
         "//test/mocks/network:network_mocks",
         "//test/test_common:network_utility_lib",
+        "//test/test_common:test_runtime_lib",
     ],
 )

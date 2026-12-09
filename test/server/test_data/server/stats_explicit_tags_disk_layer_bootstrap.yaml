@@ -1,0 +1,5 @@
+layered_runtime:
+  layers:
+  - name: disk_layer
+    disk_layer: {symlink_root: "{{ test_rundir }}/test/server/test_data/runtime/explicit_tags"}
+static_resources:

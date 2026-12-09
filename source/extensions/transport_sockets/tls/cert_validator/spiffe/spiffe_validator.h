@@ -33,12 +33,24 @@ namespace Tls {
 
 using X509StorePtr = CSmartPtr<X509_STORE, X509_STORE_free>;
 
+// Forward declared to keep this header independent of default_validator.h; only
+// `shared_ptr`s to it are held below, which does not require a complete type.
+struct CaCertList;
+
 struct SpiffeData {
   // Mapping for "peer trust domain" -> "local trust domain" -> certificate.
   absl::flat_hash_map<std::string,
                       absl::flat_hash_map<std::string, CSmartPtr<X509_STORE, X509_STORE_free>>>
       trust_bundle_stores_;
   std::vector<bssl::UniquePtr<X509>> ca_certs_;
+  // Pins the shared parsed-CA cache entries backing `ca_certs_` and the stores
+  // above, so that a trust domain or a validator configured later with identical
+  // trust bundle content reuses them instead of parsing the PEM again. This is
+  // not needed to keep the certificates valid - both the X509s here and the ones
+  // held by each X509_STORE are independently reference counted - it only keeps
+  // the cache entry from being evicted while it is still in use. Empty for trust
+  // bundles loaded from a SPIFFE bundle map, which are not PEM and not cached.
+  std::vector<std::shared_ptr<CaCertList>> ca_cert_lists_;
 };
 
 class SPIFFEValidator : public CertValidator, Logger::Loggable<Logger::Id::secret> {
@@ -70,7 +82,7 @@ public:
                                 unsigned hash_length) override;
   std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::string getCaFileName() const override { return ca_file_name_; }
-  Envoy::Ssl::CertificateDetailsPtr getCaCertInformation() const override;
+  std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;
 
   // Utility functions
   X509_STORE* getTrustBundleStore(X509* leaf_cert, absl::string_view workload_trust_domain);
@@ -92,12 +104,17 @@ private:
                                             std::string& error_details,
                                             std::vector<bssl::UniquePtr<X509>>& validated_chain);
 
-  void initializeCertExpirationStats(Stats::Scope& scope, const std::string& cert_name);
+  void initializeCertExpirationStats(Stats::Scope& scope);
+  // The name of the CA certificate at index idx of the trust bundles, in its expiration gauge and
+  // in the /certs admin output.
+  std::string caCertName(size_t idx) const;
 
   bool allow_expired_certificate_{false};
   bool suppress_client_ca_list_{false};
 
   std::string ca_file_name_;
+  // The name of the validation context, which the names of the CA certificates start with.
+  std::string ca_cert_name_;
   std::shared_ptr<SpiffeData> spiffe_data_;
   std::vector<SanMatcherPtr> subject_alt_name_matchers_;
   SslStats& stats_;

@@ -25,10 +25,11 @@ Configuration
 The ZooKeeper proxy filter should be chained with the TCP proxy filter as shown
 in the configuration snippet below:
 
-.. literalinclude:: _include/zookeeper-filter-proxy.yaml
-   :language: yaml
-   :linenos:
-   :caption: :download:`zookeeper-filter-proxy.yaml <_include/zookeeper-filter-proxy.yaml>`
+.. yamlinclude:: _include/zookeeper-filter-proxy.yaml
+   :path:
+      static_resources.listeners[name=main]
+      filter_chains[0]
+      filters
 
 .. _config_network_filters_zookeeper_proxy_stats:
 
@@ -317,4 +318,4 @@ The ZooKeeper filter emits the following dynamic metadata for each message parse
   <zxid>, string, "The zxid field in a response header"
   <error>, string, "The error field in a response header"
   <client_state>, string, "The state field in a watch event"
-  <event_type>, string, "The event type in a a watch event"
+  <event_type>, string, "The event type in a watch event"

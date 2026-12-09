@@ -49,12 +49,12 @@ using Envoy::StreamInfo::DetectedCloseType;
 using testing::_;
 using testing::AnyNumber;
 using testing::DoAll;
+using testing::ElementsAre;
 using testing::EndsWith;
 using testing::Eq;
 using testing::HasSubstr;
 using testing::InSequence;
 using testing::Invoke;
-using testing::InvokeWithoutArgs;
 using testing::Optional;
 using testing::Return;
 using testing::SaveArg;
@@ -189,7 +189,7 @@ protected:
     read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
     write_filter_ = std::make_shared<NiceMock<MockWriteFilter>>();
     EXPECT_CALL(listener_callbacks_, onAccept_(_))
-        .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+        .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
           server_connection_ = dispatcher_->createServerConnection(
               std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
           server_connection_->addConnectionCallbacks(server_callbacks_);
@@ -200,15 +200,14 @@ protected:
           if (expected_callbacks == 0) {
             dispatcher_->exit();
           }
-        }));
+        });
     EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
-    EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-        .WillOnce(InvokeWithoutArgs([&]() -> void {
-          expected_callbacks--;
-          if (expected_callbacks == 0) {
-            dispatcher_->exit();
-          }
-        }));
+    EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+      expected_callbacks--;
+      if (expected_callbacks == 0) {
+        dispatcher_->exit();
+      }
+    });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -216,14 +215,14 @@ protected:
     if (client_write_buffer_) {
       EXPECT_CALL(*client_write_buffer_, drain(_))
           .Times(AnyNumber())
-          .WillRepeatedly(
-              Invoke([&](uint64_t size) -> void { client_write_buffer_->baseDrain(size); }));
+          .WillRepeatedly([&](uint64_t size) -> void { client_write_buffer_->baseDrain(size); });
     }
     EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose));
     client_connection_->close(ConnectionCloseType::NoFlush);
     if (wait_for_remote_close) {
-      EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-          .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+        dispatcher_->exit();
+      });
       dispatcher_->run(Event::Dispatcher::RunType::Block);
     } else {
       dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
@@ -240,19 +239,18 @@ protected:
     // Other calls for server sessions will by default get a normal OwnedImpl.
     EXPECT_CALL(*factory, createBuffer_(_, _, _))
         .Times(AnyNumber())
-        .WillOnce(
-            Invoke([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                       absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              client_write_buffer_ = new MockWatermarkBuffer(
-                  std::move(below_low), std::move(above_high), std::move(above_overflow));
-              return client_write_buffer_;
-            }))
-        .WillRepeatedly(
-            Invoke([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
+        .WillOnce([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
                       absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                                 std::move(above_overflow));
-            }));
+          client_write_buffer_ = new MockWatermarkBuffer(
+              std::move(below_low), std::move(above_high), std::move(above_overflow));
+          return client_write_buffer_;
+        })
+        .WillRepeatedly([](absl::AnyInvocable<void()> below_low,
+                           absl::AnyInvocable<void()> above_high,
+                           absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+          return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                             std::move(above_overflow));
+        });
   }
 
 protected:
@@ -267,14 +265,14 @@ protected:
   ConnectionMocks createConnectionMocks(bool create_timer = true) {
     auto dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
     EXPECT_CALL(dispatcher->buffer_factory_, createBuffer_(_, _, _))
-        .WillRepeatedly(
-            Invoke([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                      absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              // ConnectionImpl calls Envoy::MockBufferFactory::create(), which calls
-              // createBuffer_() and wraps the returned raw pointer below with a unique_ptr.
-              return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                                 std::move(above_overflow));
-            }));
+        .WillRepeatedly([](absl::AnyInvocable<void()> below_low,
+                           absl::AnyInvocable<void()> above_high,
+                           absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+          // ConnectionImpl calls Envoy::MockBufferFactory::create(), which calls
+          // createBuffer_() and wraps the returned raw pointer below with a unique_ptr.
+          return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                             std::move(above_overflow));
+        });
 
     if (create_timer) {
       // This timer will be returned (transferring ownership) to the ConnectionImpl when
@@ -377,10 +375,10 @@ TEST_P(ConnectionImplTest, DrainFiresOnDrainOnAllCallbacks) {
   client_connection_->addConnectionCallbacks(cb_b);
 
   // client_callbacks_ was registered by setUpBasicConnection(); it also receives onDrain().
-  EXPECT_CALL(client_callbacks_, onDrain());
-  EXPECT_CALL(cb_a, onDrain());
-  EXPECT_CALL(cb_b, onDrain());
-  client_connection_->onDrain();
+  EXPECT_CALL(client_callbacks_, onDrain(_));
+  EXPECT_CALL(cb_a, onDrain(_));
+  EXPECT_CALL(cb_b, onDrain(_));
+  client_connection_->onDrain(Network::ConnectionDrainEvent{});
 
   client_connection_->removeConnectionCallbacks(cb_a);
   client_connection_->removeConnectionCallbacks(cb_b);
@@ -398,12 +396,80 @@ TEST_P(ConnectionImplTest, DrainSkipsRemovedCallbacks) {
   // removeConnectionCallbacks nulls out the slot without resizing; onDrain() must skip it.
   client_connection_->removeConnectionCallbacks(removed_cb);
 
-  EXPECT_CALL(client_callbacks_, onDrain());
-  EXPECT_CALL(kept_cb, onDrain());
+  EXPECT_CALL(client_callbacks_, onDrain(_));
+  EXPECT_CALL(kept_cb, onDrain(_));
   // removed_cb.onDrain must NOT be invoked (StrictMock catches it).
-  client_connection_->onDrain();
+  client_connection_->onDrain(Network::ConnectionDrainEvent{});
 
   client_connection_->removeConnectionCallbacks(kept_cb);
+  disconnect(true);
+}
+
+// A callback registered after the connection has been notified of a drain must be replayed the
+// event. The HTTP codec (and wrappers around it) are created lazily on the first byte of data, so
+// an idle connection whose listener starts draining registers its drain-aware callbacks after the
+// notification and would otherwise never learn of the drain.
+TEST_P(ConnectionImplTest, DrainIsReplayedToLateRegisteredCallbacks) {
+  setUpBasicConnection();
+  connect();
+
+  const MonotonicTime start_time = dispatcher_->timeSource().monotonicTime();
+  EXPECT_CALL(client_callbacks_, onDrain(_));
+  client_connection_->onDrain(
+      Network::ConnectionDrainEvent{start_time, Server::DrainStrategy::Immediate});
+
+  StrictMock<MockConnectionCallbacks> late_cb;
+  Network::ConnectionDrainEvent replayed;
+  EXPECT_CALL(late_cb, onDrain(_)).WillOnce([&replayed](Network::ConnectionDrainEvent event) {
+    replayed = event;
+  });
+  client_connection_->addConnectionCallbacks(late_cb);
+  EXPECT_EQ(start_time, replayed.start_time);
+  EXPECT_EQ(Server::DrainStrategy::Immediate, replayed.strategy);
+
+  client_connection_->removeConnectionCallbacks(late_cb);
+  disconnect(true);
+}
+
+// A callback registered before any drain notification is not replayed anything.
+TEST_P(ConnectionImplTest, NoDrainReplayWithoutNotification) {
+  setUpBasicConnection();
+  connect();
+
+  StrictMock<MockConnectionCallbacks> cb;
+  // cb.onDrain must NOT be invoked (StrictMock catches it).
+  client_connection_->addConnectionCallbacks(cb);
+
+  client_connection_->removeConnectionCallbacks(cb);
+  disconnect(true);
+}
+
+// The first drain event wins: a connection that is already draining stays on its original
+// timeline, and a later notification is ignored rather than re-notifying callbacks or pushing the
+// drain back.
+TEST_P(ConnectionImplTest, DrainKeepsFirstEvent) {
+  setUpBasicConnection();
+  connect();
+
+  const MonotonicTime start_time = dispatcher_->timeSource().monotonicTime();
+  EXPECT_CALL(client_callbacks_, onDrain(_));
+  client_connection_->onDrain(
+      Network::ConnectionDrainEvent{start_time, Server::DrainStrategy::Gradual});
+  // A second notification (an InboundOnly -> All drain escalation, or a filter chain drain
+  // following a server drain) is dropped, even though it is more aggressive.
+  client_connection_->onDrain(Network::ConnectionDrainEvent{start_time + std::chrono::seconds(30),
+                                                            Server::DrainStrategy::Immediate});
+
+  StrictMock<MockConnectionCallbacks> late_cb;
+  Network::ConnectionDrainEvent replayed;
+  EXPECT_CALL(late_cb, onDrain(_)).WillOnce([&replayed](Network::ConnectionDrainEvent event) {
+    replayed = event;
+  });
+  client_connection_->addConnectionCallbacks(late_cb);
+  EXPECT_EQ(start_time, replayed.start_time);
+  EXPECT_EQ(Server::DrainStrategy::Gradual, replayed.strategy);
+
+  client_connection_->removeConnectionCallbacks(late_cb);
   disconnect(true);
 }
 
@@ -428,27 +494,28 @@ TEST_P(ConnectionImplTest, CloseDuringConnectCallback) {
   std::shared_ptr<MockReadFilter> add_and_remove_filter =
       std::make_shared<StrictMock<MockReadFilter>>();
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-      .WillOnce(InvokeWithoutArgs(
-          [&]() -> void { client_connection_->close(ConnectionCloseType::NoFlush); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+    client_connection_->close(ConnectionCloseType::NoFlush);
+  });
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_CALL(later_callbacks, onEvent(ConnectionEvent::LocalClose));
 
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
 
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
         server_connection_->addConnectionCallbacks(server_callbacks_);
         server_connection_->addReadFilter(read_filter_);
         server_connection_->addReadFilter(add_and_remove_filter);
         server_connection_->removeReadFilter(add_and_remove_filter);
-      }));
+      });
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -465,7 +532,7 @@ TEST_P(ConnectionImplTest, UnregisterRegisterDuringConnectCallback) {
   client_connection_->connect();
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
         server_connection_->addConnectionCallbacks(server_callbacks_);
@@ -475,22 +542,21 @@ TEST_P(ConnectionImplTest, UnregisterRegisterDuringConnectCallback) {
         if (expected_callbacks == 0) {
           dispatcher_->exit();
         }
-      }));
+      });
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        expected_callbacks--;
-        // Register the new callback. It should immediately get the Connected
-        // event without an extra dispatch loop.
-        EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::Connected));
-        client_connection_->addConnectionCallbacks(upstream_callbacks_);
-        // Remove the old connection callbacks, to regression test removal
-        // under the stack of onEvent.
-        client_connection_->removeConnectionCallbacks(client_callbacks_);
-        if (expected_callbacks == 0) {
-          dispatcher_->exit();
-        }
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+    expected_callbacks--;
+    // Register the new callback. It should immediately get the Connected
+    // event without an extra dispatch loop.
+    EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::Connected));
+    client_connection_->addConnectionCallbacks(upstream_callbacks_);
+    // Remove the old connection callbacks, to regression test removal
+    // under the stack of onEvent.
+    client_connection_->removeConnectionCallbacks(client_callbacks_);
+    if (expected_callbacks == 0) {
+      dispatcher_->exit();
+    }
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // Swap the callbacks back as disconnect() expects client_callbacks_ to be
@@ -520,8 +586,9 @@ TEST_P(ConnectionImplTest, ImmediateConnectError) {
   client_connection_->connect();
 
   // Verify that also the immediate connect errors generate a remote close event.
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_THAT(client_connection_->transportFailureReason(), StartsWith("immediate connect error"));
@@ -614,9 +681,9 @@ TEST_P(ConnectionImplTest, SocketOptions) {
   client_connection_->write(buffer, false);
   client_connection_->connect();
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-      .WillOnce(InvokeWithoutArgs(
-          [&]() -> void { client_connection_->close(ConnectionCloseType::NoFlush); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+    client_connection_->close(ConnectionCloseType::NoFlush);
+  });
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose));
 
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
@@ -626,7 +693,7 @@ TEST_P(ConnectionImplTest, SocketOptions) {
   EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
       .WillOnce(Return(true));
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         socket->addOption(option);
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
@@ -636,14 +703,13 @@ TEST_P(ConnectionImplTest, SocketOptions) {
         upstream_connection_ = dispatcher_->createClientConnection(
             socket_->connectionInfoProvider().localAddress(), source_address_,
             Network::Test::createRawBufferSocket(), server_connection_->socketOptions(), nullptr);
-      }));
+      });
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        upstream_connection_->close(ConnectionCloseType::NoFlush);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    upstream_connection_->close(ConnectionCloseType::NoFlush);
+    dispatcher_->exit();
+  });
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
@@ -663,9 +729,9 @@ TEST_P(ConnectionImplTest, SocketOptionsFailureTest) {
   client_connection_->write(buffer, false);
   client_connection_->connect();
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-      .WillOnce(InvokeWithoutArgs(
-          [&]() -> void { client_connection_->close(ConnectionCloseType::NoFlush); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+    client_connection_->close(ConnectionCloseType::NoFlush);
+  });
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose));
 
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
@@ -675,7 +741,7 @@ TEST_P(ConnectionImplTest, SocketOptionsFailureTest) {
   EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
       .WillOnce(Return(false));
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         socket->addOption(option);
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
@@ -686,16 +752,15 @@ TEST_P(ConnectionImplTest, SocketOptionsFailureTest) {
             socket_->connectionInfoProvider().localAddress(), source_address_,
             Network::Test::createRawBufferSocket(), server_connection_->socketOptions(), nullptr);
         upstream_connection_->addConnectionCallbacks(upstream_callbacks_);
-      }));
+      });
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
   EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::LocalClose));
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        upstream_connection_->close(ConnectionCloseType::NoFlush);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    upstream_connection_->close(ConnectionCloseType::NoFlush);
+    dispatcher_->exit();
+  });
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -711,18 +776,17 @@ TEST_P(ConnectionImplTest, ClientAbortResetDuringCallback) {
   client_connection_->write(buffer, false);
   client_connection_->connect();
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-      .WillOnce(InvokeWithoutArgs(
-          [&]() -> void { client_connection_->close(ConnectionCloseType::AbortReset); }));
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+    client_connection_->close(ConnectionCloseType::AbortReset);
+  });
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
 
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
 
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
         server_connection_->addConnectionCallbacks(server_callbacks_);
@@ -732,20 +796,18 @@ TEST_P(ConnectionImplTest, ClientAbortResetDuringCallback) {
             socket_->connectionInfoProvider().localAddress(), source_address_,
             Network::Test::createRawBufferSocket(), server_connection_->socketOptions(), nullptr);
         upstream_connection_->addConnectionCallbacks(upstream_callbacks_);
-      }));
+      });
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
-  EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(upstream_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(upstream_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        upstream_connection_->close(ConnectionCloseType::AbortReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    upstream_connection_->close(ConnectionCloseType::AbortReset);
+    dispatcher_->exit();
+  });
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -762,14 +824,15 @@ TEST_P(ConnectionImplTest, ClientAbortResetAfterCallback) {
   client_connection_->write(buffer, false);
   client_connection_->connect();
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   ;
 
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
 
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
         server_connection_->addConnectionCallbacks(server_callbacks_);
@@ -779,28 +842,25 @@ TEST_P(ConnectionImplTest, ClientAbortResetAfterCallback) {
             socket_->connectionInfoProvider().localAddress(), source_address_,
             Network::Test::createRawBufferSocket(), server_connection_->socketOptions(), nullptr);
         upstream_connection_->addConnectionCallbacks(upstream_callbacks_);
-      }));
+      });
 
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
   client_connection_->close(ConnectionCloseType::AbortReset);
 
-  EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(upstream_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(upstream_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(upstream_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        upstream_connection_->close(ConnectionCloseType::AbortReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    upstream_connection_->close(ConnectionCloseType::AbortReset);
+    dispatcher_->exit();
+  });
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -811,15 +871,13 @@ TEST_P(ConnectionImplTest, ServerResetClose) {
   setUpBasicConnection();
   connect();
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        dispatcher_->exit();
-      }));
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    dispatcher_->exit();
+  });
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
 
   server_connection_->close(ConnectionCloseType::AbortReset);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -901,14 +959,14 @@ TEST_P(ConnectionImplTest, ConnectionStats) {
   read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
   MockConnectionStats server_connection_stats;
   EXPECT_CALL(listener_callbacks_, onAccept_(_))
-      .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+      .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
         server_connection_ = dispatcher_->createServerConnection(
             std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
         server_connection_->addConnectionCallbacks(server_callbacks_);
         server_connection_->setConnectionStats(server_connection_stats.toBufferStats());
         server_connection_->addReadFilter(read_filter_);
         EXPECT_EQ("", server_connection_->nextProtocol());
-      }));
+      });
   EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
   Sequence s2;
@@ -919,14 +977,15 @@ TEST_P(ConnectionImplTest, ConnectionStats) {
 
   EXPECT_CALL(*read_filter_, onNewConnection());
   EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         data.drain(data.length());
         server_connection_->close(ConnectionCloseType::FlushWrite);
         return FilterStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
 
   Buffer::OwnedImpl data("1234");
   client_connection_->write(data, false);
@@ -993,10 +1052,10 @@ TEST_P(ConnectionImplTest, ReadEnableDispatches) {
     Buffer::OwnedImpl buffer("data");
     server_connection_->write(buffer, false);
     EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-        .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
+        .WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
           dispatcher_->exit();
           return FilterStatus::StopIteration;
-        }));
+        });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -1004,11 +1063,11 @@ TEST_P(ConnectionImplTest, ReadEnableDispatches) {
     EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadDisabled,
               client_connection_->readDisable(true));
     EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-        .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+        .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
           buffer.drain(buffer.length());
           dispatcher_->exit();
           return FilterStatus::StopIteration;
-        }));
+        });
     EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadEnabled,
               client_connection_->readDisable(false));
     dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1031,11 +1090,11 @@ TEST_P(ConnectionImplTest, KickUndone) {
     Buffer::OwnedImpl buffer("data");
     server_connection_->write(buffer, false);
     EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-        .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+        .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
           dispatcher_->exit();
           connection_buffer = &buffer;
           return FilterStatus::StopIteration;
-        }));
+        });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -1121,8 +1180,9 @@ TEST_P(ConnectionImplTest, EarlyCloseOnReadDisabledConnection) {
   EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadDisabled,
             client_connection_->readDisable(true));
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   server_connection_->close(ConnectionCloseType::FlushWrite);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1138,15 +1198,17 @@ TEST_P(ConnectionImplTest, CloseOnReadDisableWithoutCloseDetection) {
             client_connection_->readDisable(true));
 
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   server_connection_->close(ConnectionCloseType::FlushWrite);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadEnabled,
             client_connection_->readDisable(false));
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -1157,16 +1219,14 @@ TEST_P(ConnectionImplTest, RstCloseOnNotReadDisabledConnection) {
   connect();
 
   // Connection is not readDisabled, and detect_early_close_ is true.
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    dispatcher_->exit();
+  });
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
   server_connection_->close(ConnectionCloseType::AbortReset);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -1181,19 +1241,17 @@ TEST_P(ConnectionImplTest, RstCloseOnReadDisabledConnectionThenWrite) {
             client_connection_->readDisable(true));
 
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
   server_connection_->close(ConnectionCloseType::AbortReset);
 
   // The reset error is triggered by write event.
   // write error: Connection reset by peer, code: 9
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    dispatcher_->exit();
+  });
   Buffer::OwnedImpl buffer("data");
   client_connection_->write(buffer, false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1211,19 +1269,17 @@ TEST_P(ConnectionImplTest, RstCloseOnReadEarlyCloseDisabledThenWrite) {
             client_connection_->readDisable(true));
 
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+  });
   server_connection_->close(ConnectionCloseType::AbortReset);
 
   // The reset error is triggered by write event.
   // write error: Connection reset by peer, code: 9
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    dispatcher_->exit();
+  });
   Buffer::OwnedImpl buffer("data");
   client_connection_->write(buffer, false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1240,10 +1296,10 @@ TEST_P(ConnectionImplTest, HalfClose) {
   client_connection_->enableHalfClose(true);
   client_connection_->addReadFilter(client_read_filter);
 
-  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce([&]() -> FilterStatus {
     dispatcher_->exit();
     return FilterStatus::StopIteration;
-  }));
+  });
 
   Buffer::OwnedImpl empty_buffer;
   client_connection_->write(empty_buffer, true);
@@ -1252,21 +1308,20 @@ TEST_P(ConnectionImplTest, HalfClose) {
   Buffer::OwnedImpl buffer("data");
   server_connection_->write(buffer, false);
   EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
         buffer.drain(buffer.length());
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose));
   server_connection_->write(empty_buffer, true);
-  EXPECT_CALL(*client_read_filter, onData(BufferString(""), true))
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
-        dispatcher_->exit();
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*client_read_filter, onData(BufferString(""), true)).WillOnce([&]() -> FilterStatus {
+    dispatcher_->exit();
+    return FilterStatus::StopIteration;
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -1278,17 +1333,15 @@ TEST_P(ConnectionImplTest, HalfCloseResetClose) {
   connect();
 
   server_connection_->enableHalfClose(true);
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::RemoteReset);
+    dispatcher_->exit();
+  });
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+    dispatcher_->exit();
+  });
   client_connection_->close(ConnectionCloseType::AbortReset);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -1304,10 +1357,10 @@ TEST_P(ConnectionImplTest, HalfCloseThenNormallClose) {
   client_connection_->enableHalfClose(true);
   client_connection_->addReadFilter(client_read_filter);
 
-  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce([&]() -> FilterStatus {
     dispatcher_->exit();
     return FilterStatus::StopIteration;
-  }));
+  });
 
   Buffer::OwnedImpl empty_buffer;
   // Client is half closed at first.
@@ -1317,15 +1370,16 @@ TEST_P(ConnectionImplTest, HalfCloseThenNormallClose) {
   Buffer::OwnedImpl buffer("data");
   server_connection_->write(buffer, false);
   EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
         buffer.drain(buffer.length());
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
 
   // After the half closed from one way, no event will be propagate back to server connection.
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
@@ -1333,8 +1387,9 @@ TEST_P(ConnectionImplTest, HalfCloseThenNormallClose) {
   client_connection_->close(ConnectionCloseType::NoFlush);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   server_connection_->write(empty_buffer, true);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -1350,10 +1405,10 @@ TEST_P(ConnectionImplTest, HalfCloseThenResetClose) {
   client_connection_->enableHalfClose(true);
   client_connection_->addReadFilter(client_read_filter);
 
-  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce([&]() -> FilterStatus {
     dispatcher_->exit();
     return FilterStatus::StopIteration;
-  }));
+  });
 
   Buffer::OwnedImpl empty_buffer;
   // Client is half closed at first.
@@ -1363,18 +1418,17 @@ TEST_P(ConnectionImplTest, HalfCloseThenResetClose) {
   Buffer::OwnedImpl buffer("data");
   server_connection_->write(buffer, false);
   EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
         buffer.drain(buffer.length());
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+    dispatcher_->exit();
+  });
 
   // After the half closed from one way, no event will be propagate back to server connection.
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
@@ -1382,8 +1436,9 @@ TEST_P(ConnectionImplTest, HalfCloseThenResetClose) {
   client_connection_->close(ConnectionCloseType::AbortReset);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   server_connection_->write(empty_buffer, true);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -1401,10 +1456,10 @@ TEST_P(ConnectionImplTest, HalfCloseThenResetCloseThenWriteData) {
   client_connection_->enableHalfClose(true);
   client_connection_->addReadFilter(client_read_filter);
 
-  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+  EXPECT_CALL(*read_filter_, onData(_, true)).WillOnce([&]() -> FilterStatus {
     dispatcher_->exit();
     return FilterStatus::StopIteration;
-  }));
+  });
 
   Buffer::OwnedImpl empty_buffer;
   // Client is half closed at first.
@@ -1414,18 +1469,17 @@ TEST_P(ConnectionImplTest, HalfCloseThenResetCloseThenWriteData) {
   Buffer::OwnedImpl buffer("data");
   server_connection_->write(buffer, false);
   EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
         buffer.drain(buffer.length());
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(client_connection_->detectedCloseType(), DetectedCloseType::LocalReset);
+    dispatcher_->exit();
+  });
 
   // After the half closed from one way, no event will be propagate back to server connection.
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
@@ -1434,11 +1488,10 @@ TEST_P(ConnectionImplTest, HalfCloseThenResetCloseThenWriteData) {
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // Write error: Broken pipe, code: 12 rather than the reset error.
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void {
-        EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::Normal);
-        dispatcher_->exit();
-      }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    EXPECT_EQ(server_connection_->detectedCloseType(), DetectedCloseType::Normal);
+    dispatcher_->exit();
+  });
   // Tring to write data to the closed connection.
   Buffer::OwnedImpl server_buffer("data");
   server_connection_->write(server_buffer, false);
@@ -1457,17 +1510,18 @@ TEST_P(ConnectionImplTest, HalfCloseNoEarlyCloseDetection) {
 
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).Times(0);
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   client_connection_->close(ConnectionCloseType::FlushWrite);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadEnabled,
             server_connection_->readDisable(false));
-  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&]() -> FilterStatus {
     dispatcher_->exit();
     return FilterStatus::StopIteration;
-  }));
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
@@ -1549,7 +1603,7 @@ TEST_P(ConnectionImplTest, ReadWatermarks) {
   {
     Buffer::OwnedImpl buffer("12");
     server_connection_->write(buffer, false);
-    EXPECT_CALL(*client_read_filter, onData(_, false)).WillOnce(Invoke(on_filter_data_exit));
+    EXPECT_CALL(*client_read_filter, onData(_, false)).WillOnce(on_filter_data_exit);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
 
     EXPECT_TRUE(testClientConnection()->shouldDrainReadBuffer());
@@ -1561,7 +1615,7 @@ TEST_P(ConnectionImplTest, ReadWatermarks) {
   {
     Buffer::OwnedImpl buffer("3");
     server_connection_->write(buffer, false);
-    EXPECT_CALL(*client_read_filter, onData(_, false)).WillOnce(Invoke(on_filter_data_exit));
+    EXPECT_CALL(*client_read_filter, onData(_, false)).WillOnce(on_filter_data_exit);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
 
     EXPECT_TRUE(testClientConnection()->readBuffer().highWatermarkTriggered());
@@ -1586,7 +1640,7 @@ TEST_P(ConnectionImplTest, ReadWatermarks) {
   {
     Buffer::OwnedImpl buffer("45");
     server_connection_->write(buffer, false);
-    EXPECT_CALL(*client_read_filter, onData(_, false)).WillOnce(Invoke(on_filter_data_exit));
+    EXPECT_CALL(*client_read_filter, onData(_, false)).WillOnce(on_filter_data_exit);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
 
     EXPECT_TRUE(testClientConnection()->readBuffer().highWatermarkTriggered());
@@ -1617,14 +1671,14 @@ TEST_P(ConnectionImplTest, ReadWatermarks) {
               client_connection_->readDisable(false));
     EXPECT_CALL(*client_read_filter, onData(_, false))
         .Times(2)
-        .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
+        .WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
           EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadDisabled,
                     client_connection_->readDisable(true));
           EXPECT_EQ(Connection::ReadDisableStatus::TransitionedToReadEnabled,
                     client_connection_->readDisable(false));
           return FilterStatus::StopIteration;
-        }))
-        .WillRepeatedly(Invoke(on_filter_data_exit));
+        })
+        .WillRepeatedly(on_filter_data_exit);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -1635,10 +1689,10 @@ TEST_P(ConnectionImplTest, ReadWatermarks) {
     Buffer::OwnedImpl buffer("bye");
     server_connection_->write(buffer, false);
     EXPECT_CALL(*client_read_filter, onData(_, false))
-        .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
+        .WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
           dispatcher_->exit();
           return FilterStatus::StopIteration;
-        }));
+        });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
     EXPECT_TRUE(testClientConnection()->readBuffer().highWatermarkTriggered());
     EXPECT_TRUE(testClientConnection()->shouldDrainReadBuffer());
@@ -1654,14 +1708,14 @@ TEST_P(ConnectionImplTest, ReadWatermarks) {
     // dispatch_buffered_data_ works correctly.
     EXPECT_CALL(*client_read_filter, onData(_, false))
         .Times(2)
-        .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
+        .WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
           EXPECT_EQ(Connection::ReadDisableStatus::StillReadDisabled,
                     client_connection_->readDisable(true));
           EXPECT_EQ(Connection::ReadDisableStatus::StillReadDisabled,
                     client_connection_->readDisable(false));
           return FilterStatus::StopIteration;
-        }))
-        .WillRepeatedly(Invoke(on_filter_data_exit));
+        })
+        .WillRepeatedly(on_filter_data_exit);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
   }
 
@@ -1735,22 +1789,22 @@ TEST_P(ConnectionImplTest, WriteWithWatermarks) {
       std::make_unique<TestThreadsafeSingletonInjector<Api::OsSysCallsImpl>>(&os_sys_calls);
 
   EXPECT_CALL(os_sys_calls, readv(_, _, _))
-      .WillRepeatedly(Invoke([&](os_fd_t, const iovec*, int) -> Api::SysCallSizeResult {
+      .WillRepeatedly([&](os_fd_t, const iovec*, int) -> Api::SysCallSizeResult {
         return {-1, SOCKET_ERROR_AGAIN};
-      }));
+      });
 
   EXPECT_CALL(os_sys_calls, recv(_, _, _, _))
-      .WillRepeatedly(Invoke([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
+      .WillRepeatedly([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
         return {-1, SOCKET_ERROR_AGAIN};
-      }));
+      });
 
   EXPECT_CALL(os_sys_calls, send(_, _, _, _))
-      .WillOnce(Invoke([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
+      .WillOnce([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
         dispatcher_->exit();
         // Return to default os_sys_calls implementation
         os_calls.reset();
         return {-1, SOCKET_ERROR_AGAIN};
-      }));
+      });
 
   // The write() call on the connection will buffer enough data to bring the connection above the
   // high watermark and as the data will not flush it should not return below the watermark.
@@ -1784,9 +1838,9 @@ TEST_P(ConnectionImplTest, WatermarkFuzzing) {
   NiceMock<Api::MockOsSysCalls> os_sys_calls;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls(&os_sys_calls);
   ON_CALL(os_sys_calls, writev(_, _, _))
-      .WillByDefault(Invoke([&](os_fd_t, const iovec*, int) -> Api::SysCallSizeResult {
+      .WillByDefault([&](os_fd_t, const iovec*, int) -> Api::SysCallSizeResult {
         return {-1, SOCKET_ERROR_AGAIN};
-      }));
+      });
   ON_CALL(*client_write_buffer_, drain(_))
       .WillByDefault(testing::Invoke(client_write_buffer_, &MockWatermarkBuffer::baseDrain));
   EXPECT_CALL(*client_write_buffer_, drain(_)).Times(AnyNumber());
@@ -1833,14 +1887,14 @@ TEST_P(ConnectionImplTest, WatermarkFuzzing) {
     EXPECT_CALL(*client_write_buffer_, move(_))
         .WillOnce(Invoke(client_write_buffer_, &MockWatermarkBuffer::baseMove));
     EXPECT_CALL(os_sys_calls, send(_, _, _, _))
-        .WillOnce(Invoke([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
+        .WillOnce([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
           client_write_buffer_->drain(bytes_to_flush);
           dispatcher_->exit();
           return {-1, SOCKET_ERROR_AGAIN};
-        }))
-        .WillRepeatedly(Invoke([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
+        })
+        .WillRepeatedly([&](os_fd_t, void*, size_t, int) -> Api::SysCallSizeResult {
           return {-1, SOCKET_ERROR_AGAIN};
-        }));
+        });
 
     client_connection_->write(buffer_to_write, false);
     dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -1881,10 +1935,10 @@ TEST_P(ConnectionImplTest, BindFromSocketTest) {
   }
   auto option = std::make_shared<NiceMock<MockSocketOption>>();
   EXPECT_CALL(*option, setOption(_, Eq(envoy::config::core::v3::SocketOption::STATE_PREBIND)))
-      .WillOnce(Invoke([&](Socket& socket, envoy::config::core::v3::SocketOption::SocketState) {
+      .WillOnce([&](Socket& socket, envoy::config::core::v3::SocketOption::SocketState) {
         socket.connectionInfoProvider().setLocalAddress(new_source_address);
         return true;
-      }));
+      });
 
   socket_options_ = std::make_shared<Socket::Options>();
   socket_options_->emplace_back(std::move(option));
@@ -1931,6 +1985,76 @@ TEST_P(ConnectionImplTest, BindFailureTest) {
   EXPECT_THAT(client_connection_->transportFailureReason(), StartsWith("failed to bind to"));
 }
 
+// A client connection whose pre-bind socket option failed closes without connecting.
+TEST_P(ConnectionImplTest, PreBindFailureSkipsConnect) {
+  for (const bool skip_connect : {true, false}) {
+    SCOPED_TRACE(skip_connect);
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.client_connection_skip_connect_after_local_error",
+          skip_connect ? "true" : "false"}});
+    dispatcher_ = api_->allocateDispatcher("test_thread");
+
+    auto option = std::make_shared<NiceMock<MockSocketOption>>();
+    EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    auto options = std::make_shared<Socket::Options>();
+    options->push_back(option);
+    auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+    if (skip_connect) {
+      EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+    } else {
+      EXPECT_CALL(*transport_socket, connect(_)).WillOnce(Return(Api::SysCallIntResult{0, 0}));
+    }
+
+    ClientConnectionPtr client_connection =
+        dispatcher_->createClientConnection(Network::Test::getCanonicalLoopbackAddress(GetParam()),
+                                            nullptr, std::move(transport_socket), options, nullptr);
+    StrictMock<MockConnectionCallbacks> callbacks;
+    client_connection->addConnectionCallbacks(callbacks);
+    client_connection->connect();
+    if (skip_connect) {
+      // Callers such as the TCP health checker read the local address before the close.
+      const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+      ASSERT_NE(nullptr, local_address);
+      ASSERT_NE(nullptr, local_address->ip());
+      EXPECT_EQ(GetParam(), local_address->ip()->version());
+      EXPECT_EQ(0, local_address->ip()->port());
+      EXPECT_EQ("failed to apply pre-bind socket options",
+                client_connection->transportFailureReason());
+    }
+    EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  }
+}
+
+// A client connection whose bind failed closes without connecting, and still has a local address.
+TEST_P(ConnectionImplTest, BindFailureSkipsConnect) {
+  // Bind to an address of the other family, which fails.
+  const Address::InstanceConstSharedPtr source_address =
+      GetParam() == Network::Address::IpVersion::v6
+          ? Address::InstanceConstSharedPtr{new Address::Ipv4Instance(
+                TestUtility::getIpv4Loopback(), 0, nullptr)}
+          : Address::InstanceConstSharedPtr{new Address::Ipv6Instance("::1", 0, nullptr)};
+  dispatcher_ = api_->allocateDispatcher("test_thread");
+  auto transport_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  EXPECT_CALL(*transport_socket, connect(_)).Times(0);
+
+  ClientConnectionPtr client_connection = dispatcher_->createClientConnection(
+      Network::Test::getCanonicalLoopbackAddress(GetParam()), source_address,
+      std::move(transport_socket), nullptr, nullptr);
+  StrictMock<MockConnectionCallbacks> callbacks;
+  client_connection->addConnectionCallbacks(callbacks);
+  client_connection->connect();
+  const auto& local_address = client_connection->connectionInfoProvider().localAddress();
+  ASSERT_NE(nullptr, local_address);
+  ASSERT_NE(nullptr, local_address->ip());
+  EXPECT_EQ(GetParam(), local_address->ip()->version());
+  EXPECT_THAT(client_connection->transportFailureReason(), StartsWith("failed to bind to"));
+  EXPECT_CALL(callbacks, onEvent(ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
 // ReadOnCloseTest verifies that the read filter's onData function is invoked with available data
 // when the connection is closed.
 TEST_P(ConnectionImplTest, ReadOnCloseTest) {
@@ -1948,13 +2072,14 @@ TEST_P(ConnectionImplTest, ReadOnCloseTest) {
   EXPECT_CALL(*read_filter_, onNewConnection());
   EXPECT_CALL(*read_filter_, onData(_, _))
       .Times(1)
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(buffer_size, data.length());
         return FilterStatus::StopIteration;
-      }));
+      });
 
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
 
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -1971,11 +2096,11 @@ TEST_P(ConnectionImplTest, EmptyReadOnCloseTest) {
   EXPECT_CALL(*read_filter_, onNewConnection());
   EXPECT_CALL(*read_filter_, onData(_, _))
       .Times(1)
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(buffer_size, data.length());
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   client_connection_->write(data, false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
@@ -1989,7 +2114,6 @@ TEST_P(ConnectionImplTest, FlushWriteCloseTest) {
 
   InSequence s1;
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
   std::shared_ptr<MockReadFilter> client_read_filter(new NiceMock<MockReadFilter>());
@@ -2009,11 +2133,11 @@ TEST_P(ConnectionImplTest, FlushWriteCloseTest) {
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_CALL(*client_read_filter, onData(BufferString("data"), false))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
-        time_system_.setMonotonicTime(std::chrono::milliseconds(50));
+      .WillOnce([&]() -> FilterStatus {
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(50));
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose));
   server_connection_->close(ConnectionCloseType::FlushWrite);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -2034,7 +2158,6 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayCloseTest) {
 
   InSequence s1;
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
   std::shared_ptr<MockReadFilter> client_read_filter(new NiceMock<MockReadFilter>());
@@ -2048,19 +2171,19 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayCloseTest) {
 
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+      .WillOnce([&]() -> FilterStatus {
         // Advance time by 50ms; delayed close timer should _not_ trigger.
-        time_system_.setMonotonicTime(std::chrono::milliseconds(50));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(50));
         client_connection_->close(ConnectionCloseType::NoFlush);
         return FilterStatus::StopIteration;
-      }));
+      });
 
   // Client closes the connection so delayed close timer on the server conn should not fire.
   EXPECT_CALL(stats.delayed_close_timeouts_, inc()).Times(0);
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      .WillOnce([&]() -> void { dispatcher_->exit(); });
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -2075,17 +2198,15 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayRemoteCloseNotWithFilterManager) {
 
   InSequence s1;
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active
   Buffer::OwnedImpl client_data("test data");
@@ -2103,13 +2224,13 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayRemoteCloseNotWithFilterManager) {
 
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+      .WillOnce([&]() -> FilterStatus {
         // Advance time by 1000ms; delayed close timer should _not_ trigger
         // since the close() is gated by the filter manager.
-        time_system_.setMonotonicTime(std::chrono::milliseconds(1000));
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(1000));
         client_connection_->close(ConnectionCloseType::NoFlush);
         return FilterStatus::StopIteration;
-      }));
+      });
 
   // Nothing should happen since the filter hasn't finished the close.
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
@@ -2121,7 +2242,7 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayRemoteCloseNotWithFilterManager) {
   // Early remote close.
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      .WillOnce([&]() -> void { dispatcher_->exit(); });
   // File close event is not monitored until now.
   read_filter_->callbacks_->disableClose(false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -2148,22 +2269,20 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayCloseTimerTriggerTest) {
   Buffer::OwnedImpl data("Connection: Close");
   server_connection_->write(data, false);
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
-
   // The client _will not_ close the connection. Instead, expect the delayed close timer to
   // trigger on the server connection.
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
-        time_system_.setMonotonicTime(std::chrono::milliseconds(100));
+      .WillOnce([&]() -> FilterStatus {
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(100));
         return FilterStatus::StopIteration;
-      }));
+      });
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
   EXPECT_CALL(stats.delayed_close_timeouts_, inc());
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      .WillOnce([&]() -> void { dispatcher_->exit(); });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2186,8 +2305,6 @@ TEST_P(ConnectionImplTest, FlushWriteAfterFlushWriteAndDelayWithPendingWrite) {
   Buffer::OwnedImpl data("Connection: Close");
   server_connection_->write(data, false);
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
-
   // The delayed close timer will be enabled by this call. Data in the write buffer hasn't been
   // flushed yet since the dispatcher has not run.
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
@@ -2201,13 +2318,13 @@ TEST_P(ConnectionImplTest, FlushWriteAfterFlushWriteAndDelayWithPendingWrite) {
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
-        time_system_.setMonotonicTime(std::chrono::milliseconds(100));
+      .WillOnce([&]() -> FilterStatus {
+        time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(100));
         return FilterStatus::StopIteration;
-      }));
+      });
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      .WillOnce([&]() -> void { dispatcher_->exit(); });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2233,10 +2350,10 @@ TEST_P(ConnectionImplTest, FlushWriteAfterFlushWriteAndDelayWithoutPendingWrite)
   server_connection_->close(ConnectionCloseType::FlushWriteAndDelay);
   EXPECT_CALL(*client_read_filter, onData(BufferString("Connection: Close"), false))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> FilterStatus {
+      .WillOnce([&]() -> FilterStatus {
         dispatcher_->exit();
         return FilterStatus::StopIteration;
-      }));
+      });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // The write buffer has been flushed and a delayed close timer has been set. The socket close
@@ -2246,7 +2363,7 @@ TEST_P(ConnectionImplTest, FlushWriteAfterFlushWriteAndDelayWithoutPendingWrite)
   EXPECT_CALL(stats.delayed_close_timeouts_, inc()).Times(0);
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      .WillOnce([&]() -> void { dispatcher_->exit(); });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2258,18 +2375,16 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayConfigDisabledTest) {
   NiceMock<MockConnectionCallbacks> callbacks;
   NiceMock<Event::MockDispatcher> dispatcher;
   EXPECT_CALL(dispatcher.buffer_factory_, createBuffer_(_, _, _))
-      .WillRepeatedly(
-          Invoke([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                    absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-            return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                               std::move(above_overflow));
-          }));
+      .WillRepeatedly([](absl::AnyInvocable<void()> below_low,
+                         absl::AnyInvocable<void()> above_high,
+                         absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+        return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                           std::move(above_overflow));
+      });
   IoHandlePtr io_handle = std::make_unique<Network::Test::IoSocketHandlePlatformImpl>(0);
   std::unique_ptr<Network::ConnectionImpl> server_connection(new Network::ConnectionImpl(
       dispatcher, std::make_unique<ConnectionSocketImpl>(std::move(io_handle), nullptr, nullptr),
       std::make_unique<NiceMock<MockTransportSocket>>(), stream_info_, true));
-
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // Ensure the delayed close timer is not created when the delayedCloseTimeout config value is
   // set to 0.
@@ -2283,7 +2398,7 @@ TEST_P(ConnectionImplTest, FlushWriteAndDelayConfigDisabledTest) {
   server_connection->close(ConnectionCloseType::FlushWriteAndDelay);
   // Advance time by a value larger than the delayed close timeout default (1000ms). This would
   // trigger the delayed close timer callback if set.
-  time_system_.setMonotonicTime(std::chrono::milliseconds(10000));
+  time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(10000));
 
   // Since the delayed close timer never triggers, the connection never closes. Close it here to
   // end the test cleanly due to the (fd == -1) assert in ~ConnectionImpl().
@@ -2313,12 +2428,12 @@ TEST_P(ConnectionImplTest, DelayedCloseTimerResetWithPendingWriteBufferFlushes) 
   server_connection->setDelayedCloseTimeout(timeout);
 
   EXPECT_CALL(*mocks.file_event_, activate(Event::FileReadyType::Write))
-      .WillOnce(Invoke(*mocks.file_ready_cb_));
+      .WillOnce(*mocks.file_ready_cb_);
   EXPECT_CALL(*transport_socket, doWrite(BufferString("data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance&, bool) -> IoResult {
         // Do not drain the buffer and return 0 bytes processed to simulate backpressure.
         return IoResult{PostIoAction::KeepOpen, 0, false};
-      }));
+      });
   Buffer::OwnedImpl data("data");
   server_connection->write(data, false);
 
@@ -2328,22 +2443,22 @@ TEST_P(ConnectionImplTest, DelayedCloseTimerResetWithPendingWriteBufferFlushes) 
   // The write ready event cb (ConnectionImpl::onWriteReady()) will reset the timer to its
   // original timeout value to avoid triggering while the write buffer is being actively flushed.
   EXPECT_CALL(*transport_socket, doWrite(BufferString("data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> IoResult {
         // Partial flush.
         uint64_t bytes_drained = 1;
         buffer.drain(bytes_drained);
         return IoResult{PostIoAction::KeepOpen, bytes_drained, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _));
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
   EXPECT_CALL(*transport_socket, doWrite(BufferString("ata"), _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> IoResult {
         // Flush the entire buffer.
         uint64_t bytes_drained = buffer.length();
         buffer.drain(buffer.length());
         return IoResult{PostIoAction::KeepOpen, bytes_drained, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _));
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
@@ -2374,12 +2489,12 @@ TEST_P(ConnectionImplTest, IgnoreSpuriousFdWriteEventsDuringFlushWriteAndDelay) 
   server_connection->setDelayedCloseTimeout(timeout);
 
   EXPECT_CALL(*mocks.file_event_, activate(Event::FileReadyType::Write))
-      .WillOnce(Invoke(*mocks.file_ready_cb_));
+      .WillOnce(*mocks.file_ready_cb_);
   EXPECT_CALL(*transport_socket, doWrite(BufferString("data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance&, bool) -> IoResult {
         // Do not drain the buffer and return 0 bytes processed to simulate backpressure.
         return IoResult{PostIoAction::KeepOpen, 0, false};
-      }));
+      });
   Buffer::OwnedImpl data("data");
   server_connection->write(data, false);
 
@@ -2389,54 +2504,54 @@ TEST_P(ConnectionImplTest, IgnoreSpuriousFdWriteEventsDuringFlushWriteAndDelay) 
   // The write ready event cb (ConnectionImpl::onWriteReady()) will reset the timer to its
   // original timeout value to avoid triggering while the write buffer is being actively flushed.
   EXPECT_CALL(*transport_socket, doWrite(BufferString("data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> IoResult {
         // Partial flush.
         uint64_t bytes_drained = 1;
         buffer.drain(bytes_drained);
         return IoResult{PostIoAction::KeepOpen, bytes_drained, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _));
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
   // Handle a write event and drain 0 bytes from the buffer. Verify that the timer is not reset.
   EXPECT_CALL(*transport_socket, doWrite(BufferString("ata"), _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance&, bool) -> IoResult {
         // Don't consume any bytes.
         return IoResult{PostIoAction::KeepOpen, 0, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _)).Times(0);
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
   // Handle a write event and drain the remainder of the buffer. Verify that the timer is reset.
   EXPECT_CALL(*transport_socket, doWrite(BufferString("ata"), _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> IoResult {
         // Flush the entire buffer.
         ASSERT(buffer.length() > 0);
         uint64_t bytes_drained = buffer.length();
         buffer.drain(buffer.length());
         EXPECT_EQ(server_connection->state(), Connection::State::Closing);
         return IoResult{PostIoAction::KeepOpen, bytes_drained, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _));
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
   // Handle a write event after entering the half-closed state. Verify that the timer is not reset
   // because write consumed 0 bytes from the empty buffer.
   EXPECT_CALL(*transport_socket, doWrite(BufferString(""), _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance&, bool) -> IoResult {
         EXPECT_EQ(server_connection->state(), Connection::State::Closing);
         return IoResult{PostIoAction::KeepOpen, 0, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _)).Times(0);
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
   // Handle a write event that somehow drains bytes from an empty output buffer. Since
   // some bytes were consumed, the timer is reset.
   EXPECT_CALL(*transport_socket, doWrite(BufferString(""), _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance&, bool) -> IoResult {
         EXPECT_EQ(server_connection->state(), Connection::State::Closing);
         return IoResult{PostIoAction::KeepOpen, 1, false};
-      }));
+      });
   EXPECT_CALL(*mocks.timer_, enableTimer(timeout, _));
   EXPECT_OK((*mocks.file_ready_cb_)(Event::FileReadyType::Write));
 
@@ -2462,14 +2577,14 @@ TEST_P(ConnectionImplTest, DelayedCloseTimeoutDisableOnSocketClose) {
 
   Buffer::OwnedImpl data("data");
   EXPECT_CALL(*mocks.file_event_, activate(Event::FileReadyType::Write))
-      .WillOnce(Invoke(*mocks.file_ready_cb_));
+      .WillOnce(*mocks.file_ready_cb_);
   // The buffer must be drained when write() is called on the connection to allow the close() to
   // enable the timer.
   EXPECT_CALL(*transport_socket, doWrite(BufferString("data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> IoResult {
         buffer.drain(buffer.length());
         return IoResult{PostIoAction::KeepOpen, buffer.length(), false};
-      }));
+      });
   server_connection->write(data, false);
   EXPECT_CALL(*mocks.timer_, enableTimer(_, _));
   // Enable the delayed close timer.
@@ -2502,14 +2617,14 @@ TEST_P(ConnectionImplTest, DelayedCloseTimeoutNullStats) {
 
   Buffer::OwnedImpl data("data");
   EXPECT_CALL(*mocks.file_event_, activate(Event::FileReadyType::Write))
-      .WillOnce(Invoke(*mocks.file_ready_cb_));
+      .WillOnce(*mocks.file_ready_cb_);
   // The buffer must be drained when write() is called on the connection to allow the close() to
   // enable the timer.
   EXPECT_CALL(*transport_socket, doWrite(BufferString("data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> IoResult {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> IoResult {
         buffer.drain(buffer.length());
         return IoResult{PostIoAction::KeepOpen, buffer.length(), false};
-      }));
+      });
   server_connection->write(data, false);
 
   EXPECT_CALL(*mocks.timer_, enableTimer(_, _));
@@ -2586,7 +2701,9 @@ TEST_P(ConnectionImplTest, NetworkConnectionDumpsWithoutAllocatingMemory) {
   // Check connection data
   EXPECT_THAT(ostream.contents(), HasSubstr("ConnectionImpl"));
   EXPECT_THAT(ostream.contents(),
-              HasSubstr("connecting_: 0, bind_error_: 0, state(): Open, read_buffer_limit_: 0"));
+              HasSubstr("connecting_: 0, bind_error_: 0, state(): Open, read_buffer_limit_: 0, "
+                        "in_write_ready_: 0, flushing_before_secure_transport_: 0, "
+                        "secure_transport_started_: 0, write_buffer_->length(): 0"));
   // Check socket starts dumping
   EXPECT_THAT(ostream.contents(), HasSubstr("ListenSocketImpl"));
 
@@ -2697,8 +2814,9 @@ TEST_P(ConnectionImplCloseTest, DefaultCloseSkipsFilterManager) {
   server_connection_->close(ConnectionCloseType::NoFlush);
 
   // We should see the local close propagate to the client side
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2713,13 +2831,12 @@ TEST_P(ConnectionImplCloseTest, EnabledCloseGoesViaFilterManager) {
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        filter_invoked = true;
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    filter_invoked = true;
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl data("test data");
@@ -2743,8 +2860,9 @@ TEST_P(ConnectionImplCloseTest, EnabledCloseGoesViaFilterManager) {
   read_filter_->callbacks_->disableClose(false);
 
   // Client should see the close.
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2760,13 +2878,13 @@ TEST_P(ConnectionImplCloseTest, IgnoreDisableCloseViaFilterManagerRuntime) {
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
   EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& buffer, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& buffer, bool) -> FilterStatus {
         filter_invoked = true;
         buffer.drain(buffer.length());
         dispatcher_->exit();
         read_filter_->callbacks_->disableClose(true);
         return FilterStatus::StopIteration;
-      }));
+      });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl data("test data");
@@ -2786,7 +2904,7 @@ TEST_P(ConnectionImplCloseTest, IgnoreDisableCloseViaFilterManagerRuntime) {
 
   EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
       .Times(1)
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+      .WillOnce([&]() -> void { dispatcher_->exit(); });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2803,8 +2921,9 @@ TEST_P(ConnectionImplCloseTest, AbortBypassesFilterManager) {
   server_connection_->close(ConnectionCloseType::Abort);
 
   // Client should see the close.
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2821,8 +2940,9 @@ TEST_P(ConnectionImplCloseTest, NoFlushBypassesFilterManager) {
   server_connection_->close(ConnectionCloseType::NoFlush);
 
   // Client should see the close
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2843,8 +2963,9 @@ TEST_P(ConnectionImplCloseTest, AbortWithPendingData) {
 
   // Client should see close without receiving the data
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2860,8 +2981,9 @@ TEST_P(ConnectionImplCloseTest, AbortResetCloseBehavior) {
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   server_connection_->close(ConnectionCloseType::AbortReset);
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -2875,17 +2997,15 @@ TEST_P(ConnectionImplCloseTest, FlushWriteAndDelayThroughFilterManager) {
   bool filter_invoked = false;
 
   server_connection_->setDelayedCloseTimeout(std::chrono::milliseconds(1000));
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        filter_invoked = true;
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    filter_invoked = true;
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active
   Buffer::OwnedImpl data("test data");
@@ -2902,10 +3022,11 @@ TEST_P(ConnectionImplCloseTest, FlushWriteAndDelayThroughFilterManager) {
   // Now allow the filter to continue, which should allow the delayed close to progress
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   read_filter_->callbacks_->disableClose(false);
-  time_system_.setMonotonicTime(std::chrono::milliseconds(1100));
+  time_system_.advanceTimeAsyncImpl(std::chrono::milliseconds(1100));
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
 
   // Run the event loop until the close completes
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -2918,16 +3039,13 @@ TEST_P(ConnectionImplCloseTest, RemoteCloseThroughFilterManagerNoMoreWrite) {
       {{"envoy.reloadable_features.connection_close_through_filter_manager", "true"}});
   setUpBasicFilterChain();
 
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
-
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active
   Buffer::OwnedImpl data("data");
@@ -2946,8 +3064,9 @@ TEST_P(ConnectionImplCloseTest, RemoteCloseThroughFilterManagerNoMoreWrite) {
   EXPECT_TRUE(dead_data.length() == 9);
 
   // Now allow the filter to continue.
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   read_filter_->callbacks_->disableClose(false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -2959,16 +3078,14 @@ TEST_P(ConnectionImplCloseTest, RemoteCloseThroughFilterManagerWithRawWrite) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.connection_close_through_filter_manager", "true"}});
   setUpBasicFilterChain();
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active
   Buffer::OwnedImpl data("test data");
@@ -2986,8 +3103,9 @@ TEST_P(ConnectionImplCloseTest, RemoteCloseThroughFilterManagerWithRawWrite) {
   EXPECT_TRUE(dead_data.length() == 9);
 
   // Now allow the filter to continue.
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   read_filter_->callbacks_->disableClose(false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -2998,16 +3116,14 @@ TEST_P(ConnectionImplCloseTest, LocalCloseThroughFilterManagerWithRawWrite) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.connection_close_through_filter_manager", "true"}});
   setUpBasicFilterChain();
-  time_system_.setMonotonicTime(std::chrono::milliseconds(0));
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active
   Buffer::OwnedImpl data("test data");
@@ -3026,16 +3142,17 @@ TEST_P(ConnectionImplCloseTest, LocalCloseThroughFilterManagerWithRawWrite) {
 
   // Verify that client can still get the data.
   EXPECT_CALL(*client_read_filter_, onData(BufferString("test data"), _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
         dispatcher_->exit();
         return FilterStatus::Continue;
-      }));
+      });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // Now allow the filter to continue.
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   read_filter_->callbacks_->disableClose(false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -3051,13 +3168,12 @@ TEST_P(ConnectionImplCloseTest, LocalCloseThroughFilterManagerNoMoreWrite) {
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        filter_invoked = true;
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    filter_invoked = true;
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl data("test data");
@@ -3086,8 +3202,9 @@ TEST_P(ConnectionImplCloseTest, LocalCloseThroughFilterManagerNoMoreWrite) {
   read_filter_->callbacks_->disableClose(false);
 
   // Client should see the close.
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
 
@@ -3099,13 +3216,12 @@ TEST_P(ConnectionImplCloseTest, SkipReadWhenClosingThroughFilterManager) {
   setUpBasicFilterChain();
   bool filter_invoked = false;
 
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        filter_invoked = true;
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    filter_invoked = true;
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl data("test data");
@@ -3136,8 +3252,9 @@ TEST_P(ConnectionImplCloseTest, SkipReadWhenClosingThroughFilterManager) {
   EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose));
   read_filter_->callbacks_->disableClose(false);
 
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
 
   // Run the event loop until the close completes.
   dispatcher_->run(Event::Dispatcher::RunType::Block);
@@ -3157,13 +3274,12 @@ TEST_P(ConnectionImplCloseTest, HalfCloseRemoteWithFilterManager) {
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        filter_invoked = true;
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    filter_invoked = true;
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl data("test data");
@@ -3181,12 +3297,11 @@ TEST_P(ConnectionImplCloseTest, HalfCloseRemoteWithFilterManager) {
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl end_data("ending data");
@@ -3197,8 +3312,9 @@ TEST_P(ConnectionImplCloseTest, HalfCloseRemoteWithFilterManager) {
   EXPECT_EQ(server_connection_->state(), Connection::State::Open);
 
   // Now allow the socket close.
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   read_filter_->callbacks_->disableClose(false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -3217,13 +3333,12 @@ TEST_P(ConnectionImplCloseTest, HalfCloseLocalWithFilterManager) {
 
   // We expect onData to be called when we send data.
   // We'll disable close and return StopIteration.
-  EXPECT_CALL(*read_filter_, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool) -> FilterStatus {
-        filter_invoked = true;
-        dispatcher_->exit();
-        read_filter_->callbacks_->disableClose(true);
-        return FilterStatus::StopIteration;
-      }));
+  EXPECT_CALL(*read_filter_, onData(_, _)).WillOnce([&](Buffer::Instance&, bool) -> FilterStatus {
+    filter_invoked = true;
+    dispatcher_->exit();
+    read_filter_->callbacks_->disableClose(true);
+    return FilterStatus::StopIteration;
+  });
 
   // Write some data from client to server to make sure read filter is active.
   Buffer::OwnedImpl data("test data");
@@ -3236,12 +3351,12 @@ TEST_P(ConnectionImplCloseTest, HalfCloseLocalWithFilterManager) {
   // First, client sends its half-close (end_stream=true)
   // We expect onData with end_stream=true to be called.
   EXPECT_CALL(*read_filter_, onData(_, true))
-      .WillOnce(Invoke([&](Buffer::Instance&, bool end_stream) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance&, bool end_stream) -> FilterStatus {
         EXPECT_TRUE(end_stream);
         dispatcher_->exit();
         read_filter_->callbacks_->disableClose(true);
         return FilterStatus::StopIteration;
-      }));
+      });
 
   Buffer::OwnedImpl empty_buffer;
   client_connection_->write(empty_buffer, true);
@@ -3251,16 +3366,18 @@ TEST_P(ConnectionImplCloseTest, HalfCloseLocalWithFilterManager) {
   EXPECT_EQ(server_connection_->state(), Connection::State::Open);
 
   // The client should receive the half-close from server.
-  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 
   // Verify connection is still in Open state since it's managed by filter manager.
   EXPECT_EQ(server_connection_->state(), Connection::State::Open);
 
   // The server should now see the complete close after continueClosing.
-  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose))
-      .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+  EXPECT_CALL(server_callbacks_, onEvent(ConnectionEvent::LocalClose)).WillOnce([&]() -> void {
+    dispatcher_->exit();
+  });
   read_filter_->callbacks_->disableClose(false);
   dispatcher_->run(Event::Dispatcher::RunType::Block);
 }
@@ -3276,21 +3393,21 @@ public:
   void initializeConnection() {
     EXPECT_CALL(dispatcher_, isThreadSafe()).WillRepeatedly(Return(true));
     EXPECT_CALL(dispatcher_.buffer_factory_, createBuffer_(_, _, _))
-        .WillRepeatedly(
-            Invoke([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                      absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                                 std::move(above_overflow));
-            }));
+        .WillRepeatedly([](absl::AnyInvocable<void()> below_low,
+                           absl::AnyInvocable<void()> above_high,
+                           absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+          return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                             std::move(above_overflow));
+        });
 
     file_event_ = new NiceMock<Event::MockFileEvent>;
     EXPECT_CALL(dispatcher_, createFileEvent_(0, _, _, _))
         .WillOnce(DoAll(SaveArg<1>(&file_ready_cb_), Return(file_event_)));
     transport_socket_ = new NiceMock<MockTransportSocket>;
     EXPECT_CALL(*transport_socket_, setTransportSocketCallbacks(_))
-        .WillOnce(Invoke([this](TransportSocketCallbacks& callbacks) {
+        .WillOnce([this](TransportSocketCallbacks& callbacks) {
           transport_socket_callbacks_ = &callbacks;
-        }));
+        });
     IoHandlePtr io_handle = std::make_unique<Network::Test::IoSocketHandlePlatformImpl>(0);
     connection_ = std::make_unique<ConnectionImpl>(
         dispatcher_, std::make_unique<ConnectionSocketImpl>(std::move(io_handle), nullptr, nullptr),
@@ -3410,11 +3527,10 @@ TEST_F(MockTransportConnectionImplTest, ReadBufferResumeAfterReadDisable) {
   connection_->enableHalfClose(true);
   connection_->addReadFilter(read_filter);
 
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("0123");
-        return {PostIoAction::KeepOpen, 4, false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("0123");
+    return {PostIoAction::KeepOpen, 4, false};
+  });
   // Buffer is under the read limit, expect no changes to the file event registration.
   EXPECT_CALL(*file_event_, setEnabled(_)).Times(0);
   EXPECT_CALL(*read_filter, onNewConnection()).WillOnce(Return(FilterStatus::Continue));
@@ -3423,11 +3539,10 @@ TEST_F(MockTransportConnectionImplTest, ReadBufferResumeAfterReadDisable) {
   EXPECT_FALSE(connection_->shouldDrainReadBuffer());
 
   // Do a second read to hit the read limit.
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("4");
-        return {PostIoAction::KeepOpen, 1, false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("4");
+    return {PostIoAction::KeepOpen, 1, false};
+  });
   // Buffer is exactly at the read limit, expect no changes to the file event registration.
   EXPECT_CALL(*file_event_, setEnabled(_)).Times(0);
   EXPECT_CALL(*read_filter, onData(_, false)).WillOnce(Return(FilterStatus::Continue));
@@ -3435,11 +3550,10 @@ TEST_F(MockTransportConnectionImplTest, ReadBufferResumeAfterReadDisable) {
   EXPECT_TRUE(connection_->shouldDrainReadBuffer());
 
   // Do a third read to trigger the high watermark.
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("5");
-        return {PostIoAction::KeepOpen, 1, false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("5");
+    return {PostIoAction::KeepOpen, 1, false};
+  });
   // Expect a change to the event mask when going over the read limit.
   EXPECT_CALL(*file_event_, setEnabled(Event::FileReadyType::Write));
   EXPECT_CALL(*read_filter, onData(_, false)).WillOnce(Return(FilterStatus::Continue));
@@ -3461,11 +3575,11 @@ TEST_F(MockTransportConnectionImplTest, ReadBufferResumeAfterReadDisable) {
   // Expect no transport reads.
   EXPECT_CALL(*transport_socket_, doRead(_)).Times(0);
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillRepeatedly([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(6, data.length());
         data.drain(data.length() - 1);
         return FilterStatus::Continue;
-      }));
+      });
   // Partial drain of the read buffer below low watermark triggers an update to the fd enabled mask
   // and a read activate since the read buffer is not empty.
   EXPECT_CALL(*file_event_, setEnabled(Event::FileReadyType::Read | Event::FileReadyType::Write));
@@ -3477,11 +3591,11 @@ TEST_F(MockTransportConnectionImplTest, ReadBufferResumeAfterReadDisable) {
   EXPECT_CALL(*transport_socket_, doRead(_))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillRepeatedly([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(1, data.length());
         data.drain(1);
         return FilterStatus::Continue;
-      }));
+      });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
   EXPECT_FALSE(connection_->shouldDrainReadBuffer());
 
@@ -3508,12 +3622,11 @@ TEST_F(MockTransportConnectionImplTest, ResumeWhileAndAfterReadDisable) {
 
   // Add some data to the read buffer and also call setTransportSocketIsReadable to mimic what
   // transport sockets are expected to do when the read buffer high watermark is hit.
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([this](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("0123456789");
-        connection_->setTransportSocketIsReadable();
-        return {PostIoAction::KeepOpen, 10, false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("0123456789");
+    connection_->setTransportSocketIsReadable();
+    return {PostIoAction::KeepOpen, 10, false};
+  });
   // Expect a change to the event mask when hitting the read buffer high-watermark.
   EXPECT_CALL(*file_event_, setEnabled(Event::FileReadyType::Write));
   // The setTransportSocketIsReadable does not call activate because read_disable_count_ > 0 due to
@@ -3539,11 +3652,11 @@ TEST_F(MockTransportConnectionImplTest, ResumeWhileAndAfterReadDisable) {
   // when read is re-enabled due to going under the low watermark.
   EXPECT_CALL(*transport_socket_, doRead(_)).Times(0);
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillRepeatedly(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillRepeatedly([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(10, data.length());
         data.drain(data.length());
         return FilterStatus::Continue;
-      }));
+      });
   // The buffer is fully drained. Expect a read activation because setTransportSocketIsReadable set
   // transport_wants_read_ and no transport doRead calls have happened.
   EXPECT_CALL(*file_event_, setEnabled(Event::FileReadyType::Read | Event::FileReadyType::Write));
@@ -3573,35 +3686,33 @@ TEST_F(MockTransportConnectionImplTest, ServerLargeReadResetClose) {
   std::shared_ptr<MockReadFilter> read_filter(new StrictMock<MockReadFilter>());
   connection_->addReadFilter(read_filter);
 
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("01234");
-        return {PostIoAction::KeepOpen, 5, false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("01234");
+    return {PostIoAction::KeepOpen, 5, false};
+  });
 
   EXPECT_CALL(*read_filter, onNewConnection()).WillOnce(Return(FilterStatus::Continue));
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(5, data.length());
         data.drain(data.length());
         return FilterStatus::Continue;
-      }));
+      });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
 
   // This simulates the socket do {...} while read when there is processed data
   // with the last rest flag.
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("5678");
-        return {PostIoAction::Close, 4, false, Api::IoError::IoErrorCode::ConnectionReset};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("5678");
+    return {PostIoAction::Close, 4, false, Api::IoError::IoErrorCode::ConnectionReset};
+  });
 
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(4, data.length());
         data.drain(data.length());
         return FilterStatus::Continue;
-      }));
+      });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
 }
 
@@ -3617,36 +3728,34 @@ TEST_F(MockTransportConnectionImplTest, ServerReadResetCloseFinalDisableClose) {
   std::shared_ptr<MockReadFilter> read_filter(new StrictMock<MockReadFilter>());
   connection_->addReadFilter(read_filter);
 
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("01234");
-        return {PostIoAction::KeepOpen, 5, false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("01234");
+    return {PostIoAction::KeepOpen, 5, false};
+  });
 
   EXPECT_CALL(*read_filter, onNewConnection()).WillOnce(Return(FilterStatus::Continue));
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(5, data.length());
         data.drain(data.length());
         return FilterStatus::Continue;
-      }));
+      });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
 
   // This simulates the socket do {...} while read when there is processed data
   // with the last rest flag.
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([](Buffer::Instance& buffer) -> IoResult {
-        buffer.add("5678");
-        return {PostIoAction::Close, 4, false, Api::IoError::IoErrorCode::ConnectionReset};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([](Buffer::Instance& buffer) -> IoResult {
+    buffer.add("5678");
+    return {PostIoAction::Close, 4, false, Api::IoError::IoErrorCode::ConnectionReset};
+  });
 
   EXPECT_CALL(*read_filter, onData(_, _))
-      .WillOnce(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterStatus {
         EXPECT_EQ(4, data.length());
         data.drain(data.length());
         read_filter->callbacks_->disableClose(true);
         return FilterStatus::StopIteration;
-      }));
+      });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
   EXPECT_EQ(connection_->state(), Connection::State::Open);
   read_filter->callbacks_->disableClose(false);
@@ -3812,9 +3921,9 @@ TEST_F(MockTransportConnectionImplTest, FullCloseWrite) {
   initializeConnection();
   const std::string val("some data");
   Buffer::OwnedImpl buffer(val);
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString(val), false))
-      .WillOnce(Invoke(simulateSuccessfulWrite));
+      .WillOnce(simulateSuccessfulWrite);
   connection_->write(buffer, false);
 }
 
@@ -3822,16 +3931,15 @@ TEST_F(MockTransportConnectionImplTest, FullCloseWrite) {
 TEST_F(MockTransportConnectionImplTest, HalfCloseWrite) {
   initializeConnection();
   connection_->enableHalfClose(true);
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write))
-      .WillRepeatedly(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillRepeatedly(file_ready_cb_);
 
   const std::string val("some data");
   Buffer::OwnedImpl buffer(val);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString(val), false))
-      .WillOnce(Invoke(simulateSuccessfulWrite));
+      .WillOnce(simulateSuccessfulWrite);
   connection_->write(buffer, false);
 
-  EXPECT_CALL(*transport_socket_, doWrite(_, true)).WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, doWrite(_, true)).WillOnce(simulateSuccessfulWrite);
   connection_->write(buffer, true);
 }
 
@@ -3863,7 +3971,7 @@ TEST_F(MockTransportConnectionImplTest, BothHalfCloseReadFirst) {
   Buffer::OwnedImpl buffer;
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(callbacks_, onEvent(ConnectionEvent::LocalClose));
   connection_->write(buffer, true);
 }
@@ -3879,7 +3987,7 @@ TEST_F(MockTransportConnectionImplTest, BothHalfCloseWriteFirst) {
   Buffer::OwnedImpl buffer;
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   connection_->write(buffer, true);
 
   EXPECT_CALL(*transport_socket_, doRead(_))
@@ -3900,7 +4008,7 @@ TEST_F(MockTransportConnectionImplTest, BothHalfCloseWritesNotFlushedWriteFirst)
   Buffer::OwnedImpl buffer("data");
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   connection_->write(buffer, true);
 
   EXPECT_CALL(*transport_socket_, doRead(_))
@@ -3908,7 +4016,7 @@ TEST_F(MockTransportConnectionImplTest, BothHalfCloseWritesNotFlushedWriteFirst)
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
 
   EXPECT_CALL(callbacks_, onEvent(ConnectionEvent::LocalClose));
-  EXPECT_CALL(*transport_socket_, doWrite(_, true)).WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, doWrite(_, true)).WillOnce(simulateSuccessfulWrite);
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
 }
 
@@ -3928,15 +4036,15 @@ TEST_F(MockTransportConnectionImplTest, BothHalfCloseWritesNotFlushedReadFirst) 
   Buffer::OwnedImpl buffer("data");
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   connection_->write(buffer, true);
 
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
-      .WillOnce(Invoke([](Buffer::Instance& data, bool) -> IoResult {
+      .WillOnce([](Buffer::Instance& data, bool) -> IoResult {
         uint64_t len = data.length();
         data.drain(len);
         return {PostIoAction::KeepOpen, len, false};
-      }));
+      });
   EXPECT_CALL(callbacks_, onEvent(ConnectionEvent::LocalClose));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
 }
@@ -3954,11 +4062,10 @@ TEST_F(MockTransportConnectionImplTest, ReadEndStreamStopIteration) {
 
   EXPECT_CALL(*read_filter1, onNewConnection()).WillOnce(Return(FilterStatus::Continue));
   EXPECT_CALL(*read_filter2, onNewConnection()).WillOnce(Return(FilterStatus::Continue));
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([val](Buffer::Instance& buffer) -> IoResult {
-        buffer.add(val.c_str(), val.size());
-        return {PostIoAction::KeepOpen, val.size(), true};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([val](Buffer::Instance& buffer) -> IoResult {
+    buffer.add(val.c_str(), val.size());
+    return {PostIoAction::KeepOpen, val.size(), true};
+  });
 
   EXPECT_CALL(*read_filter1, onData(BufferString(val), true))
       .WillOnce(Return(FilterStatus::StopIteration));
@@ -4002,7 +4109,7 @@ TEST_F(MockTransportConnectionImplTest, WriteReadyOnConnected) {
   // Queue up some data in write buffer, simulating what happens in SSL handshake.
   const std::string val("some data");
   Buffer::OwnedImpl buffer(val);
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString(val), false))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   connection_->write(buffer, false);
@@ -4010,10 +4117,10 @@ TEST_F(MockTransportConnectionImplTest, WriteReadyOnConnected) {
   // A read event happens, resulting in handshake completion and
   // raiseEvent(Network::ConnectionEvent::Connected). Since we have data queued
   // in the write buffer, we should see a doWrite with this data.
-  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce(InvokeWithoutArgs([this] {
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this] {
     transport_socket_callbacks_->raiseEvent(Network::ConnectionEvent::Connected);
     return IoResult{PostIoAction::KeepOpen, 0, false};
-  }));
+  });
   EXPECT_CALL(*transport_socket_, doWrite(BufferString(val), false))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
@@ -4029,7 +4136,7 @@ TEST_F(MockTransportConnectionImplTest, FlushWriteBufferAndRtt) {
   // Queue up some data in write buffer.
   const std::string val("some data");
   Buffer::OwnedImpl buffer(val);
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString(val), false))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   connection_->write(buffer, false);
@@ -4038,15 +4145,436 @@ TEST_F(MockTransportConnectionImplTest, FlushWriteBufferAndRtt) {
   connection_->lastRoundTripTime();
 
   // A read event triggers underlying socket to ask for more data.
-  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce(InvokeWithoutArgs([this] {
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this] {
     transport_socket_callbacks_->flushWriteBuffer();
     return IoResult{PostIoAction::KeepOpen, 0, false};
-  }));
+  });
   EXPECT_CALL(*transport_socket_, doWrite(BufferString(val), false))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, true}));
+}
+
+// Writes the first 4 bytes of the buffer, as a socket does when its send buffer is nearly full.
+IoResult simulatePartialWrite(Buffer::Instance& buffer, bool) {
+  buffer.drain(4);
+  return {PostIoAction::KeepOpen, 4, false};
+}
+
+// Clear-text bytes still buffered when the switch is requested are written through the transport
+// socket before it is asked to switch. Bytes written after the switch are not written by a later
+// call, which still reaches the transport socket.
+TEST_F(MockTransportConnectionImplTest, SecureTransportWritesBufferedClearTextFirst) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  {
+    InSequence s;
+    EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+        .WillOnce(Invoke(simulateSuccessfulWrite));
+    EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  }
+  EXPECT_TRUE(connection_->startSecureTransport());
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  Buffer::OwnedImpl secure("secure");
+  connection_->write(secure, false);
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+  // The close in the fixture's destructor writes what is left.
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+}
+
+// A write filter requests the switch while its bytes are still in the filter chain. They reach
+// the write buffer only after the chain returns, so the switch is refused and they stay
+// clear-text.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromWriteFilterWithBytes) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// The same refusal applies to bytes that a filter injects back into the write filter chain.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromInjectedWriteWithBytes) {
+  initializeConnection();
+  auto injecting_filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  auto switching_filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(switching_filter);
+  connection_->addWriteFilter(injecting_filter);
+
+  EXPECT_CALL(*injecting_filter, onWrite(BufferString("clear-text"), false))
+      .WillOnce([&](Buffer::Instance& buffer, bool end_stream) {
+        Buffer::OwnedImpl injected;
+        injected.move(buffer);
+        injecting_filter->write_callbacks_->injectWriteDataToFilterChain(injected, end_stream);
+        return FilterStatus::StopIteration;
+      });
+  EXPECT_CALL(*switching_filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// A nested write with no bytes does not hide the bytes that the outer filter iteration holds.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhileOuterWriteFilterHoldsBytes) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    Buffer::OwnedImpl empty;
+    connection_->write(empty, false);
+    // The outer iteration holds its bytes again once the nested write has returned.
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*filter, onWrite(BufferString(""), false)).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+}
+
+// After the first switch, bytes in the write filter chain belong to the secure phase, so a request
+// from a write filter that holds bytes is not refused.
+TEST_F(MockTransportConnectionImplTest, SecureTransportFromWriteFilterWithBytesAfterSwitch) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(2).WillRepeatedly(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+
+  EXPECT_CALL(*filter, onWrite(BufferString("secure"), false)).WillOnce([this] {
+    EXPECT_TRUE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  Buffer::OwnedImpl secure("secure");
+  connection_->write(secure, false);
+}
+
+// A write filter that consumed its bytes leaves nothing to send in clear-text, so it can switch.
+TEST_F(MockTransportConnectionImplTest, SecureTransportAllowedAfterWriteFilterDrainsBytes) {
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false))
+      .WillOnce([this](Buffer::Instance& buffer, bool) {
+        buffer.drain(buffer.length());
+        EXPECT_TRUE(connection_->startSecureTransport());
+        return FilterStatus::Continue;
+      });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+}
+
+// With the runtime guard off, a request from a write filter goes to the transport socket as before.
+TEST_F(MockTransportConnectionImplTest,
+       SecureTransportDelegatedFromWriteFilterWithRuntimeGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  initializeConnection();
+  auto filter = std::make_shared<StrictMock<MockWriteFilter>>();
+  connection_->addWriteFilter(filter);
+
+  EXPECT_CALL(*filter, onWrite(BufferString("clear-text"), false)).WillOnce([this] {
+    EXPECT_TRUE(connection_->startSecureTransport());
+    return FilterStatus::Continue;
+  });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+}
+
+// When the socket takes only part of the clear-text bytes, the switch is refused so that the rest
+// is not encrypted. A later call succeeds once the rest can be written.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedAfterPartialWrite) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulatePartialWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, connection_->state());
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("r-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// The write of the clear-text bytes takes every byte and then closes the connection, here from a
+// bytes-sent callback. The switch is refused.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhenWriteClosesConnection) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  connection_->addBytesSentCallback([this](uint64_t) {
+    connection_->close(ConnectionCloseType::NoFlush);
+    return true;
+  });
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Closed, connection_->state());
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhenFlushReturnsClose) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce([](Buffer::Instance& buffer, bool end_stream) {
+        auto result = simulateSuccessfulWrite(buffer, end_stream);
+        result.action_ = PostIoAction::Close;
+        return result;
+      });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Closed, connection_->state());
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhenFlushGetsReset) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce([](Buffer::Instance& buffer, bool end_stream) {
+        auto result = simulateSuccessfulWrite(buffer, end_stream);
+        result.err_code_ = Api::IoError::IoErrorCode::ConnectionReset;
+        return result;
+      });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Closed, connection_->state());
+  EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset, connection_->detectedCloseType());
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedByTransportAfterFlush) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(false));
+  EXPECT_FALSE(connection_->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, connection_->state());
+
+  Buffer::OwnedImpl more_clear_text("more clear-text");
+  connection_->write(more_clear_text, false);
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("more clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+}
+
+// A bytes-sent callback run by the write of the clear-text bytes requests the switch again. The
+// inner request is refused and the transport socket is asked to switch once, by the outer one.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedWhenRequestedDuringItsWrite) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  int inner_calls = 0;
+  bool inner_result = true;
+  connection_->addBytesSentCallback([&](uint64_t) {
+    ++inner_calls;
+    inner_result = connection_->startSecureTransport();
+    return false;
+  });
+
+  InSequence s;
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulateSuccessfulWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+  EXPECT_EQ(1, inner_calls);
+  EXPECT_FALSE(inner_result);
+}
+
+// An event loop write takes part of the clear-text bytes and its bytes-sent callback requests the
+// switch. The switch is refused without writing from inside the connection's own write.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromWriteCallbackWithBufferedBytes) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  int callback_calls = 0;
+  bool callback_result = true;
+  connection_->addBytesSentCallback([&](uint64_t) {
+    ++callback_calls;
+    callback_result = connection_->startSecureTransport();
+    return false;
+  });
+
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce(Invoke(simulatePartialWrite));
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_EQ(1, callback_calls);
+  EXPECT_FALSE(callback_result);
+  EXPECT_EQ(Connection::State::Open, connection_->state());
+  // The close in the fixture's destructor writes what is left.
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+}
+
+// A low watermark callback runs inside the transport socket's write, with bytes still buffered.
+// The switch is refused without writing from inside that write.
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedFromLowWatermarkDuringWrite) {
+  initializeConnection();
+  connection_->setBufferLimits(8);
+  Buffer::OwnedImpl clear_text("clear-text");
+  EXPECT_CALL(callbacks_, onAboveWriteBufferHighWatermark());
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(callbacks_, onBelowWriteBufferLowWatermark()).WillOnce([this] {
+    EXPECT_FALSE(connection_->startSecureTransport());
+  });
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+      .WillOnce([](Buffer::Instance& buffer, bool) {
+        // Fall below the low watermark without emptying the buffer.
+        buffer.drain(7);
+        return IoResult{PostIoAction::KeepOpen, 7, false};
+      });
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  connection_->close(ConnectionCloseType::Abort);
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedAfterNestedWrite) {
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+  bool callback_called = false;
+  connection_->addBytesSentCallback([&](uint64_t bytes_sent) {
+    EXPECT_EQ(4, bytes_sent);
+    EXPECT_FALSE(connection_->startSecureTransport());
+    callback_called = true;
+    return false;
+  });
+
+  {
+    InSequence s;
+    EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+        .WillOnce([this](Buffer::Instance& buffer, bool end_stream) {
+          transport_socket_callbacks_->raiseEvent(ConnectionEvent::Connected);
+          return simulatePartialWrite(buffer, end_stream);
+        });
+    EXPECT_CALL(*transport_socket_, doWrite(BufferString("clear-text"), false))
+        .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
+  }
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
+  EXPECT_TRUE(callback_called);
+  connection_->close(ConnectionCloseType::Abort);
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedOnClosingConnection) {
+  initializeConnection();
+  const std::chrono::milliseconds timeout(5);
+  auto* timer = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*timer, enableTimer(timeout, _));
+  EXPECT_CALL(*timer, disableTimer());
+  connection_->setDelayedCloseTimeout(timeout);
+  connection_->close(ConnectionCloseType::FlushWriteAndDelay);
+  ASSERT_EQ(Connection::State::Closing, connection_->state());
+
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportRefusedOnClosedConnection) {
+  initializeConnection();
+  connection_->close(ConnectionCloseType::NoFlush);
+
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).Times(0);
+  EXPECT_FALSE(connection_->startSecureTransport());
+}
+
+// With the runtime guard off, the switch is delegated to the transport socket as is.
+TEST_F(MockTransportConnectionImplTest, SecureTransportDelegatedWithRuntimeGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  initializeConnection();
+  Buffer::OwnedImpl clear_text("clear-text");
+  connection_->write(clear_text, false);
+
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+  testing::Mock::VerifyAndClearExpectations(transport_socket_);
+
+  connection_->close(ConnectionCloseType::NoFlush);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(false));
+  EXPECT_FALSE(connection_->startSecureTransport());
+}
+
+TEST_F(MockTransportConnectionImplTest, SecureTransportSwitchRememberedWhenRuntimeGuardEnabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  initializeConnection();
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(connection_->startSecureTransport());
+
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "true"}});
+  Buffer::OwnedImpl secure("secure");
+  connection_->write(secure, false);
+  EXPECT_CALL(*transport_socket_, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*transport_socket_, startSecureTransport()).WillOnce(Return(false));
+  EXPECT_FALSE(connection_->startSecureTransport());
+  connection_->close(ConnectionCloseType::Abort);
 }
 
 TEST_F(MockTransportConnectionImplTest, BufferHighWatermarkTimeoutClosesConnection) {
@@ -4062,7 +4590,7 @@ TEST_F(MockTransportConnectionImplTest, BufferHighWatermarkTimeoutClosesConnecti
   Buffer::OwnedImpl data("data");
   EXPECT_CALL(*buffer_timer, enabled()).WillOnce(Return(false));
   EXPECT_CALL(*buffer_timer, enableTimer(timeout, _));
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString("data"), _))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   connection_->write(data, false);
@@ -4084,7 +4612,7 @@ TEST_F(MockTransportConnectionImplTest, ZeroBufferHighWatermarkTimeoutDoesNotSch
 
   Buffer::OwnedImpl data("data");
   EXPECT_CALL(dispatcher_, createTimer_(_)).Times(0);
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString("data"), _))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
@@ -4105,13 +4633,13 @@ TEST_F(MockTransportConnectionImplTest, BufferHighWatermarkTimeoutCancelledOnDra
   Buffer::OwnedImpl data("bytes");
   EXPECT_CALL(*buffer_timer, enabled()).WillOnce(Return(false));
   EXPECT_CALL(*buffer_timer, enableTimer(timeout, _));
-  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(Invoke(file_ready_cb_));
+  EXPECT_CALL(*file_event_, activate(Event::FileReadyType::Write)).WillOnce(file_ready_cb_);
   EXPECT_CALL(*transport_socket_, doWrite(BufferString("bytes"), _))
       .WillOnce(Return(IoResult{PostIoAction::KeepOpen, 0, false}));
   connection_->write(data, false);
 
   EXPECT_CALL(*transport_socket_, doWrite(BufferString("bytes"), _))
-      .WillOnce(Invoke(&MockTransportConnectionImplTest::simulateSuccessfulWrite));
+      .WillOnce(&MockTransportConnectionImplTest::simulateSuccessfulWrite);
   EXPECT_CALL(*buffer_timer, enabled()).WillOnce(Return(true));
   EXPECT_CALL(*buffer_timer, disableTimer());
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Write));
@@ -4213,10 +4741,10 @@ protected:
     connection_->setDelayedCloseTimeout(std::chrono::milliseconds(100));
 
     EXPECT_CALL(*transport_socket_, doRead(_))
-        .WillOnce(Invoke([this](Buffer::Instance& buffer) -> IoResult {
+        .WillOnce([this](Buffer::Instance& buffer) -> IoResult {
           buffer.add(val_.c_str(), val_.size());
           return {PostIoAction::KeepOpen, val_.size(), false};
-        }));
+        });
     EXPECT_CALL(*read_filter_, onNewConnection());
     EXPECT_CALL(*read_filter_, onData(_, _));
     EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
@@ -4246,11 +4774,10 @@ TEST_F(PostCloseConnectionImplTest, ReadAfterCloseFlushWriteDelayIgnored) {
 
   // Read event, doRead() happens on connection but no filter onData().
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([this](Buffer::Instance& buffer) -> IoResult {
-        buffer.add(val_.c_str(), val_.size());
-        return {PostIoAction::KeepOpen, val_.size(), false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this](Buffer::Instance& buffer) -> IoResult {
+    buffer.add(val_.c_str(), val_.size());
+    return {PostIoAction::KeepOpen, val_.size(), false};
+  });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
   // Deferred close.
   EXPECT_CALL(*transport_socket_, closeSocket(_, _));
@@ -4273,11 +4800,10 @@ TEST_F(PostCloseConnectionImplTest, ReadAfterCloseFlushWriteDelayIgnoredWithFilt
 
   // Read event, doRead() happens on connection but no filter onData().
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([this](Buffer::Instance& buffer) -> IoResult {
-        buffer.add(val_.c_str(), val_.size());
-        return {PostIoAction::KeepOpen, val_.size(), false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this](Buffer::Instance& buffer) -> IoResult {
+    buffer.add(val_.c_str(), val_.size());
+    return {PostIoAction::KeepOpen, val_.size(), false};
+  });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
   // Deferred close.
   EXPECT_CALL(*transport_socket_, closeSocket(_, _));
@@ -4301,11 +4827,10 @@ TEST_F(PostCloseConnectionImplTest, ReadAfterCloseFlushWriteDelayIgnoredWithWrit
 
   // Read event, doRead() happens on connection but no filter onData().
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([this](Buffer::Instance& buffer) -> IoResult {
-        buffer.add(val_.c_str(), val_.size());
-        return {PostIoAction::KeepOpen, val_.size(), false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this](Buffer::Instance& buffer) -> IoResult {
+    buffer.add(val_.c_str(), val_.size());
+    return {PostIoAction::KeepOpen, val_.size(), false};
+  });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
   // We have data written above in writeSomeData(), it will be flushed here.
   EXPECT_CALL(*transport_socket_, doWrite(_, true))
@@ -4333,11 +4858,10 @@ TEST_F(PostCloseConnectionImplTest, ReadAfterCloseFlushWriteDelayIgnoredCanFlush
 
   // Read event, doRead() happens on connection but no filter onData().
   EXPECT_CALL(*read_filter_, onData(_, _)).Times(0);
-  EXPECT_CALL(*transport_socket_, doRead(_))
-      .WillOnce(Invoke([this](Buffer::Instance& buffer) -> IoResult {
-        buffer.add(val_.c_str(), val_.size());
-        return {PostIoAction::KeepOpen, val_.size(), false};
-      }));
+  EXPECT_CALL(*transport_socket_, doRead(_)).WillOnce([this](Buffer::Instance& buffer) -> IoResult {
+    buffer.add(val_.c_str(), val_.size());
+    return {PostIoAction::KeepOpen, val_.size(), false};
+  });
   EXPECT_OK(file_ready_cb_(Event::FileReadyType::Read));
 
   // Deferred close.
@@ -4450,21 +4974,21 @@ public:
 
     read_filter_ = std::make_shared<NiceMock<MockReadFilter>>();
     EXPECT_CALL(listener_callbacks_, onAccept_(_))
-        .WillOnce(Invoke([&](Network::ConnectionSocketPtr& socket) -> void {
+        .WillOnce([&](Network::ConnectionSocketPtr& socket) -> void {
           server_connection_ = dispatcher_->createServerConnection(
               std::move(socket), Network::Test::createRawBufferSocket(), stream_info_);
           server_connection_->setBufferLimits(read_buffer_limit);
           server_connection_->addReadFilter(read_filter_);
           EXPECT_EQ("", server_connection_->nextProtocol());
           EXPECT_EQ(read_buffer_limit, server_connection_->bufferLimit());
-        }));
+        });
     EXPECT_CALL(listener_callbacks_, recordConnectionsAcceptedOnSocketEvent(_));
 
     uint32_t filter_seen = 0;
 
     EXPECT_CALL(*read_filter_, onNewConnection());
     EXPECT_CALL(*read_filter_, onData(_, _))
-        .WillRepeatedly(Invoke([&](Buffer::Instance& data, bool) -> FilterStatus {
+        .WillRepeatedly([&](Buffer::Instance& data, bool) -> FilterStatus {
           EXPECT_GE(expected_chunk_size, data.length());
           filter_seen += data.length();
           data.drain(data.length());
@@ -4472,17 +4996,17 @@ public:
             server_connection_->close(ConnectionCloseType::FlushWrite);
           }
           return FilterStatus::StopIteration;
-        }));
+        });
 
-    EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected))
-        .WillOnce(InvokeWithoutArgs([&]() -> void { dispatcher_->exit(); }));
+    EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::Connected)).WillOnce([&]() -> void {
+      dispatcher_->exit();
+    });
     dispatcher_->run(Event::Dispatcher::RunType::Block);
 
-    EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose))
-        .WillOnce(InvokeWithoutArgs([&]() -> void {
-          EXPECT_EQ(buffer_size, filter_seen);
-          dispatcher_->exit();
-        }));
+    EXPECT_CALL(client_callbacks_, onEvent(ConnectionEvent::RemoteClose)).WillOnce([&]() -> void {
+      EXPECT_EQ(buffer_size, filter_seen);
+      dispatcher_->exit();
+    });
 
     Buffer::OwnedImpl data(std::string(buffer_size, 'a'));
     client_connection_->write(data, false);
@@ -4500,35 +5024,34 @@ public:
       size_t total_bytes_read = 0;
 
       EXPECT_CALL(mock_os_syscalls, readv(_, _, _))
-          .WillRepeatedly(
-              Invoke([&](os_fd_t, const iovec* iov, int num_iov) -> Api::SysCallSizeResult {
-                size_t bytes_remaining = buffer_size - total_bytes_read;
-                size_t provided_buffer = 0;
-                for (int i = 0; i < num_iov; ++i) {
-                  provided_buffer += iov[i].iov_len;
-                }
-                ssize_t bytes_to_read = std::min(bytes_remaining, provided_buffer) - short_readv;
-                short_readv = 0;                   // Only do one short read
-                total_bytes_read += bytes_to_read; // Update running total
-                return {bytes_to_read ? bytes_to_read : 0, bytes_to_read ? 0 : EAGAIN};
-              }));
+          .WillRepeatedly([&](os_fd_t, const iovec* iov, int num_iov) -> Api::SysCallSizeResult {
+            size_t bytes_remaining = buffer_size - total_bytes_read;
+            size_t provided_buffer = 0;
+            for (int i = 0; i < num_iov; ++i) {
+              provided_buffer += iov[i].iov_len;
+            }
+            ssize_t bytes_to_read = std::min(bytes_remaining, provided_buffer) - short_readv;
+            short_readv = 0;                   // Only do one short read
+            total_bytes_read += bytes_to_read; // Update running total
+            return {bytes_to_read ? bytes_to_read : 0, bytes_to_read ? 0 : EAGAIN};
+          });
 
       EXPECT_CALL(mock_os_syscalls, recv(_, _, _, _))
-          .WillRepeatedly(Invoke([&](os_fd_t, void*, size_t length, int) -> Api::SysCallSizeResult {
+          .WillRepeatedly([&](os_fd_t, void*, size_t length, int) -> Api::SysCallSizeResult {
             size_t bytes_remaining = buffer_size - total_bytes_read;
             ssize_t bytes_to_read = std::min(bytes_remaining, length);
             total_bytes_read += bytes_to_read; // Update running total
             return {bytes_to_read ? bytes_to_read : 0, bytes_to_read ? 0 : EAGAIN};
-          }));
+          });
 
       EXPECT_CALL(mock_os_syscalls, send(_, _, _, _))
-          .WillRepeatedly(Invoke([&](os_fd_t socket, void* buffer, size_t length,
-                                     int flags) -> Api::SysCallSizeResult {
+          .WillRepeatedly([&](os_fd_t socket, void* buffer, size_t length,
+                              int flags) -> Api::SysCallSizeResult {
             return real_os_syscalls.send(socket, buffer, length, flags);
-          }));
+          });
       EXPECT_CALL(mock_os_syscalls, close(_))
-          .WillRepeatedly(Invoke(
-              [&](os_fd_t fd) -> Api::SysCallIntResult { return real_os_syscalls.close(fd); }));
+          .WillRepeatedly(
+              [&](os_fd_t fd) -> Api::SysCallIntResult { return real_os_syscalls.close(fd); });
 
       dispatcher_->run(Event::Dispatcher::RunType::Block);
     } else {
@@ -4646,6 +5169,92 @@ TEST_P(TcpClientConnectionImplTest, BadConnectConnRefusedWithTransportError) {
   dispatcher_->run(Event::Dispatcher::RunType::Block);
   EXPECT_THAT(connection->transportFailureReason(), StartsWith("delayed connect error"));
   EXPECT_THAT(connection->transportFailureReason(), EndsWith("custom error"));
+}
+
+// A connection that is still connecting cannot write yet. With clear-text bytes buffered the
+// switch is refused, because they would be encrypted after the handshake. With nothing buffered
+// the switch is delegated to the transport socket.
+TEST_P(TcpClientConnectionImplTest, SecureTransportWhileConnecting) {
+  const auto connect_in_progress = [this](MockTransportSocket*& transport_socket) {
+    auto socket = std::make_unique<NiceMock<MockTransportSocket>>();
+    transport_socket = socket.get();
+    // The connect stays in progress, as the dispatcher never runs.
+    EXPECT_CALL(*socket, connect(_))
+        .WillOnce(Return(Api::SysCallIntResult{-1, SOCKET_ERROR_IN_PROGRESS}));
+    ClientConnectionPtr connection = dispatcher_->createClientConnection(
+        Network::Test::getCanonicalLoopbackAddress(GetParam()),
+        Network::Address::InstanceConstSharedPtr(), std::move(socket), nullptr, nullptr);
+    connection->connect();
+    EXPECT_TRUE(connection->connecting());
+    return connection;
+  };
+
+  MockTransportSocket* buffered_transport_socket = nullptr;
+  ClientConnectionPtr buffered = connect_in_progress(buffered_transport_socket);
+  Buffer::OwnedImpl clear_text("clear-text");
+  buffered->write(clear_text, false);
+  EXPECT_CALL(*buffered_transport_socket, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*buffered_transport_socket, startSecureTransport()).Times(0);
+  EXPECT_FALSE(buffered->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, buffered->state());
+  // The close below writes what is left.
+  testing::Mock::VerifyAndClearExpectations(buffered_transport_socket);
+
+  MockTransportSocket* empty_transport_socket = nullptr;
+  ClientConnectionPtr empty = connect_in_progress(empty_transport_socket);
+  EXPECT_CALL(*empty_transport_socket, startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(empty->startSecureTransport());
+
+  buffered->close(ConnectionCloseType::NoFlush);
+  empty->close(ConnectionCloseType::NoFlush);
+}
+
+// A client connection with a pending immediate bind or connect error still reports open until its
+// next file event, but it is about to close. The switch is refused without writing to the failed
+// socket.
+TEST_P(TcpClientConnectionImplTest, SecureTransportRefusedWithPendingImmediateError) {
+  // An immediate connect error, with bytes buffered.
+  StrictMock<MockConnectionCallbacks> failed_connect_callbacks;
+  auto failed_connect_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  MockTransportSocket* failed_connect_transport = failed_connect_socket.get();
+  EXPECT_CALL(*failed_connect_transport, connect(_))
+      .WillOnce(Return(Api::SysCallIntResult{-1, SOCKET_ERROR_NETUNREACH}));
+  ClientConnectionPtr failed_connect =
+      dispatcher_->createClientConnection(Network::Test::getCanonicalLoopbackAddress(GetParam()),
+                                          Network::Address::InstanceConstSharedPtr(),
+                                          std::move(failed_connect_socket), nullptr, nullptr);
+  failed_connect->addConnectionCallbacks(failed_connect_callbacks);
+  failed_connect->connect();
+  EXPECT_FALSE(failed_connect->connecting());
+  Buffer::OwnedImpl clear_text("clear-text");
+  failed_connect->write(clear_text, false);
+  EXPECT_CALL(*failed_connect_transport, doWrite(_, _)).Times(0);
+  EXPECT_CALL(*failed_connect_transport, startSecureTransport()).Times(0);
+  EXPECT_FALSE(failed_connect->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, failed_connect->state());
+
+  // A failed pre-bind socket option, with nothing buffered.
+  StrictMock<MockConnectionCallbacks> failed_bind_callbacks;
+  auto option = std::make_shared<NiceMock<MockSocketOption>>();
+  EXPECT_CALL(*option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+      .WillOnce(Return(false));
+  auto options = std::make_shared<Socket::Options>();
+  options->push_back(option);
+  auto failed_bind_socket = std::make_unique<NiceMock<MockTransportSocket>>();
+  MockTransportSocket* failed_bind_transport = failed_bind_socket.get();
+  ClientConnectionPtr failed_bind = dispatcher_->createClientConnection(
+      Network::Test::getCanonicalLoopbackAddress(GetParam()),
+      Network::Address::InstanceConstSharedPtr(), std::move(failed_bind_socket), options, nullptr);
+  failed_bind->addConnectionCallbacks(failed_bind_callbacks);
+  failed_bind->connect();
+  EXPECT_CALL(*failed_bind_transport, startSecureTransport()).Times(0);
+  EXPECT_FALSE(failed_bind->startSecureTransport());
+  EXPECT_EQ(Connection::State::Open, failed_bind->state());
+
+  // Both connections close on their next file event.
+  EXPECT_CALL(failed_connect_callbacks, onEvent(ConnectionEvent::RemoteClose));
+  EXPECT_CALL(failed_bind_callbacks, onEvent(ConnectionEvent::LocalClose));
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
 }
 
 class PipeClientConnectionImplTest : public testing::Test {
@@ -4779,6 +5388,29 @@ TEST_P(ConnectionImplTest, TestConstSocketAccess) {
   EXPECT_EQ(&socket_ref, &client_connection_->getSocket());
 
   disconnect(true);
+}
+
+TEST_P(ConnectionImplTest, LocalCloseReasonsRecordedInOrder) {
+  ConnectionMocks mocks = createConnectionMocks(false);
+  IoHandlePtr io_handle = std::make_unique<Network::Test::IoSocketHandlePlatformImpl>(0);
+  Network::ConnectionPtr connection = std::make_unique<Network::ServerConnectionImpl>(
+      *mocks.dispatcher_,
+      std::make_unique<ConnectionSocketImpl>(std::move(io_handle), nullptr, nullptr),
+      std::move(mocks.transport_socket_), stream_info_);
+
+  EXPECT_TRUE(connection->localCloseReasons().empty());
+  EXPECT_TRUE(connection->localCloseReason().empty());
+
+  // Close with an initial reason (e.g. FlushWriteAndDelay with codec error).
+  connection->close(ConnectionCloseType::FlushWriteAndDelay, "first_reason");
+  EXPECT_THAT(connection->localCloseReasons(), ElementsAre("first_reason"));
+  EXPECT_EQ(connection->localCloseReason(), "first_reason");
+
+  // A subsequent close updates localCloseReason() and is appended to
+  // localCloseReasons().
+  connection->close(ConnectionCloseType::NoFlush, "second_reason");
+  EXPECT_THAT(connection->localCloseReasons(), ElementsAre("first_reason", "second_reason"));
+  EXPECT_EQ(connection->localCloseReason(), "second_reason");
 }
 
 } // namespace

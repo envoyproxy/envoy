@@ -160,6 +160,12 @@ enum class FilterDataStatus {
   // Note that if a local reply was sent, no further iteration for either data or trailers
   // for the current filter and the filters following will happen. A local reply can be
   // triggered via sendLocalReply() or encodeHeaders().
+  //
+  // When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+  // enabled, the filter is treated as having consumed the frame: whatever it leaves in a frame
+  // that was replayed from an earlier filter's buffer is dropped, as it is for a frame that came
+  // from the codec. A filter that wants to keep the data must move it out of the frame (e.g. with
+  // addDecodedData()/addEncodedData()). A frame replayed from the filter's own buffer is kept.
   StopIterationNoBuffer
 };
 
@@ -237,6 +243,16 @@ public:
   // Returns a handle to the upstream stream's stream info.
   virtual StreamInfo::StreamInfo& upstreamStreamInfo() PURE;
 
+  // Returns a handle to the downstream stream's stream info.
+  virtual StreamInfo::StreamInfo& downstreamStreamInfo() PURE;
+
+  // Returns the stream info that records the DownstreamProtocolError flag before a local reply.
+  // This is the upstream stream info when the local reply goes through the upstream HTTP filter
+  // chain (the router copies DownstreamProtocolError to the downstream stream info when forwarding
+  // or resetting), and the downstream stream info otherwise. This should only be used by the
+  // upstream codec filter.
+  virtual StreamInfo::StreamInfo& localReplyStreamInfo() { return upstreamStreamInfo(); }
+
   // Returns the WebTransport session of the *downstream* stream paired with this upstream request,
   // if any. Used by the upstream WebTransport codec to obtain the downstream session so it can
   // bridge the two. Defaults to an empty OptRef for non-WebTransport streams.
@@ -259,6 +275,12 @@ public:
   // confirmation of a WebSocket upgrade. These should only be used by the upstream codec filter.
   virtual bool pausedForWebsocketUpgrade() const PURE;
   virtual void setPausedForWebsocketUpgrade(bool value) PURE;
+
+  // Setters and getters to determine if sending body payload is paused on
+  // confirmation of a generic (non-WebSocket) HTTP upgrade. These should only be used by the
+  // upstream codec filter.
+  virtual bool pausedForGenericUpgrade() const PURE;
+  virtual void setPausedForGenericUpgrade(bool value) PURE;
 
   // Disable the route timeout after websocket upgrade completes successfully.
   // This should only be used by the upstream codec filter.
@@ -393,6 +415,14 @@ public:
   virtual void clearRouteCache() PURE;
 
   /**
+   * Re-snaps the route configuration snapshot held by the stream from the route config provider.
+   * This is intended for on-demand xDS filters (VHDS) that need the stream to observe a route
+   * config update that landed after the original request-start snapshot. Most filters should use
+   * clearRouteCache() instead, which re-evaluates routing against the existing snapshot.
+   */
+  virtual void refreshRouteConfigSnapshot() PURE;
+
+  /**
    * Refresh the target cluster but not the route cache. This is used when we want to change the
    * target cluster after modifying the request attributes.
    *
@@ -420,6 +450,14 @@ public:
    */
   virtual void
   requestRouteConfigUpdate(RouteConfigUpdatedCallbackSharedPtr route_config_updated_cb) PURE;
+
+  /**
+   * Enables independent half close for the current stream: the stream is not reset when the
+   * response completes before the request. Used by the router filter for TCP upstreams.
+   *
+   * NOTE: this must be called before the response is encoded and cannot be undone.
+   */
+  virtual void enableHalfClose() PURE;
 };
 
 /**
@@ -641,12 +679,22 @@ public:
   /**
    * @return const Buffer::Instance* the currently buffered data as buffered by this filter or
    *         previous ones in the filter chain. May be nullptr if nothing has been buffered yet.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, each filter has its own buffer and this returns only the data held by the calling
+   * filter: the data it stopped and buffered, the data parked at it by a StopAll status, and the
+   * data it added with addDecodedData(). Data buffered by other filters in the chain is not
+   * visible. May be nullptr if the calling filter has not buffered anything yet.
    */
   virtual const Buffer::Instance* decodingBuffer() PURE;
 
   /**
    * Allows modifying the decoding buffer. May only be called before any data has been continued
    * past the calling filter.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, this modifies the data held by the calling filter only (see decodingBuffer()), and may
+   * be called whenever the calling filter holds buffered data.
    */
   virtual void modifyDecodingBuffer(std::function<void(Buffer::Instance&)> callback) PURE;
 
@@ -672,6 +720,13 @@ public:
    * buffered, so that the further filters will not receive decodeData() before decodeHeaders().
    *
    * It is an error to call this method in any other case.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, the data is added to the calling filter's own buffer and is sent on from the calling
+   * filter when it continues, so it is only seen by the calling filter's decodingBuffer() and by
+   * later filters. In case 1), if several filters add a body while the headers pass through the
+   * chain, the bodies are combined in the buffer of the first filter that added one and sent once
+   * from there, so a later adding filter no longer holds the body it added.
    *
    * See also injectDecodedDataToFilterChain() for a different way of passing data to further
    * filters and also how the two methods are different.
@@ -707,6 +762,18 @@ public:
    * @param end_stream boolean supplies whether this is the last data frame, and no trailers behind.
    */
   virtual void injectDecodedDataToFilterChain(Buffer::Instance& data, bool end_stream) PURE;
+
+  /**
+   * Decode headers directly to subsequent filters in the filter chain. This method is used in
+   * cases in which a filter needs to inject or continue decoded headers to subsequent filters
+   * asynchronously, indicating end_stream at an appropriate time.
+   *
+   * This method should only be called outside of callback context. I.e., do not call this method
+   * from within a filter's decodeHeaders() call.
+   *
+   * @param end_stream boolean supplies whether this is a header-only request.
+   */
+  virtual void injectDecodedHeadersToFilterChain(bool end_stream) PURE;
 
   /**
    * Adds decoded trailers. May only be called in decodeData when end_stream is set to true.
@@ -979,6 +1046,9 @@ public:
     // True if a reset will occur rather than the local reply (some prior filter
     // has returned ContinueAndResetStream)
     bool reset_imminent_;
+    // The body supplied to sendLocalReply(). This view is valid only for the duration of the
+    // onLocalReply() callback.
+    absl::string_view body_;
   };
 
   /**
@@ -1082,12 +1152,22 @@ public:
   /**
    * @return const Buffer::Instance* the currently buffered data as buffered by this filter or
    *         previous ones in the filter chain. May be nullptr if nothing has been buffered yet.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, each filter has its own buffer and this returns only the data held by the calling
+   * filter: the data it stopped and buffered, the data parked at it by a StopAll status, and the
+   * data it added with addEncodedData(). Data buffered by other filters in the chain is not
+   * visible. May be nullptr if the calling filter has not buffered anything yet.
    */
   virtual const Buffer::Instance* encodingBuffer() PURE;
 
   /**
    * Allows modifying the encoding buffer. May only be called before any data has been continued
    * past the calling filter.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, this modifies the data held by the calling filter only (see encodingBuffer()), and may
+   * be called whenever the calling filter holds buffered data.
    */
   virtual void modifyEncodingBuffer(std::function<void(Buffer::Instance&)> callback) PURE;
 
@@ -1113,6 +1193,13 @@ public:
    * buffered, so that the further filters will not receive encodeData() before encodeHeaders().
    *
    * It is an error to call this method in any other case.
+   *
+   * When the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is
+   * enabled, the data is added to the calling filter's own buffer and is sent on from the calling
+   * filter when it continues, so it is only seen by the calling filter's encodingBuffer() and by
+   * later filters. In case 1), if several filters add a body while the headers pass through the
+   * chain, the bodies are combined in the buffer of the first filter that added one and sent once
+   * from there, so a later adding filter no longer holds the body it added.
    *
    * See also injectEncodedDataToFilterChain() for a different way of passing data to further
    * filters and also how the two methods are different.
@@ -1150,11 +1237,26 @@ public:
   virtual void injectEncodedDataToFilterChain(Buffer::Instance& data, bool end_stream) PURE;
 
   /**
+   * Encode headers directly to subsequent filters in the filter chain. This method is used in
+   * cases in which a filter needs to inject or continue encoded headers to subsequent filters
+   * asynchronously, indicating end_stream at an appropriate time.
+   *
+   * This method should only be called outside of callback context. I.e., do not call this method
+   * from within a filter's encodeHeaders() call.
+   *
+   * @param end_stream boolean supplies whether this is a header-only response.
+   */
+  virtual void injectEncodedHeadersToFilterChain(bool end_stream) PURE;
+
+  /**
    * Adds encoded trailers. May only be called in encodeData when end_stream is set to true.
    * If called in any other context, an assertion will be triggered.
    *
    * When called in encodeData, the trailers map will be initialized to an empty map and returned by
    * reference. Calling this function more than once is invalid.
+   *
+   * Filters after the caller observe end_stream == false on the current data frame and then receive
+   * the new trailers via encodeTrailers(), including when one of them stops data iteration.
    *
    * @return a reference to the newly created trailers map.
    */

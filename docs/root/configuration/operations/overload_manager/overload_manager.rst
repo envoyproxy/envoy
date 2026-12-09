@@ -87,6 +87,71 @@ This can be combined with actions to shed load when memory pressure increases:
            threshold:
              value: 0.95  # Trigger at 95% memory utilization
 
+.. _config_overload_manager_dynamic_modules:
+
+Dynamic Modules
+^^^^^^^^^^^^^^^
+
+A :ref:`dynamic module <arch_overview_dynamic_modules>` can implement a resource monitor through the
+:ref:`dynamic module resource monitor
+<envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`.
+At each refresh interval the module reports the pressure of the resource, right away or later from
+any thread through a scheduler. Envoy treats a pressure above 1 as 1, and a negative or non-finite
+pressure as a failed update.
+
+A module can also enable synchronous feedback. Load shed points with a trigger on the resource then
+ask the module for the pressure each time they decide whether to shed load, and tell it about the
+load they accept, so that the module can limit new load without waiting for the next refresh. In
+this mode Envoy treats a negative or NaN pressure as 0, and a pressure above 1 as 1.
+
+The following configuration sheds new requests once the pressure that the module reports for the
+``queue_latency`` resource reaches 0.9.
+
+.. code-block:: yaml
+
+   resource_monitors:
+     - name: "queue_latency"
+       typed_config:
+         "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+         dynamic_module_config:
+           name: "my_module"
+         resource_monitor_name: "latency"
+   loadshed_points:
+     - name: "envoy.load_shed_points.http_connection_manager_decode_headers"
+       triggers:
+         - name: "queue_latency"
+           threshold:
+             value: 0.9
+
+A module built with the Rust SDK can report the memory that its Rust code allocates this way, with
+the ``TrackingAllocator`` and ``MemoryResourceMonitor`` of the ``memory`` module of the SDK. The
+resource monitor must load the same shared object as the filters of the module, by the same name or
+local file name, since a module loaded from another file is a separate instance with an allocator of
+its own. A module whose global allocator is another one reports failed updates, which the
+``failed_updates`` statistic of the resource counts. On Linux, a module that uses the allocator
+stays loaded, so a new build of the module needs a new path. The module can also give its allocator
+a hard limit, for example from the configuration of its resource monitor. A refused allocation
+aborts Envoy unless the module makes it with a fallible API such as ``Vec::try_reserve``, so the
+hard limit should leave room above the budget of the resource monitor for the overload manager to
+act first.
+
+The following configuration reports the pressure of the module ``my_module`` in the
+``overload.my_module_memory.pressure`` gauge, for a module whose ``memory`` resource monitor takes
+its budget in bytes as its configuration, here 1 GiB.
+
+.. code-block:: yaml
+
+   resource_monitors:
+     - name: "my_module_memory"
+       typed_config:
+         "@type": type.googleapis.com/envoy.extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor
+         dynamic_module_config:
+           name: "my_module"
+         resource_monitor_name: "memory"
+         resource_monitor_config:
+           "@type": type.googleapis.com/google.protobuf.StringValue
+           value: "1073741824"
+
 .. _config_overload_manager_triggers:
 
 Triggers
@@ -151,8 +216,8 @@ The following overload actions are supported:
 
   * - envoy.overload_actions.close_idle_http_connections
     - Envoy will close idle downstream HTTP/3 QUIC connections when the action is active.
-      When the action is *saturated*, connections will be closed aggressively (ignoring the idle timer threshold).
-      When the action is in a *scaled active* state, the idle timer threshold is still respected.
+      When the action is *saturated*, connections will be closed more aggressively with a 10-second minimum idle threshold.
+      When the action is in a *scaled active* state, the 1-minute idle timer threshold is respected.
       Note that this action is currently only supported for HTTP/3 QUIC connections.
 
 .. _config_overload_manager_shrink_heap:
@@ -184,12 +249,10 @@ The action can be optionally configured with
 
 Example configuration:
 
-.. literalinclude:: _include/shrink_heap_overload.yaml
-    :language: yaml
-    :lines: 45-53
-    :emphasize-lines: 2-5
-    :linenos:
-    :caption: :download:`shrink_heap_overload.yaml <_include/shrink_heap_overload.yaml>`
+.. yamlinclude:: _include/shrink_heap_overload.yaml
+    :path:
+       overload_manager.actions[name=envoy.overload_actions.shrink_heap]
+    :emphasize: typed_config
 
 If no ``typed_config`` is provided, the action will use default values.
 
@@ -217,6 +280,13 @@ using a lot of memory even if those streams aren't actively making progress.
 Compared to overload actions, Load Shed Points are also more flexible to
 integrate custom (e.g. company inteneral) Load Shed Points as long as the extension
 has access to the Overload Manager to request the custom Load Shed Point.
+
+For example, the :ref:`dynamic module <arch_overview_dynamic_modules>` HTTP, network, listener
+and UDP listener filters can get custom Load Shed Points by name and shed load at them. A filter
+on a listener that :ref:`bypasses the overload manager
+<envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` gets no Load Shed Point,
+unless the route configuration or the Filter Chain Discovery Service (FCDS) created it, and an
+upstream HTTP filter gets none.
 
 The following core load shed points are supported:
 
@@ -247,13 +317,13 @@ The following core load shed points are supported:
 
   * - envoy.load_shed_points.hcm_ondata_creating_codec
     - Envoy will close the connections before creating codec if Envoy is under
-      pressure, typically memory. This happens once geting data from the
+      pressure, typically memory. This happens once getting data from the
       connection.
 
   * - envoy.load_shed_points.http_downstream_filter_check
     - Envoy will send local reply directly before creating an upstream request in
       the router if Envoy is under resource pressure, typically memory. This change
-      makes load shed check availabe in HTTP decoder filters.
+      makes load shed check available in HTTP decoder filters.
 
   * - envoy.load_shed_points.connection_pool_new_connection
     - Envoy will stop creating new connections in the connection pool when
@@ -268,6 +338,19 @@ The following core load shed points are supported:
       returns true for both, this takes precedence. This is a disruptive action
       (causes downstream connections to ungracefully close) that should only be
       used with a very high threshold (if at all).
+
+  * - envoy.load_shed_points.http2_server_reset_stream_on_begin_headers
+    - Envoy will reject new HTTP/2 streams at the codec level on the initial header frame
+      by sending a ``RST_STREAM(REFUSED_STREAM)`` before allocating stream or header objects.
+
+  * - envoy.load_shed_points.tcp_proxy_on_data
+    - Envoy will close the downstream TCP connection in the TCP proxy filter when receiving data
+      (e.g., during early data buffering or active proxying) if Envoy is under resource pressure,
+      typically memory.
+
+  * - envoy.load_shed_points.tcp_proxy_upstream_connect
+    - Envoy will close the downstream TCP connection in the TCP proxy filter when establishing an
+      upstream connection if Envoy is under resource pressure, typically memory.
 
 .. _config_overload_manager_reducing_timeouts:
 
@@ -311,6 +394,64 @@ Note in the example that the minimum idle time is specified as an absolute durat
 ``min_timeout: 2s`` were to be replaced with ``min_scale: { value: 10 }``, the minimum timer value
 would be computed based on the maximum (specified elsewhere). So if ``idle_timeout`` is
 again 600 seconds, then the minimum timer value would be :math:`10\% \cdot 600s = 60s`.
+
+Named reduce-timeouts actions
+"""""""""""""""""""""""""""""
+
+By default all timers in ``timer_scale_factors`` share the action-level triggers and their scale
+factors are driven by the maximum pressure across those triggers. To give groups of timer types
+independent triggers, configure multiple actions with unique names and a
+:ref:`ScaleTimersOverloadActionConfig
+<envoy_v3_api_msg_config.overload.v3.ScaleTimersOverloadActionConfig>` ``typed_config``. The
+``typed_config`` identifies these named action instances as ``reduce_timeouts`` actions. The
+well-known ``envoy.overload_actions.reduce_timeouts`` name remains supported for existing
+configurations. Custom names cannot use the reserved ``envoy.overload_actions.`` prefix.
+
+The legacy ``envoy.overload_actions.reduce_timeouts`` action and named instances can coexist in the
+same configuration. Each action may configure one or more timer types that share its triggers, and
+each timer type can be claimed by at most one legacy or named action. A timer type that is not
+configured by any action is not scaled by the overload manager. If multiple actions claim the same
+timer type, the configuration is rejected with an error that identifies both actions. A named
+action without a ``ScaleTimersOverloadActionConfig`` or with a name that collides with another
+well-known overload action is also rejected at startup. Action names cannot duplicate load shed
+point names because both emit stats under the ``overload.<name>`` prefix.
+
+Timers created with an explicit minimum instead of a timer type always use the legacy
+``envoy.overload_actions.reduce_timeouts`` action. If only named instances are configured, these
+timers remain unscaled.
+
+.. code-block:: yaml
+
+  actions:
+    - name: "fixed_heap_timeouts"
+      triggers:
+        - name: "envoy.resource_monitors.fixed_heap"
+          scaled:
+            scaling_threshold: 0.85
+            saturation_threshold: 0.95
+      typed_config:
+        "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
+        timer_scale_factors:
+          - timer: HTTP_DOWNSTREAM_STREAM_IDLE
+            min_timeout: 2s
+          - timer: HTTP_DOWNSTREAM_CONNECTION_MAX
+            min_timeout: 1s
+    - name: "custom_resource_timeouts"
+      triggers:
+        - name: "envoy.resource_monitors.custom_resource"
+          scaled:
+            scaling_threshold: 0.7
+            saturation_threshold: 0.9
+      typed_config:
+        "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
+        timer_scale_factors:
+          - timer: HTTP_DOWNSTREAM_CONNECTION_IDLE
+            min_timeout: 1s
+
+In this configuration ``HTTP_DOWNSTREAM_STREAM_IDLE`` and ``HTTP_DOWNSTREAM_CONNECTION_MAX`` are
+driven by ``fixed_heap``, while ``HTTP_DOWNSTREAM_CONNECTION_IDLE`` is independently driven by
+``custom_resource``. Each action exposes ``active`` and ``scale_percent`` stats under its configured
+name, for example ``overload.custom_resource_timeouts.scale_percent``.
 
 .. _config_overload_manager_limiting_connections:
 
@@ -464,12 +605,9 @@ workload. This supports monitoring both HOST CPU Utilization and K8s Container C
 By default it's using ``mode: HOST``, to trigger overload actions on Container CPU usage,
 use ``mode: CONTAINER`` to set the calculation strategy to evaluate Container CPU stats.
 
-.. literalinclude:: _include/cpu_utilization_monitor_overload.yaml
-    :language: yaml
-    :lines: 43-55
-    :emphasize-lines: 3-13
-    :linenos:
-    :caption: :download:`cpu_utilization_monitor_overload.yaml <_include/cpu_utilization_monitor_overload.yaml>`
+.. yamlinclude:: _include/cpu_utilization_monitor_overload.yaml
+    :path: overload_manager
+    :emphasize: resource_monitors
 
 Loadshedding in K8s environment
 -------------------------------
@@ -485,12 +623,9 @@ that saturate the container's allocated CPU resources. When combined with the ``
 resource monitor, this overload action can effectively reduce Container CPU pressure by rejecting new requests at a minimal
 computational cost.
 
-.. literalinclude:: _include/container_cpu_utilization_monitor_overload.yaml
-    :language: yaml
-    :lines: 1-14
-    :emphasize-lines: 3-14
-    :linenos:
-    :caption: :download:`container_cpu_utilization_monitor_overload.yaml <_include/container_cpu_utilization_monitor_overload.yaml>`
+.. yamlinclude:: _include/container_cpu_utilization_monitor_overload.yaml
+    :path: overload_manager
+    :emphasize: resource_monitors
 
 
 Statistics

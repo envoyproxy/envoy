@@ -276,6 +276,8 @@ public:
 
   bool failureModeAllow() const { return failure_mode_allow_; }
 
+  std::optional<uint32_t> maxStreamedBodyChunkSize() const { return max_streamed_body_chunk_size_; }
+
   bool observabilityMode() const { return observability_mode_; }
 
   const std::chrono::milliseconds& deferredCloseTimeout() const { return deferred_close_timeout_; }
@@ -355,8 +357,12 @@ public:
     return thread_local_stream_manager_slot_->getTyped<ThreadLocalStreamManager>();
   }
 
-  const std::optional<const envoy::config::core::v3::GrpcService> grpcService() const {
+  const std::optional<const envoy::config::core::v3::GrpcService>& grpcService() const {
     return grpc_service_;
+  }
+
+  const Grpc::GrpcServiceConfigWithHashKey& grpcServiceConfigWithHashKey() const {
+    return grpc_service_config_with_hash_key_;
   }
 
   bool gracefulGrpcClose() const { return graceful_grpc_close_; }
@@ -370,6 +376,8 @@ public:
   std::unique_ptr<ProcessingRequestModifier> createProcessingRequestModifier() const;
 
   bool keepContentLength() const { return allow_content_length_header_; }
+
+  bool emitClientSpan() const { return emit_client_span_; }
 
 private:
   static Http::Code toErrorCode(uint64_t status) {
@@ -410,6 +418,7 @@ private:
   const AllowedOverrideModesSet allowed_override_modes_;
 
   const std::optional<const envoy::config::core::v3::GrpcService> grpc_service_;
+  const Grpc::GrpcServiceConfigWithHashKey grpc_service_config_with_hash_key_;
   const Filters::Common::MutationRules::Checker mutation_checker_;
   const Protobuf::Struct filter_metadata_;
   const ExpressionManager expression_manager_;
@@ -418,7 +427,7 @@ private:
       processing_request_modifier_factory_cb_;
   const std::function<std::unique_ptr<OnProcessingResponse>()> on_processing_response_factory_cb_;
 
-  ThreadLocal::SlotPtr thread_local_stream_manager_slot_;
+  ThreadLocal::SlotSharedPtr thread_local_stream_manager_slot_;
   envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor::RouteCacheAction
       route_cache_action_;
   const envoy::extensions::filters::http::ext_proc::v3::ProcessingMode processing_mode_;
@@ -442,6 +451,8 @@ private:
   const bool graceful_grpc_close_ = false;
 
   const bool allow_content_length_header_ = false;
+  const bool emit_client_span_ = true;
+  const std::optional<uint32_t> max_streamed_body_chunk_size_;
 };
 
 using FilterConfigSharedPtr = std::shared_ptr<FilterConfig>;
@@ -493,6 +504,10 @@ public:
   }
   const std::optional<bool>& failureModeAllow() const { return failure_mode_allow_; }
 
+  const std::optional<bool>& emitClientSpan() const { return emit_client_span_; }
+
+  std::optional<uint32_t> maxStreamedBodyChunkSize() const { return max_streamed_body_chunk_size_; }
+
   bool hasProcessingRequestModifierConfig() const {
     return processing_request_modifier_factory_cb_ != nullptr;
   }
@@ -519,6 +534,8 @@ private:
       untyped_cluster_metadata_forwarding_namespaces_;
   const std::optional<const std::vector<std::string>> typed_cluster_metadata_forwarding_namespaces_;
   const std::optional<bool> failure_mode_allow_;
+  const std::optional<bool> emit_client_span_;
+  const std::optional<uint32_t> max_streamed_body_chunk_size_;
 
   const std::function<std::unique_ptr<ProcessingRequestModifier>()>
       processing_request_modifier_factory_cb_;
@@ -543,9 +560,6 @@ class Filter : public Logger::Loggable<Logger::Id::ext_proc>,
 public:
   Filter(const FilterConfigSharedPtr& config, ClientBasePtr&& client)
       : config_(config), client_(std::move(client)), stats_(config->stats()),
-        grpc_service_(config->grpcService().has_value() ? config->grpcService().value()
-                                                        : envoy::config::core::v3::GrpcService()),
-        config_with_hash_key_(grpc_service_),
         decoding_state_(
             *this, config->processingMode(), config->untypedForwardingMetadataNamespaces(),
             config->typedForwardingMetadataNamespaces(),
@@ -562,11 +576,13 @@ public:
             config->typedClusterMetadataForwardingNamespaces(), config->keepContentLength()),
         processing_request_modifier_(config->createProcessingRequestModifier()),
         on_processing_response_(config->createOnProcessingResponse()),
-        failure_mode_allow_(config->failureModeAllow()) {}
+        failure_mode_allow_(config->failureModeAllow()),
+        emit_client_span_(config->emitClientSpan()),
+        max_streamed_body_chunk_size_(config->maxStreamedBodyChunkSize()) {}
 
   const FilterConfig& config() const { return *config_; }
   const envoy::config::core::v3::GrpcService& grpcServiceConfig() const {
-    return config_with_hash_key_.config();
+    return grpcServiceConfigWithHashKey().config();
   }
 
   const ExtProcFilterStats& stats() const { return stats_; }
@@ -609,6 +625,9 @@ public:
   setupBodyChunk(ProcessorState& state, const Buffer::Instance& data, bool end_stream);
   void sendBodyChunk(ProcessorState& state, ProcessorState::CallbackState new_state,
                      envoy::service::ext_proc::v3::ProcessingRequest& req);
+  void sendStreamedBodyChunk(ProcessorState& state, Buffer::Instance& data,
+                             ProcessorState::CallbackState new_state, bool end_stream);
+  std::optional<uint32_t> maxStreamedBodyChunkSize() const { return max_streamed_body_chunk_size_; }
 
   void sendTrailers(ProcessorState& state, const Http::HeaderMap& trailers,
                     bool observability_mode = false);
@@ -635,6 +654,11 @@ public:
       const envoy::service::ext_proc::v3::StreamedImmediateResponse& response, absl::Status status);
 
 private:
+  const Grpc::GrpcServiceConfigWithHashKey& grpcServiceConfigWithHashKey() const {
+    return route_config_with_hash_key_ != nullptr ? *route_config_with_hash_key_
+                                                  : config_->grpcServiceConfigWithHashKey();
+  }
+
   void mergePerRouteConfig();
   StreamOpenState openStream();
   void closeStream();
@@ -714,12 +738,18 @@ private:
   absl::Status handleStreamingImmediateResponse(
       const envoy::service::ext_proc::v3::StreamedImmediateResponse& response);
 
+  bool emptyDataWithFalseEos(const Buffer::Instance& data, bool end_stream) const {
+    return (Runtime::runtimeFeatureEnabled(
+                "envoy.reloadable_features.ext_proc_not_send_empty_data_with_false_eos") &&
+            data.length() == 0 && !end_stream);
+  }
+
   const FilterConfigSharedPtr config_;
   const ClientBasePtr client_;
   const ExtProcFilterStats& stats_;
   ExtProcLoggingInfo* logging_info_;
-  envoy::config::core::v3::GrpcService grpc_service_;
-  Grpc::GrpcServiceConfigWithHashKey config_with_hash_key_;
+  // Set when the per-route config overrides the gRPC service or its initial metadata.
+  std::unique_ptr<const Grpc::GrpcServiceConfigWithHashKey> route_config_with_hash_key_;
 
   // The state of the filter on both the encoding and decoding side.
   DecodingProcessorState decoding_state_;
@@ -762,6 +792,11 @@ private:
 
   // If true, the protocol configurations are already sent to the server.
   bool protocol_config_encoded_ = false;
+
+  // Whether to emit client-side spans for external processing requests.
+  bool emit_client_span_{true};
+
+  std::optional<uint32_t> max_streamed_body_chunk_size_;
 };
 
 extern std::string responseCaseToString(

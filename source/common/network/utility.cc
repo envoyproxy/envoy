@@ -1,5 +1,6 @@
 #include "source/common/network/utility.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -320,13 +321,16 @@ Address::InstanceConstSharedPtr Utility::getAddressWithPort(const Address::Insta
     // Copy the sockaddr and update the port to preserve all address properties.
     sockaddr_in addr = *reinterpret_cast<const sockaddr_in*>(address.sockAddr());
     addr.sin_port = htons(static_cast<uint16_t>(port));
-    return std::make_shared<Address::Ipv4Instance>(&addr);
+    return std::make_shared<Address::Ipv4Instance>(&addr, &address.socketInterface(),
+                                                   address.networkNamespace());
   }
   case Address::IpVersion::v6: {
     // Copy the sockaddr and update the port to preserve all address properties including scope ID.
     sockaddr_in6 addr = *reinterpret_cast<const sockaddr_in6*>(address.sockAddr());
     addr.sin6_port = htons(static_cast<uint16_t>(port));
-    return std::make_shared<Address::Ipv6Instance>(addr, address.ip()->ipv6()->v6only());
+    return std::make_shared<Address::Ipv6Instance>(addr, address.ip()->ipv6()->v6only(),
+                                                   &address.socketInterface(),
+                                                   address.networkNamespace());
   }
   }
   PANIC("not handled");
@@ -812,6 +816,23 @@ ResolvedUdpSocketConfig::ResolvedUdpSocketConfig(
         warn, "GRO requested but not supported by the OS. Check OS config or disable prefer_gro.");
   }
 }
+
+#if defined(__linux__)
+absl::Status Utility::validateNetworkNamespace(absl::string_view netns) {
+  Api::OsSysCalls& posix = Api::OsSysCallsSingleton::get();
+  // Build a null-terminated path without a heap allocation for the common (short) case.
+  absl::FixedArray<char, 256> netns_path(netns.size() + 1);
+  std::copy(netns.begin(), netns.end(), netns_path.begin());
+  netns_path[netns.size()] = '\0';
+  auto open_result = posix.open(netns_path.data(), O_RDONLY);
+  if (open_result.return_value_ < 0) {
+    return absl::InvalidArgumentError(fmt::format("failed to open network namespace file {}: {}",
+                                                  netns, errorDetails(open_result.errno_)));
+  }
+  posix.close(open_result.return_value_);
+  return absl::OkStatus();
+}
+#endif
 
 } // namespace Network
 } // namespace Envoy

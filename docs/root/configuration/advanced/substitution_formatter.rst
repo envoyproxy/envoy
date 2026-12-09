@@ -92,9 +92,14 @@ Current supported substitution commands include:
   TCP/UDP
     Not implemented. It will appear as ``0`` in the access logs.
 
+.. _config_access_log_format_bytes_received:
+
 ``%BYTES_RECEIVED%``
   HTTP/THRIFT
-    Body bytes received.
+    Body bytes received from the downstream, i.e. the size of the request body. This value is
+    independent of :ref:`%BYTES_SENT% <config_access_log_format_bytes_sent>`, which reflects the
+    response body sent to the downstream, so the two may differ significantly (e.g. a large file
+    upload with a small response, or vice versa).
 
   TCP
     Downstream bytes received on connection.
@@ -200,9 +205,15 @@ Current supported substitution commands include:
   TCP/UDP
     Not implemented. It will appear as ``0`` in the access logs.
 
+.. _config_access_log_format_bytes_sent:
+
 ``%BYTES_SENT%``
   HTTP/THRIFT
-    Body bytes sent. For WebSocket connection it will also include response header bytes.
+    Body bytes sent to the downstream, i.e. the size of the response body (which is typically
+    produced by the upstream). For WebSocket connection it will also include response header
+    bytes. This value is independent of :ref:`%BYTES_RECEIVED% <config_access_log_format_bytes_received>`,
+    which reflects the request body received from the downstream, so the two may differ
+    significantly (e.g. a large file upload with a small response, or vice versa).
 
   TCP
     Downstream bytes sent on connection.
@@ -477,6 +488,20 @@ Current supported substitution commands include:
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
+
+  Renders a numeric value in typed JSON logs.
+
+``%ROUTE_RESOLUTION_TIME_US%``
+  HTTP
+    Total wall time in microseconds spent resolving the route for the request. A request that never
+    resolved a route will appear as ``"-"`` in the access logs.
+
+  Renders a numeric value in typed JSON logs.
+
+``%ROUTE_RESOLUTION_COUNT%``
+  HTTP
+    Number of times the route was resolved for the request. A request that never resolved a route
+    will appear as ``0``.
 
   Renders a numeric value in typed JSON logs.
 
@@ -968,8 +993,19 @@ Current supported substitution commands include:
   HTTP
     An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
     optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
+    the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. Only the
+    first occurrence of the header is logged. If none of the headers are present ``"-"`` symbol will be in the log.
+
+  TCP/UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
+``%REQUEST_HEADER_MULTI(X?Y):Z%`` / ``%REQ_MULTI(X?Y):Z%``
+  HTTP
+    An HTTP request header where ``X`` is the main HTTP header, ``Y`` is the alternative one, and ``Z`` is an
+    optional parameter denoting string truncation up to ``Z`` characters long. The value is taken from
     the HTTP request header named ``X`` first and if it's not set, then request header ``Y`` is used. If
-    none of the headers are present ``"-"`` symbol will be in the log.
+    none of the headers are present ``"-"`` symbol will be in the log. Unlike ``REQUEST_HEADER`` and ``REQ``,
+    this command will log all occurrences of the resolved header delimited by the header name.
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
@@ -981,9 +1017,23 @@ Current supported substitution commands include:
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
 
+``%RESPONSE_HEADER_MULTI(X?Y):Z%`` / ``%RESP_MULTI(X?Y):Z%``
+  HTTP
+    Same as ``%REQUEST_HEADER_MULTI(X?Y):Z%`` but taken from HTTP response headers.
+
+  TCP/UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
 ``%RESPONSE_TRAILER(X?Y):Z%`` / ``%TRAILER(X?Y):Z%``
   HTTP
     Same as ``%REQUEST_HEADER(X?Y):Z%`` but taken from HTTP response trailers.
+
+  TCP/UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
+``%RESPONSE_TRAILER_MULTI(X?Y):Z%`` / ``%TRAILER_MULTI(X?Y):Z%``
+  HTTP
+    Same as ``%REQUEST_HEADER_MULTI(X?Y):Z%`` but taken from HTTP response trailers.
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
@@ -995,7 +1045,9 @@ Current supported substitution commands include:
     :ref:`Dynamic Metadata <envoy_v3_api_msg_config.core.v3.Metadata>` info,
     where ``NAMESPACE`` is the filter namespace used when setting the metadata, ``KEY`` is an optional
     lookup key in the namespace with the option of specifying nested keys separated by ':', and ``Z`` is an
-    optional parameter denoting string (and other non-structured value) truncation up to ``Z`` characters long.
+    optional parameter denoting truncation of the rendered value up to ``Z`` characters long. In typed
+    output (for example JSON access logs), only string values are truncated; values of any other type
+    (numbers, booleans, structs and lists) keep their type and are logged in full.
     Dynamic Metadata can be set by filters using the :repo:`StreamInfo <envoy/stream_info/stream_info.h>` API:
     *setDynamicMetadata*. The data will be logged as a JSON string. For example, for the following dynamic metadata:
 
@@ -1424,6 +1476,13 @@ Current supported substitution commands include:
   UDP
     Not implemented. It will appear as ``"-"`` in the access logs.
 
+``%DOWNSTREAM_PEER_CERT_CHAIN%``
+  HTTP/TCP/THRIFT
+    The client certificate chain used to establish the downstream TLS connection in URL-encoded PEM format.
+    The certificate chain includes the leaf certificate.
+  UDP
+    Not implemented. It will appear as ``"-"`` in the access logs.
+
 ``%TLS_JA3_FINGERPRINT%``
   HTTP/TCP/Thrift
     The JA3 fingerprint (MD5 hash) of the TLS Client Hello message from the downstream connection.
@@ -1587,6 +1646,9 @@ Current supported substitution commands include:
 ``%HOSTNAME%``
   The system hostname.
 
+``%ENVOY_VERSION%``
+  The version string of the Envoy binary, including the repository revision and the build type.
+
 ``%LOCAL_REPLY_BODY%``
   The body text for the requests rejected by the Envoy.
 
@@ -1696,8 +1758,13 @@ Current supported substitution commands include:
 ``%COALESCE(JSON_CONFIG):Z%``
   HTTP
     A higher-order formatter operator that evaluates multiple formatter operators in sequence and
-    returns the first non-null, non-empty result. This is useful for implementing fallback behavior,
+    returns the first non-null result. This is useful for implementing fallback behavior,
     such as using SNI when available but falling back to the ``:authority`` header when SNI is not set.
+
+    An operator that produces a value which is present but empty is accepted as the result. Set the
+    runtime guard ``envoy.reloadable_features.coalesce_formatter_accept_empty_values`` to ``false``
+    to restore the legacy behavior, where an empty value is skipped and the next operator is
+    evaluated.
 
     The ``JSON_CONFIG`` parameter is a JSON object with an ``operators`` array. Each operator can be
     specified as either:
@@ -1828,6 +1895,11 @@ Current supported substitution commands include:
     * Lists become lists, provided all values can coerce to JSON-representable types.
 
     ``Z`` is an optional parameter denoting string truncation up to ``Z`` characters long.
+
+    Typed dynamic metadata is read through ``metadata.typed_filter_metadata``. For example,
+    ``%TYPED_CEL(metadata.typed_filter_metadata['envoy.ai.token_usage'].output_tokens)%`` logs the
+    output token count published by the :ref:`AI Protocol Manager
+    <config_http_filters_ai_protocol_manager_token_usage_cel>` as a number.
 
   TCP/UDP
     Not implemented. It will appear as ``"-"`` in the access logs.

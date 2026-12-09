@@ -21,6 +21,8 @@
 #include "envoy/router/cluster_specifier_plugin.h"
 #include "envoy/router/rds.h"
 #include "envoy/router/route_config_provider_manager.h"
+#include "envoy/router/route_config_update_receiver.h"
+#include "envoy/router/route_specifier.h"
 #include "envoy/router/router.h"
 #include "envoy/router/router_ratelimit.h"
 #include "envoy/router/scopes.h"
@@ -165,6 +167,11 @@ public:
     return reset_headers_;
   }
   bool refreshClusterOnRetry() const override { return refresh_cluster_on_retry_; }
+  RetryStatePtr createRetryState(Http::RequestHeaderMap& request_headers,
+                                 const Upstream::ClusterInfo& cluster,
+                                 Server::Configuration::CommonFactoryContext& context,
+                                 Event::Dispatcher& dispatcher, Upstream::ResourcePriority priority,
+                                 OptRef<StreamInfo::StreamInfo> stream_info) const override;
 
   std::chrono::milliseconds per_try_timeout_{0};
   std::chrono::milliseconds per_try_idle_timeout_{0};
@@ -191,6 +198,8 @@ public:
   MOCK_METHOD(uint32_t, maxInternalRedirects, (), (const));
   MOCK_METHOD(bool, isCrossSchemeRedirectAllowed, (), (const));
   MOCK_METHOD(const std::vector<Http::LowerCaseString>&, responseHeadersToCopy, (), (const));
+
+  std::vector<Http::LowerCaseString> response_headers_to_copy_;
 };
 
 class MockInternalRedirectPredicate : public InternalRedirectPredicate {
@@ -246,6 +255,13 @@ public:
   MOCK_METHOD(uint32_t, hostSelectionMaxAttempts, (), (const));
   MOCK_METHOD(bool, wouldRetryFromRetriableStatusCode, (Http::Code code), (const));
   MOCK_METHOD(DoRetryType, doRetryType, (), (const));
+  MOCK_METHOD(bool, isAutomaticallyConfiguredForHttp3, (), (const));
+  MOCK_METHOD(void, onRetryAttempt,
+              (Http::RequestHeaderMap & request_headers,
+               StreamInfo::StreamInfo& downstream_stream_info));
+  MOCK_METHOD(void, onResponseHeaders,
+              (Http::ResponseHeaderMap & response_headers, StreamInfo::StreamInfo& stream_info));
+  MOCK_METHOD(void, onRetryComplete, (StreamInfo::StreamInfo & stream_info));
 
   DoRetryCallback callback_;
 };
@@ -294,7 +310,9 @@ public:
 
   // Router::ShadowWriter
   void shadow(const std::string& cluster, Http::RequestMessagePtr&& request,
-              const Http::AsyncClient::RequestOptions& options) override {
+              const Http::AsyncClient::RequestOptions& options,
+              const ShadowPolicyStatsSharedPtr& stats) override {
+    last_stats_ = stats;
     shadow_(cluster, request, options);
   }
 
@@ -304,12 +322,17 @@ public:
 
   Http::AsyncClient::OngoingRequest*
   streamingShadow(const std::string& cluster, Http::RequestHeaderMapPtr&& request,
-                  const Http::AsyncClient::RequestOptions& options) override {
+                  const Http::AsyncClient::RequestOptions& options,
+                  const ShadowPolicyStatsSharedPtr& stats) override {
+    last_stats_ = stats;
     return streamingShadow_(cluster, request, options);
   }
   MOCK_METHOD(Http::AsyncClient::OngoingRequest*, streamingShadow_,
               (const std::string& cluster, Http::RequestHeaderMapPtr& request,
                const Http::AsyncClient::RequestOptions& options));
+
+  // The stats passed to the last shadow() or streamingShadow() call.
+  ShadowPolicyStatsSharedPtr last_stats_;
 };
 
 class TestVirtualCluster : public VirtualCluster {
@@ -642,12 +665,26 @@ public:
   MOCK_METHOD(uint32_t, maxDirectResponseBodySizeBytes, (), (const));
   MOCK_METHOD(const envoy::config::core::v3::Metadata&, metadata, (), (const));
   MOCK_METHOD(const Envoy::Config::TypedMetadata&, typedMetadata, (), (const));
+  MOCK_METHOD(bool, ignorePathParametersInPathMatching, (), (const));
 
   std::shared_ptr<MockRoute> route_;
   std::vector<Http::LowerCaseString> internal_only_headers_;
   std::string name_{"fake_config"};
   envoy::config::core::v3::Metadata metadata_;
   MockRouteMetadata typed_metadata_;
+};
+
+class MockRouteSpecifier : public RouteSpecifier {
+public:
+  MockRouteSpecifier();
+  ~MockRouteSpecifier() override;
+
+  // Router::RouteSpecifier
+  MOCK_METHOD(OnRouteResult, onRoute,
+              (RouteConstSharedPtr route, const Http::RequestHeaderMap& headers,
+               const StreamInfo::StreamInfo& stream_info, uint64_t random_value,
+               OnRouteInputStatus input_status),
+              (const));
 };
 
 class MockRouteConfigProvider : public RouteConfigProvider {
@@ -680,6 +717,17 @@ public:
               (const envoy::config::route::v3::RouteConfiguration& route_config,
                Server::Configuration::ServerFactoryContext& factory_context,
                Init::Manager& init_manager, ProtobufMessage::ValidationVisitor& validator));
+};
+
+class MockVhdsConfigUpdateReceiver : public VhdsConfigUpdateReceiver {
+public:
+  MockVhdsConfigUpdateReceiver();
+  ~MockVhdsConfigUpdateReceiver() override;
+
+  MOCK_METHOD(bool, onVhdsUpdate,
+              (const VirtualHostRefVector& added_vhosts, std::set<std::string>&& added_resource_ids,
+               const Protobuf::RepeatedPtrField<std::string>& removed_resources,
+               const std::string& version_info));
 };
 
 class MockScopedConfig : public ScopedConfig {

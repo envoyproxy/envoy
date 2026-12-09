@@ -61,6 +61,7 @@ envoy_cc_library(
         "//source/common/http:status_lib",
         "//source/common/http:utility_lib",
         "//source/common/runtime:runtime_features_lib",
+        "//source/common/websocket:handshake_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
@@ -96,6 +97,7 @@ envoy_cc_library(
         "//source/common/common:matchers_lib",
         "//source/common/config:utility_lib",
         "//source/common/runtime:runtime_features_lib",
+        "@abseil-cpp//absl/status",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )

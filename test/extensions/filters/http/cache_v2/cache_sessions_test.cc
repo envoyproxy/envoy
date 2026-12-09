@@ -4,6 +4,7 @@
 
 #include "source/common/http/headers.h"
 #include "source/extensions/filters/http/cache_v2/cache_sessions.h"
+#include "source/extensions/filters/http/cache_v2/cache_sessions_impl.h"
 
 #include "test/extensions/filters/http/cache_v2/mocks.h"
 #include "test/mocks/http/mocks.h"
@@ -130,15 +131,34 @@ protected:
         {"host", "test_host"}, {":path", std::string{path}}, {":scheme", "https"}};
   }
 
-  ActiveLookupRequestPtr testLookupRequest(Http::RequestHeaderMap& headers) {
+  ActiveLookupRequestPtr testLookupRequest(Http::RequestHeaderMap& headers,
+                                           Event::Dispatcher& dispatcher) {
     return std::make_unique<ActiveLookupRequest>(
-        headers, mockUpstreamFactory(), "test_cluster", *dispatcher_,
-        api_->timeSource().systemTime(), mock_cacheable_response_checker_, cache_sessions_, false);
+        headers, mockUpstreamFactory(), "test_cluster", dispatcher, api_->timeSource().systemTime(),
+        mock_cacheable_response_checker_, cache_sessions_, false);
+  }
+
+  ActiveLookupRequestPtr testLookupRequest(Http::RequestHeaderMap& headers) {
+    return testLookupRequest(headers, *dispatcher_);
+  }
+
+  ActiveLookupRequestPtr
+  testLookupRequestForCacheability(Http::RequestHeaderMap& headers,
+                                   bool ignore_request_cache_control_header = false) {
+    return std::make_unique<ActiveLookupRequest>(
+        headers, std::make_unique<testing::NiceMock<MockUpstreamRequestFactory>>(), "test_cluster",
+        *dispatcher_, api_->timeSource().systemTime(), mock_cacheable_response_checker_,
+        cache_sessions_, ignore_request_cache_control_header);
   }
 
   ActiveLookupRequestPtr testLookupRequest(absl::string_view path) {
     auto headers = requestHeaders(path);
     return testLookupRequest(headers);
+  }
+
+  ActiveLookupRequestPtr testLookupRequest(absl::string_view path, Event::Dispatcher& dispatcher) {
+    auto headers = requestHeaders(path);
+    return testLookupRequest(headers, dispatcher);
   }
 
   ActiveLookupRequestPtr testLookupRangeRequest(absl::string_view path, int start, int end) {
@@ -234,6 +254,18 @@ MATCHER_P2(HasHeader, key, matcher, "") {
                             result_listener);
 }
 
+TEST_F(CacheSessionsTest, RequestNoStoreMakesResponseUncacheableUnlessIgnored) {
+  Http::TestRequestHeaderMapImpl request_headers = requestHeaders("/no-store");
+  request_headers.addCopy(Http::CustomHeaders::get().CacheControl, "no-store");
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+
+  ActiveLookupRequestPtr request = testLookupRequestForCacheability(request_headers);
+  EXPECT_FALSE(request->isCacheableResponse(response_headers));
+
+  ActiveLookupRequestPtr ignored_request = testLookupRequestForCacheability(request_headers, true);
+  EXPECT_TRUE(ignored_request->isCacheableResponse(response_headers));
+}
+
 TEST_F(CacheSessionsTest, RequestsForSeparateKeysIssueSeparateLookupRequests) {
   EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
   EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/b"), _));
@@ -272,6 +304,72 @@ TEST_F(CacheSessionsTest, CacheSessionsEntriesExpireOnAdjacentLookup) {
   cache_sessions_->lookup(testLookupRequest("/a"), [](ActiveLookupResultPtr) {});
   pumpDispatcher();
   EXPECT_THAT(captured_lookup_callbacks_.size(), Eq(3));
+}
+
+TEST_F(CacheSessionsTest, CacheSessionsEntryExpiresOnLookupsOfOtherResources) {
+  const std::vector<std::string> paths{"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"};
+  for (const std::string& path : paths) {
+    // Each path is looked up in the cache when its entry is created, and again when the entry is
+    // created after it expired.
+    EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath(path), _)).Times(2);
+    EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath(path), _)).Times(2 * paths.size());
+    cache_sessions_->lookup(testLookupRequest(path), [](ActiveLookupResultPtr) {});
+  }
+  pumpDispatcher();
+  auto entries = mock_factory_context_.server_factory_context_.store_.findGaugeByString(
+      "cache.cache_sessions_entries.cache_label.mock_cache");
+  ASSERT_TRUE(entries.has_value());
+  EXPECT_EQ(entries.value().get().value(), paths.size());
+  // Each path takes a turn as the only expired entry, so the test does not depend on where the
+  // table puts any one entry.
+  for (const std::string& stale : paths) {
+    SCOPED_TRACE(stale);
+    advanceTime(std::chrono::minutes(4));
+    for (const std::string& path : paths) {
+      if (path != stale) {
+        cache_sessions_->lookup(testLookupRequest(path), [](ActiveLookupResultPtr) {});
+      }
+    }
+    // Entries expire 5 minutes after their last request, so only the stale one has expired.
+    advanceTime(std::chrono::minutes(2));
+    // Each request removes the entry after the one it touches if that entry has expired.
+    for (const std::string& path : paths) {
+      if (path != stale) {
+        cache_sessions_->lookup(testLookupRequest(path), [](ActiveLookupResultPtr) {});
+      }
+    }
+    EXPECT_EQ(entries.value().get().value(), paths.size() - 1);
+    pumpDispatcher();
+    const size_t lookups = captured_lookup_callbacks_.size();
+    // The expired entry was removed, so this request has a new lookup.
+    cache_sessions_->lookup(testLookupRequest(stale), [](ActiveLookupResultPtr) {});
+    pumpDispatcher();
+    EXPECT_EQ(captured_lookup_callbacks_.size(), lookups + 1);
+    EXPECT_EQ(entries.value().get().value(), paths.size());
+  }
+}
+
+TEST_F(CacheSessionsTest, CacheSessionsEntryExpiresOnLookupOfNewResource) {
+  constexpr size_t lookups = 9;
+  for (size_t i = 0; i < lookups; i++) {
+    const std::string path = absl::StrCat("/", i);
+    EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath(path), _));
+    EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath(path), _));
+  }
+  auto entries = mock_factory_context_.server_factory_context_.store_.findGaugeByString(
+      "cache.cache_sessions_entries.cache_label.mock_cache");
+  ASSERT_TRUE(entries.has_value());
+  cache_sessions_->lookup(testLookupRequest("/0"), [](ActiveLookupResultPtr) {});
+  // Each request creates a new entry after the previous one expired. In a table of two entries
+  // the entry after the new one is always the old one, so each request removes it.
+  for (size_t i = 1; i < lookups; i++) {
+    SCOPED_TRACE(i);
+    advanceTime(std::chrono::minutes(6));
+    cache_sessions_->lookup(testLookupRequest(absl::StrCat("/", i)), [](ActiveLookupResultPtr) {});
+    EXPECT_EQ(entries.value().get().value(), 1U);
+  }
+  pumpDispatcher();
+  EXPECT_THAT(captured_lookup_callbacks_.size(), Eq(lookups));
 }
 
 TEST_F(CacheSessionsTest, CacheDeletionDuringLookupStillCompletesLookup) {
@@ -574,6 +672,13 @@ TEST_F(CacheSessionsTest, CacheHitGoesDirectlyToCachedResponses) {
   EXPECT_CALL(body_callback2, Call(IsNull(), EndStream::More));
   result->http_source_->getBody(AdjustedByteRange(5, 9999), body_callback2.AsStdFunction());
   pumpDispatcher();
+  // Requests beyond the body must also deliver their reset through the dispatcher.
+  MockFunction<void(Buffer::InstancePtr, EndStream)> out_of_range_callback;
+  EXPECT_CALL(out_of_range_callback, Call).Times(0);
+  result->http_source_->getBody(AdjustedByteRange(6, 9999), out_of_range_callback.AsStdFunction());
+  Mock::VerifyAndClearExpectations(&out_of_range_callback);
+  EXPECT_CALL(out_of_range_callback, Call(IsNull(), EndStream::Reset));
+  pumpDispatcher();
   // Then finally the 'filter' asks for trailers, and gets them back immediately.
   MockFunction<void(Http::ResponseTrailerMapPtr, EndStream)> trailer_callback;
   EXPECT_CALL(trailer_callback,
@@ -582,93 +687,356 @@ TEST_F(CacheSessionsTest, CacheHitGoesDirectlyToCachedResponses) {
   pumpDispatcher();
 }
 
-TEST_F(CacheSessionsTest, CacheInsertFailurePassesThroughLookupsAndWillLookupAgain) {
+class CacheSessionsValidationTest : public CacheSessionsTest,
+                                    public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(UncacheableOrVary, CacheSessionsValidationTest, testing::Bool());
+
+TEST_P(CacheSessionsValidationTest, UncacheableValidationEvictsAndRefetches) {
   EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
-  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(2);
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(3);
+  EXPECT_CALL(*mock_http_cache_, updateHeaders).Times(0);
+  EXPECT_CALL(*mock_http_cache_, insert).Times(0);
   ActiveLookupResultPtr result1, result2, result3;
-  auto response_headers = cacheableResponseHeadersByExpire();
-  cache_sessions_->lookup(testLookupRequest("/a"),
+  auto request_headers = requestHeaders("/a");
+  request_headers.addCopy("cookie", "user=alice");
+  cache_sessions_->lookup(testLookupRequest(request_headers),
                           [&result1](ActiveLookupResultPtr r) { result1 = std::move(r); });
+  pumpDispatcher();
+
+  auto cached_headers = cacheableResponseHeaders(5);
+  cached_headers->setCopy(Http::CustomHeaders::get().CacheControl, "public, max-age=0");
+  cached_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v1\"");
+  ResponseMetadata metadata;
+  metadata.response_time_ = api_->timeSource().systemTime() - std::chrono::seconds(1);
+  consumeCallback(captured_lookup_callbacks_[0])(
+      LookupResult{std::make_unique<testing::StrictMock<MockCacheReader>>(),
+                   std::move(cached_headers), nullptr, metadata, 5});
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_sent_headers_.size(), 1);
+  EXPECT_THAT(fake_upstream_sent_headers_[0], Pointee(HasHeader("if-none-match", "\"v1\"")));
+
+  // A second user's request waits on the same validation.
   cache_sessions_->lookup(testLookupRequest("/a"),
                           [&result2](ActiveLookupResultPtr r) { result2 = std::move(r); });
-  pumpDispatcher();
-  // Cache miss.
-  consumeCallback(captured_lookup_callbacks_[0])(LookupResult{});
-  pumpDispatcher();
-  // Upstream request should have been sent.
-  ASSERT_THAT(fake_upstreams_.size(), Eq(1));
-  EXPECT_THAT(fake_upstream_sent_headers_[0],
-              Pointee(IsSupersetOfHeaders(Http::TestRequestHeaderMapImpl{{":path", "/a"}})));
-  ASSERT_THAT(fake_upstream_get_headers_callbacks_.size(), Eq(1));
-  std::shared_ptr<CacheProgressReceiver> progress;
-  EXPECT_CALL(
-      *mock_http_cache_,
-      insert(_, KeyHasPath("/a"), Pointee(IsSupersetOfHeaders(*response_headers)), _, IsNull(), _))
-      .WillOnce([&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata,
-                    HttpSourcePtr,
-                    std::shared_ptr<CacheProgressReceiver> receiver) { progress = receiver; });
-  consumeCallback(fake_upstream_get_headers_callbacks_[0])(
-      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*response_headers), EndStream::End);
-  pumpDispatcher();
-  Mock::VerifyAndClearExpectations(mock_http_cache_);
-  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _));
+  const std::string validation_cache_control =
+      GetParam() ? "public, max-age=60" : "private, max-age=60";
+  EXPECT_CALL(*mock_cacheable_response_checker_,
+              isCacheableResponse(AllOf(
+                  HasHeader(":status", "200"), HasHeader("cache-control", validation_cache_control),
+                  HasHeader("content-length", "5"), HasHeader("set-cookie", "sid=alice-secret"))))
+      .WillOnce(Return(GetParam()));
   EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
-  progress->onInsertFailed(absl::InternalError("test error"));
+  auto validation_headers = std::make_unique<Http::TestResponseHeaderMapImpl>(
+      Http::TestResponseHeaderMapImpl{{":status", "304"},
+                                      {"etag", "\"v1\""},
+                                      {"cache-control", validation_cache_control},
+                                      {"set-cookie", "sid=alice-secret"}});
+  if (GetParam()) {
+    // Vary must also be rejected, even if the configured checker allows it.
+    validation_headers->addCopy("vary", "cookie");
+  }
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(std::move(validation_headers),
+                                                           EndStream::End);
   pumpDispatcher();
-  ASSERT_THAT(result1->http_source_, NotNull());
-  ASSERT_THAT(result2->http_source_, NotNull());
-  MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)> header_callback1, header_callback2;
-  EXPECT_CALL(header_callback1,
-              Call(Pointee(Http::IsSupersetOfHeaders(*response_headers)), EndStream::End));
-  EXPECT_CALL(header_callback2,
-              Call(Pointee(Http::IsSupersetOfHeaders(*response_headers)), EndStream::End));
-  result1->http_source_->getHeaders(header_callback1.AsStdFunction());
-  result2->http_source_->getHeaders(header_callback2.AsStdFunction());
-  // Both requests should have a fresh upstream for pass-through.
-  ASSERT_THAT(fake_upstream_get_headers_callbacks_.size(), Eq(3));
-  consumeCallback(fake_upstream_get_headers_callbacks_[1])(
-      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*response_headers), EndStream::End);
-  consumeCallback(fake_upstream_get_headers_callbacks_[2])(
-      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*response_headers), EndStream::End);
+  ASSERT_EQ(fake_upstream_sent_headers_.size(), 2);
+  EXPECT_THAT(fake_upstream_sent_headers_[1],
+              Pointee(AllOf(HasNoHeader("if-none-match"), HasHeader("cookie", "user=alice"))));
+  EXPECT_THAT(result1, IsNull());
+  EXPECT_THAT(result2, IsNull());
+
+  // An uncacheable full response goes only to Alice; Bob gets his own upstream.
+  EXPECT_CALL(*mock_cacheable_response_checker_, isCacheableResponse).WillOnce(Return(false));
+  auto private_headers = cacheableResponseHeaders(5);
+  private_headers->setCopy(Http::CustomHeaders::get().CacheControl, "private, max-age=60");
+  private_headers->addCopy(Http::Headers::get().SetCookie, "sid=alice-secret");
+  consumeCallback(fake_upstream_get_headers_callbacks_[1])(std::move(private_headers),
+                                                           EndStream::More);
   pumpDispatcher();
-  // A new request should provoke a new lookup because the previous insertion failed.
-  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  ASSERT_THAT(result1, NotNull());
+  ASSERT_THAT(result2, NotNull());
+  EXPECT_EQ(result1->status_, CacheEntryStatus::Uncacheable);
+  EXPECT_EQ(result2->status_, CacheEntryStatus::Uncacheable);
+  ASSERT_EQ(fake_upstreams_.size(), 3);
+  EXPECT_EQ(result2->http_source_.get(), fake_upstreams_[2]);
+  EXPECT_THAT(fake_upstream_sent_headers_[2],
+              Pointee(AllOf(HasNoHeader("cookie"), HasNoHeader("if-none-match"))));
+
+  // Subsequent requests must also go upstream instead of using the evicted entry.
   cache_sessions_->lookup(testLookupRequest("/a"),
                           [&result3](ActiveLookupResultPtr r) { result3 = std::move(r); });
   pumpDispatcher();
-  // Should have sent a second lookup.
-  ASSERT_THAT(captured_lookup_callbacks_.size(), Eq(2));
-  // Cache miss again.
+  ASSERT_THAT(result3, NotNull());
+  EXPECT_EQ(result3->status_, CacheEntryStatus::Uncacheable);
+  ASSERT_EQ(fake_upstreams_.size(), 4);
+}
+
+class CacheableValidationTest : public CacheSessionsTest,
+                                public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(RequestNoStore, CacheableValidationTest, testing::Bool());
+
+TEST_P(CacheableValidationTest, ChecksMergedHeadersAndKeepsCachedEntry) {
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(2);
+  EXPECT_CALL(*mock_http_cache_, evict).Times(0);
+  EXPECT_CALL(*mock_http_cache_, insert).Times(0);
+  auto request_headers = requestHeaders("/a");
+  request_headers.addCopy("cache-control", GetParam() ? "no-cache, no-store" : "no-cache");
+  ActiveLookupResultPtr result;
+  cache_sessions_->lookup(testLookupRequest(request_headers),
+                          [&result](ActiveLookupResultPtr r) { result = std::move(r); });
+  pumpDispatcher();
+  auto cached_headers = cacheableResponseHeaders(5);
+  cached_headers->setCopy(Http::CustomHeaders::get().CacheControl, "public, max-age=60");
+  cached_headers->setCopy(Http::CustomHeaders::get().Etag, "\"v1\"");
+  ResponseMetadata metadata;
+  metadata.response_time_ = api_->timeSource().systemTime() - std::chrono::seconds(1);
+  consumeCallback(captured_lookup_callbacks_[0])(
+      LookupResult{std::make_unique<testing::StrictMock<MockCacheReader>>(),
+                   std::move(cached_headers), nullptr, metadata, 5});
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 1);
+  // A 304 can omit Cache-Control. Check cacheability after inheriting it and the status.
+  EXPECT_CALL(*mock_cacheable_response_checker_,
+              isCacheableResponse(AllOf(HasHeader(":status", "200"),
+                                        HasHeader("cache-control", "public, max-age=60"),
+                                        HasHeader("content-length", "5"))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(*mock_http_cache_, updateHeaders(_, KeyHasPath("/a"), _, _));
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(
+      std::make_unique<Http::TestResponseHeaderMapImpl>(
+          Http::TestResponseHeaderMapImpl{{":status", "304"}, {"etag", "\"v1\""}}),
+      EndStream::End);
+  pumpDispatcher();
+  ASSERT_THAT(result, NotNull());
+  EXPECT_EQ(result->status_, CacheEntryStatus::Validated);
+
+  // The request's no-store directive must not remove the shared entry for later requests.
+  ActiveLookupResultPtr next_result;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&next_result](ActiveLookupResultPtr r) { next_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_THAT(next_result, NotNull());
+  EXPECT_EQ(next_result->status_, CacheEntryStatus::Hit);
+  EXPECT_EQ(fake_upstream_sent_headers_.size(), 1);
+}
+
+TEST_F(CacheSessionsTest, CacheInsertFailureResetsLookupsAndWillLookupAgain) {
+  auto second_dispatcher = api_->allocateDispatcher("second_subscriber");
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _)).Times(2);
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(3);
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a"))).Times(2);
+  ActiveLookupResultPtr result1, result2, result3;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&result1](ActiveLookupResultPtr r) { result1 = std::move(r); });
+  cache_sessions_->lookup(testLookupRequest("/a", *second_dispatcher),
+                          [&result2](ActiveLookupResultPtr r) { result2 = std::move(r); });
+  pumpDispatcher();
+  consumeCallback(captured_lookup_callbacks_[0])(LookupResult{});
+  pumpDispatcher();
+  std::shared_ptr<CacheProgressReceiver> progress;
+  EXPECT_CALL(*mock_http_cache_, insert)
+      .WillRepeatedly(
+          [&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata, HttpSourcePtr,
+              std::shared_ptr<CacheProgressReceiver> receiver) { progress = std::move(receiver); });
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(cacheableResponseHeadersByExpire(),
+                                                           EndStream::End);
+  pumpDispatcher();
+  progress->onInsertFailed(absl::UnavailableError("upstream reset"));
+  EXPECT_EQ(result1, nullptr);
+  EXPECT_EQ(result2, nullptr);
+  pumpDispatcher();
+  EXPECT_EQ(result2, nullptr);
+  second_dispatcher->run(Event::Dispatcher::RunType::Block);
+  ASSERT_NE(result1, nullptr);
+  ASSERT_NE(result2, nullptr);
+  EXPECT_EQ(result1->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(result2->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(result1->http_source_, nullptr);
+  EXPECT_EQ(result2->http_source_, nullptr);
+  EXPECT_EQ(fake_upstreams_.size(), 1);
+
+  // The next request starts a new cache lookup and a new population request.
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&result3](ActiveLookupResultPtr r) { result3 = std::move(r); });
+  pumpDispatcher();
+  ASSERT_EQ(captured_lookup_callbacks_.size(), 2);
   consumeCallback(captured_lookup_callbacks_[1])(LookupResult{});
   pumpDispatcher();
-  // Should be the original request, the two that pass-through, and the new request.
-  ASSERT_THAT(fake_upstream_get_headers_callbacks_.size(), Eq(4));
-  EXPECT_CALL(
-      *mock_http_cache_,
-      insert(_, KeyHasPath("/a"), Pointee(IsSupersetOfHeaders(*response_headers)), _, IsNull(), _))
-      .WillOnce([&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata,
-                    HttpSourcePtr,
-                    std::shared_ptr<CacheProgressReceiver> receiver) { progress = receiver; });
-  consumeCallback(fake_upstream_get_headers_callbacks_[3])(
-      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*response_headers), EndStream::End);
+  ASSERT_EQ(fake_upstreams_.size(), 2);
+  consumeCallback(fake_upstream_get_headers_callbacks_[1])(cacheableResponseHeaders(),
+                                                           EndStream::End);
   pumpDispatcher();
-  Mock::VerifyAndClearExpectations(mock_http_cache_);
+  progress->onInsertFailed(absl::UnavailableError("another upstream reset"));
+  pumpDispatcher();
+  ASSERT_NE(result3, nullptr);
+  EXPECT_EQ(result3->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(result3->http_source_, nullptr);
+  EXPECT_EQ(fake_upstreams_.size(), 2);
+}
+
+TEST_F(CacheSessionsTest, LateInsertFailureDoesNotAbortReplacementUpstream) {
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _)).Times(2);
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(2);
   EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
-  progress->onInsertFailed(absl::InternalError("test error"));
+  ActiveLookupResultPtr original_result, replacement_result;
+  cache_sessions_->lookup(testLookupRangeRequest("/a", 0, 4),
+                          [&](ActiveLookupResultPtr r) { original_result = std::move(r); });
   pumpDispatcher();
-  ASSERT_THAT(result3->http_source_, NotNull());
-  // Should be yet another upstream request for the new pass-through.
-  ASSERT_THAT(fake_upstream_get_headers_callbacks_.size(), Eq(5));
+  consumeCallback(captured_lookup_callbacks_[0])(LookupResult{});
+  pumpDispatcher();
+  std::shared_ptr<CacheProgressReceiver> original_progress, replacement_progress;
+  EXPECT_CALL(*mock_http_cache_, insert)
+      .WillOnce([&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata,
+                    HttpSourcePtr, std::shared_ptr<CacheProgressReceiver> receiver) {
+        original_progress = std::move(receiver);
+      })
+      .WillOnce([&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata,
+                    HttpSourcePtr, std::shared_ptr<CacheProgressReceiver> receiver) {
+        replacement_progress = std::move(receiver);
+      });
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(cacheableResponseHeaders(10),
+                                                           EndStream::More);
+  pumpDispatcher();
+  auto reader = std::make_unique<testing::StrictMock<MockCacheReader>>();
+  EXPECT_CALL(*reader, getBody)
+      .WillOnce([](Event::Dispatcher&, AdjustedByteRange, GetBodyCallback&& cb) {
+        cb(nullptr, EndStream::Reset);
+      });
+  original_progress->onHeadersInserted(std::move(reader), cacheableResponseHeaders(10), false);
+  original_progress->onBodyInserted(AdjustedByteRange(0, 5), false);
+  pumpDispatcher();
+  ASSERT_NE(original_result, nullptr);
+  testing::StrictMock<MockFunction<void(Buffer::InstancePtr, EndStream)>> body_cb;
+  EXPECT_CALL(body_cb, Call(IsNull(), EndStream::Reset));
+  original_result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  pumpDispatcher();
+
+  // A cache read error has aborted this session, but its insertion is still in flight.
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { replacement_result = std::move(r); });
+  pumpDispatcher();
+  consumeCallback(captured_lookup_callbacks_[1])(LookupResult{});
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 2);
+
+  // The original slow upstream resets while the replacement is waiting for headers.
+  // Previously this cleared the replacement's subscribers, then receiving its headers crashed.
+  original_progress->onInsertFailed(absl::UnavailableError("upstream reset"));
+  pumpDispatcher();
+  EXPECT_EQ(replacement_result, nullptr);
+  EXPECT_EQ(fake_upstreams_.size(), 2);
+  consumeCallback(fake_upstream_get_headers_callbacks_[1])(cacheableResponseHeaders(10),
+                                                           EndStream::More);
+  pumpDispatcher();
+  ASSERT_NE(replacement_progress, nullptr);
+  replacement_progress->onHeadersInserted(std::make_unique<testing::StrictMock<MockCacheReader>>(),
+                                          cacheableResponseHeaders(10), false);
+  pumpDispatcher();
+  ASSERT_NE(replacement_result, nullptr);
+  EXPECT_EQ(replacement_result->status_, CacheEntryStatus::Miss);
+
+  original_progress->onHeadersInserted(std::make_unique<testing::StrictMock<MockCacheReader>>(),
+                                       cacheableResponseHeaders(10), false);
+  original_progress->onBodyInserted(AdjustedByteRange(5, 10), true);
+  original_progress->onTrailersInserted(std::make_unique<Http::TestResponseTrailerMapImpl>());
+
+  // Clients retaining the failed session must reset instead of reading the replacement.
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> headers_cb;
+  EXPECT_CALL(headers_cb, Call(IsNull(), EndStream::Reset));
+  original_result->http_source_->getHeaders(headers_cb.AsStdFunction());
+  EXPECT_CALL(body_cb, Call(IsNull(), EndStream::Reset));
+  original_result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  testing::StrictMock<MockFunction<void(Http::ResponseTrailerMapPtr, EndStream)>> trailers_cb;
+  EXPECT_CALL(trailers_cb, Call(IsNull(), EndStream::Reset));
+  original_result->http_source_->getTrailers(trailers_cb.AsStdFunction());
+  pumpDispatcher();
+}
+
+TEST_F(CacheSessionsTest, LateCacheReadDoesNotReviveFailedSession) {
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
+  ActiveLookupResultPtr result;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { result = std::move(r); });
+  pumpDispatcher();
+  consumeCallback(captured_lookup_callbacks_[0])(LookupResult{});
+  pumpDispatcher();
+  std::shared_ptr<CacheProgressReceiver> progress;
+  EXPECT_CALL(*mock_http_cache_, insert)
+      .WillOnce(
+          [&](Event::Dispatcher&, Key, Http::ResponseHeaderMapPtr, ResponseMetadata, HttpSourcePtr,
+              std::shared_ptr<CacheProgressReceiver> receiver) { progress = std::move(receiver); });
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(cacheableResponseHeaders(10),
+                                                           EndStream::More);
+  pumpDispatcher();
+  auto reader = std::make_unique<testing::StrictMock<MockCacheReader>>();
+  GetBodyCallback read_callback;
+  EXPECT_CALL(*reader, getBody)
+      .WillOnce([&](Event::Dispatcher&, AdjustedByteRange, GetBodyCallback&& cb) {
+        read_callback = std::move(cb);
+      });
+  progress->onHeadersInserted(std::move(reader), cacheableResponseHeaders(10), false);
+  progress->onBodyInserted(AdjustedByteRange(0, 5), false);
+  pumpDispatcher();
+  testing::StrictMock<MockFunction<void(Buffer::InstancePtr, EndStream)>> body_cb;
+  EXPECT_CALL(body_cb, Call(IsNull(), EndStream::Reset));
+  result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  pumpDispatcher();
+  ASSERT_TRUE(read_callback);
+  progress->onInsertFailed(absl::UnavailableError("upstream reset"));
+  pumpDispatcher();
+  // The subscriber has already been reset. A successful late read must be discarded.
+  consumeCallback(read_callback)(std::make_unique<Buffer::OwnedImpl>("abcde"), EndStream::More);
+  testing::StrictMock<MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)>> headers_cb;
+  EXPECT_CALL(headers_cb, Call(IsNull(), EndStream::Reset));
+  result->http_source_->getHeaders(headers_cb.AsStdFunction());
+  pumpDispatcher();
+}
+
+TEST_F(CacheSessionsTest, FailedSessionResetsLateLookupsAndDiscardsUpstreamHeaders) {
+  auto request = testLookupRequest("/a");
+  auto session = std::make_shared<CacheSession>(
+      std::static_pointer_cast<CacheSessionsImpl>(cache_sessions_), request->key());
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
+  EXPECT_CALL(*mock_http_cache_, insert).Times(0);
+  ActiveLookupResultPtr result;
+  session->getLookupResult(std::move(request),
+                           [&](ActiveLookupResultPtr r) { result = std::move(r); });
+  pumpDispatcher();
+  consumeCallback(captured_lookup_callbacks_[0])(LookupResult{});
+  pumpDispatcher();
+  session->onInsertFailed(absl::UnavailableError("upstream reset"));
+  pumpDispatcher();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(result->http_source_, nullptr);
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(cacheableResponseHeaders(),
+                                                           EndStream::End);
+
+  // A lookup that already acquired this session before the abort must also reset.
+  result.reset();
+  session->getLookupResult(testLookupRequest("/a"),
+                           [&](ActiveLookupResultPtr r) { result = std::move(r); });
+  EXPECT_EQ(result, nullptr);
+  pumpDispatcher();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(result->http_source_, nullptr);
 }
 
 TEST_F(CacheSessionsTest, CacheInsertFailureResetsStreamingContexts) {
+  auto second_dispatcher = api_->allocateDispatcher("second_subscriber");
   EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
   EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(2);
   ActiveLookupResultPtr result1, result2;
   auto response_headers = cacheableResponseHeaders();
   cache_sessions_->lookup(testLookupRequest("/a"),
                           [&result1](ActiveLookupResultPtr r) { result1 = std::move(r); });
-  cache_sessions_->lookup(testLookupRequest("/a"),
+  cache_sessions_->lookup(testLookupRequest("/a", *second_dispatcher),
                           [&result2](ActiveLookupResultPtr r) { result2 = std::move(r); });
   pumpDispatcher();
   // Cache miss.
@@ -695,16 +1063,23 @@ TEST_F(CacheSessionsTest, CacheInsertFailureResetsStreamingContexts) {
                               Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*response_headers),
                               false);
   pumpDispatcher();
+  second_dispatcher->run(Event::Dispatcher::RunType::Block);
   ASSERT_THAT(result1->http_source_, NotNull());
   ASSERT_THAT(result2->http_source_, NotNull());
   MockFunction<void(Buffer::InstancePtr, EndStream)> body_callback;
   MockFunction<void(Http::ResponseTrailerMapPtr, EndStream)> trailers_callback;
   result1->http_source_->getBody(AdjustedByteRange(0, 5), body_callback.AsStdFunction());
   result2->http_source_->getTrailers(trailers_callback.AsStdFunction());
-  EXPECT_CALL(body_callback, Call(IsNull(), EndStream::Reset));
-  EXPECT_CALL(trailers_callback, Call(IsNull(), EndStream::Reset));
+  EXPECT_CALL(body_callback, Call).Times(0);
+  EXPECT_CALL(trailers_callback, Call).Times(0);
   progress->onInsertFailed(absl::InternalError("test error"));
+  Mock::VerifyAndClearExpectations(&body_callback);
+  EXPECT_CALL(body_callback, Call(IsNull(), EndStream::Reset));
   pumpDispatcher();
+  // Pumping the first subscriber's dispatcher must not notify the second subscriber.
+  Mock::VerifyAndClearExpectations(&trailers_callback);
+  EXPECT_CALL(trailers_callback, Call(IsNull(), EndStream::Reset));
+  second_dispatcher->run(Event::Dispatcher::RunType::Block);
 }
 
 TEST_F(CacheSessionsTest, MismatchedSizeAndContentLengthFromUpstreamLogsAnError) {
@@ -842,6 +1217,40 @@ TEST_F(CacheSessionsTest, RangeRequestWhenLengthIsUnknownReturnsNotSatisfiable) 
   Mock::VerifyAndClearExpectations(&headers_callback1);
 }
 
+// The Range header field is evaluated after evaluating the precondition header
+// fields defined in Section 13.1, and only if the result in absence of the Range
+// header field would be a 200 (OK) response.
+// https://httpwg.org/specs/rfc9110.html#field.range
+TEST_F(CacheSessionsTest, RangeRequestOnCached404DoesNotRewriteTo206) {
+  auto response_headers = cacheableResponseHeaders(100);
+  response_headers->setStatus("404");
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _));
+  ActiveLookupResultPtr result;
+  cache_sessions_->lookup(testLookupRangeRequest("/a", 0, 5),
+                          [&result](ActiveLookupResultPtr r) { result = std::move(r); });
+  pumpDispatcher();
+  ResponseMetadata metadata;
+  metadata.response_time_ = api_->timeSource().systemTime();
+  consumeCallback(captured_lookup_callbacks_[0])(LookupResult{
+      std::make_unique<MockCacheReader>(),
+      Http::createHeaderMap<Http::ResponseHeaderMapImpl>(*response_headers),
+      nullptr,
+      std::move(metadata),
+      100,
+  });
+  pumpDispatcher();
+  ASSERT_THAT(result, NotNull());
+  EXPECT_THAT(result->status_, Eq(CacheEntryStatus::Hit));
+  MockFunction<void(Http::ResponseHeaderMapPtr, EndStream)> headers_callback;
+  EXPECT_CALL(headers_callback,
+              Call(Pointee(AllOf(HasHeader(":status", "404"), HasHeader("content-length", "100"),
+                                 HasNoHeader("content-range"))),
+                   EndStream::More));
+  result->http_source_->getHeaders(headers_callback.AsStdFunction());
+  Mock::VerifyAndClearExpectations(&headers_callback);
+}
+
 TEST_F(CacheSessionsTest, PassthroughWithUpstreamResetCallsGetHeadersCallbackWithNullPointer) {
   Mock::VerifyAndClearExpectations(mock_cacheable_response_checker_.get());
   EXPECT_CALL(*mock_cacheable_response_checker_, isCacheableResponse)
@@ -887,6 +1296,7 @@ TEST_F(CacheSessionsTest, PassthroughWithUpstreamResetCallsGetHeadersCallbackWit
 TEST_F(CacheSessionsTest, UpstreamResetDuringCacheMissReportsUpstreamReset) {
   EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
   EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, evict(_, KeyHasPath("/a")));
   ActiveLookupResultPtr result;
   cache_sessions_->lookup(testLookupRequest("/a"),
                           [&result](ActiveLookupResultPtr r) { result = std::move(r); });
@@ -899,6 +1309,97 @@ TEST_F(CacheSessionsTest, UpstreamResetDuringCacheMissReportsUpstreamReset) {
   pumpDispatcher();
   ASSERT_THAT(result, NotNull());
   EXPECT_THAT(result->status_, Eq(CacheEntryStatus::UpstreamReset));
+}
+
+TEST_F(CacheSessionsTest, ValidationResetPreservesHitWithCacheReadInFlight) {
+  auto reader_dispatcher = api_->allocateDispatcher("cache_reader");
+  EXPECT_CALL(*mock_http_cache_, lookup(LookupHasPath("/a"), _));
+  EXPECT_CALL(*mock_http_cache_, touch(KeyHasPath("/a"), _)).Times(4);
+  EXPECT_CALL(*mock_http_cache_, evict).Times(0);
+  ActiveLookupResultPtr hit_result, validation_result;
+  cache_sessions_->lookup(testLookupRequest("/a", *reader_dispatcher),
+                          [&](ActiveLookupResultPtr r) { hit_result = std::move(r); });
+  reader_dispatcher->run(Event::Dispatcher::RunType::Block);
+  auto reader = std::make_unique<testing::StrictMock<MockCacheReader>>();
+  GetBodyCallback read_callback;
+  EXPECT_CALL(*reader, getBody(_, RangeIs(0, 5), _))
+      .WillOnce([&](Event::Dispatcher&, AdjustedByteRange, GetBodyCallback&& cb) {
+        read_callback = std::move(cb);
+      });
+  Http::TestResponseTrailerMapImpl trailers{{"x-test", "yes"}};
+  consumeCallback(captured_lookup_callbacks_[0])(
+      LookupResult{std::move(reader), cacheableResponseHeaders(5),
+                   Http::createHeaderMap<Http::ResponseTrailerMapImpl>(trailers),
+                   ResponseMetadata{api_->timeSource().systemTime()}, 5});
+  reader_dispatcher->run(Event::Dispatcher::RunType::Block);
+  ASSERT_NE(hit_result, nullptr);
+  EXPECT_EQ(hit_result->status_, CacheEntryStatus::Hit);
+  testing::StrictMock<MockFunction<void(Buffer::InstancePtr, EndStream)>> body_cb;
+  uint64_t body_deliveries = 0;
+  EXPECT_CALL(body_cb, Call(Pointee(BufferString("abcde")), EndStream::More))
+      .WillOnce([&](Buffer::InstancePtr, EndStream) { ++body_deliveries; });
+  hit_result->http_source_->getBody(AdjustedByteRange(0, 5), body_cb.AsStdFunction());
+  reader_dispatcher->run(Event::Dispatcher::RunType::Block);
+  ASSERT_TRUE(read_callback);
+
+  // A no-cache request starts validation while the earlier hit is still reading its body.
+  cache_sessions_->lookup(testLookupRequestWithNoCache("/a"),
+                          [&](ActiveLookupResultPtr r) { validation_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 1);
+  auto subscribers = mock_factory_context_.server_factory_context_.store_.findGaugeByString(
+      "cache.cache_sessions_subscribers.cache_label.mock_cache");
+  ASSERT_TRUE(subscribers.has_value());
+  EXPECT_EQ(subscribers.value().get().value(), 2);
+  consumeCallback(fake_upstream_get_headers_callbacks_[0])(nullptr, EndStream::Reset);
+  EXPECT_EQ(subscribers.value().get().value(), 1);
+  EXPECT_EQ(validation_result, nullptr);
+  pumpDispatcher();
+  ASSERT_NE(validation_result, nullptr);
+  EXPECT_EQ(validation_result->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(validation_result->http_source_, nullptr);
+  reader_dispatcher->run(Event::Dispatcher::RunType::Block);
+  EXPECT_EQ(body_deliveries, 0);
+
+  // The independent hit must still receive its cached body and trailers after validation resets.
+  consumeCallback(read_callback)(std::make_unique<Buffer::OwnedImpl>("abcde"), EndStream::More);
+  reader_dispatcher->run(Event::Dispatcher::RunType::Block);
+  ASSERT_EQ(body_deliveries, 1);
+  EXPECT_EQ(subscribers.value().get().value(), 0);
+  testing::StrictMock<MockFunction<void(Http::ResponseTrailerMapPtr, EndStream)>> trailers_cb;
+  EXPECT_CALL(trailers_cb, Call(Pointee(IsSupersetOfHeaders(trailers)), EndStream::End));
+  hit_result->http_source_->getTrailers(trailers_cb.AsStdFunction());
+  reader_dispatcher->run(Event::Dispatcher::RunType::Block);
+
+  // The cached entry remains available to ordinary hits, and a later request can retry validation.
+  ActiveLookupResultPtr fresh_hit;
+  cache_sessions_->lookup(testLookupRequest("/a"),
+                          [&](ActiveLookupResultPtr r) { fresh_hit = std::move(r); });
+  pumpDispatcher();
+  ASSERT_NE(fresh_hit, nullptr);
+  EXPECT_EQ(fresh_hit->status_, CacheEntryStatus::Hit);
+  EXPECT_EQ(fake_upstreams_.size(), 1);
+  validation_result.reset();
+  cache_sessions_->lookup(testLookupRequestWithNoCache("/a"),
+                          [&](ActiveLookupResultPtr r) { validation_result = std::move(r); });
+  pumpDispatcher();
+  ASSERT_EQ(fake_upstream_get_headers_callbacks_.size(), 2);
+  consumeCallback(fake_upstream_get_headers_callbacks_[1])(nullptr, EndStream::Reset);
+  pumpDispatcher();
+  ASSERT_NE(validation_result, nullptr);
+  EXPECT_EQ(validation_result->status_, CacheEntryStatus::UpstreamReset);
+  EXPECT_EQ(subscribers.value().get().value(), 0);
+}
+
+TEST_F(CacheSessionsTest, ExpiredSMaxageRequiresValidationEvenWhenRequestAllowsMaxStale) {
+  auto headers = requestHeaders("/a");
+  headers.addCopy("cache-control", "max-stale=500");
+  ActiveLookupRequestPtr lookup = testLookupRequest(headers);
+  Http::TestResponseHeaderMapImpl response_headers{{"cache-control", "s-maxage=1000"},
+                                                   {"date", dateNow()}};
+  // Age 1499s with s-maxage=1000 is 499s stale, which max-stale=500 would allow unless
+  // s-maxage implies proxy-revalidate / no-stale.
+  EXPECT_TRUE(lookup->requiresValidation(response_headers, std::chrono::seconds(1499)));
 }
 
 TEST_F(CacheSessionsTest, VaryHeaderInUpstreamResponseTreatedAsUncacheable) {

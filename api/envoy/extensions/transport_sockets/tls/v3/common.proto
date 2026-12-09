@@ -107,8 +107,7 @@ message TlsParameters {
   //   Using TLS protocol versions below TLSv1_2 has serious security considerations and risks.
   TlsProtocol tls_minimum_protocol_version = 1 [(validate.rules).enum = {defined_only: true}];
 
-  // Maximum TLS protocol version. By default, it's ``TLSv1_2`` for clients and ``TLSv1_3`` for
-  // servers.
+  // Maximum TLS protocol version. By default, it's ``TLSv1_3`` for both clients and servers.
   TlsProtocol tls_maximum_protocol_version = 2 [(validate.rules).enum = {defined_only: true}];
 
   // If specified, the TLS listener will only support the specified `cipher list
@@ -164,14 +163,18 @@ message TlsParameters {
   //
   // .. code-block:: none
   //
+  //   X25519MLKEM768
   //   X25519
   //   P-256
+  //   P-384
   //
-  // In builds using :ref:`BoringSSL FIPS <arch_overview_ssl_fips>`, the default curve is:
+  // In builds using :ref:`BoringSSL FIPS <arch_overview_ssl_fips>`, the default curves are:
   //
   // .. code-block:: none
   //
+  //   X25519MLKEM768
   //   P-256
+  //   P-384
   repeated string ecdh_curves = 4;
 
   // If specified, the TLS connection will only support the specified signature algorithms.
@@ -208,11 +211,15 @@ message TlsParameters {
   //   ed25519
   //   rsa_pkcs1_sha1
   //   ecdsa_sha1
+  //
+  // QUIC (HTTP/3) listeners do not apply this setting yet.
   repeated string signature_algorithms = 5;
 
   // Compliance policies configure various aspects of the TLS based on the given policy.
   // The policies are applied last during configuration and may override the other TLS
   // parameters, or any previous policy.
+  //
+  // QUIC (HTTP/3) listeners do not apply a policy's server signature algorithm restrictions yet.
   repeated CompliancePolicy compliance_policies = 6 [(validate.rules).repeated = {max_items: 1}];
 }
 
@@ -242,9 +249,17 @@ message PrivateKeyProvider {
   bool fallback = 4;
 }
 
-// [#next-free-field: 9]
+// [#next-free-field: 11]
 message TlsCertificate {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.TlsCertificate";
+
+  // The name of the certificate in the certificate statistics of the :ref:`listener
+  // <config_listener_stats_certs>` or :ref:`cluster <config_cluster_manager_cluster_stats_certs>`,
+  // ``ssl.certificate.<name>.*``. If set, it takes precedence over the name of the SDS secret that
+  // delivers the certificate. If empty, the name of the SDS secret is used, or for a certificate that
+  // is configured inline, a name generated from a hash of its certificate chain or ``pkcs12`` data.
+  // Certificates that have the same name share their statistics.
+  string name = 10;
 
   // The TLS certificate chain.
   //
@@ -309,6 +324,26 @@ message TlsCertificate {
 
   // [#not-implemented-hide:]
   repeated config.core.v3.DataSource signed_certificate_timestamp = 5;
+
+  // Optional per-certificate TLS parameters. When set on a server certificate, any specified
+  // fields override the corresponding context-level
+  // :ref:`tls_params <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.tls_params>`
+  // for that certificate during the TLS handshake; unset fields continue to use the context-level
+  // values. This allows different cipher suites, ECDH curves, protocol versions, signature
+  // algorithms, or compliance policies per certificate.
+  //
+  // These parameters do not affect certificate selection, which continues to be based only on SNI,
+  // the client's ECDSA capability, and OCSP capability. They are applied after a certificate has
+  // been selected. For a multi-certificate configuration this means each certificate's parameters
+  // must be compatible with the clients that select it: if the selected certificate's parameters
+  // leave nothing in common with the client, the handshake fails and no other certificate is tried.
+  //
+  // Note: because these are overrides rather than constraints, a certificate-level
+  // ``tls_minimum_protocol_version`` can lower the floor set by the context-level
+  // ``tls_params``, weakening the listener's overall TLS security policy.
+  // Setting this on a client certificate is not supported and is ignored.
+  // This field has no effect on QUIC/HTTP3 downstream connections.
+  TlsParameters tls_params = 9;
 }
 
 message TlsSessionTicketKeys {
@@ -404,7 +439,7 @@ message SubjectAltNameMatcher {
   string oid = 3;
 }
 
-// [#next-free-field: 19]
+// [#next-free-field: 20]
 message CertificateValidationContext {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.api.v2.auth.CertificateValidationContext";
@@ -426,6 +461,17 @@ message CertificateValidationContext {
   reserved 4, 5;
 
   reserved "verify_subject_alt_name";
+
+  // The name of the ``trusted_ca`` certificates in the certificate statistics of the
+  // :ref:`listener <config_listener_stats_certs>` or :ref:`cluster
+  // <config_cluster_manager_cluster_stats_certs>`, ``ssl.certificate.<name>.*``. If set, it takes
+  // precedence over the name of the SDS secret that delivers the validation context. If empty, the
+  // name of the SDS secret is used, or for a validation context that is configured inline, a name
+  // generated from a hash of its ``trusted_ca`` data. In a :ref:`combined validation context
+  // <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext>`,
+  // a name set in the validation context delivered by SDS takes precedence over one set in the
+  // default validation context.
+  string name = 19;
 
   // TLS certificate data containing certificate authority certificates to use in verifying
   // a presented peer certificate (e.g. server certificate for clusters or client certificate

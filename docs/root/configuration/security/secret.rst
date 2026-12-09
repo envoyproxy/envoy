@@ -129,12 +129,7 @@ Example two: SDS server
 
 This example shows how to configure secrets fetched from remote SDS servers:
 
-.. literalinclude:: _include/sds-source-example.yaml
-   :language: yaml
-   :lines: 1-97
-   :linenos:
-   :lineno-start: 1
-   :caption: :download:`sds-source-example.yaml <_include/sds-source-example.yaml>`
+.. yamlinclude:: _include/sds-source-example.yaml
 
 For illustration, above example uses three methods to access the SDS server. A gRPC SDS server can be reached by Unix Domain Socket path **/tmp/uds_path** and **127.0.0.1:8234** by mTLS. It provides three secrets, **client_cert**, **server_cert** and **validation_context**. In the config, cluster **example_cluster** certificate **client_cert** is configured to use Google gRPC with UDS to talk to the SDS server. The Listener needs to fetch **server_cert** and **validation_context** from the SDS server. The **server_cert** is using Envoy gRPC with cluster **sds_server_mtls** configured with client certificate to use mTLS to talk to SDS server. The **validate_context** is using Envoy gRPC with cluster **sds_server_uds** configured with UDS path to talk to the SDS server.
 
@@ -184,6 +179,19 @@ In contrast, :ref:`sds_server_example` requires a restart to reload xDS certific
               sds_config:
                 path_config_source:
                   path: /etc/envoy/validation_context_sds_secret.yaml
+
+When filesystem notifications are unreliable or a custom deployment model does not generate
+the move or modification events handled by watching the path or directory, configure :ref:`poll_interval
+<envoy_v3_api_field_config.core.v3.PathConfigSource.poll_interval>` on each
+``path_config_source``. Envoy will poll both the SDS configuration file and the same secret files
+that are watched in event-based mode:
+
+.. code-block:: yaml
+
+    sds_config:
+      path_config_source:
+        path: /etc/envoy/tls_certificate_sds_secret.yaml
+        poll_interval: 5s
 
 Paths to client certificate, including client's certificate chain and private key are given in SDS config file ``/etc/envoy/tls_certificate_sds_secret.yaml``:
 
@@ -312,6 +320,9 @@ is *cluster.<stat_prefix>.on_demand_secret.*.
      cert_updated, Counter, Total number of certificate updates
      cert_active, Gauge, Number of active certificate subscriptions and certificates
 
+The certificate statistics of on-demand certificates, such as
+``ssl.certificate.<cert_name>.selected``, are also in this namespace.
+
 .. note::
 
     Session resumption is currently not supported for on-demand certificates.
@@ -415,4 +426,3 @@ the downstream filter chain, e.g. using the following filter configuration:
         text_format_source:
           inline_string: my_secret_name
       shared_with_upstream: ONCE
-

@@ -75,13 +75,13 @@ public:
     auto vm_config = plugin_config.mutable_vm_config();
     vm_config->set_vm_id("vm_id");
     vm_config->set_runtime(absl::StrCat("envoy.wasm.runtime.", runtime));
+    vm_config->set_allow_precompiled(true);
     Protobuf::StringValue vm_configuration_string;
     vm_configuration_string.set_value(vm_configuration_);
     std::ignore = vm_config->mutable_configuration()->PackFrom(vm_configuration_string);
     vm_config->mutable_code()->mutable_local()->set_inline_bytes(code);
 
-    plugin_ = std::make_shared<Extensions::Common::Wasm::Plugin>(
-        plugin_config, envoy::config::core::v3::TrafficDirection::INBOUND, local_info_);
+    plugin_ = std::make_shared<Extensions::Common::Wasm::Plugin>(plugin_config, local_info_);
     plugin_->wasmConfig().allowedCapabilities() = allowed_capabilities_;
     // Passes ownership of root_context_.
     Extensions::Common::Wasm::createWasm(
@@ -185,6 +185,7 @@ getWasmPluginConfigForTest(absl::string_view runtime, absl::string_view wasm_fil
       root_id: '{}'
       vm_config:
         runtime: 'envoy.wasm.runtime.{}'
+        allow_precompiled: true
         configuration:
           "@type": "type.googleapis.com/google.protobuf.StringValue"
           value: '{}'
@@ -215,9 +216,8 @@ public:
 
   void setUp(const envoy::extensions::wasm::v3::PluginConfig plugin_config,
              bool singleton = false) {
-    plugin_config_ = std::make_shared<PluginConfig>(
-        plugin_config, server_, server_.scope(), server_.initManager(),
-        envoy::config::core::v3::TrafficDirection::UNSPECIFIED, singleton);
+    plugin_config_ = std::make_shared<PluginConfig>(plugin_config, server_, server_.scope(),
+                                                    server_.initManager(), singleton);
   }
 
   void createStreamContext() {

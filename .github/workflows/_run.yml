@@ -18,17 +18,15 @@ on:
         type: string
       arch:
         type: string
-      bazel-cache:
-        type: boolean
-        default: false
-      bazel-cache-output-base:
-        type: string
-        default: base
       bazel-extra:
         type: string
       bazel-rbe-jobs:
         type: number
         default: 200
+      # The remote execution priority (within the cluster's range), rather than the default.
+      bazel-rbe-priority:
+        type: string
+        default:
       bind-mount:
         type: boolean
         default: true
@@ -46,6 +44,8 @@ on:
           - src: /mnt/runner
             target: RUNNER_TEMP/container/bazel_root
             chown: "runner:runner"
+      # The build image is no longer cached (it is pulled in seconds); these are accepted so
+      # callers need not change, and ignored.
       cache-build-image:
         type: string
       cache-build-image-key-suffix:
@@ -55,6 +55,15 @@ on:
         default: false
       checkout-extra:
         type: string
+      checkout-pr:
+        type: string
+        description: Check out this pull request's merge ref instead of the request's sha.
+      checkout-ref:
+        type: string
+        description: Check out this ref (full sha, branch, tag or refs/pull/N/head) instead of the request's sha.
+      checkout-repository:
+        type: string
+        description: Repository (owner/name) to fetch checkout-ref from. Defaults to this repository, and is not used for checkout-pr.
       concurrency-suffix:
         type: string
         default:
@@ -76,14 +85,21 @@ on:
       docker-cpus:
         type: number
         default: 0
-      docker-ci:
+      # Use the devtools image, rather than the minimal `ci` image that `ci/run_envoy_docker.sh`
+      # defaults to under GitHub Actions.
+      devtools:
         type: boolean
-        default: true
+        default: false
       docker-ipv6:
         default: true
         type: boolean
       downloads:
         type: string
+      # Fetch `downloads` from this run (eg the run that triggered this one) rather than the
+      # current one.
+      downloads-run-id:
+        type: string
+        default:
       entrypoint:
         type: string
         default:
@@ -93,11 +109,10 @@ on:
           ERROR
           error:
           Error:
+          FAILED
+          FAIL:
       fail-match:
         type: string
-      import-gpg:
-        type: boolean
-        default: false
       notice-match:
         type: string
         default: |
@@ -136,12 +151,15 @@ on:
       skip:
         type: boolean
         default: false
+      signing:
+        type: boolean
+        default: false
       source:
         type: string
       summary-post:
         type: string
         default: |
-          - uses: envoyproxy/toolshed/actions/envoy/run/summary@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+          - uses: envoyproxy/toolshed/actions/envoy/run/summary@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
             with:
               context: %{{ inputs.context }}
       steps-pre:
@@ -173,9 +191,7 @@ on:
       trusted:
         type: boolean
         required: true
-      upload-name:
-        type: string
-      upload-path:
+      uploads:
         type: string
       warning-match:
         type: string
@@ -196,6 +212,15 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-bind-mounts envoyproxy/toolshed/actions/bind-mounts@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_2: &ts-bson envoyproxy/toolshed/actions/bson@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_4: &ts-diskspace envoyproxy/toolshed/actions/diskspace@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_5: &ts-gpg-write envoyproxy/toolshed/actions/gpg/write@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_6: &ts-jq envoyproxy/toolshed/actions/jq@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_7: &ts-remnt envoyproxy/toolshed/actions/github/remnt@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_8: &ts-run envoyproxy/toolshed/actions/github/run@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   CI_DEBUG: ${{ vars.CI_DEBUG }}
 
 
@@ -210,7 +235,7 @@ jobs:
     name: ${{ inputs.target-suffix && format('[{0}] ', inputs.target-suffix) || '' }}${{ inputs.command }} ${{ inputs.target }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
-    - uses: envoyproxy/toolshed/actions/jq@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-jq
       id: started
       name: Create timestamp
       with:
@@ -218,7 +243,7 @@ jobs:
         filter: |
           now
     # This controls which input vars are exposed to the run action (and related steps)
-    - uses: envoyproxy/toolshed/actions/jq@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-jq
       name: Context
       id: context
       with:
@@ -251,14 +276,14 @@ jobs:
         fi
         echo "mnt-available=$MNT_AVAILABLE" >> "$GITHUB_OUTPUT"
       id: disk
-    - uses: envoyproxy/toolshed/actions/github/remnt@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-remnt
       if: steps.disk.outputs.should-remnt == 'true'
-    - uses: envoyproxy/toolshed/actions/bind-mounts@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-bind-mounts
       if: inputs.bind-mount && steps.disk.outputs.mnt-available == 'true'
       with:
         mounts: ${{ inputs.bind-mounts }}
     - name: Free diskspace
-      uses: envoyproxy/toolshed/actions/diskspace@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+      uses: *ts-diskspace
       if: inputs.diskspace-hack || steps.disk.outputs.mnt-available != 'true'
       with:
         to_remove: ${{ inputs.diskspace-hack-paths }}
@@ -266,7 +291,7 @@ jobs:
         mount
         df -h
 
-    - uses: envoyproxy/toolshed/actions/bson@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-bson
       name: Configure Docker
       if: runner.os == 'Linux'
       with:
@@ -281,54 +306,7 @@ jobs:
             else . end
           | "${{ inputs.template-docker-configure }}"
 
-    # Caches
-    - uses: envoyproxy/toolshed/actions/cache/restore@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
-      if: >-
-        fromJSON(inputs.bazel-cache)
-      name: >-
-        Restore Bazel cache
-        (${{ fromJSON(inputs.request).config.ci.cache.bazel.hash }})
-      with:
-        artifact-id: >-
-          ${{ inputs.bazel-cache-output-base == 'docs'
-              && fromJSON(inputs.request).config.ci.cache.bazel['docs-x64']
-              || (inputs.bazel-cache-output-base == 'external'
-                  && fromJSON(inputs.request).config.ci.cache.bazel['external-x64']
-                  || (inputs.arch == 'arm64'
-                      && fromJSON(inputs.request).config.ci.cache.bazel.arm64
-                      || fromJSON(inputs.request).config.ci.cache.bazel.x64)) }}
-        artifact-name: >-
-          ${{ fromJSON(inputs.request).config.ci.cache.bazel.hash }}-${{
-            inputs.bazel-cache-output-base != 'base'
-            && format('{0}-', inputs.bazel-cache-output-base)
-            || ''
-          }}${{ inputs.arch || 'x64' }}
-        artifact-wf-path: .github/workflows/request.yml
-        cache-type: artifact
-        key: >-
-          ${{ fromJSON(inputs.request).config.ci.cache.bazel.hash }}-${{
-            inputs.bazel-cache-output-base != 'base'
-            && format('{0}-', inputs.bazel-cache-output-base)
-            || ''
-          }}${{ inputs.arch || 'x64' }}
-        path: ${{ runner.temp }}/container/bazel_root
-
-    # HACK/WORKAROUND for cache scope issue (https://github.com/envoyproxy/envoy/issues/37603)
-    - if: ${{ inputs.cache-build-image }}
-      id: cache-lookup
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-      with:
-        lookup-only: true
-        path: /tmp/cache
-        key: ${{ inputs.cache-build-image }}${{ inputs.cache-build-image-key-suffix }}
-    - if: ${{ inputs.cache-build-image && steps.cache-lookup.outputs.cache-hit == 'true' }}
-      name: Restore Docker cache ${{ inputs.cache-build-image && format('({0})', inputs.cache-build-image) || '' }}
-      uses: envoyproxy/toolshed/actions/docker/cache/restore@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
-      with:
-        image-tag: ${{ inputs.cache-build-image }}
-        key-suffix: ${{ inputs.cache-build-image-key-suffix }}
-
-    - uses: envoyproxy/toolshed/actions/appauth@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-appauth
       id: appauth
       name: Appauth
       if: ${{ inputs.trusted }}
@@ -339,7 +317,7 @@ jobs:
         # - the workaround is to allow the token to be passed through.
         token: ${{ github.token }}
         token-ok: true
-    - uses: envoyproxy/toolshed/actions/github/checkout@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-checkout
       id: checkout
       name: Checkout Envoy repository
       with:
@@ -351,26 +329,53 @@ jobs:
           ref: ${{ inputs.trusted && fromJSON(inputs.request).request.sha || fromJSON(inputs.request).request.ref }}
         fetch-merge-commit: false
         pr: ${{ fromJSON(inputs.request).request.pr }}
-        ssh-key: ${{ inputs.trusted && inputs.ssh-key || '' }}
+        ssh-key: ${{ inputs.trusted && secrets.ssh-key || '' }}
         token: ${{ inputs.trusted && steps.appauth.outputs.token || github.token }}
+    - name: Checkout requested ref
+      if: inputs.checkout-ref || inputs.checkout-pr || inputs.checkout-repository
+      shell: bash
+      run: |
+        # The requested code is not this branch's, so it must not run with the app token, deploy
+        # key (both persisted in .git/config by the checkout) or signing keys of a trusted job.
+        # Enforced here rather than left to each caller.
+        if [[ -z "$REF" ]]; then
+            echo "checkout-repository needs checkout-ref or checkout-pr" >&2
+            exit 1
+        fi
+        if [[ "${{ inputs.trusted }}" == "true" ]]; then
+            echo "checkout-ref/checkout-pr can only be used with trusted: false" >&2
+            exit 1
+        fi
+        git fetch --no-tags "$REPOSITORY" "$REF"
+        git checkout --force FETCH_HEAD
+        git log -1 --format='%H %s'
+      env:
+        # A pull request's merge ref is what PR CI tests. Only the base repository has it, so it
+        # is always fetched from origin, and no API call (or token with pull request access) is
+        # needed.
+        REF: ${{ inputs.checkout-pr && format('refs/pull/{0}/merge', inputs.checkout-pr) || inputs.checkout-ref }}
+        REPOSITORY: >-
+          ${{ (inputs.checkout-repository && !inputs.checkout-pr)
+              && format('https://github.com/{0}', inputs.checkout-repository)
+              || 'origin' }}
 
     # This is currently only use by mobile-docs and can be removed once they are updated to the newer website
-    - uses: envoyproxy/toolshed/actions/github/checkout@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-checkout
       id: checkout-extra
       name: Checkout extra repository (for publishing)
       if: ${{ inputs.checkout-extra }}
       with:
         config: ${{ inputs.checkout-extra }}
-        ssh-key: ${{ inputs.trusted && inputs.ssh-key-extra || '' }}
+        ssh-key: ${{ inputs.trusted && secrets.ssh-key-extra || '' }}
 
-    - name: Import GPG key
-      uses: envoyproxy/toolshed/actions/gpg/import@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
-      if: ${{ inputs.import-gpg }}
+    - name: Stage signing key material
+      id: signing
+      if: ${{ inputs.signing }}
+      uses: *ts-gpg-write
       with:
         key: ${{ secrets.gpg-key }}
         passphrase: ${{ secrets.gpg-key-password }}
-        passphrase-path: "${{ runner.temp }}/container/gpg-passphrase"
-        configured-passphrase-path: /build/gpg-passphrase
+        path: ${{ runner.temp }}/container/signing
 
     - run: |
         echo "e3b4a6e9570da15ac1caffdded17a8bebdc7dfc9" > .BAZEL_FAKE_SCM_REVISION
@@ -378,7 +383,7 @@ jobs:
       if: >-
         ${{ fromJSON(inputs.request).request.pr != '' }}
     - run: |
-        echo "${BAZELRC_CONTENT}" > repo.bazelrc
+        echo "${BAZELRC_CONTENT}" > user.bazelrc
       if: ${{ vars.ENVOY_CI_BAZELRC }}
       name: Configure repo Bazel settings
       env:
@@ -394,7 +399,7 @@ jobs:
         DOCKERHUB_TOKEN: ${{ secrets.dockerhub-token }}
     - name: Login to Docker Hub (read-only)
       if: inputs.container-command != '' && steps.dockerhub.outputs.login == 'true'
-      uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4  # v4.3.0
+      uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
       with:
         username: ${{ vars.DOCKERHUB_USERNAME }}
         password: ${{ secrets.dockerhub-token }}
@@ -402,7 +407,7 @@ jobs:
 
     # NOTE: This is where untrusted code can be run!!!
     #  It MUST be the last step in the workflow
-    - uses: envoyproxy/toolshed/actions/github/run@4a6a2986abd53c8a2d1077de4165fae369c5bc41  # actions-v0.4.23
+    - uses: *ts-run
       id: ci-run
       name: Run CI ${{ inputs.command }} ${{ inputs.target }}
       with:
@@ -413,6 +418,7 @@ jobs:
         container-output: ${{ inputs.container-output }}
         context: ${{ steps.context.outputs.value }}
         downloads: ${{ inputs.downloads }}
+        downloads-run-id: ${{ inputs.downloads-run-id }}
         entrypoint: ${{ inputs.entrypoint }}
         error-match: ${{ inputs.error-match }}
         fail-match: ${{ inputs.fail-match }}
@@ -431,8 +437,7 @@ jobs:
         steps-post: ${{ inputs.steps-post }}
         steps-post-name: ${{ inputs.steps-post-name }}
         summary-post: ${{ inputs.summary-post }}
-        upload-name: ${{ inputs.upload-name }}
-        upload-path: ${{ inputs.upload-path }}
+        uploads: ${{ inputs.uploads }}
         warning-match: ${{ inputs.warning-match }}
         working-directory: ${{ inputs.working-directory }}
       env:
@@ -445,16 +450,21 @@ jobs:
           ${{ inputs.bazel-extra }}
           ${{ inputs.rbe == true && format('--jobs={0}', inputs.bazel-rbe-jobs) || '' }}
           ${{ github.event_name == 'schedule' && '--nocache_test_results' || '' }}
-          ${{ inputs.rbe == true && inputs.trusted && '--remote_execution_priority=1' || '' }}
+          ${{ inputs.rbe == true
+              && (inputs.bazel-rbe-priority
+                  && format('--remote_execution_priority={0}', inputs.bazel-rbe-priority)
+                  || inputs.trusted && '--remote_execution_priority=1')
+              || '' }}
         CI_BRANCH: >-
           ${{ inputs.trusted
               && format('refs/heads/{0}', fromJSON(inputs.request).request.target-branch)
               || '' }}
         CI_SHA1: ${{ github.sha }}
         CI_TARGET_BRANCH: ${{ fromJSON(inputs.request).request.target-branch }}
-        MOUNT_GPG_HOME: ${{ inputs.import-gpg && 1 || '' }}
+        ENVOY_SIGNING_KEY_PATH: ${{ inputs.signing && '/build/signing/signing-key.asc' || '' }}
+        ENVOY_SIGNING_PASSPHRASE_PATH: ${{ inputs.signing && '/build/signing/passphrase' || '' }}
         ENVOY_DOCKER_CPUS: ${{ inputs.docker-cpus }}
-        ENVOY_DOCKER_CI: ${{ inputs.docker-ci && 'true' || '' }}
+        ENVOY_DOCKER_DEVTOOLS: ${{ inputs.devtools && 'true' || '' }}
         ENVOY_COMMIT: ${{ fromJSON(inputs.request).request.sha }}
         ENVOY_REPO: ${{ github.repository }}
         ENVOY_PUBLISH_DRY_RUN: ${{ (fromJSON(inputs.request).request.version.dev || ! inputs.trusted) && 1 || '' }}

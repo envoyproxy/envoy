@@ -9,6 +9,7 @@
 #include "test/mocks/event/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/struct_matchers.h"
+#include "test/test_common/test_runtime.h"
 
 #include "absl/container/fixed_array.h"
 #include "gmock/gmock.h"
@@ -1039,6 +1040,46 @@ TEST_F(IoHandleImplTest, ClosedPeerHandleAllowsWrite) {
   // We suddenly close the peer handle, even though there is data left to send to it.
   io_handle_peer_->close();
   EXPECT_TRUE(io_handle_->isWriteUnblocked());
+  ASSERT_TRUE(schedulable_cb->enabled_);
+  EXPECT_CALL(cb_, called(Event::FileReadyType::Write));
+  schedulable_cb->invokeCallback();
+}
+
+TEST_F(IoHandleImplTest, PeerCloseDoesNotActivateDisabledWrite) {
+  auto schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  io_handle_->initializeFileEvent(
+      dispatcher_,
+      [this](uint32_t events) {
+        cb_.called(events);
+        return absl::OkStatus();
+      },
+      Event::FileTriggerType::Edge, Event::FileReadyType::Read);
+  ASSERT_FALSE(schedulable_cb->enabled_);
+  ASSERT_TRUE(io_handle_peer_->close().ok());
+  ASSERT_TRUE(schedulable_cb->enabled_);
+  EXPECT_CALL(cb_, called(Event::FileReadyType::Read));
+  schedulable_cb->invokeCallback();
+}
+
+TEST_F(IoHandleImplTest, PeerCloseCombinesReadAndBlockedWriteNotifications) {
+  io_handle_peer_->setWatermarks(128);
+  Buffer::OwnedImpl buf(std::string(256, 'a'));
+  ASSERT_TRUE(io_handle_->write(buf).ok());
+  ASSERT_FALSE(io_handle_peer_->canReceiveData());
+
+  auto schedulable_cb = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  io_handle_->initializeFileEvent(
+      dispatcher_,
+      [this](uint32_t events) {
+        cb_.called(events);
+        return absl::OkStatus();
+      },
+      Event::FileTriggerType::Edge, Event::FileReadyType::Read | Event::FileReadyType::Write);
+  ASSERT_FALSE(schedulable_cb->enabled_);
+  ASSERT_TRUE(io_handle_peer_->close().ok());
+  ASSERT_TRUE(schedulable_cb->enabled_);
+  EXPECT_CALL(cb_, called(Event::FileReadyType::Read | Event::FileReadyType::Write));
+  schedulable_cb->invokeCallback();
 }
 
 TEST_F(IoHandleImplTest, ReturnValidInternalAddress) {
@@ -1212,6 +1253,145 @@ TEST_F(IoHandleImplTest, PassthroughState) {
   ASSERT_EQ(object->value_, dest_object->value_);
 }
 
+TEST_F(IoHandleImplTest, MergeStateInto) {
+  auto source_metadata = std::make_unique<envoy::config::core::v3::Metadata>();
+  Protobuf::Struct& map = (*source_metadata->mutable_filter_metadata())["envoy.test"];
+  Protobuf::Value val;
+  val.set_string_value("val");
+  (*map.mutable_fields())["key"] = val;
+  StreamInfo::FilterState::Objects source_filter_state;
+  auto object = std::make_shared<TestObject>(1000);
+  source_filter_state.push_back(
+      {object, StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection,
+       "object_key"});
+  ASSERT_NE(nullptr, io_handle_->passthroughState());
+  io_handle_->passthroughState()->initialize(std::move(source_metadata), source_filter_state);
+
+  StreamInfo::FilterStateImpl dest_filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+  envoy::config::core::v3::Metadata dest_metadata;
+  static_cast<Network::IoHandle&>(*io_handle_peer_)
+      .mergeStateInto(dest_metadata, dest_filter_state);
+  EXPECT_THAT(
+      dest_metadata.filter_metadata(),
+      Contains(Pair("envoy.test", HasStructFields(Contains(IsStructString("key", "val"))))));
+  auto dest_object = dest_filter_state.getDataReadOnly<TestObject>("object_key");
+  ASSERT_NE(nullptr, dest_object);
+  EXPECT_EQ(object->value_, dest_object->value_);
+}
+
+// A full peer close() drains pending data and returns clean EOF on read/readv/recv while latching
+// wasPeerFullyClosed() so half-close connections distinguish close() from shutdown(WR) without
+// corrupting end_stream into an I/O error.
+TEST_F(IoHandleImplTest, PeerCloseSetsWasPeerFullyClosedAndStaysEof) {
+  EXPECT_FALSE(io_handle_->wasPeerFullyClosed());
+  Buffer::OwnedImpl buf_to_write("hello");
+  io_handle_peer_->write(buf_to_write);
+  io_handle_peer_->close();
+  EXPECT_TRUE(io_handle_->wasPeerFullyClosed());
+
+  char peek_buf[5] = {};
+  auto peek_res = io_handle_->recv(peek_buf, sizeof(peek_buf), MSG_PEEK);
+  EXPECT_TRUE(peek_res.ok());
+  EXPECT_EQ(5, peek_res.return_value_);
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(5, read_res.return_value_);
+  EXPECT_EQ("hello", read_buf.toString());
+
+  auto eof_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(eof_res.ok());
+  EXPECT_EQ(0, eof_res.return_value_);
+  EXPECT_EQ(nullptr, eof_res.err_);
+
+  auto peek_eof_res = io_handle_->recv(peek_buf, sizeof(peek_buf), MSG_PEEK);
+  EXPECT_TRUE(peek_eof_res.ok());
+  EXPECT_EQ(0, peek_eof_res.return_value_);
+}
+
+TEST_F(IoHandleImplTest, PeerShutdownWriteStaysEofAndNotFullyClosed) {
+  io_handle_peer_->shutdown(ENVOY_SHUT_WR);
+  EXPECT_TRUE(io_handle_->hasReceivedEof());
+  EXPECT_FALSE(io_handle_->wasPeerFullyClosed());
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+}
+
+TEST_F(IoHandleImplTest, PeerShutdownWriteThenCloseTransitionsWasPeerFullyClosed) {
+  io_handle_peer_->shutdown(ENVOY_SHUT_WR);
+  EXPECT_FALSE(io_handle_->wasPeerFullyClosed());
+
+  Buffer::OwnedImpl read_buf;
+  auto eof_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(eof_res.ok());
+  EXPECT_EQ(0, eof_res.return_value_);
+
+  io_handle_peer_->close();
+  EXPECT_TRUE(io_handle_->wasPeerFullyClosed());
+  auto after_close_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(after_close_res.ok());
+  EXPECT_EQ(0, after_close_res.return_value_);
+  EXPECT_EQ(nullptr, after_close_res.err_);
+}
+
+TEST_F(IoHandleImplTest, ShutdownWriteFollowedByPeerCloseEmitsEof) {
+  // This handle half-closes its write side.
+  io_handle_->shutdown(ENVOY_SHUT_WR);
+  EXPECT_TRUE(io_handle_peer_->hasReceivedEof());
+
+  // Peer then closes its connection.
+  io_handle_peer_->close();
+
+  // Since this handle already sent EOF (shutdown(WR)), peer's close completes an orderly shutdown.
+  // The subsequent read on this handle must return clean EOF, not ECONNRESET.
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  EXPECT_EQ(nullptr, read_res.err_);
+}
+
+TEST_F(IoHandleImplTest, ShutdownWriteFollowedByPeerWriteAndCloseEmitsDataThenEof) {
+  // This handle half-closes its write side.
+  io_handle_->shutdown(ENVOY_SHUT_WR);
+
+  // Peer writes response data and then closes.
+  Buffer::OwnedImpl buf_to_write("response");
+  io_handle_peer_->write(buf_to_write);
+  io_handle_peer_->close();
+
+  // This handle should read the pending data first, then clean EOF.
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(8, read_res.return_value_);
+  EXPECT_EQ("response", read_buf.toString());
+
+  auto eof_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(eof_res.ok());
+  EXPECT_EQ(0, eof_res.return_value_);
+  EXPECT_EQ(nullptr, eof_res.err_);
+}
+
+TEST_F(IoHandleImplTest, PeerCloseEmitsEofGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "false"}});
+
+  io_handle_peer_->close();
+  EXPECT_TRUE(io_handle_->hasReceivedEof());
+  EXPECT_FALSE(io_handle_->wasPeerFullyClosed());
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+}
+
 class IoHandleImplNotImplementedTest : public testing::Test {
 public:
   IoHandleImplNotImplementedTest() {
@@ -1297,6 +1477,206 @@ TEST(IoHandleFactoryTest, UseExistingPassthroughState) {
     EXPECT_NE(std::dynamic_pointer_cast<TestPassthroughState>(io_handle_peer->passthroughState()),
               nullptr);
   }
+}
+
+TEST_F(IoHandleImplTest, ResetCloseEmitsConnectionResetErrorOnReadGuardEnabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  EXPECT_TRUE(io_handle_->isOpen());
+  EXPECT_TRUE(io_handle_peer_->isOpen());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+  EXPECT_FALSE(io_handle_peer_->isOpen());
+  EXPECT_TRUE(io_handle_->isOpen());
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  ASSERT_NE(nullptr, read_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
+
+  Buffer::Slice mutable_slice(1024, nullptr);
+  auto slice = mutable_slice.reserve(1024);
+  Buffer::RawSlice raw_slice{slice.mem_, slice.len_};
+  auto readv_res = io_handle_->readv(1024, &raw_slice, 1);
+  EXPECT_FALSE(readv_res.ok());
+  EXPECT_EQ(0, readv_res.return_value_);
+  ASSERT_NE(nullptr, readv_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, readv_res.err_->getErrorCode());
+}
+
+TEST_F(IoHandleImplTest, ResetCloseEmitsEofOnReadGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "false"}});
+
+  EXPECT_TRUE(io_handle_->isOpen());
+  EXPECT_TRUE(io_handle_peer_->isOpen());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+  EXPECT_FALSE(io_handle_peer_->isOpen());
+  EXPECT_TRUE(io_handle_->isOpen());
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  EXPECT_EQ(nullptr, read_res.err_);
+}
+
+TEST_F(IoHandleImplTest, ResetCloseDrainsPendingDataBeforeConnectionResetOnRead) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  Buffer::OwnedImpl buf_to_write("hello world");
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto first_res = io_handle_->read(read_buf, 5);
+  EXPECT_TRUE(first_res.ok());
+  EXPECT_EQ(5, first_res.return_value_);
+  EXPECT_EQ("hello", read_buf.toString());
+
+  auto second_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(second_res.ok());
+  EXPECT_EQ(6, second_res.return_value_);
+  EXPECT_EQ("hello world", read_buf.toString());
+
+  auto reset_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(reset_res.ok());
+  EXPECT_EQ(0, reset_res.return_value_);
+  ASSERT_NE(nullptr, reset_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, reset_res.err_->getErrorCode());
+}
+
+TEST_F(IoHandleImplTest, ResetCloseDrainsPendingDataBeforeConnectionResetOnReadv) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  Buffer::OwnedImpl buf_to_write("hello world");
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  auto [guard1, slice1] = allocateOneSlice(5);
+  auto first_res = io_handle_->readv(5, &slice1, 1);
+  EXPECT_TRUE(first_res.ok());
+  EXPECT_EQ(5, first_res.return_value_);
+  EXPECT_EQ("hello", absl::string_view(static_cast<const char*>(slice1.mem_), 5));
+
+  auto [guard2, slice2] = allocateOneSlice(1024);
+  auto second_res = io_handle_->readv(1024, &slice2, 1);
+  EXPECT_TRUE(second_res.ok());
+  EXPECT_EQ(6, second_res.return_value_);
+  EXPECT_EQ(" world", absl::string_view(static_cast<const char*>(slice2.mem_), 6));
+
+  auto reset_res = io_handle_->readv(1024, &slice2, 1);
+  EXPECT_FALSE(reset_res.ok());
+  EXPECT_EQ(0, reset_res.return_value_);
+  ASSERT_NE(nullptr, reset_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, reset_res.err_->getErrorCode());
+}
+
+TEST_F(IoHandleImplTest, ResetCloseDrainsPendingDataBeforeConnectionResetOnRecv) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  Buffer::OwnedImpl buf_to_write("hello world");
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  auto peek_res = io_handle_->recv(buf_.data(), 5, MSG_PEEK);
+  EXPECT_TRUE(peek_res.ok());
+  EXPECT_EQ(5, peek_res.return_value_);
+  EXPECT_EQ("hello", absl::string_view(buf_.data(), 5));
+
+  auto first_res = io_handle_->recv(buf_.data(), 5, 0);
+  EXPECT_TRUE(first_res.ok());
+  EXPECT_EQ(5, first_res.return_value_);
+  EXPECT_EQ("hello", absl::string_view(buf_.data(), 5));
+
+  auto second_res = io_handle_->recv(buf_.data(), buf_.size(), 0);
+  EXPECT_TRUE(second_res.ok());
+  EXPECT_EQ(6, second_res.return_value_);
+  EXPECT_EQ(" world", absl::string_view(buf_.data(), 6));
+
+  auto reset_res = io_handle_->recv(buf_.data(), buf_.size(), 0);
+  EXPECT_FALSE(reset_res.ok());
+  EXPECT_EQ(0, reset_res.return_value_);
+  ASSERT_NE(nullptr, reset_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, reset_res.err_->getErrorCode());
+}
+
+TEST_F(IoHandleImplTest, ResetCloseAfterShutdownWriteDrainsPendingDataBeforeConnectionReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  io_handle_->shutdown(ENVOY_SHUT_WR);
+  Buffer::OwnedImpl buf_to_write("response");
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_TRUE(read_res.ok());
+  EXPECT_EQ(8, read_res.return_value_);
+  EXPECT_EQ("response", read_buf.toString());
+
+  auto reset_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(reset_res.ok());
+  EXPECT_EQ(0, reset_res.return_value_);
+  ASSERT_NE(nullptr, reset_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, reset_res.err_->getErrorCode());
+}
+
+TEST_F(IoHandleImplTest, ResetCloseReturnsConnectionResetImmediatelyWhenDrainGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_read_pending_data_before_rst", "false"}});
+
+  Buffer::OwnedImpl buf_to_write("hello world");
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  Buffer::OwnedImpl read_buf;
+  auto read_res = io_handle_->read(read_buf, 1024);
+  EXPECT_FALSE(read_res.ok());
+  EXPECT_EQ(0, read_res.return_value_);
+  EXPECT_EQ(0, read_buf.length());
+  ASSERT_NE(nullptr, read_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, read_res.err_->getErrorCode());
+
+  auto [guard, slice] = allocateOneSlice(1024);
+  auto readv_res = io_handle_->readv(1024, &slice, 1);
+  EXPECT_FALSE(readv_res.ok());
+  EXPECT_EQ(0, readv_res.return_value_);
+  ASSERT_NE(nullptr, readv_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, readv_res.err_->getErrorCode());
+
+  auto peek_res = io_handle_->recv(buf_.data(), buf_.size(), MSG_PEEK);
+  EXPECT_FALSE(peek_res.ok());
+  EXPECT_EQ(0, peek_res.return_value_);
+  ASSERT_NE(nullptr, peek_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, peek_res.err_->getErrorCode());
+
+  auto recv_res = io_handle_->recv(buf_.data(), buf_.size(), 0);
+  EXPECT_FALSE(recv_res.ok());
+  EXPECT_EQ(0, recv_res.return_value_);
+  ASSERT_NE(nullptr, recv_res.err_);
+  EXPECT_EQ(Network::IoSocketError::IoErrorCode::ConnectionReset, recv_res.err_->getErrorCode());
 }
 
 } // namespace

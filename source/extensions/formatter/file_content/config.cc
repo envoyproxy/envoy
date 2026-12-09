@@ -44,6 +44,25 @@ public:
     return val;
   }
 
+  bool formatTo(std::string& sink, const Envoy::Formatter::Context&,
+                const StreamInfo::StreamInfo&) const override {
+    const auto data = provider_->data();
+    if (!data) {
+      return false;
+    }
+    sink.append(*data);
+    return true;
+  }
+
+  void formatValueTo(Envoy::Formatter::ValueSink& sink, const Envoy::Formatter::Context&,
+                     const StreamInfo::StreamInfo&) const override {
+    const auto data = provider_->data();
+    if (!data) {
+      return;
+    }
+    sink.addString(*data);
+  }
+
 private:
   Config::DataSource::DataSourceProviderSharedPtr<std::string> provider_;
 };
@@ -77,9 +96,9 @@ public:
       throw EnvoyException(fmt::format(
           "FILE_CONTENT: expected format 'path' or 'path:watch_directory', got '{}'", subcommand));
     }
-    source.set_filename(std::string(parts[0]));
+    source.set_filename(parts[0]);
     if (parts.size() == 2) {
-      source.mutable_watched_directory()->set_path(std::string(parts[1]));
+      source.mutable_watched_directory()->set_path(parts[1]);
     }
     const Config::DataSource::ProviderOptions options{.allow_empty = true, .modify_watch = true};
 

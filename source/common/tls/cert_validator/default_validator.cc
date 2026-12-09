@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -46,67 +47,6 @@ namespace Extensions {
 namespace TransportSockets {
 namespace Tls {
 
-SINGLETON_MANAGER_REGISTRATION(crl_cache);
-
-absl::StatusOr<CrlListSharedPtr> CrlCache::getOrCreate(const std::string& crl_pem,
-                                                       const std::string& crl_path) {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-
-  // Key by a SHA-256 digest of the CRL rather than the CRL itself, to avoid
-  // holding a second full copy of potentially large CRL data. SHA-256 is
-  // collision resistant, so distinct CRLs never share a cache entry.
-  std::array<uint8_t, SHA256_DIGEST_LENGTH> key;
-  SHA256(reinterpret_cast<const uint8_t*>(crl_pem.data()), crl_pem.size(), key.data());
-
-  if (auto it = cache_.find(key); it != cache_.end()) {
-    if (CrlListSharedPtr existing = it->second.lock(); existing != nullptr) {
-      return existing;
-    }
-  }
-
-  // Only reached when a new distinct CRL is seen, which is uncommon. Release
-  // entries whose last referencing context has been torn down so the map does
-  // not grow without bound across xDS updates.
-  absl::erase_if(cache_, [](const auto& entry) { return entry.second.expired(); });
-
-  bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(const_cast<char*>(crl_pem.data()), crl_pem.size()));
-  RELEASE_ASSERT(bio != nullptr, "");
-  // Based on BoringSSL's X509_load_cert_crl_file().
-  bssl::UniquePtr<STACK_OF(X509_INFO)> list(
-      PEM_X509_INFO_read_bio(bio.get(), nullptr, nullptr, nullptr));
-  if (list == nullptr) {
-    return absl::InvalidArgumentError(absl::StrCat("Failed to load CRL from ", crl_path));
-  }
-
-  auto crl_list = std::make_shared<CrlList>();
-  // Hold the cache alive for as long as this entry is referenced, so callers
-  // only need to keep the returned CrlList.
-  crl_list->cache = shared_from_this();
-  for (const X509_INFO* item : list.get()) {
-    if (item->crl) {
-      crl_list->crls.push_back(bssl::UpRef(item->crl));
-    }
-  }
-  cache_[key] = crl_list;
-  return crl_list;
-}
-
-size_t CrlCache::size() const {
-  ASSERT_IS_MAIN_OR_TEST_THREAD();
-  size_t count = 0;
-  for (const auto& entry : cache_) {
-    if (!entry.second.expired()) {
-      ++count;
-    }
-  }
-  return count;
-}
-
-std::shared_ptr<CrlCache> getCrlCache(Singleton::Manager& singleton_manager) {
-  return singleton_manager.getTyped<CrlCache>(SINGLETON_MANAGER_REGISTERED_NAME(crl_cache),
-                                              [] { return std::make_shared<CrlCache>(); });
-}
-
 DefaultCertValidator::DefaultCertValidator(
     const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
     Server::Configuration::CommonFactoryContext& context)
@@ -116,6 +56,7 @@ DefaultCertValidator::DefaultCertValidator(
     allow_untrusted_certificate_ = config_->trustChainVerification() ==
                                    envoy::extensions::transport_sockets::tls::v3::
                                        CertificateValidationContext::ACCEPT_UNTRUSTED;
+    ca_cert_name_ = config_->caCertName();
   }
 };
 
@@ -139,39 +80,31 @@ absl::StatusOr<int> DefaultCertValidator::initializeSslContexts(std::vector<SSL_
 
   if (config_ != nullptr && !config_->caCert().empty() && !provides_certificates) {
     ca_file_path_ = config_->caCertPath();
-    bssl::UniquePtr<BIO> bio(
-        BIO_new_mem_buf(const_cast<char*>(config_->caCert().data()), config_->caCert().size()));
-    RELEASE_ASSERT(bio != nullptr, "");
-    // Based on BoringSSL's X509_load_cert_crl_file().
-    bssl::UniquePtr<STACK_OF(X509_INFO)> list(
-        PEM_X509_INFO_read_bio(bio.get(), nullptr, nullptr, nullptr));
-    if (list == nullptr) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Failed to load trusted CA certificates from ", config_->caCertPath()));
-    }
+    // Parse the trusted CA blob through a process-wide cache so that identical CA
+    // content referenced from many TLS contexts is materialized in memory only
+    // once. The returned CaCertList keeps the cache alive, so no separate
+    // reference is needed.
+    std::shared_ptr<CaCertCache> ca_cert_cache = getCaCertCache(context_.singletonManager());
+    absl::StatusOr<CaCertListSharedPtr> ca_certs_or_error =
+        ca_cert_cache->getOrCreate(config_->caCert(), [this] {
+          return parseCaCertList(config_->caCert(), config_->caCertPath());
+        });
+    RETURN_IF_NOT_OK_REF(ca_certs_or_error.status());
+    shared_ca_certs_ = std::move(*ca_certs_or_error);
 
     for (auto& ctx : contexts) {
       X509_STORE* store = SSL_CTX_get_cert_store(ctx);
       X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
-      bool has_crl = false;
-      for (const X509_INFO* item : list.get()) {
-        if (item->x509) {
-          X509_STORE_add_cert(store, item->x509);
-          if (ca_cert_ == nullptr) {
-            X509_up_ref(item->x509);
-            ca_cert_.reset(item->x509);
-          }
-        }
-        if (item->crl) {
-          X509_STORE_add_crl(store, item->crl);
-          has_crl = true;
-        }
+      for (const auto& cert : shared_ca_certs_->certs) {
+        // X509_STORE_add_cert takes its own reference, so the shared certificate
+        // stays valid for the store's lifetime even after this cache entry is
+        // released.
+        X509_STORE_add_cert(store, cert.get());
       }
-      if (ca_cert_ == nullptr) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Failed to load trusted CA certificates from ", config_->caCertPath()));
+      for (const auto& crl : shared_ca_certs_->crls) {
+        X509_STORE_add_crl(store, crl.get());
       }
-      if (has_crl) {
+      if (!shared_ca_certs_->crls.empty()) {
         X509_STORE_set_flags(store, config_->onlyVerifyLeafCertificateCrl()
                                         ? X509_V_FLAG_CRL_CHECK
                                         : X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
@@ -196,15 +129,18 @@ absl::StatusOr<int> DefaultCertValidator::initializeSslContexts(std::vector<SSL_
     // referenced from many TLS contexts is materialized in memory only once. The
     // returned CrlList keeps the cache alive, so no separate reference is needed.
     std::shared_ptr<CrlCache> crl_cache = getCrlCache(context_.singletonManager());
-    absl::StatusOr<CrlListSharedPtr> crl_list_or_error = crl_cache->getOrCreate(
-        config_->certificateRevocationList(), config_->certificateRevocationListPath());
+    absl::StatusOr<CrlListSharedPtr> crl_list_or_error =
+        crl_cache->getOrCreate(config_->certificateRevocationList(), [this] {
+          return parseCrlList(config_->certificateRevocationList(),
+                              config_->certificateRevocationListPath());
+        });
     RETURN_IF_NOT_OK_REF(crl_list_or_error.status());
     shared_crl_ = std::move(*crl_list_or_error);
 
     for (auto& ctx : contexts) {
       X509_STORE* store = SSL_CTX_get_cert_store(ctx);
       X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
-      for (const auto& crl : shared_crl_->crls) {
+      for (const auto& crl : *shared_crl_) {
         // X509_STORE_add_crl takes its own reference, so the shared CRL stays
         // valid for the store's lifetime even after this cache entry is released.
         X509_STORE_add_crl(store, crl.get());
@@ -530,14 +466,21 @@ void DefaultCertValidator::updateDigestForSessionId(bssl::ScopedEVP_MD_CTX& md,
   // the client connection. This ensures that the client is always validated against
   // the correct settings, even if session resumption across different listeners
   // is enabled.
-  if (ca_cert_ != nullptr) {
-    rc = X509_digest(ca_cert_.get(), EVP_sha256(), hash_buffer, &hash_length);
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
-    RELEASE_ASSERT(hash_length == SHA256_DIGEST_LENGTH,
-                   fmt::format("invalid SHA256 hash length {}", hash_length));
+  if (shared_ca_certs_ != nullptr) {
+    // Hash every certificate in the trust bundle, not just the first one. Otherwise a
+    // change to any CA after the first one, e.g. a rotation or removal through an xDS
+    // update, would leave previously issued session IDs valid, letting a resumed
+    // session bypass validation against the current trust bundle. A bundle with a
+    // single certificate produces byte-identical input to the previous behavior.
+    for (const auto& cert : shared_ca_certs_->certs) {
+      rc = X509_digest(cert.get(), EVP_sha256(), hash_buffer, &hash_length);
+      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      RELEASE_ASSERT(hash_length == SHA256_DIGEST_LENGTH,
+                     fmt::format("invalid SHA256 hash length {}", hash_length));
 
-    rc = EVP_DigestUpdate(md.get(), hash_buffer, hash_length);
-    RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+      rc = EVP_DigestUpdate(md.get(), hash_buffer, hash_length);
+      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    }
   }
 
   for (const auto& hash : verify_certificate_hash_list_) {
@@ -670,25 +613,51 @@ absl::Status DefaultCertValidator::addClientValidationContext(SSL_CTX* ctx,
   return absl::OkStatus();
 }
 
-Envoy::Ssl::CertificateDetailsPtr DefaultCertValidator::getCaCertInformation() const {
-  if (ca_cert_ == nullptr) {
-    return nullptr;
+std::vector<Envoy::Ssl::CertificateDetailsPtr> DefaultCertValidator::getCaCertInformation() const {
+  std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details;
+  if (shared_ca_certs_ == nullptr) {
+    return ca_details;
   }
-  return Utility::certificateDetails(ca_cert_.get(), getCaFileName(), context_.timeSource());
+  // The CA certificates are loaded from config_, which names them.
+  for (const auto& cert : shared_ca_certs_->certs) {
+    ca_details.push_back(
+        Utility::certificateDetails(cert.get(), getCaFileName(), context_.timeSource()));
+    ca_details.back()->set_name(ca_cert_name_);
+  }
+  return ca_details;
 }
 
 void DefaultCertValidator::initializeCertExpirationStats(Stats::Scope& scope) {
-  // Early return if no config
   if (config_ == nullptr) {
     return;
   }
 
-  Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, config_->caCertName());
-  expiration_gauge.set(Utility::getExpirationUnixTime(ca_cert_.get()).count());
+  std::chrono::seconds earliest_expiration = std::chrono::seconds::max();
+  if (shared_ca_certs_ != nullptr) {
+    for (const auto& cert : shared_ca_certs_->certs) {
+      earliest_expiration =
+          std::min(earliest_expiration, Utility::getExpirationUnixTime(cert.get()));
+    }
+  }
+  Stats::Gauge& expiration_gauge = createCertificateExpirationGauge(scope, ca_cert_name_);
+  expiration_gauge.set(earliest_expiration.count());
 }
 
 std::optional<uint32_t> DefaultCertValidator::daysUntilFirstCertExpires() const {
-  return Utility::getDaysUntilExpiration(ca_cert_.get(), context_.timeSource());
+  if (shared_ca_certs_ == nullptr) {
+    return Utility::getDaysUntilExpiration(nullptr, context_.timeSource());
+  }
+  std::optional<uint32_t> ret = std::make_optional(std::numeric_limits<uint32_t>::max());
+  for (const auto& cert : shared_ca_certs_->certs) {
+    const std::optional<uint32_t> tmp =
+        Utility::getDaysUntilExpiration(cert.get(), context_.timeSource());
+    if (!tmp.has_value()) {
+      return std::nullopt;
+    } else if (tmp.value() < ret.value()) {
+      ret = tmp;
+    }
+  }
+  return ret;
 }
 
 class DefaultCertValidatorFactory : public CertValidatorFactory {

@@ -3,12 +3,6 @@
 Dynamic modules
 ===============
 
-.. attention::
-
-   The dynamic modules feature is currently under active development.
-   Capabilities will be expanded over time and it still lacks some features that are available in other extension mechanisms.
-   We are looking for feedback from the community to improve the feature.
-
 Envoy has support for loading shared libraries at runtime to extend its functionality. In Envoy, these are known as "dynamic modules." More specifically, dynamic modules are shared libraries that implement the
 :repo:`ABI <source/extensions/dynamic_modules/abi/abi.h>` written in a pure C header file. The ABI defines a set of functions
 that the dynamic module must implement to be loaded by Envoy. Also, it specifies the functions implemented by Envoy
@@ -24,6 +18,7 @@ Currently, dynamic modules are supported at the following extension points:
 * As a :ref:`bootstrap extension <envoy_v3_api_msg_extensions.bootstrap.dynamic_modules.v3.DynamicModuleBootstrapExtension>`
   (:ref:`configuration <config_bootstrap_extensions_dynamic_modules>`).
 * As a :ref:`cluster <envoy_v3_api_msg_extensions.clusters.dynamic_modules.v3.ClusterConfig>`.
+* As an :ref:`xDS config validator <envoy_v3_api_msg_extensions.config.validators.dynamic_modules.v3.DynamicModuleConfigValidator>`.
 * As a :ref:`listener filter <envoy_v3_api_msg_extensions.filters.listener.dynamic_modules.v3.DynamicModuleListenerFilter>`.
 * As a :ref:`UDP listener filter <envoy_v3_api_msg_extensions.filters.udp.dynamic_modules.v3.DynamicModuleUdpListenerFilter>`
   (:ref:`configuration <config_udp_listener_filters_dynamic_modules>`).
@@ -32,11 +27,20 @@ Currently, dynamic modules are supported at the following extension points:
 * As a :ref:`formatter <envoy_v3_api_msg_extensions.formatter.dynamic_modules.v3.DynamicModuleFormatter>`.
 * As a :ref:`stats sink <envoy_v3_api_msg_extensions.stat_sinks.dynamic_modules.v3.DynamicModuleStatsSink>`
   (:ref:`configuration <config_stat_sinks_dynamic_modules>`).
+* As a :ref:`resource monitor <envoy_v3_api_msg_extensions.resource_monitors.dynamic_modules.v3.DynamicModuleResourceMonitor>`
+  (:ref:`configuration <config_overload_manager_dynamic_modules>`).
+* As the :ref:`default socket interface <envoy_v3_api_msg_extensions.network.socket_interface.dynamic_modules.v3.DynamicModuleSocketInterface>`,
+  which creates the sockets of every listener and cluster except the admin listener's.
 * As a :ref:`network filter <envoy_v3_api_msg_extensions.filters.network.dynamic_modules.v3.DynamicModuleNetworkFilter>`.
 * As an :ref:`HTTP filter <envoy_v3_api_msg_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter>`.
+* As an :ref:`HTTP early header mutation <envoy_v3_api_msg_extensions.http.early_header_mutation.dynamic_modules.v3.DynamicModuleEarlyHeaderMutation>`.
+* As an :ref:`HTTP/1 header formatter <envoy_v3_api_msg_extensions.http.header_formatters.dynamic_modules.v3.DynamicModuleHeaderFormatter>`.
 * As an :ref:`HTTP matching data input <envoy_v3_api_msg_extensions.matching.http.dynamic_modules.v3.HttpDynamicModuleMatchInput>`.
 * As an :ref:`input matcher <envoy_v3_api_msg_extensions.matching.input_matchers.dynamic_modules.v3.DynamicModuleMatcher>`.
+* As a :ref:`TLS certificate selector <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_selectors.dynamic_modules.v3.DynamicModuleTlsCertificateSelector>`
+  (:ref:`configuration <config_tls_certificate_selectors_dynamic_modules>`).
 * As a :ref:`TLS certificate validator <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_validator.dynamic_modules.v3.DynamicModuleCertValidatorConfig>`.
+* As a :ref:`TLS handshaker <envoy_v3_api_msg_extensions.transport_sockets.tls.handshakers.dynamic_modules.v3.DynamicModuleTlsHandshaker>`.
 * As a :ref:`transport socket <envoy_v3_api_msg_extensions.transport_sockets.dynamic_modules.v3.DynamicModuleTransportSocket>`.
 * As a :ref:`load balancing policy <envoy_v3_api_msg_extensions.load_balancing_policies.dynamic_modules.v3.DynamicModulesLoadBalancerConfig>`.
 * As an :ref:`upstream HTTP TCP bridge <envoy_v3_api_msg_extensions.upstreams.http.dynamic_modules.v3.Config>`.
@@ -45,15 +49,41 @@ Currently, dynamic modules are supported at the following extension points:
   (:ref:`configuration <config_health_checkers_dynamic_modules>`).
 * As a :ref:`cluster specifier <envoy_v3_api_msg_extensions.router.cluster_specifiers.dynamic_modules.v3.DynamicModuleClusterSpecifier>`
   (:ref:`configuration <config_http_cluster_specifier_dynamic_modules>`).
+* As a :ref:`route specifier <envoy_v3_api_msg_extensions.router.route_specifiers.dynamic_modules.v3.DynamicModuleRouteSpecifier>`
+  (:ref:`configuration <config_http_route_specifiers_dynamic_modules>`).
 * As a :ref:`DNS resolver <envoy_v3_api_msg_extensions.network.dns_resolver.hickory.v3.HickoryDnsResolverConfig>`
   (:ref:`architecture <arch_overview_dns_resolution>`). The Hickory resolver is implemented as a
   builtin dynamic module; the ABI and SDKs also support custom DNS resolvers.
+* As a :ref:`local address selector <envoy_v3_api_msg_extensions.local_address_selectors.dynamic_modules.v3.DynamicModuleLocalAddressSelector>`.
 
 There are a few design goals for the dynamic modules:
 
 1. **Performance**: The dynamic modules should have minimal overhead compared to the built-in C++ extensions. For example, the dynamic modules are able to access HTTP headers as well as body without copying them unlike any other extension mechanisms.
 2. **Ease of Use**: The SDK should provide a high-level API that abstracts the details of the Envoy internals.
 3. **Flexibility**: The dynamic modules should be able to implement any functionality that can be implemented by the built-in C++ extensions without performance penalty. This is work in progress and many features are not yet available.
+
+Built-in Rust modules
+---------------------
+
+Rust dynamic modules linked into the Envoy binary must use ``envoy_rust_static_module`` from
+:repo:`dynamic_modules.bzl <source/extensions/dynamic_modules/dynamic_modules.bzl>`, not
+``rust_static_library``. The macro links the module and its SDK as always-linked Rust libraries
+(rlibs), preserving transitive Rust dependencies so the binary shares one toolchain-provided Rust
+runtime. A Rust staticlib bundles its own copy of that runtime and conflicts with other Rust code,
+such as the wasmtime engine or another built-in module.
+
+The SDK's intentionally empty ``rust_runtime`` staticlib provides the allocator shim and std
+runtime exactly once. It is the only Rust staticlib in the binary; all other Rust code linked
+into Envoy, including engines such as wasmtime, must be rlibs. The macro links this shared
+runtime without applying the module's symbol-prefix transition so Bazel deduplicates it.
+
+The macro's ``module_name`` must match the name passed to the static module loader. It configures
+a separate SDK instance whose exported hooks are named ``<module_name>_envoy_dynamic_module_on_*``.
+The SDK's init macros use the same prefix in the module crate. Hand-written ABI hooks must use
+``#[export_name = envoy_proxy_dynamic_modules_rust_sdk::__export_name!("envoy_dynamic_module_on_...")]``
+instead of ``#[no_mangle]``. Rust handles platform-specific symbol decoration, including the
+leading underscore on macOS. Shared modules and ordinary Cargo SDK builds keep unprefixed hook
+names by default.
 
 Compatibility
 --------------------------
@@ -64,10 +94,47 @@ Envoy binary that loads it.
 Envoy's dynamic modules have stricter compatibility requirements than Envoy's other extension mechanisms, such as Lua, Wasm or External Processor.
 Stabilizing the ABI is challenging due to the way the ABI needs to be tightly coupled to Envoy's internals.
 
-Currently, we guarantee **forward compatibility within one version**: a dynamic module built with the SDK for Envoy version X.Y will work with Envoy versions X.Y and X.(Y+1).
-Breaking changes to the ABI may occur in later versions.
+The ABI therefore follows a strict no-breaking-change policy. The rules below are what you can rely
+on as a module author. The full version, including the process a contributor must follow when
+changing the ABI, is documented at the top of the
+:repo:`ABI header <source/extensions/dynamic_modules/abi/abi.h>`.
 
-To ensure compatibility, it is recommended to rebuild your dynamic modules with the SDK matching your target Envoy version in a timely manner.
+**Released ABI is frozen.**
+Once a function, type or struct in the ABI has shipped in an Envoy release, it never changes. That
+covers its name, its signature, its struct layout and enum numbering, and its documented semantics,
+including ownership, buffer lifetime, threading constraints, whether a value may be null, and the
+meaning of each return value. A module compiled against the old documentation stays correct.
+
+**The ABI grows by addition, not by mutation.**
+When an existing function or type needs a different signature or different behavior, a new one is
+added alongside it. This is usually the old name with a numeric suffix such as ``_v2`` or ``_v3``.
+It can instead be a different descriptive name where the concept itself changed and a suffix would
+be misleading. The original keeps working exactly as before.
+
+**Superseded ABI is deprecated for at least four Envoy release cycles.**
+The old entity is marked ``@deprecated`` in the ABI header, naming its replacement and the earliest
+version it may be removed in, and the corresponding SDK wrappers are deprecated too, so you get a
+compile-time warning rather than discovering the removal at runtime. It then keeps working,
+unchanged, for at least four Envoy release cycles, roughly one year, before it may be removed.
+Removals are announced in the release notes.
+
+**The one exception is ABI that has never been released.**
+An entity added to ``main`` since the last release branch was cut is still under development and may
+change, be renamed or disappear without notice until the release branch that first contains it is
+cut. Only entities that have shipped in a release carry the guarantees above.
+
+As a result, a dynamic module built with the SDK for Envoy version X.Y keeps working with later
+Envoy versions, and you have at least four release cycles to migrate away from anything that gets
+deprecated. Rebuilding your modules against a recent SDK is still recommended, since new
+functionality is only available through newly added ABI entities.
+
+.. note::
+
+  The ``ENVOY_DYNAMIC_MODULES_ABI_VERSION`` string in the ABI header is not part of the policy
+  above and is **not** a compatibility gate. It only reflects changes to the header itself, and
+  Envoy never strictly validates it. A module reports the value it was built against from
+  ``envoy_dynamic_module_on_program_init``, and if that differs from Envoy's own value Envoy logs
+  it and loads the module anyway. Neither Envoy nor your module should depend on it.
 
 Module discovery
 --------------------------
@@ -101,8 +168,18 @@ and returns a fail-closed default:
 
 The SDK always guards each callback at the FFI boundary so a panic can never unwind into
 Envoy and corrupt the process, regardless of whether ``CatchUnwind`` is used. The wrapper
-adds graceful filter-level teardown on top of that guard. The affected request or
-connection is terminated. Other traffic is unaffected.
+adds graceful filter-level teardown on top of that guard. An HTTP filter is also torn down by the
+guard without the wrapper, as described below. The affected request or connection is terminated.
+Other traffic is unaffected.
+
+For an HTTP filter the guard fails closed without the wrapper. After a request-path, response-path
+or asynchronous callback panics, the SDK does not call the filter again and returns the stop status
+of each later callback that has one, and it ends the stream once. A request-path callback sends a
+500 response, unless a local reply was already sent for the stream, and a response-path or
+asynchronous callback resets the stream. The filter is not called again, which includes its
+stream complete and callout callbacks, so a module that releases a resource in one of them cannot
+rely on it after a panic. A panic in a notification callback, such as a watermark or the local
+reply callback, is only logged, and the filter keeps running.
 
 Getting started
 --------------------------
@@ -113,8 +190,9 @@ The repository is available at `envoyproxy/dynamic-modules-examples <https://git
 Statistics
 ---------------------------
 
-All dynamic-module extension types emit the following statistics in the shared ``dynamic_modules.`` namespace.
-These stats track failures encountered while loading the extension's configuration. Each one is tagged with
+Dynamic-module extension types that receive a factory context emit the following statistics in the shared ``dynamic_modules.`` namespace.
+These stats track failures encountered while loading the extension's configuration. Extension points created without a factory context, such
+as config validators, resource monitors and the upstream HTTP TCP bridge, cannot emit these shared counters. Each one is tagged with
 ``config_name``, set to the configured name of the dynamic-module extension instance — for example the
 :ref:`filter_name
 <envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.filter_name>`
@@ -131,10 +209,20 @@ load-balancing policy, ``tracer_name`` for the tracer or ``cluster_name`` for th
   remote_fetch_error, Counter, "Total failures fetching or loading a remote module source, including rejected cache misses when ``nack_on_cache_miss`` is set. Only the HTTP filter supports remote module sources."
   per_route_config_error, Counter, "Total per-route configurations that failed to load or initialize. Only emitted by the HTTP filter."
 
-In addition to the counters above, a module may define its own custom metrics. These are emitted
-under the configurable :ref:`metrics_namespace
+In addition to the counters above, a module can define its own custom metrics when its extension
+type receives a factory context. These are emitted under the configurable :ref:`metrics_namespace
 <envoy_v3_api_field_extensions.dynamic_modules.v3.DynamicModuleConfig.metrics_namespace>`
 (``dynamicmodulescustom`` by default), separately from the ``dynamic_modules.`` namespace above.
+
+Logging
+---------------------------
+
+When a dynamic module cannot be loaded, Envoy emits an error log on the ``dynamic_modules`` logger
+with the form ``Unable to load dynamic module <module>: <reason>``. This is logged from the module
+loader itself, so it is emitted for every extension type, including extension points that have no
+factory context and therefore cannot increment the ``module_load_error`` counter. It is also the
+only signal when a module referenced from the bootstrap configuration fails to load, because Envoy
+exits before its statistics can be scraped.
 
 Secrets
 ---------------------------

@@ -1,3 +1,4 @@
+#include <cmath>
 #include <limits>
 #include <numeric>
 
@@ -17,7 +18,6 @@
 #include "absl/strings/match.h"
 #include "udpa/annotations/sensitive.pb.h"
 #include "udpa/annotations/status.pb.h"
-#include "utf8_validity.h"
 #include "validate/validate.h"
 #include "xds/annotations/v3/status.pb.h"
 #include "yaml-cpp/yaml.h"
@@ -53,6 +53,25 @@ Protobuf::Value parseYamlNode(const YAML::Node& node) {
       value.set_string_value(node.as<std::string>());
       break;
     }
+    // Untagged float literals stay strings (see fallback below); only explicit `!!float` is parsed
+    // as a number. Checked before the bool/int64 decoders, which ignore tags, so the tag wins.
+    if (node.Tag() == "tag:yaml.org,2002:float") {
+      double double_value;
+      if (!YAML::convert<double>::decode(node, double_value)) {
+        throw EnvoyException(fmt::format("Invalid !!float value '{}' at line {}, column {}",
+                                         node.Scalar(), node.Mark().line + 1,
+                                         node.Mark().column + 1));
+      }
+      if (std::isfinite(double_value)) {
+        value.set_number_value(double_value);
+      } else if (std::isnan(double_value)) {
+        // JSON numbers cannot encode NaN/Infinity, so use the proto3 JSON string forms instead.
+        value.set_string_value("NaN");
+      } else {
+        value.set_string_value(double_value > 0 ? "Infinity" : "-Infinity");
+      }
+      break;
+    }
     bool bool_value;
     if (YAML::convert<bool>::decode(node, bool_value)) {
       value.set_bool_value(bool_value);
@@ -72,8 +91,9 @@ Protobuf::Value parseYamlNode(const YAML::Node& node) {
       }
       break;
     }
-    // Fall back on string, including float/double case. When protobuf parse the JSON into a message
-    // it will convert based on the type in the message definition.
+    // Fall back on string for anything else, including untagged float/double literals. When
+    // protobuf parses the JSON into a message it will convert based on the type in the message
+    // definition.
     value.set_string_value(node.as<std::string>());
     break;
   }
@@ -344,33 +364,6 @@ Protobuf::Value ValueUtil::loadFromYaml(const std::string& yaml) {
     // the Envoy Exception text.
     throw EnvoyException(fmt::format("Unexpected YAML exception: {}", +e.what()));
   }
-}
-
-namespace {
-
-// This is a modified copy of the UTF8CoerceToStructurallyValid from the protobuf code.
-// A copy was needed after if was removed from the protobuf.
-std::string utf8CoerceToStructurallyValid(absl::string_view str, const char replace_char) {
-  std::string result(str);
-  auto replace_pos = result.begin();
-  while (!str.empty()) {
-    size_t n_valid_bytes = utf8_range::SpanStructurallyValid(str);
-    if (n_valid_bytes == str.size()) {
-      break;
-    }
-    replace_pos += n_valid_bytes;
-    *replace_pos++ = replace_char; // replace one bad byte
-    str.remove_prefix(n_valid_bytes + 1);
-  }
-  return result;
-}
-
-} // namespace
-
-std::string MessageUtil::sanitizeUtf8String(absl::string_view input) {
-  // The choice of '!' is somewhat arbitrary, but we wanted to avoid any character that has
-  // special semantic meaning in URLs or similar.
-  return utf8CoerceToStructurallyValid(input, '!');
 }
 
 } // namespace Envoy

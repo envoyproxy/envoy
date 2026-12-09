@@ -1,5 +1,6 @@
 #include "source/extensions/filters/http/ratelimit/ratelimit.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -57,7 +58,9 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   }
 
   descriptors_.clear();
-  populateRateLimitDescriptors(descriptors_, headers, false);
+  // Request-time population: the response has not been produced yet, so no response headers are
+  // available to the formatter (%RESP()% resolves empty here, as before).
+  populateRateLimitDescriptors(descriptors_, headers, /*response_headers=*/nullptr, false);
   ENVOY_LOG(debug, "rate limit descriptors size: {}", descriptors_.size());
   if (!descriptors_.empty()) {
     state_ = State::Calling;
@@ -70,6 +73,7 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
 
 void Filter::populateRateLimitDescriptors(std::vector<Envoy::RateLimit::Descriptor>& descriptors,
                                           const Http::RequestHeaderMap& headers,
+                                          const Http::ResponseHeaderMap* response_headers,
                                           bool on_stream_done) {
   if (!on_stream_done) {
     // To use the exact same context for both request and on_stream_done rate limiting descriptors,
@@ -85,22 +89,31 @@ void Filter::populateRateLimitDescriptors(std::vector<Envoy::RateLimit::Descript
     return;
   }
   if (!on_stream_done) {
-    route_config_ =
-        Http::Utility::resolveMostSpecificPerFilterConfig<FilterConfigPerRoute>(callbacks_);
+    initializeRouteConfigs();
     initializeVirtualHostRateLimitOption(route_entry);
   }
 
-  // The the embedded rate limits is set in the typed_per_filter_config, use it and ignore the
-  // rate limits of route.
-  if (route_config_ != nullptr && route_config_->hasRateLimitConfigs()) {
-    route_config_->populateDescriptors(headers, callbacks_->streamInfo(), descriptors,
-                                       on_stream_done);
-    return;
+  const bool all_levels = override_option_ == envoy::extensions::common::ratelimit::v3::ALL_LEVELS;
+
+  // The embedded rate limits in the typed_per_filter_config take precedence over the filter level
+  // and the route rate limits. Only the most specific one is used unless all levels are applied.
+  bool populated = false;
+  for (const FilterConfigPerRoute& route_config :
+       absl::MakeConstSpan(route_configs_).subspan(0, all_levels ? route_configs_.size() : 1)) {
+    if (route_config.hasRateLimitConfigs()) {
+      route_config.populateDescriptors(headers, response_headers, callbacks_->streamInfo(),
+                                       descriptors, on_stream_done);
+      populated = true;
+    }
   }
 
-  // Rate Limit config in typed_per_filter_config takes precedence over route's rate limit.
-  if (config_->hasRateLimitConfigs()) {
-    config_->populateDescriptors(headers, callbacks_->streamInfo(), descriptors, on_stream_done);
+  // The filter level embedded rate limits take precedence over the route rate limits.
+  if ((!populated || all_levels) && config_->hasRateLimitConfigs()) {
+    config_->populateDescriptors(headers, response_headers, callbacks_->streamInfo(), descriptors,
+                                 on_stream_done);
+    populated = true;
+  }
+  if (populated) {
     return;
   }
 
@@ -170,6 +183,10 @@ Http::Filter1xxHeadersStatus Filter::encode1xxHeaders(Http::ResponseHeaderMap&) 
 }
 
 Http::FilterHeadersStatus Filter::encodeHeaders(Http::ResponseHeaderMap& headers, bool) {
+  // Capture the response headers so a stream-done (apply_on_stream_done) descriptor can resolve
+  // %RESP()% in hits_addend.format. Safe as a raw pointer: the response header map is owned by the
+  // ActiveStream and outlives filter destruction (onDestroy), just like request_headers_.
+  response_headers_ = &headers;
   populateResponseHeaders(headers, /*from_local_reply=*/false);
   return Http::FilterHeadersStatus::Continue;
 }
@@ -194,7 +211,7 @@ void Filter::onDestroy() {
     client_->cancel();
   } else if (client_ != nullptr && request_headers_ != nullptr) {
     std::vector<Envoy::RateLimit::Descriptor> descriptors;
-    populateRateLimitDescriptors(descriptors, *request_headers_, true);
+    populateRateLimitDescriptors(descriptors, *request_headers_, response_headers_, true);
     if (!descriptors.empty()) {
       // If the limit() call fails directly then the callback and client will be destroyed
       // when calling the limit() function. To make sure we can call the detach() function
@@ -228,6 +245,13 @@ void Filter::complete(Filters::Common::RateLimit::LimitStatus status,
 
   if (dynamic_metadata != nullptr && !dynamic_metadata->fields().empty()) {
     callbacks_->streamInfo().setDynamicMetadata(config_->metadataNamespace(), *dynamic_metadata);
+  }
+
+  if (descriptor_statuses != nullptr &&
+      std::any_of(
+          descriptor_statuses->begin(), descriptor_statuses->end(),
+          [](const auto& descriptor_status) { return descriptor_status.shadow_over_limit(); })) {
+    cluster_->statsScope().counterFromStatName(stat_names.shadow_over_limit_).inc();
   }
 
   switch (status) {
@@ -356,8 +380,8 @@ void Filter::initializeVirtualHostRateLimitOption(const Router::RouteEntry* rout
   if (route_entry->includeVirtualHostRateLimits()) {
     vh_rate_limits_ = VhRateLimitOptions::Include;
   } else {
-    if (route_config_ != nullptr) {
-      switch (route_config_->virtualHostRateLimits()) {
+    if (!route_configs_.empty()) {
+      switch (route_configs_[0].get().virtualHostRateLimits()) {
       case envoy::extensions::filters::http::ratelimit::v3::RateLimitPerRoute::INCLUDE:
         vh_rate_limits_ = VhRateLimitOptions::Include;
         break;
@@ -374,9 +398,28 @@ void Filter::initializeVirtualHostRateLimitOption(const Router::RouteEntry* rout
   }
 }
 
+void Filter::initializeRouteConfigs() {
+  route_configs_.clear();
+  // In ascending order of specificity. Reverse it to put the most specific one first.
+  const auto all_configs = Http::Utility::getAllPerFilterConfig<FilterConfigPerRoute>(callbacks_);
+  for (auto it = all_configs.rbegin(); it != all_configs.rend(); ++it) {
+    route_configs_.push_back(*it);
+  }
+
+  // The most specific set option wins and the filter level config is the least specific one.
+  override_option_ = config_->rateLimitsOverrideOption();
+  for (const FilterConfigPerRoute& route_config : route_configs_) {
+    if (route_config.rateLimitsOverrideOption() !=
+        envoy::extensions::common::ratelimit::v3::RATE_LIMITS_OVERRIDE_OPTION_UNSPECIFIED) {
+      override_option_ = route_config.rateLimitsOverrideOption();
+      break;
+    }
+  }
+}
+
 std::string Filter::getDomain() {
-  if (route_config_ != nullptr && !route_config_->domain().empty()) {
-    return route_config_->domain();
+  if (!route_configs_.empty() && !route_configs_[0].get().domain().empty()) {
+    return route_configs_[0].get().domain();
   }
   return config_->domain();
 }

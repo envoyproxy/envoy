@@ -5,6 +5,7 @@
 #include "envoy/server/transport_socket_config.h"
 #include "envoy/ssl/context_config.h"
 #include "envoy/ssl/handshaker.h"
+#include "envoy/ssl/tls_certificate_config.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/network/transport_socket_options_impl.h"
@@ -32,9 +33,17 @@ public:
 
   void initialize() override;
 
-  std::pair<quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>,
-            std::shared_ptr<quic::CertificatePrivateKey>>
-  getTlsCertificateAndKey(absl::string_view sni, bool* cert_matched_sni) const;
+  // The certificate and private key for a server name, and the ssl.certificate.<cert_name>.selected
+  // counter of the certificate, which is null if the certificate has none.
+  struct CertificateAndKey {
+    quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> cert_;
+    std::shared_ptr<quic::CertificatePrivateKey> private_key_;
+    Stats::Counter* selected_counter_{};
+  };
+
+  // Returns the certificate and private key for `sni`. A caller that selects the certificate for a
+  // connection increments its counter.
+  CertificateAndKey getTlsCertificateAndKey(absl::string_view sni, bool* cert_matched_sni) const;
 
   bool earlyDataEnabled() const { return enable_early_data_; }
   bool resumptionEnabled() const { return enable_resumption_; }
@@ -67,6 +76,17 @@ public:
     return ssl_ctx_;
   }
 
+  bool requiresClientCertificate() const { return config_->requireClientCertificate(); }
+
+  // True when a validation context is configured, independent of `requiresClientCertificate()`.
+  bool clientCertificateValidationConfigured() const {
+    return config_->validationContextConfigured();
+  }
+
+  // Applies the filter chain's key-exchange groups and compliance policy to a connection. On
+  // failure the connection's handshake fails.
+  absl::Status applyTlsParams(SSL* ssl) const;
+
 protected:
   QuicServerTransportSocketFactory(bool enable_early_data, bool enable_resumption,
                                    Stats::Scope& store, Ssl::ServerContextConfigPtr config,
@@ -81,6 +101,7 @@ private:
   Envoy::Ssl::ContextManager& manager_;
   Stats::Scope& stats_scope_;
   Ssl::ServerContextConfigPtr config_;
+  const Ssl::TlsParams tls_params_;
   mutable absl::Mutex ssl_ctx_mu_;
   Envoy::Ssl::ServerContextSharedPtr ssl_ctx_ ABSL_GUARDED_BY(ssl_ctx_mu_);
   bool enable_early_data_;

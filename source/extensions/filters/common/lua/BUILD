@@ -22,6 +22,7 @@ envoy_cc_library(
         "//source/common/protobuf",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
     ],
 )
 
@@ -34,6 +35,7 @@ envoy_cc_library(
         "//envoy/buffer:buffer_interface",
         "//source/common/common:hex_lib",
         "//source/common/protobuf",
+        "@abseil-cpp//absl/types:variant",
     ],
 )
 

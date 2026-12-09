@@ -9,6 +9,8 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/protobuf/utility.h"
+#include "source/common/stream_info/bool_accessor_impl.h"
 #include "source/common/tls/connection_info_impl_base.h"
 #include "source/common/tracing/http_tracer_impl.h"
 #include "source/extensions/filters/network/well_known_names.h"
@@ -23,6 +25,19 @@ namespace ExtAuthz {
 namespace {
 
 using MetadataProto = ::envoy::config::core::v3::Metadata;
+using ExtAuthzDecisionProto = ::envoy::extensions::filters::network::ext_authz::ExtAuthzDecision;
+
+ExtAuthzDecisionProto::CheckResult toCheckResult(Filters::Common::ExtAuthz::CheckStatus status) {
+  switch (status) {
+  case Filters::Common::ExtAuthz::CheckStatus::OK:
+    return ExtAuthzDecisionProto::OK;
+  case Filters::Common::ExtAuthz::CheckStatus::Error:
+    return ExtAuthzDecisionProto::ERROR;
+  case Filters::Common::ExtAuthz::CheckStatus::Denied:
+    return ExtAuthzDecisionProto::DENIED;
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
 
 void fillMetadataContext(const MetadataProto& source_metadata,
                          const std::vector<std::string>& metadata_context_namespaces,
@@ -53,6 +68,23 @@ InstanceStats Config::generateStats(const std::string& name, Stats::Scope& scope
                                   POOL_GAUGE_PREFIX(scope, final_prefix))};
 }
 
+void ExtAuthzDecisionObject::populateProto(ExtAuthzDecisionProto& msg) const {
+  msg.set_check_result(check_result_);
+  msg.set_status_code(status_code_);
+}
+
+ProtobufTypes::MessagePtr ExtAuthzDecisionObject::serializeAsProto() const {
+  auto msg = std::make_unique<ExtAuthzDecisionProto>();
+  populateProto(*msg);
+  return msg;
+}
+
+std::optional<std::string> ExtAuthzDecisionObject::serializeAsString() const {
+  ExtAuthzDecisionProto msg;
+  populateProto(msg);
+  return MessageUtil::getJsonStringFromMessageOrError(msg);
+}
+
 void Filter::callCheck() {
   // If metadata_context_namespaces or typed_metadata_context_namespaces is specified,
   // pass matching filter metadata to the ext_authz service.
@@ -77,14 +109,16 @@ void Filter::callCheck() {
 }
 
 Network::FilterStatus Filter::onData(Buffer::Instance&, bool /* end_stream */) {
+  return checkAuthorization();
+}
+
+Network::FilterStatus Filter::checkAuthorization() {
   if (!filterEnabled(filter_callbacks_->connection().streamInfo().dynamicMetadata())) {
     config_->stats().disabled_.inc();
     return Network::FilterStatus::Continue;
   }
 
   if (status_ == Status::NotStarted) {
-    // By waiting to invoke the check at onData() the call to authorization service will have
-    // sufficient information to fill out the checkRequest_.
     callCheck();
   }
   return filter_return_ == FilterReturn::Stop ? Network::FilterStatus::StopIteration
@@ -92,8 +126,34 @@ Network::FilterStatus Filter::onData(Buffer::Instance&, bool /* end_stream */) {
 }
 
 Network::FilterStatus Filter::onNewConnection() {
-  // Wait till onData() happens.
-  return Network::FilterStatus::Continue;
+  if (invalid_filter_state_) {
+    ENVOY_CONN_LOG(error, "invalid filter state for ext_authz with check_on_new_connection",
+                   filter_callbacks_->connection());
+    filter_callbacks_->connection().close(Network::ConnectionCloseType::NoFlush,
+                                          "ext_authz_bad_state_close");
+    return Network::FilterStatus::StopIteration;
+  }
+  return config_->checkOnNewConnection() ? checkAuthorization() : Network::FilterStatus::Continue;
+}
+
+void Filter::initializeReadFilterCallbacks(Network::ReadFilterCallbacks& callbacks) {
+  filter_callbacks_ = &callbacks;
+  filter_callbacks_->connection().addConnectionCallbacks(*this);
+  if (config_->checkOnNewConnection()) {
+    // TCP proxy initializes callbacks before onNewConnection() iteration starts. Keep reads
+    // enabled during authorization, including reads needed for the downstream TLS handshake.
+    constexpr absl::string_view key = "envoy.tcp_proxy.receive_before_connect";
+    auto& filter_state = *filter_callbacks_->connection().streamInfo().filterState();
+    if (filter_state.hasDataWithName(key)) {
+      const auto* receive_before_connect =
+          filter_state.getDataReadOnly<StreamInfo::BoolAccessor>(key);
+      // Defer closing until onNewConnection() so subsequent filters can be installed.
+      invalid_filter_state_ = receive_before_connect == nullptr || !receive_before_connect->value();
+    } else {
+      filter_state.setData(key, std::make_shared<StreamInfo::BoolAccessorImpl>(true),
+                           StreamInfo::FilterState::LifeSpan::Connection);
+    }
+  }
 }
 
 void Filter::onEvent(Network::ConnectionEvent event) {
@@ -140,6 +200,14 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
         NetworkFilterNames::get().ExtAuthorization, response->dynamic_metadata);
   }
 
+  // In shadow mode the connection is left open whatever the authorization service returned. The
+  // decision is recorded before the filter chain resumes so a subsequent filter can read it.
+  if (config_->shadowMode()) {
+    setShadowFilterState(*response);
+    continueFilterChain();
+    return;
+  }
+
   // Fail open only if configured to do so and if the check status was a error.
   if (response->status == Filters::Common::ExtAuthz::CheckStatus::Denied ||
       (response->status == Filters::Common::ExtAuthz::CheckStatus::Error &&
@@ -169,19 +237,29 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
             ? Filters::Common::ExtAuthz::ResponseCodeDetails::get().AuthzDenied
             : Filters::Common::ExtAuthz::ResponseCodeDetails::get().AuthzError);
   } else {
-    // Let the filter chain continue.
-    filter_return_ = FilterReturn::Continue;
     if (config_->failureModeAllow() &&
         response->status == Filters::Common::ExtAuthz::CheckStatus::Error) {
       // Status is Error and yet we are configured to allow traffic. Click a counter.
       config_->stats().failure_mode_allowed_.inc();
     }
-
-    // We can get completion inline, so only call continue if that isn't happening.
-    if (!calling_check_) {
-      filter_callbacks_->continueReading();
-    }
+    continueFilterChain();
   }
+}
+
+void Filter::continueFilterChain() {
+  filter_return_ = FilterReturn::Continue;
+  // We can get completion inline, so only call continue if that isn't happening.
+  if (!calling_check_) {
+    filter_callbacks_->continueReading();
+  }
+}
+
+void Filter::setShadowFilterState(const Filters::Common::ExtAuthz::Response& response) {
+  filter_callbacks_->connection().streamInfo().filterState()->setData(
+      NetworkFilterNames::get().ExtAuthorization,
+      std::make_shared<ExtAuthzDecisionObject>(toCheckResult(response.status),
+                                               static_cast<uint32_t>(response.status_code)),
+      StreamInfo::FilterState::LifeSpan::Connection);
 }
 
 } // namespace ExtAuthz

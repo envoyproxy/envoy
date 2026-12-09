@@ -1,3 +1,5 @@
+#include <format>
+
 #include "envoy/extensions/transport_sockets/raw_buffer/v3/raw_buffer.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -54,14 +56,17 @@ class MySQLSSLIntegrationTest : public testing::TestWithParam<Network::Address::
                                 public MySQLTestUtils,
                                 public BaseIntegrationTest {
   std::string mysqlSslConfig() {
-    return fmt::format(
-        fmt::runtime(TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
-            "contrib/mysql_proxy/filters/network/test/mysql_ssl_require_test_config.yaml"))),
-        Platform::null_device_path, Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getAnyAddressString(GetParam()),
-        TestEnvironment::runfilesPath("test/config/integration/certs/servercert.pem"),
-        TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem"));
+    std::string loopback_address = Network::Test::getLoopbackAddressString(GetParam());
+    std::string any_address = Network::Test::getAnyAddressString(GetParam());
+    std::string cert_path =
+        TestEnvironment::runfilesPath("test/config/integration/certs/servercert.pem");
+    std::string key_path =
+        TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem");
+    return std::vformat(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
+            "contrib/mysql_proxy/filters/network/test/mysql_ssl_require_test_config.yaml")),
+        std::make_format_args(Platform::null_device_path, loopback_address, loopback_address,
+                              any_address, cert_path, key_path));
   }
 
 public:
@@ -71,23 +76,21 @@ public:
 
   void initialize() override {
     EXPECT_CALL(*mock_buffer_factory_, createBuffer_(_, _, _))
-        .WillOnce(
-            Invoke([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                       absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              client_write_buffer_ = new NiceMock<MockWatermarkBuffer>(
-                  std::move(below_low), std::move(above_high), std::move(above_overflow));
-              ON_CALL(*client_write_buffer_, move(_))
-                  .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::baseMove));
-              ON_CALL(*client_write_buffer_, drain(_))
-                  .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::trackDrains));
-              return client_write_buffer_;
-            }))
-        .WillOnce(
-            Invoke([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                       absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                                 std::move(above_overflow));
-            }));
+        .WillOnce([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
+                      absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+          client_write_buffer_ = new NiceMock<MockWatermarkBuffer>(
+              std::move(below_low), std::move(above_high), std::move(above_overflow));
+          ON_CALL(*client_write_buffer_, move(_))
+              .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::baseMove));
+          ON_CALL(*client_write_buffer_, drain(_))
+              .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::trackDrains));
+          return client_write_buffer_;
+        })
+        .WillOnce([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
+                      absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+          return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                             std::move(above_overflow));
+        });
 
     // Create raw buffer and TLS transport socket factories.
     auto raw_config =
@@ -99,7 +102,8 @@ public:
 
     tls_context_manager_ = std::make_unique<Extensions::TransportSockets::Tls::ContextManagerImpl>(
         server_factory_context_);
-    tls_context_ = Ssl::createClientSslTransportSocketFactory({}, *tls_context_manager_, *api_);
+    tls_context_ = Ssl::createClientSslTransportSocketFactory(
+        {}, *tls_context_manager_, *api_, &server_factory_context_.serverScope());
 
     payload_reader_ = std::make_shared<WaitForPayloadReader>(*dispatcher_);
 
@@ -542,12 +546,13 @@ class MySQLDisableIntegrationTest : public testing::TestWithParam<Network::Addre
                                     public MySQLTestUtils,
                                     public BaseIntegrationTest {
   std::string mysqlConfig() {
-    return fmt::format(
-        fmt::runtime(TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
-            "contrib/mysql_proxy/filters/network/test/mysql_ssl_disable_test_config.yaml"))),
-        Platform::null_device_path, Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getAnyAddressString(GetParam()));
+    std::string loopback_address = Network::Test::getLoopbackAddressString(GetParam());
+    std::string any_address = Network::Test::getAnyAddressString(GetParam());
+    return std::vformat(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
+            "contrib/mysql_proxy/filters/network/test/mysql_ssl_disable_test_config.yaml")),
+        std::make_format_args(Platform::null_device_path, loopback_address, loopback_address,
+                              any_address));
   }
 
 public:
@@ -634,14 +639,17 @@ class MySQLAllowIntegrationTest : public testing::TestWithParam<Network::Address
                                   public MySQLTestUtils,
                                   public BaseIntegrationTest {
   std::string mysqlSslConfig() {
-    return fmt::format(
-        fmt::runtime(TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
-            "contrib/mysql_proxy/filters/network/test/mysql_ssl_allow_test_config.yaml"))),
-        Platform::null_device_path, Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getLoopbackAddressString(GetParam()),
-        Network::Test::getAnyAddressString(GetParam()),
-        TestEnvironment::runfilesPath("test/config/integration/certs/servercert.pem"),
-        TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem"));
+    std::string loopback_address = Network::Test::getLoopbackAddressString(GetParam());
+    std::string any_address = Network::Test::getAnyAddressString(GetParam());
+    std::string cert_path =
+        TestEnvironment::runfilesPath("test/config/integration/certs/servercert.pem");
+    std::string key_path =
+        TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem");
+    return std::vformat(
+        TestEnvironment::readFileToStringForTest(TestEnvironment::runfilesPath(
+            "contrib/mysql_proxy/filters/network/test/mysql_ssl_allow_test_config.yaml")),
+        std::make_format_args(Platform::null_device_path, loopback_address, loopback_address,
+                              any_address, cert_path, key_path));
   }
 
 public:
@@ -651,23 +659,22 @@ public:
 
   void initialize() override {
     EXPECT_CALL(*mock_buffer_factory_, createBuffer_(_, _, _))
-        .WillOnce(
-            Invoke([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
-                       absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              client_write_buffer_ = new NiceMock<MockWatermarkBuffer>(
-                  std::move(below_low), std::move(above_high), std::move(above_overflow));
-              ON_CALL(*client_write_buffer_, move(_))
-                  .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::baseMove));
-              ON_CALL(*client_write_buffer_, drain(_))
-                  .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::trackDrains));
-              return client_write_buffer_;
-            }))
-        .WillRepeatedly(
-            Invoke([](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
+        .WillOnce([&](absl::AnyInvocable<void()> below_low, absl::AnyInvocable<void()> above_high,
                       absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
-              return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
-                                                 std::move(above_overflow));
-            }));
+          client_write_buffer_ = new NiceMock<MockWatermarkBuffer>(
+              std::move(below_low), std::move(above_high), std::move(above_overflow));
+          ON_CALL(*client_write_buffer_, move(_))
+              .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::baseMove));
+          ON_CALL(*client_write_buffer_, drain(_))
+              .WillByDefault(Invoke(client_write_buffer_, &MockWatermarkBuffer::trackDrains));
+          return client_write_buffer_;
+        })
+        .WillRepeatedly([](absl::AnyInvocable<void()> below_low,
+                           absl::AnyInvocable<void()> above_high,
+                           absl::AnyInvocable<void()> above_overflow) -> Buffer::Instance* {
+          return new Buffer::WatermarkBuffer(std::move(below_low), std::move(above_high),
+                                             std::move(above_overflow));
+        });
 
     auto raw_config =
         std::make_unique<envoy::extensions::transport_sockets::raw_buffer::v3::RawBuffer>();
@@ -678,7 +685,8 @@ public:
 
     tls_context_manager_ = std::make_unique<Extensions::TransportSockets::Tls::ContextManagerImpl>(
         server_factory_context_);
-    tls_context_ = Ssl::createClientSslTransportSocketFactory({}, *tls_context_manager_, *api_);
+    tls_context_ = Ssl::createClientSslTransportSocketFactory(
+        {}, *tls_context_manager_, *api_, &server_factory_context_.serverScope());
 
     payload_reader_ = std::make_shared<WaitForPayloadReader>(*dispatcher_);
 

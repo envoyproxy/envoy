@@ -1,3 +1,4 @@
+#include "envoy/common/logger.h"
 #include "envoy/config/core/v3/extension.pb.h"
 
 #include "source/common/quic/quic_server_transport_socket_factory.h"
@@ -87,11 +88,11 @@ public:
     Extensions::TransportSockets::Tls::forceRegisterDefaultCertValidatorFactory();
   }
 
-  ~ClientIntegrationTest() override { Logger::Context::changeAllLogLevels(spdlog::level::info); }
+  ~ClientIntegrationTest() override { Logger::Context::changeAllLogLevels(Logger::Levels::info); }
 
   void initialize() override {
     builder_.setLogLevel(log_level_);
-    Logger::Context::changeAllLogLevels(static_cast<spdlog::level::level_enum>(log_level_));
+    Logger::Context::changeAllLogLevels(log_level_);
     builder_.enableWorkerThread(getUseWorkerThread());
     if (getUseWorkerThread()) {
       // Platform cert validation is disabled when using worker thread. The engine will use the
@@ -186,6 +187,10 @@ public:
     if (upstream_connection_) {
       ASSERT_TRUE(upstream_connection_->close());
       ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+      // A callback that was posted to the thread of the connection (eg `encodeResetStream()`)
+      // can still be running when the disconnect that it caused is seen here. Wait for it to
+      // complete before the connection is destroyed.
+      ASSERT_TRUE(upstream_connection_->waitForNoPost());
       upstream_connection_.reset();
     }
     BaseClientIntegrationTest::TearDown();
@@ -486,11 +491,11 @@ TEST_P(ClientIntegrationTest, Http3IdleConnectionClosedUponNetworkChangeEventsAn
 
   // A new connection will be created on the new default network to serve new requests.
   EXPECT_CALL(helper_handle_->mock_helper(), bindSocketToNetwork(_, 123))
-      .WillOnce(Invoke([&](Network::ConnectionSocket& socket, int64_t) {
+      .WillOnce([&](Network::ConnectionSocket& socket, int64_t) {
         // Mock binding to the new cellular network with a new address.
         socket.ioHandle().bind(
             std::make_shared<const Network::Address::Ipv4Instance>("127.0.0.2", 0, nullptr));
-      }));
+      });
   default_request_headers_.setCopy(
       Envoy::Http::LowerCaseString(AutonomousStream::EXPECT_REQUEST_SIZE_BYTES), "0");
   memset(&last_stream_final_intel_, 0, sizeof(envoy_final_stream_intel));
@@ -544,12 +549,12 @@ TEST_P(ClientIntegrationTest, Http3ConnectionMigrationUponNetworkChangeEventsAnd
 
   absl::Notification probing_socket_created;
   EXPECT_CALL(helper_handle_->mock_helper(), bindSocketToNetwork(_, 123))
-      .WillOnce(Invoke([&](Network::ConnectionSocket& socket, int64_t) {
+      .WillOnce([&](Network::ConnectionSocket& socket, int64_t) {
         // Mock binding to the new cellular network with a new address.
         socket.ioHandle().bind(
             std::make_shared<const Network::Address::Ipv4Instance>("127.0.0.2", 0, nullptr));
         probing_socket_created.Notify();
-      }));
+      });
   // A new cellular network appears and becomes the default network. The connection should migrate
   // to it.
   internalEngine()->onNetworkConnectAndroid(ConnectionType::CONNECTION_4G, 123);
@@ -645,12 +650,12 @@ TEST_P(ClientIntegrationTest, Http3ConnectionMigrationUponNetworkDisconnectedAnd
 
   absl::Notification new_socket_created;
   EXPECT_CALL(helper_handle_->mock_helper(), bindSocketToNetwork(_, 2))
-      .WillOnce(Invoke([&](Network::ConnectionSocket& socket, int64_t) {
+      .WillOnce([&](Network::ConnectionSocket& socket, int64_t) {
         // Mock binding to the unknown network with a new address.
         socket.ioHandle().bind(
             std::make_shared<const Network::Address::Ipv4Instance>("127.0.0.2", 0, nullptr));
         new_socket_created.Notify();
-      }));
+      });
   // The current WIFI network is disconnected, and the connection should migrate to the unknown
   // network.
   internalEngine()->onNetworkDisconnectAndroid(1);
@@ -953,27 +958,14 @@ TEST_P(ClientIntegrationTest, ClearTextNotPermitted) {
   default_request_headers_.addCopy(AutonomousStream::EXPECT_REQUEST_SIZE_BYTES,
                                    std::to_string(request_data.length()));
 
-  EnvoyStreamCallbacks stream_callbacks = createDefaultStreamCallbacks();
-  stream_callbacks.on_data_ = [this](const Buffer::Instance& buffer, uint64_t length,
-                                     bool end_stream, envoy_stream_intel) {
-    if (end_stream) {
-      std::string response_body(length, ' ');
-      buffer.copyOut(0, length, response_body.data());
-      EXPECT_EQ(response_body, "Cleartext is not permitted");
-    }
-    cc_.on_data_calls_++;
-  };
-
-  stream_ = createNewStream(std::move(stream_callbacks));
+  stream_ = createNewStream(createDefaultStreamCallbacks());
   stream_->sendHeaders(std::make_unique<Http::TestRequestHeaderMapImpl>(default_request_headers_),
                        true);
 
   terminal_callback_.waitReady();
 
-  ASSERT_EQ(cc_.on_headers_calls_, 1);
-  ASSERT_EQ(cc_.status_, "400");
-  ASSERT_EQ(cc_.on_data_calls_, 1);
-  ASSERT_EQ(cc_.on_complete_calls_, 1);
+  ASSERT_EQ(cc_.on_error_calls_, 1);
+  ASSERT_EQ(cc_.on_headers_calls_, 0);
 }
 
 TEST_P(ClientIntegrationTest, BasicHttps) {
@@ -1439,6 +1431,7 @@ TEST_P(ClientIntegrationTest, CancelDuringResponse) {
   if (getCodecType() == Http::CodecType::HTTP3) {
     ASSERT_TRUE(upstream_connection_->close());
     ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+    ASSERT_TRUE(upstream_connection_->waitForNoPost());
     upstream_connection_.reset();
     ASSERT_TRUE(
         waitForCounter("http3.upstream.tx.quic_connection_close_error_code_QUIC_NO_ERROR", Ge(1)));
@@ -1837,9 +1830,9 @@ TEST_P(ClientIntegrationTest, NoSpaceAvailableWriteErrorSwallowed) {
 
   int fd = -1;
   EXPECT_CALL(helper_handle_->mock_helper(), bindSocketToNetwork(_, 1))
-      .WillOnce(Invoke([&](Network::ConnectionSocket& socket, int /* network */) {
+      .WillOnce([&](Network::ConnectionSocket& socket, int /* network */) {
         fd = socket.ioHandle().fdDoNotUse();
-      }));
+      });
   // Sending headers should be fine.
   stream_->sendHeaders(std::make_unique<Http::TestRequestHeaderMapImpl>(default_request_headers_),
                        false);
@@ -1908,6 +1901,7 @@ TEST_P(ClientIntegrationTest, HttpsWithEarlyData) {
   // Close connection to force reconnect and use session ticket
   ASSERT_TRUE(upstream_connection_->close());
   ASSERT_TRUE(upstream_connection_->waitForDisconnect());
+  ASSERT_TRUE(upstream_connection_->waitForNoPost());
   upstream_connection_.reset();
   ASSERT_TRUE(waitForCounter("cluster.base.upstream_cx_destroy", Ge(old_upstream_cx_destroy + 1)));
 
@@ -1945,22 +1939,21 @@ TEST_P(ClientIntegrationTest, HttpsWithEarlyData) {
 class MockRecvMsgOsSysCalls : public Api::OsSysCallsImpl {
 public:
   MockRecvMsgOsSysCalls() {
-    ON_CALL(*this, recvmsg(_, _, _))
-        .WillByDefault(Invoke([this](os_fd_t sockfd, msghdr* msg, int flags) {
-          auto result = Api::OsSysCallsImpl::recvmsg(sockfd, msg, flags);
-          int16_t bandwidth = scone_bandwidth_.exchange(-1);
-          if (result.return_value_ <= 0 || bandwidth == -1) {
-            return result;
-          }
+    ON_CALL(*this, recvmsg(_, _, _)).WillByDefault([this](os_fd_t sockfd, msghdr* msg, int flags) {
+      auto result = Api::OsSysCallsImpl::recvmsg(sockfd, msg, flags);
+      int16_t bandwidth = scone_bandwidth_.exchange(-1);
+      if (result.return_value_ <= 0 || bandwidth == -1) {
+        return result;
+      }
 
-          std::vector<char> new_buffer(result.return_value_);
-          if (quic::test::MaybeUpdateSconePacket(
-                  reinterpret_cast<const char*>(msg->msg_iov[0].iov_base), new_buffer.data(),
-                  result.return_value_, static_cast<uint8_t>(bandwidth))) {
-            memcpy(msg->msg_iov[0].iov_base, new_buffer.data(), result.return_value_);
-          }
-          return result;
-        }));
+      std::vector<char> new_buffer(result.return_value_);
+      if (quic::test::MaybeUpdateSconePacket(
+              reinterpret_cast<const char*>(msg->msg_iov[0].iov_base), new_buffer.data(),
+              result.return_value_, static_cast<uint8_t>(bandwidth))) {
+        memcpy(msg->msg_iov[0].iov_base, new_buffer.data(), result.return_value_);
+      }
+      return result;
+    });
   }
 
   MOCK_METHOD(Api::SysCallSizeResult, recvmsg, (os_fd_t sockfd, msghdr* msg, int flags),

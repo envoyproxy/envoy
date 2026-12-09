@@ -53,8 +53,11 @@ FakeUpstream::FakeListener::FakeListener(FakeUpstream& parent, bool is_quic)
     // Only initialize this when needed to avoid slowing down non-QUIC integration tests.
     context_ =
         std::make_unique<testing::NiceMock<Server::Configuration::MockListenerFactoryContext>>();
+    auto creation_status = absl::OkStatus();
     udp_listener_config_.listener_factory_ = std::make_unique<Quic::ActiveQuicListenerFactory>(
-        parent_.quic_options_, 1, parent_.quic_stat_names_, parent_.validation_visitor_, *context_);
+        parent_.quic_options_, 1, parent_.quic_stat_names_, parent_.validation_visitor_, *context_,
+        creation_status);
+    ASSERT(creation_status.ok());
     // Initialize QUICHE flags.
     quiche::FlagRegistry::getInstance();
 #else
@@ -278,6 +281,8 @@ bool waitForWithDispatcherRun(Event::TestTimeSystem& time_system, absl::Mutex& l
                               Event::Dispatcher& client_dispatcher, milliseconds timeout)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock) {
   Event::TestTimeSystem::RealTimeBound bound(timeout);
+  // Measure elapsed I/O time within this wait, excluding gaps between waits on the same stream.
+  Event::GlobalTimeSystem io_time_system;
   while (bound.withinBound()) {
     // Wake up periodically to run the client dispatcher.
     if (time_system.waitFor(lock, absl::Condition(&condition), 5ms * TIMEOUT_FACTOR)) {
@@ -285,6 +290,9 @@ bool waitForWithDispatcherRun(Event::TestTimeSystem& time_system, absl::Mutex& l
     }
 
     // Run the client dispatcher since we may need to process window updates, etc.
+    lock.Unlock();
+    io_time_system.advanceTimeForIo(client_dispatcher);
+    lock.Lock();
     client_dispatcher.run(Event::Dispatcher::RunType::NonBlock);
   }
   return false;
@@ -462,8 +470,32 @@ FakeHttpConnection::FakeHttpConnection(
     ASSERT(false, "running a QUIC integration test without compiling QUIC");
 #endif
   }
+  // The codec holds a reference to the network connection. Destroy it from the disconnect callback,
+  // while the connection is guaranteed to still be alive and before waitForDisconnect() can wake
+  // the test thread.
+  shared_connection_.setDisconnectCallback([this]() { codec_.reset(); });
   shared_connection_.connection().addReadFilter(
       Network::ReadFilterSharedPtr{new ReadFilter(*this)});
+}
+
+FakeHttpConnection::~FakeHttpConnection() { shared_connection_.clearDisconnectCallback(); }
+
+AssertionResult FakeHttpConnection::halfCloseForCleanup(std::chrono::milliseconds timeout) {
+  ENVOY_LOG(trace, "FakeHttpConnection half-close for cleanup");
+  if (!shared_connection_.connected()) {
+    return AssertionSuccess();
+  }
+
+  return shared_connection_.executeOnDispatcher(
+      [this](Network::Connection& connection) {
+        shutting_down_for_cleanup_ = true;
+        if (!connection.isHalfCloseEnabled()) {
+          connection.enableHalfClose(true);
+        }
+        Buffer::OwnedImpl empty;
+        connection.write(empty, true);
+      },
+      timeout);
 }
 
 void FakeHttpConnection::initialize() {
@@ -497,6 +529,35 @@ AssertionResult FakeConnectionBase::close(Network::ConnectionCloseType close_typ
   }
   return shared_connection_.executeOnDispatcher(
       [&close_type](Network::Connection& connection) { connection.close(close_type); }, timeout);
+}
+
+AssertionResult
+FakeConnectionBase::halfCloseAndWaitForDisconnect(std::chrono::milliseconds timeout) {
+  ENVOY_LOG(trace, "FakeConnectionBase half-close and wait for disconnect");
+  if (!shared_connection_.connected()) {
+    return AssertionSuccess();
+  }
+
+  bool half_close_was_enabled = false;
+  AssertionResult result = shared_connection_.executeOnDispatcher(
+      [&half_close_was_enabled](Network::Connection& connection) {
+        half_close_was_enabled = connection.isHalfCloseEnabled();
+        if (half_close_was_enabled) {
+          return;
+        }
+        connection.enableHalfClose(true);
+        Buffer::OwnedImpl empty;
+        connection.write(empty, true);
+      },
+      timeout);
+  if (!result) {
+    return result;
+  }
+  if (half_close_was_enabled) {
+    return AssertionFailure()
+           << "Cannot wait for a reciprocal close on a connection configured for half-close.";
+  }
+  return waitForDisconnect(timeout);
 }
 
 AssertionResult FakeConnectionBase::readDisable(bool disable, std::chrono::milliseconds timeout) {
@@ -616,6 +677,16 @@ AssertionResult FakeConnectionBase::waitForHalfClose(milliseconds timeout) {
   absl::MutexLock lock(lock_);
   if (!time_system_.waitFor(lock_, absl::Condition(&half_closed_), timeout)) {
     return AssertionFailure() << "Timed out waiting for half close.";
+  }
+  return AssertionSuccess();
+}
+
+AssertionResult FakeConnectionBase::waitForDispatcherBarrier(milliseconds timeout) {
+  auto done = std::make_shared<absl::Notification>();
+  ASSERT(!dispatcher_.isThreadSafe());
+  dispatcher_.post([done]() { done->Notify(); });
+  if (!done->WaitForNotificationWithTimeout(absl::FromChrono(timeout))) {
+    return AssertionFailure() << "Timed out waiting for fake-upstream dispatcher barrier.";
   }
   return AssertionSuccess();
 }
@@ -752,6 +823,8 @@ void FakeUpstream::initializeServer() {
   }
 
   dispatcher_->post([this]() -> void {
+    EXPECT_OK(listener_.udp_listener_config_.listenerFactory().initializeWorkerRouting(
+        socket_factories_));
     EXPECT_OK(socket_factories_[0]->doFinalPreWorkerInit());
     handler_->addListener(std::nullopt, listener_, runtime_, random_);
     server_initialized_.setReady();

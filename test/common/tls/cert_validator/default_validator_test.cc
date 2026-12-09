@@ -820,7 +820,7 @@ TEST(DefaultCertValidatorTest, DefaultValidatorCaExpirationStats) {
   auto gauge_opt = store.findGaugeByString(expected_metric_name);
   EXPECT_TRUE(gauge_opt.has_value());
   // No real certificate, so should get sentinel max value
-  EXPECT_EQ(gauge_opt->get().value(), std::chrono::seconds::max().count());
+  EXPECT_EQ(gauge_opt->value(), std::chrono::seconds::max().count());
 }
 
 // Test that ValidationResults contains detailed error information when SAN validation fails.
@@ -1023,6 +1023,68 @@ TEST(DefaultCertValidatorTest, SuppressClientCaListSessionIdDiffers) {
       << "Session ID digests must differ when suppress_client_ca_list differs";
 }
 
+namespace {
+
+std::string readTestCaCert(const std::string& file_name) {
+  return TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/" + file_name));
+}
+
+// Builds a validator whose trusted CA bundle is `ca_cert`, initializes its SSL
+// contexts so the bundle is actually parsed, and stores the resulting session
+// ID digest in `digest`.
+void sessionIdDigestForCaBundle(const std::string& ca_cert,
+                                NiceMock<Server::Configuration::MockServerFactoryContext>& context,
+                                SslStats& stats, Stats::TestUtil::TestStore& store,
+                                std::vector<uint8_t>& digest) {
+  envoy::config::core::v3::TypedExtensionConfig typed_conf;
+  std::vector<envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher> san_matchers{};
+  auto config = std::make_unique<TestCertificateValidationContextConfig>(
+      typed_conf, /*allow_expired_certificate=*/false, san_matchers, ca_cert,
+      /*verify_depth=*/std::nullopt, /*suppress_client_ca_list=*/false);
+  DefaultCertValidator validator(config.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_NE(ssl_ctx, nullptr);
+  // `provides_certificates` is false so that the trusted CA bundle is loaded and
+  // included in the digest, mirroring a server context validating peers.
+  std::vector<SSL_CTX*> ctxs = {ssl_ctx.get()};
+  ASSERT_OK(
+      validator.initializeSslContexts(ctxs, /*provides_certificates=*/false, *store.rootScope()));
+  digest = computeSessionIdDigest(validator);
+}
+
+} // namespace
+
+// Every CA in the trusted bundle must contribute to the session ID digest, not
+// just the first one. Otherwise rotating or removing any CA after the first one
+// leaves previously issued session IDs valid against a changed trust bundle.
+TEST(DefaultCertValidatorTest, SessionIdDigestCoversAllCaCertificates) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const std::string ca = readTestCaCert("ca_cert.pem");
+  const std::string intermediate_ca = readTestCaCert("intermediate_ca_cert.pem");
+  const std::string fake_ca = readTestCaCert("fake_ca_cert.pem");
+
+  // The first CA of the bundle is the same in all three cases, so before the fix
+  // all digests were computed from ca_cert_ alone and came out identical.
+  std::vector<uint8_t> digest_single;
+  std::vector<uint8_t> digest_two_with_intermediate;
+  std::vector<uint8_t> digest_two_with_fake;
+  sessionIdDigestForCaBundle(ca, context, stats, store, digest_single);
+  sessionIdDigestForCaBundle(ca + intermediate_ca, context, stats, store,
+                             digest_two_with_intermediate);
+  sessionIdDigestForCaBundle(ca + fake_ca, context, stats, store, digest_two_with_fake);
+
+  // A CA added after the first one changes the digest.
+  EXPECT_NE(digest_single, digest_two_with_intermediate);
+  EXPECT_NE(digest_single, digest_two_with_fake);
+  // Changing only the non-first CA changes the digest.
+  EXPECT_NE(digest_two_with_intermediate, digest_two_with_fake);
+}
+
 // Certificate validation context config that reports a fixed CRL blob, used to
 // exercise CRL sharing across validators.
 class CrlValidationContextConfig : public TestCertificateValidationContextConfig {
@@ -1033,98 +1095,6 @@ public:
 private:
   const std::string crl_;
 };
-
-// The CRL cache returns one shared parsed representation for identical content,
-// so a CRL referenced from many contexts is materialized in memory only once.
-TEST(CrlCacheTest, SharesIdenticalCrlContent) {
-  auto cache = std::make_shared<CrlCache>();
-  const std::string crl = TestEnvironment::readFileToStringForTest(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.crl"));
-
-  absl::StatusOr<CrlListSharedPtr> first = cache->getOrCreate(crl, "ca_cert.crl");
-  ASSERT_OK(first);
-  absl::StatusOr<CrlListSharedPtr> second = cache->getOrCreate(crl, "ca_cert.crl");
-  ASSERT_OK(second);
-
-  // Both lookups return the same CrlList and the same parsed X509_CRL.
-  EXPECT_EQ(first->get(), second->get());
-  ASSERT_FALSE((*first)->crls.empty());
-  EXPECT_EQ((*first)->crls[0].get(), (*second)->crls[0].get());
-  EXPECT_EQ(cache->size(), 1);
-}
-
-// Distinct CRL content is cached separately.
-TEST(CrlCacheTest, SeparatesDistinctCrlContent) {
-  auto cache = std::make_shared<CrlCache>();
-  const std::string crl1 = TestEnvironment::readFileToStringForTest(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.crl"));
-  const std::string crl2 = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
-      "{{ test_rundir }}/test/common/tls/test_data/intermediate_ca_cert.crl"));
-
-  absl::StatusOr<CrlListSharedPtr> first = cache->getOrCreate(crl1, "ca_cert.crl");
-  ASSERT_OK(first);
-  absl::StatusOr<CrlListSharedPtr> second = cache->getOrCreate(crl2, "intermediate_ca_cert.crl");
-  ASSERT_OK(second);
-
-  EXPECT_NE(first->get(), second->get());
-  EXPECT_EQ(cache->size(), 2);
-}
-
-// An entry is released once the last reference to it is dropped, so the cache
-// does not grow without bound as CRLs are rotated via xDS.
-TEST(CrlCacheTest, ReleasesUnreferencedEntries) {
-  auto cache = std::make_shared<CrlCache>();
-  const std::string crl = TestEnvironment::readFileToStringForTest(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.crl"));
-
-  {
-    absl::StatusOr<CrlListSharedPtr> entry = cache->getOrCreate(crl, "ca_cert.crl");
-    ASSERT_OK(entry);
-    EXPECT_EQ(cache->size(), 1);
-  }
-  // The only reference is gone, so the entry is released.
-  EXPECT_EQ(cache->size(), 0);
-
-  // Re-adding the same content succeeds and repopulates the cache.
-  absl::StatusOr<CrlListSharedPtr> reloaded = cache->getOrCreate(crl, "ca_cert.crl");
-  ASSERT_OK(reloaded);
-  EXPECT_EQ(cache->size(), 1);
-}
-
-// Invalid CRL content returns an error and is not cached.
-TEST(CrlCacheTest, ReturnsErrorForInvalidCrl) {
-  auto cache = std::make_shared<CrlCache>();
-  const std::string invalid = TestEnvironment::readFileToStringForTest(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/not_a_crl.crl"));
-
-  absl::StatusOr<CrlListSharedPtr> result = cache->getOrCreate(invalid, "not_a_crl.crl");
-  EXPECT_THAT(result,
-              HasStatusMessage(testing::HasSubstr("Failed to load CRL from not_a_crl.crl")));
-  EXPECT_EQ(cache->size(), 0);
-}
-
-// A returned CrlList keeps the cache alive, so a caller only needs to hold the
-// CrlList (this is what lets the validator store a single shared_ptr).
-TEST(CrlCacheTest, CrlListKeepsCacheAlive) {
-  std::weak_ptr<CrlCache> weak_cache;
-  CrlListSharedPtr crl_list;
-  {
-    auto cache = std::make_shared<CrlCache>();
-    weak_cache = cache;
-    const std::string crl = TestEnvironment::readFileToStringForTest(
-        TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.crl"));
-    absl::StatusOr<CrlListSharedPtr> result = cache->getOrCreate(crl, "ca_cert.crl");
-    ASSERT_OK(result);
-    crl_list = std::move(*result);
-  }
-  // The local cache reference is gone, but the CrlList still holds it alive.
-  EXPECT_FALSE(weak_cache.expired());
-  EXPECT_EQ(crl_list->cache.get(), weak_cache.lock().get());
-
-  // Dropping the CrlList releases the cache.
-  crl_list.reset();
-  EXPECT_TRUE(weak_cache.expired());
-}
 
 // Two validators created from the same factory context share a single parsed
 // CRL, which is the behavior that prevents a separate copy per TLS context.
@@ -1161,6 +1131,72 @@ TEST(DefaultCertValidatorTest, SharesCrlAcrossContexts) {
   std::vector<SSL_CTX*> contexts3 = {ssl_ctx3.get()};
   ASSERT_OK(validator3.initializeSslContexts(contexts3, false, *store.rootScope()));
   EXPECT_EQ(getCrlCache(context.singletonManager())->size(), 2);
+}
+
+// Two validators created from the same factory context share a single parsed
+// trust bundle, which is the behavior that prevents a separate copy of the CA
+// certificates per TLS context.
+TEST(DefaultCertValidatorTest, SharesCaCertsAcrossContexts) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const std::string ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"));
+
+  auto config1 = makeSuppressConfig(ca_cert, false);
+  auto config2 = makeSuppressConfig(ca_cert, false);
+  DefaultCertValidator validator1(config1.get(), stats, context);
+  DefaultCertValidator validator2(config2.get(), stats, context);
+
+  bssl::UniquePtr<SSL_CTX> ssl_ctx1(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL_CTX> ssl_ctx2(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts1 = {ssl_ctx1.get()};
+  std::vector<SSL_CTX*> contexts2 = {ssl_ctx2.get()};
+  ASSERT_OK(validator1.initializeSslContexts(contexts1, false, *store.rootScope()));
+  ASSERT_OK(validator2.initializeSslContexts(contexts2, false, *store.rootScope()));
+
+  // Both validators reference the same parsed CA certificates, cached exactly
+  // once, and each still reports the CA it was configured with.
+  EXPECT_EQ(getCaCertCache(context.singletonManager())->size(), 1);
+  EXPECT_FALSE(validator1.getCaCertInformation().empty());
+  EXPECT_FALSE(validator2.getCaCertInformation().empty());
+
+  // A validator using different CA content adds a second cache entry.
+  const std::string other_ca_cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/fake_ca_cert.pem"));
+  auto config3 = makeSuppressConfig(other_ca_cert, false);
+  DefaultCertValidator validator3(config3.get(), stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx3(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts3 = {ssl_ctx3.get()};
+  ASSERT_OK(validator3.initializeSslContexts(contexts3, false, *store.rootScope()));
+  EXPECT_EQ(getCaCertCache(context.singletonManager())->size(), 2);
+}
+
+// The CA certificate information does not use the config. An SDS update replaces the config before
+// it creates a new TLS context, and if that fails, the old context remains in use and is still
+// listed in the admin /certs output.
+TEST(DefaultCertValidatorTest, CaCertInformationOutlivesConfig) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  auto config =
+      makeSuppressConfig(TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+                             "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem")),
+                         false);
+  DefaultCertValidator validator(config.get(), stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  std::vector<SSL_CTX*> contexts = {ssl_ctx.get()};
+  ASSERT_OK(validator.initializeSslContexts(contexts, false, *store.rootScope()));
+  config.reset();
+
+  const std::vector<Envoy::Ssl::CertificateDetailsPtr> ca_details =
+      validator.getCaCertInformation();
+  ASSERT_FALSE(ca_details.empty());
+  for (const auto& details : ca_details) {
+    EXPECT_EQ("TEST_CA_CERT_NAME", details->name());
+  }
 }
 
 } // namespace Tls

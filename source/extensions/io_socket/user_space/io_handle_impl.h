@@ -47,9 +47,11 @@ public:
     ASSERT(false, "not supported");
     return INVALID_SOCKET;
   }
+  void setAbortiveClose() override;
   Api::IoCallUint64Result close() override;
   bool isOpen() const override;
   bool wasConnected() const override;
+  bool wasPeerFullyClosed() const override;
   Api::IoCallUint64Result readv(uint64_t max_length, Buffer::RawSlice* slices,
                                 uint64_t num_slice) override;
   Api::IoCallUint64Result read(Buffer::Instance& buffer,
@@ -113,6 +115,11 @@ public:
     receive_data_end_stream_ = true;
     setNewDataAvailable();
   }
+  void setRst() override {
+    receive_data_reset_ = true;
+    receive_data_end_stream_ = true;
+    setNewDataAvailable();
+  }
   void setNewDataAvailable() override {
     ENVOY_LOG(trace, "{} on socket {}", __FUNCTION__, static_cast<void*>(this));
     if (user_file_event_) {
@@ -122,10 +129,7 @@ public:
           (receive_data_end_stream_ ? Event::FileReadyType::Closed : 0));
     }
   }
-  void onPeerDestroy() override {
-    peer_handle_ = nullptr;
-    sent_eof_ = true;
-  }
+  void onPeerDestroy() override;
   void onPeerBufferLowWatermark() override {
     if (user_file_event_) {
       user_file_event_->activateIfEnabled(Event::FileReadyType::Write);
@@ -160,6 +164,14 @@ public:
 
   PassthroughStateSharedPtr passthroughState() override { return passthrough_state_; }
 
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override {
+    // This must be called only once as the internal listener does not allow listener handoff.
+    if (passthrough_state_) {
+      passthrough_state_->mergeInto(metadata, filter_state);
+    }
+  }
+
 private:
   friend class IoHandleFactory;
   explicit IoHandleImpl(PassthroughStateSharedPtr passthrough_state = nullptr);
@@ -176,6 +188,11 @@ private:
   // True if pending_received_data_ is not addable. Note that pending_received_data_ may have
   // pending data to drain.
   bool receive_data_end_stream_{false};
+  bool receive_data_reset_{false};
+  // Set by onPeerDestroy() when the in-process peer fully closed (close(), not shutdown(WR)).
+  // Reads still drain pending data and return a normal EOF, while ConnectionImpl queries
+  // wasPeerFullyClosed() to close half-close-enabled connections cleanly after end_stream.
+  bool peer_closed_{false};
 
   // The buffer owned by this socket. This buffer is populated by the write operations of the peer
   // socket and drained by read operations of this socket.
@@ -187,6 +204,10 @@ private:
 
   // Indicates whether this handle has sent EOF to the peer by calling setEof().
   bool sent_eof_{false};
+
+  // Set by setAbortiveClose() to indicate that a subsequent close() operation should propagate an
+  // RST (rather than a FIN).
+  bool rst_requested_{false};
 
   // Shared state between peer handles.
   PassthroughStateSharedPtr passthrough_state_{nullptr};
@@ -224,7 +245,7 @@ public:
    * newly constructed PassthroughStateImpl will be used.
    */
   static std::pair<IoHandleImplPtr, IoHandleImplPtr>
-  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStatePtr state = nullptr);
+  createBufferLimitedIoHandlePair(uint32_t buffer_size, PassthroughStateSharedPtr state = nullptr);
 };
 } // namespace UserSpace
 } // namespace IoSocket

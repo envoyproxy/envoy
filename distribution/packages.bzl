@@ -2,7 +2,16 @@ load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
 load("@rules_pkg//pkg:pkg.bzl", "pkg_tar")
 load("//distribution/debian:packages.bzl", "envoy_pkg_debs")
 
-def _release_version_for(version):
+MAINTAINER = "Envoy maintainers <envoy-maintainers@googlegroups.com>"
+
+# Tags for the targets that package the release binaries. Their outputs are several GB for each
+# platform and change with every commit (the binaries are stamped with it), so they are built
+# locally and kept out of the remote cache: there they would never be hit, and would push out
+# what is.
+PUBLISH_PACKAGING_TAGS = ["no-remote"]
+
+def release_version_for(version):
+    """The `<major>.<minor>` release version for a full Envoy `version`."""
     if "-" in version:
         version, version_suffix = version.split("-")
 
@@ -15,7 +24,10 @@ def envoy_pkg_distros(
         envoy_contrib_bin = ":envoy-contrib-binary",
         version = None,
         maintainer = None,
-        config = "//configs:envoyproxy_io_proxy.yaml"):
+        config = "//configs:envoyproxy_io_proxy.yaml",
+        compressor = None,
+        compressor_args = None,
+        tags = []):
     # data common to all packages
     pkg_files(
         name = "envoy-config",
@@ -45,27 +57,21 @@ def envoy_pkg_distros(
         version = version,
         bin_files = ":envoy-bin-files",
         contrib_bin_files = ":envoy-contrib-bin-files",
-        release_version = _release_version_for(version),
+        release_version = release_version_for(version),
         maintainer = maintainer,
+        tags = tags,
     )
 
     # bundle distro packages into a tarball
+    #
+    # NOTE: this is unsigned - the debs/.changes files are signed centrally
+    # when the release is assembled, see `//distribution:signed` and
+    # `distribution/changes.bzl`.
     pkg_tar(
-        name = "distro_packages",
-        extension = "tar",
-        deps = [":debs"],
-    )
-
-    # sign the packages
-    native.genrule(
         name = name,
-        cmd = """
-        $(location //tools/distribution:sign) \
-            --out $@ \
-            $(location :distro_packages)
-        """,
-        outs = ["%s.tar.gz" % name],
-        srcs = [":distro_packages"],
-        tools = ["//tools/distribution:sign"],
-        tags = ["no-remote"],
+        compressor = compressor,
+        compressor_args = compressor_args,
+        extension = "tar.gz",
+        tags = tags,
+        deps = [":debs"],
     )

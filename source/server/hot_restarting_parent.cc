@@ -1,6 +1,7 @@
 #include "source/server/hot_restarting_parent.h"
 
 #include "envoy/server/instance.h"
+#include "envoy/stats/stats.h"
 
 #include "source/common/memory/stats.h"
 #include "source/common/network/utility.h"
@@ -12,6 +13,36 @@ namespace Envoy {
 namespace Server {
 
 using HotRestartMessage = envoy::HotRestartMessage;
+
+namespace {
+
+// Records a metric's programmatic tags into the tag map keyed by the metric's fully qualified
+// name, so the hot restart child can re-create the stat with identical labels. Entries are
+// emitted only for metrics whose tags did NOT come from tag extraction: extraction on the child
+// re-derives extracted tags from the name during the merge (the common case, including the
+// default tag regexes), so re-transmitting those would only bloat the transfer. Tags supplied
+// programmatically at creation (whose values are embedded in the flat name) are the ones that
+// need the metadata.
+void recordTags(Protobuf::Map<std::string, HotRestartMessage::Reply::Stats::MetricTags>* tag_map,
+                const std::string& name, const Stats::Metric& metric) {
+  if (!metric.noTagExtraction()) {
+    return;
+  }
+  const Stats::TagVector tags = metric.tags();
+  if (tags.empty()) {
+    return;
+  }
+  HotRestartMessage::Reply::Stats::MetricTags& tagged = (*tag_map)[name];
+  tagged.set_base_name(metric.tagExtractedName());
+  tagged.mutable_tags()->Reserve(tags.size());
+  for (const Stats::Tag& tag : tags) {
+    HotRestartMessage::Reply::Stats::Tag* tag_proto = tagged.add_tags();
+    tag_proto->set_name(tag.name_);
+    tag_proto->set_value(tag.value_);
+  }
+}
+
+} // namespace
 
 HotRestartingParent::HotRestartingParent(int base_id, int restart_epoch,
                                          const std::string& socket_path, mode_t socket_mode)
@@ -29,16 +60,50 @@ HotRestartingParent::HotRestartingParent(int base_id, int restart_epoch,
 void HotRestartingParent::sendHotRestartMessage(envoy::HotRestartMessage&& msg) {
   ASSERT(dispatcher_.has_value());
   dispatcher_->post([this, msg = std::move(msg)]() {
-    udp_forwarding_rpc_stream_.sendHotRestartMessage(child_address_udp_forwarding_, std::move(msg));
+    if (!udp_forwarding_rpc_stream_.queueHotRestartMessage(child_address_udp_forwarding_, msg)) {
+      udp_forwarding_dropped_->inc();
+      ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(5),
+                         "hot restart udp forwarding queue is full ({} bytes in {} datagrams); "
+                         "dropping forwarded packets",
+                         udp_forwarding_rpc_stream_.sendQueueBytes(),
+                         udp_forwarding_rpc_stream_.sendQueueDatagrams());
+      return;
+    }
+    flushUdpForwarding();
   });
+}
+
+void HotRestartingParent::flushUdpForwarding() {
+  const uint64_t queued_before = udp_forwarding_rpc_stream_.sendQueueDatagrams();
+  const bool flushed = udp_forwarding_rpc_stream_.flushSendQueue();
+  const uint64_t queued_after = udp_forwarding_rpc_stream_.sendQueueDatagrams();
+  if (flushed) {
+    // Either everything went, or the stream dropped its queue on a fatal send error.
+    udp_forwarding_datagrams_->add(queued_before - queued_after -
+                                   udp_forwarding_rpc_stream_.lastFlushDropped());
+    udp_forwarding_dropped_->add(udp_forwarding_rpc_stream_.lastFlushDropped());
+    return;
+  }
+  udp_forwarding_datagrams_->add(queued_before - queued_after);
+  udp_forwarding_retries_->inc();
+  // The child's socket is full; retry once it has had a moment to drain it. After shutdown()
+  // there is no timer any more: whatever is still queued is dropped with the stream.
+  if (udp_forwarding_retry_timer_ != nullptr) {
+    udp_forwarding_retry_timer_->enableTimer(UDP_FORWARDING_RETRY_INTERVAL);
+  }
 }
 
 // Network::NonDispatchedUdpPacketHandler
 void HotRestartingParent::Internal::handle(uint32_t worker_index,
+                                           const Network::Address::Instance& listener_address,
                                            const Network::UdpRecvData& packet) {
   envoy::HotRestartMessage msg;
   auto* packet_msg = msg.mutable_request()->mutable_forwarded_udp_packet();
   packet_msg->set_local_addr(Network::Utility::urlFromDatagramAddress(*packet.addresses_.local_));
+  packet_msg->set_listener_addr(Network::Utility::urlFromDatagramAddress(listener_address));
+  if (listener_address.networkNamespace().has_value()) {
+    packet_msg->set_network_namespace(*listener_address.networkNamespace());
+  }
   packet_msg->set_peer_addr(Network::Utility::urlFromDatagramAddress(*packet.addresses_.peer_));
   packet_msg->set_receive_time_epoch_microseconds(
       std::chrono::duration_cast<std::chrono::microseconds>(packet.receive_time_.time_since_epoch())
@@ -57,6 +122,15 @@ void HotRestartingParent::initialize(Event::Dispatcher& dispatcher, Server::Inst
         return absl::OkStatus();
       },
       Event::FileTriggerType::Edge, Event::FileReadyType::Read);
+  udp_forwarding_retry_timer_ = dispatcher.createTimer([this]() { flushUdpForwarding(); });
+  // As with hotRestartGeneration(): created once, here, with dynamic names.
+  Stats::Scope& scope = *server.stats().rootScope();
+  udp_forwarding_datagrams_ = &Stats::Utility::counterFromElements(
+      scope, {Stats::DynamicName("server.hot_restart_udp_forwarding_datagrams")});
+  udp_forwarding_retries_ = &Stats::Utility::counterFromElements(
+      scope, {Stats::DynamicName("server.hot_restart_udp_forwarding_retries")});
+  udp_forwarding_dropped_ = &Stats::Utility::counterFromElements(
+      scope, {Stats::DynamicName("server.hot_restart_udp_forwarding_dropped")});
   dispatcher_ = dispatcher;
   internal_ = std::make_unique<Internal>(&server, *this);
 }
@@ -116,7 +190,10 @@ void HotRestartingParent::onSocketEvent() {
   }
 }
 
-void HotRestartingParent::shutdown() { socket_event_.reset(); }
+void HotRestartingParent::shutdown() {
+  socket_event_.reset();
+  udp_forwarding_retry_timer_.reset();
+}
 
 HotRestartingParent::Internal::Internal(Server::Instance* server,
                                         HotRestartMessageSender& udp_sender)
@@ -182,6 +259,7 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
       const std::string name = gauge.name();
       (*stats->mutable_gauges())[name] = gauge.value();
       recordDynamics(stats, name, gauge.statName());
+      recordTags(stats->mutable_gauge_tags(), name, gauge);
     }
   });
 
@@ -194,6 +272,7 @@ void HotRestartingParent::Internal::exportStatsToChild(HotRestartMessage::Reply:
         const std::string name = counter.name();
         (*stats->mutable_counter_deltas())[name] = latched_value;
         recordDynamics(stats, name, counter.statName());
+        recordTags(stats->mutable_counter_tags(), name, counter);
       }
     }
   });

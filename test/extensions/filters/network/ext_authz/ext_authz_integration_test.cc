@@ -1,5 +1,6 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/filters/network/ext_authz/v3/ext_authz.pb.h"
+#include "envoy/extensions/filters/network/tcp_proxy/v3/tcp_proxy.pb.h"
 #include "envoy/service/auth/v3/external_auth.pb.h"
 
 #include "source/common/ssl/ssl.h"
@@ -37,7 +38,8 @@ public:
     addFakeUpstream(Http::CodecType::HTTP2);
   }
 
-  void initializeTest(bool send_tls_alert_on_denial, bool with_tls) {
+  void initializeTest(bool send_tls_alert_on_denial, bool with_tls, bool shadow_mode = false,
+                      bool check_on_new_connection = false) {
     config_helper_.renameListener("tcp_proxy");
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       auto* ext_authz_cluster = bootstrap.mutable_static_resources()->add_clusters();
@@ -46,7 +48,8 @@ public:
       ConfigHelper::setHttp2(*ext_authz_cluster);
     });
 
-    config_helper_.addConfigModifier([this, send_tls_alert_on_denial, with_tls](
+    config_helper_.addConfigModifier([this, send_tls_alert_on_denial, with_tls, shadow_mode,
+                                      check_on_new_connection](
                                          envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
       auto* filter_chain = listener->mutable_filter_chains(0);
@@ -56,6 +59,8 @@ public:
       setGrpcService(*ext_authz_config.mutable_grpc_service(), "ext_authz",
                      fake_upstreams_.back()->localAddress());
       ext_authz_config.set_send_tls_alert_on_denial(send_tls_alert_on_denial);
+      ext_authz_config.set_shadow_mode(shadow_mode);
+      ext_authz_config.set_check_on_new_connection(check_on_new_connection);
 
       // Save the existing tcp_proxy filter config.
       auto tcp_proxy_filter = filter_chain->filters(0);
@@ -66,6 +71,36 @@ public:
       auto* ext_authz_filter = filter_chain->add_filters();
       ext_authz_filter->set_name("envoy.filters.network.ext_authz");
       std::ignore = ext_authz_filter->mutable_typed_config()->PackFrom(ext_authz_config);
+
+      if (check_on_new_connection) {
+        auto* fallback_cluster = bootstrap.mutable_static_resources()->add_clusters();
+        fallback_cluster->CopyFrom(bootstrap.static_resources().clusters(0));
+        fallback_cluster->set_name("fallback");
+        fallback_cluster->mutable_load_assignment()
+            ->mutable_endpoints(0)
+            ->mutable_lb_endpoints(0)
+            ->mutable_endpoint()
+            ->mutable_address()
+            ->mutable_socket_address()
+            ->set_port_value(fake_upstreams_[0]->localAddress()->ip()->port());
+        envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy tcp_proxy_config;
+        ASSERT_TRUE(MessageUtil::unpackTo(tcp_proxy_filter.typed_config(), tcp_proxy_config).ok());
+        tcp_proxy_config.set_cluster("fallback");
+        std::ignore = tcp_proxy_filter.mutable_typed_config()->PackFrom(tcp_proxy_config);
+        TestUtility::loadFromYaml(R"EOF(
+name: envoy.filters.network.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+  on_new_connection:
+  - object_key: envoy.tcp_proxy.cluster
+    format_string:
+      text_format_source:
+        inline_string: "%DYNAMIC_METADATA(envoy.filters.network.ext_authz:cluster)%"
+      omit_empty_values: true
+    skip_if_empty: true
+)EOF",
+                                  *filter_chain->add_filters());
+      }
 
       filter_chain->add_filters()->CopyFrom(tcp_proxy_filter);
 
@@ -106,7 +141,8 @@ public:
     payload_reader_ = std::make_shared<WaitForPayloadReader>(*dispatcher_);
     Network::Address::InstanceConstSharedPtr address =
         Ssl::getSslAddress(version_, lookupPort("tcp_proxy"));
-    context_ = Ssl::createClientSslTransportSocketFactory({}, *context_manager_, *api_);
+    context_ = Ssl::createClientSslTransportSocketFactory({}, *context_manager_, *api_,
+                                                          &server_factory_context_.serverScope());
     ssl_client_ = dispatcher_->createClientConnection(
         address, Network::Address::InstanceConstSharedPtr(),
         context_->createTransportSocket(nullptr, nullptr), nullptr, nullptr);
@@ -129,12 +165,16 @@ public:
     return fake_ext_authz_connection_->waitForNewStream(*dispatcher_, ext_authz_request_);
   }
 
-  void sendExtAuthzResponse(Grpc::Status::GrpcStatus check_status) {
+  void sendExtAuthzResponse(Grpc::Status::GrpcStatus check_status, bool set_cluster = false) {
     ext_authz_request_->startGrpcStream();
 
     envoy::service::auth::v3::CheckResponse response;
     if (check_status == Grpc::Status::WellKnownGrpcStatus::Ok) {
       response.mutable_status()->set_code(Grpc::Status::WellKnownGrpcStatus::Ok);
+      if (set_cluster) {
+        (*response.mutable_dynamic_metadata()->mutable_fields())["cluster"].set_string_value(
+            "cluster_0");
+      }
     } else {
       response.mutable_status()->set_code(Grpc::Status::WellKnownGrpcStatus::PermissionDenied);
     }
@@ -142,6 +182,16 @@ public:
     ext_authz_request_->sendGrpcMessage(response);
     // The gRPC call itself always succeeds. The denial is in the CheckResponse.
     ext_authz_request_->finishGrpcStream(Grpc::Status::WellKnownGrpcStatus::Ok);
+  }
+
+  void cleanupExtAuthzConnection() {
+    if (fake_ext_authz_connection_ != nullptr) {
+      AssertionResult result = fake_ext_authz_connection_->close();
+      RELEASE_ASSERT(result, result.message());
+      result = fake_ext_authz_connection_->waitForDisconnect();
+      RELEASE_ASSERT(result, result.message());
+      fake_ext_authz_connection_ = nullptr;
+    }
   }
 
   std::unique_ptr<Extensions::TransportSockets::Tls::ContextManagerImpl> context_manager_;
@@ -155,6 +205,107 @@ public:
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, ExtAuthzNetworkIntegrationTest, GRPC_CLIENT_INTEGRATION_PARAMS,
                          Grpc::GrpcClientIntegrationParamTest::protocolTestParamsToString);
+
+TEST_P(ExtAuthzNetworkIntegrationTest, ServerFirstDynamicClusterSelection) {
+  initializeTest(false, false, false, true);
+  auto client = makeTcpConnection(lookupPort("tcp_proxy"));
+  ASSERT_TRUE(waitForExtAuthzConnection());
+  ASSERT_TRUE(waitForExtAuthzRequest());
+  ASSERT_TRUE(ext_authz_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::Ok, true);
+
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  ASSERT_TRUE(upstream->write("220 ready\r\n"));
+  client->waitForData("220 ready\r\n");
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  client->close();
+  ASSERT_TRUE(upstream->close());
+  ASSERT_TRUE(upstream->waitForDisconnect());
+  cleanupExtAuthzConnection();
+}
+
+TEST_P(ExtAuthzNetworkIntegrationTest, ServerFirstWithoutClusterMetadataUsesFallback) {
+  initializeTest(false, false, false, true);
+  auto client = makeTcpConnection(lookupPort("tcp_proxy"));
+  ASSERT_TRUE(waitForExtAuthzConnection());
+  ASSERT_TRUE(waitForExtAuthzRequest());
+  ASSERT_TRUE(ext_authz_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::Ok);
+
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  ASSERT_TRUE(upstream->write("220 ready\r\n"));
+  client->waitForData("220 ready\r\n");
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(1U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  client->close();
+  ASSERT_TRUE(upstream->close());
+  ASSERT_TRUE(upstream->waitForDisconnect());
+  cleanupExtAuthzConnection();
+}
+
+TEST_P(ExtAuthzNetworkIntegrationTest, ServerFirstDenialDoesNotConnectUpstream) {
+  initializeTest(false, false, false, true);
+  auto client = makeTcpConnection(lookupPort("tcp_proxy"));
+  ASSERT_TRUE(waitForExtAuthzConnection());
+  ASSERT_TRUE(waitForExtAuthzRequest());
+  ASSERT_TRUE(ext_authz_request_->waitForEndStream(*dispatcher_));
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::PermissionDenied);
+  client->waitForHalfClose(true);
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  client->close();
+  cleanupExtAuthzConnection();
+}
+
+TEST_P(ExtAuthzNetworkIntegrationTest, TlsServerFirstDynamicClusterSelection) {
+  initializeTest(false, true, false, true);
+  setupSslConnection();
+  ASSERT_TRUE(connect_callbacks_.connected());
+  ASSERT_TRUE(waitForExtAuthzConnection());
+  ASSERT_TRUE(waitForExtAuthzRequest());
+  ASSERT_TRUE(ext_authz_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::Ok, true);
+
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  ASSERT_TRUE(upstream->write("220 ready\r\n"));
+  payload_reader_->setDataToWaitFor("220 ready\r\n");
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  ssl_client_->close(Network::ConnectionCloseType::NoFlush);
+  ASSERT_TRUE(upstream->close());
+  ASSERT_TRUE(upstream->waitForDisconnect());
+  cleanupExtAuthzConnection();
+}
+
+TEST_P(ExtAuthzNetworkIntegrationTest, ClientFirstDynamicClusterSelection) {
+  initializeTest(false, false, false, true);
+  auto client = makeTcpConnection(lookupPort("tcp_proxy"));
+  ASSERT_TRUE(client->write("hello"));
+  ASSERT_TRUE(waitForExtAuthzConnection());
+  ASSERT_TRUE(waitForExtAuthzRequest());
+  ASSERT_TRUE(ext_authz_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ(0U, test_server_->counter("cluster.cluster_0.upstream_cx_total")->value());
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::Ok, true);
+
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  ASSERT_TRUE(upstream->waitForData(5));
+  EXPECT_EQ(0U, test_server_->counter("cluster.fallback.upstream_cx_total")->value());
+  client->close();
+  ASSERT_TRUE(upstream->close());
+  ASSERT_TRUE(upstream->waitForDisconnect());
+  cleanupExtAuthzConnection();
+}
 
 // Test that when ext_authz denies with TLS and send_tls_alert_on_denial is true,
 // the connection is closed with a TLS alert.
@@ -215,14 +366,7 @@ BORINGSSL_TEST_P(ExtAuthzNetworkIntegrationTest, DenialWithTlsAlertEnabled) {
 
   ssl_client_->close(Network::ConnectionCloseType::NoFlush);
 
-  // Clean up the ext_authz gRPC connection.
-  if (fake_ext_authz_connection_ != nullptr) {
-    AssertionResult result = fake_ext_authz_connection_->close();
-    RELEASE_ASSERT(result, result.message());
-    result = fake_ext_authz_connection_->waitForDisconnect();
-    RELEASE_ASSERT(result, result.message());
-    fake_ext_authz_connection_ = nullptr;
-  }
+  cleanupExtAuthzConnection();
 }
 
 // Test that when ext_authz denies with TLS and send_tls_alert_on_denial is false,
@@ -275,14 +419,7 @@ TEST_P(ExtAuthzNetworkIntegrationTest, DenialWithTlsAlertDisabled) {
 
   ssl_client_->close(Network::ConnectionCloseType::NoFlush);
 
-  // Clean up the ext_authz gRPC connection.
-  if (fake_ext_authz_connection_ != nullptr) {
-    AssertionResult result = fake_ext_authz_connection_->close();
-    RELEASE_ASSERT(result, result.message());
-    result = fake_ext_authz_connection_->waitForDisconnect();
-    RELEASE_ASSERT(result, result.message());
-    fake_ext_authz_connection_ = nullptr;
-  }
+  cleanupExtAuthzConnection();
 }
 
 // Test that when ext_authz allows the connection, it proceeds to tcp_proxy.
@@ -327,14 +464,7 @@ TEST_P(ExtAuthzNetworkIntegrationTest, AllowedConnection) {
 
   EXPECT_EQ("world", payload_reader_->data());
 
-  // Clean up the ext_authz gRPC connection.
-  if (fake_ext_authz_connection_ != nullptr) {
-    AssertionResult result = fake_ext_authz_connection_->close();
-    RELEASE_ASSERT(result, result.message());
-    result = fake_ext_authz_connection_->waitForDisconnect();
-    RELEASE_ASSERT(result, result.message());
-    fake_ext_authz_connection_ = nullptr;
-  }
+  cleanupExtAuthzConnection();
 }
 
 // Test that denial works without TLS. No alert sent, but connection still closes.
@@ -361,14 +491,104 @@ TEST_P(ExtAuthzNetworkIntegrationTest, DenialWithoutTls) {
   // Close the client connection to clean up the test.
   tcp_client->close();
 
-  // Clean up the ext_authz gRPC connection.
-  if (fake_ext_authz_connection_ != nullptr) {
-    AssertionResult result = fake_ext_authz_connection_->close();
-    RELEASE_ASSERT(result, result.message());
-    result = fake_ext_authz_connection_->waitForDisconnect();
-    RELEASE_ASSERT(result, result.message());
-    fake_ext_authz_connection_ = nullptr;
-  }
+  cleanupExtAuthzConnection();
+}
+
+// Test that in shadow mode a denial does not close the connection. The data reaches the upstream
+// and the decision is readable from filter state.
+TEST_P(ExtAuthzNetworkIntegrationTest, ShadowModeDenialDoesNotCloseConnection) {
+  useListenerAccessLog("%FILTER_STATE(envoy.filters.network.ext_authz:PLAIN)% "
+                       "field=%FILTER_STATE(envoy.filters.network.ext_authz:FIELD:check_result)%");
+  initializeTest(false /* send_tls_alert_on_denial */, false /* with_tls */,
+                 true /* shadow_mode */);
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
+  ASSERT_TRUE(tcp_client->write("some_data", false, false));
+
+  AssertionResult result = waitForExtAuthzConnection();
+  RELEASE_ASSERT(result, result.message());
+  result = waitForExtAuthzRequest();
+  RELEASE_ASSERT(result, result.message());
+  result = ext_authz_request_->waitForEndStream(*dispatcher_);
+  RELEASE_ASSERT(result, result.message());
+
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::PermissionDenied);
+
+  test_server_->waitForCounter("ext_authz.ext_authz.denied", Ge(1));
+
+  // The connection stays open, so the buffered data is released to the tcp_proxy filter and
+  // reaches the upstream.
+  FakeRawConnectionPtr fake_upstream_connection;
+  result = fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection);
+  RELEASE_ASSERT(result, result.message());
+  result = fake_upstream_connection->waitForData(9);
+  RELEASE_ASSERT(result, result.message());
+
+  EXPECT_EQ(0, test_server_->counter("ext_authz.ext_authz.cx_closed")->value());
+  EXPECT_EQ(0, test_server_->counter("ext_authz.ext_authz.ok")->value());
+
+  ASSERT_TRUE(fake_upstream_connection->close());
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  tcp_client->close();
+  cleanupExtAuthzConnection();
+  test_server_.reset();
+
+  const std::string log = waitForAccessLog(listener_access_log_name_);
+  EXPECT_THAT(log, HasSubstr("\"check_result\":\"DENIED\""));
+  EXPECT_THAT(log, HasSubstr("\"status_code\":403"));
+  EXPECT_THAT(log, HasSubstr("field=DENIED"));
+}
+
+// Test that in shadow mode no TLS alert is sent on a denial and the TLS connection remains usable.
+TEST_P(ExtAuthzNetworkIntegrationTest, ShadowModeDenialSendsNoTlsAlert) {
+  initializeTest(true /* send_tls_alert_on_denial */, true /* with_tls */, true /* shadow_mode */);
+
+  setupSslConnection();
+  ASSERT_TRUE(connect_callbacks_.connected());
+
+  Buffer::OwnedImpl data("some_data");
+  ssl_client_->write(data, false);
+
+  AssertionResult result = waitForExtAuthzConnection();
+  RELEASE_ASSERT(result, result.message());
+  result = waitForExtAuthzRequest();
+  RELEASE_ASSERT(result, result.message());
+  result = ext_authz_request_->waitForEndStream(*dispatcher_);
+  RELEASE_ASSERT(result, result.message());
+
+  sendExtAuthzResponse(Grpc::Status::WellKnownGrpcStatus::PermissionDenied);
+
+  test_server_->waitForCounter("ext_authz.ext_authz.denied", Ge(1));
+
+  // The connection survives the denial and still proxies in both directions.
+  FakeRawConnectionPtr fake_upstream_connection;
+  result = fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection);
+  RELEASE_ASSERT(result, result.message());
+  result = fake_upstream_connection->waitForData(9);
+  RELEASE_ASSERT(result, result.message());
+
+  ASSERT_TRUE(fake_upstream_connection->write("world"));
+  payload_reader_->setDataToWaitFor("world");
+  ssl_client_->dispatcher().run(Event::Dispatcher::RunType::Block);
+  EXPECT_EQ("world", payload_reader_->data());
+  EXPECT_FALSE(connect_callbacks_.closed());
+
+  EXPECT_EQ(0, test_server_->counter("ext_authz.ext_authz.cx_closed")->value());
+
+  // No access_denied alert was sent, so the client saw no TLS error. Access the failure reason on
+  // the dispatcher thread to avoid data races.
+  std::string failure_reason;
+  dispatcher_->post([this, &failure_reason]() {
+    failure_reason = std::string(ssl_client_->transportFailureReason());
+  });
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(failure_reason, "") << "Expected no transport failure reason in shadow mode, got: "
+                                << failure_reason;
+
+  ASSERT_TRUE(fake_upstream_connection->close());
+  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+  ssl_client_->close(Network::ConnectionCloseType::NoFlush);
+  cleanupExtAuthzConnection();
 }
 
 } // namespace

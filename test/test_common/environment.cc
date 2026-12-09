@@ -61,13 +61,14 @@ std::string makeTempDir(std::string basename_template) {
   RELEASE_ASSERT(dirname != nullptr, fmt::format("failed to create tempdir from template: {} {}",
                                                  name_template, errorDetails(errno)));
   TestEnvironment::createPath(dirname);
+  return absl::StrReplaceAll(dirname, {{"\\", "/"}});
 #else
   std::string name_template = "/tmp/" + basename_template;
   char* dirname = ::mkdtemp(&name_template[0]);
   RELEASE_ASSERT(dirname != nullptr, fmt::format("failed to create tempdir from template: {} {}",
                                                  name_template, errorDetails(errno)));
-#endif
   return {dirname};
+#endif
 }
 
 std::string getOrCreateUnixDomainSocketDirectory() {
@@ -91,6 +92,9 @@ std::string getTemporaryDirectory() {
     return makeTempDir("envoy_test_tmp.XXXXXX");
   }
   TestEnvironment::createPath(temp_dir);
+#ifdef WIN32
+  temp_dir = absl::StrReplaceAll(temp_dir, {{"\\", "/"}});
+#endif
   return temp_dir;
 }
 
@@ -213,9 +217,26 @@ void TestEnvironment::initializeTestMain(char* program_name) {
   WSADATA wsa_data;
   const WORD version_requested = MAKEWORD(2, 2);
   RELEASE_ASSERT(WSAStartup(version_requested, &wsa_data) == 0, "");
-#endif
 
+  // SymInitialize(), called by absl::InitializeSymbolizer(), fails when the executable path is 256
+  // characters or longer, and absl treats that failure as fatal. Test binaries started from a
+  // runfiles tree (for example by envoy_benchmark_test) can have paths that long, so skip the
+  // symbolizer for them; stack traces then show addresses instead of symbol names.
+  constexpr DWORD kMaxSymbolizerPathLength = 255;
+  std::vector<wchar_t> module_path(32768);
+  const DWORD module_path_length =
+      GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+  if (module_path_length > kMaxSymbolizerPathLength) {
+    std::cerr << "Not initializing the symbolizer: the executable path is " << module_path_length
+              << " characters long, over the " << kMaxSymbolizerPathLength
+              << " characters SymInitialize() supports. Stack traces will not show symbol names."
+              << std::endl;
+  } else {
+    absl::InitializeSymbolizer(program_name);
+  }
+#else
   absl::InitializeSymbolizer(program_name);
+#endif
 
 #ifdef ENVOY_HANDLE_SIGNALS
   // Enabled by default. Control with "bazel --define=signal_trace=disabled"
@@ -346,7 +367,11 @@ std::string TestEnvironment::runfilesDirectory(const std::string& workspace) {
 std::string TestEnvironment::runfilesPath(const std::string& path, const std::string& workspace) {
   RELEASE_ASSERT(runfiles_ != nullptr, "");
   const std::string effective_workspace = workspace.empty() ? resolveMainWorkspace() : workspace;
-  return runfiles_->Rlocation(absl::StrCat(effective_workspace, "/", path));
+  std::string file_path = runfiles_->Rlocation(absl::StrCat(effective_workspace, "/", path));
+#ifdef WIN32
+  file_path = absl::StrReplaceAll(file_path, {{"\\", "/"}});
+#endif
+  return file_path;
 }
 
 const std::string TestEnvironment::unixDomainSocketDirectory() {

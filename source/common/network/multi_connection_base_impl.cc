@@ -2,6 +2,8 @@
 
 #include <vector>
 
+#include "source/common/runtime/runtime_features.h"
+
 namespace Envoy {
 namespace Network {
 
@@ -66,6 +68,7 @@ void MultiConnectionBaseImpl::removeReadFilter(ReadFilterSharedPtr filter) {
       post_connect_state_.read_filters_.erase(i);
       return;
     }
+    ++i;
   }
   IS_ENVOY_BUG("Failed to remove read filter");
 }
@@ -312,6 +315,13 @@ absl::string_view MultiConnectionBaseImpl::localCloseReason() const {
 
 bool MultiConnectionBaseImpl::startSecureTransport() {
   if (!connect_finished_) {
+    if (!secure_transport_started_ && post_connect_state_.write_buffer_.has_value() &&
+        post_connect_state_.write_buffer_.value()->length() > 0 &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.flush_clear_text_before_secure_transport")) {
+      // No attempt can flush the deferred bytes until a winner is chosen.
+      return false;
+    }
     per_connection_state_.start_secure_transport_ = true;
   }
   bool ret = true;
@@ -319,6 +329,9 @@ bool MultiConnectionBaseImpl::startSecureTransport() {
     if (!connection->startSecureTransport()) {
       ret = false;
     }
+  }
+  if (ret) {
+    secure_transport_started_ = true;
   }
   return ret;
 }
@@ -360,18 +373,18 @@ void MultiConnectionBaseImpl::removeConnectionCallbacks(ConnectionCallbacks& cb)
   IS_ENVOY_BUG("Failed to remove connection callbacks");
 }
 
-void MultiConnectionBaseImpl::onDrain() {
+void MultiConnectionBaseImpl::onDrain(ConnectionDrainEvent drain_event) {
   if (connect_finished_) {
-    connections_[0]->onDrain();
+    connections_[0]->onDrain(drain_event);
     return;
   }
-  // Notify all deferred callbacks directly since no underlying connection has been
-  // chosen yet.
-  for (auto* cb : post_connect_state_.connection_callbacks_) {
-    if (cb != nullptr) {
-      cb->onDrain();
-    }
+  // No underlying connection has been chosen yet, so there is nothing to drain and no connection
+  // to notify on behalf of. Retain the event and hand it to the chosen connection once the connect
+  // finishes.
+  if (drain_event_.has_value()) {
+    return;
   }
+  drain_event_ = drain_event;
 }
 
 void MultiConnectionBaseImpl::close(ConnectionCloseType type, absl::string_view details) {
@@ -621,6 +634,12 @@ void MultiConnectionBaseImpl::setUpFinalConnection(ConnectionEvent event,
     if (cb) {
       connections_[0]->addConnectionCallbacks(*cb);
     }
+  }
+
+  // Hand the retained drain event to the chosen connection last, once every deferred callback has
+  // been added to it and the rest of the post-connect state has been applied.
+  if (drain_event_.has_value()) {
+    connections_[0]->onDrain(*drain_event_);
   }
 }
 

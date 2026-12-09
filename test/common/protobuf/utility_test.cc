@@ -8,6 +8,7 @@
 #include "envoy/config/cluster/v3/filter.pb.h"
 #include "envoy/config/cluster/v3/filter.pb.validate.h"
 #include "envoy/config/core/v3/base.pb.h"
+#include "envoy/config/core/v3/extension.pb.h"
 #include "envoy/type/v3/percent.pb.h"
 
 #include "source/common/common/base64.h"
@@ -210,6 +211,36 @@ TEST_F(ProtobufUtilityTest, MessageUtilHash) {
   EXPECT_NE(MessageUtil::hash(a1), MessageUtil::hash(a5));
   // Struct without 'any' around it should not hash the same as struct inside 'any'.
   EXPECT_NE(MessageUtil::hash(s), MessageUtil::hash(a1));
+}
+
+TEST_F(ProtobufUtilityTest, MessageUtilSerializeDeterministically) {
+  Protobuf::Struct ascending;
+  Protobuf::Struct descending;
+  for (int i = 0; i < 16; i++) {
+    (*ascending.mutable_fields())[absl::StrCat("key", i)].set_number_value(i);
+    (*descending.mutable_fields())[absl::StrCat("key", 15 - i)].set_number_value(15 - i);
+  }
+  const std::string bytes = MessageUtil::serializeDeterministically(ascending);
+  EXPECT_EQ(bytes, MessageUtil::serializeDeterministically(descending));
+  Protobuf::Struct parsed;
+  ASSERT_TRUE(parsed.ParseFromString(bytes));
+  EXPECT_TRUE(TestUtility::protoEqual(parsed, ascending));
+
+  (*descending.mutable_fields())["key0"].set_number_value(16);
+  EXPECT_NE(bytes, MessageUtil::serializeDeterministically(descending));
+  EXPECT_EQ("", MessageUtil::serializeDeterministically(Protobuf::Struct()));
+}
+
+TEST_F(ProtobufUtilityTest, MessageUtilSerializeDeterministicallyKeepsAnyPayloadBytes) {
+  // An Any payload keeps its bytes, so the same struct serialized in two orders differs.
+  Protobuf::Any a1;
+  a1.set_type_url("type.googleapis.com/google.protobuf.Struct");
+  a1.set_value(Base64::decode("CgsKA2NkZRIEGgJpagoLCgJhYhIFGgNmZ2g="));
+  Protobuf::Any a2 = a1;
+  a2.set_value(Base64::decode("CgsKAmFiEgUaA2ZnaAoLCgNjZGUSBBoCaWo="));
+  EXPECT_NE(MessageUtil::serializeDeterministically(a1),
+            MessageUtil::serializeDeterministically(a2));
+  EXPECT_EQ(MessageUtil::hash(a1), MessageUtil::hash(a2));
 }
 
 TEST_F(ProtobufUtilityTest, RepeatedPtrUtilDebugString) {
@@ -1140,8 +1171,7 @@ TEST_F(ProtobufUtilityTest, RedactEmptyTypeUrlAny) {
   EXPECT_TRUE(TestUtility::protoEqual(expected, actual));
 }
 
-// Deeply-nested opaque protos (`Any` and `TypedStruct`), which are reified using the
-// `DynamicMessageFactory`, should be redacted correctly.
+// deeply nested Any and TypedStruct fields can also arrive in dynamic messages
 TEST_F(ProtobufUtilityTest, RedactDeeplyNestedOpaqueProtos) {
   envoy::test::Sensitive actual, expected;
   TestUtility::loadFromYaml(R"EOF(
@@ -1188,6 +1218,14 @@ insensitive_typed_struct:
         sensitive_string: '[redacted]'
 )EOF",
                             expected);
+  Protobuf::DynamicMessageFactory message_factory;
+  auto reflectable_message = createReflectableMessage(actual);
+  std::unique_ptr<Protobuf::Message> dynamic_message(
+      message_factory.GetPrototype(reflectable_message->GetDescriptor())->New());
+  ASSERT_TRUE(dynamic_message->ParseFromString(actual.SerializeAsString()));
+  MessageUtil::redact(*dynamic_message);
+  EXPECT_TRUE(TestUtility::protoEqual(expected, *dynamic_message));
+
   MessageUtil::redact(actual);
   EXPECT_TRUE(TestUtility::protoEqual(expected, actual));
 }
@@ -1213,6 +1251,95 @@ TEST_F(ProtobufUtilityTest, SanitizeUTF8) {
     std::string sanitized = MessageUtil::sanitizeUtf8String(original);
     EXPECT_EQ(absl::string_view("valid_prefix!!valid_middle!valid_suffix"), sanitized);
     EXPECT_EQ(sanitized.length(), original.length());
+  }
+}
+
+TEST_F(ProtobufUtilityTest, IsValidUtf8AndSanitizeInPlace) {
+  EXPECT_TRUE(MessageUtil::isValidUtf8(""));
+  EXPECT_TRUE(MessageUtil::isValidUtf8("ascii and € and \xF0\x9F\x98\x80"));
+  EXPECT_FALSE(MessageUtil::isValidUtf8(std::string("bad\xFF", 4)));
+  EXPECT_FALSE(MessageUtil::isValidUtf8(std::string("truncated\xE2\x82", 11)));
+
+  std::string valid = "already valid €";
+  MessageUtil::sanitizeUtf8StringInPlace(valid);
+  EXPECT_EQ("already valid €", valid);
+
+  std::string invalid("prefix\x80\xFFmiddle\xC3suffix", 21);
+  MessageUtil::sanitizeUtf8StringInPlace(invalid);
+  EXPECT_EQ("prefix!!middle!suffix", invalid);
+  EXPECT_TRUE(MessageUtil::isValidUtf8(invalid));
+}
+
+TEST_F(ProtobufUtilityTest, SanitizeAndTruncateUtf8String) {
+  // max_bytes == 0 clears the string.
+  {
+    std::string s = "hello";
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 0);
+    EXPECT_EQ("", s);
+  }
+  // Shorter than max_bytes still sanitizes invalid UTF-8 without truncating.
+  {
+    std::string s("ab\xFF"
+                  "cd",
+                  5);
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 10);
+    EXPECT_EQ("ab!cd", s);
+  }
+  // ASCII truncation at exact boundary.
+  {
+    std::string s = "hello world";
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 5);
+    EXPECT_EQ("hello", s);
+  }
+  // 3-byte UTF-8 character ('€' = E2 82 AC) straddling max_bytes is dropped cleanly (not '!').
+  {
+    std::string s = "ab\xE2\x82\xAC"
+                    "cd"; // 7 bytes
+    std::string cut3 = s;
+    MessageUtil::sanitizeAndTruncateUtf8String(cut3, 3);
+    EXPECT_EQ("ab", cut3);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(cut3));
+
+    std::string cut4 = s;
+    MessageUtil::sanitizeAndTruncateUtf8String(cut4, 4);
+    EXPECT_EQ("ab", cut4);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(cut4));
+
+    std::string cut5 = s;
+    MessageUtil::sanitizeAndTruncateUtf8String(cut5, 5);
+    EXPECT_EQ("ab\xE2\x82\xAC", cut5);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(cut5));
+  }
+  // 4-byte UTF-8 character (emoji F0 9F 98 80) straddling max_bytes drops cleanly.
+  {
+    std::string emoji = "\xF0\x9F\x98\x80";
+    for (size_t limit : {1u, 2u, 3u}) {
+      std::string s = emoji + "x";
+      MessageUtil::sanitizeAndTruncateUtf8String(s, limit);
+      EXPECT_EQ("", s);
+      EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+    }
+    std::string s = emoji + emoji;
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 5);
+    EXPECT_EQ(emoji, s);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+  }
+  // Invalid bytes before max_bytes are replaced with '!' even when truncating a much longer string.
+  {
+    std::string s = std::string("a\xFF"
+                                "b\xE2\xFF",
+                                5) +
+                    std::string(10000, 'z');
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 4);
+    EXPECT_EQ("a!b!", s);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+  }
+  // Truncated invalid sequence at EOF right across max_bytes.
+  {
+    std::string s("a\xE2\x82", 3);
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 2);
+    EXPECT_EQ("a!", s);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(s));
   }
 }
 
@@ -1330,10 +1457,77 @@ TEST_F(ProtobufUtilityTest, ValueUtilLoadFromYamlScalar) {
   EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("null"), "null_value: NULL_VALUE"));
   EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("true"), "bool_value: true"));
   EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("1"), "number_value: 1"));
+  // Plain (untagged) float/double literals are left as strings, preserving pre-existing
+  // behavior for configs that rely on this fallback (e.g. a string match `exact: 3.14`).
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("3.14"), "string_value: \"3.14\""));
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml(".inf"), "string_value: \".inf\""));
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("-.inf"), "string_value: \"-.inf\""));
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml(".nan"), "string_value: \".nan\""));
+  // An explicit `!!float` tag opts a scalar into being parsed as a JSON number.
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("!!float 3.14"), "number_value: 3.14"));
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("!!float 1e2"), "number_value: 100"));
+  // The explicit tag wins over the int64 decoder, which ignores tags: an integer literal outside
+  // int32 range must not become an int64 string.
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("!!float 3000000000"),
+                                 "number_value: 3000000000"));
+  // Non-finite values use the proto3 JSON string forms.
+  EXPECT_TRUE(
+      checkProtoEquality(ValueUtil::loadFromYaml("!!float .inf"), "string_value: \"Infinity\""));
+  EXPECT_TRUE(
+      checkProtoEquality(ValueUtil::loadFromYaml("!!float -.inf"), "string_value: \"-Infinity\""));
+  EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("!!float .nan"), "string_value: \"NaN\""));
+  // A `!!float` scalar that does not decode as a double is rejected rather than falling back to a
+  // string or a bool.
+  EXPECT_THROW_WITH_REGEX(ValueUtil::loadFromYaml("!!float abc"), EnvoyException,
+                          "Invalid !!float value 'abc'");
+  EXPECT_THROW_WITH_REGEX(ValueUtil::loadFromYaml("!!float true"), EnvoyException,
+                          "Invalid !!float value 'true'");
   EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("9223372036854775807"),
                                  "string_value: \"9223372036854775807\""));
   EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("\"foo\""), "string_value: \"foo\""));
   EXPECT_TRUE(checkProtoEquality(ValueUtil::loadFromYaml("foo"), "string_value: \"foo\""));
+}
+
+// Mirrors the dynamic modules / Go filter config shape from
+// https://github.com/envoyproxy/envoy/issues/45678: a `google.protobuf.Struct` packed in an `Any`.
+// Tagged floats survive the MessageToJsonString round trip as numbers, untagged floats stay
+// strings.
+TEST_F(ProtobufUtilityTest, MessageUtilLoadFromYamlTaggedFloatIntoAnyStruct) {
+  envoy::config::core::v3::TypedExtensionConfig config;
+  MessageUtil::loadFromYaml(R"EOF(
+name: myfilter
+typed_config:
+  "@type": type.googleapis.com/google.protobuf.Struct
+  value:
+    body:
+      maxSize: !!float 5000.0
+      largeSize: !!float 3000000000
+      untagged: 5000.0
+)EOF",
+                            config, ProtobufMessage::getStrictValidationVisitor());
+  const auto filter_config = MessageUtil::anyConvert<Protobuf::Struct>(config.typed_config());
+  const auto& body = filter_config.fields().at("body").struct_value().fields();
+  EXPECT_TRUE(checkProtoEquality(body.at("maxSize"), "number_value: 5000"));
+  EXPECT_TRUE(checkProtoEquality(body.at("largeSize"), "number_value: 3000000000"));
+  EXPECT_TRUE(checkProtoEquality(body.at("untagged"), "string_value: \"5000.0\""));
+}
+
+// `!!float` values loaded into a typed double field, including the proto3 JSON "Infinity" and
+// "NaN" string forms used for non-finite values, parse back into doubles.
+TEST_F(ProtobufUtilityTest, MessageUtilLoadFromYamlTaggedFloatIntoDouble) {
+  envoy::type::v3::Percent percent;
+  MessageUtil::loadFromYaml("value: !!float 50.5", percent,
+                            ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_EQ(50.5, percent.value());
+  MessageUtil::loadFromYaml("value: !!float .inf", percent,
+                            ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_EQ(std::numeric_limits<double>::infinity(), percent.value());
+  MessageUtil::loadFromYaml("value: !!float -.inf", percent,
+                            ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_EQ(-std::numeric_limits<double>::infinity(), percent.value());
+  MessageUtil::loadFromYaml("value: !!float .nan", percent,
+                            ProtobufMessage::getStrictValidationVisitor());
+  EXPECT_TRUE(std::isnan(percent.value()));
 }
 
 TEST_F(ProtobufUtilityTest, ValueUtilLoadFromYamlObject) {
@@ -1460,6 +1654,39 @@ TEST_F(ProtobufUtilityTest, KnownAnyToBytes) {
     std::ignore = source_any.PackFrom(source);
     auto result = MessageUtil::knownAnyToBytes(source_any);
     ASSERT_THAT(result, IsOkAndHolds(R"({"key":"value"})"));
+  }
+  {
+    xds::type::v3::TypedStruct source;
+    source.set_type_url("type.googleapis.com/example.FilterConfig");
+    (*source.mutable_value()->mutable_fields())["key"].set_string_value("value");
+    Protobuf::Any source_any;
+    std::ignore = source_any.PackFrom(source);
+
+    EXPECT_THAT(MessageUtil::knownAnyToBytes(source_any), IsOkAndHolds(R"({"key":"value"})"));
+    EXPECT_THAT(
+        MessageUtil::getJsonStringFromMessage(source_any),
+        IsOkAndHolds(
+            R"({"@type":"type.googleapis.com/xds.type.v3.TypedStruct","type_url":"type.googleapis.com/example.FilterConfig","value":{"key":"value"}})"));
+  }
+  {
+    Protobuf::Any source_any;
+    source_any.set_type_url("type.googleapis.com/xds.type.v3.TypedStruct");
+    source_any.set_value("\x0a");
+    EXPECT_THAT(MessageUtil::knownAnyToBytes(source_any), Not(IsOk()));
+  }
+  {
+    udpa::type::v1::TypedStruct source;
+    source.set_type_url("type.googleapis.com/example.FilterConfig");
+    (*source.mutable_value()->mutable_fields())["key"].set_string_value("value");
+    Protobuf::Any source_any;
+    std::ignore = source_any.PackFrom(source);
+    EXPECT_THAT(MessageUtil::knownAnyToBytes(source_any), IsOkAndHolds(R"({"key":"value"})"));
+  }
+  {
+    Protobuf::Any source_any;
+    source_any.set_type_url("type.googleapis.com/udpa.type.v1.TypedStruct");
+    source_any.set_value("\x0a");
+    EXPECT_THAT(MessageUtil::knownAnyToBytes(source_any), Not(IsOk()));
   }
   {
     envoy::config::cluster::v3::Filter filter;

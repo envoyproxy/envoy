@@ -13,6 +13,8 @@
 #include "test/mocks/server/mocks.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/test_common/environment.h"
+#include "test/test_common/status_utility.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -26,6 +28,8 @@ namespace {
 class MockCertFingerprinter : public CertFingerprinter {
 public:
   MOCK_METHOD(absl::StatusOr<std::string>, getFingerprintFromPem, (const std::string& pem),
+              (const, override));
+  MOCK_METHOD(absl::StatusOr<std::string>, getCertChainFromPem, (const std::string& pem),
               (const, override));
 };
 
@@ -44,11 +48,15 @@ public:
               (override));
   MOCK_METHOD(void, fetchBoundJwt,
               (const envoy::extensions::filters::http::gcp_authn::v3::Audience& audience,
-               const std::string& fingerprint, Callbacks& callbacks),
+               const std::string& fingerprint, const std::string& cert_pem, Callbacks& callbacks),
               (override));
   MOCK_METHOD(void, fetchBoundAccessToken,
               (const envoy::extensions::filters::http::gcp_authn::v3::Audience& audience,
-               const std::string& fingerprint, Callbacks& callbacks),
+               const std::string& fingerprint, const std::string& cert_pem, Callbacks& callbacks),
+              (override));
+  MOCK_METHOD(void, fetchIamAccessToken,
+              (const envoy::extensions::filters::http::gcp_authn::v3::Audience& audience,
+               const std::string& authorization, Callbacks& callbacks),
               (override));
   MOCK_METHOD(void, cancel, (), (override));
 };
@@ -56,7 +64,6 @@ public:
 using ::envoy::extensions::filters::http::gcp_authn::v3::GcpAuthnFilterConfig;
 using Server::Configuration::MockFactoryContext;
 using ::testing::_;
-using ::testing::Invoke;
 using ::testing::NiceMock;
 using testing::Return;
 using Upstream::MockThreadLocalCluster;
@@ -93,24 +100,29 @@ public:
   GcpAuthnFilterTest() {
     // Initialize the default configuration.
     TestUtility::loadFromYaml(DefaultConfig, config_);
+    absl::Status status;
     filter_config_ = std::make_shared<FilterConfig>(config_, context_.server_factory_context_,
-                                                    "stats", context_.scope_);
+                                                    "stats", context_.scope_, status);
+    EXPECT_OK(status);
     fingerprinter_ = std::make_shared<NiceMock<MockCertFingerprinter>>();
+    ON_CALL(*fingerprinter_, getCertChainFromPem(_)).WillByDefault([](const std::string& pem) {
+      return pem;
+    });
   }
 
   void setupMockObjects() {
     EXPECT_CALL(context_.server_factory_context_.cluster_manager_, getThreadLocalCluster(_))
         .WillRepeatedly(Return(&thread_local_cluster_));
     EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _))
-        .WillRepeatedly(Invoke([&](Envoy::Http::RequestMessagePtr& message,
-                                   Envoy::Http::AsyncClient::Callbacks& callback,
-                                   const Envoy::Http::AsyncClient::RequestOptions& options)
-                                   -> Http::AsyncClient::Request* {
+        .WillRepeatedly([&](Envoy::Http::RequestMessagePtr& message,
+                            Envoy::Http::AsyncClient::Callbacks& callback,
+                            const Envoy::Http::AsyncClient::RequestOptions& options)
+                            -> Http::AsyncClient::Request* {
           message_.swap(message);
           client_callback_ = &callback;
           options_ = options;
           return &client_request_;
-        }));
+        });
   }
 
   void setupFilterAndCallback() {
@@ -118,8 +130,9 @@ public:
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
   }
 
-  std::optional<std::string> getClientCertFingerprint(Upstream::ThreadLocalCluster* cluster) {
-    return filter_->getClientCertFingerprint(cluster);
+  std::optional<GcpAuthnFilter::ClientCertData>
+  getClientCertData(Upstream::ThreadLocalCluster* cluster) {
+    return filter_->getClientCertData(cluster);
   }
 
   void setupMockFilterMetadata(bool valid, const std::string& audience_url = "test") {
@@ -137,8 +150,10 @@ public:
   }
 
   void refreshConfig() {
+    absl::Status status;
     filter_config_ = std::make_shared<FilterConfig>(config_, context_.server_factory_context_,
-                                                    "stats", context_.scope_);
+                                                    "stats", context_.scope_, status);
+    ASSERT_OK(status);
   }
 
   void setClient(std::unique_ptr<GcpAuthnClient> client) { filter_->client_ = std::move(client); }
@@ -342,10 +357,11 @@ TEST_F(GcpAuthnFilterTest, ResumeFilterChainIterationWithBoundAccessToken) {
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
 
-  EXPECT_EQ(message_->headers().Method()->value().getStringView(), "GET");
+  EXPECT_EQ(message_->headers().Method()->value().getStringView(), "POST");
   EXPECT_EQ(message_->headers().Path()->value().getStringView(),
-            "/computeMetadata/v1/instance/service-accounts/default/"
-            "token?bindCertificateFingerprint=mock%252Bfingerprint%252Fbase64%253D");
+            "/computeMetadata/v1/instance/service-accounts/default/token");
+  EXPECT_TRUE(TestUtility::jsonStringEqual(message_->bodyAsString(),
+                                           R"({"certificate_chain":"dummy cert PEM"})"));
 
   Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
       {":status", "200"},
@@ -443,6 +459,9 @@ TEST_F(GcpAuthnFilterTest, CacheHit) {
 
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
   EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer cached_token");
+  EXPECT_EQ(filter_config_->stats().token_cache_hit_.value(), 1);
+  EXPECT_EQ(filter_config_->stats().token_cache_miss_.value(), 0);
+  EXPECT_EQ(filter_config_->stats().token_fetch_success_.value(), 0);
 }
 
 TEST_F(GcpAuthnFilterTest, CacheMissAndInsert) {
@@ -479,6 +498,11 @@ TEST_F(GcpAuthnFilterTest, CacheMissAndInsert) {
   auto cached_val = filter_config_->tokenCache()->lookUp(audience, std::nullopt);
   EXPECT_TRUE(cached_val.has_value());
   EXPECT_EQ(cached_val.value(), std::string(GoodTokenStr));
+
+  EXPECT_EQ(filter_config_->stats().token_cache_miss_.value(), 1);
+  EXPECT_EQ(filter_config_->stats().token_cache_hit_.value(), 0);
+  EXPECT_EQ(filter_config_->stats().token_fetch_success_.value(), 1);
+  EXPECT_EQ(filter_config_->stats().token_fetch_failed_.value(), 0);
 }
 
 TEST_F(GcpAuthnFilterTest, BoundJwtCacheMissAndInsert) {
@@ -529,6 +553,12 @@ TEST_F(GcpAuthnFilterTest, BoundJwtCacheMissAndInsert) {
   // The filter should fall back to calling the async client because of cache miss.
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  EXPECT_EQ(message_->headers().Method()->value().getStringView(), "POST");
+  EXPECT_EQ(message_->headers().Path()->value().getStringView(),
+            "/computeMetadata/v1/instance/service-accounts/default/identity?audience=test");
+  EXPECT_TRUE(TestUtility::jsonStringEqual(message_->bodyAsString(),
+                                           R"({"certificate_chain":"dummy cert PEM"})"));
 
   // Mock successful async HTTP client response.
   Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
@@ -620,17 +650,21 @@ TEST_F(GcpAuthnFilterTest, BoundJwtWithoutFingerprintFails) {
   EXPECT_CALL(*cluster_info_, transportSocketMatcher())
       .WillRepeatedly(testing::ReturnRef(*transport_socket_matcher));
 
-  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _, _));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to fetch bound token: client certificate is unavailable.", _,
+                             _, "bound_token_fingerprint_unavailable"));
 
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
 
   EXPECT_FALSE(filter_->fingerprint().has_value());
+  EXPECT_EQ(filter_config_->stats().bound_token_fingerprint_unavailable_.value(), 1);
 }
 
-TEST_F(GcpAuthnFilterTest, GetClientCertFingerprintWithNullClusterReturnsNullopt) {
+TEST_F(GcpAuthnFilterTest, GetClientCertDataWithNullClusterReturnsNullopt) {
   setupFilterAndCallback();
-  EXPECT_EQ(getClientCertFingerprint(nullptr), std::nullopt);
+  EXPECT_FALSE(getClientCertData(nullptr).has_value());
 }
 
 TEST_F(GcpAuthnFilterTest, BoundJwtWithEmptyTlsCertificatesFails) {
@@ -663,11 +697,14 @@ TEST_F(GcpAuthnFilterTest, BoundJwtWithEmptyTlsCertificatesFails) {
   EXPECT_CALL(*cluster_info_, transportSocketMatcher())
       .WillRepeatedly(testing::ReturnRef(*transport_socket_matcher));
 
-  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _, _));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to fetch bound token: client certificate is unavailable.", _,
+                             _, "bound_token_fingerprint_unavailable"));
 
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
-  EXPECT_FALSE(filter_->fingerprint().has_value());
+  EXPECT_EQ(filter_config_->stats().bound_token_fingerprint_unavailable_.value(), 1);
 }
 
 TEST_F(GcpAuthnFilterTest, BoundJwtWithEmptyCertChainFails) {
@@ -704,11 +741,14 @@ TEST_F(GcpAuthnFilterTest, BoundJwtWithEmptyCertChainFails) {
   EXPECT_CALL(*cluster_info_, transportSocketMatcher())
       .WillRepeatedly(testing::ReturnRef(*transport_socket_matcher));
 
-  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _, _));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to fetch bound token: client certificate is unavailable.", _,
+                             _, "bound_token_fingerprint_unavailable"));
 
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
-  EXPECT_FALSE(filter_->fingerprint().has_value());
+  EXPECT_EQ(filter_config_->stats().bound_token_fingerprint_unavailable_.value(), 1);
 }
 
 TEST_F(GcpAuthnFilterTest, BoundJwtWithFingerprinterErrorFails) {
@@ -748,11 +788,112 @@ TEST_F(GcpAuthnFilterTest, BoundJwtWithFingerprinterErrorFails) {
   EXPECT_CALL(*fingerprinter_, getFingerprintFromPem(dummy_pem))
       .WillOnce(testing::Return(absl::InternalError("fingerprint failure")));
 
-  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _, _));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to fetch bound token: client certificate is unavailable.", _,
+                             _, "bound_token_fingerprint_unavailable"));
 
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
-  EXPECT_FALSE(filter_->fingerprint().has_value());
+  EXPECT_EQ(filter_config_->stats().bound_token_fingerprint_unavailable_.value(), 1);
+}
+
+TEST_F(GcpAuthnFilterTest, BoundJwtWithCertChainExtractionErrorFails) {
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  cluster_info_ = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
+  EXPECT_CALL(thread_local_cluster_, info()).WillRepeatedly(Return(cluster_info_));
+
+  envoy::extensions::filters::http::gcp_authn::v3::Audience audience;
+  audience.mutable_bound_jwt()->set_url("http://bound_audience");
+  std::ignore = (*metadata_.mutable_typed_filter_metadata())
+                    [std::string(Envoy::Extensions::HttpFilters::GcpAuthn::FilterName)]
+                        .PackFrom(audience);
+  ON_CALL(*cluster_info_, metadata()).WillByDefault(testing::ReturnRef(metadata_));
+
+  auto socket_factory = std::make_unique<NiceMock<Network::MockTransportSocketFactory>>();
+  auto client_context_config = std::make_unique<NiceMock<Ssl::MockClientContextConfig>>();
+  auto tls_cert_config = std::make_unique<NiceMock<Ssl::MockTlsCertificateConfig>>();
+
+  const std::string dummy_pem = "dummy PEM";
+  ON_CALL(*tls_cert_config, certificateChain()).WillByDefault(testing::ReturnRef(dummy_pem));
+
+  std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>> tls_certs;
+  tls_certs.push_back(*tls_cert_config);
+  ON_CALL(*client_context_config, tlsCertificates()).WillByDefault(testing::Return(tls_certs));
+
+  ON_CALL(*socket_factory, clientContextConfig())
+      .WillByDefault(
+          testing::Return(OptRef<const Ssl::ClientContextConfig>(*client_context_config)));
+
+  auto transport_socket_matcher =
+      std::make_unique<NiceMock<Upstream::MockTransportSocketMatcher>>(std::move(socket_factory));
+  EXPECT_CALL(*cluster_info_, transportSocketMatcher())
+      .WillRepeatedly(testing::ReturnRef(*transport_socket_matcher));
+
+  EXPECT_CALL(*fingerprinter_, getFingerprintFromPem(dummy_pem))
+      .WillOnce(testing::Return("mock_fingerprint_base64"));
+  EXPECT_CALL(*fingerprinter_, getCertChainFromPem(dummy_pem))
+      .WillOnce(testing::Return(absl::InvalidArgumentError("cert chain failure")));
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to fetch bound token: client certificate is unavailable.", _,
+                             _, "bound_token_fingerprint_unavailable"));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+  EXPECT_EQ(filter_config_->stats().bound_token_fingerprint_unavailable_.value(), 1);
+}
+
+TEST_F(GcpAuthnFilterTest, BoundJwtSendsSanitizedCertChain) {
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  cluster_info_ = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
+  EXPECT_CALL(thread_local_cluster_, info()).WillRepeatedly(Return(cluster_info_));
+
+  envoy::extensions::filters::http::gcp_authn::v3::Audience audience;
+  audience.mutable_bound_jwt()->set_url("test");
+  std::ignore = (*metadata_.mutable_typed_filter_metadata())
+                    [std::string(Envoy::Extensions::HttpFilters::GcpAuthn::FilterName)]
+                        .PackFrom(audience);
+  ON_CALL(*cluster_info_, metadata()).WillByDefault(testing::ReturnRef(metadata_));
+
+  const std::string raw_bundle_pem = "dummy cert PEM\n-----BEGIN PRIVATE KEY-----\nsecret";
+  const std::string sanitized_pem = "dummy cert PEM";
+  const std::string expected_fingerprint = "mock_fingerprint_base64";
+
+  auto socket_factory = std::make_unique<NiceMock<Network::MockTransportSocketFactory>>();
+  auto client_context_config = std::make_unique<NiceMock<Ssl::MockClientContextConfig>>();
+  auto tls_cert_config = std::make_unique<NiceMock<Ssl::MockTlsCertificateConfig>>();
+
+  ON_CALL(*tls_cert_config, certificateChain()).WillByDefault(testing::ReturnRef(raw_bundle_pem));
+
+  std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>> tls_certs;
+  tls_certs.push_back(*tls_cert_config);
+  ON_CALL(*client_context_config, tlsCertificates()).WillByDefault(testing::Return(tls_certs));
+
+  ON_CALL(*socket_factory, clientContextConfig())
+      .WillByDefault(
+          testing::Return(OptRef<const Ssl::ClientContextConfig>(*client_context_config)));
+
+  auto transport_socket_matcher =
+      std::make_unique<NiceMock<Upstream::MockTransportSocketMatcher>>(std::move(socket_factory));
+  EXPECT_CALL(*cluster_info_, transportSocketMatcher())
+      .WillRepeatedly(testing::ReturnRef(*transport_socket_matcher));
+
+  EXPECT_CALL(*fingerprinter_, getFingerprintFromPem(raw_bundle_pem))
+      .WillOnce(testing::Return(expected_fingerprint));
+  EXPECT_CALL(*fingerprinter_, getCertChainFromPem(raw_bundle_pem))
+      .WillOnce(testing::Return(sanitized_pem));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  EXPECT_TRUE(TestUtility::jsonStringEqual(message_->bodyAsString(),
+                                           R"({"certificate_chain":"dummy cert PEM"})"));
 }
 
 TEST_F(GcpAuthnFilterTest, BoundJwtCacheHit) {
@@ -792,6 +933,7 @@ TEST_F(GcpAuthnFilterTest, BoundJwtCacheHit) {
 
   EXPECT_CALL(*fingerprinter_, getFingerprintFromPem(dummy_pem))
       .WillOnce(testing::Return(expected_fingerprint));
+  EXPECT_CALL(*fingerprinter_, getCertChainFromPem(_)).Times(0);
 
   envoy::extensions::filters::http::gcp_authn::v3::TokenCacheConfig cache_config;
   cache_config.mutable_cache_size()->set_value(100);
@@ -834,7 +976,10 @@ TEST_F(GcpAuthnFilterTest, BoundAccessTokenWithoutFingerprintFails) {
   EXPECT_CALL(*cluster_info_, transportSocketMatcher())
       .WillRepeatedly(testing::ReturnRef(*transport_socket_matcher));
 
-  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _, _));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to fetch bound token: client certificate is unavailable.", _,
+                             _, "bound_token_fingerprint_unavailable"));
 
   EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
             Http::FilterHeadersStatus::StopAllIterationAndWatermark);
@@ -879,6 +1024,7 @@ TEST_F(GcpAuthnFilterTest, BoundAccessTokenCacheHit) {
 
   EXPECT_CALL(*fingerprinter_, getFingerprintFromPem(dummy_pem))
       .WillOnce(testing::Return(expected_fingerprint));
+  EXPECT_CALL(*fingerprinter_, getCertChainFromPem(_)).Times(0);
 
   envoy::extensions::filters::http::gcp_authn::v3::TokenCacheConfig cache_config;
   cache_config.mutable_cache_size()->set_value(100);
@@ -939,8 +1085,9 @@ TEST_F(GcpAuthnFilterTest, AudiencePrecedenceBoundAccessToken) {
   testAudiencePrecedence(
       audience,
       [](MockGcpAuthnClient& client) {
-        EXPECT_CALL(client, fetchBoundAccessToken(_, "mock_fingerprint_base64", _));
-        EXPECT_CALL(client, fetchBoundJwt(_, _, _)).Times(0);
+        EXPECT_CALL(client,
+                    fetchBoundAccessToken(_, "mock_fingerprint_base64", "dummy cert PEM", _));
+        EXPECT_CALL(client, fetchBoundJwt(_, _, _, _)).Times(0);
         EXPECT_CALL(client, fetchUnboundAccessToken(_, _)).Times(0);
         EXPECT_CALL(client, fetchUnboundJwt(_, _)).Times(0);
       },
@@ -956,8 +1103,8 @@ TEST_F(GcpAuthnFilterTest, AudiencePrecedenceBoundJwt) {
   testAudiencePrecedence(
       audience,
       [](MockGcpAuthnClient& client) {
-        EXPECT_CALL(client, fetchBoundJwt(_, "mock_fingerprint_base64", _));
-        EXPECT_CALL(client, fetchBoundAccessToken(_, _, _)).Times(0);
+        EXPECT_CALL(client, fetchBoundJwt(_, "mock_fingerprint_base64", "dummy cert PEM", _));
+        EXPECT_CALL(client, fetchBoundAccessToken(_, _, _, _)).Times(0);
         EXPECT_CALL(client, fetchUnboundAccessToken(_, _)).Times(0);
         EXPECT_CALL(client, fetchUnboundJwt(_, _)).Times(0);
       },
@@ -973,11 +1120,648 @@ TEST_F(GcpAuthnFilterTest, AudiencePrecedenceUnboundAccessToken) {
       audience,
       [](MockGcpAuthnClient& client) {
         EXPECT_CALL(client, fetchUnboundAccessToken(_, _));
-        EXPECT_CALL(client, fetchBoundAccessToken(_, _, _)).Times(0);
-        EXPECT_CALL(client, fetchBoundJwt(_, _, _)).Times(0);
+        EXPECT_CALL(client, fetchBoundAccessToken(_, _, _, _)).Times(0);
+        EXPECT_CALL(client, fetchBoundJwt(_, _, _, _)).Times(0);
         EXPECT_CALL(client, fetchUnboundJwt(_, _)).Times(0);
       },
       /*is_bound=*/false);
+}
+
+TEST_F(GcpAuthnFilterTest, SaveTokenToDynamicMetadata) {
+  config_.set_token_metadata_key("custom_token_key");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  EXPECT_CALL(decoder_callbacks_, filterConfigName())
+      .WillRepeatedly(Return("envoy.filters.http.gcp_authn"));
+  setupMockFilterMetadata(/*valid=*/true);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Protobuf::Struct expected_metadata;
+  (*expected_metadata.mutable_fields())["custom_token_key"].set_string_value(
+      std::string(GoodTokenStr));
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.gcp_authn", ProtoEq(expected_metadata)));
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("Authorization"), "");
+}
+
+TEST_F(GcpAuthnFilterTest, SaveTokenToDynamicMetadataCacheHit) {
+  config_.set_token_metadata_key("custom_token_key");
+  envoy::extensions::filters::http::gcp_authn::v3::TokenCacheConfig cache_config;
+  cache_config.mutable_cache_size()->set_value(100);
+  config_.mutable_cache_config()->CopyFrom(cache_config);
+  refreshConfig();
+
+  setupMockObjects();
+  setupMockFilterMetadata(/*valid=*/true);
+  setupFilterAndCallback();
+  EXPECT_CALL(decoder_callbacks_, filterConfigName())
+      .WillRepeatedly(Return("envoy.filters.http.gcp_authn"));
+
+  envoy::extensions::filters::http::gcp_authn::v3::Audience audience;
+  audience.set_url("test");
+
+  uint64_t far_future_exp =
+      DateUtil::nowToSeconds(context_.serverFactoryContext().timeSource()) + 1000;
+  auto token = std::make_unique<GcpToken>();
+  token->token = "cached_token";
+  token->expires_at = far_future_exp;
+  token->audience = audience;
+  filter_config_->tokenCache()->insert(std::move(token));
+
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+
+  Protobuf::Struct expected_metadata;
+  (*expected_metadata.mutable_fields())["custom_token_key"].set_string_value("cached_token");
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.gcp_authn", ProtoEq(expected_metadata)));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(default_headers_.get_("Authorization"), "");
+}
+
+TEST_F(GcpAuthnFilterTest, TokenMetadataKeyPrecedenceOverTokenHeader) {
+  config_.set_token_metadata_key("custom_token_key");
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("custom-header");
+  token_header->set_value_prefix("Prefix ");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  EXPECT_CALL(decoder_callbacks_, filterConfigName())
+      .WillRepeatedly(Return("envoy.filters.http.gcp_authn"));
+  setupMockFilterMetadata(/*valid=*/true);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Protobuf::Struct expected_metadata;
+  (*expected_metadata.mutable_fields())["custom_token_key"].set_string_value(
+      std::string(GoodTokenStr));
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.gcp_authn", ProtoEq(expected_metadata)));
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("custom-header"), "");
+  EXPECT_EQ(default_headers_.get_("Authorization"), "");
+}
+
+TEST_F(GcpAuthnFilterTest, ConfigAudienceOverridesClusterMetadata) {
+  config_.mutable_audience()->set_url("http://config_audience");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  auto mock_client = std::make_unique<MockGcpAuthnClient>();
+  MockGcpAuthnClient* mock_client_ptr = mock_client.get();
+  setClient(std::move(mock_client));
+
+  // Set up cluster metadata with a different audience.
+  setupMockFilterMetadata(/*valid=*/true, "http://cluster_audience");
+
+  EXPECT_CALL(*mock_client_ptr,
+              fetchUnboundJwt(
+                  testing::Property(&envoy::extensions::filters::http::gcp_authn::v3::Audience::url,
+                                    "http://config_audience"),
+                  _));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+}
+
+TEST_F(GcpAuthnFilterTest, ConfigAudienceWithoutClusterMetadata) {
+  config_.mutable_audience()->set_url("http://config_audience");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  auto mock_client = std::make_unique<MockGcpAuthnClient>();
+  MockGcpAuthnClient* mock_client_ptr = mock_client.get();
+  setClient(std::move(mock_client));
+
+  // Set up cluster metadata without audience filter metadata.
+  setupMockFilterMetadata(/*valid=*/false);
+
+  EXPECT_CALL(*mock_client_ptr,
+              fetchUnboundJwt(
+                  testing::Property(&envoy::extensions::filters::http::gcp_authn::v3::Audience::url,
+                                    "http://config_audience"),
+                  _));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+}
+
+TEST_F(GcpAuthnFilterTest, ConfigAudienceAccessToken) {
+  config_.mutable_audience()->mutable_access_token();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  auto mock_client = std::make_unique<MockGcpAuthnClient>();
+  MockGcpAuthnClient* mock_client_ptr = mock_client.get();
+  setClient(std::move(mock_client));
+
+  // Set up cluster metadata with a URL audience.
+  setupMockFilterMetadata(/*valid=*/true, "http://cluster_audience");
+
+  EXPECT_CALL(*mock_client_ptr, fetchUnboundAccessToken(_, _));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+}
+
+TEST_F(GcpAuthnFilterTest, ResumeFilterChainIterationWithIamAccessToken) {
+  auto* iam_access_token = config_.mutable_audience()->mutable_iam_access_token();
+  iam_access_token->set_account("%DYNAMIC_METADATA(custom_filter:target_sa)%");
+  iam_access_token->set_authorization("Bearer %DYNAMIC_METADATA(custom_filter:gce_token)%");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  // Set up dynamic metadata for target SA and GCE token.
+  Protobuf::Struct custom_metadata;
+  (*custom_metadata.mutable_fields())["target_sa"].set_string_value(
+      "target-sa@proj.iam.gserviceaccount.com");
+  (*custom_metadata.mutable_fields())["gce_token"].set_string_value("mock_gce_token_123");
+  decoder_callbacks_.stream_info_.metadata_.mutable_filter_metadata()->insert(
+      {"custom_filter", custom_metadata});
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  EXPECT_EQ(message_->headers().Method()->value().getStringView(), "POST");
+  EXPECT_EQ(message_->headers().Host()->value().getStringView(), "iamcredentials.googleapis.com");
+  EXPECT_EQ(
+      message_->headers().Path()->value().getStringView(),
+      "/v1/projects/-/serviceAccounts/target-sa@proj.iam.gserviceaccount.com:generateAccessToken");
+  EXPECT_EQ(message_->headers()
+                .get(Envoy::Http::CustomHeaders::get().Authorization)[0]
+                ->value()
+                .getStringView(),
+            "Bearer mock_gce_token_123");
+  EXPECT_EQ(message_->headers().ContentType()->value().getStringView(),
+            "application/json; charset=utf-8");
+  EXPECT_EQ(message_->headers().getContentLengthValue(), std::to_string(message_->body().length()));
+  EXPECT_TRUE(TestUtility::jsonStringEqual(
+      message_->bodyAsString(),
+      "{\"lifetime\":\"3600s\",\"scope\":[\"https://www.googleapis.com/auth/cloud-platform\"]}"));
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(
+      R"({"accessToken": "mock_iam_access_token", "expireTime": "2033-05-29T17:36:41Z"})");
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer mock_iam_access_token");
+}
+
+TEST_F(GcpAuthnFilterTest, IamAccessTokenInvalidConfigFormatters) {
+  auto* iam_access_token = config_.mutable_audience()->mutable_iam_access_token();
+  iam_access_token->set_account("%INVALID_FORMATTER(");
+  iam_access_token->set_authorization("Bearer token");
+
+  absl::Status create_status;
+  FilterConfig filter_config(config_, context_.server_factory_context_, "stats", context_.scope_,
+                             create_status);
+  EXPECT_FALSE(create_status.ok());
+  EXPECT_THAT(create_status,
+              StatusHelpers::HasStatusMessage("Incorrect configuration: %INVALID_FORMATTER(. "
+                                              "Couldn't find valid command at position 0"));
+}
+
+TEST_F(GcpAuthnFilterTest, IamAccessTokenResolutionFailed) {
+  auto* iam_access_token = config_.mutable_audience()->mutable_iam_access_token();
+  iam_access_token->set_account("%DYNAMIC_METADATA(custom_filter:target_sa)%");
+  iam_access_token->set_authorization("Bearer %DYNAMIC_METADATA(custom_filter:gce_token)%");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  // Dynamic metadata is not populated.
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "Failed to resolve IAM access token account or authorization.", _, _,
+                             "iam_token_resolution_failed"));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+  EXPECT_EQ(filter_config_->stats().iam_token_resolution_failed_.value(), 1);
+}
+
+TEST_F(GcpAuthnFilterTest, IamAccessTokenInClusterMetadataRejected) {
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  // Cluster metadata has IAMAccessToken, but filter config has no audience.
+  cluster_info_ = std::make_shared<NiceMock<Upstream::MockClusterInfo>>();
+  EXPECT_CALL(thread_local_cluster_, info()).WillRepeatedly(Return(cluster_info_));
+  envoy::extensions::filters::http::gcp_authn::v3::Audience audience;
+  auto* iam_token = audience.mutable_iam_access_token();
+  iam_token->set_account("sa@proj.iam.gserviceaccount.com");
+  iam_token->set_authorization("Bearer token");
+  std::ignore = (*metadata_.mutable_typed_filter_metadata())
+                    [std::string(Envoy::Extensions::HttpFilters::GcpAuthn::FilterName)]
+                        .PackFrom(audience);
+  ON_CALL(*cluster_info_, metadata()).WillByDefault(testing::ReturnRef(metadata_));
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::InternalServerError,
+                             "IAM access token requires audience configured in filter config.", _,
+                             _, "iam_token_config_error"));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+  EXPECT_EQ(filter_config_->stats().iam_token_config_error_.value(), 1);
+}
+
+TEST_F(GcpAuthnFilterTest, IamAccessTokenCacheMissAndHit) {
+  auto* iam_access_token = config_.mutable_audience()->mutable_iam_access_token();
+  iam_access_token->set_account("%DYNAMIC_METADATA(custom_filter:target_sa)%");
+  iam_access_token->set_authorization("Bearer %DYNAMIC_METADATA(custom_filter:gce_token)%");
+  envoy::extensions::filters::http::gcp_authn::v3::TokenCacheConfig cache_config;
+  cache_config.mutable_cache_size()->set_value(100);
+  config_.mutable_cache_config()->CopyFrom(cache_config);
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  Protobuf::Struct custom_metadata;
+  (*custom_metadata.mutable_fields())["target_sa"].set_string_value(
+      "target-sa@proj.iam.gserviceaccount.com");
+  (*custom_metadata.mutable_fields())["gce_token"].set_string_value("mock_gce_token_123");
+  decoder_callbacks_.stream_info_.metadata_.mutable_filter_metadata()->insert(
+      {"custom_filter", custom_metadata});
+
+  // First request: cache miss.
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(
+      R"({"accessToken": "mock_iam_access_token", "expireTime": "2033-05-29T17:36:41Z"})");
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+  EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer mock_iam_access_token");
+
+  // Second request: cache hit.
+  Http::TestRequestHeaderMapImpl second_headers{
+      {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}};
+
+  // Rotate the authentication token, this should not impact caching.
+  (*custom_metadata.mutable_fields())["gce_token"].set_string_value("mock_gce_token_456");
+  decoder_callbacks_.stream_info_.metadata_.mutable_filter_metadata()->insert(
+      {"custom_filter", custom_metadata});
+  setupFilterAndCallback();
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+
+  EXPECT_EQ(filter_->decodeHeaders(second_headers, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(second_headers.get_("Authorization"), "Bearer mock_iam_access_token");
+}
+
+TEST_F(GcpAuthnFilterTest, AudiencePrecedenceIamAccessToken) {
+  envoy::extensions::filters::http::gcp_authn::v3::Audience audience;
+  audience.set_url("http://unbound_jwt");
+  audience.mutable_access_token();
+  audience.mutable_bound_jwt()->set_url("http://bound_jwt");
+  audience.mutable_bound_access_token();
+  auto* iam = audience.mutable_iam_access_token();
+  iam->set_account("target-sa@proj.iam.gserviceaccount.com");
+  iam->set_authorization("Bearer token");
+
+  config_.mutable_audience()->CopyFrom(audience);
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  auto mock_client = std::make_unique<MockGcpAuthnClient>();
+  MockGcpAuthnClient* mock_client_ptr = mock_client.get();
+  setClient(std::move(mock_client));
+
+  EXPECT_CALL(*mock_client_ptr, fetchIamAccessToken(_, _, _));
+  EXPECT_CALL(*mock_client_ptr, fetchBoundAccessToken(_, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_client_ptr, fetchBoundJwt(_, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_client_ptr, fetchUnboundAccessToken(_, _)).Times(0);
+  EXPECT_CALL(*mock_client_ptr, fetchUnboundJwt(_, _)).Times(0);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingHeaderPresent) {
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  default_headers_.setCopy(authorizationHeaderKey(), "Bearer existing_token");
+
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer existing_token");
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingHeaderEmptyValue) {
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  default_headers_.setCopy(authorizationHeaderKey(), "");
+
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(default_headers_.get_("Authorization"), "");
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingHeaderAbsent) {
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("Authorization"), absl::StrCat("Bearer ", GoodTokenStr));
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingCustomHeaderPresent) {
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("X-Serverless-Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  default_headers_.setCopy(Http::LowerCaseString("X-Serverless-Authorization"),
+                           "Bearer custom_existing_token");
+
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(default_headers_.get_("x-serverless-authorization"), "Bearer custom_existing_token");
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingCustomHeaderAbsent) {
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("X-Serverless-Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("x-serverless-authorization"),
+            absl::StrCat("Bearer ", GoodTokenStr));
+}
+
+TEST_F(GcpAuthnFilterTest, WithoutPreserveExistingOverwritesHeader) {
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  default_headers_.setCopy(authorizationHeaderKey(), "Bearer old_token");
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("Authorization"), absl::StrCat("Bearer ", GoodTokenStr));
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingWithIamAccessToken) {
+  auto* iam_access_token = config_.mutable_audience()->mutable_iam_access_token();
+  iam_access_token->set_account("sa@proj.iam.gserviceaccount.com");
+  iam_access_token->set_authorization("Bearer gce_token");
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+
+  default_headers_.setCopy(authorizationHeaderKey(), "Bearer end_user_token");
+
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer end_user_token");
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingIgnoredWhenTokenMetadataKeySet) {
+  config_.set_token_metadata_key("custom_token_key");
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("Authorization");
+  token_header->set_value_prefix("Bearer ");
+  token_header->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  EXPECT_CALL(decoder_callbacks_, filterConfigName())
+      .WillRepeatedly(Return("envoy.filters.http.gcp_authn"));
+  setupMockFilterMetadata(/*valid=*/true);
+
+  default_headers_.setCopy(authorizationHeaderKey(), "Bearer existing_token");
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Protobuf::Struct expected_metadata;
+  (*expected_metadata.mutable_fields())["custom_token_key"].set_string_value(
+      std::string(GoodTokenStr));
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.gcp_authn", ProtoEq(expected_metadata)));
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer existing_token");
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingDefaultHeaderPresent) {
+  config_.mutable_token_header()->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  default_headers_.setCopy(authorizationHeaderKey(), "Bearer existing_token");
+
+  EXPECT_CALL(thread_local_cluster_.async_client_, send_(_, _, _)).Times(0);
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true), Http::FilterHeadersStatus::Continue);
+  EXPECT_EQ(default_headers_.get_("Authorization"), "Bearer existing_token");
+}
+
+TEST_F(GcpAuthnFilterTest, PreserveExistingDefaultHeaderAbsent) {
+  config_.mutable_token_header()->mutable_preserve_existing();
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("Authorization"), absl::StrCat("Bearer ", GoodTokenStr));
+}
+
+TEST_F(GcpAuthnFilterTest, CustomTokenHeaderWithoutPrefix) {
+  auto* token_header = config_.mutable_token_header();
+  token_header->set_name("x-goog-iap-jwt-assertion");
+  refreshConfig();
+
+  setupMockObjects();
+  setupFilterAndCallback();
+  setupMockFilterMetadata(/*valid=*/true);
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+
+  Envoy::Http::ResponseHeaderMapPtr resp_headers(new Envoy::Http::TestResponseHeaderMapImpl({
+      {":status", "200"},
+  }));
+  Envoy::Http::ResponseMessagePtr response(
+      new Envoy::Http::ResponseMessageImpl(std::move(resp_headers)));
+  response->body().add(std::string(GoodTokenStr));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  client_callback_->onSuccess(client_request_, std::move(response));
+
+  EXPECT_EQ(default_headers_.get_("x-goog-iap-jwt-assertion"), GoodTokenStr);
+}
+
+TEST_F(GcpAuthnFilterTest, TokenFetchFailure) {
+  setupFilterAndCallback();
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  // A failed fetch is not fatal: the request continues upstream without a token, so the counter
+  // is the only signal that this happened.
+  filter_->onComplete(absl::InternalError("failed to fetch token"));
+
+  EXPECT_EQ(filter_->state(), GcpAuthnFilter::State::Complete);
+  EXPECT_EQ(filter_config_->stats().token_fetch_failed_.value(), 1);
+  EXPECT_EQ(filter_config_->stats().token_fetch_success_.value(), 0);
+}
+
+// Stats are namespaced under the filter name, below the prefix supplied by the connection manager.
+TEST_F(GcpAuthnFilterTest, StatsNamespacedUnderFilterName) {
+  absl::Status status;
+  FilterConfig filter_config(config_, context_.server_factory_context_, "http.foo.",
+                             context_.scope_, status);
+  ASSERT_OK(status);
+
+  filter_config.stats().token_fetch_failed_.inc();
+  EXPECT_EQ(context_.scope_.counterFromString("http.foo.gcp_authn.token_fetch_failed").value(), 1);
 }
 
 } // namespace GcpAuthn

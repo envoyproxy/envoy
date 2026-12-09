@@ -3,8 +3,8 @@
 //! Exposes both an HTTP filter and clusters from the same shared library:
 //! - The HTTP filter writes two filter state entries (bytes + typed) during ``on_request_headers``.
 //! - The ``filter_state_reader`` cluster reads those entries in ``choose_host`` and returns its
-//!   pre-registered upstream only when both values match the expected payload, otherwise it
-//!   returns ``NoHost`` so the request fails with a 503.
+//!   pre-registered upstream only when both values match the expected payload, otherwise it returns
+//!   ``NoHost`` so the request fails with a 503.
 //! - The ``filter_state_writer`` cluster writes two filter state entries (bytes + typed) in
 //!   ``choose_host`` before selecting its upstream, so the access log can read them back on the
 //!   same request.
@@ -128,10 +128,13 @@ impl Cluster for FilterStateReaderCluster {
     envoy_cluster.pre_init_complete();
   }
 
-  fn new_load_balancer(&self, _envoy_lb: &dyn EnvoyClusterLoadBalancer) -> Box<dyn ClusterLb> {
-    Box::new(FilterStateReaderLb {
+  fn new_load_balancer(
+    &self,
+    _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+  ) -> Option<Box<dyn ClusterLb>> {
+    Some(Box::new(FilterStateReaderLb {
       hosts: self.hosts.clone(),
-    })
+    }))
   }
 }
 
@@ -142,7 +145,7 @@ struct FilterStateReaderLb {
 impl ClusterLb for FilterStateReaderLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let Some(ctx) = context else {
@@ -150,8 +153,8 @@ impl ClusterLb for FilterStateReaderLb {
     };
     let bytes = ctx.get_filter_state_bytes(BYTES_KEY);
     let typed = ctx.get_filter_state_typed(TYPED_KEY);
-    let bytes_match = bytes.as_ref().map(|b| b.as_slice()) == Some(BYTES_VALUE);
-    let typed_match = typed.as_ref().map(|b| b.as_slice()) == Some(TYPED_VALUE);
+    let bytes_match = bytes.as_deref() == Some(BYTES_VALUE);
+    let typed_match = typed.as_deref() == Some(TYPED_VALUE);
     if !bytes_match || !typed_match {
       envoy_log_info!(
         "filter_state_reader: mismatch — bytes_match={} typed_match={}",
@@ -200,10 +203,13 @@ impl Cluster for FilterStateWriterCluster {
     envoy_cluster.pre_init_complete();
   }
 
-  fn new_load_balancer(&self, _envoy_lb: &dyn EnvoyClusterLoadBalancer) -> Box<dyn ClusterLb> {
-    Box::new(FilterStateWriterLb {
+  fn new_load_balancer(
+    &self,
+    _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+  ) -> Option<Box<dyn ClusterLb>> {
+    Some(Box::new(FilterStateWriterLb {
       hosts: self.hosts.clone(),
-    })
+    }))
   }
 }
 
@@ -214,7 +220,7 @@ struct FilterStateWriterLb {
 impl ClusterLb for FilterStateWriterLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let Some(ctx) = context else {

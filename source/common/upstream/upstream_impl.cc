@@ -29,6 +29,7 @@
 #include "envoy/network/dns.h"
 #include "envoy/network/transport_socket.h"
 #include "envoy/registry/registry.h"
+#include "envoy/router/router.h"
 #include "envoy/secret/secret_manager.h"
 #include "envoy/server/filter_config.h"
 #include "envoy/server/transport_socket_config.h"
@@ -37,6 +38,7 @@
 #include "envoy/upstream/health_checker.h"
 #include "envoy/upstream/upstream.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/common/dns_utils.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/enum_to_int.h"
@@ -54,6 +56,7 @@
 #include "source/common/network/resolver_impl.h"
 #include "source/common/network/socket_option_factory.h"
 #include "source/common/network/socket_option_impl.h"
+#include "source/common/network/utility.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/queue_policy/queue_policy_base.h"
@@ -114,6 +117,7 @@ resolvePendingRqQueuePolicy(
   RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(queue_policy_config.typed_config(),
                                                           server_context.messageValidationVisitor(),
                                                           *factory_config));
+  // This instance is only used to run factory-specific validation.
   auto queue = factory->createQueuePolicy(*factory_config, stat_prefix,
                                           server_context.messageValidationVisitor());
   RETURN_IF_NOT_OK(queue.status());
@@ -179,6 +183,23 @@ parseExtensionProtocolOptions(
     RETURN_IF_NOT_OK_REF(object_or_error.status());
     if (object_or_error.value() != nullptr) {
       options[name] = std::move(object_or_error.value());
+    }
+  }
+
+  // The workers create the connection pools of the cluster, so the factory of the upstream config
+  // creates what they share here, on the main thread.
+  if (config.has_upstream_config()) {
+    const auto* factory =
+        Config::Utility::getFactory<Router::GenericConnPoolFactory>(config.upstream_config());
+    if (factory != nullptr) {
+      auto object_or_error = factory->createClusterOptions(config.upstream_config().typed_config(),
+                                                           factory_context.serverFactoryContext());
+      RETURN_IF_NOT_OK_REF(object_or_error.status());
+      if (object_or_error.value() != nullptr &&
+          !options.try_emplace(factory->name(), std::move(object_or_error.value())).second) {
+        return absl::InvalidArgumentError(
+            fmt::format("protocol options for '{}' are already configured", factory->name()));
+      }
     }
   }
 
@@ -289,6 +310,21 @@ buildClusterSocketOptions(const envoy::config::cluster::v3::Cluster& cluster_con
   return cluster_options;
 }
 
+// Validates that an upstream bind source address with a configured network namespace can actually
+// be entered. This is only done at config load time when the bind config opts in via
+// `validate_network_namespaces`, so that a misconfigured (e.g. non-existent) network namespace is
+// rejected here rather than causing a connection failure later.
+absl::Status validateBindNetworkNamespace(const Network::Address::InstanceConstSharedPtr& address) {
+#if defined(__linux__)
+  if (address != nullptr && address->networkNamespace().has_value()) {
+    return Network::Utility::validateNetworkNamespace(*address->networkNamespace());
+  }
+#else
+  (void)address;
+#endif
+  return absl::OkStatus();
+}
+
 void appendBindAddressNoPortOption(UpstreamLocalAddress& upstream_local_address) {
   if (!Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.upstream_bind_config_fix_port_exhaustion")) {
@@ -322,6 +358,9 @@ parseBindConfig(::Envoy::OptRef<const envoy::config::core::v3::BindConfig> bind_
           ::Envoy::Network::Address::resolveProtoSocketAddress(bind_config->source_address());
       RETURN_IF_NOT_OK_REF(address_or_error.status());
       upstream_local_address.address_ = address_or_error.value();
+      if (bind_config->validate_network_namespaces()) {
+        RETURN_IF_NOT_OK(validateBindNetworkNamespace(upstream_local_address.address_));
+      }
     }
     upstream_local_address.socket_options_ = std::make_shared<Network::ConnectionSocket::Options>();
 
@@ -338,6 +377,9 @@ parseBindConfig(::Envoy::OptRef<const envoy::config::core::v3::BindConfig> bind_
           ::Envoy::Network::Address::resolveProtoSocketAddress(extra_source_address.address());
       RETURN_IF_NOT_OK_REF(address_or_error.status());
       extra_upstream_local_address.address_ = address_or_error.value();
+      if (bind_config->validate_network_namespaces()) {
+        RETURN_IF_NOT_OK(validateBindNetworkNamespace(extra_upstream_local_address.address_));
+      }
 
       extra_upstream_local_address.socket_options_ =
           std::make_shared<::Envoy::Network::ConnectionSocket::Options>();
@@ -363,6 +405,9 @@ parseBindConfig(::Envoy::OptRef<const envoy::config::core::v3::BindConfig> bind_
           ::Envoy::Network::Address::resolveProtoSocketAddress(additional_source_address);
       RETURN_IF_NOT_OK_REF(address_or_error.status());
       additional_upstream_local_address.address_ = address_or_error.value();
+      if (bind_config->validate_network_namespaces()) {
+        RETURN_IF_NOT_OK(validateBindNetworkNamespace(additional_upstream_local_address.address_));
+      }
       additional_upstream_local_address.socket_options_ =
           std::make_shared<::Envoy::Network::ConnectionSocket::Options>();
       ::Envoy::Network::Socket::appendOptions(additional_upstream_local_address.socket_options_,
@@ -400,7 +445,9 @@ parseBindConfig(::Envoy::OptRef<const envoy::config::core::v3::BindConfig> bind_
 absl::StatusOr<Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr>
 createUpstreamLocalAddressSelector(
     const envoy::config::cluster::v3::Cluster& cluster_config,
-    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config) {
+    const std::optional<envoy::config::core::v3::BindConfig>& bootstrap_bind_config,
+    Server::Configuration::ServerFactoryContext& server_context,
+    ProtobufMessage::ValidationVisitor& validation_visitor, Stats::Scope& stats_scope) {
 
   // Use the cluster bind config if specified. This completely overrides the
   // bootstrap bind config when present.
@@ -483,8 +530,20 @@ createUpstreamLocalAddressSelector(
           buildClusterSocketOptions(cluster_config, bootstrap_bind_config.value_or(
                                                         envoy::config::core::v3::BindConfig{})));
   RETURN_IF_NOT_OK_REF(config_or_error.status());
-  auto selector_or_error = local_address_selector_factory->createLocalAddressSelector(
-      config_or_error.value(), cluster_name);
+
+  ProtobufTypes::MessagePtr selector_config =
+      local_address_selector_factory->createEmptyConfigProto();
+  RELEASE_ASSERT(selector_config != nullptr, "");
+  // Factories that declare google.protobuf.Empty take no config, and the typed_config was only
+  // used to look them up, so there is nothing to unpack.
+  if (local_address_selector_config != nullptr &&
+      selector_config->GetTypeName() != "google.protobuf.Empty") {
+    RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+        local_address_selector_config->typed_config(), validation_visitor, *selector_config));
+  }
+  auto selector_or_error = local_address_selector_factory->createLocalAddressSelectorWithConfig(
+      *selector_config, server_context, stats_scope, config_or_error.value(), cluster_config.name(),
+      !cluster_config.has_upstream_bind_config());
   RETURN_IF_NOT_OK_REF(selector_or_error.status());
   return selector_or_error.value();
 }
@@ -601,9 +660,8 @@ HostDescriptionImplBase::HostDescriptionImplBase(
                                               Config::MetadataFilters::get().ENVOY_LB,
                                               Config::MetadataEnvoyLbKeys::get().CANARY)
                   .bool_value()),
-      endpoint_metadata_(endpoint_metadata),
-      endpoint_metadata_hash_(endpoint_metadata ? MessageUtil::hash(*endpoint_metadata) : 0),
-      locality_metadata_(locality_metadata), locality_(std::move(locality)),
+      endpoint_metadata_(endpoint_metadata), locality_metadata_(locality_metadata),
+      locality_(std::move(locality)),
       locality_zone_stat_name_(locality_->zone(), cluster->statsScope().symbolTable()),
       priority_(priority),
       // TODO(wbpcode): This should be resolved.
@@ -919,14 +977,17 @@ void HostSetImpl::updateHosts(PrioritySet::UpdateHostsParams&& update_hosts_para
     ASSERT(overprovisioning_factor.value() > 0);
     overprovisioning_factor_ = overprovisioning_factor.value();
   }
-  hosts_ = std::move(update_hosts_params.hosts);
-  healthy_hosts_ = std::move(update_hosts_params.healthy_hosts);
-  degraded_hosts_ = std::move(update_hosts_params.degraded_hosts);
-  excluded_hosts_ = std::move(update_hosts_params.excluded_hosts);
-  hosts_per_locality_ = std::move(update_hosts_params.hosts_per_locality);
-  healthy_hosts_per_locality_ = std::move(update_hosts_params.healthy_hosts_per_locality);
-  degraded_hosts_per_locality_ = std::move(update_hosts_params.degraded_hosts_per_locality);
-  excluded_hosts_per_locality_ = std::move(update_hosts_params.excluded_hosts_per_locality);
+  // A snapshot leaves the flat views null; the subclass that adopts it serves them.
+  if (update_hosts_params.snapshot == nullptr) {
+    hosts_ = std::move(update_hosts_params.hosts);
+    healthy_hosts_ = std::move(update_hosts_params.healthy_hosts);
+    degraded_hosts_ = std::move(update_hosts_params.degraded_hosts);
+    excluded_hosts_ = std::move(update_hosts_params.excluded_hosts);
+    hosts_per_locality_ = std::move(update_hosts_params.hosts_per_locality);
+    healthy_hosts_per_locality_ = std::move(update_hosts_params.healthy_hosts_per_locality);
+    degraded_hosts_per_locality_ = std::move(update_hosts_params.degraded_hosts_per_locality);
+    excluded_hosts_per_locality_ = std::move(update_hosts_params.excluded_hosts_per_locality);
+  }
   locality_weights_ = std::move(locality_weights);
 
   runUpdateCallbacks(hosts_added, hosts_removed);
@@ -948,7 +1009,8 @@ HostSetImpl::updateHostsParams(HostVectorConstSharedPtr hosts,
                                         std::move(hosts_per_locality),
                                         std::move(healthy_hosts_per_locality),
                                         std::move(degraded_hosts_per_locality),
-                                        std::move(excluded_hosts_per_locality)};
+                                        std::move(excluded_hosts_per_locality),
+                                        nullptr};
 }
 
 PrioritySet::UpdateHostsParams HostSetImpl::updateHostsParams(const HostSet& host_set) {
@@ -995,11 +1057,11 @@ void PrioritySetImpl::updateHosts(uint32_t priority, UpdateHostsParams&& update_
                                   const HostVector& hosts_added, const HostVector& hosts_removed,
                                   std::optional<bool> weighted_priority_health,
                                   std::optional<uint32_t> overprovisioning_factor,
-                                  HostMapConstSharedPtr cross_priority_host_map) {
+                                  HostLookupMapConstSharedPtr cross_priority_host_map) {
   // Update cross priority host map first. In this way, when the update callbacks of the priority
   // set are executed, the latest host map can always be obtained.
   if (cross_priority_host_map != nullptr) {
-    const_cross_priority_host_map_ = std::move(cross_priority_host_map);
+    cross_priority_host_map_ = std::move(cross_priority_host_map);
   }
 
   // Ensure that we have a HostSet for the given priority.
@@ -1026,12 +1088,29 @@ void PrioritySetImpl::batchHostUpdate(BatchUpdateCb& callback) {
   runUpdateCallbacks(net_hosts_added, net_hosts_removed);
 }
 
+HostSetImplPtr PrioritySetImpl::createHostSet(uint32_t priority,
+                                              std::optional<bool> weighted_priority_health,
+                                              std::optional<uint32_t> overprovisioning_factor) {
+  if (host_set_factory_ != nullptr) {
+    return host_set_factory_(priority, weighted_priority_health, overprovisioning_factor);
+  }
+  return std::make_unique<HostSetImpl>(priority, weighted_priority_health, overprovisioning_factor);
+}
+
+void PrioritySetImpl::setHostSetFactory(HostSetFactory factory) {
+  if (!host_sets_.empty()) {
+    IS_ENVOY_BUG("host set factory set after host sets were created");
+    return;
+  }
+  host_set_factory_ = factory;
+}
+
 void PrioritySetImpl::BatchUpdateScope::updateHosts(
     uint32_t priority, PrioritySet::UpdateHostsParams&& update_hosts_params,
     LocalityWeightsConstSharedPtr locality_weights, const HostVector& hosts_added,
     const HostVector& hosts_removed, std::optional<bool> weighted_priority_health,
     std::optional<uint32_t> overprovisioning_factor,
-    HostMapConstSharedPtr cross_priority_host_map) {
+    HostLookupMapConstSharedPtr cross_priority_host_map) {
   // We assume that each call updates a different priority.
   ASSERT(!priorities_.contains(priority));
   priorities_.insert(priority);
@@ -1055,7 +1134,7 @@ void MainPrioritySetImpl::updateHosts(uint32_t priority, UpdateHostsParams&& upd
                                       const HostVector& hosts_removed,
                                       std::optional<bool> weighted_priority_health,
                                       std::optional<uint32_t> overprovisioning_factor,
-                                      HostMapConstSharedPtr cross_priority_host_map) {
+                                      HostLookupMapConstSharedPtr cross_priority_host_map) {
   ASSERT(cross_priority_host_map == nullptr,
          "External cross-priority host map is meaningless to MainPrioritySetImpl");
   updateCrossPriorityHostMap(priority, hosts_added, hosts_removed);
@@ -1065,13 +1144,28 @@ void MainPrioritySetImpl::updateHosts(uint32_t priority, UpdateHostsParams&& upd
                                overprovisioning_factor);
 }
 
-HostMapConstSharedPtr MainPrioritySetImpl::crossPriorityHostMap() const {
-  // Check if the host set in the main thread PrioritySet has been updated.
+void MainPrioritySetImpl::batchHostUpdate(BatchUpdateCb& callback) {
+  Cleanup cleanup([this]() { pending_cross_priority_hosts_added_.clear(); });
+  PrioritySetImpl::batchHostUpdate(callback);
+}
+
+HostLookupMapConstSharedPtr MainPrioritySetImpl::crossPriorityHostMap() const {
+  // Check if the host set in the main thread PrioritySet has been updated. This is only pending
+  // for the flat backing. The persistent backing publishes a snapshot on every update.
   if (mutable_cross_priority_host_map_ != nullptr) {
     const_cross_priority_host_map_ = std::move(mutable_cross_priority_host_map_);
     ASSERT(mutable_cross_priority_host_map_ == nullptr);
+    cross_priority_host_map_ = std::make_shared<FlatHostLookupMap>(const_cross_priority_host_map_);
   }
-  return const_cross_priority_host_map_;
+  return cross_priority_host_map_;
+}
+
+void MainPrioritySetImpl::usePersistentCrossPriorityHostMap() {
+  if (mutable_cross_priority_host_map_ != nullptr || !cross_priority_host_map_->empty()) {
+    IS_ENVOY_BUG("persistent cross priority host map selected after hosts were added");
+    return;
+  }
+  use_persistent_cross_priority_host_map_ = true;
 }
 
 void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
@@ -1079,6 +1173,38 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
                                                      const HostVector& hosts_removed) {
   if (hosts_added.empty() && hosts_removed.empty()) {
     // No new hosts have been added and no old hosts have been removed.
+    return;
+  }
+
+  if (use_persistent_cross_priority_host_map_) {
+    for (const auto& host : hosts_removed) {
+      const auto host_address = addressToString(host->address());
+      const HostSharedPtr* existing_host = persistent_cross_priority_host_map_.find(host_address);
+      // Only delete from the current priority to protect from situations where
+      // the add operation was already executed and has already moved the metadata of the host
+      // from a higher priority value to a lower priority value.
+      if (existing_host != nullptr && (*existing_host)->priority() == priority) {
+        persistent_cross_priority_host_map_.erase(host_address);
+        if (!pending_cross_priority_hosts_added_.empty()) {
+          if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
+              pending != pending_cross_priority_hosts_added_.end()) {
+            persistent_cross_priority_host_map_.insert(host_address, std::move(pending->second));
+            pending_cross_priority_hosts_added_.erase(pending);
+          }
+        }
+      }
+    }
+
+    for (const auto& host : hosts_added) {
+      const auto host_address = addressToString(host->address());
+      if (!persistent_cross_priority_host_map_.insert(host_address, host) && batchUpdateActive()) {
+        pending_cross_priority_hosts_added_.try_emplace(host_address, host);
+      }
+    }
+
+    // Snapshots share structure with the map, so publishing one is O(1).
+    cross_priority_host_map_ =
+        std::make_shared<PersistentHostLookupMap>(persistent_cross_priority_host_map_);
     return;
   }
 
@@ -1097,13 +1223,24 @@ void MainPrioritySetImpl::updateCrossPriorityHostMap(uint32_t priority,
       // the add operation was already executed and has already moved the metadata of the host
       // from a higher priority value to a lower priority value.
       if (existing_host->second->priority() == priority) {
-        mutable_cross_priority_host_map_->erase(host_address);
+        mutable_cross_priority_host_map_->erase(existing_host);
+        if (!pending_cross_priority_hosts_added_.empty()) {
+          if (auto pending = pending_cross_priority_hosts_added_.find(host_address);
+              pending != pending_cross_priority_hosts_added_.end()) {
+            mutable_cross_priority_host_map_->emplace(host_address, std::move(pending->second));
+            pending_cross_priority_hosts_added_.erase(pending);
+          }
+        }
       }
     }
   }
 
   for (const auto& host : hosts_added) {
-    mutable_cross_priority_host_map_->insert({addressToString(host->address()), host});
+    const auto host_address = addressToString(host->address());
+    if (!mutable_cross_priority_host_map_->emplace(host_address, host).second &&
+        batchUpdateActive()) {
+      pending_cross_priority_hosts_added_.try_emplace(host_address, host);
+    }
   }
 }
 
@@ -1158,8 +1295,7 @@ createOptions(const envoy::config::cluster::v3::Cluster& config,
                : std::nullopt),
           config.protocol_selection() ==
               envoy::config::cluster::v3::Cluster::USE_DOWNSTREAM_PROTOCOL,
-          config.has_http2_protocol_options(), factory_context.serverFactoryContext(),
-          factory_context.messageValidationVisitor());
+          config.has_http2_protocol_options(), factory_context);
   RETURN_IF_NOT_OK_REF(options_or_error.status());
   return options_or_error.value();
 }
@@ -1322,9 +1458,11 @@ ClusterInfoImpl::ClusterInfoImpl(
           factory_context.serverFactoryContext().clusterManager().clusterCircuitBreakersStatNames(),
           factory_context.serverFactoryContext().mainThreadDispatcher()),
       maintenance_mode_runtime_key_(absl::StrCat("upstream.maintenance_mode.", name_)),
-      upstream_local_address_selector_(
-          THROW_OR_RETURN_VALUE(createUpstreamLocalAddressSelector(config, bind_config),
-                                Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr)),
+      upstream_local_address_selector_(THROW_OR_RETURN_VALUE(
+          createUpstreamLocalAddressSelector(config, bind_config, server_context,
+                                             factory_context.messageValidationVisitor(),
+                                             *stats_scope_),
+          Envoy::Upstream::UpstreamLocalAddressSelectorConstSharedPtr)),
       upstream_config_(config.has_upstream_config()
                            ? std::make_unique<envoy::config::core::v3::TypedExtensionConfig>(
                                  config.upstream_config())
@@ -1385,6 +1523,7 @@ ClusterInfoImpl::ClusterInfoImpl(
           config.connection_pool_per_downstream_connection()),
       warm_hosts_(!config.health_checks().empty() &&
                   common_lb_config_->ignore_new_hosts_until_first_hc()),
+      wait_for_warm_on_init_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, wait_for_warm_on_init, true)),
       set_local_interface_name_on_upstream_connections_(
           config.upstream_connection_options().set_local_interface_name_on_upstream_connections()),
       added_via_api_(added_via_api),
@@ -1429,8 +1568,7 @@ ClusterInfoImpl::ClusterInfoImpl(
   if (config.has_load_balancing_policy() ||
       config.lb_policy() == envoy::config::cluster::v3::Cluster::LOAD_BALANCING_POLICY_CONFIG) {
     // If load_balancing_policy is set we will use it directly, ignoring lb_policy.
-
-    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, server_context), creation_status);
+    SET_AND_RETURN_IF_NOT_OK(configureLbPolicies(config, upstream_context_), creation_status);
   } else {
     // If load_balancing_policy is not set, we will try to convert legacy lb_policy
     // to load_balancing_policy and use it.
@@ -1535,7 +1673,7 @@ ClusterInfoImpl::ClusterInfoImpl(
           network_filter_config_provider_manager_->createDynamicFilterConfigProvider(
               proto_config.config_discovery(), proto_config.name(), server_context,
               upstream_context_, factory_context.serverFactoryContext().clusterManager(),
-              is_terminal, "network", nullptr));
+              is_terminal, "network", nullptr, ""));
       continue;
     }
 
@@ -1578,7 +1716,7 @@ ClusterInfoImpl::ClusterInfoImpl(
 // Configures the load balancer based on config.load_balancing_policy
 absl::Status
 ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& config,
-                                     Server::Configuration::ServerFactoryContext& context) {
+                                     Server::Configuration::UpstreamFactoryContext& context) {
   // Check if load_balancing_policy is set first.
   if (!config.has_load_balancing_policy()) {
     return absl::InvalidArgumentError("cluster: field load_balancing_policy need to be set");
@@ -1609,11 +1747,11 @@ ClusterInfoImpl::configureLbPolicies(const envoy::config::cluster::v3::Cluster& 
       // Load and validate the configuration.
       auto proto_message = factory->createEmptyConfigProto();
       RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
-          policy.typed_extension_config().typed_config(), context.messageValidationVisitor(),
-          *proto_message));
+          policy.typed_extension_config().typed_config(),
+          context.serverFactoryContext().messageValidationVisitor(), *proto_message));
 
       load_balancer_factory_ = factory;
-      auto lb_config_or_error = factory->loadConfig(context, *proto_message);
+      auto lb_config_or_error = factory->createLoadBalancerConfig(context, *proto_message);
       RETURN_IF_NOT_OK_REF(lb_config_or_error.status());
       load_balancer_config_ = std::move(lb_config_or_error.value());
       break;
@@ -1738,21 +1876,20 @@ absl::StatusOr<bool> validateTransportSocketSupportsQuic(
 
 ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& cluster,
                                  ClusterFactoryContext& cluster_context,
-                                 absl::Status& creation_status)
+                                 absl::Status& creation_status, HostSetFactory host_set_factory)
     : init_manager_(fmt::format("Cluster {}", cluster.name())),
       init_watcher_("ClusterImplBase", [this]() { onInitDone(); }),
       runtime_(cluster_context.serverFactoryContext().runtime()),
-      wait_for_warm_on_init_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(cluster, wait_for_warm_on_init, true)),
       random_(cluster_context.serverFactoryContext().api().randomGenerator()),
-      local_cluster_(
-          cluster_context.serverFactoryContext().clusterManager().localClusterName().value_or("") ==
-          cluster.name()),
       const_metadata_shared_pool_(Config::Metadata::getConstMetadataSharedPool(
           cluster_context.serverFactoryContext().singletonManager(),
           cluster_context.serverFactoryContext().mainThreadDispatcher())),
       const_locality_shared_pool_(LocalityPool::getConstLocalitySharedPool(
           cluster_context.serverFactoryContext().singletonManager(),
-          cluster_context.serverFactoryContext().mainThreadDispatcher())) {
+          cluster_context.serverFactoryContext().mainThreadDispatcher())),
+      local_cluster_(
+          cluster_context.serverFactoryContext().clusterManager().localClusterName().value_or("") ==
+          cluster.name()) {
   auto& server_context = cluster_context.serverFactoryContext();
 
   auto stats_scope = generateStatsScope(cluster, server_context);
@@ -1769,9 +1906,24 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
   if (cluster.has_transport_socket_matcher()) {
     matcher = makeOptRefFromPtr(&cluster.transport_socket_matcher());
   }
+  // The cluster being replaced, if any, is still active while its successor is built on the main
+  // thread, so its unchanged transport socket factories can be reused.
+  const TransportSocketMatcherImpl* previous_matcher = nullptr;
+  uint64_t socket_reuse_key = 0;
+  if (!cluster.transport_socket_matches().empty() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")) {
+    socket_reuse_key = TransportSocketMatcherImpl::reuseKey(cluster);
+    OptRef<const Cluster> previous_cluster =
+        server_context.clusterManager().getActiveCluster(cluster.name());
+    if (previous_cluster.has_value()) {
+      previous_matcher = dynamic_cast<const TransportSocketMatcherImpl*>(
+          &previous_cluster->info()->transportSocketMatcher());
+    }
+  }
   auto socket_matcher_or_error = TransportSocketMatcherImpl::create(
       cluster.transport_socket_matches(), matcher, *transport_factory_context_,
-      socket_factory_or_error.value(), *stats_scope);
+      socket_factory_or_error.value(), *stats_scope, previous_matcher, socket_reuse_key);
   SET_AND_RETURN_IF_NOT_OK(socket_matcher_or_error.status(), creation_status);
   auto socket_matcher = std::move(*socket_matcher_or_error);
   const bool matcher_supports_alpn = socket_matcher->allMatchesSupportAlpn();
@@ -1822,6 +1974,9 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
 #endif
   }
 
+  if (host_set_factory != nullptr) {
+    priority_set_.setHostSetFactory(host_set_factory);
+  }
   // Create the default (empty) priority set before registering callbacks to
   // avoid getting an update the first time it is accessed.
   priority_set_.getOrCreateHostSet(0);
@@ -1836,10 +1991,11 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
         uint32_t excluded_hosts = 0;
         uint32_t hosts = 0;
         for (const auto& host_set : prioritySet().hostSetsPerPriority()) {
-          hosts += host_set->hosts().size();
-          healthy_hosts += host_set->healthyHosts().size();
-          degraded_hosts += host_set->degradedHosts().size();
-          excluded_hosts += host_set->excludedHosts().size();
+          const HostCounts counts = host_set->hostCounts();
+          hosts += counts.hosts;
+          healthy_hosts += counts.healthy;
+          degraded_hosts += counts.degraded;
+          excluded_hosts += counts.excluded;
         }
         info_->endpointStats().membership_total_.set(hosts);
         info_->endpointStats().membership_healthy_.set(healthy_hosts);
@@ -1894,6 +2050,15 @@ ClusterImplBase::partitionHostsPerLocality(const HostsPerLocality& hosts) {
                          std::move(filtered_clones[2]));
 }
 
+PrioritySet::UpdateHostsParams
+HostSetImpl::snapshotUpdateHostsParams(HostSetSnapshotConstSharedPtr snapshot) {
+  PrioritySet::UpdateHostsParams params;
+  params.snapshot = std::move(snapshot);
+  return params;
+}
+
+bool HostSetImpl::excludedByHealthFlags(const Host& host) { return excludeBasedOnHealthFlag(host); }
+
 bool ClusterInfoImpl::maintenanceMode() const {
   return runtime_.snapshot().featureEnabled(maintenance_mode_runtime_key_, 0);
 }
@@ -1936,10 +2101,7 @@ void ClusterImplBase::onPreInitComplete() {
 void ClusterImplBase::onInitDone() {
   info()->configUpdateStats().warming_state_.set(0);
   if (health_checker_ && pending_initialize_health_checks_ == 0) {
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.health_check_after_cluster_warming")) {
-      health_checker_->start();
-    }
+    health_checker_->start();
     for (auto& host_set : prioritySet().hostSetsPerPriority()) {
       for (auto& host : host_set->hosts()) {
         if (host->disableActiveHealthCheck()) {
@@ -2047,10 +2209,6 @@ absl::Status ClusterImplBase::parseDropOverloadConfig(
 void ClusterImplBase::setHealthChecker(const HealthCheckerSharedPtr& health_checker) {
   ASSERT(!health_checker_);
   health_checker_ = health_checker;
-  if (!Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.health_check_after_cluster_warming")) {
-    health_checker_->start();
-  }
   health_checker_->addHostCheckCompleteCb(
       [this](const HostSharedPtr& host, HealthTransition changed_state, HealthState) -> void {
         // If we get a health check completion that resulted in a state change, signal to
@@ -2084,8 +2242,26 @@ void ClusterImplBase::reloadHealthyHosts(const HostSharedPtr& host) {
   reloadHealthyHostsHelper(host);
 }
 
-void ClusterImplBase::reloadHealthyHostsHelper(const HostSharedPtr&) {
+void ClusterImplBase::reloadHealthyHostsHelper(const HostSharedPtr& host) {
   const auto& host_sets = prioritySet().hostSetsPerPriority();
+
+  // A health change re-partitions only the host's priority. A null host comes from
+  // finishInitialization() and re-partitions every priority.
+  if (host != nullptr &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.incremental_health_transition")) {
+    const uint32_t priority = host->priority();
+    if (priority < host_sets.size()) {
+      const auto& host_set = host_sets[priority];
+      prioritySet().updateHosts(
+          priority,
+          HostSetImpl::partitionHosts(host_set->hostsPtr(), host_set->hostsPerLocalityPtr()),
+          host_set->localityWeights(), {}, {}, std::nullopt, std::nullopt);
+      return;
+    }
+    IS_ENVOY_BUG(fmt::format("health change for host at priority {} beyond {} host sets", priority,
+                             host_sets.size()));
+  }
+
   for (size_t priority = 0; priority < host_sets.size(); ++priority) {
     const auto& host_set = host_sets[priority];
     // TODO(htuch): Can we skip these copies by exporting out const shared_ptr from HostSet?
@@ -2476,7 +2652,8 @@ void PriorityStateManager::updateClusterPrioritySet(
 bool BaseDynamicClusterImpl::updateDynamicHostList(
     const HostVector& new_hosts, HostVector& current_priority_hosts,
     HostVector& hosts_added_to_current_priority, HostVector& hosts_removed_from_current_priority,
-    const HostMap& all_hosts, const absl::flat_hash_set<std::string>& all_new_hosts) {
+    absl::FunctionRef<HostSharedPtr(const std::string&)> host_lookup,
+    const absl::flat_hash_set<std::string>& all_new_hosts) {
   uint64_t max_host_weight = 1;
 
   // Did hosts change?
@@ -2514,13 +2691,13 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   for (const HostSharedPtr& host : new_hosts) {
     // To match a new host with an existing host means comparing their addresses.
     const auto host_address_string = addressToString(host->address());
-    auto existing_host = all_hosts.find(host_address_string);
-    const bool existing_host_found = existing_host != all_hosts.end();
+    const HostSharedPtr existing_host = host_lookup(host_address_string);
+    const bool existing_host_found = existing_host != nullptr;
 
     // Clear any pending deletion flag on an existing host in case it came back while it was
     // being stabilized. We will set it again below if needed.
     if (existing_host_found) {
-      existing_host->second->healthFlagClear(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
+      existing_host->healthFlagClear(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
     }
 
     // Check if in-place host update should be skipped, i.e. when the following criteria are met
@@ -2529,25 +2706,25 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     //   but the health check address is different.
     const bool health_check_address_changed =
         (health_checker_ != nullptr && existing_host_found &&
-         *existing_host->second->healthCheckAddress() != *host->healthCheckAddress());
+         *existing_host->healthCheckAddress() != *host->healthCheckAddress());
     bool locality_changed = false;
-    locality_changed = (existing_host_found &&
-                        (!LocalityEqualTo()(host->locality(), existing_host->second->locality())));
+    locality_changed =
+        (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
     if (locality_changed) {
-      hosts_with_updated_locality_for_current_priority.emplace(existing_host->first);
+      hosts_with_updated_locality_for_current_priority.emplace(host_address_string);
     }
 
     const bool active_health_check_flag_changed =
         (health_checker_ != nullptr && existing_host_found &&
-         existing_host->second->disableActiveHealthCheck() != host->disableActiveHealthCheck());
+         existing_host->disableActiveHealthCheck() != host->disableActiveHealthCheck());
     if (active_health_check_flag_changed) {
-      hosts_with_active_health_check_flag_changed.emplace(existing_host->first);
+      hosts_with_active_health_check_flag_changed.emplace(host_address_string);
     }
     const bool endpoint_hostname_changed =
-        (existing_host_found && host->hostname() != existing_host->second->hostname());
+        (existing_host_found && host->hostname() != existing_host->hostname());
     const bool health_check_hostname_changed =
         (existing_host_found && health_checker_ != nullptr &&
-         host->hostnameForHealthChecks() != existing_host->second->hostnameForHealthChecks());
+         host->hostnameForHealthChecks() != existing_host->hostnameForHealthChecks());
     const bool hostname_changed = endpoint_hostname_changed || health_check_hostname_changed;
     const bool skip_inplace_host_update = health_check_address_changed || locality_changed ||
                                           active_health_check_flag_changed || hostname_changed;
@@ -2556,14 +2733,14 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     // host's health check flag and metadata. Afterwards, the host is pushed back into the
     // final_hosts, i.e. hosts that should be preserved in the current priority.
     if (existing_host_found && !skip_inplace_host_update) {
-      existing_hosts_for_current_priority.emplace(existing_host->first);
+      existing_hosts_for_current_priority.emplace(host_address_string);
       // If we find a host matched based on address, we keep it. However we do change weight
       // inline so do that here.
       if (host->weight() > max_host_weight) {
         max_host_weight = host->weight();
       }
-      if (existing_host->second->weight() != host->weight()) {
-        existing_host->second->weight(host->weight());
+      if (existing_host->weight() != host->weight()) {
+        existing_host->weight(host->weight());
         // We do full host set rebuilds so that load balancers can do pre-computation of data
         // structures based on host weight. This may become a performance problem in certain
         // deployments so it is runtime feature guarded and may also need to be configurable
@@ -2571,32 +2748,35 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
         hosts_changed = true;
       }
 
-      hosts_changed |= updateEdsHealthFlag(*host, *existing_host->second);
+      hosts_changed |= updateEdsHealthFlag(*host, *existing_host);
 
-      // Did metadata change? Compare cached hashes for O(1) comparison.
-      const bool metadata_changed = host->metadataHash() != existing_host->second->metadataHash();
+      // Did metadata change? Hosts built through the metadata pool share one object when their
+      // metadata serializes to the same bytes. Other hosts, such as those of DNS clusters, hold
+      // their own copies, and distinct objects can still hold equal metadata, so hashes decide.
+      const bool metadata_changed = host->metadata() != existing_host->metadata() &&
+                                    host->metadataHash() != existing_host->metadataHash();
 
       if (metadata_changed) {
         // First, update the entire metadata for the endpoint.
-        existing_host->second->metadata(host->metadata());
+        existing_host->metadata(host->metadata());
 
         // Also, given that the canary attribute of an endpoint is derived from its metadata
         // (e.g.: from envoy.lb/canary), we do a blind update here since it's cheaper than testing
         // to see if it actually changed. We must update this besides just updating the metadata,
         // because it'll be used by the router filter to compute upstream stats.
-        existing_host->second->canary(host->canary());
+        existing_host->canary(host->canary());
 
         // If metadata changed, we need to rebuild. See github issue #3810.
         hosts_changed = true;
       }
 
       // Did the priority change?
-      if (host->priority() != existing_host->second->priority()) {
-        existing_host->second->priority(host->priority());
-        hosts_added_to_current_priority.emplace_back(existing_host->second);
+      if (host->priority() != existing_host->priority()) {
+        existing_host->priority(host->priority());
+        hosts_added_to_current_priority.emplace_back(existing_host);
       }
 
-      final_hosts.push_back(existing_host->second);
+      final_hosts.push_back(existing_host);
     } else {
       new_hosts_for_current_priority.emplace(host_address_string);
       if (host->weight() > max_host_weight) {
@@ -2612,10 +2792,10 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
           // If there's an existing host, use the same active health-status.
           // The existing host can be marked PENDING_ACTIVE_HC or
           // ACTIVE_HC_TIMEOUT if it is also marked with FAILED_ACTIVE_HC.
-          ASSERT(!existing_host->second->healthFlagGet(Host::HealthFlag::PENDING_ACTIVE_HC) ||
-                 existing_host->second->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
-          ASSERT(!existing_host->second->healthFlagGet(Host::HealthFlag::ACTIVE_HC_TIMEOUT) ||
-                 existing_host->second->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+          ASSERT(!existing_host->healthFlagGet(Host::HealthFlag::PENDING_ACTIVE_HC) ||
+                 existing_host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+          ASSERT(!existing_host->healthFlagGet(Host::HealthFlag::ACTIVE_HC_TIMEOUT) ||
+                 existing_host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
 
           constexpr uint32_t active_hc_statuses_mask =
               enumToInt(Host::HealthFlag::FAILED_ACTIVE_HC) |
@@ -2623,7 +2803,7 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
               enumToInt(Host::HealthFlag::PENDING_ACTIVE_HC) |
               enumToInt(Host::HealthFlag::ACTIVE_HC_TIMEOUT);
 
-          const uint32_t existing_host_statuses = existing_host->second->healthFlagsGetAll();
+          const uint32_t existing_host_statuses = existing_host->healthFlagsGetAll();
           host->healthFlagsSetAll(existing_host_statuses & active_hc_statuses_mask);
         } else {
           // No previous known host, mark it as failed active HC.

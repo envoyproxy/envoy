@@ -9,7 +9,8 @@ External Authorization
 
 The external authorization network filter calls an external authorization service to check if the
 incoming request is authorized or not. If the request is deemed unauthorized by the network filter
-then the connection will be closed.
+then the connection will be closed, unless :ref:`shadow mode
+<config_network_filters_ext_authz_shadow_mode>` is enabled.
 
 .. tip::
   It is recommended that this filter is configured first in the filter chain so that requests are
@@ -103,6 +104,9 @@ The network filter outputs statistics in the *config.ext_authz.* namespace.
   cx_closed, Counter, Total connections that were closed.
   active, Gauge, Total currently active requests in transit to the authorization service.
 
+See :ref:`Shadow Mode <config_network_filters_ext_authz_shadow_mode>` for how these counters behave
+when the filter is configured not to close the connection.
+
 TLS Alert on Denial
 -------------------
 
@@ -117,6 +121,41 @@ The TLS alert is only sent when:
 * Authorization is denied either due to explicit denial or error with ``failure_mode_allow`` set to ``false``.
 
 For non-TLS connections, the connection is closed without sending an alert.
+
+.. _config_network_filters_ext_authz_shadow_mode:
+
+Shadow Mode
+-----------
+
+When :ref:`shadow_mode <envoy_v3_api_field_extensions.filters.network.ext_authz.v3.ExtAuthz.shadow_mode>`
+is set to ``true``, the filter still calls the authorization service but never closes the connection.
+The decision is written to the connection's :ref:`FilterState
+<arch_overview_data_sharing_between_filters>` under ``envoy.filters.network.ext_authz``, so a
+subsequent filter can read it and decide whether to enforce it. This allows a new authorization
+service to run alongside the enforcing one and have its decisions compared before it is trusted to
+reject traffic.
+
+.. attention::
+
+  Shadow mode disables enforcement in this filter. Traffic is allowed whatever the authorization
+  service returns, so a subsequent filter has to read the decision and close the connection for a
+  denial to take effect.
+
+The ``denied`` and ``error`` counters are incremented as usual, while ``cx_closed`` is not, since
+no connection is closed. ``failure_mode_allowed`` is not incremented either, because traffic is
+allowed by shadow mode rather than by ``failure_mode_allow``. No TLS alert is sent, whatever
+:ref:`send_tls_alert_on_denial
+<envoy_v3_api_field_extensions.filters.network.ext_authz.v3.ExtAuthz.send_tls_alert_on_denial>` is
+set to.
+
+The recorded decision exposes a ``check_result`` field (``OK``, ``DENIED`` or ``ERROR``) and, on a
+denial, the ``status_code`` returned by the authorization service. It is available in access logs,
+either as JSON or field by field:
+
+.. code-block:: none
+
+  %FILTER_STATE(envoy.filters.network.ext_authz:PLAIN)%
+  %FILTER_STATE(envoy.filters.network.ext_authz:FIELD:check_result)%
 
 .. _config_network_filters_ext_authz_tcp_proxy:
 
@@ -168,8 +207,53 @@ provides access to client certificates when using :ref:`include_peer_certificate
 .. attention::
 
   The ``ON_DOWNSTREAM_DATA`` mode is not suitable for server-first protocols where the server sends
-  the initial greeting (e.g., SMTP, MySQL, POP3). For such protocols, use the default ``IMMEDIATE``
-  mode and accept that upstream connections may be established before authorization completes.
+  the initial greeting (e.g., SMTP, MySQL, POP3). To authorize these connections before opening
+  an upstream connection, use ``check_on_new_connection`` as described below.
+
+Authorization-driven routing for server-first protocols
+-------------------------------------------------------
+
+Enable :ref:`check_on_new_connection
+<envoy_v3_api_field_extensions.filters.network.ext_authz.v3.ExtAuthz.check_on_new_connection>`
+to authorize before TCP proxy selects its route, without waiting for downstream application data.
+
+For dynamic cluster selection, configure the filters in this order:
+
+* Network external authorization with ``check_on_new_connection: true``.
+* :ref:`Set filter state <config_network_filters_set_filter_state>` with ``on_new_connection``
+  copying the authorization response metadata into ``envoy.tcp_proxy.cluster``.
+* TCP proxy with ``upstream_connect_mode: IMMEDIATE`` (the default).
+
+For example, if the authorization service returns a string ``cluster`` in its dynamic metadata,
+the set-filter-state configuration is:
+
+.. validated-code-block:: yaml
+  :type-name: envoy.extensions.filters.network.set_filter_state.v3.Config
+
+  on_new_connection:
+  - object_key: envoy.tcp_proxy.cluster
+    format_string:
+      text_format_source:
+        inline_string: "%DYNAMIC_METADATA(envoy.filters.network.ext_authz:cluster)%"
+      omit_empty_values: true
+    skip_if_empty: true
+
+Choose an appropriate TCP proxy fallback cluster for connections allowed without routing metadata,
+such as when authorization is disabled or fails open.
+
+.. attention::
+
+  Authorization does not wait for the downstream TLS handshake to complete, even when
+  :ref:`include_peer_certificate
+  <envoy_v3_api_field_extensions.filters.network.ext_authz.v3.ExtAuthz.include_peer_certificate>`
+  is enabled. Do not use this option with policies that require authenticated client certificate
+  attributes, such as the source principal or peer certificate.
+
+  Metadata from subsequent network filters is also unavailable.
+
+This option sets ``envoy.tcp_proxy.receive_before_connect`` to allow downstream reads, including
+TLS handshake progress. An existing boolean ``true`` is preserved; ``false`` or an incorrectly
+typed value closes the connection.
 
 Metadata Context
 ----------------

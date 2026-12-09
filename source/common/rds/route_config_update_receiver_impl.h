@@ -42,7 +42,7 @@ public:
    * @param observer supplies the observer. This should have a lifetime that is at least as long as
    * the lifetime of this warmer.
    */
-  void setObserver(RouteConfigUpdateObserver& observer) { observer_.emplace(observer); }
+  void setObserver(OptRef<RouteConfigUpdateObserver> observer) { observer_ = observer; }
 
   /**
    * Creates the init manager that the resources of the update that is about to be built should warm
@@ -57,8 +57,8 @@ public:
   /**
    * Abort existing warming update to ensure the init watcher will never be notified.
    *
-   * NOTE: please ensure this is called before we update the warming state with the new update,
-   * because the destruction of the configuration may trigger the init manager to be notified
+   * NOTE: please ensure this is called before we update the warming state with the new update.
+   * Because the destruction of the configuration may trigger the init manager to be notified
    * synchronously and result in the onWarmed being called to a dirty/modifying warming state.
    */
   void abortWarming() {
@@ -110,21 +110,31 @@ private:
   std::string update_id_;
 };
 
-// The state of one route configuration: the proto it was built from, the parsed configuration and
-// the bookkeeping that goes with them.
+// The hashes that tell whether a route configuration changed. The hash of the deterministic
+// serialization finds an unchanged route configuration without MessageUtil::hash(), which still
+// decides when the bytes differ.
+struct ConfigHashes {
+  uint64_t hash{};
+  uint64_t serialized_hash{};
+};
+
+// The state of one route configuration: the route config Any, route config name,
+// the parsed configuration and the bookkeeping that goes with them.
 struct WarmingConfigState {
-  ProtobufTypes::MessagePtr route_config_proto_;
+  std::optional<Protobuf::Any> route_config_any_;
+  std::string route_config_name_;
   ConfigConstSharedPtr config_;
   std::string version_info_;
   // This will be nullopt if the state is generated from VHDS updates.
-  std::optional<uint64_t> last_config_hash_;
+  std::optional<ConfigHashes> last_config_hashes_;
   SystemTime last_updated_;
 
   void clear() {
-    route_config_proto_.reset();
+    route_config_any_.reset();
+    route_config_name_.clear();
     config_.reset();
     version_info_.clear();
-    last_config_hash_.reset();
+    last_config_hashes_.reset();
     last_updated_ = SystemTime{};
   }
 };
@@ -134,38 +144,47 @@ class RouteConfigUpdateReceiverImpl : public RouteConfigUpdateReceiver,
 public:
   RouteConfigUpdateReceiverImpl(ConfigTraits& config_traits, ProtoTraits& proto_traits,
                                 Server::Configuration::ServerFactoryContext& factory_context);
-
-  uint64_t getHash(const Protobuf::Message& rc) const { return MessageUtil::hash(rc); }
-  bool checkHash(uint64_t new_hash) const {
-    uint64_t last_config_hash = warming_state_.last_config_hash_.value_or(last_config_hash_);
-    return new_hash != last_config_hash;
+  ~RouteConfigUpdateReceiverImpl() override {
+    warmer_.setObserver({});
+    warmer_.abortWarming();
   }
+
+  // Returns the hashes of a route configuration that differs from the last update, or
+  // std::nullopt if it is unchanged. Equal route configurations can serialize differently, so an
+  // unchanged one also stores its serialized hash.
+  std::optional<ConfigHashes> changedConfigHashes(const Protobuf::Message& rc);
   // Builds a new route configuration and installs the init manager that its resources warm up
   // with, but doesn't warm anything up or publish anything yet. The caller finishes applying the
   // update and then calls startWarming(), which eventually publishes it.
-  void updateConfig(std::unique_ptr<Protobuf::Message> route_config_proto,
-                    std::optional<uint64_t> hash, absl::string_view version_info);
+  void updateConfig(const Protobuf::Message& route_config_proto, std::optional<ConfigHashes> hashes,
+                    absl::string_view version_info);
   // Warms up the route configuration built by the last updateConfig() call and publishes it once
   // it's ready. Note that this may happen before this method returns, i.e. synchronously, if there
   // is nothing to warm up.
   void startWarming() { warmer_.startWarming(); }
 
   // RouteConfigUpdateReceiver
-  bool onRdsUpdate(const Protobuf::Message& rc, const std::string& version_info) override;
-  void setObserver(RouteConfigUpdateObserver& observer) override { warmer_.setObserver(observer); }
+  absl::Status onRdsUpdate(const Protobuf::Message& rc, const std::string& version_info) override;
+  // The subscription gave up without publishing valid configuration.
+  // Recorded the same way a successful publish is, because from here on the two are
+  // equivalent: in both cases the owning init manager has stopped waiting.
+  void onRdsFailure() override { initialized_ = true; }
+  void setObserver(OptRef<RouteConfigUpdateObserver> observer) override {
+    warmer_.setObserver(observer);
+  }
   bool configWarming() const override { return warmer_.warming(); }
 
-  uint64_t configHash() const override { return last_config_hash_; }
+  uint64_t configHash() const override { return last_config_hashes_.hash; }
+  uint64_t serializedConfigHashForTest() const { return last_config_hashes_.serialized_hash; }
   const std::optional<RouteConfigProvider::ConfigInfo>& configInfo() const override;
-  const Protobuf::Message& protobufConfiguration() const override { return *route_config_proto_; }
   ConfigConstSharedPtr parsedConfiguration() const override { return config_; }
   SystemTime lastUpdated() const override { return last_updated_; }
 
 private:
   friend class Envoy::Router::RouteConfigUpdateReceiverImpl;
 
-  void updateState(std::unique_ptr<Protobuf::Message> route_config_proto,
-                   std::optional<uint64_t> hash, absl::string_view version_info,
+  void updateState(Protobuf::Any route_config_any, std::string route_config_name,
+                   std::optional<ConfigHashes> hashes, absl::string_view version_info,
                    ConfigConstSharedPtr config,
                    std::unique_ptr<Init::ManagerImpl> update_init_manager, std::string update_id);
 
@@ -175,13 +194,21 @@ private:
   ProtoTraits& proto_traits_;
   Server::Configuration::ServerFactoryContext& factory_context_;
   TimeSource& time_source_;
-  ProtobufTypes::MessagePtr route_config_proto_;
-  uint64_t last_config_hash_{0ull};
+  Protobuf::Any route_config_any_;
+  std::string route_config_name_;
+  ConfigHashes last_config_hashes_;
   SystemTime last_updated_;
   std::optional<RouteConfigProvider::ConfigInfo> config_info_;
   ConfigConstSharedPtr config_;
   ConfigWarmer warmer_;
   WarmingConfigState warming_state_;
+  // Whether anything still warms up with this receiver, i.e. whether the owning init manager is
+  // still waiting on it. Set once a configuration has been published, and also when the
+  // subscription gives up without publishing one - see onRdsFailure(). Note this is NOT the same
+  // as "a configuration has been published": readiness can be signalled without one, and an update
+  // that arrives afterwards must not hold its configuration back to warm up, because by then
+  // nothing is waiting for it and the listener is already serving.
+  bool initialized_{false};
 };
 
 } // namespace Rds

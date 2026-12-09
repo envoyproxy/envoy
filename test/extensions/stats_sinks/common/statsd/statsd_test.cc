@@ -21,7 +21,6 @@
 
 using testing::_;
 using testing::InSequence;
-using testing::Invoke;
 using testing::NiceMock;
 using testing::Return;
 
@@ -37,10 +36,15 @@ public:
   TcpStatsdSinkTest() {
     cluster_manager_.initializeClusters({"fake_cluster"}, {});
     cluster_manager_.initializeThreadLocalClusters({"fake_cluster"});
+    createSink(/*scale_histogram_units=*/false);
+  }
+
+  void createSink(bool scale_histogram_units) {
     sink_ =
         TcpStatsdSink::create(
             local_info_, "fake_cluster", tls_, cluster_manager_,
-            *(cluster_manager_.active_clusters_["fake_cluster"]->info_->stats_store_.rootScope()))
+            *(cluster_manager_.active_clusters_["fake_cluster"]->info_->stats_store_.rootScope()),
+            getDefaultPrefix(), scale_histogram_units)
             .value();
   }
 
@@ -68,7 +72,7 @@ TEST_F(TcpStatsdSinkTest, EmptyFlush) {
   InSequence s;
   expectCreateConnection();
   EXPECT_CALL(*connection_, write(BufferString(""), _));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 }
 
 TEST_F(TcpStatsdSinkTest, BasicFlow) {
@@ -103,7 +107,7 @@ TEST_F(TcpStatsdSinkTest, BasicFlow) {
                                                "envoy.test_gauge:2|g\n"
                                                "envoy.test_host_gauge:4|g\n"),
                                   _));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   connection_->runHighWatermarkCallbacks();
   connection_->runLowWatermarkCallbacks();
@@ -116,13 +120,14 @@ TEST_F(TcpStatsdSinkTest, BasicFlow) {
   NiceMock<Stats::MockHistogram> timer;
   timer.name_ = "test_timer";
   EXPECT_CALL(*connection_, write(BufferString("envoy.test_timer:5|ms\n"), _));
-  sink_->onHistogramComplete(timer, 5);
+  sink_->onHistogramComplete(timer, 5, {});
 
   EXPECT_CALL(*connection_, close(Network::ConnectionCloseType::NoFlush));
   tls_.shutdownThread();
 }
 
 TEST_F(TcpStatsdSinkTest, SiSuffix) {
+  createSink(/*scale_histogram_units=*/true);
   InSequence s;
   expectCreateConnection();
 
@@ -131,28 +136,72 @@ TEST_F(TcpStatsdSinkTest, SiSuffix) {
   items.unit_ = Stats::Histogram::Unit::Unspecified;
 
   EXPECT_CALL(*connection_, write(BufferString("envoy.items:1|ms\n"), _));
-  sink_->onHistogramComplete(items, 1);
+  sink_->onHistogramComplete(items, 1, {});
+  // Unscaled samples keep their integer representation however large they are.
+  EXPECT_CALL(*connection_, write(BufferString("envoy.items:1234567|ms\n"), _));
+  sink_->onHistogramComplete(items, 1234567, {});
 
   NiceMock<Stats::MockHistogram> information;
   information.name_ = "information";
   information.unit_ = Stats::Histogram::Unit::Bytes;
 
   EXPECT_CALL(*connection_, write(BufferString("envoy.information:2|ms\n"), _));
-  sink_->onHistogramComplete(information, 2);
+  sink_->onHistogramComplete(information, 2, {});
+  EXPECT_CALL(*connection_, write(BufferString("envoy.information:2097152|ms\n"), _));
+  sink_->onHistogramComplete(information, 2097152, {});
 
   NiceMock<Stats::MockHistogram> duration_micro;
   duration_micro.name_ = "duration";
   duration_micro.unit_ = Stats::Histogram::Unit::Microseconds;
 
-  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:3|ms\n"), _));
-  sink_->onHistogramComplete(duration_micro, 3);
+  // Microseconds are scaled to milliseconds.
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:0.003|ms\n"), _));
+  sink_->onHistogramComplete(duration_micro, 3, {});
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:1.5|ms\n"), _));
+  sink_->onHistogramComplete(duration_micro, 1500, {});
+  // Large scaled samples keep full precision and never use scientific notation.
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:1234567.891|ms\n"), _));
+  sink_->onHistogramComplete(duration_micro, 1234567891, {});
+
+  NiceMock<Stats::MockHistogram> duration_nano;
+  duration_nano.name_ = "duration";
+  duration_nano.unit_ = Stats::Histogram::Unit::Nanoseconds;
+
+  // Nanoseconds are scaled to milliseconds without losing the sub-microsecond part.
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:0.0407|ms\n"), _));
+  sink_->onHistogramComplete(duration_nano, 40700, {});
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:3.943277|ms\n"), _));
+  sink_->onHistogramComplete(duration_nano, 3943277, {});
 
   NiceMock<Stats::MockHistogram> duration_milli;
   duration_milli.name_ = "duration";
   duration_milli.unit_ = Stats::Histogram::Unit::Milliseconds;
 
   EXPECT_CALL(*connection_, write(BufferString("envoy.duration:4|ms\n"), _));
-  sink_->onHistogramComplete(duration_milli, 4);
+  sink_->onHistogramComplete(duration_milli, 4, {});
+
+  EXPECT_CALL(*connection_, close(Network::ConnectionCloseType::NoFlush));
+  tls_.shutdownThread();
+}
+
+// Unit scaling is off by default: every sample is reported unscaled with an ms suffix.
+TEST_F(TcpStatsdSinkTest, HistogramUnitScalingOffByDefault) {
+  InSequence s;
+  expectCreateConnection();
+
+  NiceMock<Stats::MockHistogram> duration_micro;
+  duration_micro.name_ = "duration";
+  duration_micro.unit_ = Stats::Histogram::Unit::Microseconds;
+
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:1500|ms\n"), _));
+  sink_->onHistogramComplete(duration_micro, 1500, {});
+
+  NiceMock<Stats::MockHistogram> duration_nano;
+  duration_nano.name_ = "duration";
+  duration_nano.unit_ = Stats::Histogram::Unit::Nanoseconds;
+
+  EXPECT_CALL(*connection_, write(BufferString("envoy.duration:40700|ms\n"), _));
+  sink_->onHistogramComplete(duration_nano, 40700, {});
 
   EXPECT_CALL(*connection_, close(Network::ConnectionCloseType::NoFlush));
   tls_.shutdownThread();
@@ -166,7 +215,7 @@ TEST_F(TcpStatsdSinkTest, ScaledPercent) {
   items.unit_ = Stats::Histogram::Unit::Percent;
 
   EXPECT_CALL(*connection_, write(BufferString("envoy.items:0.5|h\n"), _));
-  sink_->onHistogramComplete(items, Stats::Histogram::PercentScale / 2);
+  sink_->onHistogramComplete(items, Stats::Histogram::PercentScale / 2, {});
 
   EXPECT_CALL(*connection_, close(Network::ConnectionCloseType::NoFlush));
   tls_.shutdownThread();
@@ -186,10 +235,10 @@ TEST_F(TcpStatsdSinkTest, NoHost) {
   EXPECT_CALL(cluster_manager_.thread_local_cluster_, tcpConn_(_))
       .WillOnce(Return(conn_info))
       .WillOnce(Return(conn_info));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   // Flush again to make sure we correctly drain the buffer and the output buffer is empty.
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 }
 
 TEST_F(TcpStatsdSinkTest, WithCustomPrefix) {
@@ -206,7 +255,7 @@ TEST_F(TcpStatsdSinkTest, WithCustomPrefix) {
 
   expectCreateConnection();
   EXPECT_CALL(*connection_, write(BufferString("test_prefix.test_counter:1|c\n"), _));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 }
 
 TEST_F(TcpStatsdSinkTest, BufferReallocate) {
@@ -220,16 +269,15 @@ TEST_F(TcpStatsdSinkTest, BufferReallocate) {
   snapshot_.counters_.resize(2000, {1, counter});
 
   expectCreateConnection();
-  EXPECT_CALL(*connection_, write(_, _))
-      .WillOnce(Invoke([](Buffer::Instance& buffer, bool) -> void {
-        std::string compare;
-        for (int i = 0; i < 2000; i++) {
-          compare += "envoy.test_counter:1|c\n";
-        }
-        EXPECT_EQ(compare, buffer.toString());
-        buffer.drain(buffer.length());
-      }));
-  sink_->flush(snapshot_);
+  EXPECT_CALL(*connection_, write(_, _)).WillOnce([](Buffer::Instance& buffer, bool) -> void {
+    std::string compare;
+    for (int i = 0; i < 2000; i++) {
+      compare += "envoy.test_counter:1|c\n";
+    }
+    EXPECT_EQ(compare, buffer.toString());
+    buffer.drain(buffer.length());
+  });
+  sink_->flush(snapshot_, {});
 }
 
 TEST_F(TcpStatsdSinkTest, Overflow) {
@@ -245,7 +293,7 @@ TEST_F(TcpStatsdSinkTest, Overflow) {
   cluster_manager_.active_clusters_["fake_cluster"]
       ->info_->trafficStats()
       ->upstream_cx_tx_bytes_buffered_.set(1024 * 1024 * 17);
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   // Lower and make sure we write.
   cluster_manager_.active_clusters_["fake_cluster"]
@@ -253,14 +301,14 @@ TEST_F(TcpStatsdSinkTest, Overflow) {
       ->upstream_cx_tx_bytes_buffered_.set(1024 * 1024 * 15);
   expectCreateConnection();
   EXPECT_CALL(*connection_, write(BufferString("envoy.test_counter:1|c\n"), _));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   // Raise and make sure we don't write and kill connection.
   cluster_manager_.active_clusters_["fake_cluster"]
       ->info_->trafficStats()
       ->upstream_cx_tx_bytes_buffered_.set(1024 * 1024 * 17);
   EXPECT_CALL(*connection_, close(Network::ConnectionCloseType::NoFlush));
-  sink_->flush(snapshot_);
+  sink_->flush(snapshot_, {});
 
   EXPECT_EQ(2UL, cluster_manager_.active_clusters_["fake_cluster"]
                      ->info_->stats_store_.counter("statsd.cx_overflow")
@@ -280,12 +328,12 @@ TEST_F(TcpStatsdSinkTest, LargeStatNameNoOverflow) {
 
   expectCreateConnection();
   EXPECT_CALL(*connection_, write(_, _))
-      .WillOnce(Invoke([&large_name](Buffer::Instance& buffer, bool) -> void {
+      .WillOnce([&large_name](Buffer::Instance& buffer, bool) -> void {
         std::string compare = fmt::format("envoy.{}:1|c\n", large_name);
         EXPECT_EQ(compare, buffer.toString());
         buffer.drain(buffer.length());
-      }));
-  sink_->flush(snapshot_);
+      });
+  sink_->flush(snapshot_, {});
 }
 
 } // namespace

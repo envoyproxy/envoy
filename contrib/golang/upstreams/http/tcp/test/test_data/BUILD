@@ -1,4 +1,4 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_binary")
+load("@rules_go//go:def.bzl", "go_binary")
 
 licenses(["notice"])  # Apache 2
 
@@ -18,6 +18,7 @@ go_binary(
         "//contrib/golang/upstreams/http/tcp/test/test_data/add_data",
         "//contrib/golang/upstreams/http/tcp/test/test_data/buffered",
         "//contrib/golang/upstreams/http/tcp/test/test_data/header_op",
+        "//contrib/golang/upstreams/http/tcp/test/test_data/large_request",
         "//contrib/golang/upstreams/http/tcp/test/test_data/local_reply",
         "//contrib/golang/upstreams/http/tcp/test/test_data/panic",
         "//contrib/golang/upstreams/http/tcp/test/test_data/property",

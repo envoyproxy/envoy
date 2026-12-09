@@ -31,6 +31,10 @@ using Http::LowerCaseString;
 class ExtProcLocalReplyStreamingIntegrationTest : public ExtProcIntegrationTest {
 public:
   void SetUp() override {
+    // Increase the per-message timeout to tolerate integration test scheduling delays. These tests
+    // exercise streamed local responses, while message timeout behavior is tested separately.
+    // The default timeout is 200ms.
+    proto_config_.mutable_message_timeout()->set_seconds(2);
     if (!IsEnvoyGrpc()) {
       GTEST_SKIP()
           << "Google gRPC client is not supported for local reply streaming integration tests";
@@ -122,7 +126,17 @@ TEST_P(ExtProcLocalReplyStreamingIntegrationTest, LocalHeadersOnlyRequestAndResp
   sendLocalResponseBody(true);
 
   ASSERT_TRUE(response->waitForEndStream());
-  ASSERT_EQ(response->body(), "local response body");
+  EXPECT_EQ("200", response->headers().getStatusValue()) << response->debugState();
+  ASSERT_EQ(response->body(), "local response body")
+      << response->debugState() << "\next_proc counters:"
+      << "\n  message_timeouts="
+      << test_server_->counter("http.config_test.ext_proc.message_timeouts")->value()
+      << "\n  streams_failed="
+      << test_server_->counter("http.config_test.ext_proc.streams_failed")->value()
+      << "\n  spurious_msgs_received="
+      << test_server_->counter("http.config_test.ext_proc.spurious_msgs_received")->value()
+      << "\n  immediate_responses_sent="
+      << test_server_->counter("http.config_test.ext_proc.immediate_responses_sent")->value();
   verifyDownstreamResponse(*response, 200);
 }
 
@@ -328,6 +342,8 @@ TEST_P(ExtProcLocalReplyStreamingIntegrationTest, RequestWithBodyDuplexAndLocalR
   ASSERT_TRUE(response->waitForEndStream());
   ASSERT_EQ(response->body(), "bbbbcccccccc");
   verifyDownstreamResponse(*response, 200);
+  // ext_proc is the terminal filter of a local response: the request does not go upstream.
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
 }
 
 TEST_P(ExtProcLocalReplyStreamingIntegrationTest,
@@ -441,6 +457,31 @@ TEST_P(ExtProcLocalReplyStreamingIntegrationTest, TimeoutWaitingForLocalResponse
   timeSystem().advanceTimeWaitImpl(std::chrono::milliseconds(12000));
 
   ASSERT_TRUE(response->waitForReset());
+}
+
+// Regression test for a streamed immediate response whose headers omit the mandatory `:status`
+// pseudo-header. Previously the header map was passed straight to encodeHeaders() and tripped an
+// ENVOY_BUG in debug builds; the filter now rejects it and surfaces the configured
+// `status_on_error` (default 500) to the downstream client.
+TEST_P(ExtProcLocalReplyStreamingIntegrationTest, LocalResponseHeadersMissingStatus) {
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+  auto response = sendDownstreamRequest(std::nullopt);
+
+  processGenericMessage(
+      *grpc_upstreams_[0], true, [](const ProcessingRequest&, ProcessingResponse& resp) {
+        auto* local_response_headers =
+            resp.mutable_streamed_immediate_response()->mutable_headers_response();
+        local_response_headers->set_end_of_stream(true);
+        // Deliberately omit `:status` so the header map is invalid as an HTTP response.
+        auto* header = local_response_headers->mutable_headers()->add_headers();
+        header->set_key("x-some-other-header");
+        header->set_raw_value("no");
+        return true;
+      });
+
+  ASSERT_TRUE(response->waitForEndStream());
+  verifyDownstreamResponse(*response, 500);
 }
 
 } // namespace

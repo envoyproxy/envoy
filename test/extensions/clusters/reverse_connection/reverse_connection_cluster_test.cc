@@ -1,6 +1,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "envoy/common/callback.h"
@@ -33,6 +34,7 @@
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_cat.h"
@@ -40,9 +42,12 @@
 #include "gtest/gtest.h"
 
 using testing::_;
+using testing::ElementsAre;
+using testing::IsEmpty;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
+using testing::UnorderedElementsAre;
 
 namespace Envoy {
 namespace Extensions {
@@ -78,6 +83,14 @@ public:
 
 class ReverseConnectionClusterTest : public Event::TestUsingSimulatedTime, public testing::Test {
 public:
+  std::unique_ptr<TestScopedStaticReloadableFeaturesRuntime> listener_drain_runtime_;
+
+  void setListenerDrainGuard(bool enabled) {
+    listener_drain_runtime_.reset();
+    listener_drain_runtime_ = std::make_unique<TestScopedStaticReloadableFeaturesRuntime>(
+        std::vector<std::pair<std::string, bool>>{{"reverse_tunnel_listener_drain", enabled}});
+  }
+
   ReverseConnectionClusterTest() {
     // Set up the stats scope.
     stats_scope_ = Stats::ScopeSharedPtr(stats_store_.createScope("test_scope."));
@@ -108,6 +121,7 @@ public:
   // Set up the upstream extension components (socket interface and extension).
   void setupUpstreamExtension() {
     // Create the socket interface.
+    extension_.reset();
     socket_interface_ =
         std::make_unique<BootstrapReverseConnection::ReverseTunnelAcceptor>(server_context_);
 
@@ -161,9 +175,7 @@ public:
           membership_updated_.ready();
           return absl::OkStatus();
         });
-    ON_CALL(initialized_, ready()).WillByDefault(testing::Invoke([this] {
-      init_complete_ = true;
-    }));
+    ON_CALL(initialized_, ready()).WillByDefault([this] { init_complete_ = true; });
     cluster_->initialize([&]() {
       initialized_.ready();
       return absl::OkStatus();
@@ -207,12 +219,11 @@ public:
 
     // Let the extension create and own its TLS slot and manager to avoid duplicate timer/file
     // event creation.
-    NiceMock<Server::MockInstance> instance;
-    extension_->onServerInitialized(instance);
+    extension_->onWorkerThreadInitialized();
   }
 
   // Helper to add a socket to the manager for testing.
-  void addTestSocket(const std::string& node_id, const std::string& cluster_id) {
+  void addTestSocket(const std::string& node_id, const std::string& cluster_id, int fd = 123) {
     if (!socket_interface_) {
       return;
     }
@@ -225,7 +236,7 @@ public:
     // Create a mock socket. Timer and file event creation will use the ON_CALL defaults.
     auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
     auto mock_io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
-    EXPECT_CALL(*mock_io_handle, fdDoNotUse()).WillRepeatedly(Return(123));
+    EXPECT_CALL(*mock_io_handle, fdDoNotUse()).WillRepeatedly(Return(fd));
     EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_io_handle));
     socket->io_handle_ = std::move(mock_io_handle);
 
@@ -240,6 +251,45 @@ public:
 
   // Helper method to call cleanup since this class is a friend of RevConCluster.
   void callCleanup() { cluster_->cleanup(); }
+
+  // The hosts each priority set update added and removed, in order.
+  struct HostUpdate {
+    Upstream::HostVector added;
+    Upstream::HostVector removed;
+  };
+
+  void recordHostUpdates() {
+    host_update_cb_ = cluster_->prioritySet().addPriorityUpdateCb(
+        [this](uint32_t, const Upstream::HostVector& added, const Upstream::HostVector& removed) {
+          host_updates_.push_back({added, removed});
+          return absl::OkStatus();
+        });
+  }
+
+  // Holds the callbacks posted to the main thread until runPosted().
+  void holdPosts() {
+    EXPECT_CALL(server_context_.dispatcher_, post(_)).WillRepeatedly([this](Event::PostCb cb) {
+      posted_.push_back(std::move(cb));
+    });
+  }
+
+  void runPosted() {
+    std::vector<Event::PostCb> posted = std::move(posted_);
+    posted_.clear();
+    for (auto& cb : posted) {
+      cb();
+    }
+  }
+
+  Upstream::HostConstSharedPtr chooseNode(const std::string& node_id) {
+    NiceMock<Network::MockConnection> connection;
+    TestLoadBalancerContext lb_context(&connection, "x-remote-node-id", node_id);
+    return RevConCluster::LoadBalancer(cluster_).chooseHost(&lb_context).host;
+  }
+
+  const Upstream::HostVector& priorityHosts() {
+    return cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  }
 
   // Helper method to create LoadBalancerFactory instance for testing.
   std::unique_ptr<RevConCluster::LoadBalancerFactory> createLoadBalancerFactory() {
@@ -262,6 +312,9 @@ public:
   ReadyWatcher initialized_;
   Event::MockTimer* cleanup_timer_;
   ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
+  ::Envoy::Common::CallbackHandlePtr host_update_cb_;
+  std::vector<HostUpdate> host_updates_;
+  std::vector<Event::PostCb> posted_;
   bool init_complete_{false};
 
   // Real thread local slot and registry for reverse connection testing.
@@ -350,6 +403,25 @@ TEST_F(ReverseConnectionClusterTest, BadConfigWithWrongLbPolicy) {
                             "cluster: LB policy ROUND_ROBIN is not valid for Cluster type "
                             "envoy.clusters.reverse_connection. Only 'CLUSTER_PROVIDED' is allowed "
                             "with cluster type 'REVERSE_CONNECTION'");
+}
+
+TEST_F(ReverseConnectionClusterTest, BadConfigFromBaseClusterInitialization) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    eds_cluster_config:
+      service_name: service_foo
+    cluster_type:
+      name: envoy.clusters.reverse_connection
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+        cleanup_interval: 10s
+        host_id_format: "%REQ(x-remote-node-id)%"
+  )EOF";
+
+  EXPECT_THROW_WITH_MESSAGE(setupFromYaml(yaml, false), EnvoyException,
+                            "eds_cluster_config set in a non-EDS cluster");
 }
 
 TEST_F(ReverseConnectionClusterTest, BasicSetup) {
@@ -583,7 +655,7 @@ TEST_F(ReverseConnectionClusterTest, SocketInterfaceWrongType) {
       return "envoy.bootstrap.reverse_tunnel.upstream_socket_interface";
     }
 
-    Server::BootstrapExtensionPtr
+    Server::BootstrapExtensionCreationResult
     createBootstrapExtension(const Protobuf::Message&,
                              Server::Configuration::ServerFactoryContext&) override {
       return nullptr;
@@ -795,6 +867,69 @@ TEST_F(ReverseConnectionClusterTest, HostReuse) {
   }
 }
 
+TEST_F(ReverseConnectionClusterTest, DrainingNodeCannotReuseCachedHost) {
+  setListenerDrainGuard(true);
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.reverse_connection
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+        host_id_format: "%REQ(x-remote-node-id)%"
+  )EOF";
+
+  setupFromYaml(yaml);
+  setupUpstreamExtension();
+  setupThreadLocalSlot();
+  addTestSocket("test-node", "test-cluster");
+  auto* socket_manager = socket_interface_->getLocalRegistry()->socketManager();
+  ASSERT_NE(socket_manager, nullptr);
+  auto draining_socket = socket_manager->getConnectionSocket("test-node");
+  ASSERT_NE(draining_socket, nullptr);
+
+  EXPECT_CALL(server_context_.dispatcher_, post(_));
+  RevConCluster::LoadBalancer lb(cluster_);
+  NiceMock<Network::MockConnection> connection;
+  TestLoadBalancerContext lb_context(&connection, "x-remote-node-id", "test-cluster");
+  auto original_host = lb.chooseHost(&lb_context).host;
+  ASSERT_NE(original_host, nullptr);
+  auto& all_tunnels_draining =
+      cluster_->info()->statsScope().counterFromString("upstream_rq_all_tunnels_draining");
+  EXPECT_EQ(all_tunnels_draining.value(), 0);
+
+  socket_manager->markSocketDraining(123);
+  EXPECT_EQ(lb.chooseHost(&lb_context).host, nullptr);
+  EXPECT_EQ(all_tunnels_draining.value(), 1);
+  lb_context.downstream_headers_ = Http::RequestHeaderMapPtr{
+      new Http::TestRequestHeaderMapImpl{{"x-remote-node-id", "test-node"}}};
+  EXPECT_EQ(lb.chooseHost(&lb_context).host, nullptr);
+  EXPECT_EQ(all_tunnels_draining.value(), 2);
+  EXPECT_NE(socket_manager->getLifecycleInfo(123), nullptr);
+
+  // Disabling the guard restores cached-host selection, without counting a draining-node miss.
+  setListenerDrainGuard(false);
+  EXPECT_EQ(lb.chooseHost(&lb_context).host, original_host);
+  lb_context.downstream_headers_ = Http::RequestHeaderMapPtr{
+      new Http::TestRequestHeaderMapImpl{{"x-remote-node-id", "test-cluster"}}};
+  EXPECT_EQ(lb.chooseHost(&lb_context).host, original_host);
+  EXPECT_EQ(all_tunnels_draining.value(), 2);
+  setListenerDrainGuard(true);
+
+  // A healthy replacement may reuse the host while the original tunnel is still draining.
+  addTestSocket("test-node", "test-cluster", 124);
+  EXPECT_EQ(lb.chooseHost(&lb_context).host, original_host);
+  EXPECT_EQ(all_tunnels_draining.value(), 2);
+
+  // Unknown keys still create a fallback host and must not count as an all-draining miss.
+  EXPECT_CALL(server_context_.dispatcher_, post(_));
+  lb_context.downstream_headers_ = Http::RequestHeaderMapPtr{
+      new Http::TestRequestHeaderMapImpl{{"x-remote-node-id", "unknown-node"}}};
+  EXPECT_NE(lb.chooseHost(&lb_context).host, nullptr);
+  EXPECT_EQ(all_tunnels_draining.value(), 2);
+}
+
 // Test different hosts for different UUIDs.
 TEST_F(ReverseConnectionClusterTest, DifferentHostsForDifferentUUIDs) {
   const std::string yaml = R"EOF(
@@ -995,6 +1130,103 @@ TEST_F(ReverseConnectionClusterTest, TestCleanupWithUsedHosts) {
   handle1.reset();
 }
 
+// A cleanup() that runs while hosts are queued adds them in its own update and keeps them, and the
+// late add then changes nothing, so the priority set holds each host once.
+TEST_F(ReverseConnectionClusterTest, CleanupBeforeQueuedHostsAreAdded) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.reverse_connection
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+        host_id_format: "%REQ(x-remote-node-id)%"
+  )EOF";
+
+  setupFromYaml(yaml);
+  setupUpstreamExtension();
+  setupThreadLocalSlot();
+  recordHostUpdates();
+  holdPosts();
+
+  auto host1 = chooseNode("node-1");
+  auto host2 = chooseNode("node-2");
+  ASSERT_NE(host1, nullptr);
+  ASSERT_NE(host2, nullptr);
+
+  EXPECT_CALL(*cleanup_timer_, enableTimer(std::chrono::milliseconds(60000), nullptr));
+  callCleanup();
+  ASSERT_EQ(host_updates_.size(), 1);
+  EXPECT_THAT(host_updates_[0].added, UnorderedElementsAre(host1, host2));
+  EXPECT_THAT(host_updates_[0].removed, IsEmpty());
+  EXPECT_THAT(priorityHosts(), UnorderedElementsAre(host1, host2));
+  EXPECT_EQ(chooseNode("node-1"), host1);
+  EXPECT_EQ(chooseNode("node-2"), host2);
+
+  // The cleanup emptied the queue, so the next new host posts its own add.
+  auto host3 = chooseNode("node-3");
+  ASSERT_NE(host3, nullptr);
+  EXPECT_EQ(posted_.size(), 2);
+
+  // The first add finds the queue holding only the new host, and the second finds it empty.
+  runPosted();
+  ASSERT_EQ(host_updates_.size(), 2);
+  EXPECT_THAT(host_updates_[1].added, ElementsAre(host3));
+  EXPECT_THAT(priorityHosts(), UnorderedElementsAre(host1, host2, host3));
+}
+
+// cleanup() keeps a host for one round after a load balancer last chose it, which covers a
+// cleanup() between the host's creation and its connection pool taking a handle on it.
+TEST_F(ReverseConnectionClusterTest, CleanupKeepsChosenHostOneRound) {
+  const std::string yaml = R"EOF(
+    name: name
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.reverse_connection
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+        host_id_format: "%REQ(x-remote-node-id)%"
+  )EOF";
+
+  setupFromYaml(yaml);
+  setupUpstreamExtension();
+  setupThreadLocalSlot();
+  recordHostUpdates();
+  EXPECT_CALL(*cleanup_timer_, enableTimer(std::chrono::milliseconds(60000), nullptr)).Times(7);
+
+  // A host no pool holds yet survives the round after its creation. Choosing it again keeps it
+  // through the next round too, and the round after that removes it.
+  auto host1 = std::const_pointer_cast<Upstream::Host>(chooseNode("node-1"));
+  ASSERT_NE(host1, nullptr);
+  EXPECT_FALSE(host1->used());
+  callCleanup();
+  EXPECT_THAT(priorityHosts(), ElementsAre(host1));
+  EXPECT_EQ(chooseNode("node-1"), host1);
+  callCleanup();
+  EXPECT_THAT(priorityHosts(), ElementsAre(host1));
+  callCleanup();
+  EXPECT_THAT(priorityHosts(), IsEmpty());
+  ASSERT_FALSE(host_updates_.empty());
+  EXPECT_THAT(host_updates_.back().removed, ElementsAre(host1));
+
+  // The next request to the node creates a new host.
+  auto host2 = std::const_pointer_cast<Upstream::Host>(chooseNode("node-1"));
+  ASSERT_NE(host2, nullptr);
+  EXPECT_NE(host2, host1);
+
+  // A host a pool holds survives every round.
+  auto handle = host2->acquireHandle();
+  callCleanup();
+  callCleanup();
+  callCleanup();
+  EXPECT_THAT(priorityHosts(), ElementsAre(host2));
+  handle.reset();
+  callCleanup();
+  EXPECT_THAT(priorityHosts(), IsEmpty());
+}
+
 // LoadBalancerFactory tests.
 TEST_F(ReverseConnectionClusterTest, LoadBalancerFactory) {
   const std::string yaml = R"EOF(
@@ -1151,6 +1383,7 @@ public:
   // Set up the upstream extension components (socket interface and extension).
   void setupUpstreamExtension() {
     // Create the socket interface.
+    extension_.reset();
     socket_interface_ =
         std::make_unique<BootstrapReverseConnection::ReverseTunnelAcceptor>(server_context_);
 
@@ -1167,8 +1400,7 @@ public:
     }
 
     // Let the extension create and manage its own TLS slot and timer.
-    NiceMock<Server::MockInstance> instance;
-    extension_->onServerInitialized(instance);
+    extension_->onWorkerThreadInitialized();
 
     // Get the registered socket interface from the global registry and set up its extension.
     auto* registered_socket_interface =
@@ -2136,8 +2368,9 @@ TEST_F(ReverseConnectionClusterTest, HostCreationUpdatesMembership) {
 
   // Capture the callback posted to the dispatcher by chooseHost().
   Event::PostCb post_cb;
-  EXPECT_CALL(server_context_.dispatcher_, post(_))
-      .WillOnce(testing::Invoke([&post_cb](Event::PostCb cb) { post_cb = std::move(cb); }));
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).WillOnce([&post_cb](Event::PostCb cb) {
+    post_cb = std::move(cb);
+  });
 
   EXPECT_EQ(0UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
 
@@ -2184,8 +2417,9 @@ TEST_F(ReverseConnectionClusterTest, HostReuseDoesNotDoubleMembership) {
 
   Event::PostCb post_cb;
   // Expect exactly one post (for the first chooseHost only).
-  EXPECT_CALL(server_context_.dispatcher_, post(_))
-      .WillOnce(testing::Invoke([&post_cb](Event::PostCb cb) { post_cb = std::move(cb); }));
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).WillOnce([&post_cb](Event::PostCb cb) {
+    post_cb = std::move(cb);
+  });
 
   RevConCluster::LoadBalancer lb(cluster_);
   NiceMock<Network::MockConnection> connection;
@@ -2211,7 +2445,8 @@ TEST_F(ReverseConnectionClusterTest, HostReuseDoesNotDoubleMembership) {
   EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
 }
 
-// Verify that multiple distinct hosts each trigger a membership update.
+// Verify that hosts created before the main thread runs the posted add share one membership
+// update, and that a host created after it starts a new one.
 TEST_F(ReverseConnectionClusterTest, MultipleHostsMembershipUpdate) {
   const std::string yaml = R"EOF(
     name: name
@@ -2231,44 +2466,38 @@ TEST_F(ReverseConnectionClusterTest, MultipleHostsMembershipUpdate) {
   setupThreadLocalSlot();
   addTestSocket("node-a", "cluster-a");
   addTestSocket("node-b", "cluster-b");
+  recordHostUpdates();
+  holdPosts();
 
-  std::vector<Event::PostCb> post_cbs;
-  EXPECT_CALL(server_context_.dispatcher_, post(_))
-      .Times(2)
-      .WillRepeatedly(
-          testing::Invoke([&post_cbs](Event::PostCb cb) { post_cbs.push_back(std::move(cb)); }));
+  auto host_a = chooseNode("node-a");
+  auto host_b = chooseNode("node-b");
+  auto host_c = chooseNode("node-c");
+  ASSERT_NE(host_a, nullptr);
+  ASSERT_NE(host_b, nullptr);
+  ASSERT_NE(host_c, nullptr);
+  // A queued host is reused without queueing it again.
+  EXPECT_EQ(chooseNode("node-a"), host_a);
+  EXPECT_EQ(1UL, posted_.size());
+  EXPECT_THAT(host_updates_, IsEmpty());
+  EXPECT_THAT(priorityHosts(), IsEmpty());
 
-  RevConCluster::LoadBalancer lb(cluster_);
+  EXPECT_CALL(membership_updated_, ready());
+  runPosted();
+  ASSERT_EQ(1UL, host_updates_.size());
+  EXPECT_THAT(host_updates_[0].added, UnorderedElementsAre(host_a, host_b, host_c));
+  EXPECT_THAT(host_updates_[0].removed, IsEmpty());
+  EXPECT_THAT(priorityHosts(), UnorderedElementsAre(host_a, host_b, host_c));
+  EXPECT_EQ(3UL, cluster_->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
 
-  // Create host A.
-  {
-    NiceMock<Network::MockConnection> connection;
-    TestLoadBalancerContext lb_context(&connection);
-    lb_context.downstream_headers_ = Http::RequestHeaderMapPtr{
-        new Http::TestRequestHeaderMapImpl{{"x-remote-node-id", "node-a"}}};
-    auto result = lb.chooseHost(&lb_context);
-    ASSERT_NE(result.host, nullptr);
-  }
-
-  // Create host B.
-  {
-    NiceMock<Network::MockConnection> connection;
-    TestLoadBalancerContext lb_context(&connection);
-    lb_context.downstream_headers_ = Http::RequestHeaderMapPtr{
-        new Http::TestRequestHeaderMapImpl{{"x-remote-node-id", "node-b"}}};
-    auto result = lb.chooseHost(&lb_context);
-    ASSERT_NE(result.host, nullptr);
-  }
-
-  ASSERT_EQ(2UL, post_cbs.size());
-
-  // Run both posted callbacks.
-  EXPECT_CALL(membership_updated_, ready()).Times(2);
-  post_cbs[0]();
-  post_cbs[1]();
-
-  EXPECT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
-  EXPECT_EQ(2UL, cluster_->prioritySet().hostSetsPerPriority()[0]->healthyHosts().size());
+  // A host created after the add ran starts a new batch.
+  auto host_d = chooseNode("node-d");
+  ASSERT_NE(host_d, nullptr);
+  EXPECT_EQ(1UL, posted_.size());
+  EXPECT_CALL(membership_updated_, ready());
+  runPosted();
+  ASSERT_EQ(2UL, host_updates_.size());
+  EXPECT_THAT(host_updates_[1].added, ElementsAre(host_d));
+  EXPECT_THAT(priorityHosts(), UnorderedElementsAre(host_a, host_b, host_c, host_d));
 }
 
 // Verify that cleanup() removes stale hosts from the priority set.
@@ -2292,8 +2521,9 @@ TEST_F(ReverseConnectionClusterTest, CleanupRemovesHostsFromPrioritySet) {
   addTestSocket("stale-node", "stale-cluster");
 
   Event::PostCb post_cb;
-  EXPECT_CALL(server_context_.dispatcher_, post(_))
-      .WillOnce(testing::Invoke([&post_cb](Event::PostCb cb) { post_cb = std::move(cb); }));
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).WillOnce([&post_cb](Event::PostCb cb) {
+    post_cb = std::move(cb);
+  });
 
   RevConCluster::LoadBalancer lb(cluster_);
   NiceMock<Network::MockConnection> connection;
@@ -2309,9 +2539,12 @@ TEST_F(ReverseConnectionClusterTest, CleanupRemovesHostsFromPrioritySet) {
   post_cb();
   EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
 
-  // The host is not "used" (no active connection pool holds it), so cleanup should remove it.
+  // No connection pool holds the host, so the round after the one that clears its selection bit
+  // removes it.
+  EXPECT_CALL(*cleanup_timer_, enableTimer(_, _)).Times(2);
+  callCleanup();
+  EXPECT_EQ(1UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());
   EXPECT_CALL(membership_updated_, ready());
-  EXPECT_CALL(*cleanup_timer_, enableTimer(_, _));
   callCleanup();
 
   EXPECT_EQ(0UL, cluster_->prioritySet().hostSetsPerPriority()[0]->hosts().size());

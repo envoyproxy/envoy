@@ -1,5 +1,7 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/extensions/filters/udp/dns_filter/dns_filter.h"
 #include "source/extensions/network/dns_resolver/getaddrinfo/getaddrinfo.h"
 
@@ -126,14 +128,11 @@ static_resources:
                        Network::Test::getLoopbackAddressString(GetParam()));
   }
 
-  Network::Address::InstanceConstSharedPtr getListenerBindAddressAndPortNoThrow() {
+  Network::Address::InstanceConstSharedPtr getListenerBindAddressNoThrow() {
     auto addr = Network::Utility::parseInternetAddressAndPortNoThrow(
         fmt::format("{}:{}", Envoy::Network::Test::getLoopbackAddressUrlString(version_), 0),
         false);
 
-    ASSERT(addr != nullptr);
-
-    addr = Network::Test::findOrCheckFreePort(addr, Network::Socket::Type::Datagram);
     ASSERT(addr != nullptr && addr->ip() != nullptr);
 
     return addr;
@@ -148,6 +147,7 @@ address:
     address: {}
     port_value: 0
     protocol: udp
+enable_reuse_port: false
 listener_filters:
   name: "envoy.filters.udp.dns_filter"
   typed_config:
@@ -219,8 +219,9 @@ name: listener_1
 address:
   socket_address:
     address: {}
-    port_value: {}
+    port_value: 0
     protocol: udp
+enable_reuse_port: false
 listener_filters:
   name: "envoy.filters.udp.dns_filter"
   typed_config:
@@ -237,7 +238,7 @@ listener_filters:
               - 42.42.42.42
               - 2607:42:42::42:42
 )EOF",
-                              addr->ip()->addressAsString(), addr->ip()->port());
+                              addr->ip()->addressAsString());
     return TestUtility::parseYaml<envoy::config::listener::v3::Listener>(config);
   }
 
@@ -271,7 +272,10 @@ listener_filters:
     }
 
     config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-      auto addr_port = getListenerBindAddressAndPortNoThrow();
+      // Both listeners are given a port by the kernel, and do not reuse ports: with a port found
+      // in advance for one of them, the kernel could give the same port to the other, and with
+      // SO_REUSEPORT both would bind it and share the queries.
+      auto addr_port = getListenerBindAddressNoThrow();
       auto listener_0 = getListener0(addr_port);
       auto* listener0 = bootstrap.mutable_static_resources()->add_listeners();
       listener0->MergeFrom(listener_0);
@@ -288,7 +292,21 @@ listener_filters:
       bootstrap.mutable_static_resources()->add_listeners()->MergeFrom(listener_1);
     });
 
+    initialize();
+  }
+
+  // Whether the stats store derives tags with the explicit-tags logic rather than the legacy
+  // tag-extraction rules. Both modes must produce identical stat names, tag-extracted names and
+  // tags, so the two IP versions run the server in different modes.
+  bool explicitTags() const { return version_ == Network::Address::IpVersion::v6; }
+
+  void initialize() override {
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      explicitTags() ? "true" : "false");
     BaseIntegrationTest::initialize();
+    auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+    ASSERT_NE(store, nullptr);
+    EXPECT_EQ(store->useExplicitTags(), explicitTags());
   }
 
   void requestResponseWithListenerAddress(const Network::Address::Instance& listener_address,
@@ -514,6 +532,23 @@ TEST_P(DnsFilterIntegrationTest, WildcardLookupTest) {
 
   EXPECT_EQ(3, response_ctx_->answers_.size());
   EXPECT_EQ(DNS_RESPONSE_CODE_NO_ERROR, response_ctx_->getQueryResponseCode());
+}
+
+// The stat prefix is an explicit tag of the stats in both stats modes.
+TEST_P(DnsFilterIntegrationTest, StatsAreTagged) {
+  setup(0);
+
+  const auto queries = test_server_->counter("dns_filter.my_prefix.downstream_rx_queries");
+  ASSERT_NE(queries.get(), nullptr);
+  EXPECT_EQ("dns_filter.downstream_rx_queries", queries->tagExtractedName());
+  EXPECT_THAT(queries->tags(), testing::UnorderedElementsAreArray(
+                                   Stats::TagVector{{"envoy.dns_filter_prefix", "my_prefix"}}));
+
+  const auto latency = test_server_->histogram("dns_filter.my_prefix.downstream_rx_query_latency");
+  ASSERT_NE(latency.get(), nullptr);
+  EXPECT_EQ("dns_filter.downstream_rx_query_latency", latency->tagExtractedName());
+  EXPECT_THAT(latency->tags(), testing::UnorderedElementsAreArray(
+                                   Stats::TagVector{{"envoy.dns_filter_prefix", "my_prefix"}}));
 }
 
 } // namespace

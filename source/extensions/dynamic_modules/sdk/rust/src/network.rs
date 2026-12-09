@@ -1,17 +1,29 @@
 use crate::abi::envoy_dynamic_module_type_metrics_result;
-use crate::buffer::EnvoyBuffer;
+use crate::buffer::{read_buffer_chunks, EnvoyBuffer};
 use crate::{
-  abi, bytes_to_module_buffer, drop_wrapped_c_void_ptr, str_to_module_buffer, wrap_into_c_void_ptr,
-  ClusterHostCount, EnvoyCounterId, EnvoyGaugeId, EnvoyHistogramId, NewNetworkFilterConfigFunction,
+  abi,
+  bytes_to_module_buffer,
+  drop_wrapped_c_void_ptr,
+  ffi_export,
+  new_load_shed_point,
+  str_to_module_buffer,
+  wrap_into_c_void_ptr,
+  ClusterHostCount,
+  EnvoyCounterId,
+  EnvoyGaugeId,
+  EnvoyHistogramId,
+  EnvoyLoadShedPoint,
+  NewNetworkFilterConfigFunction,
   NEW_NETWORK_FILTER_CONFIG_FUNCTION,
 };
+#[cfg(any(test, feature = "mock"))]
 use mockall::*;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::num::NonZero;
 
 /// The trait that represents the Envoy network filter configuration.
 /// This is used in [`NewNetworkFilterConfigFunction`] to pass the Envoy filter configuration
 /// to the dynamic module.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyNetworkFilterConfig {
   /// Define a new counter scoped to this filter config with the given name.
   fn define_counter(
@@ -73,7 +85,18 @@ pub trait EnvoyNetworkFilterConfig {
   /// Create a new implementation of the [`EnvoyNetworkFilterConfigScheduler`] trait.
   ///
   /// This allows scheduling events to be delivered on the main thread.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_config_scheduler(&self) -> impl EnvoyNetworkFilterConfigScheduler + 'static;
+
+  /// Get a load shed point of the overload manager by name, to shed load at the module's own point
+  /// of the connection processing.
+  ///
+  /// Returns `None` if the overload manager has no load shed point with the name or the listener
+  /// of the filter bypasses the overload manager. Filters of a filter chain that FCDS delivers do
+  /// not see the bypass and get the load shed point.
+  fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
 }
 
 /// The trait that represents the configuration for an Envoy network filter configuration.
@@ -156,7 +179,8 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   ) {
   }
 
-  /// This is called when an HTTP callout response is received.
+  /// This is called when an HTTP callout response is received. Envoy reports a failure of a
+  /// callout in flight from a later callback on the same thread.
   ///
   /// @param _callout_id is the ID of the callout returned by send_http_callout.
   /// @param _result is the result of the callout.
@@ -202,7 +226,7 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
 
 /// The trait that represents the Envoy network filter.
 /// This is used in [`NetworkFilter`] to interact with the underlying Envoy network filter object.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)] // Explicit lifetime specifiers are needed for mockall.
 pub trait EnvoyNetworkFilter {
   /// Get the read buffer chunks. This is valid after the first on_read callback for the lifetime
@@ -357,6 +381,21 @@ pub trait EnvoyNetworkFilter {
     entries: &'a [(&'a str, &'a str)],
   );
 
+  /// Merge a serialized `google.protobuf.Struct` into a dynamic metadata namespace. Existing
+  /// entries with the same key are overwritten. An empty struct is a no-op and does not create
+  /// the namespace.
+  ///
+  /// Returns true if the struct was merged, false if the buffer does not parse as a
+  /// `google.protobuf.Struct`.
+  fn set_dynamic_metadata_struct(&mut self, namespace: &str, serialized_struct: &[u8]) -> bool;
+
+  /// Set the `typed_filter_metadata` entry of a namespace from a serialized `google.protobuf.Any`,
+  /// replacing an existing entry.
+  ///
+  /// Returns true if the entry was set, false if the buffer does not parse as a
+  /// `google.protobuf.Any` with a type URL.
+  fn set_dynamic_typed_metadata(&mut self, namespace: &str, serialized_any: &[u8]) -> bool;
+
   /// Get the string-typed dynamic metadata value with the given namespace and key value.
   /// Returns None if the metadata is not found or is the wrong type.
   fn get_dynamic_metadata_string<'a>(
@@ -503,12 +542,155 @@ pub trait EnvoyNetworkFilter {
   /// Check if an upstream host has been selected for this connection.
   fn has_upstream_host(&self) -> bool;
 
-  /// Get the upstream connection ID, or 0 if not available.
-  fn get_upstream_connection_id(&self) -> u64;
+  /// Get the upstream connection ID, or `None` if not available.
+  fn get_upstream_connection_id(&self) -> Option<NonZero<u64>>;
+
+  /// Set the upstream host of the connection to `address` and `port`, as a host of the cluster
+  /// `cluster_name`.
+  ///
+  /// A terminal filter that reaches its upstream itself, rather than through an Envoy upstream
+  /// connection, reports that upstream and the outcome of the connection with the methods from this
+  /// one to [`Self::add_custom_flag`], so that access logs show them as they do for the TCP proxy.
+  /// They cannot set the upstream TLS information. A filter ahead of a TCP proxy should not report
+  /// the upstream or the wire bytes, because the TCP proxy sets those fields itself. Envoy writes
+  /// the `TcpConnectionEnd` access log when it destroys the connection soon after the close event,
+  /// so the filter reports by the time it handles that event in [`NetworkFilter::on_event`].
+  ///
+  /// Envoy sets the host that the upstream host getters read, and the upstream host, remote address
+  /// and cluster of the stream info. It also adds the host to the upstream hosts attempted, so the
+  /// filter calls this once for each attempt. A host of the cluster with the same address is reused
+  /// with its hostname and metadata. Otherwise Envoy creates a host without a hostname, which
+  /// counts toward the transport socket match statistics of the cluster. The hosts of the cluster
+  /// are not changed.
+  ///
+  /// Returns true if the upstream host was set, false if the cluster does not exist, `address` is
+  /// not an IP address written without brackets for IPv6, `port` is above 65535 or the call is made
+  /// before [`NetworkFilter::on_new_connection`].
+  fn set_upstream_host(&mut self, cluster_name: &str, address: &str, port: u32) -> bool;
+
+  /// Set the upstream cluster of the connection, for example when no host of the cluster was
+  /// available. [`Self::set_upstream_host`] sets it as well.
+  ///
+  /// Returns true if the upstream cluster was set, false if the cluster does not exist or the call
+  /// is made before [`NetworkFilter::on_new_connection`].
+  fn set_upstream_cluster(&mut self, cluster_name: &str) -> bool;
+
+  /// Set the local address of the filter's connection to the upstream.
+  ///
+  /// Returns true if the local address was set, false if `address` is not an IP address written
+  /// without brackets for IPv6, `port` is above 65535 or the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn set_upstream_local_address(&mut self, address: &str, port: u32) -> bool;
+
+  /// Set why the filter's connection to the upstream failed, such as a failed TLS handshake.
+  ///
+  /// Returns true if the reason was set, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn set_upstream_transport_failure_reason(&mut self, reason: &str) -> bool;
+
+  /// Set why the filter closed its connection to the upstream.
+  ///
+  /// Returns true if the reason was set, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn set_upstream_local_close_reason(&mut self, reason: &str) -> bool;
+
+  /// Set how the filter's connection to the upstream was closed, normally or by a local or remote
+  /// reset.
+  ///
+  /// Returns true if the close type was set, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn set_upstream_detected_close_type(
+    &mut self,
+    close_type: abi::envoy_dynamic_module_type_detected_close_type,
+  ) -> bool;
+
+  /// Set how many times the filter tried to connect to the upstream.
+  ///
+  /// Returns true if the attempt count was set, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn set_upstream_request_attempt_count(&mut self, attempt_count: u32) -> bool;
+
+  /// Record that an event of the filter's connection to the upstream happened now.
+  /// `ConnectStart`, `ConnectComplete` and `HandshakeComplete` mark when the connection started,
+  /// was established and finished its handshake, such as a TLS handshake. The other events mark the
+  /// first and last bytes sent to and received from the upstream. In their declared order, the
+  /// events set the access log time points `US_CX_BEG`, `US_CX_END`, `US_HS_END`, `US_TX_BEG`,
+  /// `US_TX_END`, `US_RX_BEG` and `US_RX_END`. A later record of an event replaces the earlier one.
+  ///
+  /// Returns true if the event was recorded, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn record_upstream_timing(
+    &mut self,
+    event: abi::envoy_dynamic_module_type_upstream_timing_event,
+  ) -> bool;
+
+  /// Add to the upstream wire bytes of the connection. Report the payload bytes without transport
+  /// overhead such as TLS, as the TCP proxy counts them, and report them as they move, so that
+  /// periodic access logs see them.
+  ///
+  /// Returns true if the bytes were added, false if the connection has no upstream bytes meter or
+  /// the call is made before [`NetworkFilter::on_new_connection`].
+  fn add_upstream_wire_bytes(&mut self, bytes_received: u64, bytes_sent: u64) -> bool;
+
+  /// Add to the downstream wire bytes of the connection, creating its downstream bytes meter if
+  /// there is none. Report the bytes the filter reads from and writes to the downstream, as the TCP
+  /// proxy counts them, and report them as they move, so that periodic access logs see them.
+  ///
+  /// Returns true if the bytes were added, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn add_downstream_wire_bytes(&mut self, bytes_received: u64, bytes_sent: u64) -> bool;
+
+  /// Set a response flag of the connection, such as `UpstreamConnectionFailure` when the filter
+  /// could not connect to the upstream.
+  ///
+  /// Returns true if the flag was set, false if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn set_response_flag(&mut self, flag: abi::envoy_dynamic_module_type_response_flag) -> bool;
+
+  /// Add a custom flag that marks a noteworthy event of the connection. Multiple flags are joined
+  /// with commas.
+  ///
+  /// Returns true if the flag was added, false if `flag` is empty, contains whitespace or is the
+  /// short name of a response flag, or if the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn add_custom_flag(&mut self, flag: &str) -> bool;
+
+  /// Flush the access logs configured on the filter, using `access_log_type` as their type, for
+  /// example `TcpUpstreamConnected` once the filter has connected to the upstream. The access
+  /// loggers run before this returns, including a dynamic module access logger configured on the
+  /// filter. A `TcpPeriodic` flush also snapshots the bytes meters, like the flushes at
+  /// `access_log_flush_interval`.
+  ///
+  /// Returns true if `access_log_type` is `TcpUpstreamConnected` or `TcpPeriodic`, even when the
+  /// filter has no access logs, false if it is another type or the call is made before
+  /// [`NetworkFilter::on_new_connection`].
+  fn flush_access_log(
+    &mut self,
+    access_log_type: abi::envoy_dynamic_module_type_access_log_type,
+  ) -> bool;
+
+  /// Signal the downstream connection to enable secure transport mode.
+  /// This is done when the downstream connection's transport socket is of startTLS type.
+  /// Returns true if secure transport is active on the downstream connection.
+  ///
+  /// Before the first switch, writing buffered clear-text bytes can run connection event and
+  /// write buffer watermark hooks on the same filter and close the connection before this call
+  /// returns. Such a hook runs while the calling hook still holds `&mut self`, so two mutable
+  /// references to the filter are live at once, which is undefined behavior in Rust whatever the
+  /// module does with them. A false return means that no switch happened. See
+  /// `envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport`.
+  fn start_downstream_secure_transport(&mut self) -> bool;
 
   /// Signal to the filter manager to enable secure transport mode in upstream connection.
   /// This is done when upstream connection's transport socket is of startTLS type.
-  /// Returns true if the upstream transport was successfully converted to secure mode.
+  /// Returns true if secure transport is active on the upstream connection.
+  ///
+  /// If writing buffered clear-text bytes closes the upstream connection, the proxy can close the
+  /// downstream connection and run a connection event hook on the same filter. That hook runs
+  /// while the calling hook still holds `&mut self`, so two mutable references to the filter are
+  /// live at once, which is undefined behavior in Rust whatever the module does with them. A false
+  /// return means that no switch happened. See
+  /// `envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport`.
   fn start_upstream_secure_transport(&mut self) -> bool;
 
   /// Get the current state of the connection (Open, Closing, or Closed).
@@ -560,6 +742,9 @@ pub trait EnvoyNetworkFilter {
 
   /// Create a new implementation of the [`EnvoyNetworkFilterScheduler`] trait.
   ///
+  /// This must only be called on the worker thread that processes the connection, i.e. from within
+  /// the network filter callbacks. Only the returned scheduler can be used from any thread.
+  ///
   /// ## Example Usage
   ///
   /// ```
@@ -607,7 +792,7 @@ pub trait EnvoyNetworkFilter {
 /// the [`Box<dyn EnvoyNetworkFilterScheduler>`] can be sent across threads.
 ///
 /// It is also safe to be called concurrently, so it is marked as `Sync` as well.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyNetworkFilterScheduler: Send + Sync {
   /// Commit the scheduled event to the worker thread where [`NetworkFilter`] is running.
   ///
@@ -659,7 +844,7 @@ impl EnvoyNetworkFilterScheduler for Box<dyn EnvoyNetworkFilterScheduler> {
 
 /// This represents a thread-safe object that can be used to schedule a generic event to the
 /// Envoy network filter config on the main thread.
-#[automock]
+#[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyNetworkFilterConfigScheduler: Send + Sync {
   /// Commit the scheduled event to the main thread.
   fn commit(&self, event_id: u64);
@@ -862,6 +1047,15 @@ impl EnvoyNetworkFilterConfig for EnvoyNetworkFilterConfigImpl {
       }
     }
   }
+
+  fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
+    new_load_shed_point(unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+        self.raw,
+        str_to_module_buffer(name),
+      )
+    })
+  }
 }
 
 /// The implementation of [`EnvoyNetworkFilter`] for the Envoy network filter.
@@ -877,63 +1071,22 @@ impl EnvoyNetworkFilterImpl {
 
 impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
   fn get_read_buffer_chunks(&mut self) -> (Vec<EnvoyBuffer<'_>>, usize) {
-    let size = unsafe {
-      abi::envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks_size(self.raw)
-    };
-    if size == 0 {
-      return (Vec::new(), 0);
-    }
-
-    let total_length =
-      unsafe { abi::envoy_dynamic_module_callback_network_filter_get_read_buffer_size(self.raw) };
-    if total_length == 0 {
-      return (Vec::new(), 0);
-    }
-
-    let mut buffers: Vec<EnvoyBuffer> = Vec::with_capacity(size);
-    let ok = unsafe {
-      abi::envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(
-        self.raw,
-        buffers.as_mut_ptr() as *mut abi::envoy_dynamic_module_type_envoy_buffer,
-      )
-    };
-    if !ok {
-      return (Vec::new(), 0);
-    }
-    unsafe {
-      buffers.set_len(size);
-    }
-    (buffers, total_length)
+    let raw = self.raw;
+    let count =
+      unsafe { abi::envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks_size(raw) };
+    read_buffer_chunks(count, |chunks| unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_get_read_buffer_chunks(raw, chunks)
+    })
   }
 
   fn get_write_buffer_chunks(&mut self) -> (Vec<EnvoyBuffer<'_>>, usize) {
-    let size = unsafe {
-      abi::envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size(self.raw)
+    let raw = self.raw;
+    let count = unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks_size(raw)
     };
-    if size == 0 {
-      return (Vec::new(), 0);
-    }
-
-    let total_length =
-      unsafe { abi::envoy_dynamic_module_callback_network_filter_get_write_buffer_size(self.raw) };
-    if total_length == 0 {
-      return (Vec::new(), 0);
-    }
-
-    let mut buffers: Vec<EnvoyBuffer> = Vec::with_capacity(size);
-    let ok = unsafe {
-      abi::envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks(
-        self.raw,
-        buffers.as_mut_ptr() as *mut abi::envoy_dynamic_module_type_envoy_buffer,
-      )
-    };
-    if !ok {
-      return (Vec::new(), 0);
-    }
-    unsafe {
-      buffers.set_len(size);
-    }
-    (buffers, total_length)
+    read_buffer_chunks(count, |chunks| unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_get_write_buffer_chunks(raw, chunks)
+    })
   }
 
   fn drain_read_buffer(&mut self, length: usize) {
@@ -1352,25 +1505,48 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
   }
 
   fn set_dynamic_metadata_string_batch(&mut self, namespace: &str, entries: &[(&str, &str)]) {
-    // `pairs` borrows the key/value bytes of `entries`, which outlive this call. Envoy copies the
-    // bytes into the metadata Struct synchronously, so the pointers never dangle. An empty
-    // `entries` yields an empty Vec paired with a zero length the callback treats as a no-op.
-    let mut pairs: Vec<abi::envoy_dynamic_module_type_module_key_value_pair> =
-      Vec::with_capacity(entries.len());
-    for (key, value) in entries {
-      pairs.push(abi::envoy_dynamic_module_type_module_key_value_pair {
-        key_ptr: key.as_ptr() as *const _,
-        key_length: key.len(),
-        value_ptr: value.as_ptr() as *const _,
-        value_length: value.len(),
-      });
-    }
+    type KvPair<'a> = (&'a str, &'a str);
+
+    debug_assert!({
+      let pair: KvPair<'_> = ("test", "value");
+      let constructed = abi::envoy_dynamic_module_type_module_key_value_pair {
+        key_ptr: pair.0.as_ptr() as *const _,
+        key_length: pair.0.len(),
+        value_ptr: pair.1.as_ptr() as *const _,
+        value_length: pair.1.len(),
+      };
+      let punned = unsafe {
+        std::mem::transmute::<KvPair, abi::envoy_dynamic_module_type_module_key_value_pair>(pair)
+      };
+      constructed == punned
+    });
+
     unsafe {
       abi::envoy_dynamic_module_callback_network_set_dynamic_metadata_string_batch(
         self.raw,
         str_to_module_buffer(namespace),
-        pairs.as_ptr(),
-        pairs.len(),
+        entries.as_ptr() as *const abi::envoy_dynamic_module_type_module_key_value_pair,
+        entries.len(),
+      )
+    }
+  }
+
+  fn set_dynamic_metadata_struct(&mut self, namespace: &str, serialized_struct: &[u8]) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_set_dynamic_metadata_struct(
+        self.raw,
+        str_to_module_buffer(namespace),
+        bytes_to_module_buffer(serialized_struct),
+      )
+    }
+  }
+
+  fn set_dynamic_typed_metadata(&mut self, namespace: &str, serialized_any: &[u8]) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_set_dynamic_typed_metadata(
+        self.raw,
+        str_to_module_buffer(namespace),
+        bytes_to_module_buffer(serialized_any),
       )
     }
   }
@@ -1800,9 +1976,134 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
     unsafe { abi::envoy_dynamic_module_callback_network_filter_has_upstream_host(self.raw) }
   }
 
-  fn get_upstream_connection_id(&self) -> u64 {
-    unsafe {
+  fn get_upstream_connection_id(&self) -> Option<NonZero<u64>> {
+    NonZero::new(unsafe {
       abi::envoy_dynamic_module_callback_network_filter_get_upstream_connection_id(self.raw)
+    })
+  }
+
+  fn set_upstream_host(&mut self, cluster_name: &str, address: &str, port: u32) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_host(
+        self.raw,
+        str_to_module_buffer(cluster_name),
+        str_to_module_buffer(address),
+        port,
+      )
+    }
+  }
+
+  fn set_upstream_cluster(&mut self, cluster_name: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_cluster(
+        self.raw,
+        str_to_module_buffer(cluster_name),
+      )
+    }
+  }
+
+  fn set_upstream_local_address(&mut self, address: &str, port: u32) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_local_address(
+        self.raw,
+        str_to_module_buffer(address),
+        port,
+      )
+    }
+  }
+
+  fn set_upstream_transport_failure_reason(&mut self, reason: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_transport_failure_reason(
+        self.raw,
+        str_to_module_buffer(reason),
+      )
+    }
+  }
+
+  fn set_upstream_local_close_reason(&mut self, reason: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_local_close_reason(
+        self.raw,
+        str_to_module_buffer(reason),
+      )
+    }
+  }
+
+  fn set_upstream_detected_close_type(
+    &mut self,
+    close_type: abi::envoy_dynamic_module_type_detected_close_type,
+  ) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_detected_close_type(
+        self.raw, close_type,
+      )
+    }
+  }
+
+  fn set_upstream_request_attempt_count(&mut self, attempt_count: u32) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_set_upstream_request_attempt_count(
+        self.raw,
+        attempt_count,
+      )
+    }
+  }
+
+  fn record_upstream_timing(
+    &mut self,
+    event: abi::envoy_dynamic_module_type_upstream_timing_event,
+  ) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_record_upstream_timing(self.raw, event)
+    }
+  }
+
+  fn add_upstream_wire_bytes(&mut self, bytes_received: u64, bytes_sent: u64) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_add_upstream_wire_bytes(
+        self.raw,
+        bytes_received,
+        bytes_sent,
+      )
+    }
+  }
+
+  fn add_downstream_wire_bytes(&mut self, bytes_received: u64, bytes_sent: u64) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_add_downstream_wire_bytes(
+        self.raw,
+        bytes_received,
+        bytes_sent,
+      )
+    }
+  }
+
+  fn set_response_flag(&mut self, flag: abi::envoy_dynamic_module_type_response_flag) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_network_filter_set_response_flag(self.raw, flag) }
+  }
+
+  fn add_custom_flag(&mut self, flag: &str) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_add_custom_flag(
+        self.raw,
+        str_to_module_buffer(flag),
+      )
+    }
+  }
+
+  fn flush_access_log(
+    &mut self,
+    access_log_type: abi::envoy_dynamic_module_type_access_log_type,
+  ) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_flush_access_log(self.raw, access_log_type)
+    }
+  }
+
+  fn start_downstream_secure_transport(&mut self) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(self.raw)
     }
   }
 
@@ -1865,13 +2166,12 @@ impl EnvoyNetworkFilter for EnvoyNetworkFilterImpl {
 
 // Network Filter Event Hook Implementations
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_config_new(
-  envoy_filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
-  name: abi::envoy_dynamic_module_type_envoy_buffer,
-  config: abi::envoy_dynamic_module_type_envoy_buffer,
-) -> abi::envoy_dynamic_module_type_network_filter_config_module_ptr {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_config_new(
+    envoy_filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_envoy_ptr,
+    name: abi::envoy_dynamic_module_type_envoy_buffer,
+    config: abi::envoy_dynamic_module_type_envoy_buffer,
+  ) -> abi::envoy_dynamic_module_type_network_filter_config_module_ptr {
     let mut envoy_filter_config = EnvoyNetworkFilterConfigImpl::new(envoy_filter_config_ptr);
     let name_str =
       unsafe { crate::ffi_helpers::str_lossy_from_raw(name.ptr as *const u8, name.length) };
@@ -1886,11 +2186,8 @@ pub extern "C" fn envoy_dynamic_module_on_network_filter_config_new(
         .get()
         .expect("NEW_NETWORK_FILTER_CONFIG_FUNCTION must be set"),
     )
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_config_new", panic);
-    std::ptr::null()
-  })
+  }
+  on_panic = std::ptr::null()
 }
 
 pub(crate) fn init_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkFilter>(
@@ -1906,49 +2203,38 @@ pub(crate) fn init_network_filter_config<EC: EnvoyNetworkFilterConfig, ENF: Envo
   }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_network_filter_config_destroy(
-  filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_network_filter_config_destroy(
+    filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
+  ) {
     drop_wrapped_c_void_ptr!(
       filter_config_ptr,
       NetworkFilterConfig<EnvoyNetworkFilterImpl>
     );
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_network_filter_config_destroy",
-      panic,
-    );
-  });
+  }
 }
 
-/// # Safety
-///
-/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
-/// by the Envoy dynamic module ABI.
-#[no_mangle]
-pub unsafe extern "C" fn envoy_dynamic_module_on_network_filter_new(
-  filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
-  envoy_filter_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-) -> abi::envoy_dynamic_module_type_network_filter_module_ptr {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_network_filter_new(
+    filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
+    envoy_filter_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+  ) -> abi::envoy_dynamic_module_type_network_filter_module_ptr {
     let mut envoy_filter = EnvoyNetworkFilterImpl::new(envoy_filter_ptr);
     let filter_config = {
       let raw = filter_config_ptr as *const *const dyn NetworkFilterConfig<EnvoyNetworkFilterImpl>;
       &**raw
     };
     envoy_dynamic_module_on_network_filter_new_impl(&mut envoy_filter, filter_config)
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_new", panic);
-    std::ptr::null()
-  })
+  }
+  on_panic = std::ptr::null()
 }
 
 pub(crate) fn envoy_dynamic_module_on_network_filter_new_impl(
@@ -1959,33 +2245,25 @@ pub(crate) fn envoy_dynamic_module_on_network_filter_new_impl(
   wrap_into_c_void_ptr!(filter)
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_new_connection(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_new_connection(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_new_connection(&mut EnvoyNetworkFilterImpl::new(envoy_ptr))
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_network_filter_new_connection",
-      panic,
-    );
-    abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
-  })
+  }
+  on_panic = abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_read(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-  data_length: usize,
-  end_stream: bool,
-) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_read(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+    data_length: usize,
+    end_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_read(
@@ -1993,21 +2271,17 @@ pub extern "C" fn envoy_dynamic_module_on_network_filter_read(
       data_length,
       end_stream,
     )
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_read", panic);
-    abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
-  })
+  }
+  on_panic = abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_write(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-  data_length: usize,
-  end_stream: bool,
-) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-  catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_write(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+    data_length: usize,
+    end_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_write(
@@ -2015,57 +2289,45 @@ pub extern "C" fn envoy_dynamic_module_on_network_filter_write(
       data_length,
       end_stream,
     )
-  }))
-  .unwrap_or_else(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_write", panic);
-    abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
-  })
+  }
+  on_panic = abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_event(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-  event: abi::envoy_dynamic_module_type_network_connection_event,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_event(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+    event: abi::envoy_dynamic_module_type_network_connection_event,
+  ) {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_event(&mut EnvoyNetworkFilterImpl::new(envoy_ptr), event);
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_event", panic);
-  });
+  }
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_destroy(
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_destroy(
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+  ) {
     let _ =
       unsafe { Box::from_raw(filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>) };
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_destroy", panic);
-  });
+  }
 }
 
-#[no_mangle]
-/// # Safety
-/// Caller must ensure `filter_ptr`, `headers`, and `body_chunks` point to valid memory for the
-/// provided sizes, and that the pointed-to data lives for the duration of this call.
-pub unsafe extern "C" fn envoy_dynamic_module_on_network_filter_http_callout_done(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-  callout_id: u64,
-  result: abi::envoy_dynamic_module_type_http_callout_result,
-  headers: *const abi::envoy_dynamic_module_type_envoy_http_header,
-  headers_size: usize,
-  body_chunks: *const abi::envoy_dynamic_module_type_envoy_buffer,
-  body_chunks_size: usize,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  /// # Safety
+  /// Caller must ensure `filter_ptr`, `headers`, and `body_chunks` point to valid memory for the
+  /// provided sizes, and that the pointed-to data lives for the duration of this call.
+  unsafe fn envoy_dynamic_module_on_network_filter_http_callout_done(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+    callout_id: u64,
+    result: abi::envoy_dynamic_module_type_http_callout_result,
+    headers: *const abi::envoy_dynamic_module_type_envoy_http_header,
+    headers_size: usize,
+    body_chunks: *const abi::envoy_dynamic_module_type_envoy_buffer,
+    body_chunks_size: usize,
+  ) {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
 
@@ -2097,83 +2359,52 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_network_filter_http_callout_don
       header_vec,
       body_vec,
     );
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_network_filter_http_callout_done",
-      panic,
-    );
-  });
+  }
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_scheduled(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-  event_id: u64,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_scheduled(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+    event_id: u64,
+  ) {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_scheduled(&mut EnvoyNetworkFilterImpl::new(envoy_ptr), event_id);
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic("envoy_dynamic_module_on_network_filter_scheduled", panic);
-  });
+  }
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_config_scheduled(
-  filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
-  event_id: u64,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_config_scheduled(
+    filter_config_ptr: abi::envoy_dynamic_module_type_network_filter_config_module_ptr,
+    event_id: u64,
+  ) {
     let filter_config = {
       let raw = filter_config_ptr as *const *const dyn NetworkFilterConfig<EnvoyNetworkFilterImpl>;
       unsafe { &**raw }
     };
     filter_config.on_config_scheduled(event_id);
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_network_filter_config_scheduled",
-      panic,
-    );
-  });
+  }
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+  ) {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_above_write_buffer_high_watermark(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark",
-      panic,
-    );
-  });
+  }
 }
 
-#[no_mangle]
-pub extern "C" fn envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
-  envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
-  filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
-) {
-  let _ = catch_unwind(AssertUnwindSafe(|| {
+ffi_export! {
+  fn envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
+    envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
+    filter_ptr: abi::envoy_dynamic_module_type_network_filter_module_ptr,
+  ) {
     let filter = filter_ptr as *mut Box<dyn NetworkFilter<EnvoyNetworkFilterImpl>>;
     let filter = unsafe { &mut *filter };
     filter.on_below_write_buffer_low_watermark(&mut EnvoyNetworkFilterImpl::new(envoy_ptr));
-  }))
-  .map_err(|panic| {
-    crate::log_ffi_panic(
-      "envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark",
-      panic,
-    );
-  });
+  }
 }

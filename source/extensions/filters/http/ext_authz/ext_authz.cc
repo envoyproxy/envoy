@@ -16,6 +16,9 @@
 #include "source/common/router/config_impl.h"
 #include "source/extensions/filters/common/processing_effect/processing_effect.h"
 
+#include "absl/strings/ascii.h"
+#include "utf8_validity.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
@@ -30,6 +33,58 @@ using MetadataProto = ::envoy::config::core::v3::Metadata;
 using Filters::Common::MutationRules::CheckOperation;
 using Filters::Common::MutationRules::CheckResult;
 using Filters::Common::ProcessingEffect::Effect;
+
+// Lower cases the configured header names so mutated header names can be matched case
+// insensitively.
+absl::flat_hash_set<std::string>
+lowerCasedHeaderSet(const Protobuf::RepeatedPtrField<std::string>& headers) {
+  absl::flat_hash_set<std::string> result;
+  result.reserve(headers.size());
+  for (const auto& header : headers) {
+    result.insert(absl::AsciiStrToLower(header));
+  }
+  return result;
+}
+
+// Returns whether the mutations in the response should clear the route cache. A query parameter
+// mutation always clears it, since query parameters affect routing and are not covered by
+// clear_headers. A header mutation clears it when clear_headers is empty, or when a mutated header
+// name is one of clear_headers. Headers added via headers_to_add are not considered, matching the
+// existing clear condition.
+bool shouldClearRouteCache(const absl::flat_hash_set<std::string>& clear_headers,
+                           const Filters::Common::ExtAuthz::Response& response) {
+  if (!response.query_parameters_to_set.empty() || !response.query_parameters_to_remove.empty()) {
+    return true;
+  }
+  const bool has_header_mutation = !response.headers_to_set.empty() ||
+                                   !response.headers_to_append.empty() ||
+                                   !response.headers_to_remove.empty();
+  if (!has_header_mutation) {
+    return false;
+  }
+  if (clear_headers.empty()) {
+    return true;
+  }
+  const auto matches = [&clear_headers](absl::string_view name) {
+    return clear_headers.contains(absl::AsciiStrToLower(name));
+  };
+  for (const auto& header : response.headers_to_set) {
+    if (matches(header.first)) {
+      return true;
+    }
+  }
+  for (const auto& header : response.headers_to_append) {
+    if (matches(header.first)) {
+      return true;
+    }
+  }
+  for (const auto& name : response.headers_to_remove) {
+    if (matches(name)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 void fillMetadataContext(const std::vector<const MetadataProto*>& source_metadata,
                          const std::vector<std::string>& metadata_context_namespaces,
@@ -80,16 +135,53 @@ Http::Code zeroHttpCode() {
   return static_cast<Http::Code>(0);
 }
 
+absl::StatusOr<std::optional<Http::Utility::QueryParamsMulti>> modifyQueryParameters(
+    const Http::RequestHeaderMap& request_headers,
+    const std::vector<std::pair<std::string, std::string>>& query_parameters_to_set,
+    const std::vector<std::string>& query_parameters_to_remove, bool validate_mutations) {
+  if (query_parameters_to_set.empty() && query_parameters_to_remove.empty()) {
+    return std::optional<Http::Utility::QueryParamsMulti>();
+  }
+
+  if (request_headers.Path() == nullptr) {
+    if (validate_mutations) {
+      return absl::InvalidArgumentError("Query parameter mutations on a path-less request.");
+    }
+    return std::optional<Http::Utility::QueryParamsMulti>();
+  }
+
+  Http::Utility::QueryParamsMulti modified_query_parameters =
+      Http::Utility::QueryParamsMulti::parseQueryString(
+          request_headers.Path()->value().getStringView());
+
+  for (const auto& [key, value] : query_parameters_to_set) {
+    if (validate_mutations &&
+        (!Http::Utility::PercentEncoding::queryParameterIsUrlEncoded(key) ||
+         !Http::Utility::PercentEncoding::queryParameterIsUrlEncoded(value))) {
+      return absl::InvalidArgumentError("Invalid query parameter " + key + "=" + value + ".");
+    }
+    modified_query_parameters.overwrite(key, value);
+  }
+
+  for (const auto& key : query_parameters_to_remove) {
+    modified_query_parameters.remove(key);
+  }
+
+  return std::optional<Http::Utility::QueryParamsMulti>(std::move(modified_query_parameters));
+}
+
 } // namespace
 
 FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3::ExtAuthz& config,
-                           Stats::Scope& scope, const std::string& stats_prefix,
+                           Stats::Scope& scope, Stats::Scope& stats_scope,
+                           const std::string& stats_prefix,
                            Server::Configuration::ServerFactoryContext& factory_context,
                            absl::Status& creation_status)
     : allow_partial_message_(config.with_request_body().allow_partial_message()),
       failure_mode_allow_(config.failure_mode_allow()),
       failure_mode_allow_header_add_(config.failure_mode_allow_header_add()),
       shadow_mode_(config.shadow_mode()), clear_route_cache_(config.clear_route_cache()),
+      clear_route_cache_headers_(lowerCasedHeaderSet(config.clear_route_cache_headers())),
       max_request_bytes_(config.with_request_body().max_request_bytes()),
       max_denied_response_body_bytes_(config.max_denied_response_body_bytes()),
 
@@ -99,6 +191,7 @@ FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3
       pack_as_bytes_(config.has_http_service() || config.with_request_body().pack_as_bytes()),
 
       encode_raw_headers_(config.encode_raw_headers()),
+      read_raw_header_value_(config.read_raw_header_value()),
 
       status_on_error_(toErrorCode(config.status_on_error().code())),
       validate_mutations_(config.validate_mutations()), scope_(scope),
@@ -128,7 +221,6 @@ FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3
                            ? std::optional<Runtime::FeatureFlag>(
                                  Runtime::FeatureFlag(config.deny_at_disable(), runtime_))
                            : std::nullopt),
-      pool_(scope_.symbolTable()),
       metadata_context_namespaces_(config.metadata_context_namespaces().begin(),
                                    config.metadata_context_namespaces().end()),
       typed_metadata_context_namespaces_(config.typed_metadata_context_namespaces().begin(),
@@ -142,13 +234,14 @@ FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3
       include_tls_session_(config.include_tls_session()),
       charge_cluster_response_stats_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, charge_cluster_response_stats, true)),
-      stats_(generateStats(stats_prefix, config.stat_prefix(), scope)),
-      ext_authz_ok_(pool_.add(createPoolStatName(config.stat_prefix(), "ok"))),
-      ext_authz_denied_(pool_.add(createPoolStatName(config.stat_prefix(), "denied"))),
-      ext_authz_error_(pool_.add(createPoolStatName(config.stat_prefix(), "error"))),
-      ext_authz_invalid_(pool_.add(createPoolStatName(config.stat_prefix(), "invalid"))),
+      emit_client_span_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, emit_client_span, true)),
+      stats_(generateStats(stats_prefix, config.stat_prefix(), stats_scope)),
+      ext_authz_ok_(createTaggedPoolStatName(config.stat_prefix(), "ok")),
+      ext_authz_denied_(createTaggedPoolStatName(config.stat_prefix(), "denied")),
+      ext_authz_error_(createTaggedPoolStatName(config.stat_prefix(), "error")),
+      ext_authz_invalid_(createTaggedPoolStatName(config.stat_prefix(), "invalid")),
       ext_authz_failure_mode_allowed_(
-          pool_.add(createPoolStatName(config.stat_prefix(), "failure_mode_allowed"))) {
+          createTaggedPoolStatName(config.stat_prefix(), "failure_mode_allowed")) {
   auto bootstrap = factory_context.bootstrap();
   auto labels_key_it =
       bootstrap.node().metadata().fields().find(config.bootstrap_metadata_labels_key());
@@ -196,6 +289,9 @@ void FilterConfigPerRoute::merge(const FilterConfigPerRoute& other) {
   for (auto it = begin_it; it != end_it; ++it) {
     context_extensions_[it->first] = it->second;
   }
+  if (other.emit_client_span_.has_value()) {
+    emit_client_span_ = other.emit_client_span_;
+  }
 }
 
 // Constructor used for merging configurations from different levels (vhost, route, etc.)
@@ -209,7 +305,10 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
       grpc_service_(more_specific.grpc_service_.has_value() ? more_specific.grpc_service_
                                                             : std::nullopt),
       http_service_(more_specific.http_service_.has_value() ? more_specific.http_service_
-                                                            : std::nullopt) {
+                                                            : std::nullopt),
+      emit_client_span_(more_specific.emit_client_span_.has_value()
+                            ? more_specific.emit_client_span_
+                            : less_specific.emit_client_span_) {
   // Merge context extensions from more specific configuration, overriding less specific ones.
   for (const auto& extension : more_specific.context_extensions_) {
     context_extensions_[extension.first] = extension.second;
@@ -217,7 +316,7 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
 }
 
 Filters::Common::ExtAuthz::ClientPtr
-Filter::createPerRouteGrpcClient(const envoy::config::core::v3::GrpcService& grpc_service) {
+Filter::createPerRouteGrpcClient(const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key) {
   if (server_context_ == nullptr) {
     ENVOY_STREAM_LOG(
         debug, "ext_authz filter: server context not available for per-route gRPC client creation.",
@@ -225,6 +324,7 @@ Filter::createPerRouteGrpcClient(const envoy::config::core::v3::GrpcService& grp
     return nullptr;
   }
 
+  const envoy::config::core::v3::GrpcService& grpc_service = config_with_hash_key.config();
   // Use the timeout from the gRPC service configuration, use default if not specified.
   // A timeout of 0 means infinite (no timeout). Convert to nullopt in that case.
   const uint32_t timeout_ms =
@@ -236,9 +336,6 @@ Filter::createPerRouteGrpcClient(const envoy::config::core::v3::GrpcService& grp
 
   // We can skip transport version check for per-route gRPC service here.
   // The transport version is already validated at the main configuration level.
-  Envoy::Grpc::GrpcServiceConfigWithHashKey config_with_hash_key =
-      Envoy::Grpc::GrpcServiceConfigWithHashKey(grpc_service);
-
   auto client_or_error = server_context_->clusterManager()
                              .grpcAsyncClientManager()
                              .getOrCreateRawAsyncClientWithHashKey(config_with_hash_key,
@@ -256,8 +353,8 @@ Filter::createPerRouteGrpcClient(const envoy::config::core::v3::GrpcService& grp
                    grpc_service.has_envoy_grpc() ? grpc_service.envoy_grpc().cluster_name()
                                                  : "google_grpc");
 
-  return std::make_unique<Filters::Common::ExtAuthz::GrpcClientImpl>(client_or_error.value(),
-                                                                     timeout);
+  return std::make_unique<Filters::Common::ExtAuthz::GrpcClientImpl>(
+      client_or_error.value(), timeout, config_->emitClientSpan(), config_->readRawHeaderValue());
 }
 
 Filters::Common::ExtAuthz::ClientPtr Filter::createPerRouteHttpClient(
@@ -311,32 +408,32 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
     }
   }
 
-  std::optional<FilterConfigPerRoute> maybe_merged_per_route_config;
+  // Merge the per-route configs, which come from the least to the most specific. The service
+  // overrides come only from the most specific config.
+  const FilterConfigPerRoute* most_specific_per_route_config = nullptr;
+  Protobuf::Map<std::string, std::string> context_extensions;
+  std::optional<bool> per_route_emit_client_span;
   for (const FilterConfigPerRoute& cfg :
        Http::Utility::getAllPerFilterConfig<FilterConfigPerRoute>(decoder_callbacks_)) {
-    if (maybe_merged_per_route_config.has_value()) {
-      FilterConfigPerRoute current_config = maybe_merged_per_route_config.value();
-      maybe_merged_per_route_config.emplace(current_config, cfg);
-    } else {
-      maybe_merged_per_route_config.emplace(cfg);
+    for (const auto& extension : cfg.contextExtensions()) {
+      context_extensions[extension.first] = extension.second;
     }
-  }
-
-  Protobuf::Map<std::string, std::string> context_extensions;
-  if (maybe_merged_per_route_config) {
-    context_extensions = maybe_merged_per_route_config.value().takeContextExtensions();
+    if (cfg.emitClientSpan().has_value()) {
+      per_route_emit_client_span = cfg.emitClientSpan();
+    }
+    most_specific_per_route_config = &cfg;
   }
 
   // Check if we need to use a per-route service override (gRPC or HTTP).
   Filters::Common::ExtAuthz::Client* client_to_use = client_.get();
-  if (maybe_merged_per_route_config) {
-    if (maybe_merged_per_route_config->grpcService().has_value()) {
-      const auto& grpc_service = maybe_merged_per_route_config->grpcService().value();
+  if (most_specific_per_route_config != nullptr) {
+    if (most_specific_per_route_config->grpcService().has_value()) {
+      const auto& config_with_hash_key = most_specific_per_route_config->grpcService().value();
       ENVOY_STREAM_LOG(debug, "ext_authz filter: using per-route gRPC service configuration.",
                        *decoder_callbacks_);
 
       // Create a new gRPC client for this route.
-      per_route_client_ = createPerRouteGrpcClient(grpc_service);
+      per_route_client_ = createPerRouteGrpcClient(config_with_hash_key);
       if (per_route_client_ != nullptr) {
         client_to_use = per_route_client_.get();
         ENVOY_STREAM_LOG(debug, "ext_authz filter: successfully created per-route gRPC client.",
@@ -347,8 +444,8 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
             "ext_authz filter: failed to create per-route gRPC client, falling back to default.",
             *decoder_callbacks_);
       }
-    } else if (maybe_merged_per_route_config->httpService().has_value()) {
-      const auto& http_service = maybe_merged_per_route_config->httpService().value();
+    } else if (most_specific_per_route_config->httpService().has_value()) {
+      const auto& http_service = most_specific_per_route_config->httpService().value();
       ENVOY_STREAM_LOG(debug, "ext_authz filter: using per-route HTTP service configuration.",
                        *decoder_callbacks_);
 
@@ -372,9 +469,12 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   // If metadata key is set in both the connection and request metadata,
   // then the value will be the request metadata value.
   envoy::config::core::v3::Metadata metadata_context;
-  fillMetadataContext({&decoder_callbacks_->streamInfo().dynamicMetadata(),
-                       &decoder_callbacks_->connection()->streamInfo().dynamicMetadata()},
-                      config_->metadataContextNamespaces(),
+  std::vector<const MetadataProto*> metadata_sources{
+      &decoder_callbacks_->streamInfo().dynamicMetadata()};
+  if (const auto connection = decoder_callbacks_->connection(); connection.has_value()) {
+    metadata_sources.push_back(&connection->streamInfo().dynamicMetadata());
+  }
+  fillMetadataContext(metadata_sources, config_->metadataContextNamespaces(),
                       config_->typedMetadataContextNamespaces(), metadata_context);
 
   // Fill route_metadata_context from the selected route's metadata.
@@ -394,6 +494,8 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   ENVOY_STREAM_LOG(trace, "ext_authz filter calling authorization server.", *decoder_callbacks_);
   // Store start time of ext_authz filter call
   start_time_ = decoder_callbacks_->dispatcher().timeSource().monotonicTime();
+
+  client_to_use->setEmitClientSpan(per_route_emit_client_span.value_or(config_->emitClientSpan()));
 
   state_ = State::Calling;
   filter_return_ = FilterReturn::StopDecoding; // Don't let the filter chain continue as we are
@@ -711,9 +813,7 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
     // routed. If we are changing the headers we also need to clear the route
     // cache.
     if (config_->clearRouteCache() &&
-        (!response->headers_to_set.empty() || !response->headers_to_append.empty() ||
-         !response->headers_to_remove.empty() || !response->query_parameters_to_set.empty() ||
-         !response->query_parameters_to_remove.empty())) {
+        shouldClearRouteCache(config_->clearRouteCacheHeaders(), *response)) {
       ENVOY_STREAM_LOG(debug, "ext_authz is clearing route cache", *decoder_callbacks_);
       decoder_callbacks_->downstreamCallbacks()->clearRouteCache();
     }
@@ -936,43 +1036,19 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
                              response->response_headers_to_overwrite_if_exists.end()};
     }
 
-    std::optional<Http::Utility::QueryParamsMulti> modified_query_parameters;
-    if (!response->query_parameters_to_set.empty()) {
-      modified_query_parameters = Http::Utility::QueryParamsMulti::parseQueryString(
-          request_headers_->Path()->value().getStringView());
-      ENVOY_STREAM_LOG(
-          trace, "ext_authz filter set query parameter(s) on the request:", *decoder_callbacks_);
-      for (const auto& [key, value] : response->query_parameters_to_set) {
-        if (config_->validateMutations() &&
-            (!Http::Utility::PercentEncoding::queryParameterIsUrlEncoded(key) ||
-             !Http::Utility::PercentEncoding::queryParameterIsUrlEncoded(value))) {
-          ENVOY_STREAM_LOG(trace, "Rejected invalid query parameter {}={}.", *decoder_callbacks_,
-                           key, value);
-          rejectResponse();
-          updateEffect(Effect::InvalidMutationRejected);
-          return;
-        }
-        ENVOY_STREAM_LOG(trace, "'{}={}'", *decoder_callbacks_, key, value);
-        modified_query_parameters->overwrite(key, value);
-      }
+    auto status_or_query_parameters =
+        modifyQueryParameters(*request_headers_, response->query_parameters_to_set,
+                              response->query_parameters_to_remove, config_->validateMutations());
+    if (!status_or_query_parameters.ok()) {
+      ENVOY_STREAM_LOG(trace, "Rejected query parameter mutations: {}", *decoder_callbacks_,
+                       status_or_query_parameters.status().message());
+      rejectResponse();
+      updateEffect(Effect::InvalidMutationRejected);
+      return;
     }
 
-    if (!response->query_parameters_to_remove.empty()) {
-      if (!modified_query_parameters) {
-        modified_query_parameters = Http::Utility::QueryParamsMulti::parseQueryString(
-            request_headers_->Path()->value().getStringView());
-      }
-      ENVOY_STREAM_LOG(trace, "ext_authz filter removed query parameter(s) from the request:",
-                       *decoder_callbacks_);
-      for (const auto& key : response->query_parameters_to_remove) {
-        ENVOY_STREAM_LOG(trace, "'{}'", *decoder_callbacks_, key);
-        modified_query_parameters->remove(key);
-      }
-    }
-
-    // We modified the query parameters in some way, so regenerate the `path` header and set it
-    // here.
-    if (modified_query_parameters) {
+    auto& modified_query_parameters = status_or_query_parameters.value();
+    if (modified_query_parameters.has_value()) {
       const auto new_path =
           modified_query_parameters->replaceQueryString(request_headers_->Path()->value());
       ENVOY_STREAM_LOG(
@@ -1311,7 +1387,13 @@ void ShadowDecisionObject::populateProto(ShadowDecisionProto& msg) const {
   for (const auto& [key, value] : response_headers_) {
     auto* hv = msg.add_response_headers();
     hv->set_key(key);
-    hv->set_value(value);
+    // Proto3 string fields reject non-UTF-8 bytes during JSON serialization, so encode
+    // non-UTF-8 header values in raw_value instead.
+    if (utf8_range::IsStructurallyValid(value)) {
+      hv->set_value(value);
+    } else {
+      hv->set_raw_value(value);
+    }
   }
 }
 

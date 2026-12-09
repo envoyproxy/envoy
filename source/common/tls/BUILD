@@ -2,6 +2,7 @@ load(
     "//bazel:envoy_build_system.bzl",
     "envoy_cc_library",
     "envoy_package",
+    "envoy_select_enable_http3",
 )
 
 licenses(["notice"])  # Apache 2
@@ -136,6 +137,7 @@ envoy_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":ssl_handshaker_lib",
+        ":utility_lib",
         "//envoy/secret:secret_callbacks_interface",
         "//envoy/secret:secret_provider_interface",
         "//envoy/server:transport_socket_config_interface",
@@ -146,10 +148,12 @@ envoy_cc_library(
         "//source/common/config:datasource_lib",
         "//source/common/json:json_loader_lib",
         "//source/common/protobuf:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/secret:sds_api_lib",
         "//source/common/ssl:certificate_validation_context_config_impl_lib",
         "//source/common/ssl:ssl_lib",
         "//source/common/ssl:tls_certificate_config_impl_lib",
+        "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
 )
@@ -161,6 +165,7 @@ envoy_cc_library(
     deps = [
         ":context_config_lib",
         ":server_context_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/ssl:ssl_lib",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
@@ -210,8 +215,13 @@ envoy_cc_library(
         "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",
+        # The QUIC proof source is only referenced under #ifdef ENVOY_ENABLE_QUIC
+        # in context_impl.h. Gate the dependency the same way so that builds with
+        # HTTP/3 disabled (e.g. --config=openssl, where QUIC is unsupported) do
+        # not link QUICHE and, transitively, a second SSL implementation.
+    ] + envoy_select_enable_http3([
         "@quiche//:quic_core_crypto_proof_source_lib",
-    ],
+    ]),
 )
 
 envoy_cc_library(
@@ -226,7 +236,9 @@ envoy_cc_library(
     ],
     deps = [
         ":context_lib",
+        "//source/common/common:byte_order_lib",
         "//source/common/tls/ocsp:ocsp_lib",
+        "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",
     ],
@@ -239,8 +251,12 @@ envoy_cc_library(
     hdrs = ["stats.h"],
     external_deps = ["ssl"],
     deps = [
+        "//envoy/server:factory_context_interface",
+        "//envoy/singleton:instance_interface",
+        "//envoy/singleton:manager_interface",
         "//envoy/stats:stats_interface",
         "//envoy/stats:stats_macros",
+        "//source/common/config:well_known_names",
         "//source/common/stats:symbol_table_lib",
         "//source/common/stats:utility_lib",
     ],
@@ -254,13 +270,26 @@ envoy_cc_library(
     ],
     external_deps = ["ssl"],
     deps = [
+        "//envoy/singleton:instance_interface",
+        "//envoy/singleton:manager_interface",
+        "//envoy/ssl:tls_certificate_config_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:empty_string",
+        "//source/common/common:fmt_lib",
         "//source/common/common:hex_lib",
+        "//source/common/common:minimal_logger_lib",
         "//source/common/common:safe_memcpy_lib",
+        "//source/common/common:thread_lib",
         "//source/common/common:utility_lib",
+        "//source/common/crypto:utility_lib",
         "//source/common/network:address_lib",
         "//source/common/ssl:ssl_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/functional:function_ref",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],
 )
 

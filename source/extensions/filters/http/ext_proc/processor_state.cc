@@ -4,6 +4,8 @@
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/header_map_impl.h"
+#include "source/common/http/header_utility.h"
+#include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/common/processing_effect/processing_effect.h"
 #include "source/extensions/filters/http/ext_proc/ext_proc.h"
@@ -112,19 +114,16 @@ bool ProcessorState::restartMessageTimer(const uint32_t message_timeout_ms) {
 
 // Process the data being buffered in STREAMED or FULL_DUPLEX_STREAMED mode.
 void ProcessorState::sendBufferedDataInStreamedMode(bool end_stream) {
-  if (hasBufferedData()) {
+  if (hasBufferedData() ||
+      // This is to avoid send an empty body chunk which is created by filter manager
+      // after end_of_stream is already sent to the ext_proc server.
+      (bufferedData() && end_stream && !eosSentToServerWithBody())) {
     Buffer::OwnedImpl buffered_chunk;
     modifyBufferedData([&buffered_chunk](Buffer::Instance& data) { buffered_chunk.move(data); });
     ENVOY_STREAM_LOG(debug, "Sending a chunk of buffered data ({})", *filterCallbacks(),
                      buffered_chunk.length());
-    auto req = filter_.setupBodyChunk(*this, buffered_chunk, end_stream);
-    if (body_mode_ != ProcessingMode::FULL_DUPLEX_STREAMED) {
-      // Move the current buffer into the queue for remote processing and clear the buffered data.
-      enqueueStreamingChunk(buffered_chunk, end_stream);
-    } else {
-      buffered_chunk.drain(buffered_chunk.length());
-    }
-    filter_.sendBodyChunk(*this, ProcessorState::CallbackState::StreamedBodyCallback, req);
+    filter_.sendStreamedBodyChunk(*this, buffered_chunk,
+                                  ProcessorState::CallbackState::StreamedBodyCallback, end_stream);
   }
   if (queueBelowLowLimit()) {
     clearWatermark();
@@ -259,6 +258,7 @@ absl::Status ProcessorState::handleHeaderContinue() {
   } else if (body_mode_ == ProcessingMode::STREAMED ||
              body_mode_ == ProcessingMode::FULL_DUPLEX_STREAMED) {
     sendBufferedDataInStreamedMode(false);
+    injectHeadersToFilterChain(false);
     return absl::OkStatus();
   } else if (body_mode_ == ProcessingMode::BUFFERED_PARTIAL) {
     return handleBufferedPartialMode();
@@ -277,8 +277,14 @@ absl::Status ProcessorState::handleCompleteBodyAvailable() {
       // flag of decodeData() can be determined by whether the trailers are received.
       // Also, bufferedData() is not nullptr means decodeData() is called, even though
       // the data can be an empty chunk.
-      auto req = filter_.setupBodyChunk(*this, *bufferedData(), trailers_ == nullptr);
-      filter_.sendBodyChunk(*this, ProcessorState::CallbackState::BufferedBodyCallback, req);
+      if (filter_.maxStreamedBodyChunkSize().has_value() &&
+          (body_mode_ == ProcessingMode::STREAMED ||
+           body_mode_ == ProcessingMode::FULL_DUPLEX_STREAMED)) {
+        sendBufferedDataInStreamedMode(trailers_ == nullptr);
+      } else {
+        auto req = filter_.setupBodyChunk(*this, *bufferedData(), trailers_ == nullptr);
+        filter_.sendBodyChunk(*this, ProcessorState::CallbackState::BufferedBodyCallback, req);
+      }
       clearWatermark();
     } else {
       return handleTrailersAndCleanup();
@@ -818,6 +824,37 @@ bool DecodingProcessorState::isValidTrailersCallbackState() const {
   return false;
 }
 
+bool DecodingProcessorState::handleStandaloneModeOverride(
+    const envoy::extensions::filters::http::ext_proc::v3::ProcessingMode_BodySendMode
+        old_body_mode) {
+  if (callbackState() == ProcessorState::CallbackState::HeadersCallback &&
+      (old_body_mode == ProcessingMode::STREAMED || old_body_mode == ProcessingMode::NONE) &&
+      body_mode_ == ProcessingMode::FULL_DUPLEX_STREAMED && send_trailers_) {
+    // Stop the timer, as per-message timeouts are not applicable in FULL_DUPLEX_STREAMED mode.
+    stopMessageTimer();
+    bool end_stream = (complete_body_available_ && trailers_ == nullptr);
+    if (hasBufferedData() || (bufferedData() && end_stream)) {
+      // Body came in while we were waiting for this response.
+      Buffer::OwnedImpl buffered_chunk;
+      modifyBufferedData([&buffered_chunk](Buffer::Instance& data) { buffered_chunk.move(data); });
+      ENVOY_STREAM_LOG(debug, "Sending a chunk of buffered data ({})", *filterCallbacks(),
+                       buffered_chunk.length());
+      filter_.sendStreamedBodyChunk(*this, buffered_chunk,
+                                    ProcessorState::CallbackState::HeadersCallback, end_stream);
+    }
+
+    if (trailers_ != nullptr) {
+      // Trailers came in while we were waiting for this response.
+      filter_.sendTrailers(*this, *trailers_);
+    }
+    return true;
+  }
+
+  ENVOY_STREAM_LOG(debug, "Invalid standalone mode_override message received on gRPC stream",
+                   *decoder_callbacks_);
+  return false;
+}
+
 void EncodingProcessorState::setProcessingModeInternal(const ProcessingMode& mode) {
   // Account for the different default behaviors of headers and trailers --
   // headers are sent by default and trailers are not.
@@ -918,6 +955,16 @@ ProcessingResult DecodingProcessorState::startLocalResponse(
   if (!mut_status.ok()) {
     filter_.onProcessStreamingImmediateResponse(response, mut_status);
     return ProcessingResult{.status = mut_status, .processing_complete = true};
+  }
+
+  // The :status pseudo-header is mandatory in HTTP response headers. protoToHeaders() validates
+  // the value of :status when the server supplies one, but does not require its presence.
+  if (local_response_headers->Status() == nullptr) {
+    filter_.stats().rejected_header_mutations_.inc();
+    const auto status =
+        absl::InvalidArgumentError("streamed immediate response headers missing status");
+    filter_.onProcessStreamingImmediateResponse(response, status);
+    return ProcessingResult{.status = status, .processing_complete = true};
   }
 
   local_response_started_ = true;

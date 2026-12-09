@@ -11,6 +11,7 @@
 #include "envoy/common/regex.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/event/timer.h"
+#include "envoy/runtime/extensible_runtime.h"
 #include "envoy/server/bootstrap_extension_config.h"
 #include "envoy/server/configuration.h"
 #include "envoy/server/drain_manager.h"
@@ -321,12 +322,11 @@ public:
     return validation_context_;
   }
   ProtobufMessage::ValidationVisitor& messageValidationVisitor() override {
-    // Server has two message validation visitors, one for static and
-    // other for dynamic configuration. Choose the dynamic validation
-    // visitor if server main dispatch loop started, as if all configuration
-    // after main dispatch loop started should be dynamic.
-    return main_dispatch_loop_started_.load() ? validation_context_.dynamicValidationVisitor()
-                                              : validation_context_.staticValidationVisitor();
+    // Server has two message validation visitors, one for static and other for dynamic
+    // configuration. The bootstrap (static) resources are all loaded during initialization, so
+    // anything validated after that point was delivered by xDS and is dynamic.
+    return bootstrap_config_loaded_.load() ? validation_context_.dynamicValidationVisitor()
+                                           : validation_context_.staticValidationVisitor();
   }
   void setDefaultTracingConfig(const envoy::config::trace::v3::Tracing& tracing_config) override {
     http_context_.setDefaultTracingConfig(tracing_config);
@@ -380,7 +380,9 @@ private:
   bool shutdown_{false};
   const Options& options_;
   ProtobufMessage::ProdValidationContextImpl validation_context_;
-  std::atomic<bool> main_dispatch_loop_started_{false};
+  // Set once all the bootstrap (static) configuration has been loaded, which is the boundary
+  // between static and dynamic configuration. See messageValidationVisitor().
+  std::atomic<bool> bootstrap_config_loaded_{false};
   TimeSource& time_source_;
   // Delete local_info_ as late as possible as some members below may reference it during their
   // destruction.
@@ -408,6 +410,7 @@ private:
   Singleton::ManagerImpl singleton_manager_;
   Network::ConnectionHandlerPtr handler_;
   std::unique_ptr<Runtime::Loader> runtime_;
+  ExtensibleRuntime::ProviderPtr extensible_runtime_;
   ProdWorkerFactory worker_factory_;
   std::unique_ptr<ListenerManager> listener_manager_;
   absl::node_hash_map<Stage, LifecycleNotifierCallbacks> stage_callbacks_;

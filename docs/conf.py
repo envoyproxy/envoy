@@ -13,17 +13,19 @@
 # serve to show the default.
 
 import os
+import pathlib
 import sys
 from datetime import datetime
 
 import yaml
 
 from docutils import nodes, utils
+from docutils.parsers.rst import directives
 
 from sphinx.directives.code import CodeBlock
 from sphinx.util.nodes import split_explicit_title
 
-# TODO(phlax): move the pygments style to envoy.docs.sphinx_runner and remove this
+# The pygments style
 sys.path.append(os.path.abspath("./_pygments"))
 
 
@@ -54,6 +56,20 @@ class SubstitutionCodeBlock(CodeBlock):
         return list(CodeBlock.run(self))
 
 
+class ValidatedCodeBlock(CodeBlock):
+    """A code block with the type of its config (``type-name``).
+
+    The type was used to validate the config, and is now ignored.
+
+    TODO(phlax): replace these with literalincludes of config that is tested.
+    """
+    option_spec = dict(CodeBlock.option_spec, **{"type-name": directives.unchanged})
+
+    def run(self):
+        self.options.pop("type-name", None)
+        return list(CodeBlock.run(self))
+
+
 def dockerhub_envoy_role(
         typ: str,
         rawtext: str,
@@ -68,15 +84,12 @@ def dockerhub_envoy_role(
     if part.startswith("envoy"):
         part = part[len("envoy"):]
 
-    # envoy-build-ubuntu images
+    # envoy-build images (`build` or `build-<variant>`)
     if part.startswith("build"):
         parts = part.split("-")
-        if len(parts) > 2:
-            title = f"envoyproxy/envoy-build-ubuntu:{''.join(parts[2:])}-<build_sha>"
-            full_url = f"https://hub.docker.com/r/envoyproxy/envoy-build-ubuntu/tags?name={''.join(parts[2:])}"
-        else:
-            title = f"envoyproxy/envoy-build-ubuntu:<build_sha>"
-            full_url = f"https://hub.docker.com/r/envoyproxy/envoy-build-ubuntu/tags"
+        variant = "-".join(parts[1:]) or "ci"
+        title = f"envoyproxy/envoy-build:{variant}-<tag>"
+        full_url = f"https://hub.docker.com/r/envoyproxy/envoy-build/tags?name={variant}"
 
     # dev images
     elif part.endswith("-dev"):
@@ -98,11 +111,19 @@ def dockerhub_envoy_role(
     return [pnode], []
 
 
+def _blank_permalink_icon(app):
+    # sphinx_rtd_theme overwrites this with a Font Awesome glyph when it loads,
+    # after conf.py has run; the stylesheet draws the `#` itself.
+    app.config.html_permalinks_icon = ''
+
+
 def setup(app):
     app.add_config_value('release_level', '', 'env')
     app.add_config_value('substitutions', [], 'html')
     app.add_directive('substitution-code-block', SubstitutionCodeBlock)
+    app.add_directive('validated-code-block', ValidatedCodeBlock)
     app.add_role('dockerhub_envoy', dockerhub_envoy_role)
+    app.connect('builder-inited', _blank_permalink_icon)
 
 
 missing_config = (
@@ -141,24 +162,27 @@ def _config(key):
 sys.path.append(os.path.abspath("./_ext"))
 
 extensions = [
-    'envoy.docs.sphinx_runner.ext.httpdomain',
     'sphinx.ext.extlinks',
     'sphinx.ext.ifconfig',
     'sphinx.ext.intersphinx',
     'sphinx_tabs.tabs',
     'sphinx_copybutton',
-    'envoy.docs.sphinx_runner.ext.validating_code_block',
     'sphinxext.rediraffe',
-    'envoy.docs.sphinx_runner.ext.powershell_lexer',
+    'sphinxcontrib.httpdomain',
     'sphinxcontrib.jquery',
+    'yaml_include',
 ]
 
 release_level = _config('release_level')
 blob_sha = _config('blob_sha')
+# The docs are built without a sha when they are not to be published, eg for a PR: these then
+# link to `main`, and use the images of `main`.
+has_blob_sha = blob_sha != 'UNKNOWN'
+blob_ref = blob_sha if has_blob_sha else 'main'
 
 extlinks = {
-    'repo': ('https://github.com/envoyproxy/envoy/blob/{}/%s'.format(blob_sha), '%s'),
-    'api': ('https://github.com/envoyproxy/envoy/blob/{}/api/%s'.format(blob_sha), '%s'),
+    'repo': ('https://github.com/envoyproxy/envoy/blob/{}/%s'.format(blob_ref), '%s'),
+    'api': ('https://github.com/envoyproxy/envoy/blob/{}/api/%s'.format(blob_ref), '%s'),
 }
 
 # Only lookup intersphinx for explicitly prefixed in cross-references
@@ -167,10 +191,9 @@ intersphinx_disabled_reftypes = ['*']
 
 # Setup global substitutions
 if 'pre-release' in release_level:
-    substitutions = [
-        ('|envoy_docker_image|', 'envoy:dev-{}'.format(blob_sha)),
-        ('|envoy_distroless_docker_image|', 'envoy:distroless-dev-{}'.format(blob_sha))
-    ]
+    dev_tag = 'dev-{}'.format(blob_sha) if has_blob_sha else 'dev'
+    substitutions = [('|envoy_docker_image|', 'envoy:{}'.format(dev_tag)),
+                     ('|envoy_distroless_docker_image|', 'envoy:distroless-{}'.format(dev_tag))]
 else:
     substitutions = [('|envoy_docker_image|', 'envoy:{}'.format(blob_sha)),
                      ('|envoy_distroless_docker_image|', 'envoy:distroless-{}'.format(blob_sha))]
@@ -237,6 +260,13 @@ exclude_patterns = [
     '_venv',
     'Thumbs.db',
     '.DS_Store',
+    '**/._*',
+]
+
+# Protos without anything to document have an empty rst.
+exclude_patterns += [
+    str(rst) for api in ("api-v3", "xds") for rst in pathlib.Path(api).rglob("*.proto.rst")
+    if not rst.stat().st_size
 ]
 
 # The reST default role (used for this markup: `text`) to use for all
@@ -278,6 +308,11 @@ html_theme = 'sphinx_rtd_theme'
 html_theme_options = {
     'logo_only': True,
     'includehidden': False,
+    'collapse_navigation': True,
+    'sticky_navigation': True,
+    'navigation_depth': 4,
+    'titles_only': True,
+    'style_external_links': True,
 }
 
 # Add any paths that contain custom themes here, relative to this directory.
@@ -304,7 +339,33 @@ html_favicon = 'favicon.ico'
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path = ['_static']
 
+# envoy.css carries the design tokens and must load first; the component
+# modules below are listed separately so each is a parallel <link> rather than
+# an @import waterfall. See docs/root/_static/css/envoy/.
 html_style = 'css/envoy.css'
+
+html_css_files = [
+    'css/envoy/base.css',
+    'css/envoy/topbar.css',
+    'css/envoy/sidebar.css',
+    'css/envoy/content.css',
+    'css/envoy/code.css',
+    'css/envoy/admonitions.css',
+    'css/envoy/tables.css',
+    'css/envoy/toc.css',
+    'css/envoy/proto.css',
+    'css/envoy/lists.css',
+    'css/envoy/search.css',
+    # loaded last so its overrides win without extra specificity
+    'css/envoy/responsive.css',
+]
+
+# envoy-theme.js is a classic script so the stored theme applies before the
+# first paint; everything else is a deferred module. See _static/js/envoy/.
+html_js_files = [
+    'js/envoy-theme.js',
+    ('js/envoy.js', {'type': 'module'}),
+]
 
 # Add any extra paths that contain custom files (such as robots.txt or
 # .htaccess) here, relative to this directory. These files are copied
@@ -352,6 +413,12 @@ html_style = 'css/envoy.css'
 
 # This is the file name suffix for HTML files (e.g. ".xhtml").
 #html_file_suffix = None
+
+# `.html` by default so builds render straight from disk or an object store
+# (PR previews, local dev). envoy-website builds with
+# `--@envoy-docs//:pretty_links`, which exports an empty suffix, and serves
+# `/foo` from `foo.html` itself.
+html_link_suffix = os.environ.get("ENVOY_DOCS_LINK_SUFFIX", ".html")
 
 # Language to be used for generating the HTML full-text search index.
 # Sphinx supports the following languages:

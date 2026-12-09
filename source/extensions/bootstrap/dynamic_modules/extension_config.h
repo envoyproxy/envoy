@@ -1,26 +1,37 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
+#include "envoy/common/callback.h"
 #include "envoy/common/optref.h"
+#include "envoy/config/xds_config_tracker.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/filesystem/watcher.h"
 #include "envoy/http/async_client.h"
+#include "envoy/secret/secret_manager.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/server/listener_manager.h"
 #include "envoy/stats/scope.h"
-#include "envoy/stats/stats.h"
 #include "envoy/stats/store.h"
+#include "envoy/thread_local/thread_local.h"
 #include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/http/message_impl.h"
 #include "source/common/init/target_impl.h"
-#include "source/common/stats/utility.h"
+#include "source/extensions/bootstrap/dynamic_modules/cluster_writer.h"
+#include "source/extensions/bootstrap/dynamic_modules/config_snapshot.h"
+#include "source/extensions/bootstrap/dynamic_modules/extension_config_subscription.h"
+#include "source/extensions/bootstrap/dynamic_modules/filter_chain_config_writer.h"
+#include "source/extensions/bootstrap/dynamic_modules/listener_writer.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/metric_registry.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -62,6 +73,32 @@ using OnBootstrapExtensionListenerAddOrUpdateType =
     decltype(&envoy_dynamic_module_on_bootstrap_extension_listener_add_or_update);
 using OnBootstrapExtensionListenerRemovalType =
     decltype(&envoy_dynamic_module_on_bootstrap_extension_listener_removal);
+using OnBootstrapExtensionSecretAddOrUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_secret_add_or_update);
+using OnBootstrapExtensionSecretRemovalType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_secret_removal);
+using OnBootstrapExtensionXdsUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_xds_update);
+using OnBootstrapExtensionWorkerEventType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_worker_event);
+using OnBootstrapExtensionRunOnAllWorkersDoneType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_run_on_all_workers_done);
+using OnBootstrapExtensionClusterWriterUpdateDoneType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_cluster_writer_update_done);
+using OnBootstrapExtensionListenerWriterUpdateDoneType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_listener_writer_update_done);
+using OnBootstrapExtensionFilterChainConfigWriterUpdateDoneType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_filter_chain_config_writer_update_done);
+using OnBootstrapExtensionEcdsUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_ecds_update);
+using OnBootstrapExtensionRuntimeBoolUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_runtime_bool_update);
+using OnBootstrapExtensionRuntimeIntUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_runtime_int_update);
+using OnBootstrapExtensionRuntimeNumberUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_runtime_number_update);
+using OnBootstrapExtensionRuntimeStringUpdateType =
+    decltype(&envoy_dynamic_module_on_bootstrap_extension_runtime_string_update);
 
 class DynamicModuleBootstrapExtension;
 
@@ -73,6 +110,8 @@ class DynamicModuleBootstrapExtensionConfig
     : public std::enable_shared_from_this<DynamicModuleBootstrapExtensionConfig>,
       public Upstream::ClusterUpdateCallbacks,
       public Server::ListenerUpdateCallbacks,
+      public Secret::SecretLifecycleCallbacks,
+      public Config::XdsConfigTracker,
       public Logger::Loggable<Logger::Id::dynamic_modules> {
 public:
   /**
@@ -128,6 +167,11 @@ public:
   void signalInitComplete();
 
   /**
+   * Runs signalInitComplete() on the main thread. This can be called from any thread.
+   */
+  void postSignalInitComplete();
+
+  /**
    * Enables cluster lifecycle event notifications. When enabled, the module will receive
    * on_bootstrap_extension_cluster_add_or_update and on_bootstrap_extension_cluster_removal
    * callbacks when clusters are added, updated, or removed.
@@ -139,6 +183,17 @@ public:
    */
   bool enableClusterLifecycle();
 
+  /**
+   * Subscribes once to a named ECDS configuration after server initialization.
+   */
+  bool subscribeEcds(absl::string_view name, absl::string_view source_json);
+
+  /**
+   * Collects and redacts the selected configuration providers on the main thread.
+   */
+  absl::StatusOr<std::unique_ptr<ConfigSnapshot>>
+  getConfigSnapshot(absl::Span<const absl::string_view> providers, absl::string_view name_regex);
+
   // Upstream::ClusterUpdateCallbacks
   void onClusterAddOrUpdate(absl::string_view cluster_name,
                             Upstream::ThreadLocalClusterCommand& get_cluster) override;
@@ -147,11 +202,20 @@ public:
   /**
    * Sets the listener manager reference. Must be called during onServerInitialized before
    * the module can enable listener lifecycle events. Marks the server as initialized so the
-   * cluster manager can be accessed safely.
+   * cluster manager can be accessed safely and the writers accept writes.
    */
   void setListenerManager(Server::ListenerManager& listener_manager) {
     listener_manager_ = &listener_manager;
     server_initialized_ = true;
+    if (cluster_writer_ != nullptr) {
+      cluster_writer_->onServerInitialized();
+    }
+    if (listener_writer_ != nullptr) {
+      listener_writer_->onServerInitialized(listener_manager);
+    }
+    if (filter_chain_config_writer_ != nullptr) {
+      filter_chain_config_writer_->onServerInitialized(listener_manager);
+    }
   }
 
   /**
@@ -170,6 +234,123 @@ public:
   void onListenerAddOrUpdate(absl::string_view listener_name,
                              const Network::ListenerConfig& listener_config) override;
   void onListenerRemoval(const std::string& listener_name) override;
+
+  /**
+   * Enables secret lifecycle event notifications for the dynamic TLS certificate secrets. The
+   * secrets that are already delivered are replayed through
+   * on_bootstrap_extension_secret_add_or_update before this returns. Main thread only, after the
+   * server is initialized.
+   *
+   * @return true if the callbacks were registered, false if already registered or the server is
+   * not initialized yet.
+   */
+  bool enableSecretLifecycle();
+
+  // Secret::SecretLifecycleCallbacks
+  void onSecretAddOrUpdate(absl::string_view secret_name) override;
+  void onSecretRemoval(absl::string_view secret_name) override;
+
+  /**
+   * Registers or unregisters xDS notifications on the main thread.
+   */
+  bool setXdsNotifications(bool enabled);
+
+  // Config::XdsConfigTracker
+  void onConfigAccepted(absl::string_view type_url,
+                        const std::vector<Config::DecodedResourcePtr>& resources) override;
+  void
+  onConfigAccepted(absl::string_view type_url,
+                   absl::Span<const envoy::service::discovery::v3::Resource* const> added_resources,
+                   const Protobuf::RepeatedPtrField<std::string>& removed_resources) override;
+  void
+  onConfigAcceptedWithResponse(const envoy::service::discovery::v3::DiscoveryResponse& message,
+                               const std::vector<Config::DecodedResourcePtr>& resources) override;
+  void onConfigAcceptedWithResponse(
+      const envoy::service::discovery::v3::DeltaDiscoveryResponse& message,
+      absl::Span<const envoy::service::discovery::v3::Resource* const> added_resources,
+      const Protobuf::RepeatedPtrField<std::string>& removed_resources) override;
+  void onConfigRejected(const envoy::service::discovery::v3::DiscoveryResponse& message,
+                        absl::string_view error_detail) override;
+  void onConfigRejected(const envoy::service::discovery::v3::DeltaDiscoveryResponse& message,
+                        absl::string_view error_detail) override;
+  void onResourceUnsubscribed(absl::string_view type_url, absl::string_view resource) override;
+
+  /**
+   * Enumerates the names of the currently active resources of a single kind: the active listeners'
+   * filter chains (inline, default and routable FCDS chains), the clusters, the transport socket
+   * match names present in every cluster that has matches, or the active dynamic secrets. `emit`
+   * is invoked at most once per name. A no-op before the server is initialized and once the
+   * extension is destroyed. Main thread only.
+   *
+   * @param kind selects which kind of active resource to enumerate.
+   * @param emit is invoked for each name; the string_view is valid only during that invocation.
+   */
+  void getActiveResourceNames(envoy_dynamic_module_type_bootstrap_active_resource_kind kind,
+                              absl::FunctionRef<void(absl::string_view)> emit);
+
+  /**
+   * Helper function to compute the transport socket match names present in every cluster that has
+   * matches. A match is observed only once it is in all such clusters; clusters with no matches do
+   * not constrain the result. Exposed for testing.
+   */
+  static std::vector<absl::string_view> transportSocketMatchIntersection(
+      const std::vector<std::vector<absl::string_view>>& per_cluster_matches);
+
+  /**
+   * Runs the module's worker event hook on every worker thread, followed by its done hook on the
+   * main thread. Must be called on the main thread.
+   * @return false before the server is initialized or after shutdown began.
+   */
+  bool runOnAllWorkers(uint64_t event_id);
+
+  /**
+   * Creates the cluster writer, which lets the module add, update and remove clusters. Must be
+   * called on the main thread.
+   * @return false if the cluster writer already exists or shutdown began.
+   */
+  bool enableClusterWriter();
+
+  /**
+   * Creates the listener writer, which lets the module add, update and remove listeners. Must be
+   * called on the main thread.
+   * @return false if the listener writer already exists or shutdown began.
+   */
+  bool enableListenerWriter();
+
+  /**
+   * Creates the filter chain config writer, which lets the module add, update and remove filter
+   * chains. Must be called on the main thread.
+   * @return false if the filter chain config writer already exists or shutdown began.
+   */
+  bool enableFilterChainConfigWriter();
+
+  /**
+   * Called on the main thread once Envoy finished initializing, right before it starts its
+   * workers.
+   */
+  void onPostInit();
+
+  /**
+   * Called on the main thread when the server begins to shut down and when the extension is
+   * destroyed.
+   */
+  void onShutdown();
+
+  /**
+   * Called on the main thread when the extension is destroyed. The server destroys its context
+   * before its bootstrap extensions, so the callbacks that use the context stop working.
+   */
+  void onExtensionDestroyed();
+
+  /**
+   * Whether the server began to shut down or the extension was destroyed.
+   */
+  bool shutdownStarted() const { return shutdown_started_; }
+
+  /**
+   * Returns the admin server, or nothing once the extension is destroyed.
+   */
+  OptRef<Server::Admin> admin();
 
   // The corresponding in-module configuration.
   envoy_dynamic_module_type_bootstrap_extension_config_module_ptr in_module_config_ = nullptr;
@@ -197,15 +378,45 @@ public:
       nullptr;
   OnBootstrapExtensionListenerRemovalType on_bootstrap_extension_listener_removal_ = nullptr;
 
+  // The following hooks are optional and stay nullptr when the module does not implement them.
+  OnBootstrapExtensionSecretAddOrUpdateType on_bootstrap_extension_secret_add_or_update_ = nullptr;
+  OnBootstrapExtensionSecretRemovalType on_bootstrap_extension_secret_removal_ = nullptr;
+  OnBootstrapExtensionXdsUpdateType on_bootstrap_extension_xds_update_ = nullptr;
+  OnBootstrapExtensionEcdsUpdateType on_bootstrap_extension_ecds_update_ = nullptr;
+  OnBootstrapExtensionWorkerEventType on_bootstrap_extension_worker_event_ = nullptr;
+  OnBootstrapExtensionRunOnAllWorkersDoneType on_bootstrap_extension_run_on_all_workers_done_ =
+      nullptr;
+  OnBootstrapExtensionClusterWriterUpdateDoneType
+      on_bootstrap_extension_cluster_writer_update_done_ = nullptr;
+  OnBootstrapExtensionListenerWriterUpdateDoneType
+      on_bootstrap_extension_listener_writer_update_done_ = nullptr;
+  OnBootstrapExtensionFilterChainConfigWriterUpdateDoneType
+      on_bootstrap_extension_filter_chain_config_writer_update_done_ = nullptr;
+  OnBootstrapExtensionRuntimeBoolUpdateType on_bootstrap_extension_runtime_bool_update_ = nullptr;
+  OnBootstrapExtensionRuntimeIntUpdateType on_bootstrap_extension_runtime_int_update_ = nullptr;
+  OnBootstrapExtensionRuntimeNumberUpdateType on_bootstrap_extension_runtime_number_update_ =
+      nullptr;
+  OnBootstrapExtensionRuntimeStringUpdateType on_bootstrap_extension_runtime_string_update_ =
+      nullptr;
+
+  // The name of the extension.
+  const std::string extension_name_;
+
   // The dynamic module.
   Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
 
   // The main thread dispatcher.
   Event::Dispatcher& main_thread_dispatcher_;
 
+  // Shared with the schedulers of this config. Initialized once the config is held by a shared
+  // pointer, before the module can create a scheduler, and cleared at the start of the destructor.
+  using SchedulerTarget = Extensions::DynamicModules::DynamicModuleSchedulerTarget<
+      DynamicModuleBootstrapExtensionConfig>;
+  const std::shared_ptr<SchedulerTarget> scheduler_target_{std::make_shared<SchedulerTarget>()};
+
   // File watchers created by
   // envoy_dynamic_module_callback_bootstrap_extension_file_watcher_add_watch. Envoy owns the
-  // lifetime — watchers are destroyed when the config is destroyed.
+  // lifetime, so watchers are destroyed when the config is destroyed.
   std::vector<Filesystem::WatcherPtr> file_watchers_;
 
   // The server factory context for accessing cluster manager lazily. ClusterManager is not
@@ -221,184 +432,15 @@ public:
   std::unique_ptr<Init::TargetImpl> init_target_;
 
   // ----------------------------- Metrics Support -----------------------------
-  // Handle classes for storing defined metrics. These follow the same pattern as the HTTP
-  // filter config metrics support.
+  // The shared registry holding all module-defined metrics.
+  Extensions::DynamicModules::MetricRegistry& metrics() { return metrics_; }
 
-  class ModuleCounterHandle {
-  public:
-    ModuleCounterHandle(Stats::Counter& counter) : counter_(counter) {}
-    void add(uint64_t value) const { counter_.add(value); }
-
-  private:
-    Stats::Counter& counter_;
-  };
-
-  class ModuleCounterVecHandle {
-  public:
-    ModuleCounterVecHandle(Stats::StatName name, Stats::StatNameVec label_names)
-        : name_(name), label_names_(label_names) {}
-
-    const Stats::StatNameVec& getLabelNames() const { return label_names_; }
-    void add(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::counterFromElements(scope, {name_}, tags).add(amount);
-    }
-
-  private:
-    Stats::StatName name_;
-    Stats::StatNameVec label_names_;
-  };
-
-  class ModuleGaugeHandle {
-  public:
-    ModuleGaugeHandle(Stats::Gauge& gauge) : gauge_(gauge) {}
-    void add(uint64_t value) const { gauge_.add(value); }
-    void sub(uint64_t value) const { gauge_.sub(value); }
-    void set(uint64_t value) const { gauge_.set(value); }
-
-  private:
-    Stats::Gauge& gauge_;
-  };
-
-  class ModuleGaugeVecHandle {
-  public:
-    ModuleGaugeVecHandle(Stats::StatName name, Stats::StatNameVec label_names,
-                         Stats::Gauge::ImportMode import_mode)
-        : name_(name), label_names_(label_names), import_mode_(import_mode) {}
-
-    const Stats::StatNameVec& getLabelNames() const { return label_names_; }
-
-    void add(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::gaugeFromElements(scope, {name_}, import_mode_, tags).add(amount);
-    }
-    void sub(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::gaugeFromElements(scope, {name_}, import_mode_, tags).sub(amount);
-    }
-    void set(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags, uint64_t amount) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::gaugeFromElements(scope, {name_}, import_mode_, tags).set(amount);
-    }
-
-  private:
-    Stats::StatName name_;
-    Stats::StatNameVec label_names_;
-    Stats::Gauge::ImportMode import_mode_;
-  };
-
-  class ModuleHistogramHandle {
-  public:
-    ModuleHistogramHandle(Stats::Histogram& histogram) : histogram_(histogram) {}
-    void recordValue(uint64_t value) const { histogram_.recordValue(value); }
-
-  private:
-    Stats::Histogram& histogram_;
-  };
-
-  class ModuleHistogramVecHandle {
-  public:
-    ModuleHistogramVecHandle(Stats::StatName name, Stats::StatNameVec label_names,
-                             Stats::Histogram::Unit unit)
-        : name_(name), label_names_(label_names), unit_(unit) {}
-
-    const Stats::StatNameVec& getLabelNames() const { return label_names_; }
-
-    void recordValue(Stats::Scope& scope, Stats::StatNameTagVectorOptConstRef tags,
-                     uint64_t value) const {
-      ASSERT(tags.has_value());
-      Stats::Utility::histogramFromElements(scope, {name_}, unit_, tags).recordValue(value);
-    }
-
-  private:
-    Stats::StatName name_;
-    Stats::StatNameVec label_names_;
-    Stats::Histogram::Unit unit_;
-  };
-
-// We use 1-based IDs for the metrics in the ABI, so we need to convert them to 0-based indices
-// for our internal storage. These helper functions do that conversion.
-#define ID_TO_INDEX(id) ((id) - 1)
-
-  size_t addCounter(ModuleCounterHandle&& counter) {
-    counters_.push_back(std::move(counter));
-    return counters_.size();
-  }
-
-  size_t addCounterVec(ModuleCounterVecHandle&& counter_vec) {
-    counter_vecs_.push_back(std::move(counter_vec));
-    return counter_vecs_.size();
-  }
-
-  size_t addGauge(ModuleGaugeHandle&& gauge) {
-    gauges_.push_back(std::move(gauge));
-    return gauges_.size();
-  }
-
-  size_t addGaugeVec(ModuleGaugeVecHandle&& gauge_vec) {
-    gauge_vecs_.push_back(std::move(gauge_vec));
-    return gauge_vecs_.size();
-  }
-
-  size_t addHistogram(ModuleHistogramHandle&& histogram) {
-    histograms_.push_back(std::move(histogram));
-    return histograms_.size();
-  }
-
-  size_t addHistogramVec(ModuleHistogramVecHandle&& histogram_vec) {
-    histogram_vecs_.push_back(std::move(histogram_vec));
-    return histogram_vecs_.size();
-  }
-
-  OptRef<const ModuleCounterHandle> getCounterById(size_t id) const {
-    if (id == 0 || id > counters_.size()) {
-      return {};
-    }
-    return counters_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleCounterVecHandle> getCounterVecById(size_t id) const {
-    if (id == 0 || id > counter_vecs_.size()) {
-      return {};
-    }
-    return counter_vecs_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleGaugeHandle> getGaugeById(size_t id) const {
-    if (id == 0 || id > gauges_.size()) {
-      return {};
-    }
-    return gauges_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleGaugeVecHandle> getGaugeVecById(size_t id) const {
-    if (id == 0 || id > gauge_vecs_.size()) {
-      return {};
-    }
-    return gauge_vecs_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleHistogramHandle> getHistogramById(size_t id) const {
-    if (id == 0 || id > histograms_.size()) {
-      return {};
-    }
-    return histograms_[ID_TO_INDEX(id)];
-  }
-
-  OptRef<const ModuleHistogramVecHandle> getHistogramVecById(size_t id) const {
-    if (id == 0 || id > histogram_vecs_.size()) {
-      return {};
-    }
-    return histogram_vecs_[ID_TO_INDEX(id)];
-  }
-
-#undef ID_TO_INDEX
-
-  // Stats scope for metric creation.
+  // Owns the scope the registry references. Must precede metrics_ so it initializes first.
   const Stats::ScopeSharedPtr stats_scope_;
-  Stats::StatNamePool stat_name_pool_;
+  // Shared metrics registry composed from stats_scope_.
+  Extensions::DynamicModules::MetricRegistry metrics_;
   // We only allow the module to create stats during on_bootstrap_extension_config_new, and not
-  // later from worker threads, so that we don't have to wrap stat_name_pool_ in a lock.
+  // later from worker threads, so that we don't have to wrap the metrics registry pool in a lock.
   // Per-request label values use a stack-local Stats::StatNameDynamicPool in the increment
   // callbacks (see abi_impl.cc).
   bool stat_creation_frozen_ = false;
@@ -408,7 +450,19 @@ public:
   // on_bootstrap_extension_admin_request, then consumed by the admin handler lambda.
   std::string admin_response_body_;
 
+  // The cluster writer, or nullptr until the module enables it.
+  DynamicModuleClusterWriterPtr cluster_writer_;
+  // The listener writer, or nullptr until the module enables it.
+  DynamicModuleListenerWriterPtr listener_writer_;
+  // The filter chain config writer, or nullptr until the module enables it.
+  DynamicModuleFilterChainConfigWriterPtr filter_chain_config_writer_;
+
 private:
+  void notifyXdsUpdate(absl::string_view type_url,
+                       envoy_dynamic_module_type_bootstrap_xds_update_status status,
+                       absl::string_view error_detail, absl::string_view version,
+                       absl::string_view nonce, absl::string_view resource_name);
+
   /**
    * This implementation of the AsyncClient::Callbacks is used to handle the response from the HTTP
    * callout from the parent bootstrap extension config.
@@ -437,19 +491,17 @@ private:
 
   uint64_t getNextCalloutId() { return next_callout_id_++; }
 
+  /**
+   * Whether the server still notifies the shutdown that releases the lifecycle registrations. A
+   * server in init only mode exits without it.
+   */
+  bool shutdownNotificationExpected() const;
+
   uint64_t next_callout_id_ = 1; // 0 is reserved as an invalid id.
 
   absl::flat_hash_map<uint64_t,
                       std::unique_ptr<DynamicModuleBootstrapExtensionConfig::HttpCalloutCallback>>
       http_callouts_;
-
-  // Metric storage.
-  std::vector<ModuleCounterHandle> counters_;
-  std::vector<ModuleCounterVecHandle> counter_vecs_;
-  std::vector<ModuleGaugeHandle> gauges_;
-  std::vector<ModuleGaugeVecHandle> gauge_vecs_;
-  std::vector<ModuleHistogramHandle> histograms_;
-  std::vector<ModuleHistogramVecHandle> histogram_vecs_;
 
   // Cluster lifecycle callback handle. Set when the module enables cluster lifecycle events
   // via enableClusterLifecycle(). Reset during shutdown to avoid use-after-free since the
@@ -458,6 +510,8 @@ private:
   // Handle for the shutdown lifecycle callback that cleans up cluster_update_callbacks_handle_.
   Server::ServerLifecycleNotifier::HandlePtr cluster_lifecycle_shutdown_handle_;
   bool cluster_lifecycle_enabled_ = false;
+
+  std::unique_ptr<ExtensionConfigSubscription> extension_config_subscription_;
 
   // True once the server is initialized, set when the listener manager is provided during
   // onServerInitialized. The cluster manager is only safe to access after this point.
@@ -474,6 +528,26 @@ private:
   // Handle for the shutdown lifecycle callback that cleans up listener_update_callbacks_handle_.
   Server::ServerLifecycleNotifier::HandlePtr listener_lifecycle_shutdown_handle_;
   bool listener_lifecycle_enabled_ = false;
+
+  // Handle for the secret lifecycle callbacks registered with the SecretManager.
+  Common::CallbackHandlePtr secret_lifecycle_callbacks_handle_;
+  // Handle for the shutdown lifecycle callback that cleans up secret_lifecycle_callbacks_handle_.
+  Server::ServerLifecycleNotifier::HandlePtr secret_lifecycle_shutdown_handle_;
+  bool secret_lifecycle_enabled_ = false;
+
+  Common::CallbackHandlePtr xds_update_handle_;
+  uint64_t xds_notifications_generation_ = 0;
+
+  // Thread-local slot that carries the worker events. Allocated on the first runOnAllWorkers().
+  ThreadLocal::TypedSlotPtr<> worker_slot_;
+
+  // Set once the module signals that its initialization is complete.
+  bool init_complete_signaled_ = false;
+
+  // Set once the server begins to shut down or the extension is destroyed.
+  bool shutdown_started_ = false;
+  // Set when the extension is destroyed, after which context_ can be gone.
+  bool extension_destroyed_ = false;
 };
 
 using DynamicModuleBootstrapExtensionConfigSharedPtr =
@@ -485,30 +559,8 @@ using DynamicModuleBootstrapExtensionConfigSharedPtr =
  * envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_new and deleted via
  * envoy_dynamic_module_callback_bootstrap_extension_config_scheduler_delete.
  */
-class DynamicModuleBootstrapExtensionConfigScheduler {
-public:
-  explicit DynamicModuleBootstrapExtensionConfigScheduler(
-      std::weak_ptr<DynamicModuleBootstrapExtensionConfig> config)
-      : config_(std::move(config)) {}
-
-  void commit(uint64_t event_id) {
-    // Lock the config so its dispatcher member stays valid across `post`.
-    auto config_shared = config_.lock();
-    if (!config_shared) {
-      return;
-    }
-    config_shared->main_thread_dispatcher_.post([config = config_, event_id]() {
-      if (std::shared_ptr<DynamicModuleBootstrapExtensionConfig> cs = config.lock()) {
-        cs->onScheduled(event_id);
-      }
-    });
-  }
-
-private:
-  // The config that this scheduler is associated with. Using a weak pointer to avoid unnecessarily
-  // extending the lifetime of the config.
-  std::weak_ptr<DynamicModuleBootstrapExtensionConfig> config_;
-};
+using DynamicModuleBootstrapExtensionConfigScheduler =
+    Extensions::DynamicModules::DynamicModuleScheduler<DynamicModuleBootstrapExtensionConfig>;
 
 /**
  * This class wraps an Envoy timer for use by bootstrap extension dynamic modules. It is created via
@@ -530,7 +582,8 @@ public:
    */
   void setTimer(Event::TimerPtr timer) { timer_ = std::move(timer); }
 
-  Event::Timer& timer() { return *timer_; }
+  // The underlying Envoy timer. Empty when the timer was requested off the main thread.
+  OptRef<Event::Timer> timer() { return makeOptRefFromPtr(timer_.get()); }
 
 private:
   // The config that this timer is associated with. Using a weak pointer to avoid unnecessarily

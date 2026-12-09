@@ -12,6 +12,7 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/network/transport_socket.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/test_common/test_runtime.h"
 
 using testing::Return;
 using testing::ReturnRef;
@@ -41,8 +42,7 @@ public:
     next_connections_.pop_front();
     created_connections_.push_back(conn.get());
     EXPECT_CALL(*created_connections_.back(), addConnectionCallbacks(_))
-        .WillOnce(
-            Invoke([&](ConnectionCallbacks& cb) -> void { connection_callbacks_.push_back(&cb); }));
+        .WillOnce([&](ConnectionCallbacks& cb) -> void { connection_callbacks_.push_back(&cb); });
     return conn;
   }
 
@@ -78,10 +78,10 @@ public:
 
   void expectConnectionCreation(size_t id) {
     EXPECT_CALL(*connection_provider_, createNextConnection(_))
-        .WillOnce(testing::Invoke([this, id](uint64_t conn_id) -> auto {
+        .WillOnce([this, id](uint64_t conn_id) -> auto {
           EXPECT_EQ(connection_provider_->nextConnection(), id);
           return connection_provider_->getNextConnection(conn_id);
-        }));
+        });
   }
 
   void setupMultiConnectionImpl(size_t connections) {
@@ -204,7 +204,10 @@ TEST_F(MultiConnectionBaseImplTest, ConnectTimeoutThenFirstSuccess) {
   EXPECT_FALSE(impl_->connecting());
 }
 
-TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectFinishedFiresOnDeferredCallbacks) {
+// Deferred callbacks are not notified while the connect is in flight: they are only notified of
+// events on the final connection, and notifying them here would deliver onDrain() a second time
+// when they are added to that connection.
+TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectFinishedDoesNotNotifyDeferredCallbacks) {
   setupMultiConnectionImpl(2);
   startConnect();
 
@@ -213,11 +216,60 @@ TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectFinishedFiresOnDeferredCal
   impl_->addConnectionCallbacks(cb_a);
   impl_->addConnectionCallbacks(cb_b);
 
-  EXPECT_CALL(cb_a, onDrain());
-  EXPECT_CALL(cb_b, onDrain());
-  impl_->onDrain();
+  // Neither callback may be notified (StrictMock catches it).
+  impl_->onDrain(Network::ConnectionDrainEvent{});
 }
 
+// Once the connect completes, the deferred callbacks are added to the chosen connection first and
+// the retained event is handed to it last, so it fans the event out to all of them in one pass,
+// exactly once.
+TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectIsForwardedToFinalConnection) {
+  setupMultiConnectionImpl(2);
+  startConnect();
+
+  StrictMock<MockConnectionCallbacks> cb;
+  impl_->addConnectionCallbacks(cb);
+
+  const MonotonicTime start_time = dispatcher_.timeSource().monotonicTime();
+  impl_->onDrain(Network::ConnectionDrainEvent{start_time, Server::DrainStrategy::Gradual});
+
+  testing::InSequence s;
+  Network::ConnectionDrainEvent forwarded;
+  EXPECT_CALL(*failover_timer_, disableTimer());
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], addConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], onDrain(_))
+      .WillOnce([&forwarded](Network::ConnectionDrainEvent event) { forwarded = event; });
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
+
+  EXPECT_EQ(start_time, forwarded.start_time);
+  EXPECT_EQ(Server::DrainStrategy::Gradual, forwarded.strategy);
+}
+
+// The first event wins before the connect finishes too: a later notification does not replace the
+// event that is handed to the chosen connection.
+TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectFinishedKeepsFirstEvent) {
+  setupMultiConnectionImpl(2);
+  startConnect();
+
+  const MonotonicTime start_time = dispatcher_.timeSource().monotonicTime();
+  impl_->onDrain(Network::ConnectionDrainEvent{start_time, Server::DrainStrategy::Gradual});
+  impl_->onDrain(Network::ConnectionDrainEvent{start_time + std::chrono::seconds(30),
+                                               Server::DrainStrategy::Immediate});
+
+  Network::ConnectionDrainEvent forwarded;
+  EXPECT_CALL(*failover_timer_, disableTimer());
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], onDrain(_))
+      .WillOnce([&forwarded](Network::ConnectionDrainEvent event) { forwarded = event; });
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
+
+  EXPECT_EQ(start_time, forwarded.start_time);
+  EXPECT_EQ(Server::DrainStrategy::Gradual, forwarded.strategy);
+}
+
+// A callback removed before the connect finished is neither added to the chosen connection nor
+// replayed the drain event: the null slot left by removeConnectionCallbacks() is skipped.
 TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectFinishedSkipsRemovedCallbacks) {
   setupMultiConnectionImpl(2);
   startConnect();
@@ -226,13 +278,16 @@ TEST_F(MultiConnectionBaseImplTest, DrainBeforeConnectFinishedSkipsRemovedCallba
   StrictMock<MockConnectionCallbacks> kept_cb;
   impl_->addConnectionCallbacks(removed_cb);
   impl_->addConnectionCallbacks(kept_cb);
-  // Pre-connect removeConnectionCallbacks nulls the slot rather than erasing it; onDrain()
-  // must skip the null entry.
   impl_->removeConnectionCallbacks(removed_cb);
 
-  EXPECT_CALL(kept_cb, onDrain());
-  // StrictMock catches any call on removed_cb.
-  impl_->onDrain();
+  impl_->onDrain(Network::ConnectionDrainEvent{});
+
+  // Only kept_cb is handed to the chosen connection.
+  EXPECT_CALL(*failover_timer_, disableTimer());
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], addConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], onDrain(_));
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
 }
 
 TEST_F(MultiConnectionBaseImplTest, DrainAfterConnectFinishedDelegatesToFinalConnection) {
@@ -245,8 +300,8 @@ TEST_F(MultiConnectionBaseImplTest, DrainAfterConnectFinishedDelegatesToFinalCon
   connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
 
   // onDrain() now delegates to the surviving connection.
-  EXPECT_CALL(*createdConnections()[0], onDrain());
-  impl_->onDrain();
+  EXPECT_CALL(*createdConnections()[0], onDrain(_));
+  impl_->onDrain(Network::ConnectionDrainEvent{});
 }
 
 TEST_F(MultiConnectionBaseImplTest, DisallowedFunctions) {
@@ -467,7 +522,7 @@ TEST_F(MultiConnectionBaseImplTest, CloseDuringAttemptWithCallbacks) {
   EXPECT_CALL(*createdConnections()[1], close(ConnectionCloseType::NoFlush, _));
   // addConnectionCallbacks() should be applied to the now final connection.
   EXPECT_CALL(*createdConnections()[0], addConnectionCallbacks(_))
-      .WillOnce(Invoke([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks); }));
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks); });
   EXPECT_CALL(*createdConnections()[0], close(ConnectionCloseType::FlushWrite, _));
   impl_->close(ConnectionCloseType::FlushWrite);
 }
@@ -600,13 +655,13 @@ TEST_F(MultiConnectionBaseImplTest, AddConnectionCallbacks) {
 
   // addConnectionCallbacks() should be applied to the now final connection.
   EXPECT_CALL(*createdConnections()[1], addConnectionCallbacks(_))
-      .WillOnce(Invoke([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks); }));
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks); });
   connectSecondAttempt();
 
   MockConnectionCallbacks callbacks2;
   // Verify that addConnectionCallbacks() calls are delegated to the remaining connection.
   EXPECT_CALL(*createdConnections()[1], addConnectionCallbacks(_))
-      .WillOnce(Invoke([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks2); }));
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks2); });
   impl_->addConnectionCallbacks(callbacks2);
 }
 
@@ -625,12 +680,12 @@ TEST_F(MultiConnectionBaseImplTest, RemoveConnectionCallbacks) {
 
   // addConnectionCallbacks() should be applied to the now final connection.
   EXPECT_CALL(*createdConnections()[0], addConnectionCallbacks(_))
-      .WillOnce(Invoke([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks2); }));
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks2); });
   connectFirstAttempt();
 
   // Verify that removeConnectionCallbacks calls are delegated to the remaining connection.
   EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_))
-      .WillOnce(Invoke([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks2); }));
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks2); });
   impl_->removeConnectionCallbacks(callbacks2);
 }
 
@@ -648,11 +703,11 @@ TEST_F(MultiConnectionBaseImplTest, WriteBeforeConnect) {
   EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
   // The call to write() will be replayed on the underlying connection.
   EXPECT_CALL(*createdConnections()[0], write(_, _))
-      .WillOnce(Invoke([](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ("hello world", data.toString());
         EXPECT_FALSE(end_stream);
         ;
-      }));
+      });
   connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
 }
 
@@ -671,11 +726,11 @@ TEST_F(MultiConnectionBaseImplTest, WriteTwiceBeforeConnect) {
   EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
   // The call to write() will be replayed on the underlying connection.
   EXPECT_CALL(*createdConnections()[0], write(_, _))
-      .WillOnce(Invoke([](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ("hello worldgoodbye", data.toString());
         EXPECT_TRUE(end_stream);
         ;
-      }));
+      });
   connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
 }
 
@@ -689,11 +744,11 @@ TEST_F(MultiConnectionBaseImplTest, Write) {
   Buffer::OwnedImpl data("hello world");
   // The call to write() will be replayed on the underlying connection.
   EXPECT_CALL(*createdConnections()[0], write(_, _))
-      .WillOnce(Invoke([](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ("hello world", data.toString());
         EXPECT_TRUE(end_stream);
         ;
-      }));
+      });
   impl_->write(data, true);
 }
 
@@ -734,10 +789,10 @@ TEST_F(MultiConnectionBaseImplTest, WriteBeforeLimit) {
 
   // The call to write() will be replayed on the underlying connection.
   EXPECT_CALL(*createdConnections()[0], write(_, _))
-      .WillOnce(Invoke([](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ("hello world", data.toString());
         EXPECT_FALSE(end_stream);
-      }));
+      });
   EXPECT_CALL(*createdConnections()[0], bufferLimit()).WillRepeatedly(Return(length - 1));
   connectFirstAttempt();
 }
@@ -759,10 +814,10 @@ TEST_F(MultiConnectionBaseImplTest, WriteBeforeConnectOverLimit) {
   EXPECT_CALL(*createdConnections()[0], bufferLimit()).WillRepeatedly(Return(length - 1));
   // The call to write() will be replayed on the underlying connection.
   EXPECT_CALL(*createdConnections()[0], write(_, _))
-      .WillOnce(Invoke([](Buffer::Instance& data, bool end_stream) -> void {
+      .WillOnce([](Buffer::Instance& data, bool end_stream) -> void {
         EXPECT_EQ("hello world", data.toString());
         EXPECT_FALSE(end_stream);
-      }));
+      });
   connectFirstAttempt();
 }
 
@@ -826,7 +881,7 @@ TEST_F(MultiConnectionBaseImplTest, SetConnectionStats) {
   Connection::ConnectionStats cs = {rx_total,   rx_current,   tx_total,
                                     tx_current, &bind_errors, &delayed_close_timeouts};
   EXPECT_CALL(*createdConnections()[0], setConnectionStats(_))
-      .WillOnce(Invoke([&](const Connection::ConnectionStats& s) -> void { EXPECT_EQ(&s, &cs); }));
+      .WillOnce([&](const Connection::ConnectionStats& s) -> void { EXPECT_EQ(&s, &cs); });
   impl_->setConnectionStats(cs);
 
   startConnect();
@@ -835,7 +890,7 @@ TEST_F(MultiConnectionBaseImplTest, SetConnectionStats) {
   // Here, it is using stats latched by the multi connection base connection and so
   // will be its own unique data structure.
   EXPECT_CALL(*nextConnection(), setConnectionStats(_))
-      .WillOnce(Invoke([&](const Connection::ConnectionStats& s) -> void { EXPECT_NE(&s, &cs); }));
+      .WillOnce([&](const Connection::ConnectionStats& s) -> void { EXPECT_NE(&s, &cs); });
   timeOutAndStartNextAttempt();
 
   connectSecondAttempt();
@@ -844,7 +899,7 @@ TEST_F(MultiConnectionBaseImplTest, SetConnectionStats) {
   Connection::ConnectionStats cs2 = {rx_total,   rx_current,   tx_total,
                                      tx_current, &bind_errors, &delayed_close_timeouts};
   EXPECT_CALL(*createdConnections()[1], setConnectionStats(_))
-      .WillOnce(Invoke([&](const Connection::ConnectionStats& s) -> void { EXPECT_EQ(&s, &cs2); }));
+      .WillOnce([&](const Connection::ConnectionStats& s) -> void { EXPECT_EQ(&s, &cs2); });
   impl_->setConnectionStats(cs2);
 }
 
@@ -1111,6 +1166,62 @@ TEST_F(MultiConnectionBaseImplTest, StartSecureTransport) {
   EXPECT_FALSE(impl_->startSecureTransport());
 }
 
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportRefusedWithDeferredWrites) {
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  Buffer::OwnedImpl data("clear-text");
+  impl_->write(data, false);
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).Times(0);
+  EXPECT_FALSE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).Times(0);
+  timeOutAndStartNextAttempt();
+  EXPECT_CALL(*createdConnections()[1], write(_, false))
+      .WillOnce([](Buffer::Instance& buffer, bool) {
+        EXPECT_EQ("clear-text", buffer.toString());
+        buffer.drain(buffer.length());
+      });
+  connectSecondAttempt();
+
+  EXPECT_CALL(*createdConnections()[1], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+}
+
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportAgainWithDeferredWrites) {
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).WillOnce(Return(true));
+  timeOutAndStartNextAttempt();
+
+  Buffer::OwnedImpl data("secure");
+  impl_->write(data, false);
+  EXPECT_EQ(0, data.length());
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_CALL(*createdConnections()[1], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+}
+
+TEST_F(MultiConnectionBaseImplTest, StartSecureTransportWithDeferredWritesAndGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.flush_clear_text_before_secure_transport", "false"}});
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  Buffer::OwnedImpl data("clear-text");
+  impl_->write(data, false);
+  EXPECT_CALL(*createdConnections()[0], startSecureTransport()).WillOnce(Return(true));
+  EXPECT_TRUE(impl_->startSecureTransport());
+
+  EXPECT_CALL(*nextConnection(), startSecureTransport()).WillOnce(Return(true));
+  timeOutAndStartNextAttempt();
+}
+
 TEST_F(MultiConnectionBaseImplTest, StartSecureTransportAfterConnect) {
   setupMultiConnectionImpl(2);
 
@@ -1284,6 +1395,29 @@ TEST_F(MultiConnectionBaseImplTest, GetSocketPanics) {
 
   // getSocket() should panic as it's not implemented for MultiConnectionBaseImpl.
   EXPECT_DEATH(impl_->getSocket(), "not implemented");
+}
+
+TEST_F(MultiConnectionBaseImplTest, RemoveSecondReadFilterBeforeConnectFinished) {
+  setupMultiConnectionImpl(3);
+
+  startConnect();
+
+  MockReadFilterCallbacks callbacks;
+  ReadFilterSharedPtr filter = std::make_shared<MockReadFilter>();
+  filter->initializeReadFilterCallbacks(callbacks);
+  ReadFilterSharedPtr filter2 = std::make_shared<MockReadFilter>();
+  filter2->initializeReadFilterCallbacks(callbacks);
+  impl_->addReadFilter(filter);
+  impl_->addReadFilter(filter2);
+
+  // Removing a deferred filter that is not the first.
+  impl_->removeReadFilter(filter2);
+
+  timeOutAndStartNextAttempt();
+
+  // Only the remaining filter is applied to the final connection.
+  EXPECT_CALL(*createdConnections()[1], addReadFilter(filter));
+  connectSecondAttempt();
 }
 
 } // namespace Network

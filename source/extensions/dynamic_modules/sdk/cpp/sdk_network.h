@@ -189,6 +189,23 @@ public:
     setMetadata(ns, key, std::string_view(value));
   }
 
+  /**
+   * Merges a serialized google.protobuf.Struct into a dynamic metadata namespace. Existing entries
+   * with the same key are overwritten. An empty struct is a no-op and does not create the
+   * namespace.
+   * @return true if the struct was merged, false if the buffer does not parse as a
+   * google.protobuf.Struct.
+   */
+  virtual bool setMetadataStruct(std::string_view ns, std::string_view serialized_struct) = 0;
+
+  /**
+   * Sets the typed_filter_metadata entry of a namespace from a serialized google.protobuf.Any,
+   * replacing an existing entry.
+   * @return true if the entry was set, false if the buffer does not parse as a google.protobuf.Any
+   * with a type URL.
+   */
+  virtual bool setTypedMetadata(std::string_view ns, std::string_view serialized_any) = 0;
+
   /** Stores an integer socket option for the supplied socket state. */
   virtual void setSocketOptionInt(int64_t level, int64_t name, SocketOptionState state,
                                   int64_t value) = 0;
@@ -247,7 +264,12 @@ public:
   /** Returns true when an upstream host has been selected. */
   virtual bool hasUpstreamHost() = 0;
 
-  /** Attempts to promote the upstream transport into secure mode. */
+  /**
+   * Attempts to promote the upstream transport into secure mode. Before the first switch, writing
+   * buffered clear-text bytes can run connection callbacks and close the connection. A false
+   * return means that no switch happened and is final when the connection was closed. See
+   * envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
+   */
   virtual bool startUpstreamSecureTransport() = 0;
 
   /** Returns the current connection state. */
@@ -288,12 +310,13 @@ public:
   virtual bool logEnabled(LogLevel level) = 0;
 
   /** Logs a message through Envoy's logging subsystem. */
-  virtual void log(LogLevel level, std::string_view message) = 0;
+  virtual void log(LogLevel level, std::string_view message,
+                   std::source_location location = std::source_location::current()) = 0;
 };
 
-class NetworkFilterConfigHandle {
+class NetworkFilterConfigHandle : public CommonHandle {
 public:
-  virtual ~NetworkFilterConfigHandle();
+  ~NetworkFilterConfigHandle() override;
 
   /** Defines a histogram metric during config initialization. */
   virtual std::pair<MetricID, MetricsResult> defineHistogram(std::string_view name) = 0;
@@ -310,11 +333,22 @@ public:
    */
   virtual std::shared_ptr<Scheduler> getScheduler() = 0;
 
+  /**
+   * Returns a load shed point of the overload manager by name, to shed load at the module's own
+   * point of the connection processing.
+   * @param name The name of the load shed point.
+   * @return The load shed point, or nullptr if the overload manager has no load shed point with the
+   * name or the listener of the filter bypasses the overload manager. Filters of a filter chain
+   * that FCDS delivers do not see the bypass and get the load shed point.
+   */
+  virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
+
   /** Returns whether Envoy logging is enabled for the supplied level. */
   virtual bool logEnabled(LogLevel level) = 0;
 
   /** Logs a message through Envoy's logging subsystem. */
-  virtual void log(LogLevel level, std::string_view message) = 0;
+  virtual void log(LogLevel level, std::string_view message,
+                   std::source_location location = std::source_location::current()) = 0;
 };
 
 class NetworkFilter {

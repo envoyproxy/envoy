@@ -23,7 +23,9 @@
 #include "source/common/http/http_option_limits.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_socket_impl.h"
+#include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_option_factory.h"
+#include "source/common/network/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/quic/quic_io_handle_wrapper.h"
 #include "source/common/runtime/runtime_features.h"
@@ -63,6 +65,31 @@ getLoopbackAddress(Network::Address::InstanceConstSharedPtr peer_address) {
   }
   return std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1",
                                                           &peer_address->socketInterface());
+}
+
+Network::ConnectionSocketPtr
+createDatagramSocket(const Network::Address::InstanceConstSharedPtr& local_addr,
+                     const Network::Address::InstanceConstSharedPtr& peer_addr,
+                     [[maybe_unused]] const std::optional<std::string>& netns,
+                     const Network::SocketCreationOptions& options) {
+  auto create_socket = [&]() {
+    return std::make_unique<Network::ConnectionSocketImpl>(Network::Socket::Type::Datagram,
+                                                           local_addr, peer_addr, options);
+  };
+#if defined(__linux__)
+  if (netns.has_value()) {
+    auto result = Network::Utility::execInNetworkNamespace(create_socket, netns->c_str());
+    if (!result.ok()) {
+      ENVOY_LOG_MISC(error, "Failed to create quic socket in network namespace {}: {}", *netns,
+                     result.status().ToString());
+      // The packet writer requires a non-null socket even on namespace failure.
+      return std::make_unique<Network::ConnectionSocketImpl>(
+          std::make_unique<Network::IoSocketHandleImpl>(), local_addr, peer_addr);
+    }
+    return *std::move(result);
+  }
+#endif
+  return create_socket();
 }
 
 } // namespace
@@ -226,27 +253,30 @@ Network::ConnectionSocketPtr createConnectionSocket(
     const Network::ConnectionSocket::OptionsSharedPtr& options, quic::QuicNetworkHandle network,
     std::function<void(Network::ConnectionSocket&, quic::QuicNetworkHandle)> custom_bind_func) {
   ASSERT(peer_addr != nullptr);
+  const auto netns = local_addr ? local_addr->networkNamespace() : std::nullopt;
   // NOTE: If changing the default cache size from 4 entries, make sure to profile it using
   // the benchmark test: //test/common/network:io_socket_handle_impl_benchmark
   //
   // If setting a higher cache size, try profiling std::deque instead of std::vector for the
   // `recent_received_addresses_` cache in
   // https://github.com/envoyproxy/envoy/blob/main/source/common/network/io_socket_handle_impl.h.
-  size_t max_addresses_cache_size =
-      Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.quic_upstream_socket_use_address_cache_for_read")
-          ? 4u
-          : 0u;
-  auto connection_socket = std::make_unique<Network::ConnectionSocketImpl>(
-      Network::Socket::Type::Datagram,
+  constexpr size_t max_addresses_cache_size = 4u;
+  auto local_addr_or_loopback = local_addr ? local_addr : getLoopbackAddress(peer_addr);
+  auto connection_socket = createDatagramSocket(
       // Use the loopback address if `local_addr` is null, to pass in the socket interface used to
       // create the IoHandle, without having to make the more expensive `getifaddrs` call.
-      local_addr ? local_addr : getLoopbackAddress(peer_addr), peer_addr,
+      local_addr_or_loopback, peer_addr, netns,
       Network::SocketCreationOptions{false, max_addresses_cache_size});
   connection_socket->setDetectedTransportProtocol("quic");
   if (!connection_socket->isOpen()) {
     ENVOY_LOG_MISC(error, "Failed to create quic socket");
-    return connection_socket;
+    // Wrap an unopened IoHandle rather than leaving io_handle_ null so callers can safely
+    // reference ioHandle() before connect() closes the QUIC connection asynchronously, matching
+    // the post-close() state when socket option setup fails below.
+    auto fallback_socket = std::make_unique<Network::ConnectionSocketImpl>(
+        std::make_unique<Network::IoSocketHandleImpl>(), local_addr_or_loopback, peer_addr);
+    fallback_socket->setDetectedTransportProtocol("quic");
+    return fallback_socket;
   }
   if (!Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.disable_quic_ip_packet_info_socket_options")) {
@@ -308,6 +338,11 @@ Network::ConnectionSocketPtr createConnectionSocket(
   }
 
   local_addr = connection_socket->connectionInfoProvider().localAddress();
+  if (local_addr && netns.has_value()) {
+    // Port migration creates new sockets from this address and must retain the namespace.
+    local_addr = local_addr->withNetworkNamespace(netns.value());
+    connection_socket->connectionInfoProvider().setLocalAddress(local_addr);
+  }
   ENVOY_LOG_MISC(trace, "connected to local address: {}",
                  local_addr != nullptr ? local_addr->asString() : "<none>");
   if (!Network::Socket::applyOptions(connection_socket->options(), *connection_socket,
@@ -343,17 +378,33 @@ int deduceSignatureAlgorithmFromPublicKey(const EVP_PKEY* public_key, std::strin
   const int pkey_id = EVP_PKEY_id(public_key);
   switch (pkey_id) {
   case EVP_PKEY_EC: {
-    // We only support P-256 ECDSA today.
     const EC_KEY* ecdsa_public_key = EVP_PKEY_get0_EC_KEY(public_key);
     // Since we checked the key type above, this should be valid.
     ASSERT(ecdsa_public_key != nullptr);
     const EC_GROUP* ecdsa_group = EC_KEY_get0_group(ecdsa_public_key);
-    if (ecdsa_group == nullptr || EC_GROUP_get_curve_name(ecdsa_group) != NID_X9_62_prime256v1) {
-      *error_details = "Invalid leaf cert, only P-256 ECDSA certificates are supported";
+    const int ec_group_curve_name =
+        ecdsa_group == nullptr ? 0 : EC_GROUP_get_curve_name(ecdsa_group);
+    const bool additional_curves_enabled = Runtime::runtimeFeatureEnabled(
+        "envoy.reloadable_features.quic_support_additional_ecdsa_curves");
+    switch (ec_group_curve_name) {
+    case NID_X9_62_prime256v1:
+      sign_alg = SSL_SIGN_ECDSA_SECP256R1_SHA256;
+      break;
+    case NID_secp384r1:
+      sign_alg = additional_curves_enabled ? SSL_SIGN_ECDSA_SECP384R1_SHA384 : 0;
+      break;
+    case NID_secp521r1:
+      sign_alg = additional_curves_enabled ? SSL_SIGN_ECDSA_SECP521R1_SHA512 : 0;
+      break;
+    default:
       break;
     }
-    // QUICHE uses SHA-256 as hash function in cert signature.
-    sign_alg = SSL_SIGN_ECDSA_SECP256R1_SHA256;
+    if (sign_alg == 0) {
+      *error_details = additional_curves_enabled
+                           ? "Invalid leaf cert, only P-256, P-384 or P-521 ECDSA certificates "
+                             "are supported"
+                           : "Invalid leaf cert, only P-256 ECDSA certificates are supported";
+    }
   } break;
   case EVP_PKEY_RSA: {
     // We require RSA certificates with 2048-bit or larger keys.

@@ -11,6 +11,10 @@ class HealthCheckIntegrationTest : public HttpProtocolIntegrationTest {
 public:
   void initialize() override {
     config_helper_.prependFilter(ConfigHelper::defaultHealthCheckFilter());
+    // Exercise graceful draining without waiting for the default five-second HTTP drain period.
+    config_helper_.addConfigModifier([](ConfigHelper::HttpConnectionManager& hcm) {
+      *hcm.mutable_drain_timeout() = ProtobufUtil::TimeUtil::MillisecondsToDuration(100);
+    });
     HttpProtocolIntegrationTest::initialize();
   }
   absl::string_view request(const std::string port_key, const std::string method,
@@ -30,12 +34,7 @@ TEST_P(HealthCheckIntegrationTest, DrainCloseGradual) {
   drain_time_ = std::chrono::seconds(100);
   initialize();
 
-  absl::Notification drain_sequence_started;
-  test_server_->server().dispatcher().post([this, &drain_sequence_started]() {
-    test_server_->drainManager().startDrainSequence(Network::DrainDirection::All, [] {});
-    drain_sequence_started.Notify();
-  });
-  drain_sequence_started.WaitForNotification();
+  startServerDrain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   EXPECT_FALSE(codec_client_->disconnected());
@@ -63,12 +62,7 @@ TEST_P(HealthCheckIntegrationTest, DrainCloseImmediate) {
   drain_time_ = std::chrono::seconds(100);
   initialize();
 
-  absl::Notification drain_sequence_started;
-  test_server_->server().dispatcher().post([this, &drain_sequence_started]() {
-    test_server_->drainManager().startDrainSequence(Network::DrainDirection::All, [] {});
-    drain_sequence_started.Notify();
-  });
-  drain_sequence_started.WaitForNotification();
+  startServerDrain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   EXPECT_FALSE(codec_client_->disconnected());

@@ -46,12 +46,9 @@ The initiator Envoy (downstream) requires the following configuration components
 Downstream socket interface
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 8-12
-    :linenos:
-    :lineno-start: 8
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path:
+       bootstrap_extensions[name=envoy.bootstrap.reverse_tunnel.downstream_socket_interface]
 
 This extension enables the initiator Envoy to establish and maintain reverse tunnel connections to the responder Envoy.
 
@@ -65,12 +62,8 @@ identity metadata for the local Envoy instance. The listener's address field use
 format to specify connection parameters, and its route configuration defines which downstream services
 are reachable through the reverse tunnel.
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 33-66
-    :linenos:
-    :lineno-start: 33
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: static_resources.listeners[name=reverse_conn_listener]
 
 The special ``rc://`` address format encodes connection and identity metadata:
 
@@ -98,19 +91,21 @@ The identifiers serve the following purposes:
 
   ``connection_count`` is applied **per resolved endpoint (host)**, not per cluster. The initiator
   resolves the remote cluster to its set of hosts and maintains ``connection_count`` connections to
-  each one, so the total for a cluster is ``number_of_resolved_endpoints * connection_count``. For
-  example, a cluster that resolves to 2 endpoints (such as a ``STRICT_DNS`` cluster or a headless
-  ``Service`` with 2 replicas) with ``connection_count: 4`` establishes 8 connections in total, 4 to
-  each endpoint, not 4 shared across the cluster. Size your socket budget accordingly.
+  each one, so each worker's total for a cluster is ``number_of_resolved_endpoints * connection_count``.
+  For example, a cluster that resolves to 2 endpoints (such as a ``STRICT_DNS`` cluster or a headless
+  ``Service`` with 2 replicas) with ``connection_count: 4`` establishes 8 connections per worker, 4 to
+  each endpoint, not 4 shared across the cluster. Each initiator worker holds its own copy of the
+  listener with its own dial loop, so the initiator as a whole maintains
+  ``workers * number_of_resolved_endpoints * connection_count`` connections. Size your socket budget
+  accordingly.
+
+  ``connection_count`` must be between ``0`` and ``1024``. A count of ``0`` keeps the listener idle,
+  dialing nothing until a listener update raises the count.
 
 The ``downstream-service`` cluster in the example refers to the service behind the initiator Envoy that will be accessed via reverse tunnels from services behind the responder Envoy.
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 85-96
-    :linenos:
-    :lineno-start: 85
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: static_resources.clusters[name=downstream-service]
 
 Upstream cluster
 ~~~~~~~~~~~~~~~~~
@@ -119,12 +114,8 @@ Each upstream Envoy to which reverse tunnels should be established requires a cl
 This cluster can be defined statically in the bootstrap configuration or added dynamically via the
 :ref:`Cluster Discovery Service (CDS) <config_cluster_manager_cds>`.
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 70-81
-    :linenos:
-    :lineno-start: 70
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: static_resources.clusters[name=upstream-cluster]
 
 Multiple cluster support
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -160,6 +151,8 @@ This configuration establishes:
 
 (per :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`).
 
+.. _config_reverse_tunnel_tls:
+
 TLS configuration
 ~~~~~~~~~~~~~~~~~
 
@@ -182,16 +175,29 @@ The example below shows mutual TLS (mTLS) configuration with certificate pinning
           private_key:
             filename: "/etc/ssl/private/client-key.pem"
         validation_context:
-          filename: "/etc/ssl/certs/ca-cert.pem"
+          trusted_ca:
+            filename: "/etc/ssl/certs/ca-cert.pem"
           verify_certificate_spki:
           - "NdQcW/8B5PcygH/5tnDNXeA2WS/2JzV3K1PKz7xQlKo="
-        alpn_protocols: ["h2", "http/1.1"]
+        alpn_protocols: ["http/1.1"]
       sni: upstream-envoy.example.com
 
 This configuration provides mutual TLS authentication between the initiator and responder Envoys.
-The client certificate authenticates the initiator, while the server certificate and SPKI pinning
-authenticate the responder. The ALPN configuration negotiates HTTP/2, which is required for reverse
-tunnel operation.
+The client certificate authenticates the initiator when the responder's tunnel listener sets
+``require_client_certificate`` with a ``trusted_ca``, while the server certificate and SPKI pinning
+authenticate the responder. The default handshake on this connection is an HTTP/1.1 request, so the
+example offers only ``http/1.1`` in ALPN. ALPN here does not select the protocol of data requests,
+which the reverse connection cluster on the responder sets, as
+:ref:`Protocol <config_reverse_connection_protocol>` describes. An initiator that also offers
+``h2``, as one moving between protocols might, still completes the handshake when the responder
+picks ``h2``, and its data requests still use the cluster's protocol. This TLS session covers only
+the handshake, since both ends hand the tunnel's socket on without it. To protect data requests, set
+a TLS transport socket on the reverse connection cluster and on the filter chain of the initiator's
+``rc://`` listener, the client and the server of a second TLS session over the tunnel. For mutual
+TLS on that session, give the cluster a client certificate, give both ends a ``validation_context``
+with a ``trusted_ca``, and set ``require_client_certificate`` on the ``rc://`` filter chain. That
+session's ALPN selects the initiator's codec, so leave ``h2`` out of the cluster's
+``alpn_protocols`` for an HTTP/1.1 cluster, whose pool offers ``http/1.1`` when none is set.
 
 .. _config_reverse_tunnel_responder:
 
@@ -205,24 +211,17 @@ The responder Envoy (upstream) requires the following configuration components t
 Upstream socket interface
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 8-12
-    :linenos:
-    :lineno-start: 8
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path:
+       bootstrap_extensions[name=envoy.bootstrap.reverse_tunnel.upstream_socket_interface]
 
 This extension enables the responder Envoy to accept and manage incoming reverse tunnel connections from initiator Envoys.
 
 Tenant isolation can be enabled at the bootstrap level by setting ``enable_tenant_isolation: true`` in the
 upstream socket interface configuration:
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy-tenant-isolation.yaml
-    :language: yaml
-    :lines: 7-13
-    :linenos:
-    :lineno-start: 7
-    :caption: :download:`responder-envoy-tenant-isolation.yaml </_configs/reverse_connection/responder-envoy-tenant-isolation.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy-tenant-isolation.yaml
+    :path: bootstrap_extensions
 
 When tenant isolation is enabled, Envoy scopes cached reverse tunnel sockets by tenant. The socket interface
 concatenates the tenant identifier with the node and cluster identifiers using the ``:`` delimiter (for example
@@ -238,12 +237,8 @@ reverse-tunnel-owned code. Configure the ``access_log`` field on
 ``envoy.bootstrap.reverse_tunnel.upstream_socket_interface`` to log tunnel setup, socket handoff,
 tunnel close, and post-handoff HTTP/2 keepalive timeout events:
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 7-24
-    :linenos:
-    :lineno-start: 7
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: bootstrap_extensions
 
 The lifecycle logger emits the following event names:
 
@@ -258,8 +253,11 @@ The lifecycle logger emits the following event names:
 
 * ``idle_ping_sent`` – an ``RPING`` probe was sent to verify the idle connection is alive.
 * ``idle_ping_ack`` – the peer acknowledged the ``RPING``.
-* ``idle_ping_miss`` – no ``RPING`` acknowledgement was received within the expected window.
-* ``idle_ping_timeout`` – the idle connection is being closed because the peer failed to respond to ``RPING`` probes.
+* ``idle_ping_miss`` – no ``RPING`` acknowledgement was received within the expected window, or a
+  read of five bytes was not ``RPING``.
+* ``idle_ping_timeout`` – the idle connection is being closed because it reached
+  ``ping_failure_threshold`` misses. The ``tunnel_closed`` event that follows carries
+  ``idle_ping_timeout`` or ``idle_unexpected_data``.
 
 The dynamic metadata namespace is ``envoy.reverse_tunnel.lifecycle``. The emitted fields are
 ``event``, ``node_id``, ``cluster_id``, ``tenant_id``, ``worker``, ``initiator_worker_id``,
@@ -284,6 +282,14 @@ the handshake (empty when the initiator does not advertise them).
 * ``idle_read_error`` – a read error occurred on the idle connection.
 * ``idle_ping_write_failure`` – writing an ``RPING`` probe to the idle connection failed.
 * ``idle_ping_timeout`` – the idle connection was closed because ``RPING`` probes went unanswered.
+* ``idle_unexpected_data`` – the idle connection was closed after missed ``RPING`` probes, at least
+  one of which was a read of five bytes that was not ``RPING``. Unanswered probes and such reads
+  both count as misses, and an answered ``RPING`` resets the count. A read that is not ``RPING``
+  leaves an outstanding probe's response timer running, so its timeout can add a second miss. When
+  the misses reach ``ping_failure_threshold``, the close reason is ``idle_unexpected_data`` if any of
+  them was such a read, and ``idle_ping_timeout`` otherwise. A read shorter than five bytes is
+  dropped, so an ``RPING`` echo split across reads can leave later reads misaligned and close a
+  healthy peer's tunnel under this reason too.
 * ``remote_close`` – the peer closed the connection after handoff.
 * ``local_close`` – Envoy closed the connection after handoff.
 * ``explicit_close`` – the connection was explicitly closed (e.g., during shutdown).
@@ -298,6 +304,30 @@ The same identifiers are also copied into connection filter state under these ke
 * ``envoy.reverse_tunnel.initiator_connection_id`` (only when advertised by the initiator)
 * ``envoy.reverse_tunnel.fd``
 
+.. _config_reverse_tunnel_idle_close_stats:
+
+Idle close statistics
+~~~~~~~~~~~~~~~~~~~~~
+
+The upstream socket interface counts every idle reverse tunnel it closes, whether or not lifecycle
+access logs are configured. The counters are rooted at ``<stat_prefix>.idle_close.``, where
+``<stat_prefix>`` is the interface's ``stat_prefix`` and defaults to ``reverse_tunnel_acceptor``.
+Each counter is named after the ``close_reason`` that the ``tunnel_closed`` event of the same close
+carries. The counters exist from startup at zero and sum every worker. A tunnel that was handed off
+to an upstream connection pool counts under none of them, and neither does a tunnel closed at
+shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idle_peer_close`` and
+``idle_read_error`` also rise during its rollouts.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  idle_peer_close, Counter, Idle tunnels the peer closed.
+  idle_read_error, Counter, Idle tunnels closed on a read error.
+  idle_ping_write_failure, Counter, Idle tunnels closed because an ``RPING`` write failed.
+  idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
+  idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
+
 .. _config_reverse_tunnel_network_filter:
 
 Reverse tunnel network filter
@@ -307,12 +337,8 @@ The ``envoy.filters.network.reverse_tunnel`` network filter implements the rever
 protocol. It validates incoming connection requests and accepts or rejects them based on the handshake
 parameters.
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 29-41
-    :linenos:
-    :lineno-start: 29
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: static_resources.listeners[name=rev_conn_api_listener]
 
 .. _config_reverse_connection_cluster:
 
@@ -344,24 +370,18 @@ automatically constructs tenant-scoped identifiers using the formatted tenant ID
 To observe post-handoff upstream connection events such as HTTP/2 keepalive timeout, add the reverse
 tunnel lifecycle upstream network filter to the reverse connection cluster:
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 105-111
-    :linenos:
-    :lineno-start: 105
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path:
+       static_resources.clusters[name=reverse_connection_cluster]
+       filters
 
 This filter copies the reverse-tunnel identifiers into the handed-off upstream connection's filter
 state and emits exactly one ``http2_keepalive_timeout`` access-log event when the upstream
 connection closes locally with ``http2_ping_timeout``. The subsequent ``tunnel_closed`` record
 reuses the same close reason.
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 104-129
-    :linenos:
-    :lineno-start: 104
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: static_resources.clusters
 
 The reverse connection cluster configuration includes several key fields:
 
@@ -385,18 +405,128 @@ extract the target downstream node identifier from the request context. Supporte
 See the :ref:`config_reverse_connection_egress_listener` section for an example of processing headers
 to set the ``host_id``.
 
+.. _config_reverse_connection_protocol:
+
 Protocol
 ^^^^^^^^
 
-Only HTTP/2 is supported for reverse connections. This is required to support multiplexing multiple
-data requests over a single TCP connection.
+The reverse connection cluster speaks HTTP/2 or HTTP/1.1, as the ``explicit_http_config`` of its
+``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` selects. A cluster without these options
+speaks HTTP/1.1. ``auto_config`` and ``use_downstream_protocol_config`` are not tested with reverse
+tunnels. Whatever terminates the tunnel on the initiator must accept the same protocol, such as an
+HTTP connection manager with ``codec_type: AUTO``, which detects either from the first bytes unless
+TLS on data requests negotiates ALPN, and then speaks HTTP/2 for ``h2`` and HTTP/1.1 otherwise, or a
+``tcp_proxy`` to a backend that speaks it.
+
+Each responder worker keeps its own tunnels. Under HTTP/2 a worker multiplexes its data requests to a
+node over one of the tunnels it holds to that node. Under HTTP/1.1 each tunnel carries one request at a
+time.
 
 Connection reuse
 ^^^^^^^^^^^^^^^^
 
-Once a connection is established to a specific downstream node, it is cached and reused for all subsequent
-requests to that node. Each data request is multiplexed as a new HTTP/2 stream on the existing connection,
-avoiding the overhead of establishing new connections.
+A request takes a parked tunnel to its node only when the cluster's connection pool on its worker
+has no connection that can carry it. The tunnel then stays in the pool and serves later requests to
+that node, and it never returns to the parked tunnels. With tenant isolation the node is scoped by
+tenant, so a pooled tunnel serves only requests of its own tenant, as the cluster's
+``tenant_id_format`` renders it from the request. Derive the value that format reads from a trusted
+source, and overwrite or strip any copy a client sends.
+
+.. _config_reverse_connection_http1:
+
+HTTP/1.1 tunnels
+^^^^^^^^^^^^^^^^
+
+To run data requests over HTTP/1.1, set ``http_protocol_options`` on the reverse connection cluster.
+The example also sets the short pool ``idle_timeout`` that the keepalive paragraph below asks for:
+
+.. code-block:: yaml
+
+  typed_extension_protocol_options:
+    envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+      "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+      common_http_protocol_options:
+        idle_timeout: 30s
+      explicit_http_config:
+        http_protocol_options: {}
+
+**Sizing.** Each tunnel carries one request at a time, so a node serves as many requests in flight
+as it has tunnels free on the responder worker that handles the request. A request never takes a
+tunnel parked on another worker. Each initiator worker dials its own ``connection_count`` tunnels to
+each responder host, as :ref:`Connection count semantics <config_reverse_tunnel_connection_count>`
+describes, and the responder places each new tunnel on the worker with the fewest parked tunnels to
+that node, unless the reverse tunnel filter sets ``skip_rebalancing``. So the initiator's worker
+count times ``connection_count`` must be at least the responder's worker count times the peak number
+of requests in flight to the node on one responder worker. A reverse tunnel filter with
+``enable_connection_limit`` also caps the tunnels it accepts per node at the upstream socket
+interface's ``max_connections_per_node``. That cap applies on each responder worker, and it is best
+effort.
+
+Every HTTP/1.1 request in flight holds a connection of the cluster, and so does every idle pooled
+tunnel, so the cluster's ``max_connections`` and ``max_requests`` circuit breakers, each 1024 by
+default, cap the requests in flight across all nodes of the cluster, and ``max_pending_requests``, also
+1024, caps the requests waiting for a connection. Raise ``max_connections`` and ``max_requests`` to at
+least the total number of tunnels the cluster can hold. ``upstream_cx_overflow`` counts connection
+attempts over ``max_connections``, though a node with no connection still gets one,
+``upstream_rq_active_overflow`` counts requests over ``max_requests`` and
+``upstream_rq_pending_overflow`` counts requests over ``max_pending_requests``.
+
+**A request that finds no tunnel.** A request that finds no free pooled connection and no parked
+tunnel on its worker fails with ``503``. Its connection attempt falls back to a standard socket that
+cannot connect, and the connect failure then fails every request waiting in the connection pool.
+That includes requests whose tunnel the pool already took but whose connection has not yet reported
+connected, so one miss can fail a whole burst. The cluster counts these in
+``upstream_cx_connect_fail`` and ``upstream_rq_pending_failure_eject``, and the upstream socket
+interface counts ``<stat_prefix>.fallback_no_reverse_socket``. For bursty traffic, add
+``connect-failure`` to the route's ``retry_on``, size its ``num_retries``, which defaults to 1, and
+its ``retry_back_off`` together to outlast a busy tunnel, and raise the cluster's ``max_retries``
+circuit breaker, which allows 3 retries in flight by default, to the size of the burst. A retry
+succeeds only if a tunnel frees or arrives on the worker before its retries run out.
+
+**Closing a tunnel.** A response with ``Connection: close`` closes its tunnel, as does a draining
+initiator, which adds that header to its responses. By default the initiator dials a replacement at
+its next maintenance check, every ``maintain_interval`` of its downstream socket interface, which
+defaults to 10 seconds. With ``enable_drain_with_goaway`` on the initiator's drain-aware HTTP
+connection manager, a draining tunnel dials its replacement when its drain decision fires instead, as
+the last paragraph of this section describes. With the
+``envoy.reloadable_features.reverse_tunnel_listener_drain`` guard, a draining listener stops dialing,
+as :ref:`Listener draining <config_reverse_tunnel_listener_drain>` describes, so its draining tunnels
+get no replacement.
+
+**Keepalive.** A parked tunnel keeps receiving ``RPING`` whatever the cluster's protocol. Once a
+request takes the tunnel, nothing at the HTTP layer checks it end to end, since HTTP/1.1 has no
+ping, and a pooled tunnel that dies without a close shows only when a request on it fails. Set a
+short :ref:`idle_timeout <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.idle_timeout>` in
+the ``common_http_protocol_options`` shown above, so an idle pooled tunnel closes and the initiator
+replaces it with one that ``RPING`` checks. It defaults to one hour. The replacement comes only at
+the initiator's next maintenance check, and a pooled tunnel never returns to the parked tunnels, so
+a node whose tunnels all closed this way has none until then, up to ``maintain_interval`` plus 15
+percent jitter, and its requests fail with ``503``. Pair a short ``idle_timeout`` with a shorter
+``maintain_interval`` and with more tunnels than the peak number of requests in flight per responder
+worker, or accept that gap. Keep this ``idle_timeout`` below the ``idle_timeout`` of the initiator's
+HTTP connection manager, which also defaults to one hour, so the responder closes an idle tunnel
+before the initiator does. That timeout also closes a parked tunnel, since ``RPING`` does not reset
+it, and the initiator redials it at its next maintenance check.
+
+A request on a dead pooled tunnel that sees no reset waits for the route timeout, so set a
+``per_try_timeout`` on the route's retry policy. To retry a request that a dead pooled tunnel resets,
+add ``reset`` to the route's ``retry_on``, but only for requests that are safe to send twice.
+
+**Drain signaling is HTTP/2 only.** ``GOAWAY``, the drain ``METADATA`` frame and its delays have no
+HTTP/1.1 form, and ``ReverseTunnelUpstreamCodecOptions`` on the cluster and
+``/reverse_tunnel/drain_clusters`` do nothing for an HTTP/1.1 tunnel. On the initiator, a
+drain-aware HTTP connection manager with ``enable_drain_with_goaway`` still dials a replacement when
+an HTTP/1.1 tunnel drains, and the draining tunnel closes after a later response, which carries
+``Connection: close``. With ``--drain-strategy immediate`` the drain decision fires at once, so the
+replacement comes at once and ``Connection: close`` goes on the next response. With the default
+gradual strategy the drain-aware HTTP connection manager checks its drain decision again every 100
+ms, so the replacement usually comes early in the drain window, within tens of seconds for the
+default ``--drain-time-s`` of 600. With ``envoy.reloadable_features.use_connection_event_drain`` at
+its default of true, the HTTP connection manager's own decision puts ``Connection: close`` on a
+random response within the first half of that window, and a draining tunnel that carries no response
+in that time closes in the last part of a long enough drain window, when the HTTP connection manager
+drains it on its own. A parked tunnel that never carried a request has no codec yet, so this path
+dials no replacement for it while the listener-drain guard is off.
 
 Observing reachable nodes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -414,7 +544,9 @@ that node. The same hostname is used once the node materializes as a real load-b
 entries are informational only: they are not load-balanced hosts and do not affect
 routing. The list is eventually consistent and is derived from the upstream socket interface's per-node
 connection gauges, so it requires ``enable_detailed_stats`` to be set on the upstream socket interface
-bootstrap extension. A node drops off the list once its connection count reaches zero.
+bootstrap extension. Tunnels accepted by a ``reverse_tunnel`` filter with :ref:`skip_detailed_stats
+<envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>` set are not counted, so a node whose tunnels all arrive through such a filter is not
+listed. A node drops off the list once its connection count reaches zero.
 
 .. _config_reverse_connection_egress_listener:
 
@@ -425,12 +557,8 @@ An egress listener on the upstream Envoy accepts data requests and routes them t
 cluster. This listener typically includes header processing logic to extract or compute the ``host_id``
 that identifies the target downstream node for each request.
 
-.. literalinclude:: /_configs/reverse_connection/responder-envoy.yaml
-    :language: yaml
-    :lines: 43-101
-    :linenos:
-    :lineno-start: 43
-    :caption: :download:`responder-envoy.yaml </_configs/reverse_connection/responder-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/responder-envoy.yaml
+    :path: static_resources.listeners[name=egress_listener]
 
 The example above demonstrates using a :ref:`Lua filter <config_http_filters_lua>` to implement flexible
 header-based routing logic. This is one of several approaches for computing the ``host_id`` from request
@@ -488,6 +616,64 @@ The header priority order is:
       be inferred from the request (e.g., the ``x-tenant-id`` header is missing or the formatter
       evaluates to empty), host selection will fail and the request will not be routed.
 
+.. _config_reverse_tunnel_listener_drain:
+
+Listener draining
+-----------------
+
+The runtime guard ``envoy.reloadable_features.reverse_tunnel_listener_drain`` enables the behavior
+below and defaults to false. Existing deployments retain their listener-drain and node-selection
+behavior until they enable it; ``enable_drain_with_goaway`` alone does not opt into these changes.
+
+When a reverse listener begins draining, the initiator stops pending handshakes and replacement dials
+before notifying accepted tunnels. This stop is independent of ``enable_drain_with_goaway`` and is
+permanent for that listener. An admin drain with ``skip_exit`` keeps the listener running but does not
+resume tunnel initiation. Disabling the guard does not restart a listener that has already stopped
+dialing; a full listener replacement is required to initiate tunnels again.
+If draining began while the guard was disabled, enabling it stops initiation on the next maintenance,
+accept or replacement check. Pending handshakes cannot be accepted into the draining listener after
+that check.
+
+With the drain-aware HCM's ``enable_drain_with_goaway`` also enabled, in-place filter-chain updates
+request replacement tunnels while leaving existing unused tunnels open until HCM's normal drain
+closure. This preserves the grace period for requests while replacement handshakes complete. Admin
+listener drains close unused tunnels without replacements. Full listener replacement and hot restart
+retain unused tunnels' existing drain grace for the successor; this does not wait indefinitely for
+successor readiness. A first request before idle closure is handled by the HTTP codec and follows
+its normal GOAWAY sequence. With the guard enabled, the HCM drain decision also respects the listener
+direction when ``envoy.reloadable_features.use_connection_event_drain=false``, including
+``INBOUND`` listeners during ``drain_listeners?inboundonly``. The default connection-event mode already
+respects that scope.
+
+The configured reverse connection count targets the current pool, not the total number of open
+tunnels. Repeated in-place updates can overlap multiple draining generations: a count of two can
+temporarily leave four old tunnels and two replacements open after two updates. Each old generation
+retains its own drain deadline. Further updates can add more overlap until HCM closes the unused
+tunnels or the old filter chains are removed. A responder's configured connection limit counts the
+still-open draining tunnels too, so it can reject replacements while those tunnels remain open.
+
+With ``enable_drain_with_goaway``, an established tunnel also requests a replacement on any local
+drain, including connection rotation, in-place updates and admin drains, unless its listener has
+stopped initiation. This applies with either value of the listener-drain guard; enabling the
+guard makes whole-listener draining stop initiation as described above. For HTTP/1.1 tunnels see
+:ref:`HTTP/1.1 tunnels <config_reverse_connection_http1>`.
+
+Responder exclusion additionally requires ``enable_drain_with_goaway`` in the reverse connection
+cluster's ``ReverseTunnelUpstreamCodecOptions``. After receiving GOAWAY or sending the final GOAWAY
+during ``/reverse_tunnel/drain_clusters``, a tunnel remains available to existing streams but is no
+longer eligible for new streams. An initiator with no eligible tunnels is skipped
+during node selection. If the requested node or cluster has only draining tunnels, requests fail
+with HTTP 503 and response flag ``UH`` (no healthy upstream), instead of ``UF`` from the previous
+fallback connection failure. This local response does not trigger ``connect-failure`` retries that
+could retry the previous connection failure. The counter
+``cluster.<name>.upstream_rq_all_tunnels_draining`` records these requests instead of
+``fallback_no_reverse_socket``. Drain METADATA received from an initiator only notifies the reporter
+and does not exclude the tunnel. Responder admin drain sends METADATA to request a replacement before
+its final GOAWAY; this requires ``allow_metadata`` on both the responder cluster and initiator HCM.
+
+Regardless of the guard, listener teardown cleans up pending and queued tunnel gauges, emits
+``connection_closed`` access logs for queued tunnels, and logs the stop at info level.
+
 .. _config_reverse_tunnel_access_logging:
 
 Access logging
@@ -503,12 +689,8 @@ Initiator access logging
 The initiator (downstream) Envoy can be configured to log reverse tunnel lifecycle events by adding
 an ``access_log`` field to the downstream socket interface bootstrap extension:
 
-.. literalinclude:: /_configs/reverse_connection/initiator-envoy.yaml
-    :language: yaml
-    :lines: 7-28
-    :linenos:
-    :lineno-start: 7
-    :caption: :download:`initiator-envoy.yaml </_configs/reverse_connection/initiator-envoy.yaml>`
+.. yamlinclude:: /_configs/reverse_connection/initiator-envoy.yaml
+    :path: bootstrap_extensions
 
 Any :ref:`access log <arch_overview_access_logs>` type supported by Envoy (file, stdout, gRPC, etc.)
 can be used. The access log configuration follows the same format as access logs in other Envoy
@@ -604,3 +786,5 @@ Reverse tunnels should be used with appropriate security measures:
 * **Authentication**: Implement proper authentication mechanisms for handshake validation as part of the reverse tunnel handshake protocol.
 * **Authorization**: Validate that downstream nodes are authorized to connect to upstream clusters.
 * **TLS**: TLS can be configured for each upstream cluster that reverse tunnels are established to.
+  The TLS session that sets up the tunnel covers only the handshake, so data requests need their
+  own, as :ref:`TLS configuration <config_reverse_tunnel_tls>` describes.

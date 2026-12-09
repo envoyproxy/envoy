@@ -121,6 +121,7 @@ envoy_cc_library(
         "//source/common/network:socket_option_factory_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/stream_info:stream_info_lib",
+        "@abseil-cpp//absl/cleanup",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
@@ -145,6 +146,7 @@ envoy_cc_library(
     deps = [
         ":connection_base_lib",
         ":connection_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 
@@ -187,6 +189,21 @@ envoy_cc_library(
         "//source/common/common:assert_lib",
         "//source/common/common:linked_object",
         "//source/common/runtime:runtime_lib",
+        "@abseil-cpp//absl/cleanup",
+    ],
+)
+
+envoy_cc_library(
+    name = "drain_close_util_lib",
+    srcs = ["drain_close_util.cc"],
+    hdrs = ["drain_close_util.h"],
+    deps = [
+        "//envoy/network:connection_interface",
+        "//envoy/network:drain_decision_interface",
+        "//envoy/network:listener_interface",
+        "//envoy/server:factory_context_interface",
+        "//source/common/common:assert_lib",
+        "@envoy_api//envoy/config/listener/v3:pkg_cc_proto",
     ],
 )
 
@@ -234,6 +251,7 @@ envoy_cc_library(
         ":address_lib",
         ":cidr_range_lib",
         ":utility_lib",
+        "//envoy/common:optref_lib",
         "//source/common/common:assert_lib",
         "@abseil-cpp//absl/container:node_hash_set",
         "@abseil-cpp//absl/numeric:int128",

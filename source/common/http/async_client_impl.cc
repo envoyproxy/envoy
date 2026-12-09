@@ -21,19 +21,11 @@ namespace Http {
 const absl::string_view AsyncClientImpl::ResponseBufferLimit = "http.async_response_buffer_limit";
 
 AsyncClientImpl::AsyncClientImpl(Upstream::ClusterInfoConstSharedPtr cluster,
-                                 Stats::Store& stats_store, Event::Dispatcher& dispatcher,
-                                 Upstream::ClusterManager& cm,
-                                 Server::Configuration::CommonFactoryContext& factory_context,
-                                 Router::ShadowWriterPtr&& shadow_writer,
-                                 Http::Context& http_context, Router::Context& router_context)
-    : factory_context_(factory_context), cluster_(cluster),
-      config_(std::make_shared<Router::FilterConfig>(
-          factory_context, http_context.asyncClientStatPrefix(), *stats_store.rootScope(), cm,
-          factory_context.runtime(), factory_context.api().randomGenerator(),
-          std::move(shadow_writer), true, false, false, false, false, false, false,
-          Protobuf::RepeatedPtrField<std::string>{}, dispatcher.timeSource(), http_context,
-          router_context)),
-      dispatcher_(dispatcher), local_reply_(LocalReply::Factory::createDefault()) {}
+                                 Event::Dispatcher& dispatcher,
+                                 Router::FilterConfigSharedPtr config)
+    : factory_context_(config->factory_context_), cluster_(std::move(cluster)),
+      config_(std::move(config)), dispatcher_(dispatcher),
+      local_reply_(LocalReply::Factory::createDefault()) {}
 
 AsyncClientImpl::~AsyncClientImpl() {
   while (!active_streams_.empty()) {
@@ -112,12 +104,12 @@ AsyncStreamImpl::AsyncStreamImpl(AsyncClientImpl& parent, AsyncClient::StreamCal
       buffer_limit_(options.buffer_limit_), stream_callbacks_(callbacks),
       stream_id_(parent.config_->random_.random()),
       router_(options.filter_config_ ? options.filter_config_ : parent.config_,
-              parent.config_->async_stats_),
-      stream_info_(Protocol::Http11, parent.dispatcher().timeSource(), nullptr,
-                   options.filter_state != nullptr
-                       ? options.filter_state
-                       : std::make_shared<StreamInfo::FilterStateImpl>(
-                             StreamInfo::FilterState::LifeSpan::FilterChain)),
+              parent.config_->default_stats_),
+      stream_info_(
+          options.protocol.value_or(Protocol::Http11), parent.dispatcher().timeSource(), nullptr,
+          options.filter_state != nullptr ? options.filter_state
+                                          : std::make_shared<StreamInfo::FilterStateImpl>(
+                                                StreamInfo::FilterState::LifeSpan::FilterChain)),
       tracing_config_(Tracing::EgressConfig::get()), local_reply_(*parent.local_reply_),
       account_(options.account_), send_xff_(options.send_xff),
       send_internal_(options.send_internal),
@@ -172,7 +164,7 @@ void AsyncStreamImpl::sendLocalReply(Code code, absl::string_view body,
     return;
   }
   Utility::sendLocalReply(
-      remote_closed_,
+      [this]() { return remote_closed_; },
       Utility::EncodeFunctions{
           [modify_headers](ResponseHeaderMap& headers) -> void {
             if (modify_headers != nullptr) {
@@ -240,6 +232,9 @@ void AsyncStreamImpl::sendHeaders(RequestHeaderMap& headers, bool end_stream) {
   }
 
   is_grpc_request_ = Grpc::Common::isGrpcRequestHeaders(headers);
+  if (is_grpc_request_ && stream_info_.protocol().value_or(Protocol::Http11) < Protocol::Http2) {
+    stream_info_.protocol(Protocol::Http2);
+  }
   if (send_internal_) {
     headers.setReferenceEnvoyInternalRequest(Headers::get().EnvoyInternalRequestValues.True);
   }
@@ -361,6 +356,7 @@ AsyncRequestSharedImpl::AsyncRequestSharedImpl(AsyncClientImpl& parent,
                                                const AsyncClient::RequestOptions& options,
                                                absl::Status& creation_status)
     : AsyncStreamImpl(parent, *this, options, creation_status), callbacks_(callbacks),
+      context_(options.context_),
       response_buffer_limit_(parent.config_->runtime_.snapshot().getInteger(
           AsyncClientImpl::ResponseBufferLimit, kBufferLimitForResponse)) {
   if (!creation_status.ok()) {

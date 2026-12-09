@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <vector>
 
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/trace/v3/opentelemetry.pb.h"
@@ -155,6 +156,12 @@ TEST_P(ExtProcIntegrationTest, LargeBodyTestDuplexStreamed) {
   const std::string body_sent(2 * 1024 * 1024, 's');
   initializeConfigDuplexStreamed(false);
 
+  // Retain `FakeStream` instances until `processor_connection_` is disconnected so the
+  // `FakeUpstream` HTTP/2 codec never holds a dangling `StreamCallbacks` or `RequestDecoder`
+  // pointer to a freed `FakeStream`.
+  std::vector<FakeStreamPtr> processor_streams;
+  processor_streams.reserve(30);
+
   // Sends 30 consecutive requests, each carrying 2MB data.
   // The processor gRPC connection is established once on the first iteration and reused across all
   // iterations; each iteration opens a new gRPC stream on that persistent connection. This matches
@@ -192,6 +199,8 @@ TEST_P(ExtProcIntegrationTest, LargeBodyTestDuplexStreamed) {
     const std::string body_upstream(total_resp_body_msg * 64 * 1024, 'r');
     serverSendBodyRespDuplexStreamed(total_resp_body_msg, processor_stream_, /*end_of_stream*/ true,
                                      /*response*/ false, body_response);
+    // Finish server side stream so that graceful close does not hang waiting for it.
+    processor_stream_->finishGrpcStream(Grpc::Status::Ok);
 
     handleUpstreamRequest();
     EXPECT_THAT(upstream_request_->headers(), ContainsHeader("x-new-header", "new"));
@@ -199,8 +208,13 @@ TEST_P(ExtProcIntegrationTest, LargeBodyTestDuplexStreamed) {
     verifyDownstreamResponse(*response, 200);
 
     // Clean up per-iteration upstream/downstream state; processor_connection_ stays alive.
+    processor_streams.push_back(std::move(processor_stream_));
     cleanupUpstreamAndDownstream();
   }
+
+  ASSERT_TRUE(processor_connection_->close());
+  ASSERT_TRUE(processor_connection_->waitForDisconnect());
+  processor_connection_.reset();
 }
 
 // Buffer the whole message including header, body and trailer before sending response.
@@ -1173,6 +1187,110 @@ TEST_P(ExtProcIntegrationTest, TwoExtProcFiltersBothDuplexInBothDirectionWithTra
   EXPECT_EQ(body_downstream, response->body());
   EXPECT_THAT(response->headers(), ContainsHeader("x-new-header", "new"));
   EXPECT_THAT(response->headers(), ContainsHeader("x-new-header_1", "new_1"));
+}
+
+TEST_P(ExtProcIntegrationTest, ModeOverrideEmptyBodyBeforeHeadersResponse) {
+  // Set default mode to STREAMED for request body.
+  proto_config_.mutable_processing_mode()->set_request_body_mode(ProcessingMode::STREAMED);
+  proto_config_.mutable_processing_mode()->set_response_header_mode(ProcessingMode::SKIP);
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+
+  // Start request, headers only, end_stream = false
+  auto encoder_decoder = codec_client_->startRequest(headers);
+  request_encoder_ = &encoder_decoder.first;
+  IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+
+  // Send empty data with end_stream = true
+  codec_client_->sendData(*request_encoder_, 0, true);
+
+  // Process request header message.
+  // The server responds normally (no mode override).
+  processGenericMessage(*grpc_upstreams_[0], true,
+                        [](const ProcessingRequest&, ProcessingResponse& resp) {
+                          resp.mutable_request_headers();
+                          return true;
+                        });
+
+  // The server should receive the empty body chunk.
+  processRequestBodyMessage(*grpc_upstreams_[0], false,
+                            [](const HttpBody& body, BodyResponse& resp) {
+                              EXPECT_TRUE(body.end_of_stream());
+                              EXPECT_TRUE(body.body().empty());
+                              resp.mutable_response();
+                              return true;
+                            });
+
+  handleUpstreamRequest();
+  verifyDownstreamResponse(*response, 200);
+}
+
+class ExtProcDuplexRouterRetryIntegrationTest : public ExtProcIntegrationTest {
+protected:
+  // Returns the body the ext_proc server sends back.
+  std::string sendBodyAndTrailersWithRouterRetry() {
+    // With retries enabled the router keeps the body it sends upstream.
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* retry_policy = hcm.mutable_route_config()
+                                   ->mutable_virtual_hosts(0)
+                                   ->mutable_routes(0)
+                                   ->mutable_route()
+                                   ->mutable_retry_policy();
+          retry_policy->set_retry_on("5xx");
+          retry_policy->mutable_num_retries()->set_value(1);
+        });
+    const std::string body_sent(8 * 1024, 's');
+    response_ = initAndSendDataDuplexStreamedMode(body_sent, false);
+    Http::TestRequestTrailerMapImpl request_trailers{{"x-trailer-foo", "yes"}};
+    codec_client_->sendTrailers(*request_encoder_, request_trailers);
+
+    ProcessingRequest header_request;
+    serverReceiveHeaderReq(header_request);
+    uint32_t total_req_body_msg = 0;
+    bool trailers_received = false;
+    while (!trailers_received) {
+      ProcessingRequest request;
+      EXPECT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
+      trailers_received = request.has_request_trailers();
+      total_req_body_msg += request.has_request_body() ? 1 : 0;
+    }
+
+    // The body is injected to the router first, then the trailers response resumes ext_proc.
+    serverSendHeaderResp();
+    serverSendBodyRespDuplexStreamed(total_req_body_msg, processor_stream_, false);
+    serverSendTrailerRespDuplexStreamed(processor_stream_, false);
+
+    handleUpstreamRequest();
+    verifyDownstreamResponse(*response_, 200);
+    return std::string(total_req_body_msg, 'r');
+  }
+
+  IntegrationStreamDecoderPtr response_;
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientTypeDeferredProcessing,
+                         ExtProcDuplexRouterRetryIntegrationTest, GRPC_CLIENT_INTEGRATION_PARAMS);
+
+// https://github.com/envoyproxy/envoy/issues/45470
+TEST_P(ExtProcDuplexRouterRetryIntegrationTest, BodyNotDuplicatedWithPerFilterBuffer) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_per_filter_buffer", "true"}});
+  const std::string body_upstream = sendBodyAndTrailersWithRouterRetry();
+  EXPECT_EQ(body_upstream, upstream_request_->body().toString());
+}
+
+TEST_P(ExtProcDuplexRouterRetryIntegrationTest, BodyDuplicatedWithoutPerFilterBuffer) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_per_filter_buffer", "false"}});
+  const std::string body_upstream = sendBodyAndTrailersWithRouterRetry();
+  // Legacy behavior: resuming ext_proc replays the body kept by the router.
+  EXPECT_EQ(body_upstream + body_upstream, upstream_request_->body().toString());
 }
 
 } // namespace ExternalProcessing

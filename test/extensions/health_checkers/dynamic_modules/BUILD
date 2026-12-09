@@ -4,6 +4,7 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_cc_dyn_module_test",
     "envoy_extension_cc_test",
 )
 
@@ -11,7 +12,7 @@ licenses(["notice"])  # Apache 2
 
 envoy_package()
 
-envoy_extension_cc_test(
+envoy_extension_cc_dyn_module_test(
     name = "config_test",
     srcs = ["config_test.cc"],
     data = [
@@ -24,7 +25,13 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/rust:health_checker_integration_test",
     ],
     extension_names = ["envoy.health_checkers.dynamic_modules"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//envoy/registry",
         "//source/common/upstream:health_checker_lib",
@@ -37,7 +44,7 @@ envoy_extension_cc_test(
     ],
 )
 
-envoy_extension_cc_test(
+envoy_extension_cc_dyn_module_test(
     name = "health_checker_test",
     srcs = ["health_checker_test.cc"],
     data = [
@@ -45,7 +52,10 @@ envoy_extension_cc_test(
         "//test/extensions/dynamic_modules/test_data/rust:health_checker_integration_test",
     ],
     extension_names = ["envoy.health_checkers.dynamic_modules"],
-    rbe_pool = "6gig",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_small"},
+    },
     deps = [
         "//source/common/api:api_lib",
         "//source/common/config:metadata_lib",
@@ -71,7 +81,6 @@ envoy_extension_cc_test(
     name = "abi_impl_test",
     srcs = ["abi_impl_test.cc"],
     extension_names = ["envoy.health_checkers.dynamic_modules"],
-    rbe_pool = "6gig",
     deps = [
         "//source/extensions/health_checkers/dynamic_modules:health_checker_lib",
         "//test/test_common:utility_lib",

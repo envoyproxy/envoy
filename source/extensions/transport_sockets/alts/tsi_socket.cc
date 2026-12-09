@@ -17,14 +17,16 @@ namespace TransportSockets {
 namespace Alts {
 
 TsiSocket::TsiSocket(HandshakerFactory handshaker_factory, HandshakeValidator handshake_validator,
-                     Network::TransportSocketPtr&& raw_socket, bool downstream)
+                     Network::TransportSocketPtr&& raw_socket, bool downstream,
+                     absl::string_view target_name)
     : handshaker_factory_(handshaker_factory), handshake_validator_(handshake_validator),
-      raw_buffer_socket_(std::move(raw_socket)), downstream_(downstream) {}
+      raw_buffer_socket_(std::move(raw_socket)), downstream_(downstream),
+      target_name_(target_name) {}
 
 TsiSocket::TsiSocket(HandshakerFactory handshaker_factory, HandshakeValidator handshake_validator,
-                     bool downstream)
+                     bool downstream, absl::string_view target_name)
     : TsiSocket(handshaker_factory, handshake_validator,
-                std::make_unique<Network::RawBufferSocket>(), downstream) {
+                std::make_unique<Network::RawBufferSocket>(), downstream, target_name) {
   raw_read_buffer_.setWatermarks(default_max_frame_size_);
 }
 
@@ -63,10 +65,10 @@ Network::PostIoAction TsiSocket::doHandshakeNext() {
                  raw_read_buffer_.length());
 
   if (!handshaker_) {
-    handshaker_ =
-        handshaker_factory_(callbacks_->connection().dispatcher(),
-                            callbacks_->connection().connectionInfoProvider().localAddress(),
-                            callbacks_->connection().connectionInfoProvider().remoteAddress());
+    handshaker_ = handshaker_factory_(
+        callbacks_->connection().dispatcher(),
+        callbacks_->connection().connectionInfoProvider().localAddress(),
+        callbacks_->connection().connectionInfoProvider().remoteAddress(), target_name_);
     if (!handshaker_) {
       ENVOY_CONN_LOG(warn, "TSI: failed to create handshaker", callbacks_->connection());
       callbacks_->connection().close(Network::ConnectionCloseType::NoFlush,
@@ -131,8 +133,9 @@ Network::PostIoAction TsiSocket::doHandshakeNextDone(NextResultPtr&& next_result
     }
 
     if (!handshake_result->unused_bytes.empty()) {
-      // All handshake data is consumed.
-      ASSERT(raw_read_buffer_.length() == 0);
+      // The unused bytes are what the peer sent after its last handshake message. While an
+      // asynchronous handshaker waits for the handshaker service, newly arrived bytes are read
+      // into raw_read_buffer_. They came after the unused bytes, so prepend the unused bytes.
       absl::string_view unused_bytes(
           reinterpret_cast<const char*>(handshake_result->unused_bytes.data()),
           handshake_result->unused_bytes.size());
@@ -146,18 +149,29 @@ Network::PostIoAction TsiSocket::doHandshakeNextDone(NextResultPtr&& next_result
     frame_protector_ = std::move(handshake_result->frame_protector);
 
     handshake_complete_ = true;
+    // The handshaker, and the gRPC stream it holds to the handshaker service,
+    // is not needed once the handshake is complete. Release it now rather than
+    // in closeSocket(): keeping the stream for the lifetime of the connection
+    // pins one handshaker service stream per open connection, and gRPC clients
+    // that enforce MAX_CONCURRENT_STREAMS per connection (gRFC A105) then stop
+    // starting new handshakes once that many connections are open.
+    if (handshaker_) {
+      handshaker_.release()->deferredDelete();
+    }
     if (raw_write_buffer_.length() == 0) {
       callbacks_->raiseEvent(Network::ConnectionEvent::Connected);
     }
   }
 
-  if (read_error_ || (!handshake_complete_ && end_stream_read_)) {
+  if (read_error_ || (!handshake_complete_ && end_stream_read_ && raw_read_buffer_.length() == 0)) {
     ENVOY_CONN_LOG(debug, "TSI: Handshake failed: end of stream without enough data",
                    callbacks_->connection());
     return Network::PostIoAction::Close;
   }
 
-  if (raw_read_buffer_.length() > 0) {
+  // Ask for a read if bytes are waiting, or to report an end of stream that was read while the
+  // handshake was in progress.
+  if (raw_read_buffer_.length() > 0 || end_stream_read_) {
     callbacks_->setTransportSocketIsReadable();
   }
 
@@ -236,7 +250,12 @@ Network::IoResult TsiSocket::readFromRawSocket() {
 Network::IoResult TsiSocket::doRead(Buffer::Instance& buffer) {
   Network::IoResult result = {Network::PostIoAction::KeepOpen, 0, false};
   if (!handshake_complete_) {
-    if (!end_stream_read_ && !read_error_) {
+    // While a call to the handshaker service is pending, the peer's bytes collect in
+    // raw_read_buffer_. Stop reading once it holds default_max_frame_size_ bytes, so that the peer
+    // can't make it grow without bound. doHandshakeNextDone() asks for a read after the call.
+    const bool read_buffer_full =
+        handshaker_next_calling_ && raw_read_buffer_.length() >= default_max_frame_size_;
+    if (!end_stream_read_ && !read_error_ && !read_buffer_full) {
       result = readFromRawSocket();
       ENVOY_CONN_LOG(debug, "TSI: raw read result action {} bytes {} end_stream {}",
                      callbacks_->connection(), enumToInt(result.action_), result.bytes_processed_,
@@ -245,7 +264,11 @@ Network::IoResult TsiSocket::doRead(Buffer::Instance& buffer) {
         return result;
       }
 
-      if (result.end_stream_read_ && result.bytes_processed_ == 0) {
+      // An end of stream without data fails the handshake. With half-close, though, a pending call
+      // to the handshaker service may still complete it, so doHandshakeNextDone() decides.
+      if (result.end_stream_read_ && result.bytes_processed_ == 0 &&
+          raw_read_buffer_.length() == 0 &&
+          !(handshaker_next_calling_ && callbacks_->connection().isHalfCloseEnabled())) {
         return {Network::PostIoAction::Close, result.bytes_processed_, result.end_stream_read_};
       }
     }
@@ -363,9 +386,13 @@ TsiSocketFactory::TsiSocketFactory(HandshakerFactory handshaker_factory,
 bool TsiSocketFactory::implementsSecureTransport() const { return true; }
 
 Network::TransportSocketPtr
-TsiSocketFactory::createTransportSocket(Network::TransportSocketOptionsConstSharedPtr,
+TsiSocketFactory::createTransportSocket(Network::TransportSocketOptionsConstSharedPtr options,
                                         Upstream::HostDescriptionConstSharedPtr) const {
-  return std::make_unique<TsiSocket>(handshaker_factory_, handshake_validator_, false);
+  std::string target_name;
+  if (options != nullptr && options->serverNameOverride().has_value()) {
+    target_name = *options->serverNameOverride();
+  }
+  return std::make_unique<TsiSocket>(handshaker_factory_, handshake_validator_, false, target_name);
 }
 
 Network::TransportSocketPtr TsiSocketFactory::createDownstreamTransportSocket() const {

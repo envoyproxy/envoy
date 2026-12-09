@@ -88,6 +88,8 @@ public:
   bool used() const override { return flags_ & Metric::Flags::Used; }
   void markUnused() override { flags_ &= ~Metric::Flags::Used; }
   bool hidden() const override { return flags_ & Metric::Flags::Hidden; }
+  bool noTagExtraction() const override { return flags_ & Metric::Flags::NoTagExtraction; }
+  void markAsNoTagExtraction() override { flags_ |= Metric::Flags::NoTagExtraction; }
 
   // RefcountInterface
   void incRefCount() override { ref_count_.fetch_add(1, std::memory_order_relaxed); }
@@ -293,6 +295,24 @@ private:
   mutable absl::Mutex mutex_;
   std::string value_ ABSL_GUARDED_BY(mutex_);
 };
+
+CounterSharedPtr Allocator::findCounter(StatName name) const {
+  Thread::LockGuard lock(mutex_);
+  auto iter = counters_.find(name);
+  return iter != counters_.end() ? CounterSharedPtr(*iter) : nullptr;
+}
+
+GaugeSharedPtr Allocator::findGauge(StatName name) const {
+  Thread::LockGuard lock(mutex_);
+  auto iter = gauges_.find(name);
+  return iter != gauges_.end() ? GaugeSharedPtr(*iter) : nullptr;
+}
+
+TextReadoutSharedPtr Allocator::findTextReadout(StatName name) const {
+  Thread::LockGuard lock(mutex_);
+  auto iter = text_readouts_.find(name);
+  return iter != text_readouts_.end() ? TextReadoutSharedPtr(*iter) : nullptr;
+}
 
 CounterSharedPtr Allocator::makeCounter(StatName name, StatName tag_extracted_name,
                                         StatNameTagSpan stat_name_tags) {

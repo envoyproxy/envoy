@@ -4,16 +4,12 @@ build-image:
   repo: docker.io/envoyproxy/envoy-build
   repo-gcr: gcr.io/envoy-ci/envoy-build
   # default ci caching (ci)
-  sha: eaa30b863e9ab881e1bc34106788e4282b84313c3fef9bf50661923725331663
-  sha-ci: eaa30b863e9ab881e1bc34106788e4282b84313c3fef9bf50661923725331663
-  sha-devtools: f1af63ebb1aa49a4ccd2bb4ae3bf94c5bc3221139538e21b365c9bea7575f702
-  sha-docker: 6deb8633c65ec8d25364beae1cefe1fbc6ec2f330292f9157ed91fdb3ae20b0c
-  sha-gcc: d4ca56020e17aa36d6baad8e172d09c8a08e47ed0a911b779400c645957fa220
-  sha-mobile: d6b6eef676d426e38f15c8e675d4462194d5d267f1b469edf73cc6f2bf4c2ce2
-  sha-worker: 7d3c99085fa5f1cff6b7293de256cc6c93ce61cd7ccb63432113a1f8fbf12a43
-  # TODO: remove this dupe (currently used by ci request handler)
-  mobile-sha: d6b6eef676d426e38f15c8e675d4462194d5d267f1b469edf73cc6f2bf4c2ce2
-  tag: v0.2.2
+  sha: fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+  sha-ci: fc8c92ac655f34f3f3ebf489eda3a66ccb3f67b66007d835782530c4fb3a0b83
+  sha-devtools: afd930a5a3dd5a600ccd114723d690a8d5ec4accb861bef1eae0d2fc2500a3c0
+  sha-docker: 079f671f8ce0fe32cc915971193dce38f5a4b12d3d89423fd04bb9e5f09f231d
+  sha-worker: cdc9388c68eb9d38360949a608a4d8e3baf4fa2e9ca2ab7cd2123aeb6127bfd2
+  tag: v0.2.8
 
 config:
   envoy:
@@ -34,8 +30,20 @@ checks:
     name: Envoy/Checks
     on-run:
     - check-build
-    - check-build-openssl
-    - check-build-openssl-presubmit
+    - check-build-cto-asserts
+    - check-build-cto-gperftools
+    - check-build-cto-jemalloc
+    - check-build-cto-noadmin
+    - check-build-cto-nolog
+    - check-build-cto-wamr
+    - check-build-cto-wasmtime
+    - check-build-execution-context
+    - check-build-gcc-build
+    - check-build-gcc-test
+    - check-build-openssl-asan
+    - check-build-openssl-build
+    - check-build-openssl-test
+    - check-build-openssl-test-affected
     - check-coverage
     - check-runtime
     - check-san
@@ -50,61 +58,28 @@ checks:
     required: true
     on-run:
     - mobile-android
-  mobile-android-tests:
-    name: Mobile/Android tests
-    required: true
-    on-run:
     - mobile-android-tests
-  mobile-asan:
-    name: Mobile/ASAN
+  mobile-checks:
+    name: Mobile/Checks
     required: true
     on-run:
     - mobile-asan
-  mobile-cc:
-    name: Mobile/CC
-    required: true
-    on-run:
     - mobile-cc
-  mobile-coverage:
-    name: Mobile/Coverage
-    required: true
-    on-run:
     - mobile-coverage
+    - mobile-format
+    - mobile-python
+    - mobile-tsan
   mobile-docs:
     name: Mobile/Docs
     on-run:
     - mobile-docs
-  mobile-format:
-    name: Mobile/Format
-    required: true
-    on-run:
-    - mobile-format
   mobile-ios:
     name: Mobile/iOS
     required: true
     cache:
     on-run:
     - mobile-ios
-  mobile-ios-tests:
-    name: Mobile/iOS tests
-    required: true
-    on-run:
     - mobile-ios-tests
-  mobile-python:
-    name: Mobile/Python
-    required: true
-    on-run:
-    - mobile-python
-  mobile-release-validation:
-    name: Mobile/Release validation
-    required: true
-    on-run:
-    - mobile-release-validation
-  mobile-tsan:
-    name: Mobile/TSAN
-    required: true
-    on-run:
-    - mobile-tsan
   prechecks:
     name: Envoy/Prechecks
     on-run:
@@ -155,10 +130,15 @@ checks:
           ```
     # yamllint enable rule:line-length
   publish:
-    name: >-
-      Envoy/Publish and verify
+    name: Envoy/Publish
     on-run:
     - release
+    - verify
+    - docs
+    required: true
+  verify:
+    name: Envoy/Verify
+    on-run:
     - verify
     required: true
 
@@ -179,10 +159,279 @@ run:
   check-build:
     paths:
     - "**/*"
-  check-build-openssl:
+  check-build-cto-asserts:
     paths:
-    - "**/*"
-  check-build-openssl-presubmit:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+  check-build-cto-gperftools:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-cto-jemalloc:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-cto-noadmin:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-cto-nolog:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - envoy/**/*
+    - source/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+  check-build-cto-wamr:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-cto-wasmtime:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-execution-context:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - bazel/BUILD
+    - bazel/envoy_build_system.bzl
+    - bazel/envoy_internal.bzl
+    - bazel/execution_context_transition.bzl
+    - ci/do_ci.sh
+    - ci/bazel_fun.sh
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+  check-build-gcc-build:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-gcc-test:
+    paths:
+    - .bazelrc
+    - .bazelversion
+    - .github/config.yml
+    - API_VERSION.txt
+    - BUILD
+    - Cargo.Bazel.envoy.lock
+    - Cargo.lock
+    - MODULE.bazel
+    - MODULE.bazel.lock
+    - VERSION.txt
+    - api/**/*
+    - bazel/**/*
+    - ci.bazelrc
+    - ci/bazel_fun.sh
+    - ci/build_setup.sh
+    - ci/do_ci.sh
+    - configs/**/*
+    - envoy/**/*
+    - source/**/*
+    - test/**/*
+    - third_party/**/*
+    - tools/api_versioning/**/*
+    - tools/base/requirements.txt
+    - tools/dev/requirements.txt
+    - tools/h3_request/**/*
+    - tools/socket_passing/**/*
+    - tools/type_whisperer/**/*
+  check-build-openssl-asan:
+    paths:
+    - compat/openssl/**/*
+    - bazel/**/*
+    - .bazelrc
+    - ci/do_ci.sh
+    - ci/bazel_fun.sh
+  check-build-openssl-build:
     paths:
     - compat/openssl/**/*
     - source/common/tls/**/*
@@ -196,6 +445,25 @@ run:
     - bazel/**/*
     - .bazelrc
     - ci/do_ci.sh
+    - ci/bazel_fun.sh
+  check-build-openssl-test:
+    paths:
+    - "**/*"
+  check-build-openssl-test-affected:
+    paths:
+    - compat/openssl/**/*
+    - source/common/tls/**/*
+    - source/common/crypto/**/*
+    - source/extensions/transport_sockets/tls/**/*
+    - test/common/tls/**/*
+    - test/common/crypto/**/*
+    - test/extensions/transport_sockets/tls/**/*
+    - envoy/ssl/**/*
+    - envoy/extensions/transport_sockets/tls/**/*
+    - bazel/**/*
+    - .bazelrc
+    - ci/do_ci.sh
+    - ci/bazel_fun.sh
   check-coverage:
     paths:
     - "**/*"
@@ -208,13 +476,16 @@ run:
   check-san:
     paths:
     - "**/*"
+  docs:
+    paths:
+    - "**/*"
+    push: paths
   mobile-android:
     paths:
     - .bazelrc
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - source/common/**/*
@@ -225,7 +496,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - source/common/**/*
@@ -237,7 +507,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - tools/code_format/check_format.py
@@ -247,8 +516,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repositories.bzl
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - tools/code_format/check_format.py
@@ -259,8 +526,6 @@ run:
     - .github/config.yml
     - api/**/*
     - bazel/external/quiche.BUILD
-    - bazel/repositories.bzl
-    - bazel/repository_locations.bzl
     - envoy/**/*
     - mobile/.bazelrc
     - mobile/**/*
@@ -275,8 +540,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repositories.bzl
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - test/run_envoy_bazel_coverage.sh
@@ -288,7 +551,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - tools/code_format/check_format.py
@@ -298,7 +560,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - source/common/**/*
@@ -309,7 +570,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - source/common/**/*
@@ -321,17 +581,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
-    - mobile/.bazelrc
-    - mobile/**/*
-    - tools/code_format/check_format.py
-  mobile-perf:
-    paths:
-    - .bazelrc
-    - .bazelversion
-    - .github/config.yml
-    - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - tools/code_format/check_format.py
@@ -340,20 +589,8 @@ run:
     - .bazelrc
     - .bazelversion
     - .github/config.yml
-    - .github/workflows/mobile-python.yml
+    - .github/workflows/mobile-checks.yml
     - bazel/external/quiche.BUILD
-    - bazel/repositories.bzl
-    - bazel/repository_locations.bzl
-    - mobile/.bazelrc
-    - mobile/**/*
-    - tools/code_format/check_format.py
-  mobile-release-validation:
-    paths:
-    - .bazelrc
-    - .bazelversion
-    - .github/config.yml
-    - bazel/external/quiche.BUILD
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - tools/code_format/check_format.py
@@ -363,8 +600,6 @@ run:
     - .bazelversion
     - .github/config.yml
     - bazel/external/quiche.BUILD
-    - bazel/repositories.bzl
-    - bazel/repository_locations.bzl
     - mobile/.bazelrc
     - mobile/**/*
     - tools/code_format/check_format.py
@@ -374,8 +609,15 @@ run:
     - .bazelversion
     - .github/config.yml
     - .github/dependabot.yml
+    - .github/workflows/_precheck_deps.yml
+    - ci/do_ci.sh
+    - ci/bazel_fun.sh
+    - VERSION.txt
     - bazel/BUILD
     - tools/dependency/*
+    - "**/.bazelrc"
+    - "**/MODULE.bazel"
+    - "**/MODULE.bazel.lock"
     - "**/*.bzl"
     - "**/requirements.txt"
     - "**/go.mod"
@@ -394,10 +636,15 @@ run:
     paths:
     - "**/*"
   release:
+    # Includes the publishing workflows (and so every path of `verify`, which needs the release's
+    # signed packages): a change to them runs the jobs they define.
     paths:
     - .bazelrc
     - .bazelversion
     - .github/config.yml
+    - .github/workflows/_publish_*.yml
+    - .github/workflows/envoy-publish.yml
+    - .github/workflows/envoy-verify.yml
     - api/**/*
     - bazel/**/*
     - ci/**/*

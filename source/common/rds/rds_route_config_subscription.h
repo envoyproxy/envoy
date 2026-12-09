@@ -11,6 +11,7 @@
 #include "envoy/server/factory_context.h"
 #include "envoy/stats/scope.h"
 
+#include "source/common/common/callback_impl.h"
 #include "source/common/grpc/common.h"
 #include "source/common/init/manager_impl.h"
 #include "source/common/init/target_impl.h"
@@ -60,6 +61,20 @@ public:
 
   const Init::Target& initTarget() { return parent_init_target_; }
 
+  /**
+   * Registers a callback for a delta xDS update that removes this
+   * subscription's RouteConfiguration. Nothing is published on removal: the
+   * configuration a provider already holds stays in place, since a listener
+   * cannot run without a route table. The callback lets an owner that can live
+   * without one, such as a scoped-RDS scope whose route table was fetched on
+   * demand, drop the provider and fetch the configuration again when it is next
+   * needed. Without a callback a removal is ignored, as before.
+   */
+  ABSL_MUST_USE_RESULT Envoy::Common::CallbackHandlePtr
+  addRemovalCallback(std::function<absl::Status()> callback) {
+    return removal_callback_manager_.add(callback);
+  }
+
 protected:
   RdsRouteConfigSubscription(RouteConfigUpdatePtr&& config_update,
                              Envoy::Config::OpaqueResourceDecoderSharedPtr&& resource_decoder,
@@ -88,10 +103,15 @@ private:
   // new route configuration and signals that this subscription is ready.
   void onConfigWarmed() override;
 
-  virtual absl::Status beforeProviderUpdate(std::unique_ptr<Init::ManagerImpl>&,
-                                            std::unique_ptr<Cleanup>&) {
-    return absl::OkStatus();
-  }
+  // Hooks that a derived subscription uses to react to a warmed up route configuration being
+  // published.
+  //
+  // NOTE: a non-OK status returned by either hook does NOT affect xDS configuration loading. By
+  // the time these run the route configuration has been warmed up and is published regardless, and
+  // the call is not necessarily on the xDS update call stack - an update that warms up
+  // asynchronously completes long after the xDS response was accepted - so there is nothing left
+  // to reject. A failure is only logged as a warning.
+  virtual absl::Status beforeProviderUpdate() { return absl::OkStatus(); }
   virtual absl::Status afterProviderUpdate() { return absl::OkStatus(); }
 
 protected:
@@ -109,12 +129,6 @@ protected:
   // Target which starts the RDS subscription.
   Init::TargetImpl local_init_target_;
   Init::ManagerImpl local_init_manager_;
-  // Result of the last publishing attempt. Publishing is deferred until the route configuration is
-  // warmed up, so a failure is only reported back to the xDS layer in the common case where there
-  // is nothing to warm up and the publishing therefore happens synchronously. It also gates
-  // whether this subscription signals readiness, so that nothing is told a route configuration is
-  // ready when publishing it failed.
-  absl::Status publish_status_;
   const std::string stat_prefix_;
   const std::string rds_type_;
   RdsStats stats_;
@@ -123,6 +137,7 @@ protected:
   RouteConfigProvider* route_config_provider_{nullptr};
   RouteConfigUpdatePtr config_update_info_;
   Envoy::Config::OpaqueResourceDecoderSharedPtr resource_decoder_;
+  Envoy::Common::CallbackManager<absl::Status> removal_callback_manager_;
 };
 
 using RdsRouteConfigSubscriptionSharedPtr = std::shared_ptr<RdsRouteConfigSubscription>;

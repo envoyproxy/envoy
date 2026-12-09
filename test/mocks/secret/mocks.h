@@ -56,7 +56,19 @@ public:
                Server::Configuration::ServerFactoryContext&, Init::Manager& init_manager));
   MOCK_METHOD(GenericSecretConfigProviderSharedPtr, findOrCreateGenericSecretProvider,
               (const envoy::config::core::v3::ConfigSource&, const std::string&,
-               Server::Configuration::ServerFactoryContext&, OptRef<Init::Manager> init_manager));
+               Server::Configuration::ServerFactoryContext&, OptRef<Init::Manager> init_manager,
+               bool warm));
+  MOCK_METHOD(std::vector<absl::string_view>, dynamicActiveSecretNames, (), (const));
+  MOCK_METHOD(Common::CallbackHandlePtr, addSecretLifecycleCallbacks,
+              (SecretLifecycleCallbacks & callbacks));
+};
+
+class MockSecretLifecycleCallbacks : public SecretLifecycleCallbacks {
+public:
+  MockSecretLifecycleCallbacks();
+  ~MockSecretLifecycleCallbacks() override;
+  MOCK_METHOD(void, onSecretAddOrUpdate, (absl::string_view name));
+  MOCK_METHOD(void, onSecretRemoval, (absl::string_view name));
 };
 
 class MockSecretCallbacks : public SecretCallbacks {

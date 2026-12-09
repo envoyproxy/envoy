@@ -28,6 +28,28 @@ upstreams and control plane xDS clusters.
   active_clusters, Gauge, Number of currently active (warmed) clusters
   warming_clusters, Gauge, Number of currently warming (not active) clusters
 
+.. _config_cluster_manager_odcds_stats:
+
+On-demand CDS
+-------------
+
+When :ref:`on-demand cluster discovery <config_http_filters_on_demand>` is configured, its config
+sources emit, next to the usual :ref:`subscription statistics <subscription_statistics>`, the
+following statistics rooted at *cluster_manager.odcds.*.
+
+The discovery counters increment once per discovery, even when multiple requests wait for its
+result. The subscription statistics on this prefix count xDS stream updates instead.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  discovery_attempt, Counter, On-demand cluster discoveries started
+  discovery_missing, Counter, On-demand cluster discoveries completed because the requested cluster was missing
+  discovery_success, Counter, On-demand cluster discoveries completed when the requested cluster became available
+  discovery_timeout, Counter, On-demand cluster discoveries that timed out
+  known_missing_answers, Counter, Total on-demand cluster discovery requests answered immediately from a remembered "cluster doesn't exist" answer
+
 
 In addition to the cluster manager stats, there are per worker thread local
 cluster manager statistics tree rooted at
@@ -77,6 +99,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   upstream_cx_protocol_error, Counter, Total connection protocol errors
   upstream_cx_max_requests, Counter, Total connections closed due to maximum requests
   upstream_cx_none_healthy, Counter, Total times connection not established due to no healthy hosts
+  upstream_queue_overloaded, Gauge, Number of connection pool pending request queues currently reporting an overloaded state
   upstream_rq_total, Counter, Total requests
   upstream_rq_active, Gauge, Total active requests
   upstream_rq_pending_total, Counter, Total requests pending a connection pool connection
@@ -348,6 +371,19 @@ Envoy will track the following statistics in *cluster.<name>.zone.<from_zone>.<t
   upstream_rq_<\*xx>, Counter, "Aggregate HTTP response codes (e.g., 2xx, 3xx, etc.)"
   upstream_rq_<\*>, Counter, "Specific HTTP response codes (e.g., 201, 302, etc.)"
   upstream_rq_time, Histogram, Request time milliseconds
+
+Transport socket match statistics
+---------------------------------
+
+If a cluster has :ref:`transport_socket_matches
+<envoy_v3_api_field_config.cluster.v3.Cluster.transport_socket_matches>`, statistics are rooted at
+*cluster.<name>.* and contain the following statistics:
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  transport_socket_match_reused, Counter, Total matches whose transport socket factory a cluster update reused instead of building a new one
 
 Load balancer statistics
 ------------------------

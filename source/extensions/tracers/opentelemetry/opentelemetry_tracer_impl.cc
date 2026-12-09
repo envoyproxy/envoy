@@ -1,7 +1,9 @@
 #include "source/extensions/tracers/opentelemetry/opentelemetry_tracer_impl.h"
 
+#include <algorithm>
 #include <string>
 
+#include "envoy/common/exception.h"
 #include "envoy/common/optref.h"
 #include "envoy/config/trace/v3/opentelemetry.pb.h"
 
@@ -10,6 +12,8 @@
 #include "source/common/config/utility.h"
 #include "source/common/http/http_service_headers.h"
 #include "source/common/tracing/http_tracer_impl.h"
+#include "source/common/tracing/tracer_config_impl.h"
+#include "source/extensions/tracers/opentelemetry/b3_span_context.h"
 #include "source/extensions/tracers/opentelemetry/grpc_trace_exporter.h"
 #include "source/extensions/tracers/opentelemetry/http_trace_exporter.h"
 #include "source/extensions/tracers/opentelemetry/resource_detectors/resource_detector.h"
@@ -20,6 +24,8 @@
 #include "source/extensions/tracers/opentelemetry/trace_exporter.h"
 #include "source/extensions/tracers/opentelemetry/tracer.h"
 
+#include "absl/status/statusor.h"
+#include "fmt/format.h"
 #include "opentelemetry/proto/collector/trace/v1/trace_service.pb.h"
 #include "opentelemetry/proto/trace/v1/trace.pb.h"
 
@@ -32,6 +38,8 @@ namespace {
 
 // Default max cache size for OpenTelemetry tracer
 static constexpr uint64_t DEFAULT_MAX_CACHE_SIZE = 1024;
+
+constexpr absl::string_view kDefaultVersion = "00";
 
 SamplerSharedPtr
 tryCreateSamper(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetry_config,
@@ -62,6 +70,57 @@ OTelSpanKind getSpanKind(const Tracing::Config& config) {
               : ::opentelemetry::proto::trace::v1::Span::SPAN_KIND_SERVER);
 }
 
+template <class RepeatedFormats>
+TraceContextFormats toTraceContextFormats(const RepeatedFormats& formats,
+                                          absl::string_view field_name) {
+  if (formats.empty()) {
+    return {envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT};
+  }
+  TraceContextFormats result;
+  result.reserve(formats.size());
+  for (const int format : formats) {
+    const auto trace_context_format = static_cast<TraceContextFormat>(format);
+    if (std::find(result.begin(), result.end(), trace_context_format) != result.end()) {
+      throw EnvoyException(fmt::format(
+          "OpenTelemetry tracer {} contains duplicate trace context format: {}", field_name,
+          envoy::config::trace::v3::OpenTelemetryConfig::TraceContextFormat_Name(
+              trace_context_format)));
+    }
+    result.push_back(trace_context_format);
+  }
+  return result;
+}
+
+// Extracts the parent span context in the given format. Returns std::nullopt if the trace context
+// has no headers for the format. B3 context without a sampling decision uses `traced`.
+std::optional<absl::StatusOr<SpanContext>>
+extractSpanContext(TraceContextFormat format, Tracing::TraceContext& trace_context, bool traced) {
+  switch (format) {
+  case envoy::config::trace::v3::OpenTelemetryConfig::TRACE_CONTEXT: {
+    SpanContextExtractor extractor(trace_context);
+    if (!extractor.propagationHeaderPresent()) {
+      return std::nullopt;
+    }
+    return extractor.extractSpanContext();
+  }
+  case envoy::config::trace::v3::OpenTelemetryConfig::B3:
+  case envoy::config::trace::v3::OpenTelemetryConfig::B3_MULTI: {
+    if (!b3HeadersPresent(trace_context)) {
+      return std::nullopt;
+    }
+    absl::StatusOr<B3SpanContext> b3_context = extractB3SpanContext(trace_context);
+    if (!b3_context.ok()) {
+      return b3_context.status();
+    }
+    return SpanContext(kDefaultVersion, b3_context->trace_id, b3_context->span_id,
+                       b3_context->sampled.value_or(traced), /*tracestate=*/"",
+                       /*is_remote=*/true);
+  }
+  default:
+    PANIC_DUE_TO_CORRUPT_ENUM;
+  }
+}
+
 } // namespace
 
 Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetry_config,
@@ -73,7 +132,9 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
                const ResourceProvider& resource_provider)
     : tls_slot_ptr_(context.serverFactoryContext().threadLocal().allocateSlot()),
       tracing_stats_{OPENTELEMETRY_TRACER_STATS(
-          POOL_COUNTER_PREFIX(context.serverFactoryContext().scope(), "tracing.opentelemetry"))} {
+          POOL_COUNTER_PREFIX(context.serverFactoryContext().scope(), "tracing.opentelemetry"))},
+      incoming_trace_context_(toTraceContextFormats(opentelemetry_config.incoming_trace_context(),
+                                                    "incoming_trace_context")) {
   auto& factory_context = context.serverFactoryContext();
 
   ResourceProviderOptions options;
@@ -89,50 +150,114 @@ Driver::Driver(const envoy::config::trace::v3::OpenTelemetryConfig& opentelemetr
       options);
   ResourceConstSharedPtr resource_ptr = std::make_shared<Resource>(std::move(resource));
 
-  if (opentelemetry_config.has_grpc_service() && opentelemetry_config.has_http_service()) {
-    throw EnvoyException(
-        "OpenTelemetry Tracer cannot have both gRPC and HTTP exporters configured. "
-        "OpenTelemetry tracer will be disabled.");
+  const int exporter_count = (opentelemetry_config.has_grpc_service() ? 1 : 0) +
+                             (opentelemetry_config.has_http_service() ? 1 : 0) +
+                             (opentelemetry_config.has_exporter() ? 1 : 0);
+  if (exporter_count != 1) {
+    throw EnvoyException("OpenTelemetry Tracer must have exactly one of gRPC, HTTP, or custom "
+                         "exporter configured.");
+  }
+
+  std::shared_ptr<Grpc::AsyncClientFactory> grpc_client_factory;
+  if (opentelemetry_config.has_grpc_service()) {
+    auto factory_or_error =
+        factory_context.clusterManager().grpcAsyncClientManager().factoryForGrpcService(
+            opentelemetry_config.grpc_service(), factory_context.scope(), true);
+    THROW_IF_NOT_OK_REF(factory_or_error.status());
+    grpc_client_factory = std::move(factory_or_error.value());
+  }
+
+  OpenTelemetryTraceExporterFactory* custom_exporter_factory = nullptr;
+  std::shared_ptr<const Protobuf::Message> shared_unpacked_config;
+  std::shared_ptr<Tracing::TracerFactoryContextImpl> worker_factory_context;
+  if (opentelemetry_config.has_exporter()) {
+    auto& exporter_config = opentelemetry_config.exporter();
+    custom_exporter_factory =
+        Envoy::Config::Utility::getFactory<OpenTelemetryTraceExporterFactory>(exporter_config);
+    if (!custom_exporter_factory) {
+      throw EnvoyException(fmt::format("OpenTelemetry trace exporter factory not found: '{}'",
+                                       exporter_config.name()));
+    }
+    ProtobufTypes::MessagePtr unpacked_config = custom_exporter_factory->createEmptyConfigProto();
+    if (unpacked_config == nullptr) {
+      throw EnvoyException(fmt::format("OpenTelemetry trace exporter factory '{}' returned "
+                                       "nullptr from createEmptyConfigProto()",
+                                       exporter_config.name()));
+    }
+    const absl::Status status = Envoy::Config::Utility::translateOpaqueConfig(
+        exporter_config.typed_config(), context.messageValidationVisitor(), *unpacked_config);
+    if (!status.ok()) {
+      throw EnvoyException(fmt::format("Failed to translate opaque config for OpenTelemetry "
+                                       "trace exporter factory '{}': {}",
+                                       exporter_config.name(), status.message()));
+    }
+    shared_unpacked_config = std::move(unpacked_config);
+    // Main-thread validation occurred during translateOpaqueConfig above.
+    // Use NullValidationVisitor for worker-thread context to ensure
+    // thread-safety.
+    worker_factory_context = std::make_shared<Tracing::TracerFactoryContextImpl>(
+        factory_context, ProtobufMessage::getNullValidationVisitor());
   }
 
   // Create the sampler if configured
   SamplerSharedPtr sampler = tryCreateSamper(opentelemetry_config, context);
 
-  // Create the headers applicator on the main thread if HTTP export is configured.
+  const uint64_t max_cache_size =
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(opentelemetry_config, max_cache_size, DEFAULT_MAX_CACHE_SIZE);
+  const bool set_instrumentation_scope =
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(opentelemetry_config, set_instrumentation_scope, true);
+
+  std::shared_ptr<const envoy::config::core::v3::HttpService> http_service;
   std::shared_ptr<const Http::HttpServiceHeadersApplicator> headers_applicator;
   if (opentelemetry_config.has_http_service()) {
-    headers_applicator = Http::HttpServiceHeadersApplicator::createOrThrow(
-        opentelemetry_config.http_service(), factory_context);
+    http_service = std::make_shared<const envoy::config::core::v3::HttpService>(
+        opentelemetry_config.http_service());
+    headers_applicator =
+        Http::HttpServiceHeadersApplicator::createOrThrow(*http_service, factory_context);
   }
 
+  const TraceContextFormats outgoing_trace_context = toTraceContextFormats(
+      opentelemetry_config.outgoing_trace_context(), "outgoing_trace_context");
+
   // Create the tracer in Thread Local Storage.
-  tls_slot_ptr_->set([opentelemetry_config, &factory_context, this, resource_ptr, sampler,
-                      headers_applicator](Event::Dispatcher& dispatcher) {
+  tls_slot_ptr_->set([http_service, max_cache_size, set_instrumentation_scope, &factory_context,
+                      this, resource_ptr, sampler, headers_applicator, grpc_client_factory,
+                      custom_exporter_factory, shared_unpacked_config, worker_factory_context,
+                      outgoing_trace_context](Event::Dispatcher& dispatcher) {
     OpenTelemetryTraceExporterPtr exporter;
-    if (opentelemetry_config.has_grpc_service()) {
-      auto factory_or_error =
-          factory_context.clusterManager().grpcAsyncClientManager().factoryForGrpcService(
-              opentelemetry_config.grpc_service(), factory_context.scope(), true);
-      THROW_IF_NOT_OK_REF(factory_or_error.status());
-      Grpc::AsyncClientFactoryPtr&& factory = std::move(factory_or_error.value());
-      const Grpc::RawAsyncClientSharedPtr& async_client_shared_ptr =
-          THROW_OR_RETURN_VALUE(factory->createUncachedRawAsyncClient(), Grpc::RawAsyncClientPtr);
-      exporter = std::make_unique<OpenTelemetryGrpcTraceExporter>(async_client_shared_ptr);
-    } else if (opentelemetry_config.has_http_service()) {
+    if (grpc_client_factory != nullptr) {
+      auto async_client_or_error = grpc_client_factory->createUncachedRawAsyncClient();
+      if (async_client_or_error.ok()) {
+        Grpc::RawAsyncClientSharedPtr async_client_shared_ptr =
+            std::move(async_client_or_error.value());
+        exporter = std::make_unique<OpenTelemetryGrpcTraceExporter>(async_client_shared_ptr);
+      } else {
+        ENVOY_LOG(error, "Failed to create gRPC async client for OpenTelemetry tracer: {}",
+                  async_client_or_error.status());
+      }
+    } else if (http_service != nullptr) {
       ASSERT(headers_applicator != nullptr);
       exporter = std::make_unique<OpenTelemetryHttpTraceExporter>(
-          factory_context.clusterManager(), opentelemetry_config.http_service(),
-          headers_applicator);
+          factory_context.clusterManager(), *http_service, headers_applicator);
+    } else if (custom_exporter_factory != nullptr && shared_unpacked_config != nullptr &&
+               worker_factory_context != nullptr) {
+      auto exporter_or_error =
+          custom_exporter_factory->createExporter(*shared_unpacked_config, *worker_factory_context);
+      if (exporter_or_error.ok()) {
+        exporter = std::move(exporter_or_error.value());
+      } else {
+        ENVOY_LOG(error, "Failed to create custom exporter for OpenTelemetry tracer: {}",
+                  exporter_or_error.status());
+      }
     }
-    // Get the max cache size from config
-    uint64_t max_cache_size = PROTOBUF_GET_WRAPPED_OR_DEFAULT(opentelemetry_config, max_cache_size,
-                                                              DEFAULT_MAX_CACHE_SIZE);
-    bool set_instrumentation_scope =
-        PROTOBUF_GET_WRAPPED_OR_DEFAULT(opentelemetry_config, set_instrumentation_scope, true);
+    if (exporter == nullptr) {
+      ENVOY_LOG(warn, "OpenTelemetry tracer initialized without a valid exporter; "
+                      "spans will be dropped.");
+    }
     TracerPtr tracer = std::make_unique<Tracer>(
         std::move(exporter), factory_context.timeSource(), factory_context.api().randomGenerator(),
         factory_context.runtime(), dispatcher, tracing_stats_, resource_ptr, sampler,
-        max_cache_size, set_instrumentation_scope);
+        max_cache_size, set_instrumentation_scope, outgoing_trace_context);
     return std::make_shared<TlsTracer>(std::move(tracer));
   });
 }
@@ -144,7 +269,6 @@ Tracing::SpanPtr Driver::startSpan(const Tracing::Config& config,
                                    Tracing::Decision tracing_decision) {
   // Get tracer from TLS and start span.
   auto& tracer = tls_slot_ptr_->getTyped<Driver::TlsTracer>().tracer();
-  SpanContextExtractor extractor(trace_context);
   const auto span_kind = getSpanKind(config);
   auto applyTracingDecision = [&tracing_decision](Tracing::SpanPtr span) -> Tracing::SpanPtr {
     if (!tracing_decision.traced) {
@@ -152,23 +276,51 @@ Tracing::SpanPtr Driver::startSpan(const Tracing::Config& config,
     }
     return span;
   };
-  if (!extractor.propagationHeaderPresent()) {
-    // No propagation header, so we can create a fresh span with the given decision.
-    return applyTracingDecision(tracer.startSpan(operation_name, stream_info,
-                                                 stream_info.startTime(), tracing_decision,
-                                                 trace_context, span_kind));
-  } else {
-    // Try to extract the span context. If we can't, just return a null span.
-    absl::StatusOr<SpanContext> span_context = extractor.extractSpanContext();
-    if (span_context.ok()) {
-      return applyTracingDecision(tracer.startSpan(operation_name, stream_info,
-                                                   stream_info.startTime(), span_context.value(),
-                                                   trace_context, span_kind));
-    } else {
-      ENVOY_LOG(trace, "Unable to extract span context: ", span_context.status());
-      return std::make_unique<Tracing::NullSpan>();
+  // The first format with a valid span context becomes the parent. Malformed formats are skipped.
+  bool malformed_trace_context = false;
+  for (const TraceContextFormat format : incoming_trace_context_) {
+    std::optional<absl::StatusOr<SpanContext>> span_context =
+        extractSpanContext(format, trace_context, tracing_decision.traced);
+    if (!span_context.has_value()) {
+      continue;
     }
+    if (!span_context->ok()) {
+      ENVOY_LOG(debug, "Unable to extract span context: {}", span_context->status());
+      malformed_trace_context = true;
+      continue;
+    }
+    return applyTracingDecision(tracer.startSpan(operation_name, stream_info,
+                                                 stream_info.startTime(), span_context->value(),
+                                                 trace_context, span_kind));
   }
+  if (malformed_trace_context) {
+    // Trace context was present but could not be extracted, so the request is not traced.
+    ENVOY_LOG(debug, "No valid span context in any incoming trace context format, returning null "
+                     "span");
+    return std::make_unique<Tracing::NullSpan>();
+  }
+  const bool b3_incoming =
+      std::any_of(incoming_trace_context_.begin(), incoming_trace_context_.end(),
+                  [](TraceContextFormat format) {
+                    return format == envoy::config::trace::v3::OpenTelemetryConfig::B3 ||
+                           format == envoy::config::trace::v3::OpenTelemetryConfig::B3_MULTI;
+                  });
+  const std::optional<bool> b3_sampled =
+      b3_incoming ? extractB3SamplingDecision(trace_context) : std::nullopt;
+  if (b3_sampled.has_value() && !b3_sampled.value()) {
+    // A B3 decision not to sample is honored even if a later route refresh would trace the request.
+    // A B3 decision to sample is ignored, so that Envoy's tracing decision can only turn tracing
+    // off.
+    tracing_decision.traced = false;
+    Tracing::SpanPtr span =
+        applyTracingDecision(tracer.startSpan(operation_name, stream_info, stream_info.startTime(),
+                                              tracing_decision, trace_context, span_kind));
+    span->disableLocalDecision();
+    return span;
+  }
+  // No trace context, so we can create a fresh span with the given decision.
+  return applyTracingDecision(tracer.startSpan(operation_name, stream_info, stream_info.startTime(),
+                                               tracing_decision, trace_context, span_kind));
 }
 
 Driver::TlsTracer::TlsTracer(TracerPtr tracer) : tracer_(std::move(tracer)) {}

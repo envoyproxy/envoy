@@ -14,6 +14,8 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/connection_impl.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/thread_local_store.h"
 
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/client_connection_factory_impl.h"
@@ -23,6 +25,7 @@
 #include "source/common/tls/context_manager_impl.h"
 #include "source/common/tls/server_context_config_impl.h"
 #include "source/common/tls/server_ssl_socket.h"
+#include "source/common/tls/utility.h"
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/common/tls/test_private_key_method_provider.h"
@@ -32,6 +35,7 @@
 #include "test/integration/http_integration.h"
 #include "test/integration/server.h"
 #include "test/integration/ssl_utility.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/resources.h"
@@ -39,6 +43,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/match.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "integration.h"
@@ -93,22 +98,14 @@ public:
   SdsDynamicIntegrationBaseTest()
       : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam().ip_version),
         test_quic_(GetParam().test_quic) {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'sds.client_cert.grpc.sds_cluster.lyft.com.streams_closed_12' and stat_prefix
-    // 'sds_cluster.lyft.com'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   SdsDynamicIntegrationBaseTest(Http::CodecType downstream_protocol,
                                 Network::Address::IpVersion version, const std::string& config)
       : HttpIntegrationTest(downstream_protocol, version, config),
         test_quic_(GetParam().test_quic) {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'sds.client_cert.grpc.sds_cluster.lyft.com.streams_closed_12' and stat_prefix
-    // 'sds_cluster.lyft.com'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   Network::Address::IpVersion ipVersion() const override { return GetParam().ip_version; }
@@ -277,7 +274,8 @@ public:
     });
 
     HttpIntegrationTest::initialize();
-    client_ssl_ctx_ = createClientSslTransportSocketFactory({}, context_manager_, *api_);
+    client_ssl_ctx_ = createClientSslTransportSocketFactory({}, context_manager_, *api_,
+                                                            &server_factory_context_.serverScope());
   }
 
   void configToUseSds(
@@ -285,14 +283,28 @@ public:
     common_tls_context.add_alpn_protocols(test_quic_ ? Http::Utility::AlpnNames::get().Http3
                                                      : Http::Utility::AlpnNames::get().Http11);
 
+    // Tests can set a context cipher to verify that certificate-level SDS parameters override it.
+    if (!context_cipher_suite_.empty()) {
+      common_tls_context.mutable_tls_params()->add_cipher_suites(context_cipher_suite_);
+    }
+
     auto* validation_context = common_tls_context.mutable_validation_context();
     validation_context->mutable_trusted_ca()->set_filename(
         TestEnvironment::runfilesPath("test/config/integration/certs/cacert.pem"));
     validation_context->add_verify_certificate_hash(TEST_CLIENT_CERT_HASH);
 
-    // Modify the listener ssl cert to use SDS from sds_cluster
+    // Modify the listener TLS certificate to use SDS.
     auto* secret_config_rsa = common_tls_context.add_tls_certificate_sds_secret_configs();
-    setUpSdsConfig(secret_config_rsa, server_cert_rsa_);
+    if (filesystem_sds_path_.empty()) {
+      setUpSdsConfig(secret_config_rsa, server_cert_rsa_);
+    } else {
+      secret_config_rsa->set_name(server_cert_rsa_);
+      auto* config_source = secret_config_rsa->mutable_sds_config();
+      config_source->set_resource_api_version(envoy::config::core::v3::ApiVersion::V3);
+      auto* path_config_source = config_source->mutable_path_config_source();
+      path_config_source->set_path(filesystem_sds_path_);
+      path_config_source->mutable_poll_interval()->set_nanos(50'000'000);
+    }
 
     // Add an additional SDS config for an EC cert (the base test has SDS config for an RSA cert).
     // This is done via the filesystem instead of gRPC to simplify the test setup.
@@ -438,6 +450,15 @@ resources:
     TestEnvironment::writeStringToFileForTest("session_ticket_keys.sds.yaml", sds_content, false);
   }
 
+  void usePollingSds(const envoy::extensions::transport_sockets::tls::v3::Secret& secret) {
+    envoy::service::discovery::v3::DiscoveryResponse discovery_response;
+    discovery_response.set_version_info("initial");
+    discovery_response.set_type_url(Config::TestTypeUrl::get().Secret);
+    std::ignore = discovery_response.add_resources()->PackFrom(secret);
+    filesystem_sds_path_ = TestEnvironment::writeStringToFileForTest(
+        "server_cert_rsa.sds.yaml", MessageUtil::getYamlStringFromMessage(discovery_response));
+  }
+
 protected:
   Network::UpstreamTransportSocketFactoryPtr client_ssl_ctx_;
   bool dual_cert_{false};
@@ -448,6 +469,8 @@ protected:
       TestEnvironment::temporaryPath("session_ticket_keys.sds.yaml")};
   bool configure_keylog_{false};
   const std::string keylog_path_{TestEnvironment::temporaryPath(TestUtility::uniqueFilename())};
+  std::string context_cipher_suite_;
+  std::string filesystem_sds_path_;
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, SdsDynamicDownstreamIntegrationTest,
@@ -504,6 +527,55 @@ TEST_P(SdsDynamicKeyRotationIntegrationTest, BasicRotation) {
   EXPECT_EQ(0, test_server_->counter("sds.server_cert_rsa.update_rejected")->value());
 
   // First request with server_ecdsa{cert,key}.pem.
+  testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
+}
+
+TEST_P(SdsDynamicKeyRotationIntegrationTest, PollingRotation) {
+  v3_resource_api_ = true;
+  TestEnvironment::createPath(TestEnvironment::temporaryPath("root/current"));
+  TestEnvironment::writeStringToFileForTest(
+      TestEnvironment::temporaryPath("root/current/servercert.pem"),
+      TestEnvironment::readFileToStringForTest(
+          TestEnvironment::runfilesPath("test/config/integration/certs/servercert.pem")),
+      true);
+  TestEnvironment::writeStringToFileForTest(
+      TestEnvironment::temporaryPath("root/current/serverkey.pem"),
+      TestEnvironment::readFileToStringForTest(
+          TestEnvironment::runfilesPath("test/config/integration/certs/serverkey.pem")),
+      true);
+
+  // Use polling without a watched-directory fallback for either SDS or its certificate files.
+  auto secret = getCurrentServerSecret();
+  secret.mutable_tls_certificate()->clear_watched_directory();
+  usePollingSds(secret);
+  initialize();
+  waitForSdsUpdateStats(1);
+
+  ConnectionCreationFunction creator = [&]() -> Network::ClientConnectionPtr {
+    return makeSslClientConnection();
+  };
+  testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
+  cleanupUpstreamAndDownstream();
+
+  // Overwrite both files in place so no move event can trigger the rotation.
+  TestEnvironment::writeStringToFileForTest(
+      TestEnvironment::temporaryPath("root/current/servercert.pem"),
+      TestEnvironment::readFileToStringForTest(
+          TestEnvironment::runfilesPath("test/config/integration/certs/server_ecdsacert.pem")),
+      true, false);
+  TestEnvironment::writeStringToFileForTest(
+      TestEnvironment::temporaryPath("root/current/serverkey.pem"),
+      TestEnvironment::readFileToStringForTest(
+          TestEnvironment::runfilesPath("test/config/integration/certs/server_ecdsakey.pem")),
+      true, false);
+  waitForSdsUpdateStats(2);
+
+  // An ECDSA-only handshake proves the polled certificate and key reached the TLS context.
+  client_ssl_ctx_ = createClientSslTransportSocketFactory(
+      ClientSslTransportOptions()
+          .setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2)
+          .setCipherSuites({"ECDHE-ECDSA-AES128-GCM-SHA256"}),
+      context_manager_, *api_, &server_factory_context_.serverScope());
   testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
 }
 
@@ -615,9 +687,72 @@ TEST_P(SdsDynamicKeyRotationIntegrationTest, KeyLogRotation) {
   cleanupUpstreamAndDownstream();
 }
 
+// Rotating the server certificate over SDS while a connection holds the previous TLS context keeps
+// the previous certificate chain and private key cached until that connection closes. Closing it
+// releases the last reference on the connection's worker thread, which erases them from their
+// caches there.
+TEST_P(SdsDynamicDownstreamIntegrationTest, RotatedCertificateReleasedByLastConnection) {
+  if (test_quic_) {
+    GTEST_SKIP() << "QUIC connections do not hold the TLS context of a server SSL socket";
+  }
+  on_server_init_function_ = [this]() {
+    createSdsStream(*sdsUpstream());
+    sendSdsResponse(getServerSecretRsa());
+  };
+  initialize();
+  waitForSdsUpdateStats(1);
+
+  // Look the server's caches up on its main thread; their sizes can be read from this thread.
+  std::shared_ptr<Extensions::TransportSockets::Tls::CertChainCache> cert_chains;
+  std::shared_ptr<Extensions::TransportSockets::Tls::PrivateKeyCache> private_keys;
+  absl::Notification looked_up;
+  test_server_->server().dispatcher().post([&]() {
+    cert_chains = Extensions::TransportSockets::Tls::getCertChainCache(
+        test_server_->server().singletonManager());
+    private_keys = Extensions::TransportSockets::Tls::getPrivateKeyCache(
+        test_server_->server().singletonManager());
+    looked_up.Notify();
+  });
+  looked_up.WaitForNotification();
+  const auto wait_for_sizes = [&](size_t expected) {
+    for (int i = 0;
+         i < 1000 && (cert_chains->size() != expected || private_keys->size() != expected); ++i) {
+      timeSystem().advanceTimeWait(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(cert_chains->size(), expected);
+    EXPECT_EQ(private_keys->size(), expected);
+  };
+  wait_for_sizes(1);
+
+  // This connection's TLS socket holds the context built from the first certificate.
+  codec_client_ = makeHttpConnection(makeSslClientConnection());
+  sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0,
+                                dataPlaneUpstreamIndex());
+
+  // Rotate to a different certificate and key. The open connection keeps the previous ones
+  // cached alongside the new ones.
+  envoy::extensions::transport_sockets::tls::v3::Secret rotated = getServerSecretRsa();
+  rotated.mutable_tls_certificate()->mutable_certificate_chain()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2cert.pem"));
+  rotated.mutable_tls_certificate()->mutable_private_key()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2key.pem"));
+  sendSdsResponse(rotated);
+  waitForSdsUpdateStats(2);
+  wait_for_sizes(2);
+
+  // Closing the connection releases the previous certificate and key.
+  EXPECT_LOG_CONTAINS("debug", "tls: released parsed PEM entry, 1 entries", {
+    cleanupUpstreamAndDownstream();
+    wait_for_sizes(1);
+  });
+}
+
 // A test that SDS server send a good server secret for a static listener.
 // The first ssl request should be OK.
 TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
+  // The mode is selected at startup. Exercise both paths using the existing IP-version matrix.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   on_server_init_function_ = [this]() {
     createSdsStream(*sdsUpstream());
     sendSdsResponse(getServerSecretRsa());
@@ -629,8 +764,72 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
   };
   testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
 
+  if (clientType() == Grpc::ClientType::GoogleGrpc) {
+    auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+    ASSERT_NE(nullptr, store);
+    EXPECT_EQ(useExplicitStatsTags(), store->useExplicitTags());
+    for (const auto* counter :
+         {"google_grpc_client_creation", "streams_total", "streams_closed_12"}) {
+      expectStatTags(fmt::format("sds.server_cert_rsa.grpc.sds_cluster.lyft.com.{}", counter),
+                     fmt::format("sds.grpc.{}", counter),
+                     {{"envoy.xds_resource_name", server_cert_rsa_},
+                      {"envoy.google_grpc_client_prefix", "sds_cluster.lyft.com"}});
+    }
+  }
+
   // Success
   EXPECT_EQ(1, test_server_->counter("sds.server_cert_rsa.update_success")->value());
+  EXPECT_EQ(0, test_server_->counter("sds.server_cert_rsa.update_rejected")->value());
+}
+
+// Verify that certificate-level TLS parameters delivered through SDS override the context-level
+// parameters and that a subsequent SDS update removes the override.
+TEST_P(SdsDynamicDownstreamIntegrationTest, CertificateTlsParams) {
+  if (test_quic_) {
+    GTEST_SKIP() << "QUIC uses TLS 1.3, which ignores the configured TLS 1.2 cipher suites";
+  }
+
+  // Set AES128 at the context level as the value the SDS certificate must override.
+  context_cipher_suite_ = "ECDHE-RSA-AES128-GCM-SHA256";
+  on_server_init_function_ = [this]() {
+    createSdsStream(*sdsUpstream());
+    auto secret = getServerSecretRsa();
+    // Deliver AES256 in the certificate-level TLS parameters through the ordinary SDS stream.
+    secret.mutable_tls_certificate()->mutable_tls_params()->add_cipher_suites(
+        "ECDHE-RSA-AES256-GCM-SHA384");
+    sendSdsResponse(secret);
+  };
+  initialize();
+
+  // Offer both ciphers so the server's effective certificate-level policy determines the result.
+  client_ssl_ctx_ = createClientSslTransportSocketFactory(
+      ClientSslTransportOptions{}
+          .setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2)
+          .setCipherSuites({"ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384"}),
+      context_manager_, *api_, &server_factory_context_.serverScope());
+  ConnectionCreationFunction creator = [&]() -> Network::ClientConnectionPtr {
+    return makeSslClientConnection();
+  };
+
+  testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
+  // The SDS certificate's AES256 restriction must override the context's AES128 restriction.
+  EXPECT_EQ(1, test_server_->counter(listenerStatPrefix("ssl.ciphers.ECDHE-RSA-AES256-GCM-SHA384"))
+                   ->value());
+  cleanupUpstreamAndDownstream();
+
+  // Remove certificate-level TLS parameters through SDS, leaving the context baseline in effect.
+  sendSdsResponse(getServerSecretRsa());
+  waitForSdsUpdateStats(2);
+
+  testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
+  // Without a certificate override, the context-level AES128 restriction must be restored.
+  EXPECT_EQ(1, test_server_->counter(listenerStatPrefix("ssl.ciphers.ECDHE-RSA-AES128-GCM-SHA256"))
+                   ->value());
+  // The unchanged AES256 count proves that the restored context baseline excludes AES256.
+  EXPECT_EQ(1, test_server_->counter(listenerStatPrefix("ssl.ciphers.ECDHE-RSA-AES256-GCM-SHA384"))
+                   ->value());
+  // Both SDS resources must be accepted: one adding the override and one removing it.
+  EXPECT_EQ(2, test_server_->counter("sds.server_cert_rsa.update_success")->value());
   EXPECT_EQ(0, test_server_->counter("sds.server_cert_rsa.update_rejected")->value());
 }
 
@@ -651,7 +850,7 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, DualCert) {
       ClientSslTransportOptions()
           .setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2)
           .setCipherSuites({"ECDHE-ECDSA-AES128-GCM-SHA256"}),
-      context_manager_, *api_);
+      context_manager_, *api_, &server_factory_context_.serverScope());
   testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
 
   cleanupUpstreamAndDownstream();
@@ -659,7 +858,7 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, DualCert) {
       ClientSslTransportOptions()
           .setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2)
           .setCipherSuites({"ECDHE-RSA-AES128-GCM-SHA256"}),
-      context_manager_, *api_);
+      context_manager_, *api_, &server_factory_context_.serverScope());
   testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
 
   // Success
@@ -700,7 +899,7 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, MultipleCerts) {
           .setSni("www.lyft.com")
           .setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2)
           .setCipherSuites({"ECDHE-RSA-AES128-GCM-SHA256"}),
-      context_manager_, *api_);
+      context_manager_, *api_, &server_factory_context_.serverScope());
   auto ssl_client1 = makeSslClientConnection();
   codec_client_ = makeRawHttpConnection(std::move(ssl_client1), std::nullopt);
   EXPECT_TRUE(codec_client_->connected());
@@ -718,7 +917,7 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, MultipleCerts) {
           .setSni("www.lyft2.com")
           .setTlsVersion(envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2)
           .setCipherSuites({"ECDHE-RSA-AES128-GCM-SHA256"}),
-      context_manager_, *api_);
+      context_manager_, *api_, &server_factory_context_.serverScope());
   auto ssl_client2 = makeSslClientConnection();
   codec_client_ = makeRawHttpConnection(std::move(ssl_client2), std::nullopt);
   EXPECT_TRUE(codec_client_->connected());
@@ -862,7 +1061,8 @@ public:
 
     HttpIntegrationTest::initialize();
     registerTestServerPorts({"http"});
-    client_ssl_ctx_ = createClientSslTransportSocketFactory({}, context_manager_, *api_);
+    client_ssl_ctx_ = createClientSslTransportSocketFactory({}, context_manager_, *api_,
+                                                            &server_factory_context_.serverScope());
   }
 
   void configureInlinedCerts(
@@ -912,9 +1112,8 @@ public:
 
     auto cfg = *Extensions::TransportSockets::Tls::ServerContextConfigImpl::create(
         tls_context, factory_context_, {}, false);
-    static auto* upstream_stats_store = new Stats::TestIsolatedStoreImpl();
     return Extensions::TransportSockets::Tls::ServerSslSocketFactory::create(
-               std::move(cfg), context_manager_, *upstream_stats_store->rootScope())
+               std::move(cfg), context_manager_, upstreamStatsScope())
         .value();
   }
 
@@ -1095,7 +1294,8 @@ public:
     // SDS cluster for the first cluster.
     addFakeUpstream(Http::CodecType::HTTP2);
     // FakeUpstream with SSL/TLS for the second cluster.
-    addFakeUpstream(createUpstreamSslContext(context_manager_, *api_, test_quic_),
+    addFakeUpstream(createUpstreamSslContext(context_manager_, *api_, test_quic_,
+                                             &server_factory_context_.serverScope()),
                     upstreamProtocol(), /*autonomous_upstream=*/false);
     xds_upstream_ = fake_upstreams_.front().get();
   }
@@ -1317,6 +1517,72 @@ TEST_P(SdsCdsIntegrationTest, BasicSuccess) {
   test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
 }
 
+// A transport socket match factory reused across a CDS update still receives SDS rotations.
+TEST_P(SdsCdsIntegrationTest, ReusedMatchFactoryReceivesSecretRotation) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true");
+  // Only the matches use SDS, so each live match factory counts one update per rotation.
+  envoy::config::core::v3::TransportSocket tls_socket;
+  auto add_match = [this, &tls_socket](const std::string& name) {
+    auto* match = dynamic_cluster_.add_transport_socket_matches();
+    match->set_name(name);
+    (*match->mutable_match()->mutable_fields())["pod"].set_string_value(name);
+    match->mutable_transport_socket()->CopyFrom(tls_socket);
+  };
+  on_server_init_function_ = [this, &add_match, &tls_socket]() {
+    {
+      AssertionResult result = cdsUpstream()->waitForHttpConnection(*dispatcher_, xds_connection_);
+      RELEASE_ASSERT(result, result.message());
+      result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+      RELEASE_ASSERT(result, result.message());
+      xds_stream_->startGrpcStream();
+      tls_socket = dynamic_cluster_.transport_socket();
+      dynamic_cluster_.clear_transport_socket();
+      add_match("a");
+      sendCdsResponse();
+    }
+    {
+      AssertionResult result = sdsUpstream()->waitForHttpConnection(*dispatcher_, sds_connection_);
+      RELEASE_ASSERT(result, result.message());
+      result = sds_connection_->waitForNewStream(*dispatcher_, sds_stream_);
+      RELEASE_ASSERT(result, result.message());
+      sds_stream_->startGrpcStream();
+      sendSdsResponse2(getClientSecret(), *sds_stream_);
+    }
+  };
+  initialize();
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(4));
+
+  // Add match "b": "b" is built and "a" is reused.
+  add_match("b");
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      Config::TestTypeUrl::get().Cluster, {dynamic_cluster_}, {dynamic_cluster_}, {}, "56");
+  test_server_->waitForCounter("cluster.dynamic.transport_socket_match_reused", Eq(1));
+  // "a" and "b" each count their initial secret.
+  test_server_->waitForCounter(
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(2));
+
+  // A rotation reaches both live match factories, including the reused one.
+  envoy::extensions::transport_sockets::tls::v3::Secret rotated = getClientSecret();
+  rotated.mutable_tls_certificate()->mutable_certificate_chain()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2cert.pem"));
+  rotated.mutable_tls_certificate()->mutable_private_key()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2key.pem"));
+  envoy::service::discovery::v3::DiscoveryResponse discovery_response;
+  discovery_response.set_version_info("2");
+  discovery_response.set_type_url(Config::TestTypeUrl::get().Secret);
+  std::ignore = discovery_response.add_resources()->PackFrom(rotated);
+  sds_stream_->sendGrpcMessage(discovery_response);
+
+  test_server_->waitForCounter("sds.client_cert.update_success", Ge(2));
+  test_server_->waitForCounter(
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(4));
+  // A rebuilt "a" would have counted its initial secret a second time.
+  EXPECT_EQ(4, test_server_
+                   ->counter("cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds")
+                   ->value());
+}
+
 // Test SDS cluster with dynamic cluster i.e. declared via CDS.
 class SdsDynamicClusterIntegrationTest : public SdsDynamicIntegrationBaseTest {
 public:
@@ -1380,6 +1646,10 @@ public:
       auto* secret_config =
           tls_context.mutable_common_tls_context()->add_tls_certificate_sds_secret_configs();
       setUpSdsConfig(secret_config, "client_cert", sds_cluster_name_);
+      if (sds_initial_fetch_timeout_.has_value()) {
+        secret_config->mutable_sds_config()->mutable_initial_fetch_timeout()->MergeFrom(
+            ProtobufUtil::TimeUtil::MillisecondsToDuration(sds_initial_fetch_timeout_->count()));
+      }
 
       transport_socket->set_name("envoy.transport_sockets.tls");
       std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
@@ -1454,6 +1724,9 @@ public:
   envoy::config::cluster::v3::Cluster sds_cluster_;
   bool valid_sds_cluster_{true};
   bool use_bootstrap_eds_{false};
+  // Tests where the secret can never be fetched warm the dynamic cluster on this timeout (15s by
+  // default) rather than on a secret.
+  std::optional<std::chrono::milliseconds> sds_initial_fetch_timeout_;
   std::string sds_cluster_name_;
   FakeHttpConnectionPtr sds_connection_;
   FakeStreamPtr sds_stream_;
@@ -1477,6 +1750,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, BasicSuccess) {
     }
   };
   sds_cluster_name_ = "sds_dynamic_cluster.lyft.com";
+  // The dynamic cluster warms on the secret served below, so initialize() must not wait for the
+  // server to finish initializing (it would only return once the SDS initial_fetch_timeout fired).
+  defer_listener_finalization_ = true;
   initialize();
 
   {
@@ -1489,6 +1765,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, BasicSuccess) {
     sds_stream_->startGrpcStream();
     sendSdsResponse2(getClientSecret(), *sds_stream_);
   }
+
+  // The cluster warms on that secret and the listeners come up: the wait initialize() skipped.
+  test_server_->waitUntilListenersReady();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
@@ -1521,6 +1800,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, EdsBootStrapCluster) {
   };
   sds_cluster_name_ = "sds_bootstrap_cluster";
   use_bootstrap_eds_ = true;
+  // The dynamic cluster warms on the secret served below, so initialize() must not wait for the
+  // server to finish initializing (it would only return once the SDS initial_fetch_timeout fired).
+  defer_listener_finalization_ = true;
   initialize();
 
   {
@@ -1533,6 +1815,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, EdsBootStrapCluster) {
     sds_stream_->startGrpcStream();
     sendSdsResponse2(getClientSecret(), *sds_stream_);
   }
+
+  // The cluster warms on that secret and the listeners come up: the wait initialize() skipped.
+  test_server_->waitUntilListenersReady();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
@@ -1565,14 +1850,23 @@ TEST_P(SdsDynamicClusterIntegrationTest, ClusterRefersNonExistentSdsCluster) {
   };
   sds_cluster_name_ = "non_existent_sds_cluster.lyft.com";
   valid_sds_cluster_ = false;
+  // The secret can never be fetched: the dynamic cluster warms once the SDS initial fetch times
+  // out, which is what lets the server start. Keep that short.
+  sds_initial_fetch_timeout_ = std::chrono::milliseconds(100);
   initialize();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
   test_server_->waitForGauge("server.live", Ge(1));
 
-  // Validate that the secret update failed because SDS cluster is not found.
-  test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  // The secret is never fetched, so the cluster warms on the fetch timeout. With Envoy gRPC the
+  // SDS stream goes to the non-existent cluster and fails. Google gRPC has no cluster to look up:
+  // it targets the fake upstream directly, which never answers, so there is no stream failure.
+  test_server_->waitForCounter("sds.client_cert.init_fetch_timeout", Ge(1));
+  if (clientType() == Grpc::ClientType::EnvoyGrpc) {
+    // Validate that the secret update failed because SDS cluster is not found.
+    test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  }
 
   // The 3 clusters are CDS, static and dynamic cluster.
   test_server_->waitForGauge("cluster_manager.active_clusters", Ge(3));
@@ -1586,6 +1880,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, ClusterRefersNonExistentSdsCluster) {
 // Validate that Envoy starts fine with a cyclic dependency between CDS and SDS clusters
 // i.e. CDS cluster refers to dynamic SDS cluster and SDS cluster refers to the same CDS cluster.
 TEST_P(SdsDynamicClusterIntegrationTest, CdsSdsCyclicDependency) {
+  // Google gRPC also uses this name as a stat prefix. Distinguish it from
+  // server.dynamic_unknown_fields.
+  sds_cluster_name_ = "cyclic_sds_cluster";
   on_server_init_function_ = [this]() {
     {
       // CDS.
@@ -1594,17 +1891,26 @@ TEST_P(SdsDynamicClusterIntegrationTest, CdsSdsCyclicDependency) {
       result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
       RELEASE_ASSERT(result, result.message());
       xds_stream_->startGrpcStream();
+      dynamic_cluster_.set_name(sds_cluster_name_);
       sendCdsResponse(true);
     }
   };
-  sds_cluster_name_ = "dynamic";
   valid_sds_cluster_ = false;
+  // The secret can never be fetched: the dynamic cluster warms once the SDS initial fetch times
+  // out, which is what lets the server start. Keep that short.
+  sds_initial_fetch_timeout_ = std::chrono::milliseconds(100);
   initialize();
 
   // Validate that Envoy accepts SDS as dynamic cluster and moves to Live state.
   test_server_->waitForGauge("server.state", Ge(0));
   test_server_->waitForGauge("server.live", Ge(1));
-  test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  // The secret is never fetched, so the cluster warms on the fetch timeout. With Envoy gRPC the
+  // SDS stream goes to the dynamic cluster, which is not up yet, and fails. Google gRPC targets
+  // the fake upstream directly, which never answers, so there is no stream failure.
+  test_server_->waitForCounter("sds.client_cert.init_fetch_timeout", Ge(1));
+  if (clientType() == Grpc::ClientType::EnvoyGrpc) {
+    test_server_->waitForCounter("sds.client_cert.update_failure", Ge(1));
+  }
 
   // The 3 clusters are CDS, static and dynamic cluster.
   test_server_->waitForGauge("cluster_manager.active_clusters", Ge(3));
@@ -1670,68 +1976,6 @@ TEST_P(SdsDynamicClusterIntegrationTest, ClusterWarmingWhileHealthCheckBlocksOnS
 
   // After SDS secrets are delivered, health checks should start.
   test_server_->waitForCounter("cluster.dynamic.health_check.attempt", Ge(1));
-
-  // Clean up.
-  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(Config::TestTypeUrl::get().Cluster, {},
-                                                             {}, {}, "42");
-  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(2));
-}
-
-// This test verifies that with the runtime guard DISABLED, health checks starts and cluster becomes
-// unhealthy immediately.
-TEST_P(SdsDynamicClusterIntegrationTest, ClusterWarmingWhileHealthCheckBlocksOnSdsDisabled) {
-  config_helper_.addRuntimeOverride("envoy.reloadable_features.health_check_after_cluster_warming",
-                                    "false");
-  defer_listener_finalization_ = true;
-
-  on_server_init_function_ = [this]() {
-    AssertionResult result = cdsUpstream()->waitForHttpConnection(*dispatcher_, xds_connection_);
-    RELEASE_ASSERT(result, result.message());
-    result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
-    RELEASE_ASSERT(result, result.message());
-    xds_stream_->startGrpcStream();
-
-    // Add health check to the dynamic cluster.
-    auto* health_check = dynamic_cluster_.add_health_checks();
-    health_check->mutable_timeout()->set_seconds(5);
-    health_check->mutable_interval()->CopyFrom(ProtobufUtil::TimeUtil::MillisecondsToDuration(100));
-    health_check->mutable_no_traffic_interval()->CopyFrom(
-        ProtobufUtil::TimeUtil::MillisecondsToDuration(100));
-    health_check->mutable_unhealthy_threshold()->set_value(1);
-    health_check->mutable_healthy_threshold()->set_value(1);
-    health_check->mutable_tcp_health_check();
-
-    // Send CDS response with both SDS cluster and dynamic cluster.
-    // The dynamic cluster will start warming, waiting for SDS.
-    sendCdsResponse();
-
-    // Wait for SDS connection to be established.
-    result = sdsUpstream()->waitForHttpConnection(*dispatcher_, sds_connection_);
-    RELEASE_ASSERT(result, result.message());
-    result = sds_connection_->waitForNewStream(*dispatcher_, sds_stream_);
-    RELEASE_ASSERT(result, result.message());
-    sds_stream_->startGrpcStream();
-
-    // Do NOT send SDS response yet - cluster should remain warming.
-  };
-  sds_cluster_name_ = "sds_dynamic_cluster.lyft.com";
-
-  // The defer_listener_finalization_ = true above ensures that initialize() does not block
-  // even though the dynamic cluster is warming while waiting for SDS.
-  initialize();
-
-  // Wait for the dynamic cluster to exist and be in warming state.
-  test_server_->waitForGauge("cluster.dynamic.warming_state", Eq(1));
-
-  // With the runtime guard DISABLED, health checks start immediately (old behavior).
-  test_server_->waitForCounter("cluster.dynamic.health_check.attempt", Ge(1));
-  test_server_->waitForGauge("cluster.dynamic.membership_healthy", Eq(0));
-
-  // Now send the SDS response with actual client certificate.
-  sendSdsResponse2(getClientSecret(), *sds_stream_);
-
-  // After SDS secrets are delivered, the cluster finishes warming.
-  test_server_->waitForGauge("cluster.dynamic.warming_state", Eq(0));
 
   // Clean up.
   sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(Config::TestTypeUrl::get().Cluster, {},

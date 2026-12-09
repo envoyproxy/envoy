@@ -74,16 +74,9 @@ ContextImpl::ContextImpl(
     Ssl::ContextAdditionalInitFunc additional_init, absl::Status& creation_status)
     : scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
       tls_max_version_(config.maxProtocolVersion()),
-      stat_name_set_(scope.symbolTable().makeSet("TransportSockets::Tls")),
-      unknown_ssl_cipher_(stat_name_set_->add("unknown_ssl_cipher")),
-      unknown_ssl_curve_(stat_name_set_->add("unknown_ssl_curve")),
-      unknown_ssl_algorithm_(stat_name_set_->add("unknown_ssl_algorithm")),
-      unknown_ssl_version_(stat_name_set_->add("unknown_ssl_version")),
-      ssl_ciphers_(stat_name_set_->add("ssl.ciphers")),
-      ssl_versions_(stat_name_set_->add("ssl.versions")),
-      ssl_curves_(stat_name_set_->add("ssl.curves")),
-      ssl_sigalgs_(stat_name_set_->add("ssl.sigalgs")), capabilities_(config.capabilities()),
-      tls_keylog_local_(config.tlsKeyLogLocal()), tls_keylog_remote_(config.tlsKeyLogRemote()) {
+      builtin_stat_names_(getTlsBuiltinStatNames(factory_context)),
+      capabilities_(config.capabilities()), tls_keylog_local_(config.tlsKeyLogLocal()),
+      tls_keylog_remote_(config.tlsKeyLogRemote()) {
 
   auto cert_validator_name = getCertValidatorName(config.certificateValidationContext());
   auto cert_validator_factory =
@@ -110,6 +103,39 @@ ContextImpl::ContextImpl(
 
     int rc = SSL_CTX_set_app_data(ctx.ssl_ctx_.get(), this);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    SSL_CTX_set_info_callback(ctx.ssl_ctx_.get(), infoCallback);
+
+    ctx.provides_ciphers_and_curves_ = capabilities_.provides_ciphers_and_curves;
+    ctx.provides_sigalgs_ = capabilities_.provides_sigalgs;
+    if (i < tls_certificates.size()) {
+      if (const Ssl::TlsParams* params = tls_certificates[i].get().tlsParams(); params != nullptr) {
+        ctx.tls_params_ = *params;
+        using TlsProto = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+        if (params->compliance_policy.has_value() &&
+            params->compliance_policy.value() == TlsProto::FIPS_202205 && !FIPS_mode()) {
+          ENVOY_LOG(warn, "Per-certificate FIPS conformance policy applied on a non-FIPS build");
+        }
+        // Cross-validate cert-level min and max against the context floor and ceiling. A cert-only
+        // override of one bound is merged with the inherited context bound here, where both values
+        // are available as resolved version constants.
+        const unsigned ctx_min = config.minProtocolVersion();
+        const unsigned ctx_max = config.maxProtocolVersion();
+        const unsigned cert_min =
+            params->min_protocol_version != TlsProto::TLS_AUTO
+                ? Utility::tlsVersionFromProto(params->min_protocol_version, ctx_min)
+                : ctx_min;
+        const unsigned cert_max =
+            params->max_protocol_version != TlsProto::TLS_AUTO
+                ? Utility::tlsVersionFromProto(params->max_protocol_version, ctx_max)
+                : ctx_max;
+        if (cert_min > cert_max) {
+          creation_status = absl::InvalidArgumentError(
+              "Per-certificate tls_params: effective min protocol version exceeds effective max "
+              "(considering inherited context bounds)");
+          return;
+        }
+      }
+    }
 
     rc = SSL_CTX_set_min_proto_version(ctx.ssl_ctx_.get(), config.minProtocolVersion());
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
@@ -117,51 +143,19 @@ ContextImpl::ContextImpl(
     rc = SSL_CTX_set_max_proto_version(ctx.ssl_ctx_.get(), config.maxProtocolVersion());
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
 
-    if (!capabilities_.provides_ciphers_and_curves &&
-        !SSL_CTX_set_strict_cipher_list(ctx.ssl_ctx_.get(), config.cipherSuites().c_str())) {
-      // Break up a set of ciphers into each individual cipher and try them each individually in
-      // order to attempt to log which specific one failed. Example of config.cipherSuites():
-      // "-ALL:[ECDHE-ECDSA-AES128-GCM-SHA256|ECDHE-ECDSA-CHACHA20-POLY1305]:ECDHE-ECDSA-AES128-SHA".
-      //
-      // "-" is both an operator when in the leading position of a token (-ALL: don't allow this
-      // cipher), and the common separator in names (ECDHE-ECDSA-AES128-GCM-SHA256). Don't split on
-      // it because it will separate pieces of the same cipher. When it is a leading character, it
-      // is removed below.
-      std::vector<absl::string_view> ciphers =
-          StringUtil::splitToken(config.cipherSuites(), ":+![|]", false);
-      std::vector<std::string> bad_ciphers;
-      for (const auto& cipher : ciphers) {
-        std::string cipher_str(cipher);
-
-        if (absl::StartsWith(cipher_str, "-")) {
-          cipher_str.erase(cipher_str.begin());
-        }
-
-        if (!SSL_CTX_set_strict_cipher_list(ctx.ssl_ctx_.get(), cipher_str.c_str())) {
-          bad_ciphers.push_back(cipher_str);
-        }
-      }
-      creation_status = absl::InvalidArgumentError(
-          fmt::format("Failed to initialize cipher suites {}. The following "
-                      "ciphers were rejected when tried individually: {}",
-                      config.cipherSuites(), absl::StrJoin(bad_ciphers, ", ")));
-      return;
+    // Caps the plaintext of every record sent, handshake messages included.
+    if (const std::optional<uint32_t> max_send_fragment = config.maxSendFragment();
+        max_send_fragment.has_value()) {
+      rc = SSL_CTX_set_max_send_fragment(ctx.ssl_ctx_.get(), max_send_fragment.value());
+      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
     }
 
-    if (!capabilities_.provides_ciphers_and_curves &&
-        !SSL_CTX_set1_curves_list(ctx.ssl_ctx_.get(), config.ecdhCurves().c_str())) {
-      creation_status = absl::InvalidArgumentError(
-          absl::StrCat("Failed to initialize ECDH curves ", config.ecdhCurves()));
-      return;
-    }
-
-    // Set signature algorithms if given, otherwise fall back to BoringSSL defaults.
-    if (!capabilities_.provides_sigalgs && !config.signatureAlgorithms().empty()) {
-      if (!SSL_CTX_set1_sigalgs_list(ctx.ssl_ctx_.get(), config.signatureAlgorithms().c_str())) {
-        creation_status = absl::InvalidArgumentError(absl::StrCat(
-            "Failed to initialize TLS signature algorithms ", config.signatureAlgorithms()));
-        return;
-      }
+    if (!capabilities_.provides_ciphers_and_curves || !capabilities_.provides_sigalgs) {
+      creation_status = Utility::validateCipherCurveAndSigalgsOnSslCtx(
+          capabilities_.provides_ciphers_and_curves ? "" : config.cipherSuites(),
+          capabilities_.provides_ciphers_and_curves ? "" : config.ecdhCurves(),
+          capabilities_.provides_sigalgs ? "" : config.signatureAlgorithms(), ctx.ssl_ctx_.get());
+      RETURN_ONLY_IF_NOT_OK_REF(creation_status);
     }
 
     // Register certificate compression algorithms to reduce TLS handshake size (RFC 8879).
@@ -206,6 +200,21 @@ ContextImpl::ContextImpl(
     }
   }
 
+  // Share parsed certificate material across contexts referencing identical PEM,
+  // so a cluster carrying a distinct certificate per endpoint - or a resend of
+  // such a cluster - parses each distinct certificate only once. Null caches
+  // select the per-context parse.
+  CertChainCache* cert_chain_cache = nullptr;
+  PrivateKeyCache* private_key_cache = nullptr;
+  std::shared_ptr<CertChainCache> cert_chain_cache_holder;
+  std::shared_ptr<PrivateKeyCache> private_key_cache_holder;
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.cache_parsed_tls_certificates")) {
+    cert_chain_cache_holder = getCertChainCache(factory_context.singletonManager());
+    private_key_cache_holder = getPrivateKeyCache(factory_context.singletonManager());
+    cert_chain_cache = cert_chain_cache_holder.get();
+    private_key_cache = private_key_cache_holder.get();
+  }
+
   if (!capabilities_.provides_certificates) {
     for (uint32_t i = 0; i < tls_certificates.size(); ++i) {
       auto& ctx = tls_contexts_[i];
@@ -215,17 +224,19 @@ ContextImpl::ContextImpl(
         creation_status = ctx.loadPkcs12(tls_certificate.pkcs12(), tls_certificate.pkcs12Path(),
                                          tls_certificate.password(), fips_mode);
       } else {
-        creation_status = ctx.loadCertificateChain(tls_certificate.certificateChain(),
-                                                   tls_certificate.certificateChainPath());
+        creation_status =
+            ctx.loadCertificateChain(tls_certificate.certificateChain(),
+                                     tls_certificate.certificateChainPath(), cert_chain_cache);
       }
       if (!creation_status.ok()) {
         return;
       }
 
       // Create and set the certificate expiration gauge.
+      ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, tls_certificate.certificateName());
+              scope, ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -317,7 +328,7 @@ ContextImpl::ContextImpl(
         // Load private key.
         creation_status =
             ctx.loadPrivateKey(tls_certificate.privateKey(), tls_certificate.privateKeyPath(),
-                               tls_certificate.password(), fips_mode);
+                               tls_certificate.password(), fips_mode, private_key_cache);
         if (!creation_status.ok()) {
           return;
         }
@@ -331,23 +342,6 @@ ContextImpl::ContextImpl(
 
   parsed_alpn_protocols_ = parseAlpnProtocols(config.alpnProtocols(), creation_status);
   RETURN_ONLY_IF_NOT_OK_REF(creation_status);
-
-  // Register stat names based on lists reported by BoringSSL.
-  std::vector<const char*> list(SSL_get_all_cipher_names(nullptr, 0));
-  SSL_get_all_cipher_names(list.data(), list.size());
-  stat_name_set_->rememberBuiltins(list);
-
-  list.resize(SSL_get_all_curve_names(nullptr, 0));
-  SSL_get_all_curve_names(list.data(), list.size());
-  stat_name_set_->rememberBuiltins(list);
-
-  list.resize(SSL_get_all_signature_algorithm_names(nullptr, 0));
-  SSL_get_all_signature_algorithm_names(list.data(), list.size());
-  stat_name_set_->rememberBuiltins(list);
-
-  list.resize(SSL_get_all_version_names(nullptr, 0));
-  SSL_get_all_version_names(list.data(), list.size());
-  stat_name_set_->rememberBuiltins(list);
 
   // As late as possible, run the custom SSL_CTX configuration callback on each
   // SSL_CTX, if set.
@@ -372,43 +366,21 @@ ContextImpl::ContextImpl(
 
   // Compliance policy must be applied last to have a defined behavior.
   if (const auto policy = config.compliancePolicy(); policy.has_value()) {
-    switch (policy.value()) {
-      using ProtoPolicy = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
-    case ProtoPolicy::FIPS_202205:
-      if (!fips_mode) {
-        ENVOY_LOG(warn, "FIPS conformance policy applied on a non-FIPS build");
-      }
-      creation_status = setCompliancePolicy(ssl_compliance_policy_fips_202205);
-      if (!creation_status.ok()) {
-        return;
-      }
-      break;
-    case ProtoPolicy::CNSA2_202603:
-      creation_status = setCompliancePolicy(ssl_compliance_policy_cnsa2_202603);
-      if (!creation_status.ok()) {
-        return;
-      }
-      break;
-    case ProtoPolicy::CNSA1_202603:
-      creation_status = setCompliancePolicy(ssl_compliance_policy_cnsa1_202603);
-      if (!creation_status.ok()) {
-        return;
-      }
-      break;
-    default:
-      creation_status = absl::InvalidArgumentError("Unknown compliance policy");
+    using TlsProto = envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+    if (policy.value() == TlsProto::FIPS_202205 && !fips_mode) {
+      ENVOY_LOG(warn, "FIPS conformance policy applied on a non-FIPS build");
+    }
+    creation_status = setCompliancePolicy(policy.value());
+    if (!creation_status.ok()) {
       return;
     }
   }
 }
 
-absl::Status ContextImpl::setCompliancePolicy(enum ssl_compliance_policy_t policy) {
+absl::Status ContextImpl::setCompliancePolicy(
+    envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy) {
   for (auto& tls_context : tls_contexts_) {
-    int rc = SSL_CTX_set_compliance_policy(tls_context.ssl_ctx_.get(), policy);
-    if (rc != 1) {
-      return absl::InvalidArgumentError(absl::StrCat("Failed to apply compliance policy: ",
-                                                     Utility::getLastCryptoError().value_or("")));
-    }
+    RETURN_IF_NOT_OK(Utility::applyCompliancePolicyToSslCtx(policy, tls_context.ssl_ctx_.get()));
   }
 
   return absl::OkStatus();
@@ -423,6 +395,16 @@ void ContextImpl::keylogCallback(const SSL* ssl, const char* line) {
   ASSERT(ctx != nullptr);
   ctx->maybeWriteKeyLog(line, callbacks->connection().connectionInfoProvider().localAddress().get(),
                         callbacks->connection().connectionInfoProvider().remoteAddress().get());
+}
+
+void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
+  // A resumed TLS 1.2 handshake still reports the signature algorithm it would have used.
+  if (type != SSL_CB_HANDSHAKE_DONE || SSL_session_reused(ssl)) {
+    return;
+  }
+  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
 }
 
 void ContextImpl::maybeWriteKeyLog(const char* line, const Network::Address::Instance* local_addr,
@@ -561,12 +543,17 @@ ValidationResults ContextImpl::customVerifyCertChain(
   return result;
 }
 
-void ContextImpl::incCounter(const Stats::StatName name, absl::string_view value,
-                             const Stats::StatName fallback) const {
-  const Stats::StatName value_stat_name = stat_name_set_->getBuiltin(value, fallback);
+void ContextImpl::incCounter(const Stats::StatName name, const Stats::StatName tag_name,
+                             absl::string_view value, const Stats::StatName fallback) const {
+  const Stats::StatName value_stat_name =
+      builtin_stat_names_->statNameSet().getBuiltin(value, fallback);
   ENVOY_BUG(value_stat_name != fallback,
             absl::StrCat("Unexpected ", scope_.symbolTable().toString(name), " value: ", value));
-  Stats::Utility::counterFromElements(scope_, {name, value_stat_name}).inc();
+  // The flat name is "<name>.<value>" and the value is the stat's tag, leaving the tag-extracted
+  // name "<name>".
+  const Stats::StatNameJoiner flat_name({name, value_stat_name}, scope_.symbolTable());
+  const Stats::StatNameTag tag{tag_name, value_stat_name};
+  scope_.counterFromTaggedName(name, Stats::StatNameTagSpan{tag}, flat_name.statName()).inc();
 }
 
 void ContextImpl::logHandshake(SSL* ssl) const {
@@ -576,18 +563,45 @@ void ContextImpl::logHandshake(SSL* ssl) const {
     stats_.session_reused_.inc();
   }
 
-  incCounter(ssl_ciphers_, SSL_get_cipher_name(ssl), unknown_ssl_cipher_);
-  incCounter(ssl_versions_, SSL_get_version(ssl), unknown_ssl_version_);
+  // The cipher tag name of the legacy extraction rules differs between the server (listener) and
+  // client (cluster) sides; the other tag names are shared.
+  incCounter(builtin_stat_names_->ssl_ciphers_,
+             SSL_is_server(ssl) ? builtin_stat_names_->ssl_cipher_tag_name_
+                                : builtin_stat_names_->ssl_cipher_suite_tag_name_,
+             SSL_get_cipher_name(ssl), builtin_stat_names_->unknown_ssl_cipher_);
+  incCounter(builtin_stat_names_->ssl_versions_, builtin_stat_names_->ssl_version_tag_name_,
+             SSL_get_version(ssl), builtin_stat_names_->unknown_ssl_version_);
 
   const uint16_t curve_id = SSL_get_curve_id(ssl);
   if (curve_id) {
-    incCounter(ssl_curves_, SSL_get_curve_name(curve_id), unknown_ssl_curve_);
+    const char* curve_name = SSL_get_curve_name(curve_id);
+    incCounter(builtin_stat_names_->ssl_curves_, builtin_stat_names_->ssl_curve_tag_name_,
+               curve_name, builtin_stat_names_->unknown_ssl_curve_);
+    // The handshake took an extra round trip for a HelloRetryRequest. As a server, BoringSSL only
+    // sends one when the first ClientHello had no key share for this group. A client also counts
+    // one that only asks for a cookie.
+    if (SSL_used_hello_retry_request(ssl)) {
+      incCounter(builtin_stat_names_->ssl_hello_retry_requests_,
+                 builtin_stat_names_->ssl_curve_tag_name_, curve_name,
+                 builtin_stat_names_->unknown_ssl_curve_);
+    }
   }
 
   const uint16_t sigalg_id = SSL_get_peer_signature_algorithm(ssl);
   if (sigalg_id) {
     const char* sigalg = SSL_get_signature_algorithm_name(sigalg_id, 1 /* include curve */);
-    incCounter(ssl_sigalgs_, sigalg, unknown_ssl_algorithm_);
+    incCounter(builtin_stat_names_->ssl_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_, sigalg,
+               builtin_stat_names_->unknown_ssl_algorithm_);
+  }
+
+  const auto* extended_socket_info = reinterpret_cast<const Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  const uint16_t local_sigalg_id = extended_socket_info->localSignatureAlgorithm();
+  if (local_sigalg_id) {
+    incCounter(builtin_stat_names_->ssl_local_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_,
+               absl::NullSafeStringView(
+                   SSL_get_signature_algorithm_name(local_sigalg_id, 1 /* include curve */)),
+               builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
   bssl::UniquePtr<X509> cert(SSL_get_peer_certificate(ssl));
@@ -638,7 +652,7 @@ std::optional<uint64_t> ContextImpl::secondsUntilFirstOcspResponseExpires() cons
   return secs_until_expiration;
 }
 
-Envoy::Ssl::CertificateDetailsPtr ContextImpl::getCaCertInformation() const {
+std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCaCertInformation() const {
   return cert_validator_->getCaCertInformation();
 }
 
@@ -651,6 +665,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCertChainInformat
 
     auto detail = Utility::certificateDetails(ctx.cert_chain_.get(), ctx.getCertChainFileName(),
                                               factory_context_.timeSource());
+    detail->set_name(ctx.certificate_name_);
     auto ocsp_resp = ctx.ocsp_response_.get();
     if (ocsp_resp) {
       auto* ocsp_details = detail->mutable_ocsp_details();
@@ -725,56 +740,64 @@ bool TlsContext::isCipherEnabled(uint16_t cipher_id, uint16_t client_version) co
   return false;
 }
 
-absl::Status TlsContext::loadCertificateChain(const std::string& data,
-                                              const std::string& data_path) {
+absl::Status
+TlsContext::loadCertificateChain(const std::string& data, const std::string& data_path,
+                                 Extensions::TransportSockets::Tls::CertChainCache* cache) {
   cert_chain_file_path_ = data_path;
-  bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(const_cast<char*>(data.data()), data.size()));
-  RELEASE_ASSERT(bio != nullptr, "");
-  cert_chain_.reset(PEM_read_bio_X509_AUX(bio.get(), nullptr, nullptr, nullptr));
-  if (cert_chain_ == nullptr || !SSL_CTX_use_certificate(ssl_ctx_.get(), cert_chain_.get())) {
+  auto parse = [&] { return Extensions::TransportSockets::Tls::parseCertChain(data, data_path); };
+  absl::StatusOr<Extensions::TransportSockets::Tls::CertChainSharedPtr> chain_or_error;
+  if (cache != nullptr) {
+    chain_or_error = cache->getOrCreate(data, parse);
+  } else {
+    chain_or_error = parse();
+  }
+  if (!chain_or_error.ok()) {
+    logSslErrorChain();
+    return chain_or_error.status();
+  }
+  shared_cert_chain_ = std::move(*chain_or_error);
+
+  cert_chain_ = bssl::UpRef(shared_cert_chain_->leaf.get());
+  if (!SSL_CTX_use_certificate(ssl_ctx_.get(), cert_chain_.get())) {
     logSslErrorChain();
     return absl::InvalidArgumentError(
         absl::StrCat("Failed to load certificate chain from ", cert_chain_file_path_));
   }
-  // Read rest of the certificate chain.
-  while (true) {
-    bssl::UniquePtr<X509> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
-    if (cert == nullptr) {
-      break;
-    }
+  for (const bssl::UniquePtr<X509>& intermediate : shared_cert_chain_->intermediates) {
+    bssl::UniquePtr<X509> cert = bssl::UpRef(intermediate.get());
     if (!SSL_CTX_add_extra_chain_cert(ssl_ctx_.get(), cert.get())) {
+      logSslErrorChain();
       return absl::InvalidArgumentError(
           absl::StrCat("Failed to load certificate chain from ", cert_chain_file_path_));
     }
     // SSL_CTX_add_extra_chain_cert() takes ownership.
     cert.release();
   }
-  // Check for EOF.
-  const uint32_t err = ERR_peek_last_error();
-  if (ERR_GET_LIB(err) == ERR_LIB_PEM && ERR_GET_REASON(err) == PEM_R_NO_START_LINE) {
-    ERR_clear_error();
-  } else {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Failed to load certificate chain from ", cert_chain_file_path_));
-  }
   return absl::OkStatus();
 }
 
 absl::Status TlsContext::loadPrivateKey(const std::string& data, const std::string& data_path,
-                                        const std::string& password, bool fips_mode) {
-  bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(const_cast<char*>(data.data()), data.size()));
-  RELEASE_ASSERT(bio != nullptr, "");
-  bssl::UniquePtr<EVP_PKEY> pkey(
-      PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr,
-                              !password.empty() ? const_cast<char*>(password.c_str()) : nullptr));
+                                        const std::string& password, bool fips_mode,
+                                        Extensions::TransportSockets::Tls::PrivateKeyCache* cache) {
+  auto parse = [&] {
+    return Extensions::TransportSockets::Tls::parsePrivateKey(data, data_path, password, fips_mode);
+  };
+  absl::StatusOr<Extensions::TransportSockets::Tls::PrivateKeySharedPtr> pkey_or_error;
+  // Only unencrypted keys are shared through the cache.
+  if (cache != nullptr && password.empty()) {
+    pkey_or_error = cache->getOrCreate(data, parse);
+  } else {
+    pkey_or_error = parse();
+  }
+  RETURN_IF_NOT_OK_REF(pkey_or_error.status());
+  shared_private_key_ = std::move(*pkey_or_error);
 
-  if (pkey == nullptr || !SSL_CTX_use_PrivateKey(ssl_ctx_.get(), pkey.get())) {
+  if (!SSL_CTX_use_PrivateKey(ssl_ctx_.get(), shared_private_key_.get())) {
     return absl::InvalidArgumentError(fmt::format(
         "Failed to load private key from {}, Cause: {}", data_path,
         Extensions::TransportSockets::Tls::Utility::getLastCryptoError().value_or("unknown")));
   }
-
-  return checkPrivateKey(pkey, data_path, fips_mode);
+  return absl::OkStatus();
 }
 
 absl::Status TlsContext::loadPkcs12(const std::string& data, const std::string& data_path,
@@ -813,35 +836,7 @@ absl::Status TlsContext::loadPkcs12(const std::string& data, const std::string& 
         Extensions::TransportSockets::Tls::Utility::getLastCryptoError().value_or("unknown")));
   }
 
-  return checkPrivateKey(pkey, data_path, fips_mode);
-}
-
-absl::Status TlsContext::checkPrivateKey(const bssl::UniquePtr<EVP_PKEY>& pkey,
-                                         const std::string& key_path, bool fips_mode) {
-  if (fips_mode) {
-    // Verify that private keys are passing FIPS pairwise consistency tests.
-    switch (EVP_PKEY_id(pkey.get())) {
-    case EVP_PKEY_EC: {
-      const EC_KEY* ecdsa_private_key = EVP_PKEY_get0_EC_KEY(pkey.get());
-      if (!EC_KEY_check_fips(ecdsa_private_key)) {
-        return absl::InvalidArgumentError(
-            fmt::format("Failed to load private key from {}, ECDSA key failed "
-                        "pairwise consistency test required in FIPS mode",
-                        key_path));
-      }
-    } break;
-    case EVP_PKEY_RSA: {
-      RSA* rsa_private_key = EVP_PKEY_get0_RSA(pkey.get());
-      if (!RSA_check_fips(rsa_private_key)) {
-        return absl::InvalidArgumentError(
-            fmt::format("Failed to load private key from {}, RSA key failed "
-                        "pairwise consistency test required in FIPS mode",
-                        key_path));
-      }
-    } break;
-    }
-  }
-  return absl::OkStatus();
+  return Extensions::TransportSockets::Tls::checkPrivateKey(pkey, data_path, fips_mode);
 }
 
 } // namespace Ssl

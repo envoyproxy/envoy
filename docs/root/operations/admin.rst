@@ -23,12 +23,9 @@ modify different aspects of the server:
   :ref:`allow_paths <envoy_v3_api_field_config.bootstrap.v3.Admin.allow_paths>`.
   This can be accomplished with a configuration like the following:
 
-  .. literalinclude:: /_configs/repo/admin-interface.yaml
-    :language: yaml
-    :start-at: admin:
-    :end-before: static_resources:
-    :emphasize-lines: 7-9
-    :caption: :download:`admin-interface.yaml </_configs/repo/admin-interface.yaml>`
+  .. yamlinclude:: /_configs/repo/admin-interface.yaml
+    :path: admin
+    :emphasize: allow_paths
 
   All mutations must be sent as HTTP POST operations. When a mutation is requested via GET,
   the request has no effect, and an HTTP 400 (Invalid Request) response is returned.
@@ -380,7 +377,11 @@ modify different aspects of the server:
 
 .. http:post:: /drain_listeners
 
-   :ref:`Drains <arch_overview_draining>` all listeners.
+   :ref:`Drains <arch_overview_draining>` all listeners. The listeners are stopped immediately and
+   a drain sequence is started, so that connection-level drain logic (configurable via
+   :option:`--drain-strategy`) applies to the connections the listeners own. Draining the
+   connections can be temporarily reverted by setting the runtime guard
+   ``envoy.reloadable_features.non_graceful_drain_notifies_connections`` to ``false``.
 
    .. http:post:: /drain_listeners?inboundonly
 
@@ -395,9 +396,11 @@ modify different aspects of the server:
    This behaviour and duration is configurable via server options or CLI
    (:option:`--drain-time-s` and :option:`--drain-strategy`).
 
-   .. http:post:: /drain_listeners?graceful&skip_exit
+   .. http:post:: /drain_listeners?skip_exit
 
-   When draining listeners, do not exit after the drain period. This must be used with `graceful`.
+   When draining listeners, do not stop them: the existing connections are drained while the
+   listeners keep accepting new ones. Since the drain period only delays stopping the listeners,
+   adding ``graceful`` makes no difference when ``skip_exit`` is set.
 
 .. attention::
 
@@ -786,6 +789,11 @@ modify different aspects of the server:
   Outputs /stats in `Prometheus <https://prometheus.io/docs/instrumenting/exposition_formats/>`_
   format. This can be used to integrate with a Prometheus server.
 
+  The stats are not sorted by name. Each metric family is emitted as one group with a single
+  ``TYPE`` line, as the exposition format requires, but the order of the families and series can
+  change from one scrape to the next. Set the runtime guard
+  ``envoy.reloadable_features.prometheus_stats_unsorted`` to ``false`` to sort the stats by name.
+
   The output will either be the protobuf format or the v0.0.4 text format, depending on the value
   of the ``Accept`` header. A prometheus scrape configuration specifies the desired protocol:
 
@@ -932,6 +940,8 @@ modify different aspects of the server:
   more information on how these values are configured and utilized. The output include the list of
   the active runtime override layers and the stack of layer values for each key. Empty strings
   indicate no value, and the final active value from the stack also is included in a separate key.
+  Ignored :ref:`restart feature <arch_overview_runtime_restart_features>` values are overridden by
+  a final ``frozen_restart_features`` layer holding the values in use.
   Example output:
 
 .. code-block:: json
@@ -968,7 +978,9 @@ modify different aspects of the server:
 
   Adds or modifies runtime values as passed in query parameters. To delete a previously added key,
   use an empty string as the value. Note that deletion only applies to overrides added via this
-  endpoint; values loaded from disk can be modified via override but not deleted.
+  endpoint; values loaded from disk can be modified via override but not deleted. Requests that set
+  or delete :ref:`restart features <arch_overview_runtime_restart_features>` are rejected with
+  ``400 Bad Request``.
 
 .. attention::
 
@@ -1022,3 +1034,11 @@ modify different aspects of the server:
 .. http:post:: /reopen_logs
 
   Triggers reopen of all access logs. Behavior is similar to SIGUSR1 handling.
+
+.. http:get:: /reverse_tunnel/tunnels
+
+  Lists the active reverse tunnels registered by the downstream reverse-tunnel initiator
+  (``envoy.bootstrap.reverse_tunnel.downstream_socket_interface``). The response is
+  ``text/plain``, with one ``<node>:<cluster>:<tenant>: <count>`` line per source identifier,
+  where ``<count>`` is the number of active tunnels for that identifier.
+

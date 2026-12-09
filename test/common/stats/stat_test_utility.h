@@ -106,9 +106,6 @@ public:
   // Returns whether the given histogram has recorded any value since it was
   // created.
   bool histogramRecordedValues(const std::string& name) const;
-  const TagVector& fixedTags() override { return fixed_tags_; }
-
-  TagVector fixed_tags_;
 
 protected:
   ScopeSharedPtr makeScope(StatName name, StatsMatcherSharedPtr matcher = nullptr) override;
@@ -147,9 +144,11 @@ public:
   TestStore& store() override { return store_; }
   const TestStore& constStore() const override { return store_; }
 
-private:
+protected:
   std::string statNameWithTags(StatName base_name, std::optional<StatNameTagSpan> name_tags,
                                StatName tagged_name);
+
+private:
   static std::string addDot(const std::string& prefix) {
     if (prefix.empty() || prefix[prefix.size() - 1] == '.') {
       return prefix;

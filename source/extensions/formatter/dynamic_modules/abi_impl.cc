@@ -2,13 +2,15 @@
 #include "source/extensions/dynamic_modules/abi_context_accessors.h"
 #include "source/extensions/formatter/dynamic_modules/formatter.h"
 
-namespace Envoy {
-namespace Extensions {
-namespace Formatter {
-namespace DynamicModules {
+// NOLINT(namespace-envoy)
+
+namespace {
 
 using Envoy::Extensions::DynamicModules::ContextAccessor;
 using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
+using Envoy::Extensions::Formatter::DynamicModules::FormatterContext;
+
+} // namespace
 
 extern "C" {
 
@@ -60,7 +62,7 @@ bool envoy_dynamic_module_callback_formatter_get_attribute_int(
     envoy_dynamic_module_type_formatter_context_envoy_ptr formatter_context_envoy_ptr,
     envoy_dynamic_module_type_attribute_id attribute_id, uint64_t* result) {
   auto* ctx = static_cast<FormatterContext*>(formatter_context_envoy_ptr);
-  return ContextAccessor::getAttributeInt(*ctx->stream_info, attribute_id, result);
+  return ContextAccessor::getAttributeInt(*ctx->stream_info, *ctx->context, attribute_id, result);
 }
 
 bool envoy_dynamic_module_callback_formatter_get_attribute_bool(
@@ -97,8 +99,3 @@ envoy_dynamic_module_callback_formatter_get_access_log_type(
 }
 
 } // extern "C"
-
-} // namespace DynamicModules
-} // namespace Formatter
-} // namespace Extensions
-} // namespace Envoy
