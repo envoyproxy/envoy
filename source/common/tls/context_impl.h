@@ -57,11 +57,16 @@ struct TlsContext {
   bool provides_sigalgs_{false};
   bssl::UniquePtr<X509> cert_chain_;
   std::string cert_chain_file_path_;
+  // The name of the certificate in the certificate stats and the /certs admin output.
+  std::string certificate_name_;
   std::unique_ptr<OcspResponseWrapper> ocsp_response_;
   // We initialize the curve name variable to EC_CURVE_INVALID_NID which is used as a sentinel value
   // for "not an ECDSA context".
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
   bool is_must_staple_{};
+  // The ssl.certificate.<cert_name>.selected counter of a server certificate, incremented each time
+  // the certificate is selected for a connection. Null for client certificates.
+  Stats::Counter* selected_counter_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
   // The parsed certificate chain and private key, held for this context's lifetime so that cached
   // entries stay reusable by sibling contexts and the next xDS generation.

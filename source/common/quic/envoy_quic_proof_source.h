@@ -44,6 +44,8 @@ private:
     quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> cert_;
     std::shared_ptr<quic::CertificatePrivateKey> private_key_;
     OptRef<const Network::FilterChain> filter_chain_;
+    // The ssl.certificate.<cert_name>.selected counter of the certificate, or null.
+    Stats::Counter* selected_counter_{};
   };
 
   CertWithFilterChain getTlsCertAndFilterChain(const TransportSocketFactoryWithFilterChain& data,

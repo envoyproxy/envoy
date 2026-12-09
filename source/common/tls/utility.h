@@ -102,6 +102,14 @@ std::string getSha256DigestFromCertificate(X509& cert);
 std::string getSha1DigestFromCertificate(X509& cert);
 
 /**
+ * Hashes the data of a certificate, which names the certificates and CA certificates that are
+ * configured without a name.
+ * @param data the data that holds a certificate, such as a PEM certificate chain.
+ * @return std::string the first 8 hex digits of the SHA-256 digest of the data.
+ */
+std::string generateCertificateHash(absl::string_view data);
+
+/**
  * Maps a stack of x509 certificates to a vector of strings extracted from the certificates.
  * @param stack the stack of certificates
  * @param field_extractor the function to extract the field from each certificate.

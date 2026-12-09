@@ -2761,6 +2761,58 @@ TEST_F(ReverseTunnelFilterWithUpstreamTest, UpgradeMode_MissingUpgradeRejected) 
   EXPECT_EQ(1, parse_error->value());
 }
 
+// The filter hands its skip_detailed_stats setting to the socket manager: a tunnel accepted with it
+// leaves no per-node gauge, while one accepted without it gets one.
+TEST_F(ReverseTunnelFilterWithUpstreamTest, AcceptedTunnelFollowsSkipDetailedStats) {
+  upstream_config_.set_enable_detailed_stats(true);
+  setupUpstreamExtension();
+  setupUpstreamThreadLocalSlot();
+
+  // The connection keeps returning its socket after the test body, so the sockets outlive it.
+  static std::vector<Network::ConnectionSocketPtr> sockets;
+  static std::vector<std::unique_ptr<Network::MockIoHandle>> io_handles;
+  sockets.reserve(sockets.size() + 2);
+  const auto accept = [&](const std::string& node_id, int duped_fd, bool skip_detailed_stats) {
+    envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel cfg;
+    cfg.set_skip_detailed_stats(skip_detailed_stats);
+    auto config_or_error = ReverseTunnelFilterConfig::create(cfg, factory_context_);
+    ASSERT_OK(config_or_error);
+    config_ = config_or_error.value();
+    filter_ = std::make_unique<ReverseTunnelFilter>(config_, *stats_store_.rootScope(),
+                                                    overload_manager_);
+    filter_->initializeReadFilterCallbacks(callbacks_);
+
+    auto mock_socket = std::make_unique<Network::MockConnectionSocket>();
+    auto mock_io_handle = std::make_unique<Network::MockIoHandle>();
+    auto dup_io_handle = std::make_unique<Network::MockIoHandle>();
+    EXPECT_CALL(*dup_io_handle, resetFileEvents());
+    EXPECT_CALL(*dup_io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(duped_fd));
+    EXPECT_CALL(*dup_io_handle, isOpen()).WillRepeatedly(testing::Return(true));
+    EXPECT_CALL(*mock_io_handle, duplicate())
+        .WillOnce(testing::Return(testing::ByMove(std::move(dup_io_handle))));
+    EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*mock_io_handle));
+    EXPECT_CALL(*mock_socket, isOpen()).WillRepeatedly(testing::Return(true));
+    io_handles.push_back(std::move(mock_io_handle));
+    sockets.push_back(std::move(mock_socket));
+    EXPECT_CALL(callbacks_.connection_, getSocket())
+        .WillRepeatedly(testing::ReturnRef(sockets.back()));
+
+    Buffer::OwnedImpl request(
+        makeHttpRequestWithRtHeaders("GET", "/reverse_connections/request", node_id, "c", "t"));
+    EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onData(request, false));
+  };
+
+  accept("skipped-node", 501, true);
+  accept("counted-node", 502, false);
+
+  // The upstream extension counts tunnels in the server context's scope.
+  EXPECT_EQ(TestUtility::findGauge(context_.store_, "reverse_connections.nodes.skipped-node"),
+            nullptr);
+  auto counted = TestUtility::findGauge(context_.store_, "reverse_connections.nodes.counted-node");
+  ASSERT_NE(counted, nullptr);
+  EXPECT_EQ(counted->value(), 1);
+}
+
 TEST_F(ReverseTunnelFilterUnitTest, FilterConfigLoadsSkipRebalancing) {
   envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel cfg;
   cfg.set_skip_rebalancing(true);

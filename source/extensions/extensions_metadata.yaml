@@ -912,7 +912,7 @@ envoy.filters.listener.original_src:
 envoy.filters.listener.proxy_protocol:
   categories:
   - envoy.filters.listener
-  security_posture: robust_to_untrusted_downstream
+  security_posture: requires_trusted_downstream_and_upstream
   status: stable
   type_urls:
   - envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol

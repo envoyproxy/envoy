@@ -1645,6 +1645,10 @@ TEST_P(ReverseTunnelDrainIntegrationTest, HotRestartParentDrainPreservesIdleTunn
         return stopped != nullptr && stopped->value() == 1;
       },
       "listener stop"));
+  // The worker arms the HCM drain timer from the drain event, which it handles after it stops the
+  // listener. Let it finish before moving simulated time: a jump that lands while the timer is
+  // being armed pushes its deadline out by the size of the jump, past the time advanced below.
+  test_server_->waitForWorkerThreads();
   // If draining closes every idle tunnel, the stopped worker can exit. Keep these checks bounded
   // instead of waiting for that worker to acknowledge a simulated-time update.
   timeSystem().advanceTimeAndRun(std::chrono::seconds(1), *dispatcher_,

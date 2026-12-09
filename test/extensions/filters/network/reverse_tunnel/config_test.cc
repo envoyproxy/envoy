@@ -432,6 +432,24 @@ validation:
 }
 
 // Tests that the ReverseTunnelFilterConfig is formed properly and the filter construction works.
+TEST_F(ReverseTunnelFilterConfigFactoryTest, ConfigurationSkipDetailedStatsEnabled) {
+  envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
+  proto_config.set_skip_detailed_stats(true);
+  proto_config.set_request_path("/request");
+  proto_config.set_request_method(envoy::config::core::v3::POST);
+
+  ReverseTunnelFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  auto result = factory.createFilterFactoryFromProto(proto_config, context);
+  ASSERT_OK(result);
+  Network::FilterFactoryCb cb = result.value();
+  EXPECT_TRUE(cb != nullptr);
+
+  auto filter_config = ReverseTunnelFilterConfig::create(proto_config, context);
+  ASSERT_OK(filter_config);
+  EXPECT_TRUE(filter_config.value()->skipDetailedStats());
+}
+
 TEST_F(ReverseTunnelFilterConfigFactoryTest, ConfigurationSkipRebalancingEnabled) {
   envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
   proto_config.set_skip_rebalancing(true);
