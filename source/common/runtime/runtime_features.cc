@@ -273,6 +273,9 @@ RUNTIME_GUARD(envoy_reloadable_features_use_response_decoder_handle);
 // they read is empty, instead of passing that prefix as a string and relying on every filter to
 // prepend it to its stat names itself.
 RUNTIME_GUARD(envoy_reloadable_features_use_stats_prefix_scope_for_http_filter);
+// When enabled, user-space sockets drain any pending received data before returning ECONNRESET
+// after an abortive close from the peer. Disable to return ECONNRESET immediately.
+RUNTIME_GUARD(envoy_reloadable_features_user_space_socket_read_pending_data_before_rst);
 // When enabled, PreviousPrioritiesRetryPriorityFactory validates its config once at config-load
 // time instead of downcasting and validating on every request on the data path. Disable to restore
 // the legacy deferred validation behavior.
