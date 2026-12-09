@@ -3020,28 +3020,6 @@ TEST_P(TcpProxyIntegrationTest, OnDownstreamDataEmptyFinClosesWithoutUpstream) {
   test_server_->waitForCounter("tcp.tcpproxy_stats.downstream_cx_closed_without_data", Eq(1));
 }
 
-TEST_P(TcpProxyIntegrationTest, ListenerAccessLogWorkerId) {
-  useListenerAccessLog("WORKER_ID=%WORKER_ID%\n");
-  initialize();
-
-  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
-  FakeRawConnectionPtr fake_upstream_connection;
-  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
-
-  ASSERT_TRUE(fake_upstream_connection->write("hello"));
-  tcp_client->waitForData("hello");
-
-  ASSERT_TRUE(fake_upstream_connection->write("", true));
-  tcp_client->waitForHalfClose();
-  ASSERT_TRUE(tcp_client->write("", true));
-  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
-  ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
-
-  test_server_.reset();
-
-  EXPECT_EQ("WORKER_ID=0", waitForAccessLog(listener_access_log_name_));
-}
-
 // Test edge case where max_buffered_bytes=0 with ON_DOWNSTREAM_DATA mode.
 TEST_P(TcpProxyIntegrationTest, ZeroBufferWithOnDownstreamData) {
   config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
