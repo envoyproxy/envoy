@@ -330,6 +330,7 @@ envoy_cc_test(
         "//test/test_common:test_runtime_lib",
         "//test/test_common:threadsafe_singleton_injector_lib",
         "@quiche//:quic_test_tools_session_peer_lib",
+        "@quiche//:quic_test_tools_test_utils_lib",
     ]),
 )
 

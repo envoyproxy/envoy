@@ -73,8 +73,9 @@ Markers are what only one API has:
   ``frequency_penalty``, ``presence_penalty``, ``stream_options``,
   ``logit_bias``, a tool with ``function``, or a message whose role is
   ``system``, ``developer`` or ``tool``.
-* Anthropic: ``system``, ``stop_sequences``, ``top_k``, ``thinking``, a tool
-  with ``input_schema``, or an ``anthropic-version`` request header.
+* Anthropic: ``system``, ``stop_sequences``, ``top_k``, ``thinking``,
+  ``anthropic_version``, ``anthropic_beta``, a tool with ``input_schema``, or
+  an ``anthropic-version`` request header.
 
 A wrong guess rejects a valid request, so detection gives up when unsure:
 

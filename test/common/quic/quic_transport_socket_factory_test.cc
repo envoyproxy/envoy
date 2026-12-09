@@ -532,7 +532,8 @@ downstream_tls_context:
         Network::DownstreamTransportSocketFactoryPtr);
     bool cert_matched_sni = false;
     const auto cert = static_cast<QuicServerTransportSocketFactory&>(*transport_socket_factory)
-                          .getTlsCertificateAndKey("server1.example.com", &cert_matched_sni)
+                          .getTlsCertificateAndKey("server1.example.com", &cert_matched_sni,
+                                                   /*count_selection=*/false)
                           .cert_;
     EXPECT_TRUE(cert_matched_sni);
     if (cert == nullptr) {

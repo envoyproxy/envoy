@@ -1,0 +1,16 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        protocol: UDP
+        address: 127.0.0.1
+        port_value: 10053
+    listener_filters:
+    - name: "envoy.filters.udp.dns_filter"
+      typed_config:
+        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.dns_filter.v3.DnsFilterConfig'
+        stat_prefix: "my_prefix"
+        server_config:
+          external_dns_table:
+            filename: "/home/ubuntu/configs/dns_table.json"

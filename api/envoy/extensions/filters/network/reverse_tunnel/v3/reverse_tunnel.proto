@@ -120,7 +120,7 @@ message HttpHandshakeConfig {
 // Configuration for the reverse tunnel network filter.
 // This filter handles reverse tunnel connection acceptance and rejection by processing
 // HTTP requests where required identification values are provided via HTTP headers.
-// [#next-free-field: 14]
+// [#next-free-field: 15]
 message ReverseTunnel {
   // Ping interval for health checks on established reverse tunnel connections.
   // If not specified, defaults to ``2 seconds``.
@@ -193,12 +193,34 @@ message ReverseTunnel {
   // <envoy_v3_api_msg_extensions.filters.common.jwks.v3.JwtHandshakeValidator>`.
   common.jwks.v3.JwtHandshakeValidator jwt_validator = 10;
 
-  // Enforces the per-node concurrent connection cap (``max_connections_per_node``, configured on
-  // the ``UpstreamReverseConnectionSocketInterface`` bootstrap extension) for tunnels accepted by
-  // this filter. The cap is checked on the accepting worker but the connection is counted on the
-  // worker it is finally rebalanced to, so it is best-effort unless ``skip_rebalancing`` is ``true``.
+  // Enforces the per-node concurrent connection cap for tunnels accepted by this filter: this
+  // filter's :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.max_connections_per_node>`
+  // when non-zero, otherwise :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.max_connections_per_node>`
+  // on the bootstrap extension. A handshake over the cap is answered with ``429`` and live tunnels
+  // stay up. The cap is approximate: a tunnel counts only once its acceptance response is flushed,
+  // so concurrent handshakes for one node on one worker can all pass it, and with rebalancing it is
+  // checked on the accepting worker while the tunnel is counted on the worker it is rebalanced to.
   // Default: false.
   bool enable_connection_limit = 9;
+
+  // The per-node concurrent connection cap this filter enforces on each worker thread when
+  // ``enable_connection_limit`` is ``true``, in place of :ref:`max_connections_per_node
+  // <envoy_v3_api_field_extensions.bootstrap.reverse_tunnel.upstream_socket_interface.v3.UpstreamReverseConnectionSocketInterface.max_connections_per_node>`
+  // on the bootstrap extension, so a filter delivered by LDS or ECDS can set its own cap. Because
+  // each worker enforces the cap against its own count, the ceiling is roughly this value
+  // multiplied by the number of workers. ``0`` (the default) uses the bootstrap cap. A non-zero
+  // value without ``enable_connection_limit`` is rejected at load. An Envoy that supports
+  // ``enable_connection_limit`` but not this field ignores it in dynamic configuration by default,
+  // so it enforces the bootstrap cap instead, or rejects the filter when that cap is ``0``; an
+  // older Envoy ignores both fields and applies no cap.
+  //
+  // .. note::
+  //   This changes only the threshold this filter chain admits against. The count of a node's
+  //   live tunnels (per tenant with tenant isolation) is shared by every filter chain on the
+  //   worker, so chains with different caps do not get separate budgets.
+  uint32 max_connections_per_node = 14;
 
   // Maximum time to receive a complete handshake request. If not specified, defaults to ``10s``.
   // On expiry the connection is closed and ``handshake.timeout`` is incremented.
