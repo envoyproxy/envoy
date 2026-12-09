@@ -72,7 +72,11 @@ ContextImpl::ContextImpl(
     const std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>>& tls_certificates,
     Server::Configuration::CommonFactoryContext& factory_context,
     Ssl::ContextAdditionalInitFunc additional_init, absl::Status& creation_status)
-    : scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
+    : certificate_stats_scope_(
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_stats_scope")
+              ? scope.createScope("")
+              : nullptr),
+      scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
       tls_max_version_(config.maxProtocolVersion()),
       builtin_stat_names_(getTlsBuiltinStatNames(factory_context)),
       capabilities_(config.capabilities()), tls_keylog_local_(config.tlsKeyLogLocal()),
@@ -88,8 +92,9 @@ ContextImpl::ContextImpl(
     return;
   }
 
+  // Validators only use the scope for the stats of their CA certificates.
   auto validator_or_error = cert_validator_factory->createCertValidator(
-      config.certificateValidationContext(), stats_, factory_context_, scope);
+      config.certificateValidationContext(), stats_, factory_context_, certificateStatsScope());
   SET_AND_RETURN_IF_NOT_OK(validator_or_error.status(), creation_status);
   cert_validator_ = std::move(*validator_or_error);
 
@@ -168,7 +173,7 @@ ContextImpl::ContextImpl(
   }
 
   auto verify_mode_or_error = cert_validator_->initializeSslContexts(
-      ssl_contexts, config.capabilities().provides_certificates, scope);
+      ssl_contexts, config.capabilities().provides_certificates, certificateStatsScope());
   SET_AND_RETURN_IF_NOT_OK(verify_mode_or_error.status(), creation_status);
   auto verify_mode = verify_mode_or_error.value();
 
@@ -236,7 +241,7 @@ ContextImpl::ContextImpl(
       ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, ctx.certificate_name_);
+              certificateStatsScope(), ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
