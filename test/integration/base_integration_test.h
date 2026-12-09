@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
+#include "envoy/extensions/transport_sockets/quic/v3/quic_transport.pb.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/server/process_context.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
@@ -662,9 +663,17 @@ protected:
 
   Network::DownstreamTransportSocketFactoryPtr
   createUpstreamTlsContext(const FakeUpstreamConfig& upstream_config);
+  // Creates the transport socket factory of an HTTP/3 fake upstream, with its TLS stats in
+  // upstreamStatsScope().
+  Network::DownstreamTransportSocketFactoryPtr createQuicUpstreamTlsContext(
+      const envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport& quic_config);
   // The scope for fake upstream TLS contexts, creating upstream_stats_store_ on first use. Call
   // from the test thread (upstream creation); the store itself is safe to use from any thread.
   Stats::Scope& upstreamStatsScope();
+  // The store for the TLS contexts of QUIC test clients, creating client_tls_stats_store_ on first
+  // use. Like upstreamStatsScope(), it shares the symbol table of context_manager_'s factory
+  // context, which encodes the TLS stat names that the contexts record on handshake.
+  Stats::Store& clientTlsStatsStore();
   std::unique_ptr<ThreadLocal::MockInstance> thread_local_storage_;
   std::unique_ptr<Server::Configuration::MockGenericFactoryContext> factory_context_storage_;
   std::unique_ptr<Server::Configuration::MockServerFactoryContext> server_factory_context_storage_;
@@ -681,6 +690,9 @@ protected:
   // context owners above (destroyed before them) and before the fake upstreams below (destroyed
   // after them, as their TLS contexts hold stats in it).
   std::unique_ptr<Stats::Store> upstream_stats_store_;
+  // Stats for the TLS contexts of QUIC test clients. Declared here for the same reasons as
+  // upstream_stats_store_: the test clients are destroyed before it.
+  std::unique_ptr<Stats::Store> client_tls_stats_store_;
 
   // The fake upstreams_ are created using the context_manager, so make sure
   // they are destroyed before it is.

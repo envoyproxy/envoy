@@ -19,6 +19,7 @@
 
 #include "test/test_common/logging.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/match.h"
 #include "quiche/quic/core/quic_packet_writer_wrapper.h"
 #include "quiche/quic/test_tools/quic_connection_peer.h"
@@ -26,6 +27,7 @@
 namespace Envoy {
 
 using Extensions::TransportSockets::Tls::ContextImplPeer;
+using testing::AnyOf;
 using testing::Eq;
 using testing::Ge;
 
@@ -64,6 +66,23 @@ bool dualStackUdpIsBindable() {
   const auto rc = syscalls.bind(fd, addr->sockAddr(), addr->sockAddrLen()).return_value_;
   syscalls.close(fd);
   return rc == 0;
+}
+
+// Sums the values of the counters whose names start with `prefix`.
+uint64_t counterSum(IntegrationTestServer& server, absl::string_view prefix) {
+  uint64_t sum = 0;
+  for (const Stats::CounterSharedPtr& counter : server.counters()) {
+    if (absl::StartsWith(counter->name(), prefix)) {
+      sum += counter->value();
+    }
+  }
+  return sum;
+}
+
+// Returns the value of the counter, or 0 if it does not exist.
+uint64_t counterValue(IntegrationTestServer& server, const std::string& name) {
+  Stats::CounterSharedPtr counter = server.counter(name);
+  return counter == nullptr ? 0 : counter->value();
 }
 
 // Sums the ssl.certificate.<cert_name>.selected counters.
@@ -325,6 +344,102 @@ TEST_P(QuicHttpIntegrationTest, EarlyDataDisabled) {
   EXPECT_FALSE(quic_session->EarlyDataAccepted());
   // Close the second connection.
   codec_client_->close();
+}
+
+// The listener records the TLS handshake stats of QUIC connections, like those of TCP TLS
+// connections.
+TEST_P(QuicHttpIntegrationTest, DownstreamTlsHandshakeStats) {
+  // Make sure all connections use the same PersistentQuicInfoImpl, so the second one resumes.
+  concurrency_ = 1;
+  initialize();
+  // QUIC connections do not use the configured ecdh_curves, so restrict the client to P-256 to
+  // know the key exchange group of the handshakes.
+  transport_socket_factory_->getCryptoConfig()->set_preferred_groups({SSL_GROUP_SECP256R1});
+  // TLS 1.3 cipher suites cannot be configured, so count the ones the client negotiated.
+  absl::flat_hash_map<std::string, uint64_t> ciphers;
+  for (int i = 0; i < 2; ++i) {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    ++ciphers[std::string(codec_client_->connection()->ssl()->ciphersuiteString())];
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    waitForNextUpstreamRequest(0);
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    codec_client_->close();
+  }
+
+  test_server_->waitForCounter(listenerStatPrefix("ssl.handshake"), Eq(2u));
+  EXPECT_EQ(1u, counterValue(*test_server_, listenerStatPrefix("ssl.session_reused")));
+  EXPECT_EQ(2u, counterValue(*test_server_, listenerStatPrefix("ssl.versions.TLSv1.3")));
+  for (const auto& [cipher, count] : ciphers) {
+    EXPECT_THAT(cipher, AnyOf("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                              "TLS_CHACHA20_POLY1305_SHA256"));
+    EXPECT_EQ(count, counterValue(*test_server_, listenerStatPrefix("ssl.ciphers." + cipher)));
+  }
+  EXPECT_EQ(2u, counterSum(*test_server_, listenerStatPrefix("ssl.ciphers.")));
+  EXPECT_EQ(2u, counterValue(*test_server_, listenerStatPrefix("ssl.curves.P-256")));
+  EXPECT_EQ(2u, counterSum(*test_server_, listenerStatPrefix("ssl.curves.")));
+  // The client presents no certificate, so there is no peer signature either.
+  EXPECT_EQ(2u, counterValue(*test_server_, listenerStatPrefix("ssl.no_certificate")));
+  EXPECT_EQ(0u, counterSum(*test_server_, listenerStatPrefix("ssl.sigalgs.")));
+  // The test client records the signature of the listener's RSA certificate. The resumed handshake
+  // has no signature, but reports the one of the session it resumes, like TCP TLS connections do.
+  Stats::CounterSharedPtr client_sigalgs =
+      TestUtility::findCounter(clientTlsStatsStore(), "ssl.sigalgs.rsa_pss_rsae_sha256");
+  ASSERT_NE(nullptr, client_sigalgs);
+  EXPECT_EQ(2u, client_sigalgs->value());
+}
+
+// The cluster records the TLS handshake stats of upstream QUIC connections, like those of TCP TLS
+// connections.
+TEST_P(QuicHttpIntegrationTest, UpstreamTlsHandshakeStats) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  // Neither end of an upstream QUIC connection can be configured with a key exchange group or a
+  // cipher suite, so take the negotiated ones from the upstream.
+  std::string cipher;
+  std::string group;
+  ASSERT_TRUE(fake_upstream_connection_->sharedConnection().executeOnDispatcher(
+      [&cipher, &group](Network::Connection& connection) {
+        cipher = std::string(connection.ssl()->ciphersuiteString());
+        group = std::string(connection.ssl()->tlsGroupString());
+      }));
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  codec_client_->close();
+
+  test_server_->waitForCounter("cluster.cluster_0.ssl.handshake", Eq(1u));
+  EXPECT_EQ(0u, counterValue(*test_server_, "cluster.cluster_0.ssl.session_reused"));
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.versions.TLSv1.3"));
+  EXPECT_THAT(cipher, AnyOf("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384",
+                            "TLS_CHACHA20_POLY1305_SHA256"));
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.ciphers." + cipher));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.ciphers."));
+  EXPECT_FALSE(group.empty());
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.curves." + group));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.curves."));
+  // The upstream presents its RSA certificate and signs the handshake with it.
+  EXPECT_EQ(0u, counterValue(*test_server_, "cluster.cluster_0.ssl.no_certificate"));
+  EXPECT_EQ(1u, counterValue(*test_server_, "cluster.cluster_0.ssl.sigalgs.rsa_pss_rsae_sha256"));
+  EXPECT_EQ(1u, counterSum(*test_server_, "cluster.cluster_0.ssl.sigalgs."));
+}
+
+TEST_P(QuicHttpIntegrationTest, TlsHandshakeStatsDisabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.quic_tls_handshake_stats", "false");
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest(0);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  codec_client_->close();
+
+  // Both handshakes completed before the request was forwarded.
+  EXPECT_EQ(0u, test_server_->counter(listenerStatPrefix("ssl.handshake"))->value());
+  EXPECT_EQ(0u, test_server_->counter("cluster.cluster_0.ssl.handshake")->value());
 }
 
 // Not only test multiple quic connections, but disconnect and reconnect to
