@@ -2945,10 +2945,9 @@ TEST_F(ReverseConnectionOnboardingTest, OnboardsTheSlottedTunnelWhileAnOlderOneS
 }
 
 // A close inside the onboarding call empties the slot before the pool's connect runs.
-TEST_F(ReverseConnectionOnboardingTest,
-       EmptySlotFailsTheConnectWhileAnUnansweredTunnelStaysParked) {
+TEST_F(ReverseConnectionOnboardingTest, EmptySlotFailsTheConnectWhileAnOlderTunnelStaysParked) {
   setupOnboardingCluster(onboardingCluster());
-  const int unanswered = parkTunnel("node-a");
+  const int older = parkTunnel("node-a");
   const int answered = parkTunnel("node-a");
 
   struct CloseThenOnboard : public BootstrapReverseConnection::TunnelOnboarding {
@@ -2973,7 +2972,7 @@ TEST_F(ReverseConnectionOnboardingTest,
   ASSERT_NE(host, nullptr);
   EXPECT_EQ(host->stats().cx_connect_fail_.value(), 1);
   EXPECT_EQ(host->stats().cx_active_.value(), 0);
-  EXPECT_TRUE(isParked(unanswered));
+  EXPECT_TRUE(isParked(older));
   // The failed connect gives back the count its call took.
   EXPECT_EQ(onboardedHostCount(), 0);
 }
@@ -3232,6 +3231,43 @@ TEST_F(ReverseConnectionOnboardingTest, OverlappingRefusalKeepsAnOnboardedHostCo
   ASSERT_NE(host, nullptr);
   EXPECT_EQ(host->stats().cx_active_.value(), 1);
   EXPECT_EQ(onboardedHostCount(), 1);
+}
+
+// Two calls for one new node overlap: the inner one is refused while the outer one is still in
+// flight, so the inner call's refusal must not give back the count the outer one goes on to use.
+TEST_F(ReverseConnectionOnboardingTest, RefusalDuringAnotherCallInFlightKeepsTheHostCounted) {
+  bool shed = false;
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  ON_CALL(load_shed_point, shouldShedLoad()).WillByDefault([&shed]() { return shed; });
+  ON_CALL(server_context_.overload_manager_, getLoadShedPoint(_))
+      .WillByDefault(Return(&load_shed_point));
+  auto cluster_config = onboardingCluster();
+  setCircuitBreakers(cluster_config, 2, 2);
+  setupOnboardingCluster(cluster_config);
+  const int tunnel = parkTunnel("node-a");
+  RevConCluster::LoadBalancer lb(cluster_);
+
+  TunnelOnboardingResult inner = TunnelOnboardingResult::NotEnabled;
+  bool inner_ran = false;
+  before_pool_ = [&]() {
+    if (inner_ran) {
+      return;
+    }
+    inner_ran = true;
+    shed = true;
+    inner = lb.onboardTunnel("node-a");
+    shed = false;
+  };
+  EXPECT_EQ(socketManager().onboardSocket(tunnel, lb), TunnelOnboardingResult::Onboarded);
+  runWorker();
+  EXPECT_EQ(inner, TunnelOnboardingResult::LoadShed);
+
+  const Upstream::HostSharedPtr host = hostInMap("node-a");
+  ASSERT_NE(host, nullptr);
+  EXPECT_EQ(host->stats().cx_active_.value(), 1);
+  EXPECT_EQ(onboardedHostCount(), 1);
+  // The pools go before the load shed point they hold.
+  clearPools();
 }
 
 // The host is created on the worker, and the main thread's cleanup() can run before the pool
@@ -3602,6 +3638,29 @@ std::vector<OnboardingRefusal> onboardingRefusals() {
              "envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport");
        },
        "must use a raw_buffer or tls transport socket", false},
+      {"TypedStructTransportSocket",
+       [](Cluster& c) {
+         auto* transport_socket = c.mutable_transport_socket();
+         transport_socket->set_name("envoy.transport_sockets.tls");
+         transport_socket->mutable_typed_config()->set_type_url(
+             "type.googleapis.com/xds.type.v3.TypedStruct");
+       },
+       "must use a raw_buffer or tls transport socket", false},
+      {"TcpUpstreamConfig",
+       [](Cluster& c) {
+         auto* upstream_config = c.mutable_upstream_config();
+         upstream_config->set_name("envoy.upstreams.http.tcp");
+         upstream_config->mutable_typed_config()->set_type_url(
+             "type.googleapis.com/envoy.extensions.upstreams.http.tcp.v3.TcpConnectionPoolProto");
+       },
+       "must use the generic or http upstream_config"},
+      {"DeprecatedMaxConnectionDuration",
+       [](Cluster& c) {
+         useDeprecatedProtocolOptions(c);
+         c.mutable_common_http_protocol_options()->mutable_max_connection_duration()->set_seconds(
+             60);
+       },
+       "must not set max_connection_duration"},
       {"DeprecatedAutoSni",
        [](Cluster& c) {
          useDeprecatedProtocolOptions(c);
@@ -3634,6 +3693,17 @@ TEST_F(ReverseConnectionClusterTest, OnboardingClusterLoads) {
   std::ignore = raw_buffer.mutable_transport_socket()->mutable_typed_config()->PackFrom(
       envoy::extensions::transport_sockets::raw_buffer::v3::RawBuffer());
   EXPECT_OK(loadStatus(raw_buffer));
+
+  // Both upstream factories hand a request that is not CONNECT to the HTTP pool.
+  for (const absl::string_view type :
+       {"envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto",
+        "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto"}) {
+    auto upstream_config = onboardingCluster();
+    upstream_config.mutable_upstream_config()->set_name("upstream");
+    upstream_config.mutable_upstream_config()->mutable_typed_config()->set_type_url(
+        absl::StrCat("type.googleapis.com/", type));
+    EXPECT_OK(loadStatus(upstream_config)) << type;
+  }
 }
 
 // The protocol checks read the resolved features, so a feature set no config produces today, such
@@ -3657,10 +3727,11 @@ TEST_F(ReverseConnectionClusterTest, OnboardingRefusesEveryProtocolButExplicitHt
   }
 }
 
-// The onboarding checks were reviewed against every field of these two messages. A field added to
-// either fails this test until someone decides whether it splits, drains, retires or evicts the
-// pool onboarding fills, refuses it in validateOnboardingProto() or validateOnboardingInfo() if so,
-// and adds it here.
+// The onboarding checks were reviewed against every field of these messages, the cluster, its
+// typed HTTP protocol options and the nested messages that hold the connection limits and the
+// options that drain, retire or split a pool. A field added to any of them fails this test until
+// someone decides whether it splits, drains, retires or evicts the pool onboarding fills, refuses
+// it in validateOnboardingProto() or validateOnboardingInfo() if so, and adds it here.
 TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedField) {
   const auto field_names = [](const Protobuf::Descriptor& descriptor) {
     std::set<std::string> names;
@@ -3746,6 +3817,27 @@ TEST(ReverseConnectionOnboardingFieldsTest, OnboardingChecksCoverEveryReviewedFi
   EXPECT_THAT(
       field_names(*envoy::extensions::upstreams::http::v3::HttpProtocolOptions::descriptor()),
       testing::ContainerEq(reviewed_http_protocol_options_fields));
+
+  const std::set<std::string> reviewed_common_http_protocol_options_fields = {
+      "headers_with_underscores_action", "idle_timeout",        "max_connection_duration",
+      "max_connection_duration_jitter",  "max_headers_count",   "max_requests_per_connection",
+      "max_response_headers_kb",         "max_stream_duration",
+  };
+  const std::set<std::string> reviewed_upstream_http_protocol_options_fields = {
+      "auto_san_validation",
+      "auto_sni",
+      "override_auto_sni_header",
+  };
+  const std::set<std::string> reviewed_thresholds_fields = {
+      "max_connection_pools", "max_connections", "max_pending_requests", "max_requests",
+      "max_retries",          "priority",        "retry_budget",         "track_remaining",
+  };
+  EXPECT_THAT(field_names(*envoy::config::core::v3::HttpProtocolOptions::descriptor()),
+              testing::ContainerEq(reviewed_common_http_protocol_options_fields));
+  EXPECT_THAT(field_names(*envoy::config::core::v3::UpstreamHttpProtocolOptions::descriptor()),
+              testing::ContainerEq(reviewed_upstream_http_protocol_options_fields));
+  EXPECT_THAT(field_names(*envoy::config::cluster::v3::CircuitBreakers::Thresholds::descriptor()),
+              testing::ContainerEq(reviewed_thresholds_fields));
 }
 
 TEST_F(ReverseConnectionClusterTest, EachOnboardingInvariantFailsToLoad) {

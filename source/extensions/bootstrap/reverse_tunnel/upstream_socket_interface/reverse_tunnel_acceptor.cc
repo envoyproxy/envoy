@@ -88,9 +88,10 @@ ReverseTunnelAcceptor::socket(Envoy::Network::Socket::Type socket_type,
     if (socket_manager->onboardingSlotArmed()) {
       auto socket = socket_manager->takeOnboardingSocket(node_id);
       if (socket == nullptr) {
-        // Reached only when the slotted socket closes inside the onboarding call, since the
-        // socket manager checks it is parked just before. The failed connect purges the pending
-        // streams of the pool that made it, as any connect failure does. A reverse connection
+        // Reached when the slotted socket closed inside the onboarding call, when a connect in
+        // the same call already emptied the slot, or when the host is not the socket's node.
+        // The failed connect purges the pending streams of the pool that made it, as any
+        // connect failure does. A reverse connection
         // host's synthetic address is IPv4.
         return failingConnectSocketInterface().socket(socket_type, Network::Address::Type::Ip,
                                                       Network::Address::IpVersion::v4, false,

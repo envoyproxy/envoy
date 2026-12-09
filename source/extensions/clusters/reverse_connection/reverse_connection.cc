@@ -655,6 +655,15 @@ RevConClusterFactory::validateOnboardingProto(const envoy::config::cluster::v3::
       return refuseOnboarding(cluster, "must use a raw_buffer or tls transport socket");
     }
   }
+  // Every other upstream factory hands a request a TCP, UDP or module pool, never the HTTP pool.
+  if (cluster.has_upstream_config()) {
+    const absl::string_view type =
+        TypeUtil::typeUrlToDescriptorFullName(cluster.upstream_config().typed_config().type_url());
+    if (type != "envoy.extensions.upstreams.http.generic.v3.GenericConnectionPoolProto" &&
+        type != "envoy.extensions.upstreams.http.http.v3.HttpConnectionPoolProto") {
+      return refuseOnboarding(cluster, "must use the generic or http upstream_config");
+    }
+  }
   if (cluster.connection_pool_per_downstream_connection()) {
     return refuseOnboarding(cluster, "must not set connection_pool_per_downstream_connection");
   }

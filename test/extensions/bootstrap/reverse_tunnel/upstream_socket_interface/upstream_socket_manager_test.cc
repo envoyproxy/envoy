@@ -3154,7 +3154,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingHandsNoSocketToAnotherNodesHost) {
   EXPECT_TRUE(verifyFDToSocketItMap(602));
 }
 
-TEST_F(TestUpstreamSocketManager, OnboardingSlotEmptiedByACloseLeavesTheUnansweredSocketParked) {
+TEST_F(TestUpstreamSocketManager, OnboardingSlotEmptiedByACloseLeavesTheOlderSocketParked) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(701),
                                        std::chrono::seconds(30));
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(702),
@@ -3189,7 +3189,7 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketThatIsNotParked) {
   EXPECT_TRUE(verifyFDToSocketItMap(802));
 }
 
-// A ping that awaits its response would deliver the response to the HTTP/2 codec.
+// A response that arrives after the hand-off, split across reads, would reach the HTTP/2 codec.
 TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingAwaitsItsResponse) {
   socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(951),
                                        std::chrono::seconds(30));
@@ -3203,6 +3203,20 @@ TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingAwaitsItsResp
   setPingResponseTimer(951, false);
   EXPECT_EQ(socket_manager_->onboardSocket(951, onboarding), TunnelOnboardingResult::ConnectFailed);
   EXPECT_THAT(onboarding.node_ids_, ElementsAre("node-a"));
+}
+
+// A ping that timed out below the miss threshold has no armed response timer, but its response
+// can still arrive.
+TEST_F(TestUpstreamSocketManager, OnboardingRefusesASocketWhosePingTimedOutUnanswered) {
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(955),
+                                       std::chrono::seconds(30));
+  FakeTunnelOnboarding onboarding;
+  socket_manager_->onPingTimeout(955);
+  ASSERT_TRUE(verifyFDToSocketItMap(955));
+  setPingResponseTimer(955, false);
+  EXPECT_EQ(socket_manager_->onboardSocket(955, onboarding), TunnelOnboardingResult::NotParked);
+  EXPECT_THAT(onboarding.node_ids_, testing::IsEmpty());
+  EXPECT_TRUE(verifyFDToSocketItMap(955));
 }
 
 TEST_F(TestUpstreamSocketManager, OnboardingRefusesACallInsideAnother) {
@@ -3326,6 +3340,37 @@ TEST_F(TestUpstreamSocketManager, OnboardedTunnelLogsItsHandoffAndItsClose) {
   EXPECT_FALSE(verifyFDToNodeMap(fd));
   socket_manager_->maybeEmitDeferredCloseLog(fd, kLifecycleCloseReasonRemoteClose);
   EXPECT_EQ(socket_manager_->getLifecycleInfo(fd), nullptr);
+}
+
+TEST_F(TestUpstreamSocketManager, OnboardedSkipDetailedStatsSocketKeepsItsNodeGaugeUntouched) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+  const auto node_gauge = [&]() {
+    return TestUtility::findGauge(stats_store_, "test_scope.test_prefix.nodes.mixed-node")->value();
+  };
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(981),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(982),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  ASSERT_EQ(node_gauge(), 1);
+
+  Network::ConnectionSocketPtr taken;
+  FakeTunnelOnboarding onboarding;
+  onboarding.connect_ = [&](const std::string& node_id) {
+    taken = socket_manager_->takeOnboardingSocket(node_id);
+  };
+  ASSERT_EQ(socket_manager_->onboardSocket(981, onboarding), TunnelOnboardingResult::Onboarded);
+  ASSERT_NE(taken, nullptr);
+
+  // The onboarded skip socket's close leaves the normal socket's count.
+  socket_manager_->markSocketDead(981);
+  EXPECT_EQ(node_gauge(), 1);
+  socket_manager_->markSocketDead(982);
+  EXPECT_EQ(node_gauge(), 0);
 }
 
 TEST_F(TestUpstreamSocketManagerRebalancing, OnboardedSocketKeepsItsRebalanceCountUntilItCloses) {

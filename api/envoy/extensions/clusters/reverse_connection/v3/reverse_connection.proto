@@ -84,8 +84,9 @@ message ReverseConnectionClusterConfig {
   // under the same circuit breakers. The default-priority cluster and per-host ``max_connections``
   // are checked before each onboarded connection and reserve nothing, so concurrent workers can
   // briefly exceed them. Onboarding counts a host from its first onboarded connection until the
-  // cluster removes the host, and creates no host once it counts the default-priority
-  // ``max_connections`` hosts, which holds exactly across workers. That host budget is one per
+  // cluster removes the host, and once it counts the default-priority ``max_connections`` hosts
+  // it onboards into no host it does not already count, a host a request created included,
+  // which holds exactly across workers. That host budget is one per
   // cluster, shared by every tenant and node.
   //
   // An update or removal of the cluster drains its pools, which closes the idle onboarded
@@ -101,8 +102,9 @@ message ReverseConnectionClusterConfig {
   // ``per_upstream_preconnect_ratio`` or ``predictive_preconnect_ratio`` other than 1, health
   // checks, outlier detection, ``auto_sni``, ``override_auto_sni_header``,
   // ``auto_san_validation``, ``connection_pool_per_downstream_connection``,
-  // ``close_connections_on_host_set_change``, ``transport_socket_matches`` or
-  // ``transport_socket_matcher``, since each splits, drains, retires or evicts the pool
+  // ``close_connections_on_host_set_change``, ``transport_socket_matches``,
+  // ``transport_socket_matcher`` or an ``upstream_config`` other than the generic or http one,
+  // since each splits, drains, retires or evicts the pool
   // onboarding fills. A runtime override of the circuit breaker keys is not checked at load:
   // onboarding refuses while a runtime ``max_connection_pools`` is set, and a runtime
   // ``max_connections`` moves both bounds.

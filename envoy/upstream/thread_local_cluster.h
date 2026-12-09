@@ -44,10 +44,6 @@ public:
    * See documentation of Envoy::ConnectionPool::Instance.
    */
   bool isIdle() const { return pool_->isIdle(); }
-
-  /**
-   * See documentation of Envoy::ConnectionPool::Instance.
-   */
   void addIdleCallback(ConnectionPool::Instance::IdleCb cb) { pool_->addIdleCallback(cb); };
   void drainConnections(ConnectionPool::DrainBehavior drain_behavior) {
     pool_->drainConnections(drain_behavior);
