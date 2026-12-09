@@ -196,9 +196,10 @@ protected:
   // A scope with the prefix of the scope that the context is created in, so the per-certificate
   // stats keep their names, but released with the context. The stats of certificates that are no
   // longer configured are then removed, instead of lasting as long as the listener or cluster.
-  // Another context that has the same certificates shares the stats, so their values carry over to
-  // the context that replaces this one. Null if the runtime guard is off, and then the stats are in
-  // scope_. Declared before the members that hold references to the stats, so it outlives them.
+  // Another context that has the same certificate names shares the stats, so their values carry
+  // over to the context that replaces this one. Null if the runtime guard is off, and then the
+  // stats are in scope_. Declared before the members that hold references to the stats, so it
+  // outlives them.
   const Stats::ScopeSharedPtr certificate_stats_scope_;
 
   // This is always non-empty, with the first context used for all new SSL

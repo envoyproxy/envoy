@@ -3224,8 +3224,8 @@ TEST_P(CertificateStatsLifetimeTest, RemovedWithContext) {
   EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, "listener.test.ssl.handshake"));
 }
 
-// A context that replaces another one with the same certificates, as on an SDS update, shares their
-// stats, so the values carry over.
+// A context that replaces another one with the same certificate names, as on an SDS update, shares
+// their stats, so the values carry over.
 TEST_P(CertificateStatsLifetimeTest, SharedWithReplacingContext) {
   Stats::ScopeSharedPtr listener_scope = createListenerScope();
   Ssl::ServerContextSharedPtr old_context = createContext(*listener_scope);
