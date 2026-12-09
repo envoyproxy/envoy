@@ -1,5 +1,4 @@
 #include <cmath>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -10,7 +9,6 @@
 #include "source/common/stats/allocator.h"
 
 #include "test/common/stats/stat_test_utility.h"
-#include "test/mocks/event/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
@@ -20,9 +18,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-using testing::_;
 using testing::Contains;
-using testing::NiceMock;
 
 namespace Envoy {
 namespace Stats {
@@ -836,13 +832,9 @@ private:
 };
 
 TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
-  NiceMock<Event::MockDispatcher> dispatcher;
-  std::deque<Event::PostCb> posted_callbacks;
-  ON_CALL(dispatcher, post(_)).WillByDefault([&](Event::PostCb cb) {
-    posted_callbacks.push_back(std::move(cb));
-  });
-
-  alloc_.initializeThreading(dispatcher);
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+  alloc_.initializeThreading(*main_dispatcher);
 
   std::optional<StatNameManagedStorage> c_name(std::in_place, "deferred.counter", symbol_table_);
   std::optional<StatNameManagedStorage> g_name(std::in_place, "deferred.gauge", symbol_table_);
@@ -864,13 +856,12 @@ TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
   g1.reset();
   t1.reset();
 
-  // All three drops coalesce into a single posted main-thread drain callback.
-  EXPECT_EQ(1, posted_callbacks.size());
+  // The stats leave the allocator right away, but are not deleted until the main dispatcher runs.
   EXPECT_EQ(nullptr, alloc_.findCounter(c_name->statName()));
   EXPECT_EQ(nullptr, alloc_.findGauge(g_name->statName()));
   EXPECT_EQ(nullptr, alloc_.findTextReadout(t_name->statName()));
 
-  // Raw pointers remain valid and readable until the main-thread drain runs.
+  // Raw pointers remain valid and readable until then.
   EXPECT_EQ(42, c1_raw->value());
   EXPECT_EQ(7, g1_raw->value());
   EXPECT_EQ("hello", t1_raw->value());
@@ -886,24 +877,16 @@ TEST_F(AllocatorTest, DeferredDeleteBasicAndSameNameRecreation) {
   g_name.reset();
   t_name.reset();
 
-  // Run the posted drain: `c1`, `g1`, `t1` are deleted; `c2` remains alive.
-  ASSERT_EQ(1, posted_callbacks.size());
-  auto cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  cb();
-  EXPECT_TRUE(posted_callbacks.empty());
+  // Running the main dispatcher deletes `c1`, `g1`, and `t1`; `c2` remains alive.
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_EQ(99, c2->value());
 
   // Drop `c2`: while queued, its symbols are still retained.
   c2.reset();
-  ASSERT_EQ(1, posted_callbacks.size());
   EXPECT_GT(symbol_table_.numSymbols(), num_base_symbols_);
 
-  // Drain `c2` before `shutdownThreading()` so any undrained stat fails this check.
-  cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  cb();
-  EXPECT_TRUE(posted_callbacks.empty());
+  // Delete `c2` before `shutdownThreading()` so any stat still queued fails this check.
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_EQ(num_base_symbols_, symbol_table_.numSymbols());
 
   alloc_.shutdownThreading();
@@ -918,7 +901,7 @@ TEST_F(AllocatorTest, DeferredDeleteShutdownInterleaving) {
   CounterSharedPtr worker_counter = alloc_.makeCounter(name, name, {});
 
   alloc_.deferredDeleterSyncForTest().enable();
-  alloc_.deferredDeleterSyncForTest().waitOn(DeferredMetricDeleter::PostDrainSyncPoint);
+  alloc_.deferredDeleterSyncForTest().waitOn(DeferredMetricDeleter::BeforePostSyncPoint);
 
   // Pass by reference (rather than capturing `CounterSharedPtr` by value in a
   // copyable `std::function`) so `ref_count_` stays strictly 1 and the worker
@@ -928,12 +911,12 @@ TEST_F(AllocatorTest, DeferredDeleteShutdownInterleaving) {
 
   // Wait until the worker has enqueued the stat in `DeferredMetricDeleter`,
   // right before posting the drain callback.
-  alloc_.deferredDeleterSyncForTest().barrierOn(DeferredMetricDeleter::PostDrainSyncPoint);
+  alloc_.deferredDeleterSyncForTest().barrierOn(DeferredMetricDeleter::BeforePostSyncPoint);
 
   // Main thread shuts down and frees the enqueued stat while the worker is
   // preempted inside `enqueue()`.
   alloc_.shutdownThreading();
-  alloc_.deferredDeleterSyncForTest().signal(DeferredMetricDeleter::PostDrainSyncPoint);
+  alloc_.deferredDeleterSyncForTest().signal(DeferredMetricDeleter::BeforePostSyncPoint);
   worker->join();
 
   // Pumping the stale callback posted after `shutdownThreading()` must be a no-op.

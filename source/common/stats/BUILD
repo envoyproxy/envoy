@@ -75,6 +75,7 @@ envoy_cc_library(
     deps = [
         "//envoy/common:optref_lib",
         "//envoy/event:dispatcher_interface",
+        "//envoy/event:timer_interface",
         "//envoy/stats:stats_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:lock_guard_lib",

@@ -1,6 +1,5 @@
 #include <atomic>
 #include <chrono>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <random>
@@ -79,6 +78,11 @@ public:
           *num_tls_histograms += tls_cache->tls_histogram_cache_.size();
         },
         [num_tls_hist_cb, num_tls_histograms]() { num_tls_hist_cb(*num_tls_histograms); });
+  }
+
+  // Whether released histograms are still queued for deferred deletion.
+  static bool histogramDeletesPending(const ThreadLocalStoreImpl& store) {
+    return !store.histogram_deleter_.empty();
   }
 };
 
@@ -532,7 +536,11 @@ TEST_F(StatsThreadLocalStoreTest, BasicScope) {
 
 TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
   InSequence s;
-  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  // A real main dispatcher, run only by this thread, performs scope cleanup and the deferred
+  // deletion of released histograms, which also clears them from the TLS caches.
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+  store_->initializeThreading(*main_dispatcher, tls_);
 
   // Creating two scopes with the same name gets you two distinct scope objects.
   ScopeSharedPtr scope1 = store_->createScope("scope.");
@@ -559,12 +567,14 @@ TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ(1, numTlsHistograms());
   scope1.reset();
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ(1, numTlsHistograms());
   EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 200, _));
   histogram.recordValue(200);
   EXPECT_EQ(&histogram, &scope2->histogramFromString("histogram", Histogram::Unit::Unspecified));
   scope2.reset();
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_EQ(0, store_->histograms().size());
   EXPECT_EQ(0, numTlsHistograms());
 
@@ -3101,6 +3111,16 @@ protected:
   void foreachThread(const std::function<void()>& fn) {
     runOnAllWorkersBlocking([&fn]() { fn(); });
   }
+
+  // Runs the main dispatcher until every histogram has been released and deleted. Before each
+  // chunk of histograms is deleted, the main thread posts the cleanup of their TLS cache entries
+  // to the workers, so it runs ahead of anything the test later sends through the main thread.
+  void waitForDeferredHistogramDeletes() {
+    do {
+      mainDispatchBlock();
+    } while (!store_->histograms().empty() ||
+             ThreadLocalStoreTestingPeer::histogramDeletesPending(*store_));
+  }
 };
 
 TEST_F(HistogramThreadTest, FirstRecordOnEachWorkerSkipsTagExtraction) {
@@ -3227,11 +3247,13 @@ TEST_F(HistogramThreadTest, ScopeOverlap) {
               HasSubstr(absl::StrCat(" B100(0,10) B250(0,", NumThreads, ") B500(", NumThreads, ",",
                                      2 * NumThreads, ") ")));
 
-  // Now clear everything, and synchronize the system by calling mergeHistograms().
-  // There should be no more ParentHistograms or TlsHistograms.
+  // Now clear everything, synchronize the system by calling mergeHistograms(), and wait for the
+  // histogram's deferred deletion, which also clears its TLS cache entries. There should be no
+  // more ParentHistograms or TlsHistograms.
   scope2.reset();
   histograms.clear();
   mergeHistograms();
+  waitForDeferredHistogramDeletes();
 
   EXPECT_EQ(0, store_->histograms().size());
   EXPECT_EQ(0, numTlsHistograms());
@@ -3711,13 +3733,14 @@ TEST_F(ThreadLocalStoreExplicitTagsTest, TagStatCreationMatrixOnTaggedScope) {
 }
 
 TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
-  std::deque<Event::PostCb> posted_callbacks;
-  ON_CALL(main_thread_dispatcher_, post(_)).WillByDefault([&](Event::PostCb cb) {
-    posted_callbacks.push_back(std::move(cb));
-  });
-  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  // A real main dispatcher, run only by this thread, schedules the deletions. The mock TLS runs
+  // cache cleanups inline, so the test can observe them.
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_dispatcher = api->allocateDispatcher("test_main");
+  store_->initializeThreading(*main_dispatcher, tls_);
 
-  constexpr size_t TotalHistograms = DeferredMetricDeleter::MaxStatsToFlushPerEvent * 2 + 250;
+  constexpr size_t ChunkSize = DeferredMetricDeleter::MaxStatsToFlushPerEvent;
+  constexpr size_t TotalHistograms = ChunkSize * 2 + 250;
   {
     ScopeSharedPtr temp_scope = store_->createScope("temp.");
     for (size_t i = 0; i < TotalHistograms; ++i) {
@@ -3726,59 +3749,40 @@ TEST_F(StatsThreadLocalStoreTest, DeferredHistogramDeleteChunkedAndShutdown) {
     EXPECT_EQ(TotalHistograms, store_->histograms().size());
   }
 
-  // First posted callback clears scopes from TLS caches, dropping `central_cache_`
-  // references to all histograms and posting a single coalesced histogram delete drain.
-  ASSERT_EQ(1, posted_callbacks.size());
-  auto clear_scopes_cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  clear_scopes_cb();
+  // Releasing the scope posted its cache cleanup to the main thread. Stop the main dispatcher
+  // right after that cleanup releases the histograms, before any of them is deleted.
+  main_dispatcher->post([&]() { main_dispatcher->exit(); });
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
 
-  // Histograms are removed from `histogram_set_` immediately, but their destruction
-  // is deferred to the main-thread drain callback.
+  // Histograms are removed from `histogram_set_` immediately, but are not deleted yet.
   EXPECT_EQ(0, store_->histograms().size());
-  ASSERT_EQ(1, posted_callbacks.size());
 
   // Re-creating a histogram with the same name while the old one is queued succeeds.
   Histogram& recreated = scope_.histogramFromString("temp.h0", Histogram::Unit::Unspecified);
   EXPECT_EQ(1, store_->histograms().size());
   EXPECT_EQ("temp.h0", recreated.name());
 
-  // Each deleted chunk clears only its own histogram IDs from the TLS caches.
-  constexpr size_t ChunksPerEvent =
-      DeferredMetricDeleter::MaxStatsToFlushPerEvent / DeferredMetricDeleter::FlushChunkSize;
+  // Before each chunk of histograms is deleted, its IDs are cleared from the TLS caches. Log each
+  // cleanup and post a marker; a callback posted during an event-loop iteration runs later in that
+  // same iteration, so alternating entries show one chunk per iteration. Stop after two chunks.
+  std::vector<std::string> events;
   size_t tls_cleanups = 0;
   ON_CALL(tls_, runOnAllThreads(_)).WillByDefault([&](std::function<void()> cb) {
-    ++tls_cleanups;
+    events.push_back("cleanup");
     cb();
+    main_dispatcher->post([&events]() { events.push_back("marker"); });
+    if (++tls_cleanups == 2) {
+      main_dispatcher->exit();
+    }
   });
+  main_dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_THAT(events, ElementsAre("cleanup", "marker", "cleanup", "marker"));
 
-  // Tick 1 deletes `MaxStatsToFlushPerEvent` (1,000) histograms as whole chunks,
-  // clearing each chunk's IDs from the TLS caches first, and schedules the
-  // continuation for the next event-loop iteration (rather than posting a
-  // same-iteration callback).
-  auto* next_hist_cb = new NiceMock<Event::MockSchedulableCallback>(&main_thread_dispatcher_);
-  EXPECT_CALL(*next_hist_cb, scheduleCallbackNextIteration()).Times(2);
-  auto drain_cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  drain_cb();
-  EXPECT_EQ(ChunksPerEvent, tls_cleanups);
-  EXPECT_TRUE(posted_callbacks.empty());
-  EXPECT_TRUE(next_hist_cb->enabled_);
-
-  // Tick 2 runs the continuation callback, clears and deletes the next 1,000
-  // histograms, and schedules one more continuation for the remaining 250.
-  next_hist_cb->invokeCallback();
-  EXPECT_EQ(ChunksPerEvent * 2, tls_cleanups);
-  EXPECT_TRUE(posted_callbacks.empty());
-  EXPECT_TRUE(next_hist_cb->enabled_);
-
-  // Shutdown cancels/destroys the schedulable callback and synchronously drains the rest.
+  // Shutdown deletes the remaining 250 histograms without another cleanup.
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
   tls_.shutdownThread();
-
-  // Running a stale posted callback after `shutdownThreading()` must be a safe no-op.
-  drain_cb();
+  EXPECT_EQ(2, tls_cleanups);
 }
 
 // Regression test for `shutdownThreading()` racing with a worker releasing the final
@@ -3842,16 +3846,13 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
     std::function<void()>& on_destroy_;
   };
 
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
   std::function<void()> on_counter_destroy;
   HookedAllocator hooked_alloc(symbol_table_, on_counter_destroy);
-  NiceMock<Event::MockDispatcher> dispatcher;
   NiceMock<ThreadLocal::MockInstance> local_tls;
   ThreadLocalStoreImpl local_store(hooked_alloc);
-  std::deque<Event::PostCb> posted_callbacks;
-  ON_CALL(dispatcher, post(_)).WillByDefault([&](Event::PostCb cb) {
-    posted_callbacks.push_back(std::move(cb));
-  });
-  local_store.initializeThreading(dispatcher, local_tls);
+  local_store.initializeThreading(*dispatcher, local_tls);
 
   // Create a counter and histogram in a temporary scope, keep a sole reference
   // to the histogram, and release the scope so the counter is queued for deferred
@@ -3864,12 +3865,11 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
     ASSERT_EQ(1, local_store.histograms().size());
     sole_histogram = local_store.histograms()[0];
   }
-  // Run scope cache cleanup so only `sole_histogram` keeps the histogram alive and
-  // the counter enters the deferred-deletion queue of `hooked_alloc`.
-  ASSERT_EQ(1, posted_callbacks.size());
-  auto clear_scopes_cb = std::move(posted_callbacks.front());
-  posted_callbacks.pop_front();
-  clear_scopes_cb();
+  // Run the scope cache cleanup posted to the main thread, so only `sole_histogram` keeps the
+  // histogram alive and the counter enters the deferred-deletion queue of `hooked_alloc`. Stop
+  // the main dispatcher right after that cleanup, before the counter can be deleted.
+  dispatcher->post([&]() { dispatcher->exit(); });
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
 
   // During `hooked_alloc.shutdownThreading()`, when the queued counter is deleted,
   // release `sole_histogram` on a worker thread (simulating a worker still running
@@ -3967,7 +3967,8 @@ TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
     EXPECT_TRUE(raw_h->used());
   });
 
-  // Yielding back to the main dispatcher drains all deferred deletions cleanly.
+  // The stats left the store when released; yielding back to the main dispatcher lets their
+  // deferred deletion proceed.
   mainDispatchBlock();
   EXPECT_EQ(0, store_->counters().size());
   EXPECT_EQ(0, store_->gauges().size());
@@ -3975,12 +3976,15 @@ TEST_F(HistogramThreadTest, DeferredDeleteCrossThreadRawPtrSafety) {
   EXPECT_EQ(0, store_->histograms().size());
 }
 
-// The default `NiceMock<Event::MockDispatcher>` runs `post()` callbacks inline and
+// Many tests, including ones outside Envoy, pass the default `NiceMock<Event::MockDispatcher>` to
+// `initializeThreading()`. It runs `post()` callbacks inline, returns timers that never fire, and
 // returns nullptr from `createSchedulableCallback()`. Releasing more than
-// `MaxStatsToFlushPerEvent` stats one scope at a time drains each release inline, so
-// no continuation callback may be required.
-TEST_F(StatsThreadLocalStoreTest, InlinePostChurnBeyondChunkSize) {
+// `MaxStatsToFlushPerEvent` stats with it must not crash or request a schedulable callback, and
+// the released stats are deleted by `shutdownThreading()`.
+TEST_F(StatsThreadLocalStoreTest, MockDispatcherDefersDeletionToShutdown) {
+  EXPECT_CALL(main_thread_dispatcher_, createSchedulableCallback_(_)).Times(0);
   store_->initializeThreading(main_thread_dispatcher_, tls_);
+  const uint64_t num_symbols_before = symbol_table_.numSymbols();
   for (size_t i = 0; i <= DeferredMetricDeleter::MaxStatsToFlushPerEvent; ++i) {
     ScopeSharedPtr scope = store_->createScope("churn.");
     scope->counterFromString(absl::StrCat("c", i));
@@ -3988,6 +3992,14 @@ TEST_F(StatsThreadLocalStoreTest, InlinePostChurnBeyondChunkSize) {
   }
   EXPECT_EQ(0, store_->counters().size());
   EXPECT_EQ(0, store_->histograms().size());
+
+  // The released stats are still queued, so their names still hold symbols.
+  EXPECT_GT(symbol_table_.numSymbols(), num_symbols_before);
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  tls_.shutdownThread();
+  EXPECT_EQ(num_symbols_before, symbol_table_.numSymbols());
 }
 
 } // namespace Stats

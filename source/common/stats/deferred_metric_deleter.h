@@ -8,6 +8,7 @@
 
 #include "envoy/common/optref.h"
 #include "envoy/event/dispatcher.h"
+#include "envoy/event/timer.h"
 #include "envoy/stats/stats.h"
 
 #include "source/common/common/thread.h"
@@ -22,25 +23,27 @@ namespace Stats {
 /**
  * Manages deferred, chunked deletion of `Metric` objects on the main thread.
  *
- * Once initialized with the main-thread dispatcher, calls to `enqueue()` buffer
- * `Metric` pointers in FIFO chunks of up to `FlushChunkSize` and schedule
- * draining on the main thread. Each main-thread event-loop iteration deletes
- * whole chunks for as long as the next chunk fits within
- * `MaxStatsToFlushPerEvent`, counting drains posted for metrics released after
- * an earlier drain in the same iteration, and leaves the rest for later
- * iterations, so large stat churn does not starve main-thread I/O or timers.
+ * Once initialized with the main-thread dispatcher, `enqueue()` buffers
+ * `Metric` pointers in FIFO chunks of up to `MaxStatsToFlushPerEvent`. The
+ * first metric enqueued while no flush is pending posts to the main thread,
+ * which arms a zero-delay timer. Each time the timer fires, it deletes the
+ * oldest chunk and re-arms itself if more chunks remain. A timer fires at most
+ * once per event-loop iteration, so at most `MaxStatsToFlushPerEvent` metrics
+ * are deleted per iteration, and main-thread I/O and other timers run between
+ * chunks.
+ *
+ * With a dispatcher whose timers never fire, such as the default
+ * `NiceMock<Event::MockDispatcher>`, queued metrics are deleted by `shutdown()`.
  *
  * Before `initialize()` or after `shutdown()`, `enqueue()` returns `false` so
  * the caller deletes the `Metric` synchronously.
  */
 class DeferredMetricDeleter {
 public:
-  static const char PostDrainSyncPoint[];
-  // Upper bound on metrics deleted per main-thread event-loop iteration.
+  static const char BeforePostSyncPoint[];
+  // Upper bound on metrics deleted per main-thread event-loop iteration, and
+  // the capacity of each queued chunk.
   static constexpr size_t MaxStatsToFlushPerEvent = 1000;
-  // Metrics are queued, and deleted, in whole chunks of at most this many.
-  static constexpr size_t FlushChunkSize = 250;
-  static_assert(FlushChunkSize <= MaxStatsToFlushPerEvent);
   using BeforeChunkCb = std::function<void(const std::vector<Metric*>& chunk)>;
 
   /**
@@ -60,11 +63,11 @@ public:
   void initialize(Event::Dispatcher& main_thread_dispatcher);
 
   /**
-   * Disables deferred deletion, cancels any scheduled continuation callback,
-   * and synchronously deletes all currently queued metrics. Must be called on
-   * the main thread. Other threads may still call `enqueue()`; once deferred
-   * deletion is disabled, it returns `false` and they delete their metrics
-   * synchronously.
+   * Disables deferred deletion, destroys the flush timer, and synchronously
+   * deletes all currently queued metrics. Must be called on the main thread,
+   * before the dispatcher passed to `initialize()` is destroyed. Other threads
+   * may still call `enqueue()`; once deferred deletion is disabled, it returns
+   * `false` and they delete their metrics synchronously.
    */
   void shutdown();
 
@@ -94,25 +97,22 @@ public:
   Thread::ThreadSynchronizer& sync() { return sync_; }
 
 private:
-  void postDrain(Event::Dispatcher& dispatcher, std::shared_ptr<std::atomic<bool>> alive);
-  void drain();
-  void drainInline();
-  void deleteChunk(const std::vector<Metric*>& chunk);
+  void armFlushTimer(Event::Dispatcher& dispatcher);
+  void flush();
 
   const BeforeChunkCb before_chunk_cb_;
   mutable Thread::MutexBasicLockable mutex_;
   OptRef<Event::Dispatcher> main_thread_dispatcher_ ABSL_GUARDED_BY(mutex_);
   std::atomic<bool> active_{false};
-  bool drain_posted_ ABSL_GUARDED_BY(mutex_){false};
-  std::shared_ptr<std::atomic<bool>> drain_alive_ ABSL_GUARDED_BY(mutex_);
-  // FIFO queue of deletion chunks (each capped at `FlushChunkSize`), deleted
-  // within a per-iteration budget to avoid starving main-thread I/O and timers.
+  // True from the `enqueue()` that posts to arm `flush_timer_` until a flush
+  // finds the queue empty. While true, `enqueue()` does not post.
+  bool flush_pending_ ABSL_GUARDED_BY(mutex_){false};
+  // Cleared by `shutdown()` so callbacks posted before it do nothing.
+  std::shared_ptr<std::atomic<bool>> alive_ ABSL_GUARDED_BY(mutex_);
+  // FIFO queue of chunks, each holding up to `MaxStatsToFlushPerEvent` metrics.
   absl::chunked_queue<std::vector<Metric*>> queue_ ABSL_GUARDED_BY(mutex_);
-  // Main-thread only.
-  Event::SchedulableCallbackPtr next_drain_cb_;
-  // Metrics deleted by event-loop drains since `next_drain_cb_` last ran, at
-  // most `MaxStatsToFlushPerEvent`. Main-thread only.
-  size_t flushed_since_yield_{0};
+  // Zero-delay timer that deletes one chunk per firing. Main-thread only.
+  Event::TimerPtr flush_timer_;
   Thread::ThreadSynchronizer sync_;
 };
 
