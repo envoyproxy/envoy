@@ -15,6 +15,7 @@
 #include "source/common/common/random_generator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/tunnel_onboarding.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_lifecycle_info.h"
+#include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/tunnel_onboarding_config.h"
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
@@ -54,6 +55,9 @@ public:
    * @param initiator_worker_id the initiator worker (dispatcher name) that opened the tunnel.
    * @param initiator_connection_id the initiator's per-connection identifier.
    * @param counted_for_rebalancing true if the picker already reserved a count for this socket.
+   * @param onboarding the accepting listener's onboarding config, or nullptr if it does not
+   *        onboard. A socket with one onboards at its first answered RPING echo, and its RPING
+   *        timers use the config's millisecond interval rather than ping_interval.
    */
   void addConnectionSocket(const std::string& node_id, const std::string& cluster_id,
                            Network::ConnectionSocketPtr socket,
@@ -61,7 +65,8 @@ public:
                            absl::string_view tenant_id = {},
                            absl::string_view initiator_worker_id = {},
                            absl::string_view initiator_connection_id = {},
-                           bool counted_for_rebalancing = false);
+                           bool counted_for_rebalancing = false,
+                           TunnelOnboardingConfigConstSharedPtr onboarding = nullptr);
 
   /**
    * Returns true if a new reverse connection can be accepted for the given node, scoped by tenant
@@ -82,13 +87,15 @@ public:
    * @param tenant_id tenant identifier supplied by the peer.
    * @param initiator_worker_id the initiator worker (dispatcher name) that opened the tunnel.
    * @param initiator_connection_id the initiator's per-connection identifier.
+   * @param onboarding the accepting listener's onboarding config, or nullptr.
    */
   void handoffSocketToWorker(const std::string& node_id, const std::string& cluster_id,
                              Network::ConnectionSocketPtr socket,
                              const std::chrono::seconds& ping_interval,
                              absl::string_view tenant_id = {},
                              absl::string_view initiator_worker_id = {},
-                             absl::string_view initiator_connection_id = {});
+                             absl::string_view initiator_connection_id = {},
+                             TunnelOnboardingConfigConstSharedPtr onboarding = nullptr);
 
   /**
    * Get an available reverse connection socket.
@@ -131,6 +138,14 @@ public:
    * @return the socket, or nullptr if the slot is empty or holds another node's socket.
    */
   Network::ConnectionSocketPtr takeOnboardingSocket(const std::string& node_id);
+
+  /**
+   * @param node_id the node ID to check.
+   * @return true if this worker holds an onboarded socket of the node.
+   */
+  bool hasOnboardedSockets(const std::string& node_id) const {
+    return node_to_onboarded_count_.contains(node_id);
+  }
 
   /**
    * Mark connection socket dead and remove from internal maps.
@@ -253,10 +268,53 @@ private:
   bool hasSelectableSocketsForNode(const std::string& node_id) const;
 
   /**
-   * Compute the ping interval in milliseconds with 15% jitter applied.
+   * Compute the ping interval of a socket in milliseconds with 15% jitter applied. A socket whose
+   * listener onboards uses its config's interval, and every other socket the worker's interval.
+   * @param fd the file descriptor of the socket.
    * @return jittered interval in milliseconds.
    */
-  uint64_t pingIntervalWithJitterMs();
+  uint64_t pingIntervalWithJitterMs(int fd);
+
+  /**
+   * @param fd the file descriptor of the socket.
+   * @return how long a socket waits for its RPING echo, half its ping interval.
+   */
+  std::chrono::milliseconds pingResponseTimeout(int fd) const;
+
+  /**
+   * Onboard a parked socket after its echo answered an RPING, if its listener onboards, the node
+   * keeps its other parked sockets on this worker and back-off holds nothing for it.
+   * @param fd the file descriptor of the socket whose echo answered.
+   * @return true if the socket left the idle pool, so the caller must not touch it again.
+   */
+  bool maybeOnboardSocket(int fd);
+
+  /**
+   * @return the parked sockets of onboarding listeners that are not draining, which this worker
+   *         holds for the node, other than fd, whatever onboarding config each carries.
+   */
+  uint32_t otherOnboardingParkedSockets(const std::string& node_id, int fd) const;
+
+  static absl::string_view onboardingResultName(TunnelOnboardingResult result);
+
+  /**
+   * Add delta to the node's count of parked onboarding sockets that are not draining.
+   */
+  void countOnboardingParked(const std::string& node_id, int delta);
+
+  /**
+   * @param cluster_name the responder cluster of an onboarding config.
+   * @return the onboarding entry of the cluster on this worker, or nullptr if the worker has no
+   * such cluster or it is not a reverse connection cluster.
+   */
+  TunnelOnboarding* findTunnelOnboarding(const std::string& cluster_name) const;
+
+  /**
+   * Account for the close of an onboarded socket, holding its back-off key if it failed.
+   * @param fd the file descriptor of the closed socket.
+   * @param node_id the node the socket belongs to.
+   */
+  void onOnboardedSocketClosed(int fd, const std::string& node_id);
 
   /**
    * Re-arm the per-connection ping send timer for the given fd with jitter.
@@ -319,6 +377,25 @@ private:
   };
   std::optional<OnboardingSlot> onboarding_slot_;
 
+  // Onboarding config of each parked socket whose listener onboards.
+  absl::flat_hash_map<int, TunnelOnboardingConfigConstSharedPtr> fd_to_onboarding_config_;
+
+  // What the close of an onboarded socket needs to tell whether it failed.
+  struct OnboardedSocket {
+    MonotonicTime onboarded_at;
+    std::chrono::milliseconds failure_window;
+    std::chrono::milliseconds backoff_duration;
+    std::string backoff_key;
+  };
+  absl::flat_hash_map<int, OnboardedSocket> onboarded_sockets_;
+
+  // Number of onboarded sockets this worker holds per node.
+  absl::flat_hash_map<std::string, uint32_t> node_to_onboarded_count_;
+
+  // Number of parked sockets of onboarding listeners that are not draining, per node, which the
+  // per-worker floor reads at each answered echo.
+  absl::flat_hash_map<std::string, uint32_t> node_to_onboarding_parked_count_;
+
   // Map from file descriptor to cluster ID. An entry is added when a reverse tunnel is accepted
   // from a node and is removed when the socket dies.
   absl::flat_hash_map<int, std::string> fd_to_cluster_map_;
@@ -362,6 +439,11 @@ private:
     bool unexpected_data{false};
   };
   absl::flat_hash_map<int, PingMisses> fd_to_ping_misses_;
+  // RPING messages written and not yet echoed per file descriptor: one more for each RPING sent,
+  // one fewer, never below zero, for each RPING read. A tunnel onboards only at an answered echo
+  // that leaves none in flight, so no echo of an earlier RPING can still arrive on the pooled
+  // connection.
+  absl::flat_hash_map<int, uint32_t> fd_to_unanswered_rpings_;
   // Miss threshold before declaring a socket dead.
   static constexpr uint32_t kDefaultMissThreshold = 3;
   uint32_t miss_threshold_{kDefaultMissThreshold};

@@ -2,6 +2,7 @@
 #include "envoy/config/core/v3/base.pb.validate.h"
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/config/core/v3/protocol.pb.validate.h"
+#include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
 #include "envoy/registry/registry.h"
 
 #include "source/common/common/assert.h"
@@ -11,8 +12,10 @@
 #include "source/extensions/filters/network/reverse_tunnel/config.h"
 #include "source/extensions/filters/network/reverse_tunnel/reverse_tunnel_filter.h"
 
+#include "test/mocks/init/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/server_factory_context.h"
+#include "test/mocks/upstream/cluster_info.h"
 #include "test/test_common/registry.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
@@ -689,6 +692,354 @@ TEST_F(ReverseTunnelFilterConfigFactoryTest, CustomHandshakeUnknownFactoryTypeRe
   EXPECT_THAT(ReverseTunnelFilterConfig::create(proto_config, context),
               HasStatusMessage("reverse_tunnel: no responder handshake is registered for the type "
                                "'type.googleapis.com/envoy.config.core.v3.KeepaliveSettings'"));
+}
+
+// --- Onboarding ---
+
+class ReverseTunnelOnboardingConfigTest : public testing::Test {
+protected:
+  ReverseTunnelOnboardingConfigTest() : responder_info_(addResponder(context_)) {
+    nameListener(context_, "listener.127.0.0.1_10000.");
+  }
+
+  // Gives the context the stats prefix a listener's own filter chain has.
+  void nameListener(NiceMock<Server::Configuration::MockFactoryContext>& context,
+                    const std::string& prefix) {
+    scopes_.push_back(scope_store_.createScope(prefix));
+    ON_CALL(context, prefixedScope()).WillByDefault(testing::ReturnRef(*scopes_.back()));
+  }
+
+  // Adds a static reverse connection cluster named responder that opted in to onboarding, with a
+  // 4 s HTTP/2 keepalive interval, 10 percent jitter and a 12 s timeout.
+  static std::shared_ptr<Upstream::MockClusterInfo>
+  addResponder(NiceMock<Server::Configuration::MockFactoryContext>& context) {
+    auto& cluster_manager = context.server_factory_context_.cluster_manager_;
+    cluster_manager.initializeClusters({"responder"}, {});
+    auto info = cluster_manager.active_clusters_["responder"]->info_;
+    envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+        cluster_config;
+    cluster_config.set_onboarding(true);
+    setClusterType(*info, cluster_config);
+    auto* keepalive = info->http2_options_.mutable_connection_keepalive();
+    keepalive->mutable_interval()->set_seconds(4);
+    keepalive->mutable_interval_jitter()->set_value(10);
+    keepalive->mutable_timeout()->set_seconds(12);
+    return info;
+  }
+
+  static void setClusterType(Upstream::MockClusterInfo& info,
+                             const Protobuf::Message& typed_config) {
+    auto cluster_type = std::make_unique<envoy::config::cluster::v3::Cluster::CustomClusterType>();
+    cluster_type->set_name("envoy.clusters.reverse_connection");
+    std::ignore = cluster_type->mutable_typed_config()->PackFrom(typed_config);
+    info.cluster_type_ = std::move(cluster_type);
+  }
+
+  // Installs the bootstrap extension the filter reads tenant isolation and the per-node limit from.
+  Cleanup installExtension(bool tenant_isolation = false, uint32_t max_connections_per_node = 0) {
+    envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+        UpstreamReverseConnectionSocketInterface config;
+    config.mutable_enable_tenant_isolation()->set_value(tenant_isolation);
+    config.set_max_connections_per_node(max_connections_per_node);
+    return setExtension(config, server_context_);
+  }
+
+  static ReverseTunnelProto onboardingProto(const std::string& node_id_format,
+                                            const std::string& tenant_id_format = "") {
+    ReverseTunnelProto proto_config;
+    proto_config.mutable_ping_interval()->set_seconds(1);
+    proto_config.mutable_onboarding()->set_responder_cluster("responder");
+    proto_config.mutable_onboarding()->mutable_enabled()->mutable_default_value()->set_value(true);
+    proto_config.mutable_onboarding()->mutable_enabled()->set_runtime_key(
+        "reverse_tunnel.onboarding.enabled");
+    if (!node_id_format.empty() || !tenant_id_format.empty()) {
+      proto_config.mutable_validation()->set_node_id_format(node_id_format);
+      proto_config.mutable_validation()->set_tenant_id_format(tenant_id_format);
+    }
+    return proto_config;
+  }
+
+  absl::StatusOr<std::shared_ptr<ReverseTunnelFilterConfig>>
+  create(const ReverseTunnelProto& proto) {
+    return ReverseTunnelFilterConfig::create(proto, context_);
+  }
+
+  Stats::IsolatedStoreImpl scope_store_;
+  std::vector<Stats::ScopeSharedPtr> scopes_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
+  NiceMock<Server::Configuration::MockFactoryContext> context_;
+  const std::shared_ptr<Upstream::MockClusterInfo> responder_info_;
+};
+
+TEST_F(ReverseTunnelOnboardingConfigTest, BuildsTheSnapshotFromTheListenerAndCluster) {
+  const Cleanup extension = installExtension();
+  // The init target ends the window in which a second chain of this build is refused.
+  EXPECT_CALL(context_.init_manager_, add(_));
+  auto config = create(onboardingProto("%FILTER_STATE(node_id)%"));
+  ASSERT_OK(config);
+  const auto& onboarding = (*config)->onboarding();
+  ASSERT_NE(onboarding, nullptr);
+  EXPECT_EQ(onboarding->responderCluster(), "responder");
+  EXPECT_EQ(onboarding->minIdlePerWorker(), 1);
+  EXPECT_EQ(onboarding->pingInterval(), std::chrono::milliseconds(1000));
+  // The cluster keepalive's 4 s interval, its 10 percent jitter, its 12 s timeout and a second.
+  EXPECT_EQ(onboarding->failureWindow(), std::chrono::milliseconds(4000 + 400 + 12000 + 1000));
+  EXPECT_FALSE(onboarding->backoffByTenant());
+  EXPECT_TRUE(onboarding->valid());
+  EXPECT_TRUE(onboarding->enabledByRuntime());
+  EXPECT_FALSE((*config)->requireValidatedPeer());
+
+  // A listener without onboarding builds none.
+  auto plain = create(ReverseTunnelProto());
+  ASSERT_OK(plain);
+  EXPECT_EQ((*plain)->onboarding(), nullptr);
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, ConfigDestructionStopsItsTunnels) {
+  const Cleanup extension = installExtension();
+  auto config = create(onboardingProto("%FILTER_STATE(node_id)%"));
+  ASSERT_OK(config);
+  const auto onboarding = (*config)->onboarding();
+  config->reset();
+  EXPECT_FALSE(onboarding->valid());
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, AllowsOnlyVerifiedIdentityOperators) {
+  const Cleanup extension = installExtension();
+  for (const std::string format :
+       {"%DYNAMIC_METADATA(envoy.filters.network.reverse_tunnel.jwt:sub)%",
+        "%FILTER_STATE(node_id)%", "%FILTER_STATE(node_id:PLAIN)%"}) {
+    auto config = create(onboardingProto(format));
+    ASSERT_OK(config) << format;
+    EXPECT_FALSE((*config)->requireValidatedPeer()) << format;
+  }
+  for (const std::string format :
+       {"%DOWNSTREAM_PEER_URI_SAN%", "%DOWNSTREAM_PEER_DNS_SAN%", "%DOWNSTREAM_PEER_SUBJECT%"}) {
+    auto config = create(onboardingProto(format));
+    ASSERT_OK(config) << format;
+    EXPECT_TRUE((*config)->requireValidatedPeer()) << format;
+  }
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RefusesEveryOtherIdentityBinding) {
+  const Cleanup extension = installExtension();
+  for (const std::string format : {
+           "%REQ(x-envoy-reverse-tunnel-node-id)%",
+           "%REQ(x-node-id?x-envoy-reverse-tunnel-node-id)%",
+           "%REQUEST_HEADER(x-envoy-reverse-tunnel-node-id)%",
+           "%DOWNSTREAM_PEER_ISSUER%",
+           "%DOWNSTREAM_REMOTE_ADDRESS%",
+           "%DYNAMIC_METADATA(ns:key):10%",
+           "%FILTER_STATE(node_id):10%",
+           "%FILTER_STATE(node_id)%-suffix",
+           "prefix-%FILTER_STATE(node_id)%",
+           "%FILTER_STATE(a)%%FILTER_STATE(b)%",
+           "static-node",
+       }) {
+    EXPECT_THAT(create(onboardingProto(format)),
+                HasStatusMessage(testing::HasSubstr("needs validation.node_id_format")))
+        << format;
+  }
+  // Forms the formatter itself refuses fail to load before the allowlist reads them.
+  for (const std::string format :
+       {"%XFCC_VALUE(uri)%", "%DOWNSTREAM_PEER_URI_SAN:10%", "%FILTER_STATE()%"}) {
+    EXPECT_THAT(create(onboardingProto(format)),
+                HasStatusMessage(testing::HasSubstr("Failed to parse node_id_format")))
+        << format;
+  }
+  // No validation at all.
+  EXPECT_THAT(create(onboardingProto("")),
+              HasStatusMessage(testing::HasSubstr("needs validation.node_id_format")));
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, TenantBindingNeedsTenantIsolation) {
+  {
+    const Cleanup extension = installExtension(/* tenant_isolation= */ false);
+    EXPECT_THAT(create(onboardingProto("", "%FILTER_STATE(tenant_id)%")),
+                HasStatusMessage(testing::HasSubstr("needs validation.node_id_format")));
+  }
+  const Cleanup extension = installExtension(/* tenant_isolation= */ true);
+  // Under isolation the tenant must be bound, and a bound node alone is not enough.
+  EXPECT_THAT(create(onboardingProto("%FILTER_STATE(node_id)%")),
+              HasStatusMessage(testing::HasSubstr("needs validation.tenant_id_format")));
+  {
+    auto tenant_only = create(onboardingProto("", "%FILTER_STATE(tenant_id)%"));
+    ASSERT_OK(tenant_only);
+    EXPECT_TRUE((*tenant_only)->onboarding()->backoffByTenant());
+  }
+  auto both = create(onboardingProto("%FILTER_STATE(node_id)%", "%DOWNSTREAM_PEER_URI_SAN%"));
+  ASSERT_OK(both);
+  EXPECT_FALSE((*both)->onboarding()->backoffByTenant());
+  EXPECT_TRUE((*both)->requireValidatedPeer());
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, ConnectionLimitMustExceedTheFloor) {
+  const Cleanup extension = installExtension(false, /* max_connections_per_node= */ 2);
+  auto proto = onboardingProto("%FILTER_STATE(node_id)%");
+  proto.set_enable_connection_limit(true);
+  proto.mutable_onboarding()->mutable_min_idle_per_worker()->set_value(2);
+  EXPECT_THAT(create(proto), HasStatusMessage(testing::HasSubstr(
+                                 "needs max_connections_per_node above min_idle_per_worker")));
+  proto.mutable_onboarding()->mutable_min_idle_per_worker()->set_value(1);
+  EXPECT_OK(create(proto));
+  // Without the limit any floor loads.
+  proto.set_enable_connection_limit(false);
+  proto.mutable_onboarding()->mutable_min_idle_per_worker()->set_value(5);
+  EXPECT_OK(create(proto));
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RuntimeKeyMustBeSetAndOutsideRuntimeFeatures) {
+  const Cleanup extension = installExtension();
+  auto proto = onboardingProto("%FILTER_STATE(node_id)%");
+  auto* enabled = proto.mutable_onboarding()->mutable_enabled();
+  enabled->mutable_default_value()->set_value(true);
+  // The flag is required.
+  {
+    auto without_flag = proto;
+    without_flag.mutable_onboarding()->clear_enabled();
+    EXPECT_THAT(create(without_flag),
+                HasStatusMessage(testing::HasSubstr("needs an enabled.runtime_key")));
+  }
+  for (const std::string key :
+       {"", "envoy.reloadable_features.reverse_tunnel_onboarding",
+        "envoy.reloadable_features.FLAGS_envoy_quic_reverse_tunnel_onboarding",
+        "envoy.restart_features.reverse_tunnel_onboarding"}) {
+    enabled->set_runtime_key(key);
+    EXPECT_THAT(create(proto), HasStatusMessage(testing::HasSubstr("needs an enabled.runtime_key")))
+        << key;
+  }
+  enabled->set_runtime_key("reverse_tunnel.onboarding.enabled");
+  auto config = create(proto);
+  ASSERT_OK(config);
+  EXPECT_TRUE((*config)->onboarding()->valid());
+  EXPECT_TRUE((*config)->onboarding()->enabledByRuntime());
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RefusesCustomHandshake) {
+  const Cleanup extension = installExtension();
+  auto proto = onboardingProto("%FILTER_STATE(node_id)%");
+  proto.mutable_custom_handshake()->set_name("envoy.reverse_tunnel.responder_handshake.http1");
+  EXPECT_THAT(
+      create(proto),
+      HasStatusMessage("reverse_tunnel: onboarding cannot be set together with custom_handshake"));
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RefusesAClusterThatCannotOnboard) {
+  const Cleanup extension = installExtension();
+  const auto proto = onboardingProto("%FILTER_STATE(node_id)%");
+  auto& cluster_manager = context_.server_factory_context_.cluster_manager_;
+
+  EXPECT_CALL(cluster_manager, checkActiveStaticCluster(absl::string_view("responder")))
+      .WillOnce(testing::Return(
+          absl::InvalidArgumentError("gRPC client cluster 'responder' is not static")))
+      .WillRepeatedly(testing::Return(absl::OkStatus()));
+  EXPECT_THAT(create(proto),
+              HasStatusMessage("reverse_tunnel: onboarding into cluster 'responder' needs an "
+                               "active static cluster of that name"));
+
+  envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig no_opt_in;
+  setClusterType(*responder_info_, no_opt_in);
+  EXPECT_THAT(create(proto), HasStatusMessage(testing::HasSubstr(
+                                 "needs a reverse connection cluster that sets onboarding")));
+
+  // Another cluster type.
+  setClusterType(*responder_info_, envoy::config::core::v3::KeepaliveSettings());
+  EXPECT_THAT(create(proto), HasStatusMessage(testing::HasSubstr(
+                                 "needs a reverse connection cluster that sets onboarding")));
+  responder_info_->cluster_type_.reset();
+  EXPECT_THAT(create(proto), HasStatusMessage(testing::HasSubstr(
+                                 "needs a reverse connection cluster that sets onboarding")));
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RefusesASecondFilterChainOnOneClusterInOneListener) {
+  const Cleanup extension = installExtension();
+  const auto proto = onboardingProto("%FILTER_STATE(node_id)%");
+  auto first = create(proto);
+  ASSERT_OK(first);
+  // The listener build's filter chains share its init manager.
+  EXPECT_THAT(create(proto), HasStatusMessage(testing::HasSubstr(
+                                 "a second filter chain of this listener onboards into cluster "
+                                 "'responder'")));
+  // Another listener, or another build of this one, loads. Of the configs that accepted a tunnel,
+  // the newer onboards, whatever order they accept in.
+  NiceMock<Server::Configuration::MockFactoryContext> other_listener;
+  addResponder(other_listener);
+  nameListener(other_listener, "listener.127.0.0.1_10001.");
+  auto second = ReverseTunnelFilterConfig::create(proto, other_listener);
+  ASSERT_OK(second);
+  EXPECT_EQ((*first)->onTunnelAccepted(), 0);
+  EXPECT_TRUE((*first)->onboarding()->valid());
+  EXPECT_FALSE((*second)->onboarding()->valid());
+  EXPECT_EQ((*second)->onTunnelAccepted(), 1);
+  EXPECT_FALSE((*first)->onboarding()->valid());
+  EXPECT_TRUE((*second)->onboarding()->valid());
+  EXPECT_EQ((*first)->onTunnelAccepted(), 0);
+  EXPECT_FALSE((*first)->onboarding()->valid());
+  EXPECT_TRUE((*second)->onboarding()->valid());
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, ClusterBindingOnThePeerCertificateNeedsValidation) {
+  const Cleanup extension = installExtension();
+  auto proto = onboardingProto("%FILTER_STATE(node_id)%");
+  // Any binding that may read the peer certificate, alone, within a composite, through CEL or
+  // through COALESCE, needs it validated. The CEL parser reads the server context's singleton.
+  ScopedThreadLocalServerContextSetter server_context_setter(context_.server_factory_context_);
+  for (const std::string format :
+       {"%DOWNSTREAM_PEER_DNS_SAN%", "%DOWNSTREAM_PEER_EMAIL_SAN%",
+        "cluster-%DOWNSTREAM_PEER_URI_SAN%", "%FILTER_STATE(cluster_id)%-%DOWNSTREAM_PEER_SUBJECT%",
+        "%CEL(connection.dns_san_peer_certificate)%",
+        R"(%COALESCE({"operators":["DOWNSTREAM_PEER_DNS_SAN"]})%)"}) {
+    proto.mutable_validation()->set_cluster_id_format(format);
+    auto config = create(proto);
+    ASSERT_OK(config);
+    EXPECT_TRUE((*config)->requireValidatedPeer()) << format;
+  }
+  proto.mutable_validation()->set_cluster_id_format("%FILTER_STATE(cluster_id)%");
+  auto config = create(proto);
+  ASSERT_OK(config);
+  EXPECT_FALSE((*config)->requireValidatedPeer());
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RefusesAChainOutsideItsListener) {
+  const Cleanup extension = installExtension();
+  // A filter chain delivered by filter chain discovery has a prefix of its own.
+  NiceMock<Server::Configuration::MockFactoryContext> fcds_chain;
+  addResponder(fcds_chain);
+  nameListener(fcds_chain, "filter_chain.reverse_tunnel_chain.");
+  EXPECT_THAT(
+      ReverseTunnelFilterConfig::create(onboardingProto("%FILTER_STATE(node_id)%"), fcds_chain),
+      HasStatusMessage(testing::HasSubstr("not one delivered by filter chain discovery")));
+  // The same chain without onboarding loads.
+  EXPECT_OK(ReverseTunnelFilterConfig::create(ReverseTunnelProto(), fcds_chain));
+
+  // A filter config built after its listener initialized.
+  ON_CALL(context_.init_manager_, state())
+      .WillByDefault(testing::Return(Init::Manager::State::Initialized));
+  EXPECT_THAT(
+      create(onboardingProto("%FILTER_STATE(node_id)%")),
+      HasStatusMessage(testing::HasSubstr("not one delivered after the listener initialized")));
+  ON_CALL(context_.init_manager_, state())
+      .WillByDefault(testing::Return(Init::Manager::State::Initializing));
+  EXPECT_THAT(
+      create(onboardingProto("%FILTER_STATE(node_id)%")),
+      HasStatusMessage(testing::HasSubstr("not one delivered after the listener initialized")));
+}
+
+TEST_F(ReverseTunnelOnboardingConfigTest, RefusesWithoutTheBootstrapExtension) {
+  // No extension is installed in this test's acceptor.
+  auto* acceptor =
+      const_cast<Extensions::Bootstrap::ReverseConnection::ReverseTunnelAcceptor*>(getAcceptor());
+  ASSERT_NE(acceptor, nullptr);
+  auto* previous = acceptor->extension_;
+  acceptor->extension_ = nullptr;
+  EXPECT_THAT(create(onboardingProto("%FILTER_STATE(node_id)%")),
+              HasStatusMessage(testing::HasSubstr(
+                  "needs the upstream reverse_tunnel socket interface bootstrap extension")));
+  // A filter config without onboarding still loads, and registers nowhere.
+  auto plain = create(ReverseTunnelProto());
+  ASSERT_OK(plain);
+  EXPECT_EQ((*plain)->onTunnelAccepted(), 0);
+  acceptor->extension_ = previous;
 }
 
 } // namespace

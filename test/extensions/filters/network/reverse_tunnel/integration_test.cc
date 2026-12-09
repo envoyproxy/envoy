@@ -5,6 +5,7 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3/upstream_reverse_connection_socket_interface.pb.h"
+#include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
 #include "envoy/extensions/filters/network/reverse_tunnel/v3/drain_aware_hcm.pb.h"
 #include "envoy/extensions/filters/network/reverse_tunnel/v3/reverse_tunnel.pb.h"
 #include "envoy/extensions/transport_sockets/internal_upstream/v3/internal_upstream.pb.h"
@@ -3457,6 +3458,831 @@ TEST_P(ReverseTunnelJwtRemoteIntegrationTest, InitTargetBlocksUntilFetched) {
   }
   tcp_client->waitForData("HTTP/1.1 200 OK");
   tcp_client->close();
+}
+
+// --- Onboarding ---
+
+// A responder whose reverse tunnel listener onboards each tunnel into reverse_connection_cluster
+// at its first answered RPING echo. Each test drives the initiator side by hand on a raw TCP
+// client, so it decides when to echo and when to speak HTTP/2.
+struct OnboardingOptions {
+  std::string node_id_format{"%FILTER_STATE(expected_node_id:PLAIN)%"};
+  uint32_t min_idle_per_worker{0};
+  std::string enabled_runtime_key{"reverse_tunnel.onboarding_enabled"};
+  // Adds a copy of the onboarding listener under another name and stats prefix.
+  bool second_listener{false};
+  // Adds a second filter chain, matched only on port 1, that onboards into the same cluster.
+  bool second_chain_same_cluster{false};
+  // Adds a second filter chain, matched only on port 1, that onboards into another reverse
+  // connection cluster.
+  bool sibling_chain{false};
+  // Turns tenant isolation on and binds the tenant to a PROXY protocol TLV the listener reads.
+  bool tenant_isolation{false};
+};
+
+class ReverseTunnelOnboardingIntegrationTest : public Event::TestUsingSimulatedTime,
+                                               public ReverseTunnelFilterIntegrationTest {
+protected:
+  void initializeOnboarding(const OnboardingOptions& options = {}) {
+    const std::string loopback = Network::Test::getLoopbackAddressString(GetParam());
+    config_helper_.addConfigModifier([options, loopback](
+                                         envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+      if (listener->filter_chains_size() == 0) {
+        listener->add_filter_chains();
+      }
+      listener->mutable_filter_chains(0)->clear_filters();
+      TestUtility::loadFromYaml(R"EOF(
+name: envoy.filters.network.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+  on_new_connection:
+  - object_key: expected_node_id
+    factory_key: envoy.string
+    format_string:
+      text_format_source:
+        inline_string: "node-1"
+)EOF",
+                                *listener->mutable_filter_chains(0)->add_filters());
+      const std::string enabled = options.enabled_runtime_key.empty()
+                                      ? ""
+                                      : fmt::format(R"EOF(
+    enabled:
+      default_value: true
+      runtime_key: "{}")EOF",
+                                                    options.enabled_runtime_key);
+      TestUtility::loadFromYaml(fmt::format(R"EOF(
+name: envoy.filters.network.reverse_tunnel
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.reverse_tunnel.v3.ReverseTunnel
+  ping_interval: 1s
+  validation:
+    node_id_format: "{}"
+  onboarding:
+    responder_cluster: reverse_connection_cluster
+    min_idle_per_worker: {}{}
+)EOF",
+                                            options.node_id_format, options.min_idle_per_worker,
+                                            enabled),
+                                *listener->mutable_filter_chains(0)->add_filters());
+
+      TestUtility::loadFromYaml(fmt::format(R"EOF(
+name: connect_listener
+address:
+  socket_address:
+    address: "{}"
+    port_value: 0
+filter_chains:
+- filters:
+  - name: envoy.filters.network.http_connection_manager
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+      stat_prefix: connect_ingress
+      route_config:
+        name: route
+        virtual_hosts:
+        - name: backend
+          domains: ["*"]
+          routes:
+          - match: {{prefix: "/"}}
+            route: {{cluster: reverse_connection_cluster, timeout: 0s}}
+      http_filters:
+      - name: envoy.filters.http.router
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+)EOF",
+                                            loopback),
+                                *bootstrap.mutable_static_resources()->add_listeners());
+      TestUtility::loadFromYaml(R"EOF(
+name: reverse_connection_cluster
+connect_timeout: 1s
+lb_policy: CLUSTER_PROVIDED
+circuit_breakers:
+  thresholds:
+  - priority: DEFAULT
+    max_connections: 100
+  per_host_thresholds:
+  - priority: DEFAULT
+    max_connections: 4
+cluster_type:
+  name: envoy.clusters.reverse_connection
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+    host_id_format: "%REQ(x-tunnel-id)%"
+    onboarding: true
+typed_extension_protocol_options:
+  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+    "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+    common_http_protocol_options:
+      idle_timeout: 0s
+    explicit_http_config:
+      http2_protocol_options:
+        connection_keepalive:
+          interval: 4s
+          interval_jitter: {value: 0}
+          timeout: 12s
+)EOF",
+                                *bootstrap.mutable_static_resources()->add_clusters());
+      if (options.tenant_isolation) {
+        for (auto& extension : *bootstrap.mutable_bootstrap_extensions()) {
+          if (extension.name() == "envoy.bootstrap.reverse_tunnel.upstream_socket_interface") {
+            envoy::extensions::bootstrap::reverse_tunnel::upstream_socket_interface::v3::
+                UpstreamReverseConnectionSocketInterface config;
+            ASSERT_TRUE(extension.typed_config().UnpackTo(&config));
+            config.mutable_enable_tenant_isolation()->set_value(true);
+            ASSERT_TRUE(extension.mutable_typed_config()->PackFrom(config));
+          }
+        }
+        auto* tunnel_listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+        TestUtility::loadFromYaml(R"EOF(
+name: envoy.filters.listener.proxy_protocol
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol
+  rules:
+  - tlv_type: 235
+    on_tlv_present:
+      key: tenant
+      metadata_namespace: envoy.test.tunnel
+)EOF",
+                                  *tunnel_listener->add_listener_filters());
+        auto* filter = tunnel_listener->mutable_filter_chains(0)->mutable_filters(1);
+        envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel rt_config;
+        ASSERT_TRUE(filter->typed_config().UnpackTo(&rt_config));
+        rt_config.mutable_validation()->set_node_id_format("");
+        rt_config.mutable_validation()->set_tenant_id_format(
+            "%DYNAMIC_METADATA(envoy.test.tunnel:tenant)%");
+        ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(rt_config));
+        auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(
+            bootstrap.static_resources().clusters_size() - 1);
+        envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+            cluster_config;
+        ASSERT_TRUE(cluster->cluster_type().typed_config().UnpackTo(&cluster_config));
+        cluster_config.set_tenant_id_format("%REQ(x-tenant-id)%");
+        ASSERT_TRUE(
+            cluster->mutable_cluster_type()->mutable_typed_config()->PackFrom(cluster_config));
+      }
+      if (options.second_chain_same_cluster || options.sibling_chain) {
+        auto* tunnel_listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+        envoy::config::listener::v3::FilterChain chain = tunnel_listener->filter_chains(0);
+        if (options.sibling_chain) {
+          auto other_cluster = bootstrap.static_resources().clusters(
+              bootstrap.static_resources().clusters_size() - 1);
+          other_cluster.set_name("other_reverse_connection_cluster");
+          bootstrap.mutable_static_resources()->add_clusters()->Swap(&other_cluster);
+          auto* filter = chain.mutable_filters(1);
+          envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel rt_config;
+          ASSERT_TRUE(filter->typed_config().UnpackTo(&rt_config));
+          rt_config.mutable_onboarding()->set_responder_cluster("other_reverse_connection_cluster");
+          ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(rt_config));
+        }
+        chain.mutable_filter_chain_match()->mutable_destination_port()->set_value(1);
+        tunnel_listener->add_filter_chains()->Swap(&chain);
+      }
+      if (options.second_listener) {
+        auto second = bootstrap.static_resources().listeners(0);
+        second.set_name("second_tunnel_listener");
+        second.set_stat_prefix("second_tunnel_listener");
+        bootstrap.mutable_static_resources()->add_listeners()->Swap(&second);
+      }
+    });
+    initialize();
+    if (options.second_listener) {
+      registerTestServerPorts({"listener_0", "connect_listener", "second_tunnel_listener"});
+    } else {
+      registerTestServerPorts({"listener_0", "connect_listener"});
+    }
+  }
+
+  // The port an active listener of that name listens on.
+  uint32_t listenerPort(const std::string& name) {
+    for (const auto& listener : test_server_->server().listenerManager().listeners()) {
+      if (listener.get().name() == name) {
+        return listener.get().listenSocketFactories()[0]->localAddress()->ip()->port();
+      }
+    }
+    return 0;
+  }
+
+  // Completes the handshake of a tunnel of node-1 on the port.
+  IntegrationTcpClientPtr openTunnelOn(uint32_t port) {
+    auto peer = makeTcpConnection(port);
+    EXPECT_TRUE(peer->write(createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                           "node-1", "cluster-1", "tenant-1")));
+    EXPECT_TRUE(peer->waitForTcpResponse(HasSubstr("200 OK")));
+    peer->clearData();
+    waitForCounterInPlace("reverse_tunnel.handshake.accepted", Ge(++tunnels_opened_));
+    return peer;
+  }
+
+  // Parks a tunnel with the runtime flag off, applies the LDS update, waits out the old version's
+  // drain, then shows the tunnel's answered echo meets a stopped config.
+  void verifyOnboardingStopsAtDrainEnd(
+      const std::function<void(envoy::config::bootstrap::v3::Bootstrap&)>& update,
+      const std::string& update_counter) {
+    drain_time_ = std::chrono::seconds(1);
+    initializeOnboarding();
+    // The flag stops onboarding at once, and holds the tunnel parked while the update runs.
+    setRuntime("reverse_tunnel.onboarding_enabled", "false");
+    auto tunnel = openTunnel();
+    awaitRping(*tunnel);
+    ASSERT_TRUE(tunnel->write("RPING"));
+    waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_disabled", Eq(1));
+
+    ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+    updated_config.addConfigModifier(update);
+    updated_config.setLds("1");
+    waitForCounterInPlace(update_counter, Eq(1));
+    // The update counter and the draining gauge both move before the main thread arms the drain
+    // timer, so sync on the main thread before simulated time moves.
+    waitForDrainingListeners(1);
+    test_server_->waitForWorkerThreads();
+    // The next RPING interval also outlasts the 1 s drain, after which the old filter config goes.
+    awaitRping(*tunnel);
+    waitForDrainingListeners(0);
+    test_server_->waitForWorkerThreads();
+    setRuntime("reverse_tunnel.onboarding_enabled", "true");
+    ASSERT_TRUE(tunnel->write("RPING"));
+    waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_stale", Eq(1));
+    EXPECT_EQ(0, acceptorCounter("onboarded"));
+    tunnel->close();
+  }
+
+  // Waits for the draining listener gauge without advancing simulated time.
+  void waitForDrainingListeners(uint64_t value) {
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    while (test_server_->gauge("listener_manager.total_listeners_draining")->value() != value) {
+      ASSERT_TRUE(bound.withinBound());
+      absl::SleepFor(absl::Milliseconds(5));
+    }
+  }
+
+  // Completes the handshake of a tunnel of node-1 on a raw client standing in for the initiator.
+  IntegrationTcpClientPtr openTunnel() {
+    auto peer = makeTcpConnection(lookupPort("listener_0"));
+    EXPECT_TRUE(peer->write(createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                           "node-1", "cluster-1", "tenant-1")));
+    EXPECT_TRUE(peer->waitForTcpResponse(HasSubstr("200 OK")));
+    peer->clearData();
+    // The tunnel is registered, and its first RPING armed, before the test moves time.
+    waitForCounterInPlace("reverse_tunnel.handshake.accepted", Eq(++tunnels_opened_));
+    return peer;
+  }
+
+  // Completes the handshake of a tunnel of node-1 of the tenant, which the PROXY protocol header's
+  // TLV names, as a trusted hop in front of the listener would.
+  IntegrationTcpClientPtr openTenantTunnel(const std::string& tenant) {
+    auto peer = makeTcpConnection(lookupPort("listener_0"));
+    std::string header("\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x21\x11", 14);
+    const uint16_t length = 12 + 3 + tenant.size();
+    header.push_back(static_cast<char>(length >> 8));
+    header.push_back(static_cast<char>(length & 0xff));
+    header.append(std::string("\x7f\x00\x00\x01\x7f\x00\x00\x01\x30\x39\x00\x50", 12));
+    header.push_back(static_cast<char>(235));
+    header.push_back(static_cast<char>(tenant.size() >> 8));
+    header.push_back(static_cast<char>(tenant.size() & 0xff));
+    header.append(tenant);
+    EXPECT_TRUE(
+        peer->write(header + createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                            "node-1", "cluster-1", tenant)));
+    EXPECT_TRUE(peer->waitForTcpResponse(HasSubstr("200 OK")));
+    peer->clearData();
+    waitForCounterInPlace("reverse_tunnel.handshake.accepted", Eq(++tunnels_opened_));
+    return peer;
+  }
+
+  // Reads frames from the peer until a HEADERS frame, and returns its stream.
+  std::optional<uint32_t> waitForHeaders(IntegrationTcpClient& peer) {
+    using Http2Frame = Http::Http2::Http2Frame;
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    do {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+      while (peer.data().size() >= Http2Frame::HeaderSize) {
+        Http2Frame frame;
+        frame.setHeader(absl::string_view(peer.data()).substr(0, Http2Frame::HeaderSize));
+        const size_t frame_size = Http2Frame::HeaderSize + frame.payloadSize();
+        if (peer.data().size() < frame_size) {
+          break;
+        }
+        peer.clearData(frame_size);
+        if (frame.type() == Http2Frame::Type::Headers) {
+          return frame.streamId();
+        }
+      }
+    } while (bound.withinBound());
+    return std::nullopt;
+  }
+
+  // Whether a HEADERS frame arrives on the peer within the bound.
+  bool waitForHeadersWithin(IntegrationTcpClient& peer, std::chrono::milliseconds bound_ms) {
+    using Http2Frame = Http::Http2::Http2Frame;
+    Event::TestTimeSystem::RealTimeBound bound(bound_ms);
+    do {
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+      while (peer.data().size() >= Http2Frame::HeaderSize) {
+        Http2Frame frame;
+        frame.setHeader(absl::string_view(peer.data()).substr(0, Http2Frame::HeaderSize));
+        const size_t frame_size = Http2Frame::HeaderSize + frame.payloadSize();
+        if (peer.data().size() < frame_size) {
+          break;
+        }
+        peer.clearData(frame_size);
+        if (frame.type() == Http2Frame::Type::Headers) {
+          return true;
+        }
+      }
+    } while (bound.withinBound());
+    return false;
+  }
+
+  // Sends a request for node-1 of the tenant, has peer answer it and waits for the answer.
+  void requestThrough(IntegrationTcpClient& peer, const std::string& tenant) {
+    using Http2Frame = Http::Http2::Http2Frame;
+    auto client = makeTcpConnection(lookupPort("connect_listener"));
+    ASSERT_TRUE(
+        client->write(absl::StrCat("GET /data HTTP/1.1\r\nHost: backend\r\n",
+                                   "x-tunnel-id: node-1\r\nx-tenant-id: ", tenant, "\r\n\r\n")));
+    const auto stream = waitForHeaders(peer);
+    ASSERT_TRUE(stream.has_value());
+    ASSERT_TRUE(peer.write(absl::StrCat(std::string(Http2Frame::makeHeadersFrameWithStatus(
+                                            "200", *stream, Http2Frame::HeadersFlags::EndHeaders)),
+                                        std::string(Http2Frame::makeDataFrame(
+                                            *stream, tenant, Http2Frame::DataFlags::EndStream)))));
+    ASSERT_TRUE(client->waitForTcpResponse(HasSubstr(tenant)));
+    client->close();
+  }
+
+  uint64_t tunnels_opened_{0};
+
+  // Advances past one jittered RPING interval and waits for the responder's RPING.
+  void awaitRping(IntegrationTcpClient& peer) {
+    timeSystem().advanceTimeWait(std::chrono::milliseconds(1200));
+    ASSERT_TRUE(peer.waitForTcpResponse(HasSubstr("RPING")));
+    peer.clearData();
+  }
+
+  void setRuntime(absl::string_view key, absl::string_view value) {
+    auto response = IntegrationUtil::makeSingleRequest(
+        lookupPort("admin"), "POST", absl::StrCat("/runtime_modify?", key, "=", value), "",
+        Http::CodecType::HTTP1, GetParam());
+    ASSERT_TRUE(response->complete());
+    ASSERT_EQ("200", response->headers().getStatusValue());
+  }
+
+  // Waits for a counter without advancing simulated time, so an echo the worker has not read yet
+  // still answers its RPING inside the deadline.
+  void waitForCounterInPlace(const std::string& name, testing::Matcher<uint64_t> matcher) {
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    const auto value = [&]() {
+      auto counter = test_server_->counter(name);
+      return counter == nullptr ? 0 : counter->value();
+    };
+    while (!matcher.Matches(value())) {
+      ASSERT_TRUE(bound.withinBound()) << name << " is " << value();
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+      absl::SleepFor(absl::Milliseconds(5));
+    }
+  }
+
+  uint64_t acceptorCounter(absl::string_view name) {
+    auto counter = test_server_->counter(absl::StrCat("reverse_tunnel_acceptor.", name));
+    return counter == nullptr ? 0 : counter->value();
+  }
+
+  // Serves HTTP/2 on an onboarded tunnel, as an initiator's HTTP connection manager does.
+  static void acceptHttp2Session(IntegrationTcpClient& peer) {
+    using Http2Frame = Http::Http2::Http2Frame;
+    ASSERT_TRUE(peer.waitForTcpResponse(testing::StartsWith(Http2Frame::Preamble)));
+    peer.clearData(sizeof(Http2Frame::Preamble) - 1);
+    ASSERT_TRUE(peer.write(absl::StrCat(
+        std::string(Http2Frame::makeEmptySettingsFrame()),
+        std::string(Http2Frame::makeEmptySettingsFrame(Http2Frame::SettingsFlags::Ack)))));
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, ReverseTunnelOnboardingIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// A tunnel onboards only at an echo that answers the responder's RPING, and the responder writes
+// no RPING on it after, while a tunnel the floor keeps parked keeps getting RPING.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, OnboardsOnlyAtAnAnsweredEchoAndWritesNoRpingAfter) {
+  initializeOnboarding({.min_idle_per_worker = 1});
+  auto first = openTunnel();
+  auto second = openTunnel();
+
+  // An RPING the responder did not ask for never onboards.
+  ASSERT_TRUE(first->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.unsolicited_rping", Eq(1));
+  EXPECT_EQ(0, acceptorCounter("onboarded"));
+
+  // Both tunnels get their first RPING, and each echo below answers it inside its deadline.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(first->waitForTcpResponse(HasSubstr("RPING")));
+  first->clearData();
+  ASSERT_TRUE(second->waitForTcpResponse(HasSubstr("RPING")));
+  second->clearData();
+  ASSERT_TRUE(first->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  // The other tunnel is the node's last parked one, which the floor of one keeps parked.
+  ASSERT_TRUE(second->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_reserved", Eq(1));
+  EXPECT_EQ(1,
+            test_server_->counter("cluster.reverse_connection_cluster.upstream_cx_total")->value());
+
+  // Over four more RPING intervals the parked tunnel gets RPING and the onboarded one none. The
+  // pooled connection's first frames go out with its first keepalive PING, 4 s after onboarding.
+  for (int i = 0; i < 4; ++i) {
+    awaitRping(*second);
+    ASSERT_TRUE(second->write("RPING"));
+    // The worker reads the echo before the test moves time past its deadline.
+    waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_reserved", Eq(2 + i));
+  }
+  ASSERT_NO_FATAL_FAILURE(acceptHttp2Session(*first));
+  EXPECT_THAT(first->data(), testing::Not(HasSubstr("RPING")));
+  EXPECT_EQ(1, acceptorCounter("onboarded"));
+  first->close();
+  second->close();
+}
+
+// A request reaches the node over its onboarded tunnel, with no parked tunnel and no fallback
+// connect, so the pool's connection spoke HTTP/2 on the tunnel right after the echo.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, RequestUsesTheTunnelOnboardedWithNoPriorRequest) {
+  using Http2Frame = Http::Http2::Http2Frame;
+  initializeOnboarding();
+  auto peer = openTunnel();
+  awaitRping(*peer);
+  ASSERT_TRUE(peer->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(4500));
+  ASSERT_NO_FATAL_FAILURE(acceptHttp2Session(*peer));
+
+  auto client = makeTcpConnection(lookupPort("connect_listener"));
+  ASSERT_TRUE(client->write("GET /data HTTP/1.1\r\nHost: backend\r\nx-tunnel-id: node-1\r\n\r\n"));
+  std::optional<uint32_t> stream;
+  Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+  while (!stream.has_value() && bound.withinBound()) {
+    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    while (peer->data().size() >= Http2Frame::HeaderSize) {
+      Http2Frame frame;
+      frame.setHeader(absl::string_view(peer->data()).substr(0, Http2Frame::HeaderSize));
+      const size_t frame_size = Http2Frame::HeaderSize + frame.payloadSize();
+      if (peer->data().size() < frame_size) {
+        break;
+      }
+      peer->clearData(frame_size);
+      if (frame.type() == Http2Frame::Type::Headers) {
+        stream = frame.streamId();
+        break;
+      }
+    }
+  }
+  ASSERT_TRUE(stream.has_value());
+  ASSERT_TRUE(
+      peer->write(absl::StrCat(std::string(Http2Frame::makeHeadersFrameWithStatus(
+                                   "200", *stream, Http2Frame::HeadersFlags::EndHeaders)),
+                               std::string(Http2Frame::makeDataFrame(
+                                   *stream, "onboarded", Http2Frame::DataFlags::EndStream)))));
+  ASSERT_TRUE(client->waitForTcpResponse(HasSubstr("onboarded")));
+  EXPECT_EQ(1,
+            test_server_->counter("cluster.reverse_connection_cluster.upstream_cx_total")->value());
+  EXPECT_EQ(0, acceptorCounter("fallback_no_reverse_socket"));
+  client->close();
+  peer->close();
+}
+
+// The cluster's HTTP/2 keepalive closes an onboarded tunnel whose path went silent, and a close
+// within the failure window counts as a failed onboarding.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, KeepaliveClosesASilentOnboardedPath) {
+  initializeOnboarding();
+  auto peer = openTunnel();
+  awaitRping(*peer);
+  ASSERT_TRUE(peer->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+
+  // The initiator never speaks HTTP/2, as one that does not serve it. The pool's first PING
+  // goes out 4 s after onboarding and its 12 s timeout closes the tunnel.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(4500));
+  using Http2Frame = Http::Http2::Http2Frame;
+  ASSERT_TRUE(peer->waitForTcpResponse(testing::StartsWith(Http2Frame::Preamble)));
+  peer->clearData(sizeof(Http2Frame::Preamble) - 1);
+  std::optional<Http2Frame::Type> frame;
+  do {
+    frame = readFrameType(*peer);
+  } while (frame.has_value() && *frame != Http2Frame::Type::Ping);
+  ASSERT_EQ(frame, Http2Frame::Type::Ping);
+  timeSystem().advanceTimeWait(std::chrono::seconds(12));
+  peer->waitForDisconnect();
+  waitForCounterInPlace("cluster.reverse_connection_cluster.http2.keepalive_timeout", Eq(1));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_failed", Eq(1));
+
+  // The node's redial backs off, so it stays parked with RPING.
+  auto redial = openTunnel();
+  awaitRping(*redial);
+  ASSERT_TRUE(redial->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_refused", Eq(1));
+  EXPECT_EQ(1, acceptorCounter("onboarded"));
+  awaitRping(*redial);
+  redial->close();
+}
+
+// Turning the runtime flag off stops new onboarding at once and on again resumes it.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, RuntimeFlagTurnsOnboardingOff) {
+  initializeOnboarding({.enabled_runtime_key = "reverse_tunnel.onboarding_enabled"});
+  setRuntime("reverse_tunnel.onboarding_enabled", "false");
+  auto peer = openTunnel();
+  awaitRping(*peer);
+  ASSERT_TRUE(peer->write("RPING"));
+  // The worker read the answered echo while the flag was off.
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_disabled", Eq(1));
+  EXPECT_EQ(0, acceptorCounter("onboarded"));
+  awaitRping(*peer);
+
+  setRuntime("reverse_tunnel.onboarding_enabled", "true");
+  ASSERT_TRUE(peer->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(4500));
+  ASSERT_NO_FATAL_FAILURE(acceptHttp2Session(*peer));
+  peer->close();
+}
+
+// An initiator that serves HTTP/2 and then hangs is closed by the cluster's keepalive.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, KeepaliveClosesAHungInitiator) {
+  initializeOnboarding();
+  auto peer = openTunnel();
+  awaitRping(*peer);
+  ASSERT_TRUE(peer->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(4500));
+  ASSERT_NO_FATAL_FAILURE(acceptHttp2Session(*peer));
+  // The responder acks the initiator's settings, so it read them before time moves on.
+  using Http2Frame = Http::Http2::Http2Frame;
+  bool settings_acked = false;
+  while (!settings_acked) {
+    ASSERT_TRUE(peer->waitForData(Http2Frame::HeaderSize));
+    Http2Frame frame;
+    frame.setHeader(peer->data());
+    const size_t frame_size = Http2Frame::HeaderSize + frame.payloadSize();
+    ASSERT_TRUE(peer->waitForData(frame_size));
+    // The flags are the frame header's fifth byte.
+    settings_acked = frame.type() == Http2Frame::Type::Settings &&
+                     (frame.data()[4] & static_cast<uint8_t>(Http2Frame::SettingsFlags::Ack)) != 0;
+    peer->clearData(frame_size);
+  }
+  // The initiator answers no PING from here on.
+  timeSystem().advanceTimeWait(std::chrono::seconds(13));
+  peer->waitForDisconnect();
+  waitForCounterInPlace("cluster.reverse_connection_cluster.http2.keepalive_timeout", Eq(1));
+}
+
+// Returns the listener with its reverse tunnel filter's typed config changed by update.
+envoy::config::listener::v3::Listener updatedTunnelListener(
+    const envoy::config::listener::v3::Listener& listener,
+    const std::function<
+        void(envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel&)>& update) {
+  envoy::config::listener::v3::Listener updated = listener;
+  auto* filter = updated.mutable_filter_chains(0)->mutable_filters(1);
+  envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel config;
+  EXPECT_TRUE(filter->typed_config().UnpackTo(&config));
+  update(config);
+  EXPECT_TRUE(filter->mutable_typed_config()->PackFrom(config));
+  return updated;
+}
+
+// An in-place update that changes the onboarding filter's config stops the old config's parked
+// tunnels at the new config's first tunnel, with no wait on the 600 s drain.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, InPlaceValidationChangeStopsParkedTunnels) {
+  drain_time_ = std::chrono::seconds(600);
+  initializeOnboarding();
+  auto old_tunnel = openTunnel();
+
+  const auto original = config_helper_.bootstrap().static_resources().listeners(0);
+  ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+  updated_config.addConfigModifier([original](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    *bootstrap.mutable_static_resources()->mutable_listeners(0) = updatedTunnelListener(
+        original,
+        [](envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& config) {
+          config.mutable_validation()->set_emit_dynamic_metadata(true);
+        });
+  });
+  updated_config.setLds("1");
+  waitForCounterInPlace("listener_manager.listener_in_place_updated", Eq(1));
+  test_server_->waitForWorkerThreads();
+
+  auto new_tunnel = openTunnel();
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_superseded", Eq(1));
+  awaitRping(*old_tunnel);
+  ASSERT_TRUE(old_tunnel->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_stale", Eq(1));
+  EXPECT_EQ(0, acceptorCounter("onboarded"));
+  old_tunnel->close();
+  new_tunnel->close();
+}
+
+// An in-place update that changes only a sibling filter chain keeps the onboarding chain, whose
+// tunnels keep onboarding.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, InPlaceSiblingChangeKeepsTheOnboardingChain) {
+  initializeOnboarding({.sibling_chain = true});
+  auto before = openTunnel();
+  ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+  updated_config.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_static_resources()
+        ->mutable_listeners(0)
+        ->mutable_filter_chains(1)
+        ->mutable_filter_chain_match()
+        ->mutable_destination_port()
+        ->set_value(2);
+  });
+  updated_config.setLds("1");
+  waitForCounterInPlace("listener_manager.listener_in_place_updated", Eq(1));
+  test_server_->waitForWorkerThreads();
+
+  auto after = openTunnel();
+  awaitRping(*after);
+  ASSERT_TRUE(after->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  EXPECT_EQ(0, acceptorCounter("onboarding_superseded"));
+  EXPECT_EQ(0, acceptorCounter("onboarding_stale"));
+  before->close();
+  after->close();
+}
+
+// Two filter chains of one listener cannot onboard into one cluster.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, TwoChainsOfOneListenerOnOneClusterFailToLoad) {
+  EXPECT_DEATH(initializeOnboarding({.second_chain_same_cluster = true}),
+               "a second filter chain of this listener onboards into cluster");
+}
+
+// An in-place update that adds a second chain onboarding into the same cluster loads, since the
+// kept chain is not rebuilt with it, and the two behave as two listeners do: the kept chain keeps
+// onboarding until the newer chain accepts a tunnel.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, InPlaceAddOfASecondChainOnTheClusterLoads) {
+  initializeOnboarding();
+  ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+  updated_config.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    auto chain = listener->filter_chains(0);
+    chain.mutable_filter_chain_match()->mutable_destination_port()->set_value(1);
+    listener->add_filter_chains()->Swap(&chain);
+  });
+  updated_config.setLds("1");
+  waitForCounterInPlace("listener_manager.listener_in_place_updated", Eq(1));
+  test_server_->waitForWorkerThreads();
+
+  auto tunnel = openTunnel();
+  awaitRping(*tunnel);
+  ASSERT_TRUE(tunnel->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  EXPECT_EQ(0, acceptorCounter("onboarding_superseded"));
+  tunnel->close();
+}
+
+// With two listeners onboarding into one cluster, the newer one onboards once it has accepted a
+// tunnel, whichever accepts first, and the older one's tunnels count as stale and stay on RPING.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, OfTwoListenersTheNewerOnboards) {
+  initializeOnboarding({.second_listener = true});
+  auto second = openTunnelOn(lookupPort("second_tunnel_listener"));
+  // The older listener's tunnel, accepted later, changes nothing.
+  auto first = openTunnelOn(lookupPort("listener_0"));
+
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(first->waitForTcpResponse(HasSubstr("RPING")));
+  first->clearData();
+  ASSERT_TRUE(second->waitForTcpResponse(HasSubstr("RPING")));
+  second->clearData();
+  ASSERT_TRUE(first->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_stale", Eq(1));
+  ASSERT_TRUE(second->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  EXPECT_EQ(0, acceptorCounter("onboarding_superseded"));
+  first->close();
+  second->close();
+}
+
+// A listener moved to a new port in one LDS push, which removes the old listener and adds the
+// new one, loads and takes over onboarding at its first tunnel while the old one drains.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, ListenerMovedToANewPortTakesOver) {
+  drain_time_ = std::chrono::seconds(600);
+  initializeOnboarding();
+  auto old_tunnel = openTunnel();
+  ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+  updated_config.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto moved = bootstrap.static_resources().listeners(0);
+    moved.set_name("moved_listener");
+    moved.set_stat_prefix("moved_listener");
+    bootstrap.mutable_static_resources()->mutable_listeners()->DeleteSubrange(0, 1);
+    bootstrap.mutable_static_resources()->add_listeners()->Swap(&moved);
+  });
+  updated_config.setLds("1");
+  waitForCounterInPlace("listener_manager.listener_removed", Eq(1));
+  test_server_->waitForWorkerThreads();
+  uint32_t port = 0;
+  Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+  while ((port = listenerPort("moved_listener")) == 0) {
+    ASSERT_TRUE(bound.withinBound());
+    absl::SleepFor(absl::Milliseconds(5));
+  }
+
+  auto new_tunnel = openTunnelOn(port);
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_superseded", Eq(1));
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(old_tunnel->waitForTcpResponse(HasSubstr("RPING")));
+  old_tunnel->clearData();
+  ASSERT_TRUE(new_tunnel->waitForTcpResponse(HasSubstr("RPING")));
+  new_tunnel->clearData();
+  ASSERT_TRUE(old_tunnel->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarding_stale", Eq(1));
+  ASSERT_TRUE(new_tunnel->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+  old_tunnel->close();
+  new_tunnel->close();
+}
+
+// An update that unsets onboarding stops the old tunnels only when the old filter config is
+// destroyed at the end of its drain, while the runtime flag stops onboarding at once.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, UnsetOnboardingStopsAtTheEndOfTheDrain) {
+  const auto update = [](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    *listener = updatedTunnelListener(
+        *listener,
+        [](envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& config) {
+          config.clear_onboarding();
+        });
+    // A change outside the filter chains takes the full listener update path.
+    listener->mutable_per_connection_buffer_limit_bytes()->set_value(32768);
+  };
+  verifyOnboardingStopsAtDrainEnd(update, "listener_manager.listener_modified");
+}
+
+// A removed listener's parked tunnels keep onboarding until its filter config is destroyed at
+// the end of its drain.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, RemovedListenerStopsOnboardingWithItsConfig) {
+  verifyOnboardingStopsAtDrainEnd(
+      [](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+        bootstrap.mutable_static_resources()->mutable_listeners()->DeleteSubrange(0, 1);
+      },
+      "listener_manager.listener_removed");
+}
+
+// Under tenant isolation two tenants' tunnels of one node id key two hosts, so a request of
+// tenant B never rides tenant A's onboarded connection.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, TenantsOfOneNodeIdKeepTheirOwnPools) {
+  using Http2Frame = Http::Http2::Http2Frame;
+  initializeOnboarding({.node_id_format = "", .tenant_isolation = true});
+  auto tunnel_a = openTenantTunnel("tenant-a");
+  auto tunnel_b = openTenantTunnel("tenant-b");
+
+  // Only tenant A's tunnel answers its RPING, so only it onboards.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(tunnel_a->waitForTcpResponse(HasSubstr("RPING")));
+  tunnel_a->clearData();
+  ASSERT_TRUE(tunnel_b->waitForTcpResponse(HasSubstr("RPING")));
+  tunnel_b->clearData();
+  ASSERT_TRUE(tunnel_a->write("RPING"));
+  waitForCounterInPlace("reverse_tunnel_acceptor.onboarded", Eq(1));
+
+  // Tenant B's request for the same node id takes tenant B's parked tunnel through a pool of its
+  // own.
+  auto client_b = makeTcpConnection(lookupPort("connect_listener"));
+  ASSERT_TRUE(client_b->write("GET /data HTTP/1.1\r\nHost: backend\r\nx-tunnel-id: "
+                              "node-1\r\nx-tenant-id: tenant-b\r\n\r\n"));
+  ASSERT_NO_FATAL_FAILURE(acceptHttp2Session(*tunnel_b));
+  const auto stream_b = waitForHeaders(*tunnel_b);
+  ASSERT_TRUE(stream_b.has_value());
+  ASSERT_TRUE(
+      tunnel_b->write(absl::StrCat(std::string(Http2Frame::makeHeadersFrameWithStatus(
+                                       "200", *stream_b, Http2Frame::HeadersFlags::EndHeaders)),
+                                   std::string(Http2Frame::makeDataFrame(
+                                       *stream_b, "tenant-b", Http2Frame::DataFlags::EndStream)))));
+  ASSERT_TRUE(client_b->waitForTcpResponse(HasSubstr("tenant-b")));
+  client_b->close();
+  EXPECT_EQ(2,
+            test_server_->counter("cluster.reverse_connection_cluster.upstream_cx_total")->value());
+
+  // Tenant A's onboarded connection sends its first frames at its first keepalive and carried
+  // no request of tenant B.
+  timeSystem().advanceTimeWait(std::chrono::milliseconds(4500));
+  ASSERT_NO_FATAL_FAILURE(acceptHttp2Session(*tunnel_a));
+  EXPECT_FALSE(waitForHeadersWithin(*tunnel_a, std::chrono::milliseconds(100)));
+
+  // Tenant A's request rides its onboarded connection, with no new connection.
+  ASSERT_NO_FATAL_FAILURE(requestThrough(*tunnel_a, "tenant-a"));
+  EXPECT_EQ(2,
+            test_server_->counter("cluster.reverse_connection_cluster.upstream_cx_total")->value());
+  EXPECT_EQ(0, acceptorCounter("fallback_no_reverse_socket"));
+  tunnel_a->close();
+  tunnel_b->close();
+}
+
+// The identity binding is an allowlist, so a length suffix, an operator that reads the
+// certificate issuer and one that reads the handshake's own headers fail to load.
+TEST_P(ReverseTunnelOnboardingIntegrationTest, IdentityBindingOutsideTheAllowlistFailsToLoad) {
+  for (const std::string format :
+       {"%FILTER_STATE(expected_node_id:PLAIN):10%", "%DOWNSTREAM_PEER_ISSUER%",
+        "%REQ(x-envoy-reverse-tunnel-node-id)%"}) {
+    EXPECT_DEATH(initializeOnboarding({.node_id_format = format}),
+                 "needs validation.node_id_format")
+        << format;
+  }
 }
 
 } // namespace

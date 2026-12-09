@@ -5,8 +5,10 @@
 
 #include "envoy/common/platform.h"
 #include "envoy/event/file_event.h"
+#include "envoy/upstream/thread_local_cluster.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/assert.h"
 #include "source/common/common/cleanup.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/random_generator.h"
@@ -136,14 +138,16 @@ void UpstreamSocketManager::onGoAway(int fd) {
 void UpstreamSocketManager::handoffSocketToWorker(
     const std::string& node_id, const std::string& cluster_id, Network::ConnectionSocketPtr socket,
     const std::chrono::seconds& ping_interval, absl::string_view tenant_id,
-    absl::string_view initiator_worker_id, absl::string_view initiator_connection_id) {
+    absl::string_view initiator_worker_id, absl::string_view initiator_connection_id,
+    TunnelOnboardingConfigConstSharedPtr onboarding) {
   dispatcher_.post([this, node_id, cluster_id, ping_interval, tenant_id = std::string(tenant_id),
                     initiator_worker_id = std::string(initiator_worker_id),
                     initiator_connection_id = std::string(initiator_connection_id),
-                    socket = std::move(socket)]() mutable -> void {
+                    socket = std::move(socket), onboarding = std::move(onboarding)]() mutable {
     this->addConnectionSocket(node_id, cluster_id, std::move(socket), ping_interval,
                               true /* rebalanced */, tenant_id, initiator_worker_id,
-                              initiator_connection_id, true /* counted_for_rebalancing */);
+                              initiator_connection_id, true /* counted_for_rebalancing */,
+                              std::move(onboarding));
   });
 }
 
@@ -151,7 +155,7 @@ void UpstreamSocketManager::addConnectionSocket(
     const std::string& node_id, const std::string& cluster_id, Network::ConnectionSocketPtr socket,
     const std::chrono::seconds& ping_interval, bool rebalanced, absl::string_view tenant_id,
     absl::string_view initiator_worker_id, absl::string_view initiator_connection_id,
-    bool counted_for_rebalancing) {
+    bool counted_for_rebalancing, TunnelOnboardingConfigConstSharedPtr onboarding) {
   // Both node_id and cluster_id are mandatory for consistent state management and stats tracking.
   if (node_id.empty() || cluster_id.empty()) {
     ENVOY_LOG(error,
@@ -175,7 +179,8 @@ void UpstreamSocketManager::addConnectionSocket(
                 "{} cluster: {}",
                 node_id, cluster_id);
       target_manager.handoffSocketToWorker(node_id, cluster_id, std::move(socket), ping_interval,
-                                           tenant_id, initiator_worker_id, initiator_connection_id);
+                                           tenant_id, initiator_worker_id, initiator_connection_id,
+                                           std::move(onboarding));
       return;
     }
     counted_for_rebalancing = true;
@@ -244,8 +249,12 @@ void UpstreamSocketManager::addConnectionSocket(
       },
       Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
 
-  // Store ping_interval_ if not yet set.
-  if (ping_interval_ == std::chrono::seconds::zero()) {
+  // An onboarding socket keeps its own listener's interval, so it neither sets nor reads the
+  // worker's interval, which the first other socket sets.
+  if (onboarding != nullptr) {
+    fd_to_onboarding_config_[fd] = std::move(onboarding);
+    countOnboardingParked(scoped_node_id, 1);
+  } else if (ping_interval_ == std::chrono::seconds::zero()) {
     ping_interval_ = ping_interval;
   }
 
@@ -253,7 +262,7 @@ void UpstreamSocketManager::addConnectionSocket(
   fd_to_ping_send_timer_map_[fd] =
       dispatcher_.createTimer([this, fd]() { sendPingForConnection(fd); });
   fd_to_ping_send_timer_map_[fd]->enableTimer(
-      std::chrono::milliseconds(pingIntervalWithJitterMs()));
+      std::chrono::milliseconds(pingIntervalWithJitterMs(fd)));
 
   // Note the reverse connection start time.
   fd_to_start_time_map_[fd] = dispatcher_.timeSource().monotonicTime();
@@ -379,7 +388,11 @@ Network::ConnectionSocketPtr UpstreamSocketManager::checkOutSocket(
   fd_to_event_map_.erase(fd);
   fd_to_timer_map_.erase(fd);
   fd_to_ping_send_timer_map_.erase(fd);
+  if (fd_to_onboarding_config_.erase(fd) != 0 && !draining_fds_.contains(fd)) {
+    countOnboardingParked(node_id, -1);
+  }
   fd_to_ping_misses_.erase(fd);
+  fd_to_unanswered_rpings_.erase(fd);
   fd_to_socket_it_map_.erase(fd);
 
   auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -428,8 +441,11 @@ std::string UpstreamSocketManager::getNodeWithSocket(const std::string& key) {
       if (selected == nodes.size()) {
         selected = candidate;
       }
+      // A node with a parked socket, or with an onboarded one in its pool, serves a request
+      // without a fallback connect.
       const auto sockets_it = accepted_reverse_connections_.find(nodes[candidate]);
-      if (sockets_it != accepted_reverse_connections_.end() && !sockets_it->second.empty()) {
+      if ((sockets_it != accepted_reverse_connections_.end() && !sockets_it->second.empty()) ||
+          hasOnboardedSockets(nodes[candidate])) {
         selected = candidate;
         break;
       }
@@ -532,6 +548,25 @@ void UpstreamSocketManager::markSocketDraining(int fd) {
   if (--count_it->second == 0) {
     node_to_selectable_fd_count_.erase(count_it);
   }
+  // A parked onboarding socket that drains no longer keeps the floor. markSocketDead() drains a
+  // socket before it removes it, so this also covers a parked socket's death.
+  if (fd_to_onboarding_config_.contains(fd)) {
+    countOnboardingParked(node_it->second, -1);
+  }
+}
+
+void UpstreamSocketManager::countOnboardingParked(const std::string& node_id, const int delta) {
+  uint32_t& count = node_to_onboarding_parked_count_[node_id];
+  if (delta < 0 && count == 0) {
+    IS_ENVOY_BUG(fmt::format("reverse_tunnel: no onboarding parked count to decrement for node {}",
+                             node_id));
+    node_to_onboarding_parked_count_.erase(node_id);
+    return;
+  }
+  count += delta;
+  if (count == 0) {
+    node_to_onboarding_parked_count_.erase(node_id);
+  }
 }
 
 void UpstreamSocketManager::markSocketDead(const int fd) {
@@ -583,6 +618,7 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
   fd_to_node_map_.erase(fd);
   fd_to_cluster_map_.erase(fd);
   fd_to_ping_misses_.erase(fd);
+  fd_to_unanswered_rpings_.erase(fd);
 
   // Decrement the active FD counter for the node.
   auto count_it = node_to_active_fd_count_.find(node_id);
@@ -619,6 +655,8 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     fd_to_event_map_.erase(fd);
     fd_to_timer_map_.erase(fd);
     fd_to_ping_send_timer_map_.erase(fd);
+    fd_to_onboarding_config_.erase(fd);
+    fd_to_unanswered_rpings_.erase(fd);
 
     // Update the cx_idle_expire_time_ histogram with this info.
     auto start_time = findStartTime(fd);
@@ -633,6 +671,7 @@ void UpstreamSocketManager::markSocketDead(const int fd) {
     // The socket will be closed by the owning UpstreamReverseConnectionIOHandle.
     ENVOY_LOG(debug, "reverse_tunnel: marking used socket dead. node: {} cluster: {} fd: {}.",
               node_id, cluster_id, fd);
+    onOnboardedSocketClosed(fd, node_id);
   }
 
   // Update Envoy's stats system.
@@ -767,9 +806,28 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
     return;
   }
   ENVOY_LOG(trace, "reverse_tunnel: received ping response. fd: {}.", fd);
-  fd_to_timer_map_[fd]->disableTimer();
+  // An echo while the deadline runs answers an RPING this worker wrote, so it came from the
+  // connection the initiator's listener accepted. Any other RPING never onboards.
+  Event::Timer& response_timer = *fd_to_timer_map_[fd];
+  const bool answered = response_timer.enabled();
+  response_timer.disableTimer();
+  // Echoes arrive in the order the RPING messages went out, so this one may answer an earlier one
+  // with later ones still in flight. The tunnel onboards only when this echo leaves none in flight.
+  bool rpings_in_flight = false;
+  if (const auto unanswered_it = fd_to_unanswered_rpings_.find(fd);
+      unanswered_it != fd_to_unanswered_rpings_.end()) {
+    if (unanswered_it->second > 0) {
+      --unanswered_it->second;
+    }
+    rpings_in_flight = unanswered_it->second > 0;
+  }
   // Reset miss counter on success.
   fd_to_ping_misses_.erase(fd);
+  if (!answered) {
+    if (auto* ext = getUpstreamExtension()) {
+      ext->onboardingStats().unsolicited_rping_.inc();
+    }
+  }
 
   if (auto* ext = getUpstreamExtension()) {
     auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -782,7 +840,173 @@ void UpstreamSocketManager::onPingResponse(Network::IoHandle& io_handle) {
 
   // Re-arm the per-connection send timer with jitter.
   rearmPingSendTimer(fd);
+  if (answered && !rpings_in_flight && maybeOnboardSocket(fd)) {
+    // The socket and io_handle belong to their pooled connection now.
+    return;
+  }
   rearm_read_event();
+}
+
+bool UpstreamSocketManager::maybeOnboardSocket(const int fd) {
+  const auto config_it = fd_to_onboarding_config_.find(fd);
+  if (config_it == fd_to_onboarding_config_.end() || extension_ == nullptr) {
+    return false;
+  }
+  // Held here, since onboarding erases the socket's entry.
+  const TunnelOnboardingConfigConstSharedPtr config = config_it->second;
+  ReverseTunnelOnboardingStats& stats = extension_->onboardingStats();
+  if (!config->valid()) {
+    // The registry elected another config for the cluster, or this config's filter config is gone.
+    stats.onboarding_stale_.inc();
+    return false;
+  }
+  if (!config->enabledByRuntime()) {
+    stats.onboarding_disabled_.inc();
+    return false;
+  }
+
+  const auto node_it = fd_to_node_map_.find(fd);
+  if (node_it == fd_to_node_map_.end()) {
+    IS_ENVOY_BUG(fmt::format("reverse_tunnel: no node for parked fd {} at onboarding", fd));
+    return false;
+  }
+  const std::string node_id = node_it->second;
+  if (otherOnboardingParkedSockets(node_id, fd) < config->minIdlePerWorker()) {
+    stats.onboarding_reserved_.inc();
+    return false;
+  }
+
+  // Under tenant isolation every node key holds the tenant delimiter and a bare tenant does not,
+  // so the two kinds of key never collide.
+  std::string backoff_key = node_id;
+  if (config->backoffByTenant()) {
+    const auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
+    if (lifecycle_it == fd_to_lifecycle_info_.end()) {
+      IS_ENVOY_BUG(fmt::format("reverse_tunnel: no tenant for parked fd {} at onboarding", fd));
+      return false;
+    }
+    backoff_key = lifecycle_it->second.tenant_id;
+  }
+  const MonotonicTime now = dispatcher_.timeSource().monotonicTime();
+  switch (extension_->onboardingBackoff().check(backoff_key, now)) {
+  case TunnelOnboardingBackoff::Decision::Held:
+    stats.onboarding_refused_.inc();
+    return false;
+  case TunnelOnboardingBackoff::Decision::Full:
+    stats.onboarding_backoff_overflow_.inc();
+    return false;
+  case TunnelOnboardingBackoff::Decision::Clear:
+    break;
+  }
+
+  TunnelOnboarding* onboarding = findTunnelOnboarding(config->responderCluster());
+  if (onboarding == nullptr) {
+    ENVOY_LOG(debug, "reverse_tunnel: no onboarding cluster {} on this worker for fd {}.",
+              config->responderCluster(), fd);
+    stats.onboarding_refused_.inc();
+    return false;
+  }
+  const TunnelOnboardingResult result = onboardSocket(fd, *onboarding);
+  if (result != TunnelOnboardingResult::Onboarded) {
+    ENVOY_LOG(debug, "reverse_tunnel: onboarding refused for fd {} of node {}: {}.", fd, node_id,
+              onboardingResultName(result));
+    stats.onboarding_refused_.inc();
+    // A connect that took the socket and failed closed it with its connection.
+    return !fd_to_socket_it_map_.contains(fd);
+  }
+  stats.onboarded_.inc();
+  if (!fd_to_node_map_.contains(fd)) {
+    // The connection closed the socket inside the call, which is a failure within the window.
+    ENVOY_LOG(debug, "reverse_tunnel: onboarded fd {} of node {} closed during onboarding.", fd,
+              node_id);
+    stats.onboarding_failed_.inc();
+    if (!extension_->onboardingBackoff().hold(backoff_key, now + config->backoffDuration(), now)) {
+      stats.onboarding_backoff_overflow_.inc();
+    }
+    return true;
+  }
+  onboarded_sockets_.insert_or_assign(fd, OnboardedSocket{now, config->failureWindow(),
+                                                          config->backoffDuration(),
+                                                          std::move(backoff_key)});
+  ++node_to_onboarded_count_[node_id];
+  ENVOY_LOG(debug, "reverse_tunnel: onboarded fd {} of node {} into cluster {}.", fd, node_id,
+            config->responderCluster());
+  return true;
+}
+
+uint32_t UpstreamSocketManager::otherOnboardingParkedSockets(const std::string& node_id,
+                                                             const int fd) const {
+  const auto count_it = node_to_onboarding_parked_count_.find(node_id);
+  const uint32_t count = count_it == node_to_onboarding_parked_count_.end() ? 0 : count_it->second;
+  const bool counted = fd_to_onboarding_config_.contains(fd) && !draining_fds_.contains(fd);
+  return counted ? count - 1 : count;
+}
+
+absl::string_view UpstreamSocketManager::onboardingResultName(const TunnelOnboardingResult result) {
+  switch (result) {
+  case TunnelOnboardingResult::NotEnabled:
+    return "not_enabled";
+  case TunnelOnboardingResult::NotParked:
+    return "not_parked";
+  case TunnelOnboardingResult::Overflow:
+    return "overflow";
+  case TunnelOnboardingResult::HostLimit:
+    return "host_limit";
+  case TunnelOnboardingResult::PoolUnavailable:
+    return "pool_unavailable";
+  case TunnelOnboardingResult::LoadShed:
+    return "load_shed";
+  case TunnelOnboardingResult::ConnectFailed:
+    return "connect_failed";
+  case TunnelOnboardingResult::Onboarded:
+    return "onboarded";
+  }
+  PANIC_DUE_TO_CORRUPT_ENUM;
+}
+
+TunnelOnboarding*
+UpstreamSocketManager::findTunnelOnboarding(const std::string& cluster_name) const {
+  Upstream::ThreadLocalCluster* cluster =
+      extension_->clusterManager().getThreadLocalCluster(cluster_name);
+  if (cluster == nullptr) {
+    return nullptr;
+  }
+  // A reverse connection cluster's per-worker load balancer is its onboarding entry.
+  return dynamic_cast<TunnelOnboarding*>(&cluster->loadBalancer());
+}
+
+void UpstreamSocketManager::onOnboardedSocketClosed(const int fd, const std::string& node_id) {
+  const auto it = onboarded_sockets_.find(fd);
+  if (it == onboarded_sockets_.end()) {
+    return;
+  }
+  const OnboardedSocket onboarded = std::move(it->second);
+  onboarded_sockets_.erase(it);
+  const auto count_it = node_to_onboarded_count_.find(node_id);
+  if (count_it == node_to_onboarded_count_.end() || count_it->second == 0) {
+    IS_ENVOY_BUG(
+        fmt::format("reverse_tunnel: no onboarded count to decrement for node {}", node_id));
+    return;
+  }
+  if (--count_it->second == 0) {
+    node_to_onboarded_count_.erase(count_it);
+  }
+
+  if (extension_ == nullptr) {
+    return;
+  }
+  const MonotonicTime now = dispatcher_.timeSource().monotonicTime();
+  if (now - onboarded.onboarded_at >= onboarded.failure_window) {
+    return;
+  }
+  ENVOY_LOG(debug, "reverse_tunnel: onboarded fd {} of node {} closed within its failure window.",
+            fd, node_id);
+  ReverseTunnelOnboardingStats& stats = extension_->onboardingStats();
+  stats.onboarding_failed_.inc();
+  if (!extension_->onboardingBackoff().hold(onboarded.backoff_key, now + onboarded.backoff_duration,
+                                            now)) {
+    stats.onboarding_backoff_overflow_.inc();
+  }
 }
 
 void UpstreamSocketManager::sendPingForConnection(int fd) {
@@ -804,8 +1028,7 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
   auto buffer = ::Envoy::Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::
       createPingResponse();
 
-  auto ping_response_timeout = ping_interval_ / 2;
-  fd_to_timer_map_[fd]->enableTimer(ping_response_timeout);
+  fd_to_timer_map_[fd]->enableTimer(pingResponseTimeout(fd));
 
   while (buffer->length() > 0) {
     Api::IoCallUint64Result result = socket_ptr->ioHandle().write(*buffer);
@@ -825,6 +1048,7 @@ void UpstreamSocketManager::sendPingForConnection(int fd) {
       }
     }
   }
+  ++fd_to_unanswered_rpings_[fd];
 
   if (auto* ext = getUpstreamExtension()) {
     auto lifecycle_it = fd_to_lifecycle_info_.find(fd);
@@ -881,17 +1105,29 @@ void UpstreamSocketManager::onPingMiss(const int fd, const bool unexpected_data)
   }
 }
 
-uint64_t UpstreamSocketManager::pingIntervalWithJitterMs() {
+uint64_t UpstreamSocketManager::pingIntervalWithJitterMs(const int fd) {
   // 15% upward jitter, matching the HTTP/2 keepalive pattern.
-  constexpr uint64_t jitter_percent = 15;
-  const uint64_t interval_ms = static_cast<uint64_t>(ping_interval_.count()) * 1000;
-  return ReverseConnectionUtility::addJitter(interval_ms, jitter_percent, *random_generator_);
+  const auto config_it = fd_to_onboarding_config_.find(fd);
+  const uint64_t interval_ms =
+      config_it != fd_to_onboarding_config_.end()
+          ? static_cast<uint64_t>(config_it->second->pingInterval().count())
+          : static_cast<uint64_t>(ping_interval_.count()) * 1000;
+  return ReverseConnectionUtility::addJitter(
+      interval_ms, TunnelOnboardingConfig::kPingJitterPercent, *random_generator_);
+}
+
+std::chrono::milliseconds UpstreamSocketManager::pingResponseTimeout(const int fd) const {
+  const auto config_it = fd_to_onboarding_config_.find(fd);
+  if (config_it != fd_to_onboarding_config_.end()) {
+    return config_it->second->pingInterval() / 2;
+  }
+  return ping_interval_ / 2;
 }
 
 void UpstreamSocketManager::rearmPingSendTimer(int fd) {
   auto send_it = fd_to_ping_send_timer_map_.find(fd);
   if (send_it != fd_to_ping_send_timer_map_.end()) {
-    send_it->second->enableTimer(std::chrono::milliseconds(pingIntervalWithJitterMs()));
+    send_it->second->enableTimer(std::chrono::milliseconds(pingIntervalWithJitterMs(fd)));
   }
 }
 

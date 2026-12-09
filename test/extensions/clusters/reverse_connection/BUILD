@@ -89,6 +89,45 @@ envoy_extension_benchmark_test(
     tags = ["skip_on_windows"],
 )
 
+envoy_extension_cc_benchmark_binary(
+    name = "reverse_tunnel_onboarding_speed_test",
+    srcs = ["reverse_tunnel_onboarding_speed_test.cc"],
+    extension_names = ["envoy.clusters.reverse_connection"],
+    rbe_pool = {"build": "linux_x64_small"},
+    tags = ["skip_on_windows"],
+    deps = [
+        "//source/common/event:real_time_system_lib",
+        "//source/common/http:utility_lib",
+        "//source/common/http/http2:codec_lib",
+        "//source/common/memory:stats_lib",
+        "//source/common/network:connection_lib",
+        "//source/common/network:raw_buffer_socket_lib",
+        "//source/common/network:utility_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/common/stream_info:stream_info_lib",
+        "//source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface:reverse_tunnel_acceptor_lib",
+        "//test/common/http/http2:http2_frame",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/server:overload_manager_mocks",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/mocks/thread_local:thread_local_mocks",
+        "//test/mocks/upstream:load_balancer_mocks",
+        "//test/mocks/upstream:thread_local_cluster_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:utility_lib",
+        "@benchmark",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_benchmark_test(
+    name = "reverse_tunnel_onboarding_speed_test_benchmark_test",
+    benchmark_binary = "reverse_tunnel_onboarding_speed_test",
+    extension_names = ["envoy.clusters.reverse_connection"],
+    tags = ["skip_on_windows"],
+)
+
 envoy_extension_cc_test(
     name = "reverse_connection_cluster_integration_test",
     size = "large",
@@ -101,6 +140,7 @@ envoy_extension_cc_test(
         "envoy.bootstrap.reverse_tunnel.downstream_socket_interface",
         "envoy.resolvers.reverse_connection",
         "envoy.transport_sockets.tls",
+        "envoy.filters.network.set_filter_state",
     ],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
@@ -118,6 +158,7 @@ envoy_extension_cc_test(
         "//source/extensions/filters/http/router:config",
         "//source/extensions/filters/network/http_connection_manager:config",
         "//source/extensions/filters/network/reverse_tunnel:config",
+        "//source/extensions/filters/network/set_filter_state:config",
         "//source/extensions/transport_sockets/tls:config",
         "//test/integration:http_integration_lib",
         "//test/integration:integration_lib",

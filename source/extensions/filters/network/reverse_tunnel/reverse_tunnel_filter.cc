@@ -2,9 +2,11 @@
 
 #include "envoy/buffer/buffer.h"
 #include "envoy/config/core/v3/substitution_format_string.pb.h"
+#include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
 #include "envoy/formatter/http_formatter_context.h"
 #include "envoy/network/connection.h"
 #include "envoy/server/overload/overload_manager.h"
+#include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
@@ -16,6 +18,7 @@
 #include "source/common/http/header_map_impl.h"
 #include "source/common/network/connection_socket_impl.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_protos.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/http1/http1_handshake_responder.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor.h"
@@ -23,7 +26,9 @@
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/upstream_socket_manager.h"
 #include "source/server/generic_factory_context.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
+#include "absl/strings/strip.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -40,6 +45,51 @@ const std::string& tenantDelimiterRejectionBody() {
                                      ReverseTunnelFilterConfig::tenantDelimiter()));
 }
 
+// Where an onboarding listener's identity binding reads the identity it compares with the
+// handshake's own claim.
+enum class IdentitySource {
+  // Anything else, such as the handshake's own headers or a fixed string.
+  Unsupported,
+  // Dynamic metadata or filter state, verified only when the filter or hop that set it verified
+  // the peer.
+  MetadataOrFilterState,
+  // The peer certificate, verified only when its validation passed.
+  PeerCertificate,
+};
+
+// An allowlist, so a new command operator, or a form of one that falls back to another source,
+// is refused until it is reviewed. A length suffix, a composite string and every other operator
+// are Unsupported.
+IdentitySource identitySource(absl::string_view format) {
+  for (const absl::string_view peer_operator :
+       {"%DOWNSTREAM_PEER_URI_SAN%", "%DOWNSTREAM_PEER_DNS_SAN%", "%DOWNSTREAM_PEER_SUBJECT%"}) {
+    if (format == peer_operator) {
+      return IdentitySource::PeerCertificate;
+    }
+  }
+  for (const absl::string_view prefix : {"%DYNAMIC_METADATA(", "%FILTER_STATE("}) {
+    absl::string_view argument = format;
+    if (absl::ConsumePrefix(&argument, prefix) && absl::ConsumeSuffix(&argument, ")%") &&
+        !argument.empty() && argument.find_first_of("()%") == absl::string_view::npos) {
+      return IdentitySource::MetadataOrFilterState;
+    }
+  }
+  return IdentitySource::Unsupported;
+}
+
+constexpr absl::string_view kReloadableFeaturesPrefix = "envoy.reloadable_features.";
+constexpr absl::string_view kRestartFeaturesPrefix = "envoy.restart_features.";
+// The stats prefix of a filter chain built with its listener, rather than one delivered by filter
+// chain discovery, whose prefix is "filter_chain.<name>.".
+constexpr absl::string_view kListenerStatsPrefix = "listener.";
+
+// True when the format may read the peer certificate. The peer operators, CEL's connection peer
+// attributes and a COALESCE over a peer operator all name a peer, so this matches "peer" in any
+// case and fails closed on a format that only mentions one.
+bool readsPeerCertificate(absl::string_view format) {
+  return absl::StrContainsIgnoreCase(format, "peer");
+}
+
 } // namespace
 
 // Stats helper implementation.
@@ -53,6 +103,11 @@ ReverseTunnelFilter::ReverseTunnelStats::generateStats(const std::string& prefix
 absl::StatusOr<std::shared_ptr<ReverseTunnelFilterConfig>> ReverseTunnelFilterConfig::create(
     const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
     Server::Configuration::FactoryContext& context, JwksFetcherFactory create_fetcher_fn) {
+  // A custom handshake may frame the tunnel in ways that onboarding's first write would break.
+  if (proto_config.has_onboarding() && proto_config.has_custom_handshake()) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: onboarding cannot be set together with custom_handshake");
+  }
 
   Formatter::FormatterConstSharedPtr node_id_formatter;
   Formatter::FormatterConstSharedPtr cluster_id_formatter;
@@ -162,9 +217,142 @@ absl::StatusOr<std::shared_ptr<ReverseTunnelFilterConfig>> ReverseTunnelFilterCo
                 proto_config.use_http_upgrade()));
   }
 
-  return std::shared_ptr<ReverseTunnelFilterConfig>(new ReverseTunnelFilterConfig(
+  std::shared_ptr<ReverseTunnelFilterConfig> config(new ReverseTunnelFilterConfig(
       proto_config, std::move(node_id_formatter), std::move(cluster_id_formatter),
       std::move(tenant_id_formatter), std::move(jwt_validator), std::move(handshake_configurator)));
+  RETURN_IF_NOT_OK(config->registerWithListener(proto_config, context));
+  return config;
+}
+
+absl::Status ReverseTunnelFilterConfig::registerWithListener(
+    const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
+    Server::Configuration::FactoryContext& context) {
+  if (!proto_config.has_onboarding()) {
+    return absl::OkStatus();
+  }
+  // A filter chain built with its listener has the listener's stats prefix. One delivered by FCDS,
+  // which several listeners can share, has a prefix of its own.
+  Stats::Scope& chain_scope = context.prefixedScope();
+  if (!absl::StartsWith(chain_scope.symbolTable().toString(chain_scope.prefix()),
+                        kListenerStatsPrefix)) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: onboarding needs a filter chain of the listener itself, not one "
+        "delivered by filter chain discovery");
+  }
+  // A filter config built after its listener initialized, as one delivered by extension config
+  // discovery is, would add its init target to an init manager that runs no more targets.
+  if (context.initManager().state() != Init::Manager::State::Uninitialized) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: onboarding needs a filter config built with its listener, not one "
+        "delivered after the listener initialized");
+  }
+  const auto* acceptor = getAcceptor();
+  Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension* extension =
+      acceptor != nullptr ? acceptor->getExtension() : nullptr;
+  RETURN_IF_NOT_OK(initOnboarding(proto_config, context, extension));
+  auto registration_or_error =
+      extension->onboardingRegistry()->add(onboarding_, context.initManager());
+  RETURN_IF_NOT_OK_REF(registration_or_error.status());
+  registration_ = std::move(registration_or_error.value());
+  context.initManager().add(registration_->initTarget());
+  return absl::OkStatus();
+}
+
+uint32_t ReverseTunnelFilterConfig::onTunnelAccepted() const {
+  return registration_ != nullptr ? registration_->onTunnelAccepted() : 0;
+}
+
+absl::Status ReverseTunnelFilterConfig::initOnboarding(
+    const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
+    Server::Configuration::FactoryContext& context,
+    Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension* extension) {
+  const auto& onboarding = proto_config.onboarding();
+  const std::string& cluster_name = onboarding.responder_cluster();
+  const auto refuse = [&cluster_name](absl::string_view reason) {
+    return absl::InvalidArgumentError(
+        fmt::format("reverse_tunnel: onboarding into cluster '{}' {}", cluster_name, reason));
+  };
+
+  // Every onboarding listener carries a runtime switch that stops new onboarding at once.
+  // Runtime::hasRuntimePrefix() leaves out envoy.reloadable_features.FLAGS_envoy_quic, so both
+  // prefixes are checked here.
+  const std::string& runtime_key = onboarding.enabled().runtime_key();
+  if (!onboarding.has_enabled() || runtime_key.empty() ||
+      absl::StartsWith(runtime_key, kReloadableFeaturesPrefix) ||
+      absl::StartsWith(runtime_key, kRestartFeaturesPrefix)) {
+    return refuse("needs an enabled.runtime_key that is non-empty and outside "
+                  "envoy.reloadable_features. and envoy.restart_features.");
+  }
+
+  if (extension == nullptr) {
+    return refuse("needs the upstream reverse_tunnel socket interface bootstrap extension");
+  }
+
+  // The tunnel's pooled connection is keyed by the node, or the tenant-scoped node under tenant
+  // isolation, so the key the tunnel claims must be bound to a verified source.
+  const bool tenant_isolation = extension->enableTenantIsolation();
+  const IdentitySource node_source = identitySource(proto_config.validation().node_id_format());
+  const IdentitySource tenant_source = identitySource(proto_config.validation().tenant_id_format());
+  if ((tenant_isolation ? tenant_source : node_source) == IdentitySource::Unsupported) {
+    return refuse(fmt::format(
+        "needs validation.{} to be exactly one %DYNAMIC_METADATA(...)% or %FILTER_STATE(...)% "
+        "operator, or one of %DOWNSTREAM_PEER_URI_SAN%, %DOWNSTREAM_PEER_DNS_SAN% and "
+        "%DOWNSTREAM_PEER_SUBJECT%, with no length suffix",
+        tenant_isolation ? "tenant_id_format" : "node_id_format"));
+  }
+
+  const uint32_t min_idle_per_worker =
+      PROTOBUF_GET_WRAPPED_OR_DEFAULT(onboarding, min_idle_per_worker, 1);
+  if (proto_config.enable_connection_limit() &&
+      extension->maxConnectionsPerNode() <= min_idle_per_worker) {
+    return refuse("needs max_connections_per_node above min_idle_per_worker, or no tunnel of a "
+                  "node can onboard");
+  }
+
+  // A static cluster cannot be replaced over CDS, so the shape checked here is the one every
+  // worker's cluster has.
+  Upstream::ClusterManager& cluster_manager = context.serverFactoryContext().clusterManager();
+  if (!cluster_manager.checkActiveStaticCluster(cluster_name).ok()) {
+    return refuse("needs an active static cluster of that name");
+  }
+  const Upstream::ClusterConstOptRef cluster = cluster_manager.clusters().getCluster(cluster_name);
+  if (!cluster.has_value()) {
+    return refuse("needs an active static cluster of that name");
+  }
+  const Upstream::ClusterInfoConstSharedPtr info = cluster->info();
+  const auto cluster_type = info->clusterType();
+  envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+      cluster_config;
+  if (!cluster_type.has_value() || !cluster_type->typed_config().UnpackTo(&cluster_config) ||
+      !cluster_config.onboarding()) {
+    return refuse("needs a reverse connection cluster that sets onboarding");
+  }
+
+  // An onboarded tunnel that closes before the cluster's keepalive could have found it silent,
+  // plus a second, failed, typically on an initiator that does not serve HTTP/2. The cluster's
+  // factory requires the interval.
+  const auto& keepalive = info->httpProtocolOptions().http2Options().connection_keepalive();
+  const std::chrono::milliseconds keepalive_interval(
+      DurationUtil::durationToMilliseconds(keepalive.interval()));
+  const double jitter_percent = PROTOBUF_GET_WRAPPED_OR_DEFAULT(keepalive, interval_jitter, 15.0);
+  const std::chrono::milliseconds failure_window =
+      keepalive_interval +
+      std::chrono::milliseconds(
+          static_cast<int64_t>(keepalive_interval.count() * jitter_percent / 100)) +
+      std::chrono::milliseconds(DurationUtil::durationToMilliseconds(keepalive.timeout())) +
+      std::chrono::seconds(1);
+
+  onboarding_ = std::make_shared<const Bootstrap::ReverseConnection::TunnelOnboardingConfig>(
+      cluster_name, min_idle_per_worker, ping_interval_, failure_window,
+      /* backoff_by_tenant= */ tenant_isolation && node_source == IdentitySource::Unsupported,
+      std::make_unique<Runtime::FeatureFlag>(onboarding.enabled(),
+                                             context.serverFactoryContext().runtime()));
+  // Any binding that reads the peer certificate needs it validated, the cluster's too, since
+  // requests routed by cluster identifier prefer nodes with onboarded tunnels.
+  require_validated_peer_ = readsPeerCertificate(proto_config.validation().node_id_format()) ||
+                            readsPeerCertificate(proto_config.validation().tenant_id_format()) ||
+                            readsPeerCertificate(proto_config.validation().cluster_id_format());
+  return absl::OkStatus();
 }
 
 ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
@@ -514,6 +702,16 @@ ReverseTunnelFilter::evaluatePolicy(const Bootstrap::ReverseConnection::TunnelRe
     ENVOY_CONN_LOG(debug, "reverse_tunnel: jwt authentication failed (audit mode, allowing)", conn);
   }
 
+  // An onboarding binding that reads the peer certificate trusts it only once it was validated.
+  if (config_->requireValidatedPeer() &&
+      (conn.ssl() == nullptr || !conn.ssl()->peerCertificateValidated())) {
+    stats_.validation_failed_.inc();
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: handshake has no validated peer certificate", conn);
+    return {false, Http::Code::Forbidden,
+            toStringView(ReverseTunnelValidationResult::ValidationFailed),
+            toStringView(ReverseTunnelValidationResult::ValidationFailed)};
+  }
+
   // Validate node_id, cluster_id, and tenant_id if validation is configured.
   const ReverseTunnelValidationResult validation_result =
       config_->validateIdentifiers(node_id, cluster_id, tenant_id, headers, conn.streamInfo());
@@ -629,11 +827,25 @@ void ReverseTunnelFilter::completeAcceptedConnection() {
                 pending_tenant_id_, pending_cluster_id_)
           : pending_cluster_id_;
 
+  // The newest onboarding config for the cluster that has accepted a tunnel onboards, so this
+  // tunnel may change which one that is.
+  if (const uint32_t superseded = config_->onTunnelAccepted(); superseded > 0) {
+    if (auto* extension = socket_manager->getUpstreamExtension()) {
+      extension->onboardingStats().onboarding_superseded_.add(superseded);
+    }
+    ENVOY_LOG_ONCE(warn,
+                   "reverse_tunnel: a newer onboarding config took over its cluster from another, "
+                   "whose parked tunnels keep RPING until they redial; see onboarding_superseded");
+    ENVOY_CONN_LOG(debug, "reverse_tunnel: this onboarding config took over its cluster",
+                   connection);
+  }
+
   const int socket_fd = pending_socket_->ioHandle().fdDoNotUse();
   socket_manager->addConnectionSocket(
       pending_node_id_, pending_cluster_id_, std::move(pending_socket_), ping_seconds,
       /* rebalanced= */ config_->skipRebalancing(), pending_tenant_id_,
-      pending_initiator_worker_id_, pending_initiator_connection_id_);
+      pending_initiator_worker_id_, pending_initiator_connection_id_,
+      /* counted_for_rebalancing= */ false, config_->onboarding());
   stats_.accepted_.inc();
   ENVOY_CONN_LOG(debug, "reverse_tunnel: registered tunnel socket for node '{}' cluster '{}'",
                  connection, pending_node_id_, pending_cluster_id_);

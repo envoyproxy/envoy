@@ -122,6 +122,8 @@ ReverseTunnelAcceptorExtension::ReverseTunnelAcceptorExtension(
       stat_prefix_(PROTOBUF_GET_STRING_OR_DEFAULT(config, stat_prefix, "reverse_tunnel_acceptor")),
       idle_close_stats_{ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(
           POOL_COUNTER_PREFIX(context.scope(), stat_prefix_ + ".idle_close"))},
+      onboarding_stats_{
+          ALL_REVERSE_TUNNEL_ONBOARDING_STATS(POOL_COUNTER_PREFIX(context.scope(), stat_prefix_))},
       max_connections_per_node_(config.max_connections_per_node()) {
   const uint32_t cfg_threshold = PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, ping_failure_threshold, 3);
   ping_failure_threshold_ = std::max<uint32_t>(1, cfg_threshold);

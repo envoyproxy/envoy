@@ -20,12 +20,14 @@
 #include "envoy/stats/stats_macros.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/thread_local/thread_local.h"
+#include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/config/utility.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/socket_interface.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_lifecycle_info.h"
+#include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/tunnel_onboarding_config.h"
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
@@ -54,6 +56,25 @@ class ReverseTunnelAcceptor;
 
 struct ReverseTunnelIdleCloseStats {
   ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(GENERATE_COUNTER_STRUCT)
+};
+
+/**
+ * Onboarding of parked tunnels into a reverse connection cluster's pool, rooted at <stat_prefix>.
+ */
+#define ALL_REVERSE_TUNNEL_ONBOARDING_STATS(COUNTER)                                               \
+  COUNTER(onboarded)                                                                               \
+  COUNTER(onboarding_refused)                                                                      \
+  COUNTER(onboarding_failed)                                                                       \
+  COUNTER(onboarding_backoff_overflow)                                                             \
+  COUNTER(onboarding_reserved)                                                                     \
+  COUNTER(onboarding_stale)                                                                        \
+  COUNTER(onboarding_disabled)                                                                     \
+  COUNTER(onboarding_superseded)                                                                   \
+  COUNTER(unsolicited_rping)                                                                       \
+  COUNTER(fallback_onboarded_node)
+
+struct ReverseTunnelOnboardingStats {
+  ALL_REVERSE_TUNNEL_ONBOARDING_STATS(GENERATE_COUNTER_STRUCT)
 };
 
 /**
@@ -158,6 +179,28 @@ public:
    * @return the process-wide counters of idle tunnel closes, under <stat_prefix>.idle_close.
    */
   ReverseTunnelIdleCloseStats& idleCloseStats() { return idle_close_stats_; }
+
+  /**
+   * @return the process-wide counters of tunnel onboarding, under <stat_prefix>.
+   */
+  ReverseTunnelOnboardingStats& onboardingStats() { return onboarding_stats_; }
+
+  /**
+   * @return the back-off table every worker's onboarding reads and writes.
+   */
+  TunnelOnboardingBackoff& onboardingBackoff() { return onboarding_backoff_; }
+
+  /**
+   * @return the registry of live onboarding configs, used on the main thread by the filter factory.
+   */
+  const std::shared_ptr<TunnelOnboardingRegistry>& onboardingRegistry() const {
+    return onboarding_registry_;
+  }
+
+  /**
+   * @return the cluster manager, through which a worker reaches its onboarding cluster.
+   */
+  Upstream::ClusterManager& clusterManager() const { return context_.clusterManager(); }
 
   /**
    * Synchronous version for admin API endpoints that require immediate response on reverse
@@ -326,6 +369,10 @@ private:
   ReverseTunnelAcceptor* socket_interface_;
   std::string stat_prefix_;
   ReverseTunnelIdleCloseStats idle_close_stats_;
+  ReverseTunnelOnboardingStats onboarding_stats_;
+  TunnelOnboardingBackoff onboarding_backoff_;
+  const std::shared_ptr<TunnelOnboardingRegistry> onboarding_registry_{
+      std::make_shared<TunnelOnboardingRegistry>()};
   uint32_t ping_failure_threshold_{3};
   bool enable_detailed_stats_{false};
   bool enable_tenant_isolation_{false};

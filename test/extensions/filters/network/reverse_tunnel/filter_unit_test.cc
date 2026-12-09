@@ -2,6 +2,7 @@
 
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/v3/upstream_reverse_connection_socket_interface.pb.h"
+#include "envoy/extensions/clusters/reverse_connection/v3/reverse_connection.pb.h"
 #include "envoy/extensions/filters/common/jwks/v3/jwt_handshake.pb.h"
 #include "envoy/extensions/filters/http/jwt_authn/v3/config.pb.h"
 #include "envoy/extensions/filters/network/reverse_tunnel/v3/reverse_tunnel.pb.h"
@@ -30,6 +31,7 @@ namespace ReverseConnection = Envoy::Extensions::Bootstrap::ReverseConnection;
 #include "test/mocks/reverse_tunnel_reporting_service/reporter.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/overload_manager.h"
+#include "test/mocks/ssl/mocks.h"
 #include "test/mocks/thread_local/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/registry.h"
@@ -3891,6 +3893,64 @@ TEST_F(ReverseTunnelJwtTest, LocalJwksEmptyRejectedAtConfigLoad) {
   jwt->mutable_local_jwks()->set_inline_string("");
   auto config_or_error = ReverseTunnelFilterConfig::create(cfg, factory_context_);
   EXPECT_FALSE(config_or_error.ok());
+}
+
+// An onboarding listener whose identity binding reads the peer certificate trusts it only once it
+// was validated, so a handshake with no TLS session or an unvalidated certificate is refused
+// before its identifiers are compared.
+TEST_F(ReverseTunnelFilterUnitTest, OnboardingPeerBindingRefusesAnUnvalidatedCertificate) {
+  auto& cluster_manager = factory_context_.server_factory_context_.cluster_manager_;
+  cluster_manager.initializeClusters({"responder"}, {});
+  auto info = cluster_manager.active_clusters_["responder"]->info_;
+  envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig
+      cluster_config;
+  cluster_config.set_onboarding(true);
+  auto cluster_type = std::make_unique<envoy::config::cluster::v3::Cluster::CustomClusterType>();
+  std::ignore = cluster_type->mutable_typed_config()->PackFrom(cluster_config);
+  info->cluster_type_ = std::move(cluster_type);
+  info->http2_options_.mutable_connection_keepalive()->mutable_interval()->set_seconds(4);
+  info->http2_options_.mutable_connection_keepalive()->mutable_timeout()->set_seconds(12);
+
+  envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel proto_config;
+  proto_config.set_request_path("/reverse_connections/request");
+  proto_config.set_request_method(envoy::config::core::v3::GET);
+  proto_config.mutable_validation()->set_node_id_format("%DOWNSTREAM_PEER_URI_SAN%");
+  proto_config.mutable_onboarding()->set_responder_cluster("responder");
+  proto_config.mutable_onboarding()->mutable_enabled()->mutable_default_value()->set_value(true);
+  proto_config.mutable_onboarding()->mutable_enabled()->set_runtime_key("onboarding.enabled");
+  Stats::ScopeSharedPtr listener_scope = stats_store_.createScope("listener.127.0.0.1_10000.");
+  ON_CALL(factory_context_, prefixedScope()).WillByDefault(ReturnRef(*listener_scope));
+  auto config = ReverseTunnelFilterConfig::create(proto_config, factory_context_);
+  ASSERT_OK(config);
+  ASSERT_TRUE((*config)->requireValidatedPeer());
+
+  const std::string request =
+      makeHttpRequestWithRtHeaders("GET", "/reverse_connections/request", "node", "c", "t");
+  const auto handshake = [&]() {
+    ReverseTunnelFilter filter(*config, *stats_store_.rootScope(), overload_manager_);
+    filter.initializeReadFilterCallbacks(callbacks_);
+    return driveFilterHandshake(filter, callbacks_, request);
+  };
+
+  // No TLS session.
+  EXPECT_CALL(callbacks_.connection_, ssl()).WillRepeatedly(Return(nullptr));
+  EXPECT_LOG_CONTAINS("debug", "handshake has no validated peer certificate",
+                      EXPECT_THAT(handshake(), testing::HasSubstr("403")));
+
+  // A certificate that did not pass validation.
+  auto unvalidated = std::make_shared<NiceMock<Ssl::MockConnectionInfo>>();
+  ON_CALL(*unvalidated, peerCertificateValidated()).WillByDefault(Return(false));
+  EXPECT_CALL(callbacks_.connection_, ssl()).WillRepeatedly(Return(unvalidated));
+  EXPECT_LOG_CONTAINS("debug", "handshake has no validated peer certificate",
+                      EXPECT_THAT(handshake(), testing::HasSubstr("403")));
+  EXPECT_EQ(handshakeCounter(stats_store_, "reverse_tunnel.handshake.validation_failed"), 2);
+
+  // A validated one reaches the identifier comparison, which this request then fails.
+  auto validated = std::make_shared<NiceMock<Ssl::MockConnectionInfo>>();
+  ON_CALL(*validated, peerCertificateValidated()).WillByDefault(Return(true));
+  EXPECT_CALL(callbacks_.connection_, ssl()).WillRepeatedly(Return(validated));
+  EXPECT_LOG_CONTAINS("debug", "node_id validation failed",
+                      EXPECT_THAT(handshake(), testing::HasSubstr("403")));
 }
 
 } // namespace

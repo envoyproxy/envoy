@@ -258,9 +258,10 @@ the handshake (empty when the initiator does not advertise them).
 
 * ``pool_to_upstream`` – the socket was handed off from the idle cache to the upstream connection pool.
 * ``onboarded`` – the socket was handed off from the idle cache to a reverse connection cluster's
-  pool as an idle connection, before any request used it. It appears only for a cluster that
-  onboards tunnels. Its later ``tunnel_closed`` event reads
-  ``socket_state`` ``in_use``, as for any handed-off socket. It records no ``cx_upgrade_time``,
+  pool as an idle connection by :ref:`onboarding <config_reverse_tunnel_onboarding>`, before any
+  request used it. It appears only for a cluster that onboards tunnels. Its later
+  ``tunnel_closed`` event reads ``socket_state`` ``in_use``, as for any handed-off socket. It
+  records no ``cx_upgrade_time``,
   which measures how long a socket waits for its first request, and records
   ``cx_post_upgrade_lifetime`` from the hand-off to its close.
 
@@ -315,6 +316,216 @@ shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idl
   idle_ping_write_failure, Counter, Idle tunnels closed because an ``RPING`` write failed.
   idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
   idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
+
+.. _config_reverse_tunnel_onboarding:
+
+Onboarding
+~~~~~~~~~~
+
+.. attention::
+
+   Onboarding is work in progress and is not covered by the threat model.
+
+A parked tunnel is checked only by ``RPING``, which the responder writes and the initiator echoes
+below its HTTP codec. The initiator has no check of its own inside the tunnel until a request
+arrives. A reverse tunnel listener that sets
+:ref:`onboarding <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.onboarding>`
+instead moves each tunnel into the named reverse connection cluster's HTTP/2 connection pool at the
+first ``RPING`` echo that answers an ``RPING`` the responder wrote. From then on the tunnel is an idle
+HTTP/2 connection: the cluster's ``connection_keepalive`` sends HTTP/2 ``PING`` from the responder,
+the initiator's HTTP connection manager keepalive sends it from the initiator, and ``RPING`` never
+runs on that tunnel again. Both checks cross every hop between the ends, as ``RPING`` does.
+
+.. code-block:: yaml
+
+   - name: envoy.filters.network.reverse_tunnel
+     typed_config:
+       "@type": type.googleapis.com/envoy.extensions.filters.network.reverse_tunnel.v3.ReverseTunnel
+       ping_interval: 10s
+       validation:
+         node_id_format: "%DOWNSTREAM_PEER_URI_SAN%"
+       onboarding:
+         responder_cluster: reverse_connection_cluster
+         min_idle_per_worker: 1
+         enabled:
+           default_value: true
+           runtime_key: reverse_tunnel.onboarding.enabled
+
+The named cluster must be a static reverse connection cluster that sets
+:ref:`onboarding <envoy_v3_api_field_extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig.onboarding>`,
+which requires explicit HTTP/2, a ``connection_keepalive`` with an ``interval``, an ``idle_timeout``
+of ``0s`` and default-priority ``max_connections`` limits for the cluster and per host:
+
+.. code-block:: yaml
+
+   name: reverse_connection_cluster
+   lb_policy: CLUSTER_PROVIDED
+   circuit_breakers:
+     thresholds:
+     - priority: DEFAULT
+       max_connections: 10000
+     per_host_thresholds:
+     - priority: DEFAULT
+       max_connections: 2
+   cluster_type:
+     name: envoy.clusters.reverse_connection
+     typed_config:
+       "@type": type.googleapis.com/envoy.extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig
+       host_id_format: "%REQ(x-computed-host-id)%"
+       onboarding: true
+   typed_extension_protocol_options:
+     envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+       "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+       common_http_protocol_options:
+         idle_timeout: 0s
+       explicit_http_config:
+         http2_protocol_options:
+           connection_keepalive:
+             interval: 4s
+             interval_jitter: {value: 10}
+             timeout: 12s
+
+**When a tunnel onboards.** An echo that arrives while the responder waits for the answer to its
+own ``RPING`` comes from the connection the initiator's listener accepted, so the next bytes the
+responder writes reach that connection, on a plaintext or a TLS data phase. A tunnel onboards in
+the same call that handles such an echo, if ``enabled`` holds, if back-off holds nothing for it and
+if its node keeps at least ``min_idle_per_worker`` other parked tunnels on the same worker. An
+``RPING`` outside a deadline window, such as a late echo after a miss or one the initiator sends
+on its own, resets the miss count as before, counts ``unsolicited_rping`` and never onboards. The
+responder counts the ``RPING`` messages it wrote that no echo has answered yet, and a tunnel
+onboards only at an answered echo that leaves none of them in flight, so no echo of an earlier
+``RPING`` can arrive on the pooled connection. While the round trip outlasts the ``RPING``
+interval, some ``RPING`` is always in flight and the tunnel stays parked. A tunnel the cluster
+refuses, for example at its circuit breakers, stays parked with ``RPING`` and tries again at its
+next answered echo. Onboarding logs ``socket_handoff`` with a ``handoff_kind`` of ``onboarded``.
+
+**Every initiator must serve HTTP/2.** Onboarding is HTTP/2 only, and every initiator that connects
+to an onboarding listener must serve HTTP/2 on its tunnels. An initiator that does not answers no
+HTTP/2 ``PING``, so the cluster's keepalive closes the tunnel and onboarding counts it in
+``onboarding_failed``. A raw TCP initiator whose ``tcp_proxy`` carries the tunnel would forward the
+HTTP/2 preface onboarding sends to its local service, so keep raw TCP initiators off onboarding
+listeners. A listener filter on the initiator side that peeks at a tunnel's first bytes, such as
+``tls_inspector``, always sees ``RPING`` first, since a tunnel is parked before it onboards.
+
+**Detection budget.** The cluster's ``connection_keepalive`` finds a silent onboarded tunnel within
+its ``interval``, the interval's jitter and its ``timeout``. Set the cluster's ``idle_timeout`` to
+``0s``, since an onboarded tunnel carries no request until one arrives. The initiator HTTP
+connection manager's ``http2_protocol_options.connection_keepalive`` gives the initiator its own
+check, and its ``common_http_protocol_options.idle_timeout``, an hour by default, closes an idle
+onboarded tunnel unless it is set to ``0s``. A ``PING`` can wait behind the responder's own data on
+a busy tunnel, so a short ``timeout`` can close a tunnel whose send queue holds more than it, while
+a long one finds a silent tunnel later. The pool's connection sends its first frames with its first
+keepalive ``PING`` or the first request, so the initiator's own keepalive starts then.
+
+An onboarded tunnel costs more than a parked one. On one worker, with a 10 s ``ping_interval``
+parked against a 4 s cluster keepalive with 10 percent jitter and a 12 s timeout and a 10 s
+initiator keepalive with a 15 s timeout, a benchmark of the tunnel's own state measured, as built,
+``responder_bytes_per_tunnel`` of about 33.1 KB and ``initiator_bytes_per_tunnel`` of about 32.6 KB
+per onboarded tunnel against about 2.3 KB and 4.8 KB parked, ``responder_wakeups_per_tunnel_s`` and
+``initiator_wakeups_per_tunnel_s`` of 0.56 and 0.41 against 0.18 and 0.09, and about seven times
+the ``cpu_us_per_tunnel_s``. Each end then uses about 0.3 to 0.4 KB less once the two ends have
+exchanged their HTTP/2 settings. The pool, the cluster's host and the initiator's connection
+manager add to the onboarded figures. A shorter keepalive interval finds a silent tunnel sooner and costs
+proportionally more wakeups.
+
+**Parked tunnels.** Onboarding fills only the cluster's default pool for the node. A request uses
+that pool only when it keys it: at the default route priority, with no upstream socket options,
+and with no transport socket options, that is no SNI, SAN or ALPN override and no hashable filter
+state. A request that keys any other pool needs a parked tunnel,
+so each node keeps ``min_idle_per_worker`` tunnels parked on each worker, one by default. The floor
+is per worker: a node needs more tunnels than the floor on a worker before any of them onboards
+there. Set it to ``0`` only when every request keys the default pool. A request whose pool misses
+on a node with onboarded tunnels counts ``fallback_onboarded_node``. An onboarded tunnel keeps its
+place in the per-worker count that rebalancing reads until it closes, so a redial still lands on
+the worker short of tunnels for that node. Requests routed by cluster identifier prefer a node with
+parked or onboarded tunnels on the worker. A verified node can claim any cluster identifier, so bind
+``validation.cluster_id_format`` too when requests are routed by cluster identifier. The floor counts
+the node's parked tunnels on the worker that are not draining and carry any onboarding config, not
+those a listener without onboarding accepted.
+
+**Connection limits.** With ``enable_connection_limit``, ``max_connections_per_node`` must exceed
+``min_idle_per_worker``, and onboarded tunnels count against it. Onboarding creates at most the
+cluster's default-priority ``max_connections`` hosts in total, one budget that every tenant and
+node shares, so the nodes of one tenant can use all of it, after which every other node's tunnels
+stay parked with ``RPING`` and count ``onboarding_refused``. A cluster with
+``enable_drain_with_goaway`` needs room in that limit for each draining tunnel's replacement.
+
+**Who may onboard.** An onboarded tunnel becomes a connection to the host its node identifier
+names, so the identifier must be bound to a verified source. The listener fails to load unless
+``validation.node_id_format``, or ``validation.tenant_id_format`` under tenant isolation, is
+exactly one ``%DYNAMIC_METADATA(...)%`` or ``%FILTER_STATE(...)%`` operator, or exactly
+``%DOWNSTREAM_PEER_URI_SAN%``, ``%DOWNSTREAM_PEER_DNS_SAN%`` or ``%DOWNSTREAM_PEER_SUBJECT%``, with
+no length suffix and nothing else. When any of the node, tenant or cluster formats contains
+``peer`` in any case, as a ``%DOWNSTREAM_PEER_...%`` operator, a ``%CEL(...)%`` peer attribute or
+a ``%COALESCE(...)%`` over a peer operator does, a handshake whose connection did not validate the
+peer certificate is rejected with ``403``. Dynamic metadata and filter state
+count as verified only when a filter or hop that verified the peer sets them, as
+``jwt_validator`` does for its claims; it publishes no claims for a missing or failed token, so a
+binding on them fails closed. PROXY protocol TLVs are controlled by the peer unless
+only a trusted hop can connect to the listener. When only the tenant is bound, any node identifier
+of that tenant can be claimed, as for a parked tunnel.
+
+**Back-off.** An onboarded tunnel that closes within the cluster keepalive's ``interval``, its
+jitter, its ``timeout`` and one second of onboarding counts ``onboarding_failed``, and its node
+backs off on every worker for one ``ping_interval`` with its jitter, ten seconds for a redial and
+that window, so a node with a single tunnel backs off too. When only the tenant is bound, the whole
+tenant backs off. The back-off table holds at most 4096 entries, and a full table refuses onboarding
+to every node it does not hold and counts ``onboarding_backoff_overflow``; those tunnels stay
+parked with ``RPING``.
+
+**Configuration updates.** One onboarding listener per cluster is supported. Listeners are not
+told apart: of the live onboarding configs for a cluster, the newest one that has accepted a tunnel
+onboards, the others' parked tunnels stay on ``RPING`` and count ``onboarding_stale``, and each
+change of that choice at an accepted tunnel counts ``onboarding_superseded``, with a warning logged
+once. With two listeners on one cluster the newer one onboards once it accepts a tunnel, whichever
+accepts first. Two filter chains of one listener that onboard into the same cluster fail to load
+when they are built in one listener build. An in-place update that adds a second such chain beside
+a kept one loads, and the two behave as two listeners do, the newer chain onboarding once it
+accepts a tunnel. An onboarding filter chain delivered by filter chain discovery, an onboarding
+filter config delivered after its listener initialized, and ``onboarding`` together with
+``custom_handshake`` fail to load.
+
+Each tunnel carries its listener's onboarding config. When an updated config for the same
+cluster, from an update of the listener or from a listener moved to another port, accepts a
+tunnel, tunnels parked under the old config stop onboarding with no wait on its drain and
+keep ``RPING`` until they redial. A tunnel the old version accepts late changes nothing. An update
+the listener rejects, or one that never warms, changes nothing. When the elected config's filter
+config is destroyed, the newest remaining config that has accepted a tunnel onboards again. An
+in-place update that keeps the onboarding filter chain unchanged and changes another chain leaves
+the kept chain onboarding.
+
+**Rollback.** ``enabled`` is required, and its ``runtime_key`` must be outside
+``envoy.reloadable_features.`` and ``envoy.restart_features.``. Setting the runtime key false stops
+new onboarding at once, and an answered echo while it is off counts ``onboarding_disabled``. Each
+onboarding config reads its own key, so for an immediate stop set false every runtime key that the
+listener's onboarding configs in use name, the draining versions' too. Unsetting ``onboarding``,
+removing the filter or its filter chain, or removing the listener stops onboarding when the old
+filter config is destroyed at the end of its drain; until then its parked tunnels can still
+onboard, so set the runtime keys false first for an immediate stop. Tunnels already onboarded stay
+in the pool, checked by HTTP/2 ``PING``, until they close. A listener identity on the network
+filter factory context is what would let an update that unsets ``onboarding`` stop it at once.
+
+.. _config_reverse_tunnel_onboarding_stats:
+
+Onboarding statistics
+^^^^^^^^^^^^^^^^^^^^^
+
+The upstream socket interface counts onboarding under ``<stat_prefix>.``, summed across workers.
+
+.. csv-table::
+  :header: Name, Type, Description
+  :widths: 1, 1, 2
+
+  onboarded, Counter, Tunnels moved into their cluster's pool.
+  onboarding_refused, Counter, "Answered echoes on a tunnel whose cluster refused it, or whose node backs off."
+  onboarding_failed, Counter, Onboarded tunnels that closed within the failure window.
+  onboarding_backoff_overflow, Counter, "Onboardings refused, or failures not held, because the back-off table was full."
+  onboarding_reserved, Counter, Answered echoes on a tunnel that the per-worker floor keeps parked.
+  onboarding_stale, Counter, "Answered echoes on a tunnel whose onboarding config is not the one elected for its cluster, or whose filter config is gone."
+  onboarding_disabled, Counter, Answered echoes on a tunnel while the ``enabled`` runtime flag is off.
+  onboarding_superseded, Counter, "Accepted tunnels that changed the onboarding config elected for their cluster."
+  unsolicited_rping, Counter, "RPING reads on a parked tunnel that answer no outstanding RPING."
+  fallback_onboarded_node, Counter, Pool misses for a node that has onboarded tunnels on the worker.
 
 .. _config_reverse_tunnel_network_filter:
 

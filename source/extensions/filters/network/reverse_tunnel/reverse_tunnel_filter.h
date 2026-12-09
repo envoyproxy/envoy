@@ -19,6 +19,7 @@
 #include "source/extensions/bootstrap/reverse_tunnel/common/handshake_responder.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/reverse_tunnel_acceptor.h"
+#include "source/extensions/bootstrap/reverse_tunnel/upstream_socket_interface/tunnel_onboarding_config.h"
 #include "source/extensions/filters/network/reverse_tunnel/jwt_handshake_validator.h"
 
 #include "absl/status/statusor.h"
@@ -127,7 +128,33 @@ public:
     return *handshake_configurator_;
   }
 
+  // Returns the onboarding config this listener's tunnels carry, or nullptr when it does not
+  // onboard.
+  const Bootstrap::ReverseConnection::TunnelOnboardingConfigConstSharedPtr& onboarding() const {
+    return onboarding_;
+  }
+
+  // Returns true when an identity binding reads the peer certificate, so a handshake must come
+  // over TLS with a peer certificate that passed validation.
+  bool requireValidatedPeer() const { return require_validated_peer_; }
+
+  // Called for each tunnel the filter accepts. Returns 1 if it changed the onboarding config
+  // elected for the cluster, 0 otherwise.
+  uint32_t onTunnelAccepted() const;
+
 private:
+  // Builds and registers the onboarding config if the listener onboards.
+  absl::Status registerWithListener(
+      const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
+      Server::Configuration::FactoryContext& context);
+
+  // Checks the onboarding config against the listener's validation, the bootstrap extension and
+  // the named cluster, then builds it.
+  absl::Status initOnboarding(
+      const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
+      Server::Configuration::FactoryContext& context,
+      Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension* extension);
+
   ReverseTunnelFilterConfig(
       const envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel& proto_config,
       Formatter::FormatterConstSharedPtr node_id_formatter,
@@ -161,6 +188,13 @@ private:
 
   Bootstrap::ReverseConnection::ResponderHandshakeConfiguratorConstSharedPtr
       handshake_configurator_;
+
+  // Onboarding, set only when the listener onboards.
+  Bootstrap::ReverseConnection::TunnelOnboardingConfigConstSharedPtr onboarding_;
+  // Registers the onboarding config with its cluster's other onboarding configs, and clears its
+  // validity flag when this filter config goes.
+  Bootstrap::ReverseConnection::TunnelOnboardingRegistrationPtr registration_;
+  bool require_validated_peer_{false};
 };
 
 using ReverseTunnelFilterConfigSharedPtr = std::shared_ptr<ReverseTunnelFilterConfig>;

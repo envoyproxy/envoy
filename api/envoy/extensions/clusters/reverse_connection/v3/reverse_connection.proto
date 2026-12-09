@@ -74,7 +74,6 @@ message ReverseConnectionClusterConfig {
   // (``:``) to avoid ambiguity.
   string tenant_id_format = 3 [(validate.rules).string = {max_len: 1024 ignore_empty: true}];
 
-  // [#not-implemented-hide:]
   // Lets a reverse tunnel listener move a parked tunnel into this cluster's pool as an idle
   // HTTP/2 connection to the tunnel's node, on the worker that holds the tunnel. Unset, or false,
   // means the cluster onboards no tunnel.
@@ -109,5 +108,8 @@ message ReverseConnectionClusterConfig {
   //
   // The initiator's HTTP connection manager closes an idle onboarded tunnel after its own
   // ``idle_timeout``, an hour by default, unless it is set to 0.
+  //
+  // A reverse tunnel listener names this cluster in
+  // :ref:`onboarding <envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.onboarding>`.
   bool onboarding = 4 [(xds.annotations.v3.field_status).work_in_progress = true];
 }

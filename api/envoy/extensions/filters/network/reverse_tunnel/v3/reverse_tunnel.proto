@@ -7,6 +7,9 @@ import "envoy/config/core/v3/extension.proto";
 import "envoy/extensions/filters/common/jwks/v3/jwt_handshake.proto";
 
 import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+
+import "xds/annotations/v3/status.proto";
 
 import "envoy/annotations/deprecation.proto";
 import "udpa/annotations/status.proto";
@@ -120,8 +123,30 @@ message HttpHandshakeConfig {
 // Configuration for the reverse tunnel network filter.
 // This filter handles reverse tunnel connection acceptance and rejection by processing
 // HTTP requests where required identification values are provided via HTTP headers.
-// [#next-free-field: 13]
+// [#next-free-field: 14]
 message ReverseTunnel {
+  // Moves each tunnel this listener accepts into a reverse connection cluster's HTTP/2 connection
+  // pool at the first ``RPING`` echo that answers an outstanding ``RPING``. From then on the
+  // cluster's HTTP/2 ``connection_keepalive`` checks the tunnel and ``RPING`` no longer runs on it.
+  // See :ref:`onboarding <config_reverse_tunnel_onboarding>`.
+  message Onboarding {
+    // Name of the reverse connection cluster whose pool takes the tunnels. It must be a static
+    // cluster of type ``envoy.clusters.reverse_connection`` that sets
+    // :ref:`onboarding <envoy_v3_api_field_extensions.clusters.reverse_connection.v3.ReverseConnectionClusterConfig.onboarding>`.
+    string responder_cluster = 1 [(validate.rules).string = {min_len: 1}];
+
+    // Number of tunnels of each node that stay parked with ``RPING`` on each worker, for requests
+    // whose connection pool onboarding does not fill. A tunnel onboards only while its node keeps at
+    // least this many other parked tunnels on the same worker. Defaults to 1.
+    google.protobuf.UInt32Value min_idle_per_worker = 2;
+
+    // Runtime flag that turns new onboarding on and off, so every onboarding listener can stop
+    // onboarding at once without a config update. ``runtime_key`` must be non-empty and outside
+    // ``envoy.reloadable_features.`` and ``envoy.restart_features.``. Tunnels already onboarded
+    // stay in the pool when it turns off.
+    config.core.v3.RuntimeFeatureFlag enabled = 3 [(validate.rules).message = {required: true}];
+  }
+
   // Ping interval for health checks on established reverse tunnel connections.
   // If not specified, defaults to ``2 seconds``.
   google.protobuf.Duration ping_interval = 1 [(validate.rules).duration = {
@@ -216,4 +241,10 @@ message ReverseTunnel {
   // limits, and ``handshake_timeout`` still apply.
   // [#extension-category: envoy.reverse_tunnel.responder_handshake]
   config.core.v3.TypedExtensionConfig custom_handshake = 12;
+
+  // Onboarding of accepted HTTP/2 tunnels into a reverse connection cluster's pool. Every
+  // initiator that connects to this listener must serve HTTP/2 on its tunnels. Requires
+  // ``validation`` to bind the node identifier, or the tenant identifier under tenant isolation, to
+  // a verified source, and cannot be set together with ``custom_handshake``.
+  Onboarding onboarding = 13 [(xds.annotations.v3.field_status).work_in_progress = true];
 }

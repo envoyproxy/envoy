@@ -10,6 +10,8 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/thread_local/mocks.h"
+#include "test/mocks/upstream/load_balancer.h"
+#include "test/mocks/upstream/thread_local_cluster.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -299,6 +301,77 @@ TEST_F(TestReverseTunnelAcceptor, IpFamilySupported) {
   EXPECT_TRUE(socket_interface_->ipFamilySupported(AF_INET));
   EXPECT_TRUE(socket_interface_->ipFamilySupported(AF_INET6));
   EXPECT_FALSE(socket_interface_->ipFamilySupported(AF_UNIX));
+}
+
+// A reverse connection cluster's per-worker load balancer, whose pool's connect takes the slotted
+// tunnel through the acceptor.
+class AcceptorOnboardingLoadBalancer : public Upstream::MockLoadBalancer, public TunnelOnboarding {
+public:
+  TunnelOnboardingResult onboardTunnel(const std::string&) override {
+    connect_();
+    return TunnelOnboardingResult::Onboarded;
+  }
+
+  std::function<void()> connect_;
+};
+
+TEST_F(TestReverseTunnelAcceptor, PoolMissOnANodeWithOnboardedTunnelsIsCounted) {
+  setupThreadLocalSlot();
+  NiceMock<Upstream::MockThreadLocalCluster> cluster;
+  AcceptorOnboardingLoadBalancer load_balancer;
+  ON_CALL(context_.cluster_manager_, getThreadLocalCluster(absl::string_view("responder")))
+      .WillByDefault(Return(&cluster));
+  ON_CALL(cluster, loadBalancer()).WillByDefault(ReturnRef(load_balancer));
+  auto* tls_socket_manager = socket_interface_->getLocalRegistry()->socketManager();
+  auto socket = createMockSocket(401);
+  auto& socket_io_handle = dynamic_cast<NiceMock<Network::MockIoHandle>&>(socket->ioHandle());
+  EXPECT_CALL(socket_io_handle, write(_)).WillOnce([](Buffer::Instance& buffer) {
+    const uint64_t length = buffer.length();
+    buffer.drain(length);
+    return Api::IoCallUint64Result{length, Api::IoError::none()};
+  });
+  tls_socket_manager->addConnectionSocket("test-node", "test-cluster", std::move(socket),
+                                          std::chrono::seconds(30), true, {}, {}, {}, false,
+                                          std::make_shared<const TunnelOnboardingConfig>(
+                                              "responder", 0, std::chrono::milliseconds(1000),
+                                              std::chrono::milliseconds(20000), false, nullptr));
+  auto address = createAddressWithLogicalName("test-node");
+  Network::SocketCreationOptions options;
+  Network::IoHandlePtr onboarded;
+  load_balancer.connect_ = [&]() {
+    onboarded = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
+  };
+
+  // The echo answers the RPING the worker wrote, so the tunnel onboards.
+  tls_socket_manager->sendPingForConnection(401);
+  NiceMock<Network::MockIoHandle> echo;
+  EXPECT_CALL(echo, fdDoNotUse()).WillRepeatedly(Return(401));
+  EXPECT_CALL(echo, read(_, _)).WillOnce([](Buffer::Instance& buffer, std::optional<uint64_t>) {
+    buffer.add("RPING");
+    return Api::IoCallUint64Result{5, Api::IoError::none()};
+  });
+  tls_socket_manager->onPingResponse(echo);
+  ASSERT_NE(dynamic_cast<UpstreamReverseConnectionIOHandle*>(onboarded.get()), nullptr);
+  EXPECT_TRUE(tls_socket_manager->hasOnboardedSockets("test-node"));
+  EXPECT_EQ(TestUtility::findCounter(stats_store_, "test_scope.test_prefix.onboarded")->value(), 1);
+
+  // A request whose pool has no room on the onboarded connection finds no parked tunnel.
+  auto fallback = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
+  EXPECT_EQ(dynamic_cast<UpstreamReverseConnectionIOHandle*>(fallback.get()), nullptr);
+  EXPECT_EQ(TestUtility::findCounter(stats_store_, "test_scope.test_prefix.fallback_onboarded_node")
+                ->value(),
+            1);
+
+  // A node with no onboarded tunnel counts only the plain fallback.
+  auto other = socket_interface_->socket(Network::Socket::Type::Stream,
+                                         createAddressWithLogicalName("other-node"), options);
+  EXPECT_EQ(TestUtility::findCounter(stats_store_, "test_scope.test_prefix.fallback_onboarded_node")
+                ->value(),
+            1);
+  EXPECT_EQ(
+      TestUtility::findCounter(stats_store_, "test_scope.test_prefix.fallback_no_reverse_socket")
+          ->value(),
+      2);
 }
 
 } // namespace ReverseConnection

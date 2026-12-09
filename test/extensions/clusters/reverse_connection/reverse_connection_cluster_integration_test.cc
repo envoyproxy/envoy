@@ -1705,6 +1705,236 @@ typed_config:
                                std::chrono::milliseconds(5000));
 }
 
+// Onboarding of the tunnel into the reverse connection cluster's pool at its first answered RPING
+// echo, on a plaintext or a TLS data phase, with the initiator's own HTTP connection manager
+// serving the tunnel.
+class ReverseConnectionOnboardingIntegrationTest : public ReverseConnectionClusterIntegrationTest {
+protected:
+  // Binds the node identifier to filter state the listener sets, onboards into
+  // reverse_connection_cluster with no parked tunnel kept, and gives that cluster the shape
+  // onboarding needs.
+  static void enableOnboarding(envoy::config::bootstrap::v3::Bootstrap& bootstrap,
+                               const std::string& node_id) {
+    auto* listeners = bootstrap.mutable_static_resources()->mutable_listeners();
+    for (auto& listener : *listeners) {
+      if (listener.name() != "tunnel_listener") {
+        continue;
+      }
+      auto* chain = listener.mutable_filter_chains(0);
+      envoy::config::listener::v3::Filter set_filter_state;
+      TestUtility::loadFromYaml(fmt::format(R"EOF(
+name: envoy.filters.network.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
+  on_new_connection:
+  - object_key: expected_node_id
+    factory_key: envoy.string
+    format_string:
+      text_format_source:
+        inline_string: "{}"
+)EOF",
+                                            node_id),
+                                set_filter_state);
+      auto* filters = chain->mutable_filters();
+      filters->Add()->Swap(&set_filter_state);
+      // Move the new filter in front of the reverse tunnel filter.
+      for (int i = filters->size() - 1; i > 0; --i) {
+        filters->SwapElements(i, i - 1);
+      }
+      auto* rt_filter = chain->mutable_filters(1);
+      envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel rt_config;
+      ASSERT_TRUE(rt_filter->typed_config().UnpackTo(&rt_config));
+      rt_config.mutable_validation()->set_node_id_format("%FILTER_STATE(expected_node_id:PLAIN)%");
+      rt_config.mutable_onboarding()->set_responder_cluster("reverse_connection_cluster");
+      rt_config.mutable_onboarding()->mutable_min_idle_per_worker()->set_value(0);
+      rt_config.mutable_onboarding()->mutable_enabled()->mutable_default_value()->set_value(true);
+      rt_config.mutable_onboarding()->mutable_enabled()->set_runtime_key(
+          "reverse_tunnel.onboarding_enabled");
+      ASSERT_TRUE(rt_filter->mutable_typed_config()->PackFrom(rt_config));
+    }
+    for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+      if (cluster.name() != "reverse_connection_cluster") {
+        continue;
+      }
+      envoy::extensions::clusters::reverse_connection::v3::ReverseConnectionClusterConfig rc_config;
+      ASSERT_TRUE(cluster.cluster_type().typed_config().UnpackTo(&rc_config));
+      rc_config.set_onboarding(true);
+      ASSERT_TRUE(cluster.mutable_cluster_type()->mutable_typed_config()->PackFrom(rc_config));
+      TestUtility::loadFromYaml(R"EOF(
+thresholds:
+- priority: DEFAULT
+  max_connections: 100
+per_host_thresholds:
+- priority: DEFAULT
+  max_connections: 4
+)EOF",
+                                *cluster.mutable_circuit_breakers());
+      envoy::extensions::upstreams::http::v3::HttpProtocolOptions http_options;
+      TestUtility::loadFromYaml(R"EOF(
+common_http_protocol_options:
+  idle_timeout: 0s
+explicit_http_config:
+  http2_protocol_options:
+    connection_keepalive:
+      interval: 4s
+      timeout: 12s
+)EOF",
+                                http_options);
+      ASSERT_TRUE((*cluster.mutable_typed_extension_protocol_options())
+                      ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                          .PackFrom(http_options));
+    }
+  }
+
+  static void addTunnelTls(envoy::config::listener::v3::FilterChain* chain,
+                           const std::string& rundir) {
+    auto* transport_socket = chain->mutable_transport_socket();
+    transport_socket->set_name("envoy.transport_sockets.tls");
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    auto* tls_cert = tls_context.mutable_common_tls_context()->add_tls_certificates();
+    tls_cert->mutable_certificate_chain()->set_filename(
+        rundir + "/test/config/integration/certs/servercert.pem");
+    tls_cert->mutable_private_key()->set_filename(rundir +
+                                                  "/test/config/integration/certs/serverkey.pem");
+    tls_context.mutable_require_client_certificate()->set_value(true);
+    tls_context.mutable_common_tls_context()
+        ->mutable_validation_context()
+        ->mutable_trusted_ca()
+        ->set_filename(rundir + "/test/config/integration/certs/cacert.pem");
+    tls_context.mutable_common_tls_context()->add_alpn_protocols("http/1.1");
+    std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
+  }
+
+  static void addInitiatorTls(envoy::config::cluster::v3::Cluster* cluster,
+                              const std::string& rundir) {
+    auto* transport_socket = cluster->mutable_transport_socket();
+    transport_socket->set_name("envoy.transport_sockets.tls");
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_context;
+    auto* tls_cert = tls_context.mutable_common_tls_context()->add_tls_certificates();
+    tls_cert->mutable_certificate_chain()->set_filename(
+        rundir + "/test/config/integration/certs/clientcert.pem");
+    tls_cert->mutable_private_key()->set_filename(rundir +
+                                                  "/test/config/integration/certs/clientkey.pem");
+    tls_context.mutable_common_tls_context()
+        ->mutable_validation_context()
+        ->mutable_trusted_ca()
+        ->set_filename(rundir + "/test/config/integration/certs/cacert.pem");
+    tls_context.mutable_common_tls_context()->add_alpn_protocols("http/1.1");
+    std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
+  }
+
+  // A TLS session between the reverse connection cluster and the initiator's listener, which
+  // starts on the tunnel right after the echo that onboards it.
+  static void addDataPhaseTls(envoy::config::bootstrap::v3::Bootstrap& bootstrap,
+                              const std::string& rundir) {
+    for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+      if (cluster.name() == "reverse_connection_cluster") {
+        auto* transport_socket = cluster.mutable_transport_socket();
+        transport_socket->set_name("envoy.transport_sockets.tls");
+        envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext ctx;
+        ctx.mutable_common_tls_context()
+            ->mutable_validation_context()
+            ->mutable_trusted_ca()
+            ->set_filename(rundir + "/test/config/integration/certs/cacert.pem");
+        ctx.mutable_common_tls_context()->add_alpn_protocols("h2");
+        std::ignore = transport_socket->mutable_typed_config()->PackFrom(ctx);
+      }
+    }
+    for (auto& listener : *bootstrap.mutable_static_resources()->mutable_listeners()) {
+      if (listener.name() == "reverse_conn_listener") {
+        auto* transport_socket = listener.mutable_filter_chains(0)->mutable_transport_socket();
+        transport_socket->set_name("envoy.transport_sockets.tls");
+        envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext ctx;
+        auto* cert = ctx.mutable_common_tls_context()->add_tls_certificates();
+        cert->mutable_certificate_chain()->set_filename(
+            rundir + "/test/config/integration/certs/servercert.pem");
+        cert->mutable_private_key()->set_filename(rundir +
+                                                  "/test/config/integration/certs/serverkey.pem");
+        ctx.mutable_common_tls_context()->add_alpn_protocols("h2");
+        std::ignore = transport_socket->mutable_typed_config()->PackFrom(ctx);
+      }
+    }
+  }
+
+  // The tunnel onboards before any request, and the first request then rides it.
+  void verifyRequestOnTheOnboardedTunnel(bool tls) {
+    const uint32_t tunnel_listener_port = reserveTunnelListenerPort();
+    const std::string loopback_addr = loopbackAddress();
+    const std::string rundir = TestEnvironment::runfilesDirectory();
+    config_helper_.addConfigModifier([this, tunnel_listener_port, loopback_addr, rundir,
+                                      tls](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      TunnelClusterModifier cluster_modifier;
+      TunnelListenerModifier listener_modifier;
+      if (tls) {
+        cluster_modifier = [rundir](envoy::config::cluster::v3::Cluster* cluster) {
+          addInitiatorTls(cluster, rundir);
+        };
+        listener_modifier = [rundir](envoy::config::listener::v3::FilterChain* chain) {
+          addTunnelTls(chain, rundir);
+        };
+      }
+      configureReverseTunnelSetup(bootstrap, loopback_addr, tunnel_listener_port, "test-node-id",
+                                  "test-cluster-id", "test-tenant-id", cluster_modifier,
+                                  listener_modifier, /*add_lua_host_id_filter=*/true,
+                                  /*ping_interval_seconds=*/1);
+      enableOnboarding(bootstrap, "test-node-id");
+      if (tls) {
+        addDataPhaseTls(bootstrap, rundir);
+      }
+    });
+    initialize();
+    registerTestServerPorts({"tunnel_listener", "egress_listener"});
+
+    // The responder's first RPING, the initiator's echo, then the pool's connection on the tunnel.
+    test_server_->waitForCounter("reverse_tunnel_acceptor.onboarded", Eq(1),
+                                 std::chrono::seconds(10));
+    test_server_->waitForCounter("cluster.reverse_connection_cluster.upstream_cx_total", Eq(1));
+    test_server_->waitForCounter("http.reverse_conn_initiator.downstream_cx_http2_total", Eq(1));
+    if (tls) {
+      // The data phase ran its own TLS session over the onboarded tunnel.
+      test_server_->waitForCounter("cluster.reverse_connection_cluster.ssl.handshake", Eq(1));
+    }
+
+    codec_client_ = makeHttpConnection(lookupPort("egress_listener"));
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+    upstream_request_->encodeHeaders(default_response_headers_, false);
+    upstream_request_->encodeData("onboarded-body", true);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ("onboarded-body", response->body());
+
+    // The request took the onboarded connection, with no other tunnel and no fallback connect.
+    EXPECT_EQ(
+        1, test_server_->counter("cluster.reverse_connection_cluster.upstream_cx_total")->value());
+    EXPECT_EQ(0, test_server_->counter("reverse_tunnel_acceptor.onboarding_failed")->value());
+    EXPECT_EQ(nullptr, test_server_->counter("reverse_tunnel_acceptor.fallback_no_reverse_socket"));
+
+    cleanupUpstreamAndDownstream();
+    BufferingStreamDecoderPtr drain_response = IntegrationUtil::makeSingleRequest(
+        lookupPort("admin"), "POST", "/drain_listeners", "", Http::CodecType::HTTP1, GetParam());
+    EXPECT_TRUE(drain_response->complete());
+    test_server_->waitForCounter("listener_manager.listener_stopped", Eq(3),
+                                 std::chrono::milliseconds(5000));
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, ReverseConnectionOnboardingIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(ReverseConnectionOnboardingIntegrationTest, PlaintextTunnelOnboardsWithNoPriorRequest) {
+  DISABLE_IF_ADMIN_DISABLED;
+  verifyRequestOnTheOnboardedTunnel(/*tls=*/false);
+}
+
+TEST_P(ReverseConnectionOnboardingIntegrationTest, TlsTunnelOnboardsWithNoPriorRequest) {
+  DISABLE_IF_ADMIN_DISABLED;
+  verifyRequestOnTheOnboardedTunnel(/*tls=*/true);
+}
+
 } // namespace
 } // namespace ReverseConnection
 } // namespace Clusters

@@ -109,6 +109,11 @@ ReverseTunnelAcceptor::socket(Envoy::Network::Socket::Type socket_type,
                                                                            node_id, *tls_registry);
       return io_handle;
     }
+    // The node's onboarded sockets sit in a pool this connect's request did not key, or that is
+    // full.
+    if (extension_ != nullptr && socket_manager->hasOnboardedSockets(node_id)) {
+      extension_->onboardingStats().fallback_onboarded_node_.inc();
+    }
   }
 
   // No sockets available, fallback to standard socket interface.
