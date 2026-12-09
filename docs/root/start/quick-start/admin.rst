@@ -29,12 +29,11 @@ the administration server.
 The ``address`` key specifies the listening :ref:`address <envoy_v3_api_file_envoy/config/core/v3/address.proto>`
 which in this example configuration is ``127.0.0.1:9901``.
 
-.. literalinclude:: /_configs/repo/admin-interface.yaml
-   :language: yaml
-   :start-at: admin:
-   :end-before: allow_paths:
-   :emphasize-lines: 5-6
-   :caption: :download:`admin-interface.yaml </_configs/repo/admin-interface.yaml>`
+.. yamlinclude:: /_configs/repo/admin-interface.yaml
+   :path: admin.address
+   :emphasize:
+      socket_address.address
+      socket_address.port_value
 
 .. warning::
 
@@ -53,12 +52,9 @@ This is useful when the admin listener is used for limited purposes, such as a r
 Use ``prefix`` matchers for endpoints that are commonly queried with parameters (for example
 ``/stats?filter=...``).
 
-.. literalinclude:: /_configs/repo/admin-interface.yaml
-   :language: yaml
-   :start-at: admin:
-   :end-before: static_resources:
-   :emphasize-lines: 7-9
-   :caption: :download:`admin-interface.yaml </_configs/repo/admin-interface.yaml>`
+.. yamlinclude:: /_configs/repo/admin-interface.yaml
+   :path: admin
+   :emphasize: allow_paths
 
 
 ``stat_prefix``
@@ -76,11 +72,13 @@ In the :download:`envoy-demo.yaml <_include/envoy-demo.yaml>` the listener is co
 :ref:`stat_prefix <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.stat_prefix>`
 of ``ingress_http``.
 
-.. literalinclude:: _include/envoy-demo.yaml
-    :language: yaml
-    :linenos:
-    :lines: 1-29
-    :emphasize-lines: 13-14
+.. yamlinclude:: _include/envoy-demo.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize: stat_prefix
 
 .. _start_quick_start_admin_config_dump:
 

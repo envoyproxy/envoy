@@ -35,6 +35,7 @@
 #include "source/common/router/context_impl.h"
 #include "source/common/router/metadatamatchcriteria_impl.h"
 #include "source/common/router/upstream_request.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/symbol_table.h"
 #include "source/common/upstream/load_balancer_context_base.h"
 #include "source/common/upstream/upstream_factory_context_impl.h"
@@ -312,7 +313,9 @@ class Filter : Logger::Loggable<Logger::Id::router>,
 public:
   Filter(const FilterConfigSharedPtr& config, FilterStats& stats)
       : config_(config), stats_(stats),
-        reject_early_connect_data_enabled_(config->reject_connect_request_early_data_) {}
+        reject_early_connect_data_enabled_(config->reject_connect_request_early_data_),
+        drop_kept_body_(ENVOY_RUNTIME_FEATURE_ENABLED(
+            "envoy.reloadable_features.filter_manager_per_filter_buffer")) {}
 
   ~Filter() override;
 
@@ -565,6 +568,8 @@ protected:
   }
 
   uint64_t calculateEffectiveBufferLimit() const;
+  // Drops the request body kept for retries and internal redirects once they are given up.
+  void dropKeptBody(const Buffer::Instance* decoding_buffer, const Buffer::Instance& data);
 
 private:
   friend class UpstreamRequest;
@@ -603,6 +608,12 @@ private:
   bool maybeRetryReset(Http::StreamResetReason reset_reason, UpstreamRequest& upstream_request,
                        TimeoutRetry is_timeout_retry);
   uint32_t numRequestsAwaitingHeaders();
+  // Returns true if the downstream response has started and no upstream request is left. This is
+  // the state after an upstream HTTP filter local reply that is not retried completes the response
+  // while the request is still being decoded. There is nothing left to proxy the request to.
+  bool responseCompletedWithoutUpstreamRequest() const {
+    return downstream_response_started_ && upstream_requests_.empty();
+  }
   void onGlobalTimeout();
   void onRequestComplete();
   void onResponseTimeout();
@@ -633,6 +644,7 @@ private:
                                                 uint64_t status_code);
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
+  void completeRetry();
   void doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry);
   void continueDoRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry,
                        GenericConnPoolPtr generic_conn_pool);
@@ -660,7 +672,6 @@ private:
                                                    absl::string_view selection_details,
                                                    std::optional<Http::Code> failure_status);
 
-  RetryStatePtr retry_state_;
   const FilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* callbacks_{};
   RouteConstSharedPtr route_;
@@ -669,6 +680,7 @@ private:
   // is complete.
   absl::InlinedVector<Upstream::ClusterInfoConstSharedPtr, 4> expired_clusters_;
   Upstream::ClusterInfoConstSharedPtr cluster_;
+  RetryStatePtr retry_state_;
   std::unique_ptr<Stats::StatNameDynamicStorage> alt_stat_prefix_;
   const VirtualCluster* request_vcluster_{};
   RouteStatsContextOptRef route_stats_context_;
@@ -701,6 +713,8 @@ private:
 
   // Keep small members (bools and enums) at the end of class, to reduce alignment overhead.
   uint64_t request_body_buffer_limit_{std::numeric_limits<uint64_t>::max()};
+  // Bytes this filter added to the decoding buffer to keep the request body. See dropKeptBody().
+  uint64_t kept_body_length_{};
   uint32_t attempt_count_{0};
   uint32_t pending_retries_{0};
   Http::Code timeout_response_code_ = Http::Code::GatewayTimeout;
@@ -725,7 +739,14 @@ private:
   // Cached runtime flag value for reject_early_connect_data to avoid evaluating it on every data
   // chunk.
   bool reject_early_connect_data_enabled_ : 1 = false;
+  // Latched from the per-filter buffer flag when the router is created, which may differ from the
+  // value the filter manager latched for the stream. With per-filter buffers, the body kept for
+  // retries stays in the router's own buffer and counts towards the stream buffer limit until it is
+  // dropped. See dropKeptBody().
+  bool drop_kept_body_ : 1 = false;
   bool saw_local_reply_ : 1 = false;
+  bool retry_complete_ : 1 = false;
+  bool destroyed_ : 1 = false;
 };
 
 class ProdFilter : public Filter {

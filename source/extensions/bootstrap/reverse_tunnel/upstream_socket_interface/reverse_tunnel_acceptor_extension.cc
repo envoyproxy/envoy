@@ -119,8 +119,10 @@ ReverseTunnelAcceptorExtension::ReverseTunnelAcceptorExtension(
         UpstreamReverseConnectionSocketInterface& config)
     : Envoy::Network::SocketInterfaceExtension(sock_interface), context_(context),
       socket_interface_(&sock_interface),
+      stat_prefix_(PROTOBUF_GET_STRING_OR_DEFAULT(config, stat_prefix, "reverse_tunnel_acceptor")),
+      idle_close_stats_{ALL_REVERSE_TUNNEL_IDLE_CLOSE_STATS(
+          POOL_COUNTER_PREFIX(context.scope(), stat_prefix_ + ".idle_close"))},
       max_connections_per_node_(config.max_connections_per_node()) {
-  stat_prefix_ = PROTOBUF_GET_STRING_OR_DEFAULT(config, stat_prefix, "reverse_tunnel_acceptor");
   const uint32_t cfg_threshold = PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, ping_failure_threshold, 3);
   ping_failure_threshold_ = std::max<uint32_t>(1, cfg_threshold);
   enable_detailed_stats_ = config.enable_detailed_stats();
@@ -380,14 +382,15 @@ absl::flat_hash_map<std::string, uint64_t> ReverseTunnelAcceptorExtension::getCr
 void ReverseTunnelAcceptorExtension::updateConnectionStats(const std::string& node_id,
                                                            const std::string& cluster_id,
                                                            bool increment,
-                                                           bool tenant_isolation_enabled) {
+                                                           bool tenant_isolation_enabled,
+                                                           bool emit_detailed_stats) {
   // Update per-worker aggregate metrics.
   updatePerWorkerAggregateMetrics(node_id, cluster_id, increment);
 
-  // Check if reverse tunnel detailed stats are enabled via configuration flag.
-  // If detailed stats disabled, don't collect any stats and return early.
-  // Stats collection can consume significant memory when the number of nodes/clusters is high.
-  if (!enable_detailed_stats_) {
+  // Check if reverse tunnel detailed stats are enabled via configuration flag and allowed by the
+  // accepting filter. If disabled, skip per-node/per-cluster gauge creation to bound memory when
+  // high-churn ephemeral nodes connect.
+  if (!enable_detailed_stats_ || !emit_detailed_stats) {
     return;
   }
 

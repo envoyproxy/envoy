@@ -222,7 +222,7 @@ void RouterCheckTool::sendLocalReply(ToolConfig& tool_config,
   Envoy::Http::Utility::LocalReplyData local_reply_data{
       is_grpc, entry.responseCode(), direct_response_body, std::nullopt, is_head_request};
 
-  Envoy::Http::Utility::sendLocalReply(false, encode_functions, local_reply_data);
+  Envoy::Http::Utility::sendLocalReply([]() { return false; }, encode_functions, local_reply_data);
 }
 
 RouterCheckTool::RouterCheckTool(

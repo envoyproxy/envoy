@@ -230,6 +230,17 @@ TEST(TagExtractorTest, DefaultTagExtractors) {
   regex_tester.testRegex("listener.admin.ssl.ciphers.AES256-SHA", "listener.admin.ssl.ciphers",
                          {cipher_name});
 
+  // HelloRetryRequests, by curve
+  Tag curve_name;
+  curve_name.name_ = tag_names.SSL_CURVE;
+  curve_name.value_ = "P-384";
+
+  listener_address.value_ = "127.0.0.1_0";
+  regex_tester.testRegex("listener.127.0.0.1_0.ssl.hello_retry_requests.P-384",
+                         "listener.ssl.hello_retry_requests", {listener_address, curve_name});
+  regex_tester.testRegex("cluster.ratelimit.ssl.hello_retry_requests.P-384",
+                         "cluster.ssl.hello_retry_requests", {cluster_tag, curve_name});
+
   // Mongo
   Tag mongo_prefix;
   mongo_prefix.name_ = tag_names.MONGO_PREFIX;
@@ -634,6 +645,42 @@ TEST(TagExtractorTest, ExtAuthzTagExtractors) {
                          {listener_http_prefix, ext_authz_prefix});
   regex_tester.testRegex("cluster.grpc_cluster.ext_authz.authpfx.ok", "cluster.ext_authz.ok",
                          {grpc_cluster, ext_authz_prefix});
+}
+
+TEST(TagExtractorTest, GoogleGrpcClientPrefixTagExtractors) {
+  DefaultTagRegexTester tester;
+  const auto& names = Config::TagNames::get();
+  const Tag client{names.GOOGLE_GRPC_CLIENT_PREFIX, "control.example"};
+  const Tag secret{names.XDS_RESOURCE_NAME, "cert"};
+
+  tester.testRegex("grpc.accesslog.streams_closed_14", "grpc.streams_closed_14",
+                   {{names.GOOGLE_GRPC_CLIENT_PREFIX, "accesslog"}});
+  tester.testRegex("listener_manager.lds.grpc.control.example.streams_total",
+                   "listener_manager.lds.grpc.streams_total", {client});
+  tester.testRegex("sds.cert.grpc.control.example.streams_closed_12", "sds.grpc.streams_closed_12",
+                   {secret, client});
+  tester.testRegex(
+      "extension_config_discovery.http_filter.payments.v1.grpc.control.example.streams_total",
+      "extension_config_discovery.http_filter.payments.v1.grpc.streams_total", {client});
+
+  tester.testRegex("listener_manager.lds.grpc.control.example.google_grpc_client_creation",
+                   "listener_manager.lds.grpc.google_grpc_client_creation", {client});
+
+  // A resource can contain ".grpc." even when the metric is unrelated to the gRPC client.
+  tester.testRegex("sds.cert.grpc.prod.key_rotation_failed", "sds.grpc.prod.key_rotation_failed",
+                   {secret});
+  tester.testRegex("extension_config_discovery.http_filter.payments.grpc.prod.config_reload",
+                   "extension_config_discovery.http_filter.payments.grpc.prod.config_reload", {});
+  tester.testRegex("listener_manager.lds.grpc.control.example.streams_closed_invalid",
+                   "listener_manager.lds.grpc.control.example.streams_closed_invalid", {});
+
+  // The flat name cannot distinguish resource "cert" / client "prod.grpc.control" from
+  // resource "cert.grpc.prod" / client "control".
+  tester.testRegex("sds.cert.grpc.prod.grpc.control.streams_total",
+                   "sds.grpc.prod.grpc.control.streams_total", {secret});
+  tester.testRegex(
+      "extension_config_discovery.http_filter.payments.grpc.grpc.control.streams_closed_0",
+      "extension_config_discovery.http_filter.payments.grpc.grpc.control.streams_closed_0", {});
 }
 
 TEST(TagExtractorTest, ExtractRegexPrefix) {

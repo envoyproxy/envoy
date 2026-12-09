@@ -35,6 +35,7 @@
 #include "quiche/quic/test_tools/quic_test_utils.h"
 
 using testing::_;
+using testing::AnyNumber;
 using testing::Return;
 
 namespace Envoy {
@@ -100,6 +101,11 @@ private:
   uint32_t num_packets_received_{0};
 };
 
+class MockQuicClientHttpConnectionCallbacks : public Http::MockServerConnectionCallbacks {
+public:
+  MOCK_METHOD(void, onMaxStreamsChanged, (uint32_t num_streams), (override));
+};
+
 class EnvoyQuicClientSessionTest
     : public testing::TestWithParam<std::tuple<quic::ParsedQuicVersion, bool>> {
 public:
@@ -131,6 +137,7 @@ public:
     if (quiche_handles_migration_) {
       migration_config_.allow_port_migration = true;
     }
+    EXPECT_CALL(http_connection_callbacks_, onMaxStreamsChanged(_)).Times(AnyNumber());
   }
 
   void SetUp() override {
@@ -174,6 +181,8 @@ public:
 
     envoy_quic_session_->Initialize();
     setQuicConfigWithDefaultValues(envoy_quic_session_->config());
+    quic::test::QuicConfigPeer::SetReceivedMaxBidirectionalStreams(
+        envoy_quic_session_->config(), received_max_bidirectional_streams_);
     quic::test::QuicConfigPeer::SetReceivedStatelessResetToken(
         envoy_quic_session_->config(),
         quic::QuicUtils::GenerateStatelessResetToken(quic::test::TestConnectionId()));
@@ -233,7 +242,8 @@ protected:
   Network::TransportSocketOptionsConstSharedPtr transport_socket_options_;
   std::unique_ptr<EnvoyQuicClientSession> envoy_quic_session_;
   Network::MockConnectionCallbacks network_connection_callbacks_;
-  Http::MockServerConnectionCallbacks http_connection_callbacks_;
+  MockQuicClientHttpConnectionCallbacks http_connection_callbacks_;
+  uint32_t received_max_bidirectional_streams_{quic::kDefaultMaxStreamsPerConnection};
   testing::StrictMock<Stats::MockCounter> read_total_;
   testing::StrictMock<Stats::MockGauge> read_current_;
   testing::StrictMock<Stats::MockCounter> write_total_;
@@ -811,6 +821,67 @@ TEST_P(EnvoyQuicClientSessionTest, SetSocketOption) {
   EXPECT_FALSE(envoy_quic_session_->setSocketOption(sockopt_name, sockopt_val));
 }
 
+class EnvoyQuicClientSessionZeroStreamLimitTest : public EnvoyQuicClientSessionTest {
+public:
+  void SetUp() override {
+    received_max_bidirectional_streams_ = 0;
+    EXPECT_CALL(http_connection_callbacks_, onMaxStreamsChanged(0)).Times(testing::AtLeast(1));
+    EnvoyQuicClientSessionTest::SetUp();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionZeroStreamLimitTests,
+                         EnvoyQuicClientSessionZeroStreamLimitTest,
+                         testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
+                                          testing::Bool()));
+
+// A peer limit of zero does not raise the outgoing stream limit in QUICHE, so it never calls
+// OnCanCreateNewOutgoingStream(). The pool must still learn the limit, because during 0-RTT it
+// would otherwise keep its optimistic capacity and attach a stream QUICHE has no ID for.
+TEST_P(EnvoyQuicClientSessionZeroStreamLimitTest, ReportsZeroStreamLimitOnConfigNegotiated) {
+  testing::Mock::VerifyAndClearExpectations(&http_connection_callbacks_);
+}
+
+class EnvoyQuicClientSessionZeroStreamLimitGuardDisabledTest : public EnvoyQuicClientSessionTest {
+public:
+  void SetUp() override {
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.quic_report_zero_stream_limit_before_handshake", "false"}});
+    received_max_bidirectional_streams_ = 0;
+    EXPECT_CALL(http_connection_callbacks_, onMaxStreamsChanged(0)).Times(0);
+    EnvoyQuicClientSessionTest::SetUp();
+  }
+
+private:
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionZeroStreamLimitGuardDisabledTests,
+                         EnvoyQuicClientSessionZeroStreamLimitGuardDisabledTest,
+                         testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
+                                          testing::Bool()));
+
+TEST_P(EnvoyQuicClientSessionZeroStreamLimitGuardDisabledTest, DoesNotReportZeroStreamLimit) {
+  testing::Mock::VerifyAndClearExpectations(&http_connection_callbacks_);
+}
+
+class EnvoyQuicClientSessionNonZeroStreamLimitTest : public EnvoyQuicClientSessionTest {
+public:
+  void SetUp() override {
+    EXPECT_CALL(http_connection_callbacks_, onMaxStreamsChanged(0)).Times(0);
+    EnvoyQuicClientSessionTest::SetUp();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(EnvoyQuicClientSessionNonZeroStreamLimitTests,
+                         EnvoyQuicClientSessionNonZeroStreamLimitTest,
+                         testing::Combine(testing::ValuesIn(quic::CurrentSupportedHttp3Versions()),
+                                          testing::Bool()));
+
+TEST_P(EnvoyQuicClientSessionNonZeroStreamLimitTest, DoesNotReportZeroStreamLimit) {
+  testing::Mock::VerifyAndClearExpectations(&http_connection_callbacks_);
+}
+
 class EnvoyQuicClientSessionDisallowMmsgTest : public EnvoyQuicClientSessionTest {
 public:
   EnvoyQuicClientSessionDisallowMmsgTest()
@@ -986,6 +1057,96 @@ TEST_P(EnvoyQuicClientSessionTest, ScopedIpv6PortMigrationCrash) {
   // (invalid ipv6 address 'fe80::1%1') and fail the test.
   // SPELLCHECKER(on)
   EXPECT_NO_THROW(quic_connection_->OnPathDegradingDetected());
+}
+
+class FailSocketOsSysCalls : public Api::OsSysCallsImpl {
+public:
+  Api::SysCallSocketResult socket(int, int, int) override { return {-1, SOCKET_ERROR_NOT_SUP}; }
+};
+
+class MockPathContextCreationResultDelegate
+    : public quic::QuicPathContextFactory::CreationResultDelegate {
+public:
+  MOCK_METHOD(void, OnCreationSucceeded,
+              (std::unique_ptr<quic::QuicClientPathValidationContext> context), (override));
+  MOCK_METHOD(void, OnCreationFailed, (quic::QuicNetworkHandle network, absl::string_view error),
+              (override));
+};
+
+TEST_P(EnvoyQuicClientSessionTest, PortMigrationSocketCreationFailure) {
+  quic::QuicNewConnectionIdFrame frame;
+  frame.connection_id = quic::test::TestConnectionId(1234);
+  ASSERT_NE(frame.connection_id, quic_connection_->connection_id());
+  frame.stateless_reset_token = quic::QuicUtils::GenerateStatelessResetToken(frame.connection_id);
+  frame.retire_prior_to = 0u;
+  frame.sequence_number = 1u;
+  quic_connection_->OnNewConnectionIdFrame(frame);
+  quic_connection_->SetSelfAddress(envoyIpAddressToQuicSocketAddress(self_addr_->ip()));
+
+  FailSocketOsSysCalls fail_os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector{&fail_os_sys_calls};
+
+  EXPECT_ENVOY_BUG(
+      {
+        quic_connection_->OnPathDegradingDetected();
+        EXPECT_FALSE(envoy_quic_session_->HasPendingPathValidation());
+        EXPECT_TRUE(quic_connection_->connected());
+      },
+      "socket(2) failed");
+}
+
+TEST_P(EnvoyQuicClientSessionTest, PathValidationSocketSetupFailure) {
+  quic::QuicNewConnectionIdFrame frame;
+  frame.connection_id = quic::test::TestConnectionId(1234);
+  ASSERT_NE(frame.connection_id, quic_connection_->connection_id());
+  frame.stateless_reset_token = quic::QuicUtils::GenerateStatelessResetToken(frame.connection_id);
+  frame.retire_prior_to = 0u;
+  frame.sequence_number = 1u;
+  quic_connection_->OnNewConnectionIdFrame(frame);
+  quic_connection_->SetSelfAddress(envoyIpAddressToQuicSocketAddress(self_addr_->ip()));
+
+  auto socket_option = std::make_shared<testing::NiceMock<Network::MockSocketOption>>();
+  quic_connection_->connectionSocket()->addOption(socket_option);
+  EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+      .WillOnce(Return(false));
+
+  quic_connection_->OnPathDegradingDetected();
+  EXPECT_FALSE(envoy_quic_session_->HasPendingPathValidation());
+  EXPECT_TRUE(quic_connection_->connected());
+
+  if (quiche_handles_migration_) {
+    EnvoyQuicClientConnection::EnvoyQuicMigrationHelper& migration_helper =
+        quic_connection_->getOrCreateMigrationHelper(writer_factory_, quic::kInvalidNetworkHandle,
+                                                     {});
+    std::unique_ptr<quic::QuicPathContextFactory> path_context_factory =
+        migration_helper.CreateQuicPathContextFactory();
+
+    // When network != kInvalidNetworkHandle and STATE_PREBIND fails, new_local_address remains
+    // nullptr; CreatePathValidationContext must invoke OnCreationFailed instead of dereferencing
+    // nullptr.
+    auto delegate = std::make_unique<testing::StrictMock<MockPathContextCreationResultDelegate>>();
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*delegate, OnCreationFailed(1, _));
+    path_context_factory->CreatePathValidationContext(
+        /*network=*/1, quic_connection_->peer_address(), std::move(delegate));
+
+    // Also verify STATE_LISTENING failure inside setUpConnectionSocket invokes OnCreationFailed.
+    auto listening_delegate =
+        std::make_unique<testing::StrictMock<MockPathContextCreationResultDelegate>>();
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_BOUND))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*socket_option,
+                setOption(_, envoy::config::core::v3::SocketOption::STATE_LISTENING))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*listening_delegate, OnCreationFailed(quic::kInvalidNetworkHandle, _));
+    path_context_factory->CreatePathValidationContext(quic::kInvalidNetworkHandle,
+                                                      quic_connection_->peer_address(),
+                                                      std::move(listening_delegate));
+    EXPECT_TRUE(quic_connection_->connected());
+  }
 }
 } // namespace Quic
 } // namespace Envoy

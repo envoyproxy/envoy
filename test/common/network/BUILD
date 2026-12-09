@@ -187,6 +187,7 @@ envoy_cc_test(
         "//source/common/network:socket_option_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/network:network_mocks",
+        "//test/test_common:test_runtime_lib",
     ],
 )
 

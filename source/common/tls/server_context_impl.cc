@@ -159,6 +159,16 @@ ServerContextImpl::ServerContextImpl(
     }
   }
 
+  // Count the selections of each certificate, both by the certificate selector of TLS over TCP and
+  // by the QUIC proof source. The counters are set before the selector is created, so that they are
+  // also in the contexts of a selector that copies them.
+  if (!config.capabilities().provides_certificates) {
+    for (size_t i = 0; i < tls_certificates.size(); ++i) {
+      tls_contexts_[i].selected_counter_ =
+          &createCertificateSelectedCounter(scope, tls_certificates[i].get().certificateName());
+    }
+  }
+
   // If creation failed, do not create the selector.
   if (add_selector) {
     tls_certificate_selector_ = config.tlsCertificateSelectorFactory().create(*this);

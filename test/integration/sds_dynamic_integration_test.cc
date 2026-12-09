@@ -14,6 +14,8 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/connection_impl.h"
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/thread_local_store.h"
 
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/client_connection_factory_impl.h"
@@ -96,22 +98,14 @@ public:
   SdsDynamicIntegrationBaseTest()
       : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam().ip_version),
         test_quic_(GetParam().test_quic) {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'sds.client_cert.grpc.sds_cluster.lyft.com.streams_closed_12' and stat_prefix
-    // 'sds_cluster.lyft.com'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   SdsDynamicIntegrationBaseTest(Http::CodecType downstream_protocol,
                                 Network::Address::IpVersion version, const std::string& config)
       : HttpIntegrationTest(downstream_protocol, version, config),
         test_quic_(GetParam().test_quic) {
-    // TODO(ggreenway): add tag extraction rules.
-    // Missing stat tag-extraction rule for stat
-    // 'sds.client_cert.grpc.sds_cluster.lyft.com.streams_closed_12' and stat_prefix
-    // 'sds_cluster.lyft.com'.
-    skip_tag_extraction_rule_check_ = true;
+    skip_tag_extraction_rule_check_ = false;
   }
 
   Network::Address::IpVersion ipVersion() const override { return GetParam().ip_version; }
@@ -756,6 +750,9 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, RotatedCertificateReleasedByLastConn
 // A test that SDS server send a good server secret for a static listener.
 // The first ssl request should be OK.
 TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
+  // The mode is selected at startup. Exercise both paths using the existing IP-version matrix.
+  config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                    useExplicitStatsTags() ? "true" : "false");
   on_server_init_function_ = [this]() {
     createSdsStream(*sdsUpstream());
     sendSdsResponse(getServerSecretRsa());
@@ -766,6 +763,19 @@ TEST_P(SdsDynamicDownstreamIntegrationTest, BasicSuccess) {
     return makeSslClientConnection();
   };
   testRouterHeaderOnlyRequestAndResponse(&creator, dataPlaneUpstreamIndex());
+
+  if (clientType() == Grpc::ClientType::GoogleGrpc) {
+    auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+    ASSERT_NE(nullptr, store);
+    EXPECT_EQ(useExplicitStatsTags(), store->useExplicitTags());
+    for (const auto* counter :
+         {"google_grpc_client_creation", "streams_total", "streams_closed_12"}) {
+      expectStatTags(fmt::format("sds.server_cert_rsa.grpc.sds_cluster.lyft.com.{}", counter),
+                     fmt::format("sds.grpc.{}", counter),
+                     {{"envoy.xds_resource_name", server_cert_rsa_},
+                      {"envoy.google_grpc_client_prefix", "sds_cluster.lyft.com"}});
+    }
+  }
 
   // Success
   EXPECT_EQ(1, test_server_->counter("sds.server_cert_rsa.update_success")->value());
@@ -1507,6 +1517,72 @@ TEST_P(SdsCdsIntegrationTest, BasicSuccess) {
   test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
 }
 
+// A transport socket match factory reused across a CDS update still receives SDS rotations.
+TEST_P(SdsCdsIntegrationTest, ReusedMatchFactoryReceivesSecretRotation) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.reuse_unchanged_transport_socket_factories", "true");
+  // Only the matches use SDS, so each live match factory counts one update per rotation.
+  envoy::config::core::v3::TransportSocket tls_socket;
+  auto add_match = [this, &tls_socket](const std::string& name) {
+    auto* match = dynamic_cluster_.add_transport_socket_matches();
+    match->set_name(name);
+    (*match->mutable_match()->mutable_fields())["pod"].set_string_value(name);
+    match->mutable_transport_socket()->CopyFrom(tls_socket);
+  };
+  on_server_init_function_ = [this, &add_match, &tls_socket]() {
+    {
+      AssertionResult result = cdsUpstream()->waitForHttpConnection(*dispatcher_, xds_connection_);
+      RELEASE_ASSERT(result, result.message());
+      result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+      RELEASE_ASSERT(result, result.message());
+      xds_stream_->startGrpcStream();
+      tls_socket = dynamic_cluster_.transport_socket();
+      dynamic_cluster_.clear_transport_socket();
+      add_match("a");
+      sendCdsResponse();
+    }
+    {
+      AssertionResult result = sdsUpstream()->waitForHttpConnection(*dispatcher_, sds_connection_);
+      RELEASE_ASSERT(result, result.message());
+      result = sds_connection_->waitForNewStream(*dispatcher_, sds_stream_);
+      RELEASE_ASSERT(result, result.message());
+      sds_stream_->startGrpcStream();
+      sendSdsResponse2(getClientSecret(), *sds_stream_);
+    }
+  };
+  initialize();
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(4));
+
+  // Add match "b": "b" is built and "a" is reused.
+  add_match("b");
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      Config::TestTypeUrl::get().Cluster, {dynamic_cluster_}, {dynamic_cluster_}, {}, "56");
+  test_server_->waitForCounter("cluster.dynamic.transport_socket_match_reused", Eq(1));
+  // "a" and "b" each count their initial secret.
+  test_server_->waitForCounter(
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(2));
+
+  // A rotation reaches both live match factories, including the reused one.
+  envoy::extensions::transport_sockets::tls::v3::Secret rotated = getClientSecret();
+  rotated.mutable_tls_certificate()->mutable_certificate_chain()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2cert.pem"));
+  rotated.mutable_tls_certificate()->mutable_private_key()->set_filename(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2key.pem"));
+  envoy::service::discovery::v3::DiscoveryResponse discovery_response;
+  discovery_response.set_version_info("2");
+  discovery_response.set_type_url(Config::TestTypeUrl::get().Secret);
+  std::ignore = discovery_response.add_resources()->PackFrom(rotated);
+  sds_stream_->sendGrpcMessage(discovery_response);
+
+  test_server_->waitForCounter("sds.client_cert.update_success", Ge(2));
+  test_server_->waitForCounter(
+      "cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds", Ge(4));
+  // A rebuilt "a" would have counted its initial secret a second time.
+  EXPECT_EQ(4, test_server_
+                   ->counter("cluster.dynamic.client_ssl_socket_factory.ssl_context_update_by_sds")
+                   ->value());
+}
+
 // Test SDS cluster with dynamic cluster i.e. declared via CDS.
 class SdsDynamicClusterIntegrationTest : public SdsDynamicIntegrationBaseTest {
 public:
@@ -1804,6 +1880,9 @@ TEST_P(SdsDynamicClusterIntegrationTest, ClusterRefersNonExistentSdsCluster) {
 // Validate that Envoy starts fine with a cyclic dependency between CDS and SDS clusters
 // i.e. CDS cluster refers to dynamic SDS cluster and SDS cluster refers to the same CDS cluster.
 TEST_P(SdsDynamicClusterIntegrationTest, CdsSdsCyclicDependency) {
+  // Google gRPC also uses this name as a stat prefix. Distinguish it from
+  // server.dynamic_unknown_fields.
+  sds_cluster_name_ = "cyclic_sds_cluster";
   on_server_init_function_ = [this]() {
     {
       // CDS.
@@ -1812,10 +1891,10 @@ TEST_P(SdsDynamicClusterIntegrationTest, CdsSdsCyclicDependency) {
       result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
       RELEASE_ASSERT(result, result.message());
       xds_stream_->startGrpcStream();
+      dynamic_cluster_.set_name(sds_cluster_name_);
       sendCdsResponse(true);
     }
   };
-  sds_cluster_name_ = "dynamic";
   valid_sds_cluster_ = false;
   // The secret can never be fetched: the dynamic cluster warms once the SDS initial fetch times
   // out, which is what lets the server start. Keep that short.

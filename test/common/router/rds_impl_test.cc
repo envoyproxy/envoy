@@ -562,6 +562,14 @@ TEST_F(RdsImplTest, UnknownFacotryForPerRouteTypedConfig) {
       EnvoyException,
       "Didn't find a registered implementation for 'filter.unknown' with type URL: "
       "'google.protobuf.Struct'");
+
+  // The rejected configuration is rejected again when it is resent.
+  EXPECT_THROW_WITH_MESSAGE(
+      EXPECT_OK(
+          rds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response1.version_info())),
+      EnvoyException,
+      "Didn't find a registered implementation for 'filter.unknown' with type URL: "
+      "'google.protobuf.Struct'");
 }
 
 // Validates behavior when the config is delivered but it fails PGV validation.
@@ -698,6 +706,96 @@ TEST_F(RdsImplTest, VHDSandRDSupdateTogether) {
   EXPECT_EQ("foo", route(Http::TestRequestHeaderMapImpl{{":authority", "foo"}, {":path", "/foo"}})
                        ->routeEntry()
                        ->clusterName());
+}
+
+TEST_F(RdsImplTest, VhdsWaitForWarmOnInitFalseMarksReadyImmediately) {
+  setup();
+
+  const std::string response_json = R"EOF(
+{
+  "version_info": "1",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+      "name": "foo_route_config",
+      "virtual_hosts": [
+        {
+          "name": "foo",
+          "domains": [
+            "foo"
+          ],
+          "routes": [
+            {
+              "match": {
+                "prefix": "/foo"
+              },
+              "route": {
+                "cluster": "foo"
+              }
+            }
+          ]
+        }
+      ],
+      "vhds": {
+        "config_source": {
+          "resource_api_version": "V3",
+          "api_config_source": {
+            "api_type": "DELTA_GRPC",
+            "transport_api_version": "V3",
+            "grpc_services": {
+              "envoy_grpc": {
+                "cluster_name": "xds_cluster"
+              }
+            }
+          }
+        },
+        "wait_for_warm_on_init": false
+      }
+    }
+  ]
+}
+)EOF";
+  auto response =
+      TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(response_json);
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(response);
+
+  // With wait_for_warm_on_init set to false, initialization marks ready immediately upon RDS update
+  // without waiting for the initial VHDS update.
+  EXPECT_CALL(init_watcher_, ready());
+  EXPECT_OK(rds_callbacks_->onConfigUpdate(decoded_resources.refvec_, response.version_info()));
+  ::testing::Mock::VerifyAndClearExpectations(&init_watcher_);
+
+  EXPECT_EQ(1UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  EXPECT_TRUE(rds_->configCast()->usesVhds());
+  EXPECT_EQ("foo", route(Http::TestRequestHeaderMapImpl{{":authority", "foo"}, {":path", "/foo"}})
+                       ->routeEntry()
+                       ->clusterName());
+  EXPECT_EQ(nullptr, route(Http::TestRequestHeaderMapImpl{{":authority", "bar"}, {":path", "/"}}));
+
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks =
+      server_factory_context_.cluster_manager_.subscription_factory_.callbacks_;
+  ASSERT_NE(nullptr, vhds_callbacks);
+  ASSERT_NE(rds_callbacks_, vhds_callbacks);
+
+  // Subsequent VHDS updates publish the new virtual hosts without re-firing init_watcher_.ready().
+  EXPECT_CALL(init_watcher_, ready()).Times(0);
+  const auto vhds_resources = vhdsResources("bar", "bar");
+  const auto decoded_vhds_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(vhds_resources);
+  EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_vhds_resources.refvec_, {}, "1"));
+
+  EXPECT_EQ(2UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  EXPECT_EQ(1UL, scope_.counter("foo.rds.vhds.foo_route_config.config_reload").value());
+  EXPECT_EQ("foo", route(Http::TestRequestHeaderMapImpl{{":authority", "foo"}, {":path", "/foo"}})
+                       ->routeEntry()
+                       ->clusterName());
+  EXPECT_EQ("foo", route(Http::TestRequestHeaderMapImpl{{":authority", "bar"}, {":path", "/"}})
+                       ->routeEntry()
+                       ->clusterName());
+
+  vhds_callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
+                                       nullptr);
 }
 
 // VHDS added by an RDS update to a route configuration that didn't have it before starts the VHDS
@@ -983,6 +1081,19 @@ parseRouteConfigurationFromV3Yaml(const std::string& yaml) {
   envoy::config::route::v3::RouteConfiguration route_config;
   TestUtility::loadFromYaml(yaml, route_config);
   return route_config;
+}
+
+TEST_F(RouteConfigProviderManagerImplTest, ConfigDumpDuringProviderDestruction) {
+  setup();
+  outer_init_manager_.initialize(init_watcher_);
+
+  init_watcher_.expectReady().WillOnce([this]() {
+    UniversalStringMatcher name_matcher;
+    const auto config_dump = route_config_provider_manager_->dumpRouteConfigs(name_matcher);
+    EXPECT_TRUE(config_dump->dynamic_route_configs().empty());
+  });
+
+  provider_.reset();
 }
 
 TEST_F(RouteConfigProviderManagerImplTest, ConfigDump) {

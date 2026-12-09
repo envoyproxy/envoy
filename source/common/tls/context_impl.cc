@@ -103,6 +103,7 @@ ContextImpl::ContextImpl(
 
     int rc = SSL_CTX_set_app_data(ctx.ssl_ctx_.get(), this);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    SSL_CTX_set_info_callback(ctx.ssl_ctx_.get(), infoCallback);
 
     ctx.provides_ciphers_and_curves_ = capabilities_.provides_ciphers_and_curves;
     ctx.provides_sigalgs_ = capabilities_.provides_sigalgs;
@@ -141,6 +142,13 @@ ContextImpl::ContextImpl(
 
     rc = SSL_CTX_set_max_proto_version(ctx.ssl_ctx_.get(), config.maxProtocolVersion());
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+
+    // Caps the plaintext of every record sent, handshake messages included.
+    if (const std::optional<uint32_t> max_send_fragment = config.maxSendFragment();
+        max_send_fragment.has_value()) {
+      rc = SSL_CTX_set_max_send_fragment(ctx.ssl_ctx_.get(), max_send_fragment.value());
+      RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    }
 
     if (!capabilities_.provides_ciphers_and_curves || !capabilities_.provides_sigalgs) {
       creation_status = Utility::validateCipherCurveAndSigalgsOnSslCtx(
@@ -225,9 +233,10 @@ ContextImpl::ContextImpl(
       }
 
       // Create and set the certificate expiration gauge.
+      ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, tls_certificate.certificateName());
+              scope, ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -386,6 +395,16 @@ void ContextImpl::keylogCallback(const SSL* ssl, const char* line) {
   ASSERT(ctx != nullptr);
   ctx->maybeWriteKeyLog(line, callbacks->connection().connectionInfoProvider().localAddress().get(),
                         callbacks->connection().connectionInfoProvider().remoteAddress().get());
+}
+
+void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
+  // A resumed TLS 1.2 handshake still reports the signature algorithm it would have used.
+  if (type != SSL_CB_HANDSHAKE_DONE || SSL_session_reused(ssl)) {
+    return;
+  }
+  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
 }
 
 void ContextImpl::maybeWriteKeyLog(const char* line, const Network::Address::Instance* local_addr,
@@ -555,14 +574,33 @@ void ContextImpl::logHandshake(SSL* ssl) const {
 
   const uint16_t curve_id = SSL_get_curve_id(ssl);
   if (curve_id) {
+    const char* curve_name = SSL_get_curve_name(curve_id);
     incCounter(builtin_stat_names_->ssl_curves_, builtin_stat_names_->ssl_curve_tag_name_,
-               SSL_get_curve_name(curve_id), builtin_stat_names_->unknown_ssl_curve_);
+               curve_name, builtin_stat_names_->unknown_ssl_curve_);
+    // The handshake took an extra round trip for a HelloRetryRequest. As a server, BoringSSL only
+    // sends one when the first ClientHello had no key share for this group. A client also counts
+    // one that only asks for a cookie.
+    if (SSL_used_hello_retry_request(ssl)) {
+      incCounter(builtin_stat_names_->ssl_hello_retry_requests_,
+                 builtin_stat_names_->ssl_curve_tag_name_, curve_name,
+                 builtin_stat_names_->unknown_ssl_curve_);
+    }
   }
 
   const uint16_t sigalg_id = SSL_get_peer_signature_algorithm(ssl);
   if (sigalg_id) {
     const char* sigalg = SSL_get_signature_algorithm_name(sigalg_id, 1 /* include curve */);
     incCounter(builtin_stat_names_->ssl_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_, sigalg,
+               builtin_stat_names_->unknown_ssl_algorithm_);
+  }
+
+  const auto* extended_socket_info = reinterpret_cast<const Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  const uint16_t local_sigalg_id = extended_socket_info->localSignatureAlgorithm();
+  if (local_sigalg_id) {
+    incCounter(builtin_stat_names_->ssl_local_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_,
+               absl::NullSafeStringView(
+                   SSL_get_signature_algorithm_name(local_sigalg_id, 1 /* include curve */)),
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
@@ -627,6 +665,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCertChainInformat
 
     auto detail = Utility::certificateDetails(ctx.cert_chain_.get(), ctx.getCertChainFileName(),
                                               factory_context_.timeSource());
+    detail->set_name(ctx.certificate_name_);
     auto ocsp_resp = ctx.ocsp_response_.get();
     if (ocsp_resp) {
       auto* ocsp_details = detail->mutable_ocsp_details();
