@@ -2053,7 +2053,7 @@ pub static NEW_CLUSTER_CONFIG_FUNCTION: OnceLock<NewClusterConfigFunction> = Onc
 /// impl ClusterLb for MyClusterLb {
 ///   fn choose_host(
 ///     &mut self,
-///     _context: Option<&dyn ClusterLbContext>,
+///     _context: Option<&mut dyn ClusterLbContext>,
 ///     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
 ///   ) -> HostSelectionResult {
 ///     HostSelectionResult::NoHost
@@ -2225,7 +2225,7 @@ pub static NEW_CERT_VALIDATOR_CONFIG_FUNCTION: OnceLock<NewCertValidatorConfigFu
 /// impl CertValidatorConfig for MyCertValidatorConfig {
 ///   fn do_verify_cert_chain(
 ///     &self,
-///     _envoy_cert_validator: &EnvoyCertValidator,
+///     _envoy_cert_validator: &mut EnvoyCertValidator,
 ///     certs: &[&[u8]],
 ///     host_name: &str,
 ///     is_server: bool,

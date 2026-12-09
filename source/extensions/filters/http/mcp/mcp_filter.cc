@@ -80,7 +80,7 @@ std::optional<std::string> decodeMcpHeaderValue(absl::string_view value) {
       value.substr(kBase64SentinelPrefix.size(),
                    value.size() - kBase64SentinelPrefix.size() - kBase64SentinelSuffix.size());
 
-  const std::string decoded = Base64::decode(encoded);
+  std::string decoded = Base64::decode(encoded);
 
   // Base64::decode() returns an empty string for malformed non-empty input.
   if (!encoded.empty() && decoded.empty()) {
@@ -405,7 +405,7 @@ bool McpFilter::needsBody() {
   }
 
   const auto& parser_config = parserConfig();
-  const std::string name_path = parser_config.getNameAttributePath(header_method_);
+  const absl::string_view name_path = parser_config.getNameAttributePath(header_method_);
 
   for (const auto& rule : parser_config.getFieldsForMethod(header_method_)) {
     if (rule.path != "method" && rule.path != name_path) {
@@ -431,7 +431,7 @@ bool McpFilter::hasCompleteHeaderAttributes() const {
     return false;
   }
 
-  const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+  const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
   return name_path.empty() || !header_name_.empty();
 }
@@ -502,7 +502,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
       const auto name_headers = headers.get(kMcpName);
       if (!name_headers.empty()) {
         const absl::string_view name_value = name_headers[0]->value().getStringView();
-        const auto decoded_name = decodeMcpHeaderValue(name_value);
+        const std::optional<std::string> decoded_name = decodeMcpHeaderValue(name_value);
         if (!decoded_name.has_value()) {
           config_->stats().header_mismatch_.inc();
           if (shouldRejectRequest()) {
@@ -510,7 +510,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
             return Http::FilterHeadersStatus::StopIteration;
           }
         } else {
-          header_name_ = *decoded_name;
+          header_name_ = *std::move(decoded_name);
         }
       }
 
@@ -522,7 +522,7 @@ Http::FilterHeadersStatus McpFilter::decodeHeaders(Http::RequestHeaderMap& heade
         }
       }
 
-      const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+      absl::string_view name_path = ParserConfig::getNameAttributePath(header_method_);
 
       if (!name_path.empty() && header_name_.empty()) {
         config_->stats().header_mismatch_.inc();
@@ -802,7 +802,7 @@ bool McpFilter::headerAttributesMatch() const {
     return false;
   }
 
-  const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+  const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
   if (!name_path.empty()) {
     const Protobuf::Value* body_name = parser_->getNestedValue(name_path);
@@ -947,7 +947,7 @@ Http::FilterDataStatus McpFilter::completeParsing() {
       (*metadata.mutable_fields())["method"].set_string_value(header_method_);
     }
 
-    const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+    const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
     if (!header_name_.empty() && !name_path.empty()) {
       setNestedStringValue(metadata, name_path, header_name_);
@@ -1022,7 +1022,7 @@ void McpFilter::populateMetadataFromHeaders() {
   }
 
   if (!header_name_.empty()) {
-    const std::string name_path = parserConfig().getNameAttributePath(header_method_);
+    const absl::string_view name_path = parserConfig().getNameAttributePath(header_method_);
 
     if (!name_path.empty()) {
       setNestedStringValue(metadata, name_path, header_name_);

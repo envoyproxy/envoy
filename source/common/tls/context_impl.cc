@@ -233,9 +233,10 @@ ContextImpl::ContextImpl(
       }
 
       // Create and set the certificate expiration gauge.
+      ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, tls_certificate.certificateName());
+              scope, ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -664,6 +665,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCertChainInformat
 
     auto detail = Utility::certificateDetails(ctx.cert_chain_.get(), ctx.getCertChainFileName(),
                                               factory_context_.timeSource());
+    detail->set_name(ctx.certificate_name_);
     auto ocsp_resp = ctx.ocsp_response_.get();
     if (ocsp_resp) {
       auto* ocsp_details = detail->mutable_ocsp_details();

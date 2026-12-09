@@ -201,7 +201,8 @@ public:
    * @param increment whether to increment (true) or decrement (false) the connection count.
    */
   void updateConnectionStats(const std::string& node_id, const std::string& cluster_id,
-                             bool increment, bool tenant_isolation_enabled = false);
+                             bool increment, bool tenant_isolation_enabled = false,
+                             bool emit_detailed_stats = true);
 
   /**
    * Update this worker's count of the cluster's idle sockets, the ones a request on this worker can
@@ -209,9 +210,11 @@ public:
    * @param cluster_id the cluster of the socket's node on this worker.
    * @param increment whether a socket joined (true) or left (false) the worker's idle pool.
    * @param tenant_isolation_enabled whether cluster_id carries a tenant prefix to strip.
+   * @param emit_detailed_stats false when the accepting filter sets ``skip_detailed_stats``.
    */
   void updateIdleSocketStats(const std::string& cluster_id, bool increment,
-                             bool tenant_isolation_enabled = false);
+                             bool tenant_isolation_enabled = false,
+                             bool emit_detailed_stats = true);
 
   /**
    * Get per-worker connection stats for debugging.

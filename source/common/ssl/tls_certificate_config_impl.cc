@@ -7,8 +7,10 @@
 #include "source/common/common/empty_string.h"
 #include "source/common/common/fmt.h"
 #include "source/common/config/datasource.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "openssl/ssl.h"
 
@@ -46,6 +48,30 @@ std::vector<uint8_t> maybeReadOcspStaple(const envoy::config::core::v3::DataSour
   return {staple.begin(), staple.end()};
 }
 
+// Returns the name of a certificate that has neither a configured name nor the name of an SDS
+// secret, from the certificate chain or PKCS#12 data that was loaded for it. The name keys the
+// per-certificate stats, so the certificates of a context must get distinct names.
+std::string
+generateCertificateName(const envoy::extensions::transport_sockets::tls::v3::TlsCertificate& config,
+                        absl::string_view certificate_chain, absl::string_view pkcs12) {
+  std::string name = "unnamed_cert_";
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.tls_distinct_unnamed_certificate_names")) {
+    // Only `inline_bytes` contributes, so certificates loaded from a file, an inline string or an
+    // environment variable all get the same name.
+    if (config.has_certificate_chain()) {
+      absl::StrAppend(&name, Extensions::TransportSockets::Tls::Utility::generateCertificateHash(
+                                 config.certificate_chain().inline_bytes()));
+    }
+    return name;
+  }
+  // The certificate chain, or the PKCS#12 data that holds it, as loaded from any data source type.
+  // For `inline_bytes`, this is the same hash as above.
+  absl::StrAppend(&name, Extensions::TransportSockets::Tls::Utility::generateCertificateHash(
+                             config.has_pkcs12() ? pkcs12 : certificate_chain));
+  return name;
+}
+
 } // namespace
 
 static const std::string INLINE_STRING = "<inline>";
@@ -69,7 +95,6 @@ TlsCertificateConfigImpl::TlsCertificateConfigImpl(
       certificate_chain_path_(
           Config::DataSource::getPath(config.certificate_chain())
               .value_or(certificate_chain_.empty() ? EMPTY_STRING : INLINE_STRING)),
-      certificate_name_(certificate_name),
       private_key_(
           maybeSet(Config::DataSource::read(config.private_key(), true, api), creation_status)),
       private_key_path_(Config::DataSource::getPath(config.private_key())
@@ -83,6 +108,10 @@ TlsCertificateConfigImpl::TlsCertificateConfigImpl(
       ocsp_staple_(maybeReadOcspStaple(config.ocsp_staple(), api, creation_status)),
       ocsp_staple_path_(Config::DataSource::getPath(config.ocsp_staple())
                             .value_or(ocsp_staple_.empty() ? EMPTY_STRING : INLINE_STRING)),
+      certificate_name_(!config.name().empty() ? config.name()
+                        : !certificate_name.empty()
+                            ? certificate_name
+                            : generateCertificateName(config, certificate_chain_, pkcs12_)),
       private_key_method_(nullptr) {
   // If creation_status was invalid as part of the data members init, there's no
   // need to continue with the update.

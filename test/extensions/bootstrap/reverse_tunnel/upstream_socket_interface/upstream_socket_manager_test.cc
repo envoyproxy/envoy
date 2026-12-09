@@ -2017,6 +2017,52 @@ TEST_F(TestUpstreamSocketManagerRebalancing, RebalanceToLeastLoadedWorker) {
   EXPECT_EQ(getNodeConnCount(socket_manager3_.get(), node_id), 3);
 }
 
+TEST_F(TestUpstreamSocketManagerRebalancing, RebalancedSocketKeepsSkipDetailedStats) {
+  socket_manager1_.reset();
+  socket_manager2_.reset();
+  socket_manager3_.reset();
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager1_ = std::make_unique<UpstreamSocketManager>(dispatcher1_, extension_.get());
+  socket_manager2_ = std::make_unique<UpstreamSocketManager>(dispatcher2_, extension_.get());
+  socket_manager3_ = std::make_unique<UpstreamSocketManager>(dispatcher3_, extension_.get());
+  const auto has_gauge = [&](const std::string& substr) {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(substr) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Worker 2 is the least loaded for both nodes, so worker 1 forwards each socket to it.
+  for (const std::string node_id : {"skip-node", "normal-node"}) {
+    setNodeConnCount(socket_manager1_.get(), node_id, 5);
+    setNodeConnCount(socket_manager3_.get(), node_id, 3);
+  }
+  EXPECT_CALL(dispatcher2_, post(_)).Times(2).WillRepeatedly([](Event::PostCb callback) {
+    callback();
+  });
+
+  socket_manager1_->addConnectionSocket("skip-node", "skip-cluster", createMockSocket(123),
+                                        std::chrono::seconds(30), false /* rebalanced */, "", "",
+                                        "", false, /*skip_detailed_stats=*/true);
+  socket_manager1_->addConnectionSocket("normal-node", "normal-cluster", createMockSocket(124),
+                                        std::chrono::seconds(30), false /* rebalanced */, "", "",
+                                        "", false, /*skip_detailed_stats=*/false);
+  ASSERT_EQ(verifyAcceptedReverseConnectionsMap(socket_manager2_.get(), "skip-node"), 1);
+  ASSERT_EQ(verifyAcceptedReverseConnectionsMap(socket_manager2_.get(), "normal-node"), 1);
+
+  EXPECT_FALSE(has_gauge("skip-node"));
+  EXPECT_FALSE(has_gauge("skip-cluster"));
+  EXPECT_TRUE(has_gauge("normal-node"));
+
+  socket_manager2_->markSocketDead(123);
+  EXPECT_FALSE(has_gauge("skip-node"));
+  socket_manager2_->markSocketDead(124);
+}
+
 TEST_F(TestUpstreamSocketManagerRebalancing, NoRebalancingWhenCurrentWorkerIsLeastLoaded) {
   const std::string node_id = "test-node";
   const std::string cluster_id = "test-cluster";
@@ -2953,6 +2999,72 @@ TEST_F(TestUpstreamSocketManager, FindStartTimeReturnsValueIfFound) {
   socket_manager_->addConnectionSocket(node_id, cluster_id, std::move(socket), ping_interval);
   EXPECT_EQ(findStartTime(123).has_value(), true);
   EXPECT_EQ(*findStartTime(123), MonotonicTime(std::chrono::milliseconds(1000)));
+}
+
+TEST_F(TestUpstreamSocketManager, SkipDetailedStatsSuppressesPerNodeGauges) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+
+  socket_manager_->addConnectionSocket("steady-node", "steady-cluster", createMockSocket(201),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  socket_manager_->addConnectionSocket("eph-node-1", "eph-node-1", createMockSocket(202),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+
+  auto has_gauge = [&](const std::string& substr) {
+    for (const auto& gauge : stats_store_.gauges()) {
+      if (gauge->name().find(substr) != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  EXPECT_TRUE(has_gauge("steady-node"));
+  EXPECT_TRUE(has_gauge("steady-cluster"));
+  EXPECT_FALSE(has_gauge("eph-node-1"));
+
+  // Closing the ephemeral socket still creates no detailed gauges.
+  socket_manager_->markSocketDead(202);
+  EXPECT_FALSE(has_gauge("eph-node-1"));
+  socket_manager_->markSocketDead(201);
+}
+
+TEST_F(TestUpstreamSocketManager, SkipDetailedStatsCountsOnlyNormalSocketsOfANode) {
+  config_.set_enable_detailed_stats(true);
+  extension_ =
+      std::make_unique<ReverseTunnelAcceptorExtension>(*socket_interface_, context_, config_);
+  socket_manager_ = std::make_unique<UpstreamSocketManager>(dispatcher_, extension_.get());
+  const auto node_gauge = [&]() {
+    return TestUtility::findGauge(stats_store_, "test_scope.test_prefix.nodes.mixed-node")->value();
+  };
+
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(401),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(402),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/false);
+  socket_manager_->addConnectionSocket("mixed-node", "mixed-cluster", createMockSocket(403),
+                                       std::chrono::seconds(10), true, "", "", "", false,
+                                       /*skip_detailed_stats=*/true);
+  EXPECT_EQ(node_gauge(), 1);
+
+  // An idle skip socket closing leaves the normal socket's count.
+  socket_manager_->markSocketDead(401);
+  EXPECT_EQ(node_gauge(), 1);
+
+  // A skip socket closing after a request took it also leaves it, here 402 is taken first.
+  ASSERT_NE(socket_manager_->getConnectionSocket("mixed-node"), nullptr);
+  ASSERT_NE(socket_manager_->getConnectionSocket("mixed-node"), nullptr);
+  socket_manager_->markSocketDead(403);
+  EXPECT_EQ(node_gauge(), 1);
+
+  socket_manager_->markSocketDead(402);
+  EXPECT_EQ(node_gauge(), 0);
 }
 
 } // namespace ReverseConnection.
