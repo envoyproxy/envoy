@@ -151,6 +151,55 @@ TEST_P(AccessLogIntegrationTest, CommonDurationDownstreamConnectionActiveAtClose
   EXPECT_THAT(log, ContainsRegex("cx=[0-9]+"));
 }
 
+TEST_P(AccessLogIntegrationTest, WorkerId) {
+  useAccessLog("WORKER_ID=%WORKER_ID%");
+  testRouterDownstreamDisconnectBeforeRequestComplete();
+  std::string log = waitForAccessLog(access_log_name_);
+  EXPECT_THAT(log, HasSubstr("WORKER_ID=0"));
+}
+
+TEST_P(AccessLogIntegrationTest, WorkerIdOnMultipleWorkers) {
+  concurrency_ = 2;
+  useAccessLog("WORKER_ID=%WORKER_ID%");
+
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_static_resources()
+        ->mutable_listeners(0)
+        ->mutable_connection_balance_config()
+        ->mutable_exact_balance();
+  });
+
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        hcm.mutable_route_config()
+            ->mutable_virtual_hosts(0)
+            ->mutable_routes(0)
+            ->mutable_direct_response()
+            ->set_status(200);
+      });
+
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response1 = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response1->waitForEndStream());
+  EXPECT_EQ("200", response1->headers().getStatusValue());
+
+  // Keep connection 1 open so exact balancing sends connection 2
+  // to the other worker.
+  auto client2 = makeHttpConnection(lookupPort("http"));
+  auto response2 = client2->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response2->waitForEndStream());
+  EXPECT_EQ("200", response2->headers().getStatusValue());
+
+  client2->close();
+  codec_client_->close();
+
+  const auto entries = waitForAccessLogEntries(access_log_name_, nullptr, 2);
+  EXPECT_THAT(entries, testing::UnorderedElementsAre("WORKER_ID=0", "WORKER_ID=1"));
+}
+
 // COMMON_DURATION DS_CX_BEG is populated for completed HTTP requests, while DS_CX_END renders as
 // "-" until the downstream connection closes.
 TEST_P(AccessLogIntegrationTest, CommonDurationDownstreamConnectionCompletedRequest) {
