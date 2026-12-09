@@ -11,6 +11,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/router/upstream_codec_filter.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/upstream/upstream_impl.h"
 
 using testing::_;
@@ -59,6 +60,8 @@ MockClusterInfo::MockClusterInfo()
       transport_socket_matcher_(new NiceMock<Upstream::MockTransportSocketMatcher>()),
       load_report_stats_(ClusterInfoImpl::generateLoadReportStats(
           *load_report_stats_store_.rootScope(), cluster_load_report_stat_names_)),
+      host_load_updates_(
+          Runtime::runtimeFeatureEnabled("envoy.restart_features.lrs_skip_idle_clusters")),
       request_response_size_stats_(std::make_unique<ClusterRequestResponseSizeStats>(
           ClusterInfoImpl::generateRequestResponseSizeStats(
               *request_response_size_stats_store_.rootScope(),

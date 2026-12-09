@@ -125,8 +125,6 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
       Envoy::Protobuf::Arena::Create<envoy::service::load_stats::v3::LoadStatsRequest>(&arena);
   request->MergeFrom(request_template_);
   // Runtime features are evaluated once per report rather than once per cluster or host.
-  const bool skip_idle_clusters =
-      Runtime::runtimeFeatureEnabled("envoy.restart_features.lrs_skip_idle_clusters");
   const bool report_load_for_non_zero_stats =
       Runtime::runtimeFeatureEnabled("envoy.reloadable_features.report_load_for_non_zero_stats");
   if (message_ != nullptr && message_->send_all_clusters()) {
@@ -137,8 +135,7 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
       if (it == clusters_.end()) {
         return;
       }
-      addClusterStats(*request, it->first, cluster, it->second, skip_idle_clusters,
-                      report_load_for_non_zero_stats);
+      addClusterStats(*request, it->first, cluster, it->second, report_load_for_non_zero_stats);
     });
   } else {
     for (auto& [cluster_name, state] : clusters_) {
@@ -147,7 +144,7 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
         ENVOY_LOG(debug, "Cluster {} does not exist", cluster_name);
         continue;
       }
-      addClusterStats(*request, cluster_name, *active_cluster, state, skip_idle_clusters,
+      addClusterStats(*request, cluster_name, *active_cluster, state,
                       report_load_for_non_zero_stats);
     }
   }
@@ -164,8 +161,7 @@ void LoadStatsReporterImpl::sendLoadStatsRequest() {
 
 void LoadStatsReporterImpl::addClusterStats(
     envoy::service::load_stats::v3::LoadStatsRequest& request, absl::string_view cluster_name,
-    const Cluster& cluster, ClusterLoadReportState& state, bool skip_idle_clusters,
-    bool report_load_for_non_zero_stats) {
+    const Cluster& cluster, ClusterLoadReportState& state, bool report_load_for_non_zero_stats) {
   auto* cluster_stats = request.add_cluster_stats();
   cluster_stats->set_cluster_name(cluster_name);
   const ClusterInfoConstSharedPtr cluster_info = cluster.info();
@@ -175,9 +171,11 @@ void LoadStatsReporterImpl::addClusterStats(
   ClusterLoadReportStats& load_report_stats = cluster_info->loadReportStats();
   // Take the host load updates before visiting the hosts. Writers update the host stats before
   // marking them, so any update that this visit does not observe is found by the next take():
-  // skipping a cluster never loses an update, it is at most reported one period later. The
-  // updates are only marked, and therefore only taken, if idle clusters are skipped.
-  const bool hosts_updated = !skip_idle_clusters || cluster_info->hostLoadUpdates().take();
+  // skipping a cluster never loses an update, it is at most reported one period later. Both
+  // marking and skipping read host_load_updates.enabled(), keeping them consistent per cluster.
+  HostLoadUpdates& host_load_updates = cluster_info->hostLoadUpdates();
+  const bool hosts_updated =
+      !host_load_updates.enabled() || host_load_updates.take(reporter_slot_.bit());
   if (hosts_updated || state.requests_in_progress) {
     state.requests_in_progress =
         addLocalityStats(*cluster_stats, cluster, report_load_for_non_zero_stats);

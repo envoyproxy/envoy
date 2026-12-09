@@ -2081,26 +2081,211 @@ TEST_P(LoadStatsReporterImplTest, IdleClusterWokenByEachHostLoadUpdate) {
   expectIdlePeriod(/*expected_visited=*/false);
 }
 
-// Validate that hostLoadUpdates() is only consumed (taken) when
-// envoy.restart_features.lrs_skip_idle_clusters is enabled.
-TEST_P(LoadStatsReporterImplTest, HostLoadUpdatesOnlyTakenWhenSkippingIdleClusters) {
+// Validate that HostLoadUpdates caches envoy.restart_features.lrs_skip_idle_clusters per cluster
+// at cluster creation, so both marking and skipping stay consistent even if the runtime flag is
+// toggled later (e.g. with freeze_restart_features=false).
+TEST_P(LoadStatsReporterImplTest, HostLoadUpdatesCachedPerClusterConsistentAcrossFlagFlip) {
   EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
   expectSendMessage({});
   createLoadStatsReporter();
   time_system_.advanceTimeWait(std::chrono::microseconds(3));
 
   NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  EXPECT_EQ(skipIdleClusters(), cluster.info_->hostLoadUpdates().enabled());
   addActiveCluster("foo", cluster);
   deliverLoadStatsResponse({"foo"});
 
+  // Flip the runtime flag after the cluster was created; this cluster must keep using its cached
+  // enabled() bit for both marking and skipping.
+  scoped_runtime_.mergeValues(
+      {{"envoy.restart_features.lrs_skip_idle_clusters", skipIdleClusters() ? "false" : "true"}});
+
+  // Initial report always visits the newly tracked cluster.
+  expectHostsVisited(host_set, /*visited_when_skipping_idle_clusters=*/true);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Next idle report skips hosts iff the cluster had skipping enabled at creation.
+  expectHostsVisited(host_set, /*visited_when_skipping_idle_clusters=*/false);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  // Marking still follows the cluster's cached enabled() bit.
   cluster.info_->hostLoadUpdates().mark();
+  EXPECT_EQ(skipIdleClusters(), cluster.info_->hostLoadUpdates().take());
+}
+
+// Validate that when two LoadStatsReporterImpl instances overlap on the same cluster, one
+// reporter taking its bit does not clear the other reporter's bit: a long-lived request marked
+// once is still observed by the second reporter, which then keeps reporting
+// total_requests_in_progress on subsequent periods.
+TEST_P(LoadStatsReporterImplTest, MultipleReportersTrackOverlappingClusterIndependently) {
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  expectSendMessage({});
+  createLoadStatsReporter();
+
+  // Create a second reporter sharing the same ClusterManager.
+  Event::MockTimer* retry_timer2 = new Event::MockTimer();
+  Event::MockTimer* response_timer2 = new Event::MockTimer();
+  Event::TimerCb response_timer_cb2;
+  Grpc::MockAsyncClient* async_client2 = new Grpc::MockAsyncClient();
+  Grpc::MockAsyncStream async_stream2;
+  std::unique_ptr<LoadStatsReporterImpl> reporter2;
+  {
+    InSequence s;
+    EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce(Return(retry_timer2));
+    EXPECT_CALL(dispatcher_, createTimer_(_)).WillOnce([&](Event::TimerCb timer_cb) {
+      response_timer_cb2 = timer_cb;
+      return response_timer2;
+    });
+    EXPECT_CALL(*async_client2, startRaw(_, _, _, _)).WillOnce(Return(&async_stream2));
+    envoy::service::load_stats::v3::LoadStatsRequest expected_initial;
+    expected_initial.mutable_node()->MergeFrom(local_info_.node());
+    expected_initial.mutable_node()->add_client_features("envoy.lrs.supports_send_all_clusters");
+    EXPECT_CALL(
+        async_stream2,
+        sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_initial), false));
+    reporter2 = std::make_unique<LoadStatsReporterImpl>(local_info_, cm_, *stats_store_.rootScope(),
+                                                        Grpc::RawAsyncClientPtr(async_client2),
+                                                        dispatcher_);
+  }
+
+  auto expectSendMessage2 =
+      [&](const std::vector<envoy::config::endpoint::v3::ClusterStats>& expected_cluster_stats) {
+        envoy::service::load_stats::v3::LoadStatsRequest expected_request;
+        expected_request.mutable_node()->MergeFrom(local_info_.node());
+        expected_request.mutable_node()->add_client_features(
+            "envoy.lrs.supports_send_all_clusters");
+        std::copy(expected_cluster_stats.begin(), expected_cluster_stats.end(),
+                  Protobuf::RepeatedPtrFieldBackInserter(expected_request.mutable_cluster_stats()));
+        EXPECT_CALL(async_stream2,
+                    sendMessageRaw_(
+                        Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_request), false));
+      };
+
+  time_system_.advanceTimeWait(std::chrono::microseconds(3));
+
+  NiceMock<MockClusterMockPrioritySet> cluster;
+  MockHostSet& host_set = *cluster.prioritySet().getMockHostSet(0);
+  ::envoy::config::core::v3::Locality locality;
+  locality.set_region("mars");
+  HostSharedPtr host = makeTestHost("host1", locality);
+  host_set.hosts_ = {host};
+  host_set.hosts_per_locality_ = makeHostsPerLocality({{host}});
+  addActiveCluster("foo", cluster);
+
+  // Both reporters track "foo".
+  deliverLoadStatsResponse({"foo"});
+  {
+    auto response2 = std::make_unique<envoy::service::load_stats::v3::LoadStatsResponse>();
+    response2->mutable_load_reporting_interval()->set_seconds(42);
+    response2->add_clusters("foo");
+    EXPECT_CALL(*response_timer2, enableTimer(std::chrono::milliseconds(42000), _));
+    reporter2->onReceiveMessage(std::move(response2));
+  }
+
+  // Initial idle report on both reporters sets requests_in_progress = false on both.
   time_system_.advanceTimeWait(std::chrono::microseconds(1));
   expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
   EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
   response_timer_cb_();
 
-  // When skipping is enabled, take() consumed the mark; when disabled, it was left untouched.
-  EXPECT_EQ(!skipIdleClusters(), cluster.info_->hostLoadUpdates().take());
+  expectSendMessage2({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer2, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb2();
+
+  // Issue a single long-lived request (sets rq_total_ = 1, rq_active_ = 1, and marks once).
+  HostUtility::chargeRequestIssued(*host);
+  recordHostLoadUpdate(cluster);
+
+  // Reporter 1 reports first: visits hosts, latches rq_total_ = 1, sees rq_active_ = 1, and
+  // clears only Reporter 1's bit.
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    auto expected = makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->MergeFrom(locality);
+    loc->set_total_issued_requests(1);
+    loc->set_total_requests_in_progress(1);
+    expectSendMessage({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+
+  // Reporter 2 reports next: its bit is still set, so it visits hosts and observes rq_active_ = 1
+  // (even though Reporter 1 already took its own bit and latched rq_total_).
+  {
+    auto expected = makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->MergeFrom(locality);
+    loc->set_total_requests_in_progress(1);
+    expectSendMessage2({expected});
+  }
+  EXPECT_CALL(*response_timer2, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb2();
+
+  // Next period with no new requests: both reporters remembered requests_in_progress = true and
+  // continue reporting total_requests_in_progress = 1.
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    auto expected = makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected.add_upstream_locality_stats();
+    loc->mutable_locality()->MergeFrom(locality);
+    loc->set_total_requests_in_progress(1);
+    expectSendMessage({expected});
+    expectSendMessage2({expected});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  EXPECT_CALL(*response_timer2, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb2();
+
+  // Complete the long-lived request; after both reporters observe rq_active_ = 0, both skip the
+  // cluster on the next idle period.
+  host->stats().rq_active_.dec();
+  HostUtility::chargeRequestSuccess(*host);
+  recordHostLoadUpdate(cluster);
+
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  {
+    auto expected1 = makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    auto* loc = expected1.add_upstream_locality_stats();
+    loc->mutable_locality()->MergeFrom(locality);
+    loc->set_total_successful_requests(1);
+    expectSendMessage({expected1});
+    auto expected2 = makeClusterStats("foo", 0, std::chrono::microseconds(1));
+    expectSendMessage2({expected2});
+  }
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  EXPECT_CALL(*response_timer2, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb2();
+
+  // Idle period: neither reporter visits the cluster's hosts when skipping is enabled.
+  expectHostsVisited(host_set, /*visited_when_skipping_idle_clusters=*/false);
+  time_system_.advanceTimeWait(std::chrono::microseconds(1));
+  expectSendMessage({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer_, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb_();
+  verifyHostVisitExpectations();
+
+  expectHostsVisited(host_set, /*visited_when_skipping_idle_clusters=*/false);
+  expectSendMessage2({makeClusterStats("foo", 0, std::chrono::microseconds(1))});
+  EXPECT_CALL(*response_timer2, enableTimer(std::chrono::milliseconds(42000), _));
+  response_timer_cb2();
+  verifyHostVisitExpectations();
+
+  EXPECT_CALL(*retry_timer2, disableTimer());
+  EXPECT_CALL(*response_timer2, disableTimer());
+  EXPECT_CALL(async_stream2, resetStream());
+  reporter2.reset();
 }
 
 // Validate that requests in progress in a non-zero priority/locality keep the cluster visited

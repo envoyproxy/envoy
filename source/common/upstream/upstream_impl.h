@@ -127,7 +127,7 @@ public:
    *        HostLoadUpdates.
    */
   explicit LoadMetricStatsImpl(HostLoadUpdates& host_load_updates)
-      : host_load_updates_(&host_load_updates) {}
+      : host_load_updates_(host_load_updates.enabled() ? &host_load_updates : nullptr) {}
 
   void add(const absl::string_view key, double value) override;
   StatMapPtr latch() override;

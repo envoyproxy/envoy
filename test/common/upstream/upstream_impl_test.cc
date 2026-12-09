@@ -1982,15 +1982,70 @@ TEST(LoadMetricStatsImplTest, WithoutHostLoadUpdates) {
   EXPECT_EQ(nullptr, stats.latch());
 }
 
-// The host load updates of a cluster are a flag rather than a count: however often they were
-// marked, they are taken once.
+// The host load updates of a cluster are a per-reporter bitmask rather than a count: however often
+// they were marked, they are taken once per reporter, and marking is a no-op when disabled.
 TEST(HostLoadUpdatesTest, MarkAndTake) {
-  HostLoadUpdates host_load_updates;
+  HostLoadUpdates disabled_updates(/*enabled=*/false);
+  EXPECT_FALSE(disabled_updates.enabled());
+  disabled_updates.mark();
+  EXPECT_FALSE(disabled_updates.take());
+
+  HostLoadUpdates host_load_updates(/*enabled=*/true);
+  EXPECT_TRUE(host_load_updates.enabled());
   EXPECT_FALSE(host_load_updates.take());
   host_load_updates.mark();
   host_load_updates.mark();
   EXPECT_TRUE(host_load_updates.take());
   EXPECT_FALSE(host_load_updates.take());
+}
+
+// Multiple reporters each get an independent bit via ReporterSlot, slots are recycled on
+// destruction, and slots beyond 64 fall back to bit 0 (always returning true from take() without
+// clearing other reporters' bits).
+TEST(HostLoadUpdatesTest, MultipleReporterSlotsAndOverflow) {
+  HostLoadUpdates host_load_updates(/*enabled=*/true);
+  {
+    HostLoadUpdates::ReporterSlot slot1;
+    HostLoadUpdates::ReporterSlot slot2;
+    EXPECT_NE(0U, slot1.bit());
+    EXPECT_NE(0U, slot2.bit());
+    EXPECT_NE(slot1.bit(), slot2.bit());
+
+    host_load_updates.mark();
+    EXPECT_TRUE(host_load_updates.take(slot1.bit()));
+    EXPECT_FALSE(host_load_updates.take(slot1.bit()));
+    // Taking slot1 must not clear slot2's bit.
+    EXPECT_TRUE(host_load_updates.take(slot2.bit()));
+    EXPECT_FALSE(host_load_updates.take(slot2.bit()));
+  }
+
+  // Allocate all 64 slots and verify a 65th falls back to bit 0 without disturbing active slots.
+  std::vector<std::unique_ptr<HostLoadUpdates::ReporterSlot>> slots;
+  uint64_t combined_bits = 0;
+  for (int i = 0; i < 64; ++i) {
+    slots.push_back(std::make_unique<HostLoadUpdates::ReporterSlot>());
+    const uint64_t bit = slots.back()->bit();
+    EXPECT_NE(0U, bit);
+    EXPECT_EQ(0U, combined_bits & bit);
+    combined_bits |= bit;
+  }
+  EXPECT_EQ(HostLoadUpdates::AllBits, combined_bits);
+
+  HostLoadUpdates::ReporterSlot overflow_slot;
+  EXPECT_EQ(0U, overflow_slot.bit());
+
+  // take(0) always returns true even when nothing was marked, and leaves other bits intact.
+  EXPECT_TRUE(host_load_updates.take(overflow_slot.bit()));
+  host_load_updates.mark();
+  EXPECT_TRUE(host_load_updates.take(overflow_slot.bit()));
+  EXPECT_TRUE(host_load_updates.take(slots[0]->bit()));
+  EXPECT_FALSE(host_load_updates.take(slots[0]->bit()));
+
+  // Releasing a slot makes its bit available for reuse.
+  const uint64_t released_bit = slots.back()->bit();
+  slots.pop_back();
+  HostLoadUpdates::ReporterSlot recycled_slot;
+  EXPECT_EQ(released_bit, recycled_slot.bit());
 }
 
 TEST_F(HostImplTest, Weight) {

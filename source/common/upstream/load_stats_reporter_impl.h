@@ -99,8 +99,7 @@ private:
   // interval.
   void addClusterStats(envoy::service::load_stats::v3::LoadStatsRequest& request,
                        absl::string_view cluster_name, const Cluster& cluster,
-                       ClusterLoadReportState& state, bool skip_idle_clusters,
-                       bool report_load_for_non_zero_stats);
+                       ClusterLoadReportState& state, bool report_load_for_non_zero_stats);
   // Latches the load stats of all hosts of cluster and appends the resulting locality (and
   // optionally endpoint) stats to cluster_stats.
   // @return whether any host of the cluster has requests in progress.
@@ -127,6 +126,8 @@ private:
   absl::flat_hash_map<std::string, ClusterLoadReportState> clusters_;
   // Generation of the latest startLoadReportPeriod() call, see ClusterLoadReportState::generation.
   uint64_t generation_{0};
+  // Unique bit in ClusterInfo::hostLoadUpdates() owned by this reporter.
+  HostLoadUpdates::ReporterSlot reporter_slot_;
   TimeSource& time_source_;
 };
 

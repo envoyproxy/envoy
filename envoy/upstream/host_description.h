@@ -44,37 +44,42 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  * Envoy::Upstream::HostUtility, to keep track of clusters that have load to
  * report.
  */
-#define ALL_PUBLIC_HOST_STATS(COUNTER, GAUGE)                                                      \
+#define ALL_PUBLIC_HOST_STATS_1(COUNTER, GAUGE)                                                    \
   COUNTER(cx_connect_fail)                                                                         \
-  COUNTER(cx_total)                                                                                \
+  COUNTER(cx_total)
+
+#define ALL_PRIVATE_HOST_STATS_1(COUNTER)                                                          \
+  COUNTER(rq_error)                                                                                \
+  COUNTER(rq_success)
+
+#define ALL_PUBLIC_HOST_STATS_2(COUNTER, GAUGE)                                                    \
   COUNTER(rq_timeout)                                                                              \
   GAUGE(cx_active)                                                                                 \
   GAUGE(rq_active)                                                                                 \
   GAUGE(rq_pending_active)
 
-#define ALL_PRIVATE_HOST_STATS(COUNTER)                                                            \
-  COUNTER(rq_error)                                                                                \
-  COUNTER(rq_success)                                                                              \
-  COUNTER(rq_total)
+#define ALL_PRIVATE_HOST_STATS_2(COUNTER) COUNTER(rq_total)
 
 /**
  * All per host stats defined. @see stats_macros.h
  */
 struct HostStats {
-  ALL_PUBLIC_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  ALL_PUBLIC_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  ALL_PUBLIC_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
   // Provide access to name,counter pairs, sorted by name.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters() {
-    std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters{
-        ALL_PUBLIC_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
-            ALL_PRIVATE_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
-    std::sort(counters.begin(), counters.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    return counters;
+    return std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>{
+        ALL_PUBLIC_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+            ALL_PRIVATE_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE) ALL_PUBLIC_HOST_STATS_2(
+                PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+                ALL_PRIVATE_HOST_STATS_2(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
   }
 
   // Provide access to name,gauge pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveGaugeReference>> gauges() {
-    return {ALL_PUBLIC_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
+    return {
+        ALL_PUBLIC_HOST_STATS_1(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)
+            ALL_PUBLIC_HOST_STATS_2(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
   }
 
   // Read-only accessors for private load-reporting request counters. Mutations must go through
@@ -86,7 +91,8 @@ struct HostStats {
   friend class HostUtility;
 
 private:
-  ALL_PRIVATE_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT);
+  ALL_PRIVATE_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT);
+  ALL_PRIVATE_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT);
 };
 
 /**

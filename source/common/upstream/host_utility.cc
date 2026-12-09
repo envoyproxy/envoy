@@ -3,7 +3,6 @@
 #include <string>
 
 #include "source/common/config/well_known_names.h"
-#include "source/common/runtime/runtime_features.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -87,12 +86,6 @@ void setHealthFlag(Upstream::Host::HealthFlag flag, const Host& host, std::strin
     }
     break;
   }
-  }
-}
-
-void markHostLoadUpdate(const HostDescription& host) {
-  if (ENVOY_RUNTIME_FEATURE_ENABLED("envoy.restart_features.lrs_skip_idle_clusters")) {
-    host.cluster().hostLoadUpdates().mark();
   }
 }
 
@@ -260,17 +253,17 @@ void HostUtility::forEachOrcaLoadReportRecipient(
 void HostUtility::chargeRequestIssued(const HostDescription& host) {
   host.stats().rq_total_.inc();
   host.stats().rq_active_.inc();
-  markHostLoadUpdate(host);
+  host.cluster().hostLoadUpdates().mark();
 }
 
 void HostUtility::chargeRequestSuccess(const HostDescription& host) {
   host.stats().rq_success_.inc();
-  markHostLoadUpdate(host);
+  host.cluster().hostLoadUpdates().mark();
 }
 
 void HostUtility::chargeRequestError(const HostDescription& host) {
   host.stats().rq_error_.inc();
-  markHostLoadUpdate(host);
+  host.cluster().hostLoadUpdates().mark();
 }
 
 uint64_t HostUtility::latchRequestIssued(const HostDescription& host) {
