@@ -115,7 +115,7 @@ jobs:
             fi
           shell: bash
         - id: version-support
-          uses: envoyproxy/toolshed/actions/jq@0ff1c698ea109273c4db4219b58b41bb411e53a7  # actions-v0.4.40
+          uses: envoyproxy/toolshed/actions/jq@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
           with:
             input: |
               version_major: ${{ fromJSON(inputs.request).request.version.major }}

@@ -233,9 +233,10 @@ ContextImpl::ContextImpl(
       }
 
       // Create and set the certificate expiration gauge.
+      ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, tls_certificate.certificateName());
+              scope, ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -575,8 +576,17 @@ void ContextImpl::logHandshake(SSL* ssl) const {
 
   const uint16_t curve_id = SSL_get_curve_id(ssl);
   if (curve_id) {
+    const char* curve_name = SSL_get_curve_name(curve_id);
     incCounter(builtin_stat_names_->ssl_curves_, builtin_stat_names_->ssl_curve_tag_name_,
-               SSL_get_curve_name(curve_id), builtin_stat_names_->unknown_ssl_curve_);
+               curve_name, builtin_stat_names_->unknown_ssl_curve_);
+    // The handshake took an extra round trip for a HelloRetryRequest. As a server, BoringSSL only
+    // sends one when the first ClientHello had no key share for this group. A client also counts
+    // one that only asks for a cookie.
+    if (SSL_used_hello_retry_request(ssl)) {
+      incCounter(builtin_stat_names_->ssl_hello_retry_requests_,
+                 builtin_stat_names_->ssl_curve_tag_name_, curve_name,
+                 builtin_stat_names_->unknown_ssl_curve_);
+    }
   }
 
   const uint16_t sigalg_id = SSL_get_peer_signature_algorithm(ssl);
@@ -657,6 +667,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCertChainInformat
 
     auto detail = Utility::certificateDetails(ctx.cert_chain_.get(), ctx.getCertChainFileName(),
                                               factory_context_.timeSource());
+    detail->set_name(ctx.certificate_name_);
     auto ocsp_resp = ctx.ocsp_response_.get();
     if (ocsp_resp) {
       auto* ocsp_details = detail->mutable_ocsp_details();
