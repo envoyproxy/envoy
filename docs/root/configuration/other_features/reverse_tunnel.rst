@@ -339,10 +339,14 @@ worker can take. A request can only take an idle tunnel of its own worker, so a 
 cluster's tunnels while others still hold some, and these gauges show which one.
 
 A request for a cluster reaches a node through the cluster of the node's first tunnel on that worker,
-so each of the node's tunnels there counts under that cluster. With tenant isolation, the gauge sums
-every tenant's idle tunnels for the cluster, though a request takes only its own tenant's. A worker
-that has never held a tunnel for the cluster has no gauge for it, and the gauge stays at 0 once its
-tunnels leave.
+so each of the node's tunnels there counts under that cluster, while the per-worker connection gauge
+``<stat_prefix>.<worker>.cluster.<cluster>`` counts each tunnel, idle or in use, under its own cluster.
+With tenant isolation, the gauge sums every tenant's idle tunnels for the cluster, though a request
+takes only its own tenant's. Tunnels accepted by a ``reverse_tunnel`` filter with
+:ref:`skip_detailed_stats
+<envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>`
+set are not counted, and create no gauge. Otherwise, a worker has no idle gauge for a cluster until a
+node's first tunnel there registers under it, and the idle gauge stays at 0 once its tunnels leave.
 
 .. _config_reverse_tunnel_network_filter:
 

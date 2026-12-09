@@ -640,6 +640,66 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeFollowsTheIdlePool) {
   // The last idle socket dying leaves the gauge at 0.
   socket_manager->markSocketDead(204);
   EXPECT_EQ(idle("c1"), 0);
+
+  // An idle socket registered under c2 dies, and its count leaves c1.
+  add_socket(205, "c2");
+  EXPECT_EQ(idle("c1"), 1);
+  socket_manager->markSocketDead(205);
+  EXPECT_EQ(idle("c1"), 0);
+  EXPECT_EQ(idle_gauge("c2"), nullptr);
+}
+
+// A skip_detailed_stats socket never touches the per-cluster idle gauge, so ephemeral nodes do
+// not create one gauge each, and a mixed node's count covers only its normal sockets.
+TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSkipsSkipDetailedStatsSockets) {
+  thread_local_.setDispatcher(&dispatcher_);
+  EXPECT_CALL(dispatcher_, createTimer_(_))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockTimer>>());
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _))
+      .WillRepeatedly(testing::ReturnNew<NiceMock<Event::MockFileEvent>>());
+  setupThreadLocalSlot();
+  auto* socket_manager = extension_->getLocalRegistry()->socketManager();
+  const auto add_socket = [socket_manager](int fd, const std::string& node, bool skip) {
+    auto socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    auto io_handle = std::make_unique<NiceMock<Network::MockIoHandle>>();
+    EXPECT_CALL(*io_handle, fdDoNotUse()).WillRepeatedly(testing::Return(fd));
+    EXPECT_CALL(*socket, ioHandle()).WillRepeatedly(testing::ReturnRef(*io_handle));
+    socket->io_handle_ = std::move(io_handle);
+    socket->connection_info_provider_->setLocalAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000));
+    socket->connection_info_provider_->setRemoteAddress(
+        Network::Utility::parseInternetAddressNoThrow("127.0.0.1", 10000 + fd));
+    socket_manager->addConnectionSocket(node, node, std::move(socket), std::chrono::seconds(30),
+                                        true /* rebalanced */, "", "", "",
+                                        false /* counted_for_rebalancing */, skip);
+  };
+  const auto idle_gauge = [this](const std::string& cluster) {
+    return TestUtility::findGauge(
+        stats_store_, "test_scope.reverse_connections.worker_0.idle.cluster." + cluster);
+  };
+
+  add_socket(301, "eph", true);
+  add_socket(302, "eph", true);
+  EXPECT_EQ(idle_gauge("eph"), nullptr);
+  ASSERT_NE(socket_manager->getConnectionSocket("eph"), nullptr);
+  socket_manager->markSocketDead(302);
+  socket_manager->markSocketDead(301);
+  EXPECT_EQ(idle_gauge("eph"), nullptr);
+
+  add_socket(311, "mixed", true);
+  add_socket(312, "mixed", false);
+  add_socket(313, "mixed", true);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 1);
+  // Taking or killing a skip socket leaves the normal socket's count at 1.
+  ASSERT_NE(socket_manager->getConnectionSocket("mixed"), nullptr);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 1);
+  socket_manager->markSocketDead(313);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 1);
+  ASSERT_NE(socket_manager->getConnectionSocket("mixed"), nullptr);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 0);
+  socket_manager->markSocketDead(311);
+  socket_manager->markSocketDead(312);
+  EXPECT_EQ(idle_gauge("mixed")->value(), 0);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSumsTenantsOfACluster) {
@@ -681,6 +741,10 @@ TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeSumsTenantsOfACluster)
   EXPECT_EQ(idle(), 1);
   EXPECT_EQ(socket_manager->getConnectionSocket(t1_node), nullptr);
   EXPECT_EQ(idle(), 1);
+
+  // The other tenant's idle socket, its node's last, dies.
+  socket_manager->markSocketDead(302);
+  EXPECT_EQ(idle(), 0);
 }
 
 TEST_F(ReverseTunnelAcceptorExtensionTest, IdleSocketGaugeNeedsDetailedStats) {
