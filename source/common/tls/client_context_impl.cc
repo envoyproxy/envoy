@@ -241,15 +241,17 @@ ClientContextImpl::sessionCacheKey(const Network::TransportSocketOptionsConstSha
     key.sni = server_name_indication_;
   }
 
-  if (host != nullptr) {
-    const Network::Address::InstanceConstSharedPtr address = host->address();
-    if (address != nullptr && address->ip() != nullptr) {
-      // asString() brackets IPv6 addresses and includes the port, which makes
-      // the endpoint identity unambiguous for both IP versions. Happy Eyeballs
-      // creates the transport socket without the address it dials, so every
-      // address of a multi-address host uses the primary address as its key.
-      key.endpoint = address->asString();
-    }
+  // A health check or Happy Eyeballs connection can reach a peer other than the
+  // host's address, and that peer can have its own ticket keys.
+  Network::Address::InstanceConstSharedPtr address =
+      options != nullptr ? options->peerAddressOverride() : nullptr;
+  if (address == nullptr && host != nullptr) {
+    address = host->address();
+  }
+  if (address != nullptr && address->ip() != nullptr) {
+    // asString() brackets IPv6 addresses and includes the port, which makes
+    // the endpoint identity unambiguous for both IP versions.
+    key.endpoint = address->asString();
   }
 
   return key;

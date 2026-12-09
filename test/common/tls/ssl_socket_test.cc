@@ -1695,16 +1695,19 @@ public:
     return host;
   }
 
-  bssl::UniquePtr<SSL> newSsl(Upstream::HostDescriptionConstSharedPtr host) {
-    auto ssl_or_error = clientContext().newSsl(nullptr, std::move(host));
+  bssl::UniquePtr<SSL> newSsl(Upstream::HostDescriptionConstSharedPtr host,
+                              Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
+    auto ssl_or_error = clientContext().newSsl(options, std::move(host));
     RELEASE_ASSERT(ssl_or_error.ok(), ssl_or_error.status().ToString());
     return std::move(ssl_or_error.value());
   }
 
   // Returns the session that the cache installs on a new connection to host, or nullptr. The
   // caller owns a reference, so the pointer stays valid after the cache drops a single-use entry.
-  bssl::UniquePtr<SSL_SESSION> sessionOffered(Upstream::HostDescriptionConstSharedPtr host) {
-    return retain(SSL_get_session(newSsl(std::move(host)).get()));
+  bssl::UniquePtr<SSL_SESSION>
+  sessionOffered(Upstream::HostDescriptionConstSharedPtr host,
+                 Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
+    return retain(SSL_get_session(newSsl(std::move(host), std::move(options)).get()));
   }
 
   // Delivers a new session on an open connection, as BoringSSL does when a ticket arrives, and
@@ -1719,8 +1722,10 @@ public:
 
   // Opens a new connection to host and delivers one session on it. Opening the connection first
   // takes a cached session, exactly as a real handshake would.
-  bssl::UniquePtr<SSL_SESSION> learnSession(Upstream::HostDescriptionConstSharedPtr host) {
-    return deliverSession(newSsl(std::move(host)).get());
+  bssl::UniquePtr<SSL_SESSION>
+  learnSession(Upstream::HostDescriptionConstSharedPtr host,
+               Network::TransportSocketOptionsConstSharedPtr options = nullptr) {
+    return deliverSession(newSsl(std::move(host), std::move(options)).get());
   }
 
 private:
@@ -7655,6 +7660,67 @@ max_session_keys: {}
         << "endpoint " << endpoint(i);
   }
   EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheKeysByThePeerAddressOverride) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 4
+)EOF");
+  ClientContextImpl& cache = context.clientContext();
+  const auto host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  auto peer_options = [&](const std::string& endpoint) {
+    return std::make_shared<Network::PeerAddressDecoratingTransportSocketOptions>(
+        *Network::Utility::resolveUrl(absl::StrCat("tcp://", endpoint)), nullptr);
+  };
+  // A health check to another port of the host, and a Happy Eyeballs attempt to another address
+  // of the host, reach peers that can have their own ticket keys.
+  const std::string health_check_endpoint = sessionCacheEndpoint(version_, 1, 9001);
+  const std::string alternate_endpoint = sessionCacheEndpoint(version_, 2);
+
+  const auto data_session = context.learnSession(host);
+  const auto health_check_session = context.learnSession(host, peer_options(health_check_endpoint));
+  const auto alternate_session = context.learnSession(host, peer_options(alternate_endpoint));
+
+  for (const std::string& endpoint :
+       {sessionCacheEndpoint(version_, 1), health_check_endpoint, alternate_endpoint}) {
+    EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(cache, "service.example.com",
+                                                                   endpoint))
+        << endpoint;
+  }
+  EXPECT_EQ(data_session.get(), context.sessionOffered(host).get());
+  EXPECT_EQ(health_check_session.get(),
+            context.sessionOffered(host, peer_options(health_check_endpoint)).get());
+  EXPECT_EQ(alternate_session.get(),
+            context.sessionOffered(host, peer_options(alternate_endpoint)).get());
+  EXPECT_TRUE(ClientContextImplPeer::indexesConsistent(cache));
+}
+
+TEST_P(SslSocketTest, ClientSessionCacheKeysProxiedConnectionsByTheHostAddress) {
+  ClientSessionCacheTestContext context(R"EOF(
+sni: service.example.com
+common_tls_context:
+max_session_keys: 2
+)EOF");
+  ClientContextImpl& cache = context.clientContext();
+  const auto host = ClientSessionCacheTestContext::hostAt(sessionCacheEndpoint(version_, 1));
+  const std::string proxy_endpoint = sessionCacheEndpoint(version_, 9, 3128);
+  // Upstream connection code reports no peer address override for proxied connections, because
+  // the proxy tunnels to the host.
+  auto proxied_options = std::make_shared<Network::TransportSocketOptionsImpl>(
+      "", std::vector<std::string>(), std::vector<std::string>(), std::vector<std::string>(),
+      std::nullopt, std::make_unique<StreamInfo::FilterState::Objects>(),
+      std::make_unique<Network::TransportSocketOptions::Http11ProxyInfo>(
+          "service.example.com:443",
+          *Network::Utility::resolveUrl(absl::StrCat("tcp://", proxy_endpoint))));
+
+  const auto proxied_session = context.learnSession(host, proxied_options);
+  EXPECT_EQ(1, ClientContextImplPeer::cachedEndpointSessionCount(
+                   cache, "service.example.com", sessionCacheEndpoint(version_, 1)));
+  EXPECT_FALSE(
+      ClientContextImplPeer::hasCachedEndpoint(cache, "service.example.com", proxy_endpoint));
+  EXPECT_EQ(proxied_session.get(), context.sessionOffered(host).get());
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheUsesSniScopeWhenEndpointScopeDisabled) {

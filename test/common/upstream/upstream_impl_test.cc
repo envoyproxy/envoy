@@ -9,6 +9,7 @@
 
 #include "envoy/api/api.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
+#include "envoy/config/core/v3/address.pb.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/health_check.pb.h"
 #include "envoy/config/endpoint/v3/endpoint_components.pb.h"
@@ -2211,6 +2212,180 @@ TEST_F(HostImplTest, CreateOrcaReportingConnectionSkipsAddressListForOverriddenA
   Host::CreateConnectionData data = host->createOrcaReportingConnection(
       dispatcher, /*transport_socket_options=*/nullptr, host->transportSocketFactory(), overridden);
   EXPECT_EQ(connection, data.connection_.get());
+}
+
+// Records the transport socket options of each connection that a host creates.
+class PeerAddressRecordingTransportSocketFactory
+    : public NiceMock<Network::MockTransportSocketFactory> {
+public:
+  PeerAddressRecordingTransportSocketFactory() {
+    ON_CALL(*this, createTransportSocket(_, _))
+        .WillByDefault([this](Network::TransportSocketOptionsConstSharedPtr options,
+                              HostDescriptionConstSharedPtr) -> Network::TransportSocketPtr {
+          options_.push_back(std::move(options));
+          return nullptr;
+        });
+  }
+
+  OptRef<const Network::TransportSocketOptions::Http11ProxyInfo>
+  defaultHttp11ProxyInfo() const override {
+    return makeOptRefFromPtr(default_proxy_info_.get());
+  }
+
+  Network::Address::InstanceConstSharedPtr lastPeerAddressOverride() const {
+    RELEASE_ASSERT(!options_.empty(), "no transport socket was created");
+    return options_.back() == nullptr ? nullptr : options_.back()->peerAddressOverride();
+  }
+
+  std::vector<Network::TransportSocketOptionsConstSharedPtr> options_;
+  std::unique_ptr<const Network::TransportSocketOptions::Http11ProxyInfo> default_proxy_info_;
+};
+
+class HostImplPeerAddressTest : public HostImplTest {
+protected:
+  HostImplPeerAddressTest() {
+    auto factory = std::make_unique<PeerAddressRecordingTransportSocketFactory>();
+    factory_ = factory.get();
+    cluster_.info_->transport_socket_matcher_ =
+        std::make_unique<NiceMock<MockTransportSocketMatcher>>(std::move(factory));
+  }
+
+  std::shared_ptr<HostImpl>
+  makeHost(const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig& health_check_config,
+           MetadataConstSharedPtr metadata = nullptr) {
+    return std::shared_ptr<HostImpl>(
+        *HostImpl::create(cluster_.info_, "", host_address_, std::move(metadata), nullptr, 1,
+                          std::make_shared<const envoy::config::core::v3::Locality>(),
+                          health_check_config, 0, envoy::config::core::v3::UNKNOWN));
+  }
+
+  // Expects one dial to `address`, compared by value because a proxy address from metadata is a
+  // new instance. A null connection ends createConnection() after the transport socket is
+  // created, which is the only part under test.
+  void expectDial(const Network::Address::InstanceConstSharedPtr& address) {
+    EXPECT_CALL(dispatcher_,
+                createClientConnection_(
+                    testing::Truly([address](const Network::Address::InstanceConstSharedPtr& dial) {
+                      return dial != nullptr && *dial == *address;
+                    }),
+                    _, _, _))
+        .WillOnce(Return(nullptr));
+  }
+
+  MockClusterMockPrioritySet cluster_;
+  PeerAddressRecordingTransportSocketFactory* factory_;
+  testing::StrictMock<Event::MockDispatcher> dispatcher_;
+  const Network::Address::InstanceConstSharedPtr host_address_ =
+      *Network::Utility::resolveUrl("tcp://10.0.0.1:9000");
+  const Network::Address::InstanceConstSharedPtr proxy_address_ =
+      *Network::Utility::resolveUrl("tcp://10.0.0.9:3128");
+};
+
+TEST_F(HostImplPeerAddressTest, ConnectionToTheHostAddressKeepsOptions) {
+  auto host = makeHost(envoy::config::endpoint::v3::Endpoint::HealthCheckConfig());
+  const auto options = std::make_shared<Network::TransportSocketOptionsImpl>("www.example.com");
+
+  expectDial(host_address_);
+  host->createConnection(dispatcher_, nullptr, options);
+  // A connection to the host's own address shares the caller's options without a copy.
+  ASSERT_EQ(1, factory_->options_.size());
+  EXPECT_EQ(options, factory_->options_[0]);
+  EXPECT_EQ(nullptr, factory_->lastPeerAddressOverride());
+
+  // A health check without its own address or port also dials the host's address.
+  expectDial(host_address_);
+  host->createHealthCheckConnection(dispatcher_, nullptr, nullptr);
+  EXPECT_EQ(nullptr, factory_->options_.back());
+}
+
+TEST_F(HostImplPeerAddressTest, HealthCheckConnectionReportsTheHealthCheckAddress) {
+  envoy::config::endpoint::v3::Endpoint::HealthCheckConfig port_config;
+  port_config.set_port_value(9001);
+  envoy::config::endpoint::v3::Endpoint::HealthCheckConfig address_config;
+  address_config.mutable_address()->mutable_socket_address()->set_address("10.0.0.2");
+  address_config.mutable_address()->mutable_socket_address()->set_port_value(9000);
+
+  for (const auto& [config, expected] : std::vector<
+           std::pair<envoy::config::endpoint::v3::Endpoint::HealthCheckConfig, std::string>>{
+           {port_config, "10.0.0.1:9001"}, {address_config, "10.0.0.2:9000"}}) {
+    SCOPED_TRACE(expected);
+    auto host = makeHost(config);
+    ASSERT_EQ(expected, host->healthCheckAddress()->asString());
+    const auto options = std::make_shared<Network::TransportSocketOptionsImpl>("www.example.com");
+
+    expectDial(host->healthCheckAddress());
+    host->createHealthCheckConnection(dispatcher_, options, nullptr);
+    ASSERT_NE(nullptr, factory_->lastPeerAddressOverride());
+    EXPECT_EQ(expected, factory_->lastPeerAddressOverride()->asString());
+    EXPECT_EQ(options->serverNameOverride(), factory_->options_.back()->serverNameOverride());
+
+    // The same host's data connections still report the host's address.
+    expectDial(host_address_);
+    host->createConnection(dispatcher_, nullptr, options);
+    EXPECT_EQ(nullptr, factory_->lastPeerAddressOverride());
+  }
+}
+
+TEST_F(HostImplPeerAddressTest, OrcaConnectionReportsTheOrcaAddress) {
+  auto host = makeHost(envoy::config::endpoint::v3::Endpoint::HealthCheckConfig());
+  const auto orca_address = *Network::Utility::resolveUrl("tcp://10.0.0.1:9002");
+
+  expectDial(orca_address);
+  host->createOrcaReportingConnection(dispatcher_, nullptr, host->transportSocketFactory(),
+                                      orca_address);
+  ASSERT_NE(nullptr, factory_->lastPeerAddressOverride());
+  EXPECT_EQ(*orca_address, *factory_->lastPeerAddressOverride());
+}
+
+// The proxy, not the transport socket, reaches the TLS peer, so the peer must stay the host's
+// address. It must not become the proxy's address or the health check address.
+TEST_F(HostImplPeerAddressTest, ProxiedConnectionsReportNoPeerAddressOverride) {
+  envoy::config::endpoint::v3::Endpoint::HealthCheckConfig health_check_config;
+  health_check_config.set_port_value(9001);
+
+  auto expect_host_address_peer = [&](HostSharedPtr host,
+                                      Network::TransportSocketOptionsConstSharedPtr options) {
+    expectDial(proxy_address_);
+    host->createConnection(dispatcher_, nullptr, options);
+    EXPECT_EQ(nullptr, factory_->lastPeerAddressOverride());
+
+    expectDial(proxy_address_);
+    host->createHealthCheckConnection(dispatcher_, options, nullptr);
+    EXPECT_EQ(nullptr, factory_->lastPeerAddressOverride());
+  };
+
+  {
+    SCOPED_TRACE("proxy from transport socket options");
+    auto proxy_info = std::make_unique<Network::TransportSocketOptions::Http11ProxyInfo>(
+        "www.example.com:443", proxy_address_);
+    expect_host_address_peer(makeHost(health_check_config),
+                             std::make_shared<Network::TransportSocketOptionsImpl>(
+                                 "www.example.com", std::vector<std::string>(),
+                                 std::vector<std::string>(), std::vector<std::string>(),
+                                 std::nullopt, std::make_unique<StreamInfo::FilterState::Objects>(),
+                                 std::move(proxy_info)));
+  }
+  {
+    SCOPED_TRACE("proxy from host metadata");
+    envoy::config::core::v3::Address proxy_proto;
+    proxy_proto.mutable_socket_address()->set_address("10.0.0.9");
+    proxy_proto.mutable_socket_address()->set_port_value(3128);
+    envoy::config::core::v3::Metadata metadata;
+    ASSERT_TRUE(
+        (*metadata.mutable_typed_filter_metadata())[Config::MetadataFilters::get()
+                                                        .ENVOY_HTTP11_PROXY_TRANSPORT_SOCKET_ADDR]
+            .PackFrom(proxy_proto));
+    expect_host_address_peer(
+        makeHost(health_check_config,
+                 std::make_shared<const envoy::config::core::v3::Metadata>(metadata)),
+        nullptr);
+  }
+  {
+    SCOPED_TRACE("proxy from the transport socket factory default");
+    factory_->default_proxy_info_ =
+        std::make_unique<Network::TransportSocketOptions::Http11ProxyInfo>("", proxy_address_);
+    expect_host_address_peer(makeHost(health_check_config), nullptr);
+  }
 }
 
 TEST_F(HostImplTest, CreateConnectionHappyEyeballs) {

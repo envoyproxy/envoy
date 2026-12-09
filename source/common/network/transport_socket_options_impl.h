@@ -33,6 +33,9 @@ public:
   OptRef<const Http11ProxyInfo> http11ProxyInfo() const override {
     return inner_options_->http11ProxyInfo();
   }
+  Address::InstanceConstSharedPtr peerAddressOverride() const override {
+    return inner_options_->peerAddressOverride();
+  }
   const StreamInfo::FilterState::Objects& downstreamSharedFilterStateObjects() const override {
     return inner_options_->downstreamSharedFilterStateObjects();
   }
@@ -108,6 +111,16 @@ public:
    */
   static TransportSocketOptionsConstSharedPtr
   fromFilterState(const StreamInfo::FilterState& stream_info);
+
+  /**
+   * @return options that report peer_address as the peer address override. When peer_address is
+   * the host's own address and options has no override, returns options without a copy, so that a
+   * connection to the host's address allocates nothing.
+   */
+  static TransportSocketOptionsConstSharedPtr
+  withPeerAddress(TransportSocketOptionsConstSharedPtr options,
+                  const Address::InstanceConstSharedPtr& peer_address,
+                  const Address::InstanceConstSharedPtr& host_address);
 };
 
 class CommonUpstreamTransportSocketFactory : public UpstreamTransportSocketFactory {
@@ -147,12 +160,53 @@ public:
   OptRef<const Http11ProxyInfo> http11ProxyInfo() const override {
     return inner_options_->http11ProxyInfo();
   }
+  Address::InstanceConstSharedPtr peerAddressOverride() const override {
+    return inner_options_->peerAddressOverride();
+  }
   const StreamInfo::FilterState::Objects& downstreamSharedFilterStateObjects() const override {
     return inner_options_->downstreamSharedFilterStateObjects();
   }
 
 private:
   const std::optional<std::string> server_name_;
+  const TransportSocketOptionsConstSharedPtr inner_options_;
+};
+
+// A wrapper around another TransportSocketOptions that overrides the peer address.
+class PeerAddressDecoratingTransportSocketOptions : public TransportSocketOptions {
+public:
+  PeerAddressDecoratingTransportSocketOptions(Address::InstanceConstSharedPtr peer_address,
+                                              TransportSocketOptionsConstSharedPtr inner_options)
+      : peer_address_(std::move(peer_address)),
+        inner_options_(inner_options ? std::move(inner_options)
+                                     : std::make_shared<TransportSocketOptionsImpl>()) {}
+
+  // Network::TransportSocketOptions
+  const std::optional<std::string>& serverNameOverride() const override {
+    return inner_options_->serverNameOverride();
+  }
+  const std::vector<std::string>& verifySubjectAltNameListOverride() const override {
+    return inner_options_->verifySubjectAltNameListOverride();
+  }
+  const std::vector<std::string>& applicationProtocolListOverride() const override {
+    return inner_options_->applicationProtocolListOverride();
+  }
+  const std::vector<std::string>& applicationProtocolFallback() const override {
+    return inner_options_->applicationProtocolFallback();
+  }
+  std::optional<Network::ProxyProtocolData> proxyProtocolOptions() const override {
+    return inner_options_->proxyProtocolOptions();
+  }
+  OptRef<const Http11ProxyInfo> http11ProxyInfo() const override {
+    return inner_options_->http11ProxyInfo();
+  }
+  Address::InstanceConstSharedPtr peerAddressOverride() const override { return peer_address_; }
+  const StreamInfo::FilterState::Objects& downstreamSharedFilterStateObjects() const override {
+    return inner_options_->downstreamSharedFilterStateObjects();
+  }
+
+private:
+  const Address::InstanceConstSharedPtr peer_address_;
   const TransportSocketOptionsConstSharedPtr inner_options_;
 };
 

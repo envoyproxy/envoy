@@ -155,6 +155,11 @@ envoy_cc_test(
     srcs = ["happy_eyeballs_connection_provider_test.cc"],
     deps = [
         "//source/common/network:happy_eyeballs_connection_impl_lib",
+        "//source/common/network:transport_socket_options_lib",
+        "//test/mocks/event:event_mocks",
+        "//test/mocks/network:transport_socket_mocks",
+        "//test/mocks/upstream:cluster_info_mocks",
+        "//test/mocks/upstream:host_mocks",
         "//test/test_common:utility_lib",
     ],
 )
