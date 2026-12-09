@@ -1147,7 +1147,7 @@ TEST_P(GrpcMuxImplTest, CacheEdsResource) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
         });
-    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
+    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), _));
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
   }
@@ -1189,7 +1189,7 @@ TEST_P(GrpcMuxImplTest, UpdateCacheEdsResource) {
           EXPECT_EQ(1, resources.size());
           return absl::OkStatus();
         });
-    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
+    EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), _));
     expectSendMessage(type_url, {"x"}, "1");
     grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
   }
@@ -1238,7 +1238,7 @@ TEST_P(GrpcMuxImplTest, AddRemoveSubscriptions) {
             EXPECT_EQ(1, resources.size());
             return absl::OkStatus();
           });
-      EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment)));
+      EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), _));
       expectSendMessage(type_url, {"x"}, "1"); // Ack.
       grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
     }
@@ -1268,7 +1268,7 @@ TEST_P(GrpcMuxImplTest, AddRemoveSubscriptions) {
             EXPECT_EQ(1, resources.size());
             return absl::OkStatus();
           });
-      EXPECT_CALL(*eds_resources_cache_, setResource("y", ProtoEq(load_assignment)));
+      EXPECT_CALL(*eds_resources_cache_, setResource("y", ProtoEq(load_assignment), _));
       expectSendMessage(type_url, {"y"}, "2"); // Ack.
       grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);
     }
@@ -1781,7 +1781,7 @@ TEST_P(GrpcMuxImplTest, ReplaysCachedSecretToLateWatch) {
 }
 
 TEST_P(GrpcMuxImplTest, ReplaysCachedClusterLoadAssignmentToLateWatch) {
-  // The pre-existing EDS cache is present too; the two caches are written from the same update.
+  // EDS replays from the EDS resources cache, so the mux needs one.
   eds_resources_cache_ = new NiceMock<MockEdsResourcesCache>();
   setup();
   const std::string& type_url = Config::TestTypeUrl::get().ClusterLoadAssignment;
@@ -1798,6 +1798,12 @@ TEST_P(GrpcMuxImplTest, ReplaysCachedClusterLoadAssignmentToLateWatch) {
   envoy::config::endpoint::v3::ClusterLoadAssignment load_assignment;
   load_assignment.set_cluster_name("x");
   std::ignore = response->add_resources()->PackFrom(load_assignment);
+  // The assignment and the response version are kept only in the EDS resources cache.
+  EXPECT_CALL(*eds_resources_cache_, setResource("x", ProtoEq(load_assignment), "1"));
+  ON_CALL(*eds_resources_cache_, getResource("x", nullptr))
+      .WillByDefault(Return(
+          makeOptRef<const envoy::config::endpoint::v3::ClusterLoadAssignment>(load_assignment)));
+  ON_CALL(*eds_resources_cache_, resourceVersion("x")).WillByDefault(Return("1"));
   EXPECT_CALL(callbacks1, onConfigUpdate(_, "1"));
   expectSendMessage(type_url, {"x"}, "1");
   grpc_mux_->onDiscoveryResponse(std::move(response), control_plane_stats_);

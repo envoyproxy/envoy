@@ -3528,7 +3528,7 @@ public:
 
 // The legacy SotW mux does not use the WatchMap, so it has no replay.
 INSTANTIATE_TEST_SUITE_P(
-    IpVersionsClientTypeDeltaWildcard, AdsEdsReplayIntegrationTest,
+    IpVersionsClientTypeUnifiedOrDelta, AdsEdsReplayIntegrationTest,
     testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                      testing::Values(Grpc::ClientType::EnvoyGrpc),
                      testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedSotw,
@@ -3562,6 +3562,8 @@ TEST_P(AdsEdsReplayIntegrationTest, RecreatedClusterReceivesCachedAssignment) {
   // update_success follows the warming gauge update, so the gauge below cannot be read stale.
   test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
   test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+  // The initial fetch timeout is off, so only the replay could have warmed it, with the endpoint.
+  test_server_->waitForGauge("cluster.cluster_0.membership_total", Eq(1));
 }
 
 } // namespace Envoy

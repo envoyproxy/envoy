@@ -10,7 +10,18 @@ namespace Config {
 void EdsResourcesCacheImpl::setResource(
     absl::string_view resource_name,
     const envoy::config::endpoint::v3::ClusterLoadAssignment& resource) {
-  resources_map_.insert_or_assign(resource_name, ResourceData(resource));
+  setResource(resource_name, resource, "");
+}
+
+void EdsResourcesCacheImpl::setResource(
+    absl::string_view resource_name,
+    const envoy::config::endpoint::v3::ClusterLoadAssignment& resource, absl::string_view version) {
+  resources_map_.insert_or_assign(resource_name, ResourceData(resource, version));
+}
+
+std::string EdsResourcesCacheImpl::resourceVersion(absl::string_view resource_name) const {
+  const auto it = resources_map_.find(resource_name);
+  return it == resources_map_.end() ? "" : it->second.version_;
 }
 
 void EdsResourcesCacheImpl::removeResource(absl::string_view resource_name) {
