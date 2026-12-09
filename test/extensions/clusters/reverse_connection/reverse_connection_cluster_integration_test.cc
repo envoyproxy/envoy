@@ -1380,6 +1380,11 @@ TEST_P(ReverseConnectionClusterIntegrationTest, MultiWorkerEndToEndReverseTunnel
         fmt::format("reverse_tunnel_acceptor.worker_{}.cluster.test-cluster-id", worker_id);
     test_server_->waitForGauge(worker_cluster_stat, Eq(1), std::chrono::milliseconds(2000));
 
+    // No request has taken a tunnel yet, so each worker holds its one tunnel idle.
+    const std::string worker_idle_stat =
+        fmt::format("reverse_tunnel_acceptor.worker_{}.idle.cluster.test-cluster-id", worker_id);
+    test_server_->waitForGauge(worker_idle_stat, Eq(1), std::chrono::milliseconds(2000));
+
     // Check per-worker aggregate metrics (total_nodes and total_clusters for each worker)
     const std::string worker_total_nodes_stat =
         fmt::format("reverse_tunnel_acceptor.worker_{}.total_nodes", worker_id);

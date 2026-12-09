@@ -293,6 +293,26 @@ shutdown. An initiator that restarts or drains closes its idle tunnels, so ``idl
   idle_ping_timeout, Counter, Idle tunnels closed because ``RPING`` probes went unanswered.
   idle_unexpected_data, Counter, Idle tunnels closed after missed probes that include a five-byte read that was not ``RPING``.
 
+.. _config_reverse_tunnel_idle_socket_stats:
+
+Idle socket statistics
+~~~~~~~~~~~~~~~~~~~~~~
+
+With ``enable_detailed_stats`` set, the upstream socket interface keeps a gauge per worker and cluster,
+``<stat_prefix>.<worker>.idle.cluster.<cluster>``, of the cluster's idle tunnels that a request on that
+worker can take. A request can only take an idle tunnel of its own worker, so a worker can run out of a
+cluster's tunnels while others still hold some, and these gauges show which one.
+
+A request for a cluster reaches a node through the cluster of the node's first tunnel on that worker,
+so each of the node's tunnels there counts under that cluster, while the per-worker connection gauge
+``<stat_prefix>.<worker>.cluster.<cluster>`` counts each tunnel, idle or in use, under its own cluster.
+With tenant isolation, the gauge sums every tenant's idle tunnels for the cluster, though a request
+takes only its own tenant's. Tunnels accepted by a ``reverse_tunnel`` filter with
+:ref:`skip_detailed_stats
+<envoy_v3_api_field_extensions.filters.network.reverse_tunnel.v3.ReverseTunnel.skip_detailed_stats>`
+set are not counted, and create no gauge. Otherwise, a worker has no idle gauge for a cluster until a
+node's first tunnel there registers under it, and the idle gauge stays at 0 once its tunnels leave.
+
 .. _config_reverse_tunnel_network_filter:
 
 Reverse tunnel network filter
