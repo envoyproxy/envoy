@@ -52,6 +52,11 @@ static_resources:
                          "e":"AQAB",
                          "alg":"RS256",
                          "kid":"2011-04-29"}]}
+              rules:
+              - match:
+                  prefix: /
+                requires:
+                  provider_name: provider_name2
           - name: envoy.filters.http.router
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

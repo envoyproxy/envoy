@@ -74,26 +74,11 @@ Example using filter state
 If a preceding filter has stored the client IP in filter state, you can read it using the
 ``FILTER_STATE`` formatter:
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    # First, a custom filter sets the client IP in filter state.
-    - name: envoy.filters.network.set_filter_state
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config
-        on_new_connection:
-        - object_key: my.custom.client.ip
-          format_string:
-            text_format_source:
-              inline_string: "192.0.2.1"
-    # Then use the geoip filter to read from filter state.
-    - name: envoy.filters.network.geoip
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.geoip.v3.Geoip
-        client_ip: "%FILTER_STATE(my.custom.client.ip:PLAIN)%"
-        provider:
-          # ... provider configuration ...
+.. yamlinclude:: _include/geoip-network-filter-client-ip.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
+    :emphasize:
+       [0].filters[name=envoy.filters.network.set_filter_state]
+       [0].filters[name=envoy.filters.network.geoip].typed_config.client_ip
 
 If the result is empty, ``-``, or not a valid IP address, the filter falls back to the
 downstream connection's remote address.

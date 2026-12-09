@@ -24,31 +24,8 @@ field, with:
 For example, to measure the heap against a 2 GiB limit, and at 92% drain HTTP connections, at 95%
 refuse new requests, and at 95% close new TCP connections:
 
-.. code-block:: yaml
-
-  refresh_interval: 0.25s
-  resource_monitors:
-  - name: "envoy.resource_monitors.fixed_heap"
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
-      max_heap_size_bytes: 2147483648
-  actions:
-  - name: "envoy.overload_actions.disable_http_keepalive"
-    triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      threshold:
-        value: 0.92
-  - name: "envoy.overload_actions.stop_accepting_requests"
-    triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      threshold:
-        value: 0.95
-  loadshed_points:
-  - name: "envoy.load_shed_points.tcp_listener_accept"
-    triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      threshold:
-        value: 0.95
+.. yamlinclude:: _include/overload-manager-fixed-heap.yaml
+    :path: overload_manager
 
 Listeners with :ref:`bypass_overload_manager
 <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` set bypass the overload
@@ -84,19 +61,8 @@ memory use of Envoy's cgroup (v1 or v2), as a fraction of its limit. If ``max_me
 set, the limit is the lower of it and the cgroup's. If the cgroup has no limit (``-1`` in v1, or
 ``max`` in v2), and ``max_memory_bytes`` is not set, the pressure is 0.
 
-.. code-block:: yaml
-
-  resource_monitors:
-  - name: "envoy.resource_monitors.cgroup_memory"
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig
-      max_memory_bytes: 1073741824  # 1 GiB
-  actions:
-  - name: "envoy.overload_actions.stop_accepting_requests"
-    triggers:
-    - name: "envoy.resource_monitors.cgroup_memory"
-      threshold:
-        value: 0.95
+.. yamlinclude:: _include/overload-manager-cgroup-memory.yaml
+    :path: overload_manager
 
 .. _config_overload_manager_cpu_utilization:
 
@@ -306,19 +272,9 @@ The kinds of timer are:
 
 For example, to shorten the idle timeout of HTTP connections as the heap fills:
 
-.. code-block:: yaml
-
-  name: "envoy.overload_actions.reduce_timeouts"
-  triggers:
-  - name: "envoy.resource_monitors.fixed_heap"
-    scaled:
-      scaling_threshold: 0.85
-      saturation_threshold: 0.95
-  typed_config:
-    "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
-    timer_scale_factors:
-    - timer: HTTP_DOWNSTREAM_CONNECTION_IDLE
-      min_timeout: 2s
+.. yamlinclude:: _include/overload-manager-reduce-timeouts.yaml
+    :path:
+       overload_manager.actions[name=envoy.overload_actions.reduce_timeouts]
 
 Below 85% heap use, idle connections time out at their ``idle_timeout``. At 95% and above, they time
 out after 2 seconds. In between, with an ``idle_timeout`` of 600 seconds, at 92% they time out
@@ -342,35 +298,10 @@ several actions, with names of your own, and a ``ScaleTimersOverloadActionConfig
   ``envoy.overload_actions.reduce_timeouts``.
 
 For example, with ``HTTP_DOWNSTREAM_STREAM_IDLE`` and ``HTTP_DOWNSTREAM_CONNECTION_MAX`` triggered by
-the heap, and ``HTTP_DOWNSTREAM_CONNECTION_IDLE`` by another resource:
+the heap, and ``HTTP_DOWNSTREAM_CONNECTION_IDLE`` by the cgroup's memory:
 
-.. code-block:: yaml
-
-  actions:
-  - name: "fixed_heap_timeouts"
-    triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      scaled:
-        scaling_threshold: 0.85
-        saturation_threshold: 0.95
-    typed_config:
-      "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
-      timer_scale_factors:
-      - timer: HTTP_DOWNSTREAM_STREAM_IDLE
-        min_timeout: 2s
-      - timer: HTTP_DOWNSTREAM_CONNECTION_MAX
-        min_timeout: 1s
-  - name: "custom_resource_timeouts"
-    triggers:
-    - name: "envoy.resource_monitors.custom_resource"
-      scaled:
-        scaling_threshold: 0.7
-        saturation_threshold: 0.9
-    typed_config:
-      "@type": type.googleapis.com/envoy.config.overload.v3.ScaleTimersOverloadActionConfig
-      timer_scale_factors:
-      - timer: HTTP_DOWNSTREAM_CONNECTION_IDLE
-        min_timeout: 1s
+.. yamlinclude:: _include/overload-manager-named-reduce-timeouts.yaml
+    :path: overload_manager.actions
 
 .. _config_overload_manager_reset_streams:
 
@@ -387,17 +318,11 @@ in :ref:`buffer_factory_config
 least :math:`2^{minimum\_account\_to\_track\_power\_of\_two}` bytes are tracked, in 8 buckets, each
 for twice the memory of the one before. For example, with 20:
 
-.. code-block:: yaml
-
-  buffer_factory_config:
-    minimum_account_to_track_power_of_two: 20
-  actions:
-  - name: "envoy.overload_actions.reset_high_memory_stream"
-    triggers:
-    - name: "envoy.resource_monitors.fixed_heap"
-      scaled:
-        scaling_threshold: 0.85
-        saturation_threshold: 0.95
+.. yamlinclude:: _include/overload-manager-reset-streams.yaml
+    :path: overload_manager
+    :emphasize:
+       buffer_factory_config
+       actions[name=envoy.overload_actions.reset_high_memory_stream]
 
 streams that use at least 1 MiB (:math:`2^{20}` bytes) are tracked, in the buckets:
 
@@ -506,13 +431,8 @@ The :ref:`downstream connections monitor
 limits the active downstream connections across all listeners. Listeners close new connections
 over the limit:
 
-.. code-block:: yaml
-
-  resource_monitors:
-  - name: "envoy.resource_monitors.global_downstream_max_connections"
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
-      max_active_downstream_connections: 1000
+.. yamlinclude:: _include/overload-manager-downstream-connections.yaml
+    :path: overload_manager
 
 * Set the limit to less than half of the file descriptor limit, to leave room for upstream
   connections, files and so on.
