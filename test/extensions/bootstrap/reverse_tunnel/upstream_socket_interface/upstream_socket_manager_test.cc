@@ -1110,6 +1110,26 @@ TEST_F(TestUpstreamSocketManager, CanAcceptConnectionWithTenantIsolation) {
   EXPECT_TRUE(socket_manager_->canAcceptConnection("node", "tenant-b"));  // independent tenant
 }
 
+TEST_F(TestUpstreamSocketManager, CanAcceptConnectionWithPerFilterOverride) {
+  const std::chrono::seconds ping_interval(30);
+
+  // A bootstrap cap of 0 rejects every connection; a non-zero per-filter cap admits up to itself.
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", ""));
+  EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(401), ping_interval);
+  EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/1));
+
+  // With a non-zero bootstrap cap, the per-filter override can raise or lower the effective limit.
+  socket_manager_->setMaxConnectionsPerNode(1);
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", ""));
+  EXPECT_TRUE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+
+  socket_manager_->addConnectionSocket("node-a", "cluster-a", createMockSocket(402), ping_interval);
+  EXPECT_FALSE(socket_manager_->canAcceptConnection("node-a", "", /*max_connections_override=*/2));
+}
+
 TEST_F(TestUpstreamSocketManager, SendTimerCleanupOnGetConnectionSocket) {
   auto socket = createMockSocket(123);
   const std::string node_id = "test-node";

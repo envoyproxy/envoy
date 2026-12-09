@@ -196,6 +196,7 @@ ReverseTunnelFilterConfig::ReverseTunnelFilterConfig(
       skip_rebalancing_(proto_config.skip_rebalancing()),
       skip_detailed_stats_(proto_config.skip_detailed_stats()),
       enable_connection_limit_(proto_config.enable_connection_limit()),
+      max_connections_per_node_(proto_config.max_connections_per_node()),
       jwt_validator_(std::move(jwt_validator)),
       handshake_configurator_(std::move(handshake_configurator)) {}
 
@@ -209,7 +210,7 @@ bool ReverseTunnelFilterConfig::validateConnectionLimit(absl::string_view node_i
 
   if (auto socket_manager = Bootstrap::ReverseConnection::ReverseTunnelAcceptorExtension::
           getThreadLocalSocketManager()) {
-    return socket_manager->canAcceptConnection(node_id, tenant_id);
+    return socket_manager->canAcceptConnection(node_id, tenant_id, max_connections_per_node_);
   }
   ENVOY_LOG(warn,
             "reverse_tunnel: no socket manager found with connection limit enabled, rejecting.");

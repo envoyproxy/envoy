@@ -270,12 +270,15 @@ void UpstreamSocketManager::addConnectionSocket(
 }
 
 bool UpstreamSocketManager::canAcceptConnection(absl::string_view node_id,
-                                                absl::string_view tenant_id) const {
+                                                absl::string_view tenant_id,
+                                                uint32_t max_connections_override) const {
   const std::string scoped_node_id =
       maybeBuildTenantScopedIdentifier(tenant_isolation_enabled_, tenant_id, node_id);
   auto it = node_to_active_fd_count_.find(scoped_node_id);
   const uint32_t count = it == node_to_active_fd_count_.end() ? 0 : it->second;
-  return count < max_connections_per_node_;
+  const uint32_t limit =
+      max_connections_override > 0 ? max_connections_override : max_connections_per_node_;
+  return count < limit;
 }
 
 Network::ConnectionSocketPtr
