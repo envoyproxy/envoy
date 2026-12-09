@@ -450,6 +450,31 @@ TEST_F(RouterTest, MissingRequiredHeaders) {
   router_->onDestroy();
 }
 
+// A local reply from an upstream HTTP filter never reached the host, so its end is not a completed
+// upstream response and must not clear the request level failure count.
+TEST_F(RouterTest, UpstreamFilterLocalReplyDoesNotReportRequestComplete) {
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.removeMethod();
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestComplete, _))
+      .Times(0);
+  EXPECT_CALL(encoder, encodeHeaders(_, _))
+      .WillOnce([](const Http::RequestHeaderMap& headers, bool) -> Http::Status {
+        return Http::HeaderUtility::checkRequiredRequestHeaders(headers);
+      });
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
+  EXPECT_CALL(callbacks_, encodeData(_, true));
+  router_->decodeHeaders(headers, true);
+  router_->onDestroy();
+}
+
 // With the runtime guard disabled, the upstream codec filter's local reply goes straight to the
 // downstream filter manager, and the response timer is still created when the request completes.
 TEST_F(RouterTest, MissingRequiredHeadersUpstreamFilterLocalReplyViaFilterChainDisabled) {
