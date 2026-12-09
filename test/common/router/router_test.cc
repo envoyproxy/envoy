@@ -2013,7 +2013,7 @@ TEST_F(RouterTest, UpstreamResponseEndStreamReportsRequestComplete) {
   response_decoder->decodeData(body, true);
 }
 
-// Sends a bodiless request and returns the decoder the response arrives on, with every outlier
+// Sends a request with no body and returns the decoder the response arrives on, with every outlier
 // report allowed except the ones the test pins afterwards.
 class RouterRequestCompleteReportTest : public RouterTest {
 public:
