@@ -7383,10 +7383,18 @@ TEST_P(SslSocketTest, ClientSessionCacheResumesAcrossIndependentEndpoints) {
 }
 
 TEST_P(SslSocketTest, ClientSessionCacheFallsBackAcrossEndpointsWithSharedTicketKeys) {
+  // Every connection after the first one resumes, so later connections need the tickets that a
+  // server sends on a resumed handshake. An OpenSSL server sends a TLS 1.3 ticket there only when
+  // the ticket key callback asks for renewal, and Envoy asks only when an older key decrypted it.
+#ifdef ENVOY_SSL_OPENSSL
+  constexpr std::array<absl::string_view, 1> kTlsVersions = {"TLSv1_2"};
+#else
+  constexpr std::array<absl::string_view, 2> kTlsVersions = kEndpointResumptionTlsVersions;
+#endif
   // With the default single key, every cached TLS 1.3 ticket is its owner's last one, so
   // cross-endpoint reuse depends on an endpoint miss taking another endpoint's last ticket.
   constexpr std::array<uint32_t, 2> kMaxSessionKeys = {1, 4};
-  for (const absl::string_view tls_version : kEndpointResumptionTlsVersions) {
+  for (const absl::string_view tls_version : kTlsVersions) {
     for (const uint32_t max_session_keys : kMaxSessionKeys) {
       SCOPED_TRACE(absl::StrCat(tls_version, " max_session_keys=", max_session_keys));
       const std::string server_ctx_yaml = endpointResumptionServerYaml(tls_version, "ticket_key_a");
