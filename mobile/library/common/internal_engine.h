@@ -119,8 +119,8 @@ public:
   envoy_status_t resetConnectivityState();
 
   /**
-   * This function is called when the default network is available. This function is currently
-   * no-op.
+   * This function is called when the default network is available. Restarts the DNS cache if it
+   * was stopped when the network became unavailable.
    */
   void onDefaultNetworkAvailable();
 

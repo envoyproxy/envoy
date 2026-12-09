@@ -128,6 +128,62 @@ public:
     return headers;
   }
 
+  void verifyDefaultNetworkAvailableRestartsDns(bool disable_dns_refresh_on_network_change) {
+    EngineTestContext test_context{};
+    absl::Notification first_resolve_done;
+    absl::Notification dns_stopped;
+    absl::Notification dns_restarted;
+    absl::Notification second_resolve_started;
+
+    auto logger = std::make_unique<EnvoyLogger>();
+    logger->on_log_ = [&](Logger::Levels, const std::string& msg) {
+      if (msg.find("main thread resolve complete for host 'foo.invalid:443'") !=
+              std::string::npos &&
+          !first_resolve_done.HasBeenNotified()) {
+        first_resolve_done.Notify();
+      } else if (msg.find("stopping DNS cache") != std::string::npos &&
+                 !dns_stopped.HasBeenNotified()) {
+        dns_stopped.Notify();
+      } else if (msg.find("restarting DNS cache") != std::string::npos &&
+                 !dns_restarted.HasBeenNotified()) {
+        dns_restarted.Notify();
+      } else if (dns_restarted.HasBeenNotified() &&
+                 msg.find("starting main thread resolve for host='foo.invalid:443'") !=
+                     std::string::npos &&
+                 !second_resolve_started.HasBeenNotified()) {
+        second_resolve_started.Notify();
+      }
+    };
+
+    std::unique_ptr<InternalEngine> engine = std::make_unique<InternalEngine>(
+        createDefaultEngineCallbacks(test_context), std::move(logger),
+        /*event_tracker=*/nullptr);
+    if (disable_dns_refresh_on_network_change) {
+      engine->disableDnsRefreshOnNetworkChange(true);
+    }
+    Platform::EngineBuilder builder;
+    builder.addDnsPreresolveHostnames({"foo.invalid"})
+        .addDnsFailureRefreshSeconds(60, 120)
+        .addDnsRefreshSeconds(60);
+    runEngine(engine, builder, LOG_LEVEL);
+    ASSERT_TRUE(test_context.on_engine_running.WaitForNotificationWithTimeout(
+        absl::Seconds(kDefaultTimeoutSec)));
+    ASSERT_TRUE(
+        first_resolve_done.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+
+    engine->onDefaultNetworkUnavailable();
+    ASSERT_TRUE(dns_stopped.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+
+    engine->onDefaultNetworkAvailable();
+    ASSERT_TRUE(dns_restarted.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+    ASSERT_TRUE(
+        second_resolve_started.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+
+    engine->terminate();
+    ASSERT_TRUE(
+        test_context.on_exit.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+  }
+
   std::unique_ptr<TestEngine> engine_;
 
 private:
@@ -440,6 +496,96 @@ TEST_F(InternalEngineTest, ResetConnectivityState) {
   engine->terminate();
   ASSERT_TRUE(
       test_context.on_exit.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+}
+
+TEST_F(InternalEngineTest, DefaultNetworkAvailableRestartsStoppedDnsCache) {
+  verifyDefaultNetworkAvailableRestartsDns(/*disable_dns_refresh_on_network_change=*/false);
+}
+
+TEST_F(InternalEngineTest, DefaultNetworkAvailableWithoutUnavailableDoesNothing) {
+  TestServer test_server;
+  test_server.start(TestServerType::HTTP1_WITHOUT_TLS);
+
+  EngineTestContext test_context{};
+  absl::Notification first_resolve_done;
+  std::atomic<int> resolve_attempts_after_init{0};
+  std::atomic<bool> watch_events{false};
+  std::atomic<int> restart_logs{0};
+  std::atomic<int> drain_logs{0};
+
+  auto logger = std::make_unique<EnvoyLogger>();
+  logger->on_log_ = [&](Logger::Levels, const std::string& msg) {
+    if (msg.find("main thread resolve complete for host 'foo.invalid:443'") != std::string::npos &&
+        !first_resolve_done.HasBeenNotified()) {
+      first_resolve_done.Notify();
+    }
+    if (!watch_events.load()) {
+      return;
+    }
+    if (msg.find("starting main thread resolve for host='foo.invalid:443'") != std::string::npos) {
+      resolve_attempts_after_init.fetch_add(1);
+    } else if (msg.find("restarting DNS cache") != std::string::npos) {
+      restart_logs.fetch_add(1);
+    } else if (msg.find("DrainAllHosts") != std::string::npos) {
+      drain_logs.fetch_add(1);
+    }
+  };
+
+  std::unique_ptr<InternalEngine> engine = std::make_unique<InternalEngine>(
+      createDefaultEngineCallbacks(test_context), std::move(logger),
+      /*event_tracker=*/nullptr);
+  Platform::EngineBuilder builder;
+  builder.addDnsPreresolveHostnames({"foo.invalid"})
+      .addDnsFailureRefreshSeconds(60, 120)
+      .addDnsRefreshSeconds(60);
+  auto bootstrap = builder.generateBootstrap();
+  if (bootstrap->stats_config().stats_matcher().has_inclusion_list()) {
+    bootstrap->mutable_stats_config()
+        ->mutable_stats_matcher()
+        ->mutable_inclusion_list()
+        ->add_patterns()
+        ->set_prefix("cluster.base_clear.upstream_cx_");
+  }
+  auto options = std::make_shared<Envoy::OptionsImplBase>();
+  options->setConfigProto(std::move(bootstrap));
+  options->setLogLevel(static_cast<spdlog::level::level_enum>(LOG_LEVEL));
+  engine->run(std::move(options));
+  ASSERT_TRUE(test_context.on_engine_running.WaitForNotificationWithTimeout(
+      absl::Seconds(kDefaultTimeoutSec)));
+  ASSERT_TRUE(first_resolve_done.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+
+  // Establish an upstream connection so a drain would destroy it.
+  absl::Notification on_complete_notification;
+  EnvoyStreamCallbacks stream_callbacks;
+  stream_callbacks.on_complete_ = [&](envoy_stream_intel, envoy_final_stream_intel) {
+    on_complete_notification.Notify();
+  };
+  envoy_stream_t stream = engine->initStream();
+  engine->startStream(stream, std::move(stream_callbacks), false);
+  engine->sendHeaders(stream, createLocalhostRequestHeaders(test_server.getAddress()), true);
+  ASSERT_TRUE(
+      on_complete_notification.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+
+  const std::string stats_before = engine->dumpStats();
+  EXPECT_THAT(stats_before, testing::HasSubstr("upstream_cx_active: 1\n"));
+  watch_events.store(true);
+
+  engine->onDefaultNetworkAvailable();
+  // dumpStats() posts to main_dispatcher_, acting as a fence after onDefaultNetworkAvailable().
+  const std::string stats_after = engine->dumpStats();
+  EXPECT_THAT(stats_after, testing::HasSubstr("upstream_cx_active: 1\n"));
+  EXPECT_EQ(resolve_attempts_after_init.load(), 0);
+  EXPECT_EQ(restart_logs.load(), 0);
+  EXPECT_EQ(drain_logs.load(), 0);
+
+  test_server.shutdown();
+  engine->terminate();
+  ASSERT_TRUE(
+      test_context.on_exit.WaitForNotificationWithTimeout(absl::Seconds(kDefaultTimeoutSec)));
+}
+
+TEST_F(InternalEngineTest, DefaultNetworkAvailableRestartsDnsWhenRefreshOnNetworkChangeDisabled) {
+  verifyDefaultNetworkAvailableRestartsDns(/*disable_dns_refresh_on_network_change=*/true);
 }
 
 TEST_F(InternalEngineTest, ThreadCreationFailed) {

@@ -302,6 +302,15 @@ public:
    * a device is in airplane mode, etc.
    */
   virtual void stop() PURE;
+
+  /**
+   * Resumes the background tasks halted by stop(). Each host without a lookup in flight is
+   * re-resolved when its current addresses expire, or right away if it has none or they have
+   * already expired (failed hosts are skipped when disable_dns_refresh_on_failure is set). Does
+   * nothing unless stop() was called since the last restart() or forceRefreshHosts(). This
+   * function can be useful when the network becomes available again.
+   */
+  virtual void restart() PURE;
 };
 
 using DnsCacheSharedPtr = std::shared_ptr<DnsCache>;

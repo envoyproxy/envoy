@@ -452,7 +452,13 @@ envoy_status_t InternalEngine::resetConnectivityState() {
 
 void InternalEngine::onDefaultNetworkAvailable() {
   ENVOY_LOG_MISC(trace, "Calling the default network available callback");
-  // TODO(abeyad): Add a call to re-add DNS records for refreshing based on their TTL.
+  // Only resumes what onDefaultNetworkUnavailable() stopped. Whether the network also changed
+  // is for the network change callbacks to decide.
+  main_dispatcher_->post([this]() -> void {
+    if (auto dns_cache = connectivity_manager_->dnsCache()) {
+      dns_cache->restart();
+    }
+  });
 }
 
 void InternalEngine::onDefaultNetworkChangeEvent(const int network_type) {
@@ -517,7 +523,11 @@ void InternalEngine::purgeActiveNetworkListAndroid(const std::vector<int64_t>& a
 
 void InternalEngine::onDefaultNetworkUnavailable() {
   ENVOY_LOG_MISC(trace, "Calling the default network unavailable callback");
-  main_dispatcher_->post([&]() -> void { connectivity_manager_->dnsCache()->stop(); });
+  main_dispatcher_->post([&]() -> void {
+    if (auto dns_cache = connectivity_manager_->dnsCache()) {
+      dns_cache->stop();
+    }
+  });
 }
 
 void InternalEngine::handleNetworkChange(const int network_type, const bool has_ipv6_connectivity) {
