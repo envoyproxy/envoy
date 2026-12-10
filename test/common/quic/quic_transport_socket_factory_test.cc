@@ -497,6 +497,9 @@ downstream_tls_context:
 // QUIC selects the certificate with the most preferred key for the server name, assuming that the
 // client supports RSA and the curves that QUIC supports.
 TEST_F(QuicServerTransportSocketFactoryConfigTest, CertificateKeyPreference) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   const std::string rsa_and_p256_certs = R"EOF(
 downstream_tls_context:
   common_tls_context:
@@ -553,7 +556,6 @@ downstream_tls_context:
   EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(rsa_and_p256_certs));
 
   // Without the key preference, ECDSA is preferred.
-  TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
   EXPECT_EQ(cert("san_dns_ecdsa_1"), selected_cert(rsa_and_p256_certs));

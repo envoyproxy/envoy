@@ -2768,6 +2768,9 @@ constexpr absl::string_view kTls13WithRsaOnly = R"EOF(
 // supports, if that is P-384 or larger, or else the RSA one with the largest key, if the client
 // supports RSA.
 TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   const std::vector<KeyPreferenceTestCase> test_cases = {
       {"TLS 1.3 P-256 and P-384", std::string(kTls13WithP256AndP384),
        TEST_SAN_DNS_ECDSA_P384_1_CERT_256_HASH},
@@ -2854,6 +2857,9 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeys) {
 
 // A wildcard server name can also have a certificate for each key type and size.
 TEST_P(SslSocketTest, MultiCertPreferStrongerKeysForWildcard) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_certificates:
@@ -2887,7 +2893,6 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeysForWildcard) {
   }
 
   // Without the key preference, only the first RSA certificate is used for the wildcard name.
-  TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
   TestUtilOptions test_options(keyPreferenceClientCtxYaml("www.example.com",
@@ -2901,6 +2906,9 @@ TEST_P(SslSocketTest, MultiCertPreferStrongerKeysForWildcard) {
 // the certificates: ECDSA with P-384 or larger, then RSA 4096, then the weaker RSA 3072, P-256 and
 // RSA 2048.
 TEST_P(SslSocketTest, MultiCertPreferStrongerKeysWithoutSni) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   // The weaker keys are first, so that the preference does not depend on the order.
   const std::vector<std::string> all_certs = {
       "selfsigned",          "selfsigned_rsa_3072",   "selfsigned_ecdsa_p256",
@@ -2952,6 +2960,9 @@ TEST_P(SslSocketTest, MultiCertSelectOtherKeyTypeForTls13Clients) {
   if (FIPS_mode()) {
     GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
   }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_certificates:
@@ -10800,6 +10811,9 @@ TEST_P(SslSocketTest, TestConnectionFailsOnMultipleCertificatesNonePassOcspPolic
 // its OCSP response has no nextUpdate and so counts as expired; with must-staple it is skipped and
 // the second, which has a valid response, is selected and stapled.
 TEST_P(SslSocketTest, MultiCertSkipsCertFailingOcspPolicy) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
   const std::string server_ctx_yaml = R"EOF(
   common_tls_context:
     tls_certificates:

@@ -79,7 +79,8 @@ constexpr uint8_t StatusRequestExtension[] = {0x00, 0x05, 0x00, 0x05, 0x01, 0x00
 constexpr uint8_t AlpnExtension[] = {0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '2'};
 
 // Makes `client_hello` a TLS 1.2 ClientHello that offers ECDHE-RSA-AES128-GCM-SHA256, without which
-// Envoy's default certificate selector does not select an RSA certificate.
+// Envoy's default certificate selector does not select an RSA certificate when
+// envoy.reloadable_features.tls_certificate_key_preference is enabled.
 void offerRsaCipherSuite(SSL_CLIENT_HELLO& client_hello) {
   static constexpr uint8_t EcdheRsaAes128GcmSha256[] = {0xc0, 0x2f};
   client_hello.version = TLS1_2_VERSION;
