@@ -36,8 +36,8 @@ public:
         [this]() { ++workers_updated_; });
   }
 
-  // Publishes a new version of the resource, returning the completion callback of its install on
-  // the workers.
+  // Publishes a new version of the resource, returning the completion callback to invoke once every
+  // worker has installed it.
   std::function<void()> publish(absl::string_view version) {
     Protobuf::StringValue value;
     value.set_value(std::string(version));

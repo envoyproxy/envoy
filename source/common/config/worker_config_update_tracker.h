@@ -70,8 +70,8 @@ public:
   void publish();
 
   /**
-   * @return the completion callback of the runOnAllThreads() call that installs the version that
-   * was last published on the workers.
+   * @return the completion callback to pass to a runOnAllThreads() call that is issued after every
+   * call that installs the version that was last published on the workers. See the class comment.
    */
   std::function<void()> completionCallback() const;
 
