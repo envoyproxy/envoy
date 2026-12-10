@@ -43,7 +43,7 @@ const Tracing::TraceContextHandler& traceStateHeader() {
   CONSTRUCT_ON_FIRST_USE(Tracing::TraceContextHandler, "tracestate");
 }
 
-void callSampler(SamplerSharedPtr sampler, const StreamInfo::StreamInfo& stream_info,
+void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& stream_info,
                  const std::optional<SpanContext> span_context, Span& new_span,
                  const std::string& operation_name,
                  OptRef<const Tracing::TraceContext> trace_context) {
