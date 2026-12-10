@@ -142,11 +142,9 @@ public:
       watermark_callbacks_->onSidestreamBelowLowWatermark();
     }
 
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.async_client_downstream_flow_control2")) {
-      if (downstream_watermark_callbacks_ != nullptr) {
-        watermark_callbacks_->removeDownstreamWatermarkCallbacks(*downstream_watermark_callbacks_);
-      }
+    if (downstream_watermark_callbacks_ != nullptr) {
+      watermark_callbacks_->removeDownstreamWatermarkCallbacks(*downstream_watermark_callbacks_);
+      downstream_watermark_callbacks_ = nullptr;
     }
     watermark_callbacks_.reset();
   }
@@ -246,21 +244,24 @@ private:
     if (Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.async_client_downstream_flow_control2")) {
       if (watermark_callbacks_.has_value()) {
+        ASSERT(downstream_watermark_callbacks_ == nullptr);
         downstream_watermark_callbacks_ = &callbacks;
         watermark_callbacks_->addDownstreamWatermarkCallbacks(callbacks);
       }
     }
   }
   void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) override {
-    if (Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.async_client_downstream_flow_control2")) {
+    if (downstream_watermark_callbacks_ != nullptr) {
+      ASSERT(downstream_watermark_callbacks_ == &callbacks);
+      downstream_watermark_callbacks_ = nullptr;
       if (watermark_callbacks_.has_value()) {
         watermark_callbacks_->removeDownstreamWatermarkCallbacks(callbacks);
-        downstream_watermark_callbacks_ = nullptr;
       }
     }
   }
 
+  void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
+  void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks&) override {}
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks&) override {}
   void sendGoAwayAndClose(bool graceful [[maybe_unused]] = false) override {}
@@ -347,6 +348,9 @@ class AsyncRequestSharedImpl : public virtual AsyncClient::Request,
                                protected AsyncClient::StreamCallbacks {
 public:
   void cancel() final;
+  OptRef<AsyncClient::RequestContext> context() const final {
+    return makeOptRefFromPtr(context_.get());
+  }
 
 protected:
   AsyncRequestSharedImpl(AsyncClientImpl& parent, AsyncClient::Callbacks& callbacks,
@@ -358,6 +362,7 @@ protected:
   void onReset() final;
 
   AsyncClient::Callbacks& callbacks_;
+  const AsyncClient::RequestContextSharedPtr context_;
   Tracing::SpanPtr child_span_;
   std::unique_ptr<ResponseMessageImpl> response_;
   bool cancelled_{};

@@ -8,11 +8,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "envoy/buffer/buffer.h"
 #include "envoy/extensions/filters/http/mcp/v3/mcp.pb.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/mcp/constants.h"
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -53,10 +58,6 @@ public:
   // Get extraction policy for a specific method
   const std::vector<AttributeExtractionRule>& getFieldsForMethod(const std::string& method) const;
 
-  // Get the attribute path corresponding to Mcp-Name for a method.
-  // Returns empty when the method has no name-like attribute.
-  std::string getNameAttributePath(const std::string& method) const;
-
   // Get merged requirements for a specific method (global + method-specific).
   const FieldRequirements& getFieldRequirementsForMethod(const std::string& method) const;
 
@@ -85,6 +86,10 @@ public:
 
   // Create default config (minimal extraction)
   static McpParserConfig createDefault();
+
+  // Get the attribute path corresponding to Mcp-Name for a method.
+  // Returns empty when the method has no name-like attribute.
+  static absl::string_view getNameAttributePath(const absl::string_view method);
 
 private:
   void initializeDefaults();
@@ -153,7 +158,7 @@ public:
 
   // MCP validation getters
   bool isValidMcp() const { return is_valid_mcp_; }
-  bool isResponse() const { return has_result_ || has_error_; }
+  bool isResponse() const { return !has_method_ && (has_result_ || has_error_); }
   const std::string& getMethod() const { return method_; }
 
 private:
@@ -167,7 +172,7 @@ private:
   bool requiredFieldsCollected() const;
 
   // Store field in temp storage
-  void storeField(const std::string& path, absl::string_view name, const Protobuf::Value& value);
+  void storeField(absl::string_view name, const Protobuf::Value& value);
 
   // Copy selected fields from temp to final
   void copySelectedFields();
@@ -176,16 +181,16 @@ private:
   // Validate required fields
   void validateRequiredFields();
 
-  // Helper to build full path from cache
-  std::string buildFullPath(absl::string_view name) const;
-
   // Selective extraction filtering helpers
-  bool isPathInteresting(absl::string_view path) const;
+  bool matchesTargetPrefix(const std::vector<std::string>& target_segments, absl::string_view leaf,
+                           size_t len) const;
+  bool isPathInteresting(absl::string_view leaf = {}) const;
+  const std::string* findExactTargetPath(absl::string_view leaf = {}) const;
   void updateActiveTargetPaths();
 
   struct TargetPathInfo {
     std::string path;
-    std::string path_dot;
+    std::vector<std::string> segments;
   };
   std::vector<TargetPathInfo> active_target_paths_;
 
@@ -202,13 +207,14 @@ private:
 
   // Current path tracking: one frame per open object (root and empty-key
   // objects included), so StartObject/EndObject always pair up. Each frame
-  // stores the path length to restore on EndObject.
+  // stores the segment count to restore on EndObject.
   struct PathFrame {
-    size_t cache_size_before;
+    size_t segments_size_before;
   };
   std::vector<PathFrame> path_stack_;
 
-  // Track collected fields
+  // Track collected target paths (canonical dot-joined config strings, inserted
+  // only on exact segment-by-segment matches against active_target_paths_).
   absl::flat_hash_set<std::string> collected_fields_;
   absl::flat_hash_set<std::string> extracted_fields_;
 
@@ -234,7 +240,7 @@ private:
   int array_depth_{0};
 
   // Performance optimization caches
-  std::string current_path_cache_;
+  std::vector<std::string> current_path_segments_;
   size_t fields_needed_{0};
   size_t required_fields_needed_{0};
   size_t fields_collected_count_{0};
@@ -290,6 +296,13 @@ public:
 
   // Reset parser for reuse
   void reset();
+
+  // Rewrites the MCP request body's `params._meta.traceparent` and
+  // `params._meta.tracestate` values with `new_parent_id` and `new_tracestate`
+  // respectively. No-op when either `new_parent_id` or `new_tracestate` is
+  // empty.
+  static absl::Status rewriteTraceContext(Buffer::Instance& body, absl::string_view new_parent_id,
+                                          std::string new_tracestate);
 
 private:
   McpParserConfig config_;

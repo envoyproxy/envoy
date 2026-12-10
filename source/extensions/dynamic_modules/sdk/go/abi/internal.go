@@ -540,6 +540,13 @@ func (s *dymSpan) GetSpanID() (shared.UnsafeEnvoyBuffer, bool) {
 	return envoyBufferToUnsafeEnvoyBuffer(valueView), true
 }
 
+func (s *dymSpan) IsSampled() bool {
+	if s == nil || s.spanPtr == nil {
+		return false
+	}
+	return bool(C.envoy_dynamic_module_callback_http_span_is_sampled(s.spanPtr))
+}
+
 func (s *dymSpan) SpawnChild(operation string) shared.ChildSpan {
 	if s == nil || s.spanPtr == nil {
 		return nil
@@ -2075,6 +2082,15 @@ func (h *dymConfigHandle) GetGenericSecret(
 		return shared.UnsafeEnvoyBuffer{}, false
 	}
 	return envoyBufferToUnsafeEnvoyBuffer(value), true
+}
+
+func (h *dymConfigHandle) GetLoadShedPoint(name string) shared.LoadShedPoint {
+	loadShedPoint := C.envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
+		h.hostConfigPtr,
+		stringToModuleBuffer(name),
+	)
+	runtime.KeepAlive(name)
+	return newLoadShedPoint(loadShedPoint)
 }
 
 func (h *dymConfigHandle) HttpCallout(

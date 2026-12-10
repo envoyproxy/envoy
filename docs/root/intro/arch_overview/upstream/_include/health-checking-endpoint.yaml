@@ -1,0 +1,26 @@
+static_resources:
+  clusters:
+  - name: service
+    type: STRICT_DNS
+    health_checks:
+    - timeout: 1s
+      interval: 10s
+      unhealthy_threshold: 2
+      healthy_threshold: 2
+      http_health_check:
+        path: /healthz
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            health_check_config:
+              port_value: 8080
+              address:
+                socket_address:
+                  address: 127.0.0.1
+                  port_value: 80
+            address:
+              socket_address:
+                address: localhost
+                port_value: 80

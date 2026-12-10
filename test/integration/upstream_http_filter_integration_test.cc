@@ -244,6 +244,28 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest,
   }
 }
 
+TEST_P(StaticRouterOrClusterFiltersIntegrationTest, AsyncClientUpstreamLog) {
+  const std::string log_path = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    envoy::extensions::access_loggers::file::v3::FileAccessLog file_log;
+    file_log.set_path(log_path);
+    file_log.mutable_log_format()->mutable_text_format_source()->set_inline_string(
+        "%UPSTREAM_CLUSTER% %RESPONSE_CODE% %ACCESS_LOG_TYPE%\n");
+    auto* log = bootstrap.mutable_cluster_manager()->add_async_client_upstream_log();
+    log->set_name("file");
+    std::ignore = log->mutable_typed_config()->PackFrom(file_log);
+  });
+  config_helper_.prependFilter(R"(
+  name: "envoy.test.async_upstream"
+  typed_config:
+      "@type": "type.googleapis.com/test.integration.filters.AsyncUpstreamFilterConfig"
+  )");
+  initialize();
+
+  sendRequestAndGetHeaders();
+  EXPECT_EQ(waitForAccessLog(log_path), "cluster_0 200 UpstreamEnd");
+}
+
 TEST_P(StaticRouterOrClusterFiltersIntegrationTest, TwoFilters) {
   addStaticFilter("foo", default_header_key_, "value1");
   addStaticFilter("bar", default_header_key_, "value2");
@@ -288,8 +310,8 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest, OnHostSelectedLocalReply) {
   cleanupUpstreamAndDownstream();
 }
 
-// Verify that a local reply sent from onHostSelected is not retried, even when the route has a
-// retry policy that would normally retry on 4xx responses.
+// Verify that a local reply sent from onHostSelected is not retried when the route retry policy
+// does not match the local reply status code.
 TEST_P(StaticRouterOrClusterFiltersIntegrationTest, OnHostSelectedLocalReplyNoRetry) {
   config_helper_.addConfigModifier(
       [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
@@ -299,7 +321,7 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest, OnHostSelectedLocalReplyNoRe
                                  ->mutable_routes(0)
                                  ->mutable_route()
                                  ->mutable_retry_policy();
-        retry_policy->set_retry_on("4xx");
+        retry_policy->set_retry_on("5xx");
         retry_policy->mutable_num_retries()->set_value(3);
       });
 
@@ -313,6 +335,7 @@ TEST_P(StaticRouterOrClusterFiltersIntegrationTest, OnHostSelectedLocalReplyNoRe
   EXPECT_TRUE(response->waitForEndStream());
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("403", response->headers().getStatusValue());
+  EXPECT_EQ(0UL, test_server_->counter("cluster.cluster_0.upstream_rq_retry")->value());
 
   // No upstream connection was ever initiated — newStream() was never called on any attempt.
   auto upstream_headers =

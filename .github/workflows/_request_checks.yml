@@ -47,6 +47,11 @@ on:
 
 
 env:
+  _TS_0: &ts-appauth envoyproxy/toolshed/actions/appauth@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_1: &ts-checks envoyproxy/toolshed/actions/github/checks@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_2: &ts-env-save envoyproxy/toolshed/actions/github/env/save@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_3: &ts-jq envoyproxy/toolshed/actions/jq@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_4: &ts-json-table envoyproxy/toolshed/actions/json/table@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
   CI_DEBUG: ${{ (vars.CI_DEBUG || vars.RUNNER_DEBUG) && true || false }}
 
 
@@ -55,7 +60,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.env).config.ci.agent-ubuntu }}
     name: Start checks
     steps:
-    - uses: envoyproxy/toolshed/actions/jq@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-jq
       id: check-config
       name: Prepare check data
       with:
@@ -78,13 +83,13 @@ jobs:
           | .skipped.output.summary = "${{ inputs.skipped-summary }}"
           | .skipped.output.text = ""
 
-    - uses: envoyproxy/toolshed/actions/appauth@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-appauth
       name: Appauth
       id: appauth
       with:
         app_id: ${{ secrets.app-id }}
         key: ${{ secrets.app-key }}
-    - uses: envoyproxy/toolshed/actions/github/checks@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-checks
       name: Start checks
       id: checks
       with:
@@ -95,7 +100,7 @@ jobs:
 
           ${{ fromJSON(inputs.env).summary.summary }}
         token: ${{ steps.appauth.outputs.token }}
-    - uses: envoyproxy/toolshed/actions/json/table@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-json-table
       name: Summary
       with:
         collapse-open: true
@@ -119,7 +124,7 @@ jobs:
         output-path: GITHUB_STEP_SUMMARY
         title: Checks started/skipped
 
-    - uses: envoyproxy/toolshed/actions/github/env/save@9bd3b300cf19f67cd2ef8b6e4aaa920f79894c24  # actions-v0.4.29
+    - uses: *ts-env-save
       name: Save env
       id: data
       with:

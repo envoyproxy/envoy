@@ -243,10 +243,10 @@ absl::StatusOr<Protobuf::Struct> MetadataMapHelper::loadStruct(lua_State* state)
 }
 
 MetadataMapIterator::MetadataMapIterator(MetadataMapWrapper& parent)
-    : parent_{parent}, current_{parent.metadata_.fields().begin()} {}
+    : parent_{parent}, current_{parent.metadata().fields().begin()} {}
 
 absl::StatusOr<int> MetadataMapIterator::luaPairsIterator(lua_State* state) {
-  if (current_ == parent_.metadata_.fields().end()) {
+  if (current_ == parent_.metadata().fields().end()) {
     parent_.iterator_.reset();
     return 0;
   }
@@ -258,11 +258,18 @@ absl::StatusOr<int> MetadataMapIterator::luaPairsIterator(lua_State* state) {
   return 2;
 }
 
+const Protobuf::Struct& MetadataMapWrapper::metadata() const {
+  if (const auto* borrowed = absl::get_if<const Protobuf::Struct*>(&metadata_)) {
+    return **borrowed;
+  }
+  return absl::get<Protobuf::Struct>(metadata_);
+}
+
 absl::StatusOr<int> MetadataMapWrapper::luaGet(lua_State* state) {
   const absl::StatusOr<absl::string_view> key = checkStringOrError(state, 2, "get");
   RETURN_IF_NOT_OK_REF(key.status());
-  const auto filter_it = metadata_.fields().find(*key);
-  if (filter_it == metadata_.fields().end()) {
+  const auto filter_it = metadata().fields().find(*key);
+  if (filter_it == metadata().fields().end()) {
     return 0;
   }
 

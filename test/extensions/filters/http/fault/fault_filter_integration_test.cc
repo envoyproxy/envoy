@@ -24,7 +24,7 @@ public:
   void initialize() override {
     // Exercise both stats modes without doubling the test matrix: the two IP versions run the
     // server in different modes.
-    Stats::TestUtil::setExplicitStatsTags(explicitTags());
+    Stats::TestUtil::setExplicitStatsTags(config_helper_, explicitTags());
     HttpProtocolIntegrationTest::initialize();
     Stats::TestUtil::verifyExplicitStatsTags(*test_server_, explicitTags());
   }
@@ -127,6 +127,7 @@ typed_config:
   auto response =
       sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 1024);
 
+  EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.aborts_dry_run")->value());
   EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.aborts_injected")->value());
   EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.delays_injected")->value());
   EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.response_rl_injected")->value());
@@ -135,6 +136,8 @@ typed_config:
   // The filter's stats live in the connection manager's scope, so they carry its prefix in both
   // their flat name and its tag.
   const std::string& hcm_prefix = Config::TagNames::get().HTTP_CONN_MANAGER_PREFIX;
+  expectStat("http.config_test.fault.aborts_dry_run", "http.fault.aborts_dry_run",
+             {{hcm_prefix, "config_test"}});
   expectStat("http.config_test.fault.aborts_injected", "http.fault.aborts_injected",
              {{hcm_prefix, "config_test"}});
   expectStat("http.config_test.fault.delays_injected", "http.fault.delays_injected",
@@ -228,6 +231,53 @@ TEST_P(FaultIntegrationTestAllProtocols, HeaderFaultAbortConfig) {
   EXPECT_EQ(1UL, test_server_->counter("http.config_test.fault.aborts_injected")->value());
   EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.delays_injected")->value());
   EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.response_rl_injected")->value());
+  EXPECT_EQ(0UL, test_server_->gauge("http.config_test.fault.active_faults")->value());
+}
+
+TEST_P(FaultIntegrationTestAllProtocols, FaultAbortWithResponseHeaders) {
+  const std::string filter_config = R"EOF(
+name: fault
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+  abort:
+    http_status: 429
+    percentage:
+      numerator: 100
+    response_body: '{"error":"injected"}'
+    response_headers_to_add:
+    - header:
+        key: content-type
+        value: application/json
+      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    - header:
+        key: x-fault-abort
+        value: injected
+    - header:
+        key: x-fault-request-id
+        value: "%REQ(X-FAULT-REQUEST-ID)%"
+)EOF";
+
+  initializeFilter(filter_config);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"x-fault-request-id", "test-request"}});
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), Envoy::Http::HttpStatusIs("429"));
+  EXPECT_THAT(response->headers(),
+              ContainsHeader(Http::Headers::get().ContentType, "application/json"));
+  EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().ContentLength,
+                                                  std::to_string(response->body().size())));
+  EXPECT_THAT(response->headers(), ContainsHeader("x-fault-abort", "injected"));
+  EXPECT_THAT(response->headers(), ContainsHeader("x-fault-request-id", "test-request"));
+  EXPECT_EQ(R"({"error":"injected"})", response->body());
+  EXPECT_EQ(1UL, test_server_->counter("http.config_test.fault.aborts_injected")->value());
   EXPECT_EQ(0UL, test_server_->gauge("http.config_test.fault.active_faults")->value());
 }
 
@@ -434,12 +484,110 @@ TEST_P(FaultIntegrationTestAllProtocols, FaultAbortGrpcConfig) {
   EXPECT_EQ(0UL, test_server_->gauge("http.config_test.fault.active_faults")->value());
 }
 
+// Request abort with dry_run enabled forwards the request upstream and records dry_run stats.
+TEST_P(FaultIntegrationTestAllProtocols, FaultAbortDryRunConfig) {
+  const std::string filter_config =
+      R"EOF(
+name: fault
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+  abort:
+    http_status: 429
+    dry_run: true
+    response_headers_to_add:
+    - header:
+        key: x-fault-abort
+        value: injected
+    percentage:
+      numerator: 100
+)EOF";
+
+  initializeFilter(filter_config);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"x-envoy-downstream-service-cluster", "superman"}});
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), Envoy::Http::HttpStatusIs("200"));
+  EXPECT_TRUE(response->headers().get(Http::LowerCaseString("x-fault-abort")).empty());
+
+  EXPECT_EQ(1UL, test_server_->counter("http.config_test.fault.aborts_dry_run")->value());
+  EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.aborts_injected")->value());
+  EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.delays_injected")->value());
+  EXPECT_EQ(0UL, test_server_->counter("http.config_test.fault.response_rl_injected")->value());
+  EXPECT_EQ(0UL, test_server_->gauge("http.config_test.fault.active_faults")->value());
+  EXPECT_EQ(1UL, test_server_->counter("http.config_test.fault.superman.aborts_dry_run")->value());
+  EXPECT_EQ(nullptr, test_server_->counter("http.config_test.fault.superman.aborts_injected"));
+
+  const std::string& hcm_prefix = Config::TagNames::get().HTTP_CONN_MANAGER_PREFIX;
+  expectStat("http.config_test.fault.superman.aborts_dry_run", "http.fault.aborts_dry_run",
+             {{hcm_prefix, "config_test"},
+              {Config::TagNames::get().FAULT_DOWNSTREAM_CLUSTER, "superman"}});
+}
+
 // Fault integration tests that run with HTTP/2 only, used for fully testing trailers.
 class FaultIntegrationTestHttp2 : public FaultIntegrationTest {};
 INSTANTIATE_TEST_SUITE_P(Protocols, FaultIntegrationTestHttp2,
                          testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
                              {Http::CodecType::HTTP2}, {Http::CodecType::HTTP2})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+TEST_P(FaultIntegrationTestHttp2, FaultAbortGrpcWithResponseHeaders) {
+  const std::string filter_config = R"EOF(
+name: fault
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
+  abort:
+    grpc_status: 5
+    percentage:
+      numerator: 100
+    response_body: injected
+    response_headers_to_add:
+    - header:
+        key: content-type
+        value: application/json
+      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    - header:
+        key: content-length
+        value: "999"
+      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+    - header:
+        key: x-fault-abort
+        value: injected
+)EOF";
+
+  initializeFilter(filter_config);
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/test.Service/Call"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/grpc"}});
+  ASSERT_TRUE(response->waitForEndStream());
+
+  EXPECT_TRUE(response->complete());
+  EXPECT_THAT(response->headers(), Envoy::Http::HttpStatusIs("200"));
+  EXPECT_THAT(response->headers(),
+              ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
+  EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().GrpcStatus, "5"));
+  EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().GrpcMessage, "injected"));
+  EXPECT_THAT(response->headers(), ContainsHeader("x-fault-abort", "injected"));
+  EXPECT_EQ(nullptr, response->headers().ContentLength());
+  EXPECT_TRUE(response->body().empty());
+  EXPECT_EQ(nullptr, response->trailers());
+  EXPECT_EQ(1UL, test_server_->counter("http.config_test.fault.aborts_injected")->value());
+  EXPECT_EQ(0UL, test_server_->gauge("http.config_test.fault.active_faults")->value());
+}
 
 // Rate limiting with trailers received after the body has been flushed.
 TEST_P(FaultIntegrationTestHttp2, ResponseRateLimitTrailersBodyFlushed) {

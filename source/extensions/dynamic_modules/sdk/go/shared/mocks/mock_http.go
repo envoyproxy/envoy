@@ -347,6 +347,20 @@ func (mr *MockSpanMockRecorder) GetTraceID() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTraceID", reflect.TypeOf((*MockSpan)(nil).GetTraceID))
 }
 
+// IsSampled mocks base method.
+func (m *MockSpan) IsSampled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSampled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSampled indicates an expected call of IsSampled.
+func (mr *MockSpanMockRecorder) IsSampled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSampled", reflect.TypeOf((*MockSpan)(nil).IsSampled))
+}
+
 // Log mocks base method.
 func (m *MockSpan) Log(event string) {
 	m.ctrl.T.Helper()
@@ -512,6 +526,20 @@ func (m *MockChildSpan) GetTraceID() (shared.UnsafeEnvoyBuffer, bool) {
 func (mr *MockChildSpanMockRecorder) GetTraceID() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTraceID", reflect.TypeOf((*MockChildSpan)(nil).GetTraceID))
+}
+
+// IsSampled mocks base method.
+func (m *MockChildSpan) IsSampled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSampled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSampled indicates an expected call of IsSampled.
+func (mr *MockChildSpanMockRecorder) IsSampled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSampled", reflect.TypeOf((*MockChildSpan)(nil).IsSampled))
 }
 
 // Log mocks base method.
@@ -1956,6 +1984,20 @@ func (mr *MockHttpFilterConfigHandleMockRecorder) GetGenericSecret(id any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetGenericSecret", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).GetGenericSecret), id)
 }
 
+// GetLoadShedPoint mocks base method.
+func (m *MockHttpFilterConfigHandle) GetLoadShedPoint(name string) shared.LoadShedPoint {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetLoadShedPoint", name)
+	ret0, _ := ret[0].(shared.LoadShedPoint)
+	return ret0
+}
+
+// GetLoadShedPoint indicates an expected call of GetLoadShedPoint.
+func (mr *MockHttpFilterConfigHandleMockRecorder) GetLoadShedPoint(name any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetLoadShedPoint", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).GetLoadShedPoint), name)
+}
+
 // GetLogLevel mocks base method.
 func (m *MockHttpFilterConfigHandle) GetLogLevel() shared.LogLevel {
 	m.ctrl.T.Helper()
@@ -2024,6 +2066,20 @@ func (m *MockHttpFilterConfigHandle) GetScheduler() shared.Scheduler {
 func (mr *MockHttpFilterConfigHandleMockRecorder) GetScheduler() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetScheduler", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).GetScheduler))
+}
+
+// GetServerConcurrency mocks base method.
+func (m *MockHttpFilterConfigHandle) GetServerConcurrency() uint32 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetServerConcurrency")
+	ret0, _ := ret[0].(uint32)
+	return ret0
+}
+
+// GetServerConcurrency indicates an expected call of GetServerConcurrency.
+func (mr *MockHttpFilterConfigHandleMockRecorder) GetServerConcurrency() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetServerConcurrency", reflect.TypeOf((*MockHttpFilterConfigHandle)(nil).GetServerConcurrency))
 }
 
 // HttpCallout mocks base method.

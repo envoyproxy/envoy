@@ -158,11 +158,19 @@ TEST_P(StatsIntegrationTest, WithTagSpecifierWithFixedValue) {
   });
   initialize();
 
+  // Fixed values are fixed tags that are added on export rather than stored in each stat.
   auto live = test_server_->gauge("server.live");
   EXPECT_EQ(live->value(), 1);
-  EXPECT_EQ(live->tags().size(), 1);
-  EXPECT_EQ(live->tags()[0].name_, "test.x");
-  EXPECT_EQ(live->tags()[0].value_, "xxx");
+  EXPECT_TRUE(live->tags().empty());
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats?format=prometheus&filter=^server.live$", "",
+      Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr("envoy_server_live{test_x=\"xxx\"} 1\n"));
+#endif
 }
 
 TEST_P(StatsIntegrationTest, WithoutCert) {
@@ -274,12 +282,9 @@ TEST_P(StatsIntegrationTest, WithExpiredCert) {
 // Both modes must produce byte-for-byte identical flat names, tag-extracted names and tags for
 // every call site that has already been migrated, because any difference is a user-visible break.
 //
-// The mode is chosen once during server initialization, from the process-global
-// `envoy.reloadable_features.enable_stats_explicit_tags` flag, and that read happens before the
-// runtime loader exists (see `InstanceBase::initializeOrThrow`). So the flag has to be set
-// directly; `config_helper_.addRuntimeOverride()` would be applied too late to be observed. The
-// global `TestListener` restores all absl flags at the end of each test, so the override does not
-// leak into the rest of the binary.
+// The mode is chosen once during server initialization from the
+// `envoy.restart_features.enable_stats_explicit_tags` runtime guard, which can only be overridden
+// by the static runtime layers of the bootstrap, as `config_helper_.addRuntimeOverride()` does.
 //
 // A single expected stat: its flat name, the name it should be tag-extracted to, and the tags
 // that should be attached to it.
@@ -330,8 +335,8 @@ public:
   bool explicitTags() const { return std::get<1>(GetParam()); }
 
   void initialize() override {
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                  explicitTags());
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      explicitTags() ? "true" : "false");
     BaseIntegrationTest::initialize();
   }
 
@@ -345,6 +350,7 @@ public:
     const std::string& cluster_name = Config::TagNames::get().CLUSTER_NAME;
     const std::string& hcm_prefix = Config::TagNames::get().HTTP_CONN_MANAGER_PREFIX;
     const std::string& listener_address = Config::TagNames::get().LISTENER_ADDRESS;
+    const std::string& mirror_prefix = Config::TagNames::get().MIRROR_PREFIX;
     const std::string& response_code_class = Config::TagNames::get().RESPONSE_CODE_CLASS;
     const std::string& tcp_prefix = Config::TagNames::get().TCP_PREFIX;
     const std::string& worker_id = Config::TagNames::get().WORKER_ID;
@@ -424,6 +430,13 @@ public:
          "listener.admin.http.downstream_rq_completed",
          {{hcm_prefix, "admin"}}},
 #endif
+        // Request mirror policy scope, `source/common/router/config_impl.cc`.
+        {"mirror.mirror_stats.rq_sampled", "mirror.rq_sampled", {{mirror_prefix, "mirror_stats"}}},
+        {"mirror.mirror_stats.rq_started", "mirror.rq_started", {{mirror_prefix, "mirror_stats"}}},
+        // A stat prefix containing dots is a single tag value.
+        {"mirror.dotted.mirror_stats.rq_sampled",
+         "mirror.rq_sampled",
+         {{mirror_prefix, "dotted.mirror_stats"}}},
         // Per-thread scopes of the worker id migration: a worker thread's 'worker_<id>' segment
         // carries the envoy.worker_id tag and tag-extracts to a literal 'worker', while the main
         // thread's name stays a plain, untagged segment.
@@ -546,6 +559,18 @@ resources:
 #endif
   });
 
+  // Request mirror policies with a stat prefix, which create the `mirror.<stat prefix>.` scopes.
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+        for (const std::string stat_prefix : {"mirror_stats", "dotted.mirror_stats"}) {
+          auto* mirror_policy = route->mutable_route()->add_request_mirror_policies();
+          mirror_policy->set_cluster("cluster_0");
+          mirror_policy->set_stat_prefix(stat_prefix);
+        }
+      });
+
   initialize();
 
   // Sanity check that the parameterized mode really took effect; otherwise both params
@@ -587,9 +612,8 @@ public:
   bool explicitTags() const { return std::get<1>(GetParam()); }
 
   void initialize() override {
-    // As above, the mode is latched during server initialization, so it has to be set directly.
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                  explicitTags());
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      explicitTags() ? "true" : "false");
     HttpIntegrationTest::initialize();
   }
 };
@@ -923,6 +947,35 @@ TEST_P(HttpStatsTagsModeIntegrationTest, RouterAndUpstreamFilterStatsAreIdentica
   for (const StatExpectation& expectation : expectations) {
     checkExpectation(*test_server_, expectation);
   }
+}
+
+TEST_P(StatsTagsModeIntegrationTest, CliStatsTagsAreExportedInBothModes) {
+  cli_stats_tags_ = {{"clitag", "clivalue"}};
+  initialize();
+
+  auto* store = dynamic_cast<Stats::ThreadLocalStoreImpl*>(&test_server_->statStore());
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->useExplicitTags(), explicitTags());
+
+  // The CLI tag is a global tag added on export, not stored in each stat.
+  checkExpectation(*test_server_, {"cluster.cluster_0.upstream_cx_total",
+                                   "cluster.upstream_cx_total",
+                                   {{Config::TagNames::get().CLUSTER_NAME, "cluster_0"}}});
+  checkExpectation(*test_server_, {"server.live", "server.live", {}});
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats/prometheus", "", Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(),
+              testing::HasSubstr("envoy_cluster_upstream_cx_total{clitag=\"clivalue\","
+                                 "envoy_cluster_name=\"cluster_0\"} 0\n"));
+  EXPECT_THAT(response->body(),
+              testing::HasSubstr("envoy_http_downstream_rq_total{clitag=\"clivalue\","
+                                 "envoy_http_conn_manager_prefix=\"config_test\"} 0\n"));
+  EXPECT_THAT(response->body(), testing::HasSubstr("envoy_server_live{clitag=\"clivalue\"} 1\n"));
+#endif
 }
 
 } // namespace

@@ -77,7 +77,7 @@ public:
       return api_->threadFactory();
     });
     ON_CALL(file_system_, fileReadToEnd(_))
-        .WillByDefault([&](const std::string& file) -> absl::StatusOr<std::string> {
+        .WillByDefault([&](absl::string_view file) -> absl::StatusOr<std::string> {
           return api_->fileSystem().fileReadToEnd(file);
         });
     ON_CALL(os_sys_calls_, close(_)).WillByDefault(Return(Api::SysCallIntResult{0, 0}));
@@ -122,8 +122,9 @@ public:
       auto config = Config::Utility::translateAnyToFactoryConfig(
           bootstrap_extension.typed_config(),
           server_.messageValidationContext().staticValidationVisitor(), factory);
-      bootstrap_extensions.push_back(
-          factory.createBootstrapExtension(*config, server_factory_context_));
+      auto extension_or_error = factory.createBootstrapExtension(*config, server_factory_context_);
+      THROW_IF_NOT_OK_REF(extension_or_error.status());
+      bootstrap_extensions.push_back(std::move(extension_or_error.value()));
     }
 
     cluster_manager_factory_ = std::make_unique<Upstream::ValidationClusterManagerFactory>(
