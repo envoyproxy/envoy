@@ -963,6 +963,24 @@ TEST_P(UdpListenerImplTest, UdpGroReadLimit) {
 
 #endif
 
+TEST(UdpListenerWorkerRouterImplTest, WrapsOutOfRangeWorkerIndex) {
+  UdpListenerWorkerRouterImpl router(2);
+  testing::StrictMock<MockUdpListenerCallbacks> worker0;
+  testing::StrictMock<MockUdpListenerCallbacks> worker1;
+  EXPECT_CALL(worker0, workerIndex()).WillRepeatedly(Return(0));
+  EXPECT_CALL(worker1, workerIndex()).WillRepeatedly(Return(1));
+  router.registerWorkerForListener(worker0);
+  router.registerWorkerForListener(worker1);
+
+  EXPECT_CALL(worker0, post(_));
+  router.deliver(2, UdpRecvData{});
+  EXPECT_CALL(worker1, post(_));
+  router.deliver(3, UdpRecvData{});
+
+  router.unregisterWorkerForListener(worker0);
+  router.unregisterWorkerForListener(worker1);
+}
+
 } // namespace
 } // namespace Network
 } // namespace Envoy
