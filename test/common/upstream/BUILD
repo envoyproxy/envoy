@@ -741,6 +741,7 @@ envoy_cc_test(
     name = "resource_manager_impl_test",
     srcs = ["resource_manager_impl_test.cc"],
     deps = [
+        "//envoy/upstream:resource_manager_interface",
         "//envoy/upstream:upstream_interface",
         "//source/common/upstream:resource_manager_lib",
         "//test/mocks/event:event_mocks",
@@ -1104,6 +1105,39 @@ envoy_cc_benchmark_binary(
 envoy_benchmark_test(
     name = "metadata_comparison_benchmark_test",
     benchmark_binary = "metadata_comparison_benchmark",
+)
+
+envoy_cc_benchmark_binary(
+    name = "cluster_runtime_keys_benchmark",
+    srcs = ["cluster_runtime_keys_benchmark.cc"],
+    deps = [
+        "//envoy/runtime:runtime_interface",
+        "//envoy/upstream:resource_manager_interface",
+        "//source/common/common:random_generator_lib",
+        "//source/common/init:manager_lib",
+        "//source/common/init:target_lib",
+        "//source/common/init:watcher_lib",
+        "//source/common/memory:stats_lib",
+        "//source/common/protobuf",
+        "//source/common/runtime:runtime_lib",
+        "//source/common/stats:isolated_store_lib",
+        "//source/common/upstream:upstream_includes",
+        "//source/common/upstream:upstream_lib",
+        "//source/extensions/clusters/static:static_cluster_lib",
+        "//source/extensions/load_balancing_policies/round_robin:config",
+        "//source/extensions/transport_sockets/raw_buffer:config",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/strings",
+        "@benchmark",
+        "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_benchmark_test(
+    name = "cluster_runtime_keys_benchmark_test",
+    benchmark_binary = "cluster_runtime_keys_benchmark",
 )
 
 envoy_cc_test(
