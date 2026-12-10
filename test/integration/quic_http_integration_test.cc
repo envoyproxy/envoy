@@ -258,8 +258,9 @@ TEST_P(QuicHttpIntegrationTest, CertCompressionEnabled) {
 TEST_P(QuicHttpIntegrationTest, CertCompressionDefaultsToZlib) {
   initialize();
   transport_socket_factory_.reset(static_cast<QuicClientTransportSocketFactory*>(
-      IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-          *api_, stats_store_, context_manager_, thread_local_, ssl_client_option_.setAlpn(true))
+      IntegrationUtil::createQuicUpstreamTransportSocketFactory(*api_, clientTlsStatsStore(),
+                                                                context_manager_, thread_local_,
+                                                                ssl_client_option_.setAlpn(true))
           .release()));
   EXPECT_LOG_CONTAINS_ALL_OF(
       Envoy::ExpectedLogMessages({{"trace", "Cert zlib compression successful"},
@@ -322,8 +323,9 @@ TEST_P(QuicHttpIntegrationTest, CertCompressionClientDisabled) {
   ssl_client_option_.setCertificateCompression(compression);
   initialize();
   transport_socket_factory_.reset(static_cast<QuicClientTransportSocketFactory*>(
-      IntegrationUtil::createQuicUpstreamTransportSocketFactory(
-          *api_, stats_store_, context_manager_, thread_local_, ssl_client_option_.setAlpn(true))
+      IntegrationUtil::createQuicUpstreamTransportSocketFactory(*api_, clientTlsStatsStore(),
+                                                                context_manager_, thread_local_,
+                                                                ssl_client_option_.setAlpn(true))
           .release()));
   EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
                           { testRouterHeaderOnlyRequestAndResponse(); });
