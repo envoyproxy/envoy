@@ -72,7 +72,11 @@ ContextImpl::ContextImpl(
     const std::vector<std::reference_wrapper<const Ssl::TlsCertificateConfig>>& tls_certificates,
     Server::Configuration::CommonFactoryContext& factory_context,
     Ssl::ContextAdditionalInitFunc additional_init, absl::Status& creation_status)
-    : scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
+    : certificate_stats_scope_(
+          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_stats_scope")
+              ? scope.createScope("")
+              : nullptr),
+      scope_(scope), stats_(generateSslStats(scope)), factory_context_(factory_context),
       tls_max_version_(config.maxProtocolVersion()),
       builtin_stat_names_(getTlsBuiltinStatNames(factory_context)),
       capabilities_(config.capabilities()), tls_keylog_local_(config.tlsKeyLogLocal()),
@@ -88,8 +92,9 @@ ContextImpl::ContextImpl(
     return;
   }
 
+  // Validators only use the scope for the stats of their CA certificates.
   auto validator_or_error = cert_validator_factory->createCertValidator(
-      config.certificateValidationContext(), stats_, factory_context_, scope);
+      config.certificateValidationContext(), stats_, factory_context_, certificateStatsScope());
   SET_AND_RETURN_IF_NOT_OK(validator_or_error.status(), creation_status);
   cert_validator_ = std::move(*validator_or_error);
 
@@ -103,6 +108,7 @@ ContextImpl::ContextImpl(
 
     int rc = SSL_CTX_set_app_data(ctx.ssl_ctx_.get(), this);
     RELEASE_ASSERT(rc == 1, Utility::getLastCryptoError().value_or(""));
+    SSL_CTX_set_info_callback(ctx.ssl_ctx_.get(), infoCallback);
 
     ctx.provides_ciphers_and_curves_ = capabilities_.provides_ciphers_and_curves;
     ctx.provides_sigalgs_ = capabilities_.provides_sigalgs;
@@ -167,7 +173,7 @@ ContextImpl::ContextImpl(
   }
 
   auto verify_mode_or_error = cert_validator_->initializeSslContexts(
-      ssl_contexts, config.capabilities().provides_certificates, scope);
+      ssl_contexts, config.capabilities().provides_certificates, certificateStatsScope());
   SET_AND_RETURN_IF_NOT_OK(verify_mode_or_error.status(), creation_status);
   auto verify_mode = verify_mode_or_error.value();
 
@@ -232,9 +238,10 @@ ContextImpl::ContextImpl(
       }
 
       // Create and set the certificate expiration gauge.
+      ctx.certificate_name_ = tls_certificate.certificateName();
       Stats::Gauge& expiration_gauge =
           Extensions::TransportSockets::Tls::createCertificateExpirationGauge(
-              scope, tls_certificate.certificateName());
+              certificateStatsScope(), ctx.certificate_name_);
       expiration_gauge.set(Utility::getExpirationUnixTime(ctx.cert_chain_.get()).count());
 
       // The must staple extension means the certificate promises to carry
@@ -393,6 +400,16 @@ void ContextImpl::keylogCallback(const SSL* ssl, const char* line) {
   ASSERT(ctx != nullptr);
   ctx->maybeWriteKeyLog(line, callbacks->connection().connectionInfoProvider().localAddress().get(),
                         callbacks->connection().connectionInfoProvider().remoteAddress().get());
+}
+
+void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
+  // A resumed TLS 1.2 handshake still reports the signature algorithm it would have used.
+  if (type != SSL_CB_HANDSHAKE_DONE || SSL_session_reused(ssl)) {
+    return;
+  }
+  auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  extended_socket_info->setLocalSignatureAlgorithm(SSL_get_signature_algorithm_used(ssl));
 }
 
 void ContextImpl::maybeWriteKeyLog(const char* line, const Network::Address::Instance* local_addr,
@@ -562,8 +579,17 @@ void ContextImpl::logHandshake(SSL* ssl) const {
 
   const uint16_t curve_id = SSL_get_curve_id(ssl);
   if (curve_id) {
+    const char* curve_name = SSL_get_curve_name(curve_id);
     incCounter(builtin_stat_names_->ssl_curves_, builtin_stat_names_->ssl_curve_tag_name_,
-               SSL_get_curve_name(curve_id), builtin_stat_names_->unknown_ssl_curve_);
+               curve_name, builtin_stat_names_->unknown_ssl_curve_);
+    // The handshake took an extra round trip for a HelloRetryRequest. As a server, BoringSSL only
+    // sends one when the first ClientHello had no key share for this group. A client also counts
+    // one that only asks for a cookie.
+    if (SSL_used_hello_retry_request(ssl)) {
+      incCounter(builtin_stat_names_->ssl_hello_retry_requests_,
+                 builtin_stat_names_->ssl_curve_tag_name_, curve_name,
+                 builtin_stat_names_->unknown_ssl_curve_);
+    }
   }
 
   const uint16_t sigalg_id = SSL_get_peer_signature_algorithm(ssl);
@@ -573,8 +599,23 @@ void ContextImpl::logHandshake(SSL* ssl) const {
                builtin_stat_names_->unknown_ssl_algorithm_);
   }
 
-  bssl::UniquePtr<X509> cert(SSL_get_peer_certificate(ssl));
-  if (!cert.get()) {
+  // The SSL objects that QUIC uses have no SslExtendedSocketInfo, so only TCP TLS connections count
+  // the local signature algorithm.
+  const auto* extended_socket_info = reinterpret_cast<const Envoy::Ssl::SslExtendedSocketInfo*>(
+      SSL_get_ex_data(ssl, ContextImpl::sslExtendedSocketInfoIndex()));
+  const uint16_t local_sigalg_id =
+      extended_socket_info != nullptr ? extended_socket_info->localSignatureAlgorithm() : 0;
+  if (local_sigalg_id) {
+    incCounter(builtin_stat_names_->ssl_local_sigalgs_, builtin_stat_names_->ssl_sigalg_tag_name_,
+               absl::NullSafeStringView(
+                   SSL_get_signature_algorithm_name(local_sigalg_id, 1 /* include curve */)),
+               builtin_stat_names_->unknown_ssl_algorithm_);
+  }
+
+  // Check the CRYPTO_BUFFER chain rather than SSL_get_peer_certificate(): the latter is always
+  // null on the CRYPTO_BUFFER-based SSL objects that QUIC uses. BoringSSL leaves the chain null
+  // when the peer sends no certificate.
+  if (SSL_get0_peer_certificates(ssl) == nullptr) {
     stats_.no_certificate_.inc();
   }
 }
@@ -634,6 +675,7 @@ std::vector<Envoy::Ssl::CertificateDetailsPtr> ContextImpl::getCertChainInformat
 
     auto detail = Utility::certificateDetails(ctx.cert_chain_.get(), ctx.getCertChainFileName(),
                                               factory_context_.timeSource());
+    detail->set_name(ctx.certificate_name_);
     auto ocsp_resp = ctx.ocsp_response_.get();
     if (ocsp_resp) {
       auto* ocsp_details = detail->mutable_ocsp_details();

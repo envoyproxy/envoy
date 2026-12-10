@@ -56,7 +56,21 @@ typed_config:
   enable_detailed_stats: true
 )EOF");
 
-    config_helper_.addBootstrapExtension(fmt::format(R"EOF(
+    if (use_custom_handshake_) {
+      config_helper_.addBootstrapExtension(fmt::format(R"EOF(
+name: envoy.bootstrap.reverse_tunnel.downstream_socket_interface
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface
+  enable_detailed_stats: true
+  custom_handshake:
+    name: envoy.reverse_tunnel.initiator_handshake.http1
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface.HttpHandshakeConfig
+      request_path: "{}"
+)EOF",
+                                                       downstream_handshake_request_path_));
+    } else {
+      config_helper_.addBootstrapExtension(fmt::format(R"EOF(
 name: envoy.bootstrap.reverse_tunnel.downstream_socket_interface
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.bootstrap.reverse_tunnel.downstream_socket_interface.v3.DownstreamReverseConnectionSocketInterface
@@ -64,7 +78,8 @@ typed_config:
   http_handshake:
     request_path: "{}"
 )EOF",
-                                                     downstream_handshake_request_path_));
+                                                       downstream_handshake_request_path_));
+    }
 
     // Call parent initialize to complete setup.
     BaseIntegrationTest::initialize();
@@ -144,10 +159,8 @@ typed_config:
                               const std::string& request_method = "GET",
                               const std::string& validation_config = "",
                               uint32_t max_connections_per_node = 0) {
-    // The per-node cap now lives on the bootstrap upstream socket interface extension; the filter
-    // only opts into enforcement via enable_connection_limit. A non-zero cap therefore enables
-    // enable_connection_limit on the filter (at request_path indentation) and sets the limit on
-    // the extension below.
+    // A non-zero cap sets enable_connection_limit on the filter (at request_path indentation) and
+    // the bootstrap extension's cap below, which applies when the filter sets no cap of its own.
     const std::string connection_limit_config =
         max_connections_per_node == 0 ? "" : "\n          enable_connection_limit: true";
 
@@ -262,6 +275,9 @@ typed_config:
   std::string upstream_request_path_ =
       std::string(Extensions::Bootstrap::ReverseConnection::ReverseConnectionUtility::
                       DEFAULT_REVERSE_TUNNEL_REQUEST_PATH);
+  // Selects the built-in HTTP/1 handshake through the custom_handshake extension path on both
+  // ends instead of the default configuration path.
+  bool use_custom_handshake_ = false;
 
   // Set log level to debug for this test class.
   LogLevelSetter log_level_setter_ = LogLevelSetter(spdlog::level::trace);
@@ -552,8 +568,16 @@ void ReverseTunnelFilterIntegrationTest::runEndToEndReverseConnectionHandshakeSc
     envoy::extensions::filters::network::reverse_tunnel::v3::ReverseTunnel rt_config;
     rt_config.mutable_ping_interval()->set_seconds(300);
     rt_config.set_auto_close_connections(false);
-    rt_config.set_request_path(upstream_request_path_);
-    rt_config.set_request_method(envoy::config::core::v3::GET);
+    if (use_custom_handshake_) {
+      auto* custom = rt_config.mutable_custom_handshake();
+      custom->set_name("envoy.reverse_tunnel.responder_handshake.http1");
+      envoy::extensions::filters::network::reverse_tunnel::v3::HttpHandshakeConfig http_config;
+      http_config.set_request_path(upstream_request_path_);
+      std::ignore = custom->mutable_typed_config()->PackFrom(http_config);
+    } else {
+      rt_config.set_request_path(upstream_request_path_);
+      rt_config.set_request_method(envoy::config::core::v3::GET);
+    }
     std::ignore = rt_filter->mutable_typed_config()->PackFrom(rt_config);
 
     auto* rc_listener = bootstrap.mutable_static_resources()->add_listeners();
@@ -827,6 +851,16 @@ TEST_P(ReverseTunnelFilterIntegrationTest, EndToEndReverseConnectionHandshake) {
 
 TEST_P(ReverseTunnelFilterIntegrationTest, EndToEndReverseConnectionHandshakeCustomRequestPath) {
   DISABLE_IF_ADMIN_DISABLED;
+  downstream_handshake_request_path_ = "/custom/reverse";
+  upstream_request_path_ = downstream_handshake_request_path_;
+  runEndToEndReverseConnectionHandshakeScenario();
+}
+
+// Both ends select the built-in HTTP/1 handshake through the custom_handshake extension path with
+// the same non-default request path, so the handshake fails if either end ignores its typed config.
+TEST_P(ReverseTunnelFilterIntegrationTest, EndToEndReverseConnectionHandshakeCustomHandshake) {
+  DISABLE_IF_ADMIN_DISABLED;
+  use_custom_handshake_ = true;
   downstream_handshake_request_path_ = "/custom/reverse";
   upstream_request_path_ = downstream_handshake_request_path_;
   runEndToEndReverseConnectionHandshakeScenario();
@@ -1386,6 +1420,107 @@ TEST_P(ReverseTunnelDrainIntegrationTest,
   verifyIdleTunnelReplacement(Server::DrainStrategy::Immediate, /*use_connection_events=*/false);
 }
 
+TEST_P(ReverseTunnelDrainIntegrationTest,
+       InPlaceUpdateDrainThenListenerStopReportsAndUnregistersTunnels) {
+  DISABLE_IF_ADMIN_DISABLED;
+  drain_strategy_ = Server::DrainStrategy::Immediate;
+  drain_time_ = std::chrono::seconds(9);
+  setDeterministicValue(1499);
+  addDrainingAwareReverseConnectionHcmListener(/*reverse_connection_count=*/2);
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* filter = bootstrap.mutable_static_resources()
+                       ->mutable_listeners(0)
+                       ->mutable_filter_chains(0)
+                       ->mutable_filters(0);
+    envoy::extensions::filters::network::reverse_tunnel::v3::DrainAwareHttpConnectionManager config;
+    ASSERT_TRUE(filter->typed_config().UnpackTo(&config));
+    config.set_enable_drain_with_goaway(true);
+    auto* hcm = config.mutable_hcm_config();
+    hcm->mutable_drain_timeout()->set_seconds(1);
+    hcm->mutable_route_config()
+        ->mutable_virtual_hosts(0)
+        ->mutable_routes(0)
+        ->mutable_direct_response()
+        ->mutable_body()
+        ->set_inline_string("in-place response");
+    ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(config));
+  });
+  initialize();
+
+  auto query_tunnels = [this]() {
+    BufferingStreamDecoderPtr response =
+        IntegrationUtil::makeSingleRequest(lookupPort("admin"), "GET", "/reverse_tunnel/tunnels",
+                                           "", Http::CodecType::HTTP1, GetParam());
+    EXPECT_TRUE(response->complete());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    return std::string(response->body());
+  };
+
+  FakeRawConnectionPtr first_tunnel;
+  FakeRawConnectionPtr second_tunnel;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(first_tunnel));
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(second_tunnel));
+  completeReverseTunnelHandshake(*first_tunnel);
+  completeReverseTunnelHandshake(*second_tunnel);
+  test_server_->waitForGauge("http.reverse_connection_hcm.downstream_cx_active", Eq(2));
+
+  // Trigger an in-place filter chain update so replacement tunnels are accepted on the updated
+  // listener while the original listener's drain group runs to completion.
+  const auto original_listener = config_helper_.bootstrap().static_resources().listeners(0);
+  ConfigHelper updated_config(GetParam(), config_helper_.bootstrap());
+  updated_config.addConfigModifier([original_listener](
+                                       envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    *listener = original_listener;
+    auto* filter = listener->mutable_filter_chains(0)->mutable_filters(0);
+    envoy::extensions::filters::network::reverse_tunnel::v3::DrainAwareHttpConnectionManager config;
+    ASSERT_TRUE(filter->typed_config().UnpackTo(&config));
+    config.mutable_hcm_config()->set_stat_prefix("replacement_hcm");
+    ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(config));
+  });
+  updated_config.setLds("2");
+  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Eq(1));
+  test_server_->waitForWorkerThreads();
+
+  FakeRawConnectionPtr first_replacement;
+  FakeRawConnectionPtr second_replacement;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(first_replacement, std::chrono::seconds(1)));
+  ASSERT_TRUE(
+      fake_upstreams_[0]->waitForRawConnection(second_replacement, std::chrono::seconds(1)));
+  completeReverseTunnelHandshake(*first_replacement);
+  completeReverseTunnelHandshake(*second_replacement);
+  test_server_->waitForGauge("http.replacement_hcm.downstream_cx_active", Eq(2));
+  startHttp2Session(*first_replacement);
+  startHttp2Session(*second_replacement);
+
+  // Complete the in-place update's drain window so the old listener's drain group finishes.
+  timeSystem().advanceTimeWait(std::chrono::seconds(9));
+  ASSERT_TRUE(first_tunnel->waitForDisconnect());
+  ASSERT_TRUE(second_tunnel->waitForDisconnect());
+  test_server_->waitForWorkerThreads();
+  EXPECT_EQ("e2e-node:e2e-cluster:e2e-tenant: 2\n", query_tunnels());
+
+  // Stop the listener while the post-update tunnels remain open, detaching their parent handle.
+  BufferingStreamDecoderPtr drain_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "POST", "/drain_listeners", "", Http::CodecType::HTTP1, GetParam());
+  ASSERT_TRUE(drain_response->complete());
+  ASSERT_EQ("200", drain_response->headers().getStatusValue());
+  test_server_->waitForCounter("listener_manager.listener_stopped", Eq(1));
+  EXPECT_EQ(2, test_server_->gauge("http.replacement_hcm.downstream_cx_active")->value());
+
+  // Querying /reverse_tunnel/tunnels while the detached tunnels are open must still report them.
+  EXPECT_EQ("e2e-node:e2e-cluster:e2e-tenant: 2\n", query_tunnels());
+
+  // Closing a detached tunnel must unregister it from the worker registry without leaving a
+  // dangling pointer for subsequent /reverse_tunnel/tunnels queries.
+  ASSERT_TRUE(first_replacement->close());
+  test_server_->waitForGauge("http.replacement_hcm.downstream_cx_active", Eq(1));
+  EXPECT_EQ("e2e-node:e2e-cluster:e2e-tenant: 1\n", query_tunnels());
+
+  test_server_.reset();
+  ASSERT_TRUE(second_replacement->waitForDisconnect());
+}
+
 void ReverseTunnelDrainIntegrationTest::initializeIdleTunnelGrace() {
   drain_strategy_ = Server::DrainStrategy::Immediate;
   drain_time_ = std::chrono::seconds(9);
@@ -1510,6 +1645,10 @@ TEST_P(ReverseTunnelDrainIntegrationTest, HotRestartParentDrainPreservesIdleTunn
         return stopped != nullptr && stopped->value() == 1;
       },
       "listener stop"));
+  // The worker arms the HCM drain timer from the drain event, which it handles after it stops the
+  // listener. Let it finish before moving simulated time: a jump that lands while the timer is
+  // being armed pushes its deadline out by the size of the jump, past the time advanced below.
+  test_server_->waitForWorkerThreads();
   // If draining closes every idle tunnel, the stopped worker can exit. Keep these checks bounded
   // instead of waiting for that worker to acknowledge a simulated-time update.
   timeSystem().advanceTimeAndRun(std::chrono::seconds(1), *dispatcher_,
@@ -3019,6 +3158,32 @@ TEST_P(ReverseTunnelFilterIntegrationTest, ConnectionLimitRejectsBeyondCap) {
 
   client1->close();
   client3->close();
+}
+
+// A filter's own max_connections_per_node caps the node with no bootstrap cap set.
+TEST_P(ReverseTunnelFilterIntegrationTest, ConnectionLimitPerFilterCapRejectsBeyondCap) {
+  const std::string filter_cap_config = R"(
+          enable_connection_limit: true
+          max_connections_per_node: 1)";
+  addReverseTunnelFilter(false, "/reverse_connections/request", "GET", filter_cap_config);
+  initialize();
+
+  std::string req1 = createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                    "capped-node", "test-cluster", "test-tenant");
+  IntegrationTcpClientPtr client1 = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(client1->write(req1));
+  client1->waitForData("HTTP/1.1 200 OK");
+  test_server_->waitForCounter("reverse_tunnel.handshake.accepted", Ge(1));
+
+  std::string req2 = createHttpRequestWithRtHeaders("GET", "/reverse_connections/request",
+                                                    "capped-node", "test-cluster", "test-tenant");
+  IntegrationTcpClientPtr client2 = makeTcpConnection(lookupPort("listener_0"));
+  (void)client2->write(req2);
+  client2->waitForData("HTTP/1.1 429 Too Many Requests");
+  client2->waitForDisconnect();
+  test_server_->waitForCounter("reverse_tunnel.handshake.rejected", Ge(1));
+
+  client1->close();
 }
 
 // Connections at or below the per-node cap are all accepted.

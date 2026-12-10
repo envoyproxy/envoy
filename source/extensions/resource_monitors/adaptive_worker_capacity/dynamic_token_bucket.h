@@ -33,8 +33,9 @@ namespace AdaptiveWorkerCapacity {
 // - onLoadAccepted() deducts tokens on the hot path.
 //
 // In the cold path (taking a caller-provided monotonic snapshot timestamp now):
-// - popBucketUtilization(now) computes the average fraction of consumed tokens over the time
-//   elapsed since the last pop:
+// - popBucketUtilization(now) computes the exact time-average of getResourceUsage() over the time
+//   elapsed since the last pop (treating token_count < 1.0 as 1.0, i.e. 100% utilized, matching
+//   getResourceUsage()):
 //     utilization = accumulated_area / (delta_time * max_tokens)
 //   and resets the accumulated area.
 // - popTokenConsumptionRate(now) computes the rate of accepted tokens (tokens/sec) over the time
@@ -60,8 +61,10 @@ public:
   // evaluated on the hot path by LoadShedPoint.
   void onLoadAccepted();
 
-  // Returns the bucket utilization over the interval ending at now (a monotonic timestamp obtained
-  // from time_source) since the previous sample and resets the accumulated area. Range [0.0, 1.0].
+  // Returns the time-averaged bucket utilization (matching getResourceUsage(), treating
+  // token_count < 1.0 as 100% utilized) over the interval ending at now (a monotonic timestamp
+  // obtained from time_source) since the previous sample and resets the accumulated area.
+  // Range [0.0, 1.0].
   double popBucketUtilization(MonotonicTime now);
 
   // Returns the rate of accepted tokens (tokens/sec) over the interval ending at now (a monotonic

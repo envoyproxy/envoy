@@ -27,9 +27,6 @@ public:
     ON_CALL(*clusters_.back()->info_, perEndpointStatsEnabled()).WillByDefault(Return(true));
     ON_CALL(*clusters_.back()->info_, observabilityName())
         .WillByDefault(ReturnRef(clusters_.back()->info_->name_));
-    static Stats::TagVector empty_tags;
-    ON_CALL(clusters_.back()->info_->stats_store_, fixedTags())
-        .WillByDefault(ReturnRef(empty_tags));
 
     if (warming) {
       cluster_info_maps_.warming_clusters_.emplace(name, *clusters_.back());

@@ -1172,6 +1172,119 @@ TEST_F(LocalRateLimiterDescriptorImplTest, IsNegativeRefillsTokens) {
   EXPECT_EQ(result.token_bucket_context->remainingTokens(), 2);
 }
 
+// A descriptor whose cost resolves to zero consumes nothing, and passes while the bucket holds what
+// a cost of one needs.
+TEST_F(LocalRateLimiterDescriptorImplTest, ZeroCostDescriptorChecksWithoutConsuming) {
+  TestUtility::loadFromYaml(fmt::format(single_descriptor_config_yaml, 2, 2, "1s"),
+                            *descriptors_.Add());
+  initializeWithAtomicTokenBucketDescriptor(std::chrono::milliseconds(1000), 10, 10);
+  std::vector<RateLimit::Descriptor> probe = descriptor_;
+  probe[0].hits_addend_ = 0;
+  std::vector<RateLimit::Descriptor> cost_two = descriptor_;
+  cost_two[0].hits_addend_ = 2;
+
+  // A full bucket admits the zero cost twice and still holds both tokens.
+  EXPECT_TRUE(rate_limiter_->requestAllowed(probe).allowed);
+  EXPECT_TRUE(rate_limiter_->requestAllowed(probe).allowed);
+  EXPECT_TRUE(rate_limiter_->requestAllowed(cost_two).allowed);
+
+  // An empty bucket denies the zero cost, as it denies a cost of one.
+  auto result = rate_limiter_->requestAllowed(probe);
+  EXPECT_FALSE(result.allowed);
+  ASSERT_NE(nullptr, result.token_bucket_context);
+  EXPECT_EQ(0, result.token_bucket_context->remainingTokens());
+  EXPECT_FALSE(rate_limiter_->requestAllowed(descriptor_).allowed);
+
+  // The refill admits it again.
+  dispatcher_.globalTimeSystem().advanceTimeWait(std::chrono::milliseconds(1000));
+  result = rate_limiter_->requestAllowed(probe);
+  EXPECT_TRUE(result.allowed);
+  ASSERT_NE(nullptr, result.token_bucket_context);
+  EXPECT_EQ(2, result.token_bucket_context->remainingTokens());
+}
+
+// With local cluster sharing, a zero cost needs what a shared cost of one needs.
+TEST(RateLimitTokenBucketTest, ZeroCostUsesSharedThresholdOfOne) {
+  testing::NiceMock<MockRateLimitTimeSource> time_source;
+  MonotonicTime now(std::chrono::seconds(10));
+  ON_CALL(time_source, monotonicTime()).WillByDefault(testing::ReturnPointee(&now));
+  // 4 tokens, refilled at 16 tokens a second, a power of two that keeps every token count exact.
+  RateLimitTokenBucket bucket(4, 4, std::chrono::milliseconds(250), time_source, false);
+
+  // A shared cost of one is 2 tokens, so 4 -> 0 tokens after two requests.
+  EXPECT_TRUE(bucket.consume(0.5, 0));
+  EXPECT_TRUE(bucket.consume(0.5));
+  EXPECT_TRUE(bucket.consume(0.5, 0));
+  EXPECT_TRUE(bucket.consume(0.5));
+  EXPECT_FALSE(bucket.consume(0.5, 0));
+
+  // 0 -> 1 token is still short of the shared cost of one, and 2 tokens are not.
+  now += std::chrono::microseconds(62500);
+  EXPECT_FALSE(bucket.consume(0.5, 0));
+  now += std::chrono::microseconds(62500);
+  EXPECT_TRUE(bucket.consume(0.5, 0));
+
+  // A shared cost of one larger than the bucket passes when the bucket holds max_tokens.
+  RateLimitTokenBucket small_share_bucket(4, 4, std::chrono::milliseconds(250), time_source, false);
+  EXPECT_TRUE(small_share_bucket.consume(0.125, 0));
+  EXPECT_TRUE(small_share_bucket.consume(0.125));
+  EXPECT_FALSE(small_share_bucket.consume(0.125, 0));
+}
+
+// A bucket with no tokens rejects a zero cost, as it rejects every other cost.
+TEST_F(LocalRateLimiterImplTest, AtomicTokenBucketZeroMaxTokensRejectsZeroCost) {
+  RateLimitTokenBucket token_bucket(0, 1, std::chrono::milliseconds(200), dispatcher_.timeSource(),
+                                    false);
+  EXPECT_FALSE(token_bucket.consume(1.0, 0));
+  EXPECT_FALSE(token_bucket.consume(0.125, 0));
+}
+
+// The completion charge of a zero cost stays a no-op that consumes nothing.
+TEST_F(LocalRateLimiterImplTest, AtomicTokenBucketZeroCostOverdraftConsumesNothing) {
+  RateLimitTokenBucket token_bucket(2, 2, std::chrono::milliseconds(1000), dispatcher_.timeSource(),
+                                    false);
+
+  EXPECT_TRUE(token_bucket.consume(1.0, 0, /*overdraft=*/true));
+  EXPECT_EQ(2, token_bucket.remainingTokens());
+  EXPECT_TRUE(token_bucket.consume(1.0, 2));
+  // An empty bucket owes nothing for a zero charge, so the charge still passes.
+  EXPECT_TRUE(token_bucket.consume(1.0, 0, /*overdraft=*/true));
+  EXPECT_FALSE(token_bucket.consume(1.0, 0));
+}
+
+// A matched zero cost with always_consume_default_token_bucket false charges no bucket, so the
+// default bucket is not a backstop for it.
+TEST_F(LocalRateLimiterDescriptorImplTest, ZeroCostSkipsDefaultBucketWhenNotAlwaysConsumed) {
+  TestUtility::loadFromYaml(fmt::format(single_descriptor_config_yaml, 2, 2, "1s"),
+                            *descriptors_.Add());
+  rate_limiter_ = std::make_shared<LocalRateLimiterImpl>(std::chrono::milliseconds(1000), 1, 1,
+                                                         dispatcher_, descriptors_, false);
+  std::vector<RateLimit::Descriptor> probe = descriptor_;
+  probe[0].hits_addend_ = 0;
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE(rate_limiter_->requestAllowed(probe).allowed);
+  }
+  // The default bucket still holds its token.
+  EXPECT_TRUE(rate_limiter_->requestAllowed(no_match_descriptor_).allowed);
+  EXPECT_FALSE(rate_limiter_->requestAllowed(no_match_descriptor_).allowed);
+}
+
+// The guard is read on every zero cost, so turning it off reaches a bucket that already exists.
+TEST_F(LocalRateLimiterImplTest, AtomicTokenBucketZeroCostFollowsGuard) {
+  TestScopedRuntime scoped_runtime;
+  const std::string guard = "envoy.reloadable_features.local_ratelimit_zero_cost_probe";
+  RateLimitTokenBucket token_bucket(2, 2, std::chrono::milliseconds(1000), dispatcher_.timeSource(),
+                                    false);
+  EXPECT_TRUE(token_bucket.consume(1.0, 0));
+
+  scoped_runtime.mergeValues({{guard, "false"}});
+  EXPECT_FALSE(token_bucket.consume(1.0, 0));
+  EXPECT_EQ(2, token_bucket.remainingTokens());
+
+  scoped_runtime.mergeValues({{guard, "true"}});
+  EXPECT_TRUE(token_bucket.consume(1.0, 0));
+}
+
 // Verify shadow mode descriptor failure does not short-circuit enforced descriptor check.
 TEST_F(LocalRateLimiterDescriptorImplTest, ShadowDescriptorDoesNotShortCircuitEnforcedDescriptor) {
   static constexpr absl::string_view shadow_descriptor_yaml = R"(

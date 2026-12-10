@@ -944,6 +944,34 @@ bool ContextAccessor::getFilterStateBytes(const StreamInfo::StreamInfo& stream_i
   return true;
 }
 
+StreamInfo::FilterState::Object::FieldType ContextAccessor::getFilterStateField(
+    const StreamInfo::StreamInfo& stream_info, envoy_dynamic_module_type_filter_state_source source,
+    envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_module_buffer field) {
+  const StreamInfo::FilterState* filter_state = nullptr;
+  switch (source) {
+  case envoy_dynamic_module_type_filter_state_source_Stream:
+    filter_state = &stream_info.filterState();
+    break;
+  case envoy_dynamic_module_type_filter_state_source_Upstream:
+    if (const auto upstream = stream_info.upstreamInfo(); upstream.has_value()) {
+      filter_state = upstream->upstreamFilterState().get();
+    }
+    break;
+  default:
+    ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), debug,
+                        "Unsupported filter state source {}.", static_cast<int64_t>(source));
+    break;
+  }
+  if (filter_state == nullptr) {
+    return absl::monostate{};
+  }
+  const auto* object = filter_state->getDataReadOnlyGeneric(absl::string_view(key.ptr, key.length));
+  if (object == nullptr || !object->hasFieldSupport()) {
+    return absl::monostate{};
+  }
+  return object->getField(absl::string_view(field.ptr, field.length));
+}
+
 bool ContextAccessor::canSetFilterState(const StreamInfo::FilterStateSharedPtr& filter_state,
                                         absl::string_view key,
                                         StreamInfo::FilterState::LifeSpan life_span) {

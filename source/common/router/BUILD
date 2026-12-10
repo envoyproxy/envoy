@@ -358,6 +358,7 @@ envoy_cc_library(
         "//source/common/config:resource_type_helper_lib",
         "//source/common/config:well_known_names",
         "//source/common/config:xds_resource_lib",
+        "//source/common/event:deferred_task",
         "//source/common/init:manager_lib",
         "//source/common/init:watcher_lib",
         "//source/common/protobuf:utility_lib",
@@ -615,7 +616,10 @@ envoy_cc_library(
     hdrs = ["header_cluster_specifier.h"],
     deps = [
         ":delegating_route_lib",
+        "//envoy/http:header_map_interface",
         "//envoy/router:cluster_specifier_plugin_interface",
+        "//envoy/router:router_interface",
+        "//envoy/stream_info:stream_info_interface",
     ],
 )
 

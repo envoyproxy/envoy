@@ -16,21 +16,6 @@ instead of the default shared ``health_check.{attempt,success,...}``.
 
 An example cluster configuration with multiple health checks is shown below:
 
-.. code-block:: yaml
-
-  clusters:
-  - name: my_cluster
-    health_checks:
-    - timeout: 1s
-      interval: 5s
-      unhealthy_threshold: 3
-      healthy_threshold: 2
-      name: my_http
-      http_health_check:
-        path: /healthcheck
-    - timeout: 1s
-      interval: 5s
-      unhealthy_threshold: 3
-      healthy_threshold: 2
-      name: my_tcp
-      tcp_health_check: {}
+.. yamlinclude:: _include/multi-health-checks.yaml
+    :path: static_resources.clusters[name=my_cluster]
+    :emphasize: health_checks
