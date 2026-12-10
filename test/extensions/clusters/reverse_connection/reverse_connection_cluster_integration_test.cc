@@ -785,8 +785,7 @@ TEST_P(ReverseConnectionClusterIntegrationTest, MutualTLSSurvivesRpingKeepalive)
       std::ignore = transport_socket->mutable_typed_config()->PackFrom(tls_context);
     };
 
-    // 1s is the smallest usable ping_interval: the filter and socket manager both hold it as
-    // whole seconds, so sub-second values truncate to zero. The reverse_tunnel filter always
+    // 1s is the smallest ping_interval the test helper takes. The reverse_tunnel filter always
     // detaches the handshake connection after the acceptance response, so the duplicated fd owns
     // the idle tunnel.
     configureReverseTunnelSetup(bootstrap, loopback_addr, tunnel_listener_port, "test-node-id",
@@ -1380,6 +1379,11 @@ TEST_P(ReverseConnectionClusterIntegrationTest, MultiWorkerEndToEndReverseTunnel
     const std::string worker_cluster_stat =
         fmt::format("reverse_tunnel_acceptor.worker_{}.cluster.test-cluster-id", worker_id);
     test_server_->waitForGauge(worker_cluster_stat, Eq(1), std::chrono::milliseconds(2000));
+
+    // No request has taken a tunnel yet, so each worker holds its one tunnel idle.
+    const std::string worker_idle_stat =
+        fmt::format("reverse_tunnel_acceptor.worker_{}.idle.cluster.test-cluster-id", worker_id);
+    test_server_->waitForGauge(worker_idle_stat, Eq(1), std::chrono::milliseconds(2000));
 
     // Check per-worker aggregate metrics (total_nodes and total_clusters for each worker)
     const std::string worker_total_nodes_stat =
@@ -2212,7 +2216,7 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, PoolMissFailsRequestsWithou
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, Http1HandoffAfterRping) {
   DISABLE_IF_ADMIN_DISABLED;
   Http1TunnelConfig config;
-  // 1s is the smallest ping interval, since the filter truncates it to whole seconds. The first
+  // 1s is the smallest ping interval the test helper takes. The first
   // ping waits a whole interval, so a case with the default 60s sends its request before any ping.
   config.ping_interval_seconds = 1;
   config.lifecycle_log_path = TestEnvironment::temporaryPath(

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "source/common/secret/sds_api.h"
 #include "source/common/ssl/ssl.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/common/stats/thread_local_store.h"
 #include "source/common/tls/cert_validator/default_validator.h"
 #include "source/common/tls/context_config_impl.h"
 #include "source/common/tls/context_impl.h"
@@ -43,6 +45,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_join.h"
 #include "gtest/gtest.h"
 #include "openssl/bytestring.h"
 #include "openssl/crypto.h"
@@ -3124,6 +3127,151 @@ common_tls_context:
   ASSERT_EQ(1U, gauge_opt->tags().size());
   EXPECT_EQ("envoy.tls_certificate", gauge_opt->tags()[0].name_);
   EXPECT_EQ(actual_cert_name, gauge_opt->tags()[0].value_);
+}
+
+// The per-certificate stats of a TLS context are in a scope that is released with the context. The
+// tests use a ThreadLocalStoreImpl, which frees the stats that no scope holds, unlike the isolated
+// stores of the other tests. The parameter enables the explicit tags of the store.
+class CertificateStatsLifetimeTest : public SslContextImplTest,
+                                     public testing::WithParamInterface<bool> {
+protected:
+  CertificateStatsLifetimeTest() {
+    thread_local_store_.setUseExplicitTags(GetParam());
+    const std::string yaml = R"EOF(
+common_tls_context:
+  tls_certificates:
+    certificate_chain:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+    private_key:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+  validation_context:
+    trusted_ca:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+)EOF";
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+    TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
+    config_ = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
+  }
+
+  // A scope like the one of a listener, which outlives the TLS contexts of its filter chains.
+  Stats::ScopeSharedPtr createListenerScope() {
+    const std::vector<Stats::TagStringView> tags{{"envoy.listener_address", "test"}};
+    return thread_local_store_.createScopeWithTaggedName("listener", tags, "listener.test.");
+  }
+
+  Ssl::ServerContextSharedPtr createContext(Stats::Scope& scope) {
+    return *manager_.createSslServerContext(scope, *config_, nullptr);
+  }
+
+  std::string certificateStat(absl::string_view metric) {
+    return absl::StrCat("listener.test.ssl.certificate.",
+                        config_->tlsCertificates()[0].get().certificateName(), ".", metric);
+  }
+
+  std::string caCertificateStat() {
+    return absl::StrCat("listener.test.ssl.certificate.",
+                        config_->certificateValidationContext()->caCertName(),
+                        ".expiration_unix_time_seconds");
+  }
+
+  // The name, tag-extracted name and tags of each per-certificate stat in the store.
+  std::vector<std::string> certificateStats() {
+    std::vector<std::string> stats;
+    auto add = [&stats](const Stats::Metric& metric) {
+      if (absl::StrContains(metric.name(), "ssl.certificate.")) {
+        std::vector<std::string> tags;
+        for (const Stats::Tag& tag : metric.tags()) {
+          tags.push_back(absl::StrCat(tag.name_, "=", tag.value_));
+        }
+        stats.push_back(absl::StrCat(metric.name(), " ", metric.tagExtractedName(), " ",
+                                     absl::StrJoin(tags, ",")));
+      }
+    };
+    for (const Stats::CounterSharedPtr& counter : thread_local_store_.counters()) {
+      add(*counter);
+    }
+    for (const Stats::GaugeSharedPtr& gauge : thread_local_store_.gauges()) {
+      add(*gauge);
+    }
+    std::sort(stats.begin(), stats.end());
+    return stats;
+  }
+
+  Stats::SymbolTableImpl symbol_table_;
+  Stats::Allocator allocator_{symbol_table_};
+  Stats::ThreadLocalStoreImpl thread_local_store_{allocator_};
+  std::unique_ptr<ServerContextConfigImpl> config_;
+};
+
+INSTANTIATE_TEST_SUITE_P(ExplicitTags, CertificateStatsLifetimeTest, testing::Bool());
+
+// The per-certificate stats are removed with the context, while the scope that the context was
+// created in keeps its other stats.
+TEST_P(CertificateStatsLifetimeTest, RemovedWithContext) {
+  Stats::ScopeSharedPtr listener_scope = createListenerScope();
+  Ssl::ServerContextSharedPtr context = createContext(*listener_scope);
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, certificateStat("selected")));
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+
+  manager_.removeContext(context);
+  context.reset();
+  EXPECT_EQ(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_EQ(nullptr, TestUtility::findCounter(thread_local_store_, certificateStat("selected")));
+  EXPECT_EQ(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+  EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, "listener.test.ssl.handshake"));
+}
+
+// A context that replaces another one with the same certificate names, as on an SDS update, shares
+// their stats, so the values carry over.
+TEST_P(CertificateStatsLifetimeTest, SharedWithReplacingContext) {
+  Stats::ScopeSharedPtr listener_scope = createListenerScope();
+  Ssl::ServerContextSharedPtr old_context = createContext(*listener_scope);
+  TestUtility::findCounter(thread_local_store_, certificateStat("selected"))->inc();
+
+  Ssl::ServerContextSharedPtr new_context = createContext(*listener_scope);
+  auto cleanup = cleanUpHelper(new_context);
+  manager_.removeContext(old_context);
+  old_context.reset();
+  const Stats::CounterSharedPtr selected =
+      TestUtility::findCounter(thread_local_store_, certificateStat("selected"));
+  ASSERT_NE(nullptr, selected);
+  EXPECT_EQ(1, selected->value());
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+}
+
+TEST_P(CertificateStatsLifetimeTest, KeptWithRuntimeGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_stats_scope", "false"}});
+  Stats::ScopeSharedPtr listener_scope = createListenerScope();
+  Ssl::ServerContextSharedPtr context = createContext(*listener_scope);
+  manager_.removeContext(context);
+  context.reset();
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_,
+                                            certificateStat("expiration_unix_time_seconds")));
+  EXPECT_NE(nullptr, TestUtility::findCounter(thread_local_store_, certificateStat("selected")));
+  EXPECT_NE(nullptr, TestUtility::findGauge(thread_local_store_, caCertificateStat()));
+}
+
+// The per-certificate stats have the same names, tag-extracted names and tags as when they were in
+// the scope that the context is created in.
+TEST_P(CertificateStatsLifetimeTest, NamesUnchanged) {
+  auto stats_with_runtime_guard = [this](bool enabled) {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.tls_certificate_stats_scope", enabled ? "true" : "false"}});
+    Stats::ScopeSharedPtr listener_scope = createListenerScope();
+    Ssl::ServerContextSharedPtr context = createContext(*listener_scope);
+    auto cleanup = cleanUpHelper(context);
+    return certificateStats();
+  };
+  const std::vector<std::string> stats = stats_with_runtime_guard(false);
+  EXPECT_EQ(3, stats.size());
+  EXPECT_EQ(stats, stats_with_runtime_guard(true));
 }
 
 // Certificate-level min > context max produces an effective range that can never negotiate.

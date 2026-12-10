@@ -65,7 +65,9 @@ struct TlsContext {
   CurveNID ec_group_curve_name_ = EC_CURVE_INVALID_NID;
   bool is_must_staple_{};
   // The ssl.certificate.<cert_name>.selected counter of a server certificate, incremented each time
-  // the certificate is selected for a connection. Null for client certificates.
+  // the certificate is selected for a connection. Null for client certificates. It belongs to the
+  // certificate stats scope of the context that owns this TlsContext, so it is only valid while
+  // that context is.
   Stats::Counter* selected_counter_{};
   Ssl::PrivateKeyMethodProviderSharedPtr private_key_method_provider_;
   // The parsed certificate chain and private key, held for this context's lifetime so that cached
@@ -184,6 +186,21 @@ protected:
 
   absl::Status setCompliancePolicy(
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy);
+
+  // The scope of the per-certificate stats of this context, ssl.certificate.<cert_name>.*, for its
+  // certificates and the CA certificates of its validator.
+  Stats::Scope& certificateStatsScope() const {
+    return certificate_stats_scope_ != nullptr ? *certificate_stats_scope_ : scope_;
+  }
+
+  // A scope with the prefix of the scope that the context is created in, so the per-certificate
+  // stats keep their names, but released with the context. The stats of certificates that are no
+  // longer configured are then removed, instead of lasting as long as the listener or cluster.
+  // Another context that has the same certificate names shares the stats, so their values carry
+  // over to the context that replaces this one. Null if the runtime guard is off, and then the
+  // stats are in scope_. Declared before the members that hold references to the stats, so it
+  // outlives them.
+  const Stats::ScopeSharedPtr certificate_stats_scope_;
 
   // This is always non-empty, with the first context used for all new SSL
   // objects. For server contexts, once we have ClientHello, we
