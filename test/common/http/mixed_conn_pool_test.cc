@@ -227,6 +227,32 @@ TEST_F(MixedConnPoolImplTest, LegacyHandoverWhenRuntimeFlagDisabled) {
   conn_pool_.reset();
 }
 
+TEST_F(MixedConnPoolImplTest, HandoverWithMaxConnectionDuration) {
+  ON_CALL(*cluster_, maxConnectionDuration()).WillByDefault(Return(std::chrono::milliseconds(100)));
+
+  NiceMock<ConnPoolCallbacks> callbacks_;
+  auto* connection = new NiceMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(connection));
+  NiceMock<MockResponseDecoder> decoder;
+  conn_pool_->newStream(decoder, callbacks_, {false, true});
+
+  EXPECT_CALL(*connection, nextProtocol()).WillOnce(Return(Http::Utility::AlpnNames::get().Http11));
+  connection->raiseEvent(Network::ConnectionEvent::Connected);
+
+  EXPECT_EQ(1, cluster_->trafficStats()->upstream_cx_total_.value());
+  EXPECT_EQ(1, cluster_->trafficStats()->upstream_cx_active_.value());
+
+  conn_pool_->drainConnections(Envoy::ConnectionPool::DrainBehavior::DrainExistingConnections);
+  connection->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
+
+  EXPECT_EQ(1, cluster_->trafficStats()->upstream_cx_total_.value());
+  EXPECT_EQ(1, cluster_->trafficStats()->upstream_cx_destroy_.value());
+  EXPECT_EQ(0, cluster_->trafficStats()->upstream_cx_active_.value());
+
+  conn_pool_.reset();
+}
+
 } // namespace
 } // namespace Http
 } // namespace Envoy
