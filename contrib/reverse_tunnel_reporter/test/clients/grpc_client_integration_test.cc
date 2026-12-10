@@ -541,6 +541,9 @@ TEST_P(GrpcClientIntegrationTest, ManyTunnelsSingleListenerDrain) {
 
   removeListenerLds("node-1");
   validateEqual(std::chrono::milliseconds(sendInterval * 30), getConns({}));
+  // Close the client before it goes out of scope, here and in the tests below. Destroying a
+  // codec client whose connection is still open crashes when debug logging is enabled.
+  client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrain) {
@@ -567,6 +570,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrain) {
   ASSERT_TRUE(
       resp->waitForEndStream(std::chrono::milliseconds((slowRouteDelay.count() + 1) * 1000)));
   EXPECT_EQ("200", resp->headers().getStatusValue());
+  client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDuration) {
@@ -604,6 +608,8 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDuration) {
   completeReq(std::chrono::milliseconds(1000), direct_resp);
 
   completeReq(std::chrono::milliseconds((slowRouteDelay.count() + 1) * 1000), resp);
+  client->close();
+  direct_client->close();
 }
 
 // Three-phase metadata drain, validated as a gradual cutover: METADATA -> soft GOAWAY /
@@ -648,6 +654,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMetadataThreePhase) {
     auto client = makeHttpConnection(egressPort);
     auto resp = makeClientRequest("/direct", client);
     completeReq(std::chrono::milliseconds(1000), resp);
+    client->close();
   };
 
   // Convenience aliases for the long stat names.
@@ -700,6 +707,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMetadataThreePhase) {
 
   // The stream held across the drain finishes on the old tunnel after the final GOAWAY.
   completeReq(std::chrono::milliseconds((inFlightRequestDelay.count() + 1) * 1000), in_flight_resp);
+  in_flight_client->close();
 }
 
 // Upstream-initiated drain: the admin endpoint /reverse_tunnel/drain_clusters triggers the upstream
@@ -733,6 +741,7 @@ TEST_P(GrpcClientIntegrationTest, UpstreamAdminDrainMetadata) {
     auto client = makeHttpConnection(egressPort);
     auto resp = makeClientRequest("/direct", client);
     completeReq(std::chrono::milliseconds(1000), resp);
+    client->close();
   };
 
   // Convenience aliases for the long stat names.
@@ -784,6 +793,7 @@ TEST_P(GrpcClientIntegrationTest, UpstreamAdminDrainMetadata) {
   completeReq(std::chrono::milliseconds((inFlightRequestDelay.count() + 1) * 1000), in_flight_resp);
   test_server_->waitForCounter(closed_total, testing::Eq(1), std::chrono::milliseconds(10000));
   sendDirectRequest();
+  in_flight_client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDurationNoActiveRequest) {
@@ -816,6 +826,8 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainMaxDurationNoActiveRequest) {
   auto new_client = makeHttpConnection(egressPort);
   auto new_resp = makeClientRequest("/direct", new_client);
   completeReq(std::chrono::milliseconds(1000), new_resp);
+  client->close();
+  new_client->close();
 }
 
 TEST_P(GrpcClientIntegrationTest, ListenerDrainNoActiveRequest) {
@@ -833,6 +845,7 @@ TEST_P(GrpcClientIntegrationTest, ListenerDrainNoActiveRequest) {
   removeListenerLds("node-1");
   // shld send a drain in 1s and then some time for the data to get to our server.
   validateEqual(std::chrono::milliseconds(sendInterval * 3 + 1000), getConns({}));
+  client->close();
 }
 
 } // namespace ReverseConnection
