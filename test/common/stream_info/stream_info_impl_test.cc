@@ -634,6 +634,24 @@ TEST_F(StreamInfoImplTest, Details) {
   EXPECT_EQ(stream_info.responseCodeDetails().value(), "two_words");
 }
 
+TEST_F(StreamInfoImplTest, SetDetailsFromItsOwnValue) {
+  StreamInfoImpl stream_info(test_time_.timeSystem(), nullptr, FilterState::LifeSpan::FilterChain);
+  // Longer than the small-string buffer, so the values are heap allocated. ASan reports a
+  // use-after-free if a setter reads its argument after the stored string has been released.
+  stream_info.setResponseCodeDetails("rbac_access_denied_matched_policy[DENY]");
+  const std::string& details = stream_info.responseCodeDetails().value();
+  stream_info.setResponseCodeDetails(details);
+  ASSERT_TRUE(stream_info.responseCodeDetails().has_value());
+  EXPECT_EQ("rbac_access_denied_matched_policy[DENY]", stream_info.responseCodeDetails().value());
+
+  stream_info.setConnectionTerminationDetails("rbac_access_denied_matched_policy[DENY]");
+  const std::string& termination = stream_info.connectionTerminationDetails().value();
+  stream_info.setConnectionTerminationDetails(termination);
+  ASSERT_TRUE(stream_info.connectionTerminationDetails().has_value());
+  EXPECT_EQ("rbac_access_denied_matched_policy[DENY]",
+            stream_info.connectionTerminationDetails().value());
+}
+
 TEST_F(StreamInfoImplTest, DownstreamTransportFailureReason) {
   StreamInfoImpl stream_info(test_time_.timeSystem(), nullptr, FilterState::LifeSpan::FilterChain);
   EXPECT_TRUE(stream_info.downstreamTransportFailureReason().empty());
