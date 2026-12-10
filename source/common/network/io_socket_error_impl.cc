@@ -63,8 +63,8 @@ Api::IoError::IoErrorCode IoSocketError::errorCodeFromErrno(int sys_errno) {
     // so the connection ends as a reset.
     if (Runtime::runtimeFeatureEnabled(
             "envoy.reloadable_features.report_connection_aborted_as_reset")) {
-      // Log the local abort here, since a connection that reports this error records it only as a
-      // reset by the peer.
+      // Log the local abort here, since a connection that records this error as a reset does not
+      // say that the host, rather than the peer, ended it.
       ENVOY_LOG_MISC(debug, "connection aborted by the host, mapped to a connection reset: {}",
                      errorDetails(sys_errno));
       return IoErrorCode::ConnectionReset;

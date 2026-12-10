@@ -241,10 +241,10 @@ void SslSocket::drainErrorQueue() {
   bool saw_counted_error = false;
   bool saw_cert_verify_failed = false;
   bool saw_no_client_cert = false;
-  bool saw_econnreset = false;
-  bool saw_non_econnreset_error = false;
+  bool saw_reset = false;
+  bool saw_non_reset_error = false;
   while (uint64_t err = ERR_get_error()) {
-    bool is_econnreset = false;
+    bool is_reset = false;
     if (ERR_GET_LIB(err) == ERR_LIB_SSL) {
       if (ERR_GET_REASON(err) == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE) {
         ctx_->stats().fail_verify_no_cert_.inc();
@@ -264,16 +264,16 @@ void SslSocket::drainErrorQueue() {
         // trailing reset, a RST from the peer or the abort of a socket by the
         // kernel, is just the symptom. The final decision is made after the
         // loop has visited every queued error.
-        saw_econnreset = true;
-        is_econnreset = true;
+        saw_reset = true;
+        is_reset = true;
       }
       // Any syscall errors that result in connection closure are already tracked in other
       // connection related stats. We will still retain the specific syscall failure for
       // transport failure reasons.
       saw_counted_error = true;
     }
-    if (!is_econnreset) {
-      saw_non_econnreset_error = true;
+    if (!is_reset) {
+      saw_non_reset_error = true;
     }
     saw_error = true;
 
@@ -296,7 +296,7 @@ void SslSocket::drainErrorQueue() {
   // error means the disconnect was caused by that error and the trailing reset is just its
   // symptom; reporting the reset as the transport error would clobber the more diagnostic
   // ``transport failure reason: TLS_error:...`` signal operators rely on (issue #45011).
-  if (saw_econnreset && !saw_non_econnreset_error &&
+  if (saw_reset && !saw_non_reset_error &&
       Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.ssl_socket_report_connection_reset")) {
     detected_io_error_ = Api::IoError::IoErrorCode::ConnectionReset;

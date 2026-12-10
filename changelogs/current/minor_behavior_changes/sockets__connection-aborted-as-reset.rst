@@ -9,6 +9,7 @@ and, on Linux, resets the downstream connection, and on Linux an aborted downstr
 upstream connection while ``envoy.reloadable_features.propagate_downstream_rst_to_upstream`` is
 on. While ``envoy.reloadable_features.tcp_upstream_no_error_reset_after_end_stream`` is on, an
 HTTP stream over a TCP upstream that the host aborts after its end of stream now ends with a
-connection termination rather than a reset without an error. On TLS sockets the change also needs ``envoy.reloadable_features.ssl_socket_report_connection_reset``. Every
-guard this note names is on by default. This behavior can be reverted by setting the runtime guard
+connection termination rather than a reset without an error. On TLS sockets the change also
+needs ``envoy.reloadable_features.ssl_socket_report_connection_reset``. Every guard this note
+names is on by default. This behavior can be reverted by setting the runtime guard
 ``envoy.reloadable_features.report_connection_aborted_as_reset`` to ``false``.
