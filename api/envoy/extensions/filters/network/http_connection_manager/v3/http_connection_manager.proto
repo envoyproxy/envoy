@@ -1440,6 +1440,16 @@ message HttpFilter {
   //
   // Terminal filters (e.g. ``envoy.filters.http.router``) cannot be marked as disabled.
   bool disabled = 7;
+
+  // Name of a :ref:`load shed point <config_overload_manager_load_shed_points>` that makes this
+  // filter optional under overload. When the point says to shed load as a stream starts, the
+  // stream runs without this filter. Skipping a filter rejects no traffic, so this applies even on
+  // listeners that set
+  // :ref:`bypass_overload_manager <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`.
+  // If the overload manager does not configure the named point, the filter is never skipped.
+  //
+  // Terminal filters cannot set this, and neither can upstream HTTP filters.
+  string load_shed_point = 8;
 }
 
 message RequestIDExtension {

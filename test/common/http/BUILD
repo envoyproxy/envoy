@@ -972,6 +972,7 @@ envoy_cc_test(
         "//test/mocks:common_lib",
         "//test/mocks/http:http_mocks",
         "//test/mocks/router:router_mocks",
+        "//test/mocks/server:overload_manager_mocks",
         "//test/test_common:utility_lib",
     ],
 )

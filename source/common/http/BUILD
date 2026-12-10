@@ -204,6 +204,7 @@ envoy_cc_library(
         "//envoy/registry",
         "//envoy/router:route_config_provider_manager_interface",
         "//envoy/server:filter_config_interface",
+        "//envoy/server/overload:load_shed_point_interface",
         "//source/common/common:minimal_logger_lib",
         "//source/common/filter:config_discovery_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",

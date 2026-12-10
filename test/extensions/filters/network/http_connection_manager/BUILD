@@ -104,6 +104,7 @@ envoy_extension_cc_test(
         "//source/common/formatter:formatter_extension_lib",
         "//source/extensions/filters/network/http_connection_manager:config",
         "//test/integration/filters:test_filters_proto_cc_proto",
+        "//test/mocks/server:overload_manager_mocks",
         "//test/test_common:status_utility_lib",
         "@envoy_api//envoy/extensions/filters/http/router/v3:pkg_cc_proto",
     ],

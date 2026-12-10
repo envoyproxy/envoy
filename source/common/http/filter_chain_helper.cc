@@ -25,6 +25,10 @@ void FilterChainUtility::createFilterChainForFactories(
     if (callbacks.filterDisabled(filter_config_name).value_or(filter_config_provider.disabled)) {
       continue;
     }
+    if (filter_config_provider.load_shed_point != nullptr &&
+        filter_config_provider.load_shed_point->shouldShedLoad()) {
+      continue;
+    }
 
     auto config = filter_config_provider.provider->config();
 

@@ -6,6 +6,7 @@
 #include "envoy/filter/config_provider_manager.h"
 #include "envoy/http/filter.h"
 #include "envoy/server/filter_config.h"
+#include "envoy/server/overload/load_shed_point.h"
 
 #include "source/common/common/empty_string.h"
 #include "source/common/common/logger.h"
@@ -50,6 +51,8 @@ public:
     // If true, this filter is disabled by default and must be explicitly enabled by
     // route configuration.
     bool disabled{};
+    // If set, this filter is skipped for a stream while this point sheds load.
+    Server::LoadShedPoint* load_shed_point{};
   };
 
   using FilterFactoriesList = std::vector<FilterFactoryProvider>;
@@ -125,12 +128,34 @@ private:
           proto_config.name()));
     }
 
+    Server::LoadShedPoint* load_shed_point = nullptr;
+    if (!proto_config.load_shed_point().empty()) {
+      if (last_filter_in_current_config) {
+        return absl::InvalidArgumentError(fmt::format(
+            "Error: the last (terminal) filter ({}) in the chain cannot set a load shed point.",
+            proto_config.name()));
+      }
+      // Upstream filter chains can outlive the overload manager on shutdown.
+      if constexpr (std::is_same_v<FilterCtx, Server::Configuration::UpstreamFactoryContext>) {
+        return absl::InvalidArgumentError(fmt::format(
+            "Error: upstream filter ({}) cannot set a load shed point.", proto_config.name()));
+      }
+      // Uses the server overload manager regardless of bypass_overload_manager, since skipping
+      // a filter rejects no traffic.
+      load_shed_point =
+          server_context_.overloadManager().getLoadShedPoint(proto_config.load_shed_point());
+      if (load_shed_point == nullptr) {
+        ENVOY_LOG(warn, "Load shed point {} for http filter {} is not configured",
+                  proto_config.load_shed_point(), proto_config.name());
+      }
+    }
+
     if (proto_config.config_type_case() ==
         envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter::
             ConfigTypeCase::kConfigDiscovery) {
-      return processDynamicFilterConfig(proto_config.name(), proto_config.config_discovery(),
-                                        filter_factories, filter_chain_type,
-                                        last_filter_in_current_config, disabled_by_default);
+      return processDynamicFilterConfig(
+          proto_config.name(), proto_config.config_discovery(), filter_factories, filter_chain_type,
+          last_filter_in_current_config, disabled_by_default, load_shed_point);
     }
 
     // Now see if there is a factory that will accept the config.
@@ -163,7 +188,8 @@ private:
               MessageUtil::getJsonStringFromMessageOrError(
                   static_cast<const Protobuf::Message&>(proto_config.typed_config())));
 #endif
-    filter_factories.push_back({std::move(filter_config_provider), disabled_by_default});
+    filter_factories.push_back(
+        {std::move(filter_config_provider), disabled_by_default, load_shed_point});
     return absl::OkStatus();
   }
 
@@ -172,7 +198,8 @@ private:
                              const envoy::config::core::v3::ExtensionConfigSource& config_discovery,
                              FilterFactoriesList& filter_factories,
                              const std::string& filter_chain_type,
-                             bool last_filter_in_current_config, bool disabled_by_default) {
+                             bool last_filter_in_current_config, bool disabled_by_default,
+                             Server::LoadShedPoint* load_shed_point) {
     ENVOY_LOG(debug, "      dynamic filter name: {}", name);
     if (config_discovery.apply_default_config_without_warming() &&
         !config_discovery.has_default_config()) {
@@ -192,7 +219,8 @@ private:
     auto filter_config_provider = filter_config_provider_manager_.createDynamicFilterConfigProvider(
         config_discovery, name, server_context_, factory_context_, cluster_manager_,
         last_filter_in_current_config, filter_chain_type, nullptr, stats_prefix_);
-    filter_factories.push_back({std::move(filter_config_provider), disabled_by_default});
+    filter_factories.push_back(
+        {std::move(filter_config_provider), disabled_by_default, load_shed_point});
     return absl::OkStatus();
   }
 

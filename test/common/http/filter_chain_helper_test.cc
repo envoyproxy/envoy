@@ -1,6 +1,7 @@
 #include "source/common/http/filter_chain_helper.h"
 
 #include "test/mocks/http/mocks.h"
+#include "test/mocks/server/overload_manager.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
@@ -87,6 +88,32 @@ TEST(FilterChainUtilityTest, CreateFilterChainForFactoriesWithRouteDisabledAndDe
     FilterChainUtility::createFilterChainForFactories(callbacks, filter_factories);
     EXPECT_THAT(added_filters, UnorderedElementsAre("filter_1"));
   }
+}
+
+TEST(FilterChainUtilityTest, CreateFilterChainForFactoriesWithLoadShedPoint) {
+  NiceMock<MockFilterChainFactoryCallbacks> callbacks;
+  Server::MockLoadShedPoint optional_work;
+  FilterChainUtility::FilterFactoriesList filter_factories;
+  absl::flat_hash_set<std::string> added_filters;
+
+  for (const auto& name : {"optional", "required"}) {
+    auto provider =
+        std::make_unique<Filter::StaticFilterConfigProviderImpl<Filter::HttpFilterFactoryCb>>(
+            [name, &added_filters](FilterChainFactoryCallbacks&) { added_filters.insert(name); },
+            name);
+    filter_factories.push_back({std::move(provider), false,
+                                absl::string_view(name) == "optional" ? &optional_work : nullptr});
+  }
+
+  EXPECT_CALL(optional_work, shouldShedLoad()).WillOnce(Return(false));
+  FilterChainUtility::createFilterChainForFactories(callbacks, filter_factories);
+  EXPECT_THAT(added_filters, UnorderedElementsAre("optional", "required"));
+
+  added_filters.clear();
+
+  EXPECT_CALL(optional_work, shouldShedLoad()).WillOnce(Return(true));
+  FilterChainUtility::createFilterChainForFactories(callbacks, filter_factories);
+  EXPECT_THAT(added_filters, UnorderedElementsAre("required"));
 }
 
 } // namespace

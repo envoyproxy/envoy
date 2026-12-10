@@ -18,17 +18,20 @@
 #include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/test_common/registry.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using ::Envoy::StatusHelpers::StatusIs;
 using testing::_;
 using testing::Eq;
 using testing::NiceMock;
 using testing::Return;
 using testing::ReturnRef;
+
 namespace Envoy {
 namespace Router {
 namespace {
@@ -547,6 +550,32 @@ TEST_F(RouterUpstreamFilterTest, UpstreamFilter) {
   init({add_header_filter, codec_filter});
   auto headers = run();
   EXPECT_FALSE(headers.get(Http::LowerCaseString("x-header-to-add")).empty());
+}
+
+TEST_F(RouterUpstreamFilterTest, LoadShedPointRejectedOnUpstreamFilter) {
+  HttpFilter filter_with_shed_point;
+  filter_with_shed_point.set_name("add-header-filter");
+  test::integration::filters::AddHeaderEmptyFilterConfig add_header_config;
+  std::ignore = filter_with_shed_point.mutable_typed_config()->PackFrom(add_header_config);
+  filter_with_shed_point.set_load_shed_point("test.optional_work");
+
+  HttpFilter codec_filter;
+  codec_filter.set_name("envoy.filters.http.upstream_codec");
+  envoy::extensions::filters::http::upstream_codec::v3::UpstreamCodec upstream_codec_config;
+  std::ignore = codec_filter.mutable_typed_config()->PackFrom(upstream_codec_config);
+
+  envoy::extensions::filters::http::router::v3::Router router_proto;
+  *router_proto.add_upstream_http_filters() = filter_with_shed_point;
+  *router_proto.add_upstream_http_filters() = codec_filter;
+
+  auto extra_context = Server::Configuration::ExtraFactoryContext::create(context_, "prefix.");
+  auto config_or =
+      FilterConfig::create(context_.server_factory_context_, extra_context,
+                           std::make_unique<NiceMock<MockShadowWriter>>(), router_proto);
+  EXPECT_THAT(config_or, StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(config_or.status().message(),
+              testing::HasSubstr("upstream filter (add-header-filter) cannot set a load shed "
+                                 "point"));
 }
 
 // Regression test for decode-after-destroy of the upstream HTTP filter chain.
