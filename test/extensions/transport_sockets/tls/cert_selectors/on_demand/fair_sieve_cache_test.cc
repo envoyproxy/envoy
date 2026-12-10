@@ -1017,17 +1017,24 @@ TEST(FairSievePolicyIdleTest, HitResetsIdleCountAndRemovalKeepsQueuesUsable) {
   EXPECT_EQ(4, policy.activeCount());
 }
 
-TEST(FairSievePolicyIdleTest, NoOpWithoutActiveLimitOrWithZeroSweeps) {
+TEST(FairSievePolicyIdleTest, NoOpWithoutRetentionOrWithZeroSweeps) {
   std::vector<std::string> idle;
+  // Pending-only mode still drops entries on activation, so there is nothing to report.
   Policy pending_only(/*max_active=*/0, /*max_pending=*/4);
+  EXPECT_FALSE(pending_only.idleTrackingEnabled());
+  EXPECT_FALSE(pending_only.retainsActive());
+  std::optional<Policy::EvictionResult> evicted;
   pending_only.onPendingAdded("p", kDefaultTenantId);
+  pending_only.onPendingAdded("q", kDefaultTenantId);
+  EXPECT_EQ(nullptr, pending_only.onActivated("q", evicted));
+  EXPECT_EQ(0, pending_only.activeCount());
+  EXPECT_EQ(1, pending_only.pendingCount());
   for (int sweep = 0; sweep < 5; ++sweep) {
     pending_only.collectIdle(1, idle);
   }
   EXPECT_TRUE(idle.empty());
 
   Policy bounded(/*max_active=*/2, /*max_pending=*/0);
-  std::optional<Policy::EvictionResult> evicted;
   bounded.onPendingAdded("a", kDefaultTenantId);
   bounded.onActivated("a", evicted);
   for (int sweep = 0; sweep < 5; ++sweep) {
@@ -1035,6 +1042,72 @@ TEST(FairSievePolicyIdleTest, NoOpWithoutActiveLimitOrWithZeroSweeps) {
   }
   EXPECT_TRUE(idle.empty());
   EXPECT_EQ(1, bounded.activeCount());
+}
+
+TEST(FairSievePolicyIdleTest, IdleTrackingWithoutActiveLimitRetainsAndNeverEvicts) {
+  Policy policy(/*max_active=*/0, /*max_pending=*/0, /*track_idle=*/true);
+  EXPECT_TRUE(policy.idleTrackingEnabled());
+  EXPECT_TRUE(policy.retainsActive());
+  EXPECT_TRUE(policy.trackingEnabled());
+  EXPECT_FALSE(policy.activeLimitEnabled());
+  EXPECT_FALSE(policy.pendingLimitEnabled());
+  EXPECT_TRUE(policy.canAdmitPending(kDefaultTenantId));
+
+  // Activation returns a hit state and never evicts, however many entries load.
+  constexpr int kEntries = 64;
+  std::optional<Policy::EvictionResult> evicted;
+  std::vector<HitStateSharedPtr> states;
+  for (int i = 0; i < kEntries; ++i) {
+    const std::string key = absl::StrCat("k", i);
+    policy.onPendingAdded(key, kDefaultTenantId);
+    states.push_back(policy.onActivated(key, evicted));
+    ASSERT_NE(nullptr, states.back());
+    EXPECT_FALSE(evicted.has_value());
+  }
+  EXPECT_EQ(kEntries, policy.activeCount());
+  EXPECT_EQ(0, policy.pendingCount());
+
+  // In-place rotation keeps the hit state.
+  EXPECT_EQ(states[0], policy.onActivated("k0", evicted));
+  EXPECT_FALSE(evicted.has_value());
+
+  // Idle entries are reported; a hit before each sweep keeps "k0" out.
+  constexpr uint32_t kSweeps = 2;
+  std::vector<std::string> idle;
+  for (uint32_t sweep = 0; sweep < kSweeps; ++sweep) {
+    states[0]->recordHit(kDefaultTenantId);
+    policy.collectIdle(kSweeps, idle);
+    EXPECT_TRUE(idle.empty());
+  }
+  states[0]->recordHit(kDefaultTenantId);
+  policy.collectIdle(kSweeps, idle);
+  EXPECT_EQ(kEntries - 1, idle.size());
+  const absl::flat_hash_set<std::string> reported(idle.begin(), idle.end());
+  EXPECT_FALSE(reported.contains("k0"));
+
+  for (const std::string& key : idle) {
+    EXPECT_FALSE(policy.onRemoved(key));
+  }
+  EXPECT_EQ(1, policy.activeCount());
+  EXPECT_EQ(1, policy.tenantCount());
+  EXPECT_FALSE(policy.onRemoved("k0"));
+  EXPECT_EQ(0, policy.activeCount());
+  EXPECT_EQ(0, policy.tenantCount());
+}
+
+TEST(FairSievePolicyIdleTest, IdleTrackingWithPendingLimitKeepsAdmissionIndependent) {
+  Policy policy(/*max_active=*/0, /*max_pending=*/1, /*track_idle=*/true);
+  std::optional<Policy::EvictionResult> evicted;
+  ASSERT_TRUE(policy.canAdmitPending(kDefaultTenantId));
+  policy.onPendingAdded("a", kDefaultTenantId);
+  EXPECT_FALSE(policy.canAdmitPending(kDefaultTenantId));
+  // Activation frees the pending slot and keeps the entry for idle detection.
+  EXPECT_NE(nullptr, policy.onActivated("a", evicted));
+  EXPECT_TRUE(policy.canAdmitPending(kDefaultTenantId));
+  policy.onPendingAdded("b", kDefaultTenantId);
+  EXPECT_NE(nullptr, policy.onActivated("b", evicted));
+  EXPECT_FALSE(evicted.has_value());
+  EXPECT_EQ(2, policy.activeCount());
 }
 
 TEST(FairSievePolicyIdleTest, ConcurrentWorkerHitsWithCollectIdleAreRaceFree) {

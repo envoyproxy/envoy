@@ -142,7 +142,9 @@ using HitStateSharedPtr = std::shared_ptr<const HitState>;
  *    Keys are never duplicated across tenants (`sum_t active_size(t) == active_count <= max_active`
  *    and empty tenant buckets are immediately erased), so total policy memory is strictly
  *    `O(max_active + max_pending)`, independent of the number of tenants sharing cached resources.
- *    When `active_count >= max_active`:
+ *    With idle tracking and no `max_active`, active entries are retained for idle detection
+ *    (`collectIdle()`) and never evicted, so memory is `O(active_count + max_pending)`.
+ *    When `max_active` is configured and `active_count >= max_active`:
  *      a) Inter-tenant max-min fairness: pick a tenant `t*` with the largest active queue size
  *         (via `active_tenants_by_size_` in O(log T)), breaking ties in favor of the incoming
  *         tenant so a tenant already at the fair-share ceiling evicts from itself, and rotating
@@ -173,8 +175,10 @@ public:
     size_t ownership_transfers{0};
   };
 
-  Policy(size_t max_active, size_t max_pending)
-      : max_active_(max_active), max_pending_(max_pending) {}
+  // `max_active` caps loaded entries (0 for no cap) and `max_pending` caps in-flight fetches (0 for
+  // no cap). `track_idle` retains loaded entries for `collectIdle()` even without a cap.
+  Policy(size_t max_active, size_t max_pending, bool track_idle = false)
+      : max_active_(max_active), max_pending_(max_pending), track_idle_(track_idle) {}
 
   // Returns whether a new pending fetch for `tenant_id` is allowed under `max_pending`.
   // Always returns true when `max_pending == 0`. Observing any named tenant
@@ -187,9 +191,10 @@ public:
   void onPendingAdded(absl::string_view key, TenantId tenant_id);
 
   // Transitions `key` from pending to active and returns its lock-free `HitState` (or nullptr if
-  // active eviction is disabled). If `max_active` is already reached, evicts one existing active
-  // resource and populates `evicted_out`. If `key` is already active (in-place update/rotation),
-  // preserves its queue position and returns its existing hit state.
+  // loaded entries are not retained, see `retainsActive()`). If `max_active` is configured and
+  // already reached, evicts one existing active resource and populates `evicted_out`. If `key` is
+  // already active (in-place update/rotation), preserves its queue position and returns its
+  // existing hit state.
   HitStateSharedPtr onActivated(absl::string_view key, std::optional<EvictionResult>& evicted_out);
 
   // Removes `key` (whether pending or active) upon external removal/cancellation.
@@ -207,8 +212,9 @@ public:
   // `interval = timeout / max_idle_sweeps`, an unused resource is reported once it has been idle
   // for `[timeout, timeout + interval)`.
   //
-  // Pending resources are never reported. No-op when active eviction is disabled or
-  // `max_idle_sweeps == 0`. Cost: a single `O(active_count + pending_count)` pass.
+  // Pending resources are never reported. No-op when loaded entries are not retained (see
+  // `retainsActive()`) or `max_idle_sweeps == 0`. Cost: a single `O(active_count + pending_count)`
+  // pass.
   void collectIdle(uint32_t max_idle_sweeps, std::vector<std::string>& idle_keys_out);
 
   size_t activeCount() const { return active_count_; }
@@ -218,9 +224,14 @@ public:
   size_t tenantPendingCount(TenantId tenant_id) const;
   size_t maxActive() const { return max_active_; }
   size_t maxPending() const { return max_pending_; }
+  // A cap on loaded entries exists, so activation can evict.
   bool activeLimitEnabled() const { return max_active_ > 0; }
   bool pendingLimitEnabled() const { return max_pending_ > 0; }
-  bool trackingEnabled() const { return max_active_ > 0 || max_pending_ > 0; }
+  bool idleTrackingEnabled() const { return track_idle_; }
+  // Loaded entries stay tracked with a `HitState`, for eviction or idle detection.
+  bool retainsActive() const { return activeLimitEnabled() || track_idle_; }
+  // Any entry, pending or loaded, is tracked.
+  bool trackingEnabled() const { return retainsActive() || pendingLimitEnabled(); }
 
 private:
   // Invariant (single-owner link state): each tracked key appears at most once in `entries_`.
@@ -266,6 +277,7 @@ private:
 
   const size_t max_active_;
   const size_t max_pending_;
+  const bool track_idle_;
 
   // Conservation invariants:
   //  - Always (including across `evictOne()`): `active_count_ == sum_{t} tenants_[t].active_size`

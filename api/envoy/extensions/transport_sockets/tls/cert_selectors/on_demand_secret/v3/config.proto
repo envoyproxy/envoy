@@ -101,7 +101,6 @@ message Config {
   // rather than per-handshake timestamps, so an unused secret expires between 1x and 1.25x
   // ``idle_timeout`` after its last use. Removals are paced across main-thread event-loop ticks
   // to bound per-tick work after large bursts. Secrets listed in ``prefetch_secret_names`` are
-  // exempt from idle expiration. Requires ``max_active_secrets`` to be set. Expired secrets
-  // increment ``on_demand_secret.cert_idle_expired``.
+  // exempt from idle expiration. Expired secrets increment ``on_demand_secret.cert_idle_expired``.
   google.protobuf.Duration idle_timeout = 6 [(validate.rules).duration = {gte {seconds: 1}}];
 }

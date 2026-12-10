@@ -559,7 +559,7 @@ TEST_F(OnDemandSecretManagerTest, MainThreadFetchOfActiveSecretNotifiesImmediate
       [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
          const Ssl::TlsCertificateConfig&,
          absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
-  EXPECT_TRUE(secret_manager->trackingEnabled());
+  EXPECT_TRUE(secret_manager->tenantAware());
 
   // Activate the secret via a prefetch-style subscription.
   secret_manager->addCertificateConfig("example.com", nullptr, {});
@@ -1587,13 +1587,183 @@ certificate_mapper:
                         extra);
   };
   EXPECT_OK(create(yaml("max_active_secrets: 100\nidle_timeout: 21600s\n")));
-  // Hits are only recorded when active eviction is enabled, so the timeout needs the cap.
-  EXPECT_THAT(create(yaml("idle_timeout: 21600s\n")), StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(create(yaml("max_pending_secrets: 16\nidle_timeout: 21600s\n")),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  // The timeout does not need the cap on loaded secrets.
+  EXPECT_OK(create(yaml("idle_timeout: 21600s\n")));
+  EXPECT_OK(create(yaml("max_pending_secrets: 16\nidle_timeout: 21600s\n")));
   EXPECT_THROW_WITH_REGEX(
       create(yaml("max_active_secrets: 100\nidle_timeout: 0.5s\n")).IgnoreError(), EnvoyException,
       "IdleTimeout");
+  EXPECT_THROW_WITH_REGEX(create(yaml("idle_timeout: 0.5s\n")).IgnoreError(), EnvoyException,
+                          "IdleTimeout");
+}
+
+// With only `idle_timeout`, loaded secrets expire as with a cap, prefetched ones are exempt, and
+// nothing is evicted however many secrets load.
+TEST_F(OnDemandSecretManagerTest, IdleTimeoutWithoutActiveLimitExpiresAndNeverEvicts) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(R"EOF(
+    config_source:
+      ads: {}
+    certificate_mapper:
+      name: static-name
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.static_name.v3.StaticName
+        name: server
+    prefetch_secret_names: ["prefetch.com"]
+    idle_timeout: 60s
+  )EOF",
+                            config);
+
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  EXPECT_CALL(dispatcher, post(_)).WillRepeatedly([](Event::PostCb cb) { cb(); });
+  auto* idle_timer = new NiceMock<Event::MockTimer>(&dispatcher);
+  std::chrono::milliseconds last_armed_ms{-1};
+  ON_CALL(*idle_timer, enableTimer(_, _))
+      .WillByDefault([&](const std::chrono::milliseconds& ms, const ScopeTrackedObject*) {
+        idle_timer->enabled_ = true;
+        last_armed_ms = ms;
+      });
+
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&,
+         absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
+  EXPECT_FALSE(secret_manager->activeLimitEnabled());
+  EXPECT_FALSE(secret_manager->tenantAware());
+  NiceMock<Ssl::MockTlsCertificateConfig> cert_config;
+  ASSERT_OK(secret_manager->updateCertificate("prefetch.com", cert_config));
+  EXPECT_FALSE(idle_timer->enabled_);
+
+  // Load many more secrets than any cap the tests use elsewhere: none is evicted.
+  constexpr size_t kSecrets = 300;
+  for (size_t i = 0; i < kSecrets; ++i) {
+    const std::string name = absl::StrCat("s-", i, ".example.com");
+    secret_manager->addCertificateConfig(name, nullptr, {});
+    ASSERT_OK(secret_manager->updateCertificate(name, cert_config));
+  }
+  EXPECT_EQ(kSecrets + 1, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, counterValue("on_demand_secret.cert_evicted"));
+  const auto interval = std::chrono::milliseconds(60000 / SecretManager::kIdleSweepsPerTimeout);
+  EXPECT_TRUE(idle_timer->enabled_);
+  EXPECT_EQ(interval, last_armed_ms);
+
+  // A handshake selects "s-0.example.com" before every sweep; the others go unused.
+  for (uint32_t sweep = 0; sweep < SecretManager::kIdleSweepsPerTimeout; ++sweep) {
+    EXPECT_TRUE(secret_manager->getContext("s-0.example.com").has_value());
+    simTime().advanceTimeWait(interval);
+    idle_timer->invokeCallback();
+    EXPECT_EQ(kSecrets + 1, gaugeValue("on_demand_secret.cert_active")) << "sweep " << sweep;
+  }
+
+  // Expiry removes the unused secrets in paced batches of `kMaxIdleRemovalsPerTick`.
+  EXPECT_TRUE(secret_manager->getContext("s-0.example.com").has_value());
+  simTime().advanceTimeWait(interval);
+  idle_timer->invokeCallback();
+  EXPECT_EQ(SecretManager::kMaxIdleRemovalsPerTick,
+            counterValue("on_demand_secret.cert_idle_expired"));
+  EXPECT_EQ(std::chrono::milliseconds(0), last_armed_ms);
+  idle_timer->invokeCallback();
+  EXPECT_EQ(kSecrets - 1, counterValue("on_demand_secret.cert_idle_expired"));
+  EXPECT_EQ(interval, last_armed_ms);
+  EXPECT_EQ(2, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, counterValue("on_demand_secret.cert_evicted"));
+  EXPECT_TRUE(secret_manager->getContext("s-0.example.com").has_value());
+  EXPECT_FALSE(secret_manager->getContext("s-1.example.com").has_value());
+  EXPECT_TRUE(secret_manager->getContext("prefetch.com").has_value());
+
+  // Once it is no longer selected, the used secret expires too and the timer disarms; the
+  // prefetched secret stays.
+  for (uint32_t sweep = 0; sweep <= SecretManager::kIdleSweepsPerTimeout && idle_timer->enabled_;
+       ++sweep) {
+    simTime().advanceTimeWait(interval);
+    idle_timer->invokeCallback();
+  }
+  EXPECT_EQ(kSecrets, counterValue("on_demand_secret.cert_idle_expired"));
+  EXPECT_FALSE(idle_timer->enabled_);
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_TRUE(secret_manager->getContext("prefetch.com").has_value());
+  EXPECT_EQ(0, counterValue("on_demand_secret.cert_evicted"));
+}
+
+// In idle-only mode, tenant identity is not needed: neither a hit nor a miss reads the filter
+// state, and the hit is still recorded for idle detection.
+TEST_F(OnDemandSecretManagerTest, IdleOnlyModeSkipsFilterStateExtraction) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(R"EOF(
+    config_source:
+      ads: {}
+    certificate_mapper:
+      name: sni
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.sni.v3.SNI
+        default_value: fallback
+    idle_timeout: 60s
+  )EOF",
+                            config);
+
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  auto* idle_timer = new NiceMock<Event::MockTimer>(&dispatcher);
+  registerFakeProvider("example.com");
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&,
+         absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
+
+  NiceMock<Ssl::MockTlsCertificateConfig> cert_config;
+  for (const char* name : {"example.com", "unused.example.com"}) {
+    secret_manager->addCertificateConfig(name, nullptr, {});
+    ASSERT_OK(secret_manager->updateCertificate(name, cert_config));
+  }
+
+  auto& mapper_config = Config::Utility::getAndCheckFactory<Ssl::TlsCertificateMapperConfigFactory>(
+      config.certificate_mapper());
+  auto msg = Config::Utility::translateAnyToFactoryConfig(
+      config.certificate_mapper().typed_config(), factory_context_.messageValidationVisitor(),
+      mapper_config);
+  auto mapper_factory = mapper_config.createTlsCertificateMapperFactory(*msg, factory_context_);
+  ASSERT_OK(mapper_factory);
+  AsyncSelector selector((*mapper_factory)(), secret_manager);
+
+  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+  bssl::UniquePtr<SSL> ssl(SSL_new(ctx.get()));
+  NiceMock<Network::MockTransportSocketCallbacks> callbacks;
+  ASSERT_EQ(1, SSL_set_ex_data(ssl.get(), ContextImpl::sslSocketIndex(), &callbacks));
+  auto counting_fs =
+      std::make_shared<CountingFilterState>(StreamInfo::FilterState::LifeSpan::Connection);
+  counting_fs->setData(TenantIdFilterStateKey,
+                       std::make_shared<Router::StringAccessorImpl>("tenant-a"),
+                       StreamInfo::FilterState::LifeSpan::Connection);
+  callbacks.connection_.stream_info_.filter_state_ = counting_fs;
+  SSL_CLIENT_HELLO hello{};
+  hello.ssl = ssl.get();
+
+  // Hits on "example.com" before every sweep keep it loaded while "unused.example.com" expires.
+  ASSERT_EQ(1, SSL_set_tlsext_host_name(ssl.get(), "example.com"));
+  const auto interval = std::chrono::milliseconds(60000 / SecretManager::kIdleSweepsPerTimeout);
+  for (uint32_t sweep = 0; sweep <= SecretManager::kIdleSweepsPerTimeout; ++sweep) {
+    counting_fs->resetLookups();
+    auto hit_res = selector.selectTlsContext(
+        hello, std::make_unique<NiceMock<MockCertificateSelectionCallback>>());
+    EXPECT_EQ(Ssl::SelectionResult::SelectionStatus::Success, hit_res.status);
+    EXPECT_EQ(0, counting_fs->readLookups());
+    simTime().advanceTimeWait(interval);
+    idle_timer->invokeCallback();
+  }
+  EXPECT_EQ(1, counterValue("on_demand_secret.cert_idle_expired"));
+  EXPECT_TRUE(secret_manager->getContext("example.com").has_value());
+  EXPECT_FALSE(secret_manager->getContext("unused.example.com").has_value());
+
+  // A miss does not read the filter state either.
+  ASSERT_EQ(1, SSL_set_tlsext_host_name(ssl.get(), "miss.example.com"));
+  counting_fs->resetLookups();
+  auto miss_res = selector.selectTlsContext(
+      hello, std::make_unique<NiceMock<MockCertificateSelectionCallback>>());
+  EXPECT_EQ(Ssl::SelectionResult::SelectionStatus::Pending, miss_res.status);
+  EXPECT_EQ(0, counting_fs->readLookups());
+
+  SSL_set_ex_data(ssl.get(), ContextImpl::sslSocketIndex(), nullptr);
 }
 
 TEST_F(OnDemandSecretManagerTest,

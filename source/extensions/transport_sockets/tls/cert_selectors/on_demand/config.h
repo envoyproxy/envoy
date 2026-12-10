@@ -187,9 +187,10 @@ public:
                                    FairSieve::TenantId tenant_id = FairSieve::kDefaultTenantId);
 
   /**
-   * Returns true if either `max_active_secrets` or `max_pending_secrets` is configured.
+   * Returns true if tenant identity matters, i.e., `max_active_secrets` (eviction fairness) or
+   * `max_pending_secrets` (pending admission) is configured. Idle expiry alone does not need it.
    */
-  bool trackingEnabled() const { return policy_.trackingEnabled(); }
+  bool tenantAware() const { return policy_.activeLimitEnabled() || policy_.pendingLimitEnabled(); }
 
   /**
    * Minimum age an abandoned (all waiting handles disconnected) non-prefetched pending entry must
@@ -214,7 +215,8 @@ public:
   static constexpr size_t kMaxIdleRemovalsPerTick{256};
 
   /**
-   * Returns true if `max_active_secrets` is configured (so hits update `HitState`).
+   * Returns true if `max_active_secrets` is configured, so hits are attributed to tenants for
+   * eviction fairness.
    */
   bool activeLimitEnabled() const { return policy_.activeLimitEnabled(); }
 
@@ -310,8 +312,8 @@ private:
   // ABA-tagged secrets queued for paced removal across event-loop ticks during an active sweep.
   std::vector<PendingIdleRemoval> pending_idle_removals_;
   // `idle_timeout / kIdleSweepsPerTimeout`, and the idle-disarmed main-thread timer driving
-  // `sweepIdleSecrets()` while any non-prefetched active secret is loaded. Null unless both
-  // `idle_timeout` and `max_active_secrets` are configured.
+  // `sweepIdleSecrets()` while any non-prefetched active secret is loaded. Null unless
+  // `idle_timeout` is configured.
   std::chrono::milliseconds idle_sweep_interval_{0};
   Event::TimerPtr idle_timer_;
 };

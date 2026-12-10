@@ -138,14 +138,15 @@ SecretManager::SecretManager(const ConfigProto& config,
       factory_context_(factory_context.serverFactoryContext()),
       config_source_(config.config_source()), context_factory_(std::move(context_factory)),
       policy_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, max_active_secrets, 0),
-              PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, max_pending_secrets, 0)),
+              PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, max_pending_secrets, 0),
+              /*track_idle=*/config.has_idle_timeout()),
       cert_contexts_(factory_context_.threadLocal()) {
   cert_contexts_.set([](Event::Dispatcher&) { return std::make_shared<ThreadLocalCerts>(); });
   if (policy_.pendingLimitEnabled()) {
     reclaim_timer_ = factory_context_.mainThreadDispatcher().createTimer(
         [this]() { reclaimAbandonedPending(); });
   }
-  if (policy_.activeLimitEnabled() && config.has_idle_timeout()) {
+  if (policy_.idleTrackingEnabled()) {
     // Sample idleness `kIdleSweepsPerTimeout` times per timeout so worker handshakes only set a
     // relaxed atomic flag instead of reading a clock. Populate `prefetched_names_` before starting
     // prefetch subscriptions so synchronous activation honors the exemption immediately.
@@ -166,15 +167,16 @@ std::shared_ptr<SecretManager>
 SecretManager::create(const ConfigProto& config,
                       Server::Configuration::GenericFactoryContext& factory_context,
                       AsyncContextFactory&& context_factory) {
-  return {new SecretManager(config, factory_context, std::move(context_factory)),
-          [&dispatcher = factory_context.serverFactoryContext().mainThreadDispatcher()](
-              SecretManager* manager) {
-            if (Thread::MainThread::isMainOrTestThread()) {
-              delete manager;
-            } else {
-              dispatcher.deleteInDispatcherThread(Event::DispatcherThreadDeletableConstPtr(manager));
-            }
-          }};
+  return {
+      new SecretManager(config, factory_context, std::move(context_factory)),
+      [&dispatcher =
+           factory_context.serverFactoryContext().mainThreadDispatcher()](SecretManager* manager) {
+        if (Thread::MainThread::isMainOrTestThread()) {
+          delete manager;
+        } else {
+          dispatcher.deleteInDispatcherThread(Event::DispatcherThreadDeletableConstPtr(manager));
+        }
+      }};
 }
 
 SecretManager::~SecretManager() {
@@ -679,8 +681,9 @@ BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client
     return *cached_tenant_id;
   };
 
-  // Defer FilterState lookup + xxHash64 on cache hits when active eviction is disabled
-  // (`hit_state_` is always nullptr in unbounded and pending-only modes).
+  // Defer FilterState lookup + xxHash64 on cache hits unless a cap on loaded secrets needs tenant
+  // attribution for eviction fairness. Idle detection records hits without a tenant, and
+  // `hit_state_` is nullptr in unbounded and pending-only modes.
   const FairSieve::TenantId hit_tenant_id =
       secret_manager_->activeLimitEnabled() ? get_tenant_id() : FairSieve::kDefaultTenantId;
   auto current_context = secret_manager_->getContext(name, hit_tenant_id);
@@ -699,7 +702,7 @@ BaseAsyncSelector::doSelectTlsContext(const std::string& name, const bool client
   }
   ENVOY_LOG(trace, "Requesting a certificate '{}'", name);
   const FairSieve::TenantId miss_tenant_id =
-      secret_manager_->trackingEnabled() ? get_tenant_id() : FairSieve::kDefaultTenantId;
+      secret_manager_->tenantAware() ? get_tenant_id() : FairSieve::kDefaultTenantId;
   return Ssl::SelectionResult{
       .status = Ssl::SelectionResult::SelectionStatus::Pending,
       .handle = secret_manager_->fetchCertificate(name, std::move(cb), client_ocsp_capable,
@@ -758,9 +761,6 @@ createCertificateSelectorFactory(const Protobuf::Message& proto_config,
                        ") exceeds max_active_secrets (", max_active, ")"));
     }
   }
-  if (config.has_idle_timeout() && max_active == 0) {
-    return absl::InvalidArgumentError("idle_timeout requires max_active_secrets");
-  }
   MapperFactory& mapper_config =
       Config::Utility::getAndCheckFactory<MapperFactory>(config.certificate_mapper());
   ProtobufTypes::MessagePtr message = Config::Utility::translateAnyToFactoryConfig(
@@ -773,8 +773,7 @@ createCertificateSelectorFactory(const Protobuf::Message& proto_config,
   // chain holding the TLS socket factory using a completion. This means the
   // TLS context config in the lambda will outlive each AsyncSelector, and it
   // is safe to refer to TLS context config by reference.
-  auto secret_manager =
-      SecretManager::create(config, factory_context, std::move(context_factory));
+  auto secret_manager = SecretManager::create(config, factory_context, std::move(context_factory));
   return std::make_unique<SelectorFactory>(*std::move(mapper_factory), std::move(secret_manager));
 }
 } // namespace

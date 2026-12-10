@@ -143,8 +143,8 @@ HitStateSharedPtr Policy::onActivated(absl::string_view key,
 
   auto it = entries_.find(key);
   if (it == entries_.end()) {
-    // If active eviction is disabled, already-active entries are untracked after activation.
-    if (!activeLimitEnabled()) {
+    // If loaded entries are not retained, already-active entries are untracked after activation.
+    if (!retainsActive()) {
       return nullptr;
     }
     IS_ENVOY_BUG("onActivated invoked without onPendingAdded");
@@ -162,7 +162,7 @@ HitStateSharedPtr Policy::onActivated(absl::string_view key,
     ASSERT(pending_count_ > 0);
     --owner_q.pending_size;
     --pending_count_;
-    if (!activeLimitEnabled()) {
+    if (!retainsActive()) {
       entries_.erase(it);
       maybeEraseTenant(owner);
       return nullptr;
@@ -175,11 +175,11 @@ HitStateSharedPtr Policy::onActivated(absl::string_view key,
   Entry* entry = it->second.get();
   const TenantId owner = entry->owner_tenant;
 
-  // Work-conservation & self-eviction invariants: `evictOne()` runs strictly iff
-  // `active_count_ >= max_active_`. Because `entry` is not yet linked into `owner`'s active queue
-  // or `active_tenants_by_size_`, `evictOne()` can never choose `entry` as the victim, and
-  // `unique_ptr<Entry>` in `entries_` preserves `entry`'s pointer across any eviction.
-  if (active_count_ >= max_active_) {
+  // Work-conservation & self-eviction invariants: `evictOne()` runs strictly iff a cap is
+  // configured and `active_count_ >= max_active_`. Because `entry` is not yet linked into `owner`'s
+  // active queue or `active_tenants_by_size_`, `evictOne()` can never choose `entry` as the victim,
+  // and `unique_ptr<Entry>` in `entries_` preserves `entry`'s pointer across any eviction.
+  if (activeLimitEnabled() && active_count_ >= max_active_) {
     evicted_out = evictOne(owner);
   }
 
@@ -227,7 +227,7 @@ bool Policy::onRemoved(absl::string_view key) {
 }
 
 void Policy::collectIdle(uint32_t max_idle_sweeps, std::vector<std::string>& idle_keys_out) {
-  if (!activeLimitEnabled() || max_idle_sweeps == 0) {
+  if (!retainsActive() || max_idle_sweeps == 0) {
     return;
   }
   for (const auto& [key, entry_ptr] : entries_) {
