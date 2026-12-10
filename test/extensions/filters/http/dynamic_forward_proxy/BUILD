@@ -46,6 +46,7 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//source/common/singleton:manager_impl_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/common/dynamic_forward_proxy:dns_cache_impl",
         "//source/extensions/filters/http/dynamic_forward_proxy:config",

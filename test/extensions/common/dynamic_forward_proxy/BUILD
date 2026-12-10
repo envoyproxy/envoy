@@ -10,6 +10,24 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_test(
+    name = "cluster_store_test",
+    srcs = ["cluster_store_test.cc"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
+    deps = [
+        ":mocks",
+        "//source/common/singleton:manager_impl_lib",
+        "//source/extensions/common/dynamic_forward_proxy:cluster_store",
+        "//test/test_common:thread_factory_for_test_lib",
+    ],
+)
+
+envoy_cc_test(
     name = "dns_cache_impl_test",
     srcs = ["dns_cache_impl_test.cc"],
     rbe_pool = {
