@@ -221,6 +221,11 @@ public:
   bool activeLimitEnabled() const { return policy_.activeLimitEnabled(); }
 
 private:
+  friend class SecretManagerPeer;
+
+  // Minimum size of `CacheEntry::callbacks_` at which expired waiters are compacted.
+  static constexpr size_t kMinCallbacksCapacity{16};
+
   struct CachedCert {
     AsyncContextConstSharedPtr context_;
     FairSieve::HitStateSharedPtr hit_state_;
@@ -275,6 +280,10 @@ private:
     AsyncContextConstSharedPtr cert_context_;
     FairSieve::HitStateSharedPtr hit_state_;
     std::vector<PendingCallback> callbacks_;
+    // Size of `callbacks_` at which expired waiters are compacted, set to twice the number of
+    // waiters left after each compaction (at least `kMinCallbacksCapacity`). Coalescing a duplicate
+    // handshake costs amortized O(1), and `callbacks_` stays within twice the live waiters.
+    size_t callbacks_capacity_{kMinCallbacksCapacity};
   };
   absl::flat_hash_map<std::string, std::unique_ptr<CacheEntry>> cache_;
   using CacheIterator = decltype(cache_)::iterator;
@@ -282,6 +291,9 @@ private:
   // `pending_on_demand_keys_`, fails its waiting handles, and keeps the gauges and timers
   // consistent. Does not touch the workers' lookup maps. Returns the number of notified handles.
   size_t eraseEntry(absl::string_view secret_name, CacheIterator it);
+  // Drops the waiters of disconnected handshakes from `entry.callbacks_` and resets
+  // `entry.callbacks_capacity_`.
+  static void compactCallbacks(CacheEntry& entry);
 
   // Tracks in-flight non-prefetched pending secret names when `max_pending_secrets` is enabled so
   // `reclaim_timer_` can sweep abandoned pending subscriptions in O(max_pending) without scanning

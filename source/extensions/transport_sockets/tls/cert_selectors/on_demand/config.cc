@@ -318,9 +318,7 @@ void SecretManager::reclaimAbandonedPending() {
       continue;
     }
     auto& callbacks = cache_it->second->callbacks_;
-    callbacks.erase(std::remove_if(callbacks.begin(), callbacks.end(),
-                                   [](const PendingCallback& cb) { return cb.handle_.expired(); }),
-                    callbacks.end());
+    compactCallbacks(*cache_it->second);
     if (!callbacks.empty()) {
       ++it;
       continue;
@@ -358,12 +356,12 @@ void SecretManager::addCertificateConfig(absl::string_view secret_name, HandleSh
         handle->notify(entry.cert_context_);
       } else {
         // Duplicate handshakes for an already-pending secret coalesce without consuming another
-        // pending slot. Compact expired waiters before appending so retries from disconnected
-        // clients cannot grow `callbacks_` without bound.
-        entry.callbacks_.erase(
-            std::remove_if(entry.callbacks_.begin(), entry.callbacks_.end(),
-                           [](const PendingCallback& cb) { return cb.handle_.expired(); }),
-            entry.callbacks_.end());
+        // pending slot. Waiters of disconnected clients are compacted once `callbacks_` doubles
+        // since the last compaction, so retries cannot grow it without bound and coalescing costs
+        // amortized O(1) per handshake.
+        if (entry.callbacks_.size() >= entry.callbacks_capacity_) {
+          compactCallbacks(entry);
+        }
         entry.callbacks_.push_back(PendingCallback{handle, tenant_id, /*is_coalesced_=*/true});
       }
     }
@@ -522,8 +520,15 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
   }
   ENVOY_LOG(trace, "Notified {} pending connections about certificate '{}', out of queued {}",
             notify_count, secret_name, entry->callbacks_.size());
-  entry->callbacks_.clear();
+  // Release the buffer: the entry stays cached while the secret is active, and a burst of waiters
+  // would otherwise keep its capacity allocated.
+  std::vector<PendingCallback>().swap(entry->callbacks_);
   return absl::OkStatus();
+}
+
+void SecretManager::compactCallbacks(CacheEntry& entry) {
+  std::erase_if(entry.callbacks_, [](const PendingCallback& cb) { return cb.handle_.expired(); });
+  entry.callbacks_capacity_ = std::max(kMinCallbacksCapacity, 2 * entry.callbacks_.size());
 }
 
 absl::Status SecretManager::updateAll() {

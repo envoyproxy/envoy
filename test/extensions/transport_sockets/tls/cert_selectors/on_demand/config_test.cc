@@ -70,6 +70,18 @@ namespace TransportSockets {
 namespace Tls {
 namespace CertificateSelectors {
 namespace OnDemand {
+
+class SecretManagerPeer {
+public:
+  static size_t callbacksSize(const SecretManager& manager, absl::string_view secret_name) {
+    return manager.cache_.find(secret_name)->second->callbacks_.size();
+  }
+  static size_t callbacksBufferSize(const SecretManager& manager, absl::string_view secret_name) {
+    return manager.cache_.find(secret_name)->second->callbacks_.capacity();
+  }
+  static constexpr size_t kMinCallbacksCapacity = SecretManager::kMinCallbacksCapacity;
+};
+
 namespace {
 
 using StatusHelpers::StatusIs;
@@ -747,6 +759,57 @@ TEST_F(OnDemandSecretManagerTest, UpdateAllDoesNotPromoteFailedPendingEntryOrByp
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
 }
 
+// Coalesced waiters of disconnected handshakes are compacted lazily: `callbacks_` stays within
+// twice the live waiters, every live waiter is notified, and the buffer is released on activation.
+TEST_F(OnDemandSecretManagerTest, CoalescedWaitersStayBoundedAndAreAllNotified) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(defaultConfig(), config);
+
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  EXPECT_CALL(dispatcher, post(_)).WillRepeatedly([](Event::PostCb cb) { cb(); });
+  auto provider = registerFakeProvider("example.com");
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&,
+         absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
+
+  size_t notified = 0;
+  auto make_handle = [&]() {
+    auto cb = std::make_unique<NiceMock<MockCertificateSelectionCallback>>();
+    ON_CALL(*cb, dispatcher()).WillByDefault(::testing::ReturnRef(dispatcher));
+    ON_CALL(*cb, onCertificateSelectionResult(_, _))
+        .WillByDefault([&notified](OptRef<const Ssl::TlsContext> ctx, bool) {
+          EXPECT_TRUE(ctx.has_value());
+          ++notified;
+        });
+    return std::make_shared<Handle>(std::move(cb), false);
+  };
+
+  // Nine out of ten handshakes disconnect right after coalescing onto the pending secret.
+  std::vector<HandleSharedPtr> live;
+  constexpr size_t kHandshakes = 2000;
+  for (size_t i = 0; i < kHandshakes; ++i) {
+    HandleSharedPtr handle = make_handle();
+    secret_manager->addCertificateConfig("example.com", handle, {});
+    if (i % 10 == 0) {
+      live.push_back(std::move(handle));
+    }
+    EXPECT_LE(SecretManagerPeer::callbacksSize(*secret_manager, "example.com"),
+              std::max(SecretManagerPeer::kMinCallbacksCapacity, 2 * live.size()))
+        << "handshake " << i;
+  }
+  EXPECT_EQ(1, counterValue("on_demand_secret.cert_requested"));
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_pending"));
+
+  ASSERT_OK(provider->deliverSecret());
+  EXPECT_EQ(live.size(), notified);
+  EXPECT_EQ(0, SecretManagerPeer::callbacksSize(*secret_manager, "example.com"));
+  EXPECT_EQ(0, SecretManagerPeer::callbacksBufferSize(*secret_manager, "example.com"));
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
+}
+
 TEST_F(OnDemandSecretManagerTest, UpdateAllDoesNotBroadcastBrokenContextOnFailure) {
   envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
   TestUtility::loadFromYaml(defaultConfig(), config);
@@ -1172,6 +1235,8 @@ TEST_F(OnDemandSecretManagerTest, DisconnectedPendingClientsCompactCallbacksAndR
     auto retry_handle = make_handle();
     secret_manager->addCertificateConfig("bogus-1", retry_handle, {});
   }
+  EXPECT_LE(SecretManagerPeer::callbacksSize(*secret_manager, "bogus-1"),
+            SecretManagerPeer::kMinCallbacksCapacity);
 
   NiceMock<Ssl::MockTlsCertificateConfig> cert_config;
   bool observed_compacted_callbacks = false;
@@ -1180,8 +1245,7 @@ TEST_F(OnDemandSecretManagerTest, DisconnectedPendingClientsCompactCallbacksAndR
     StartStopRecording recorder(GetLogSink());
     EXPECT_OK(secret_manager->updateCertificate("bogus-1", cert_config));
     for (const auto& msg : recorder.messages()) {
-      if (absl::StrContains(
-              msg, "Notified 0 pending connections about certificate 'bogus-1', out of queued 1")) {
+      if (absl::StrContains(msg, "Notified 0 pending connections about certificate 'bogus-1'")) {
         observed_compacted_callbacks = true;
       }
     }
