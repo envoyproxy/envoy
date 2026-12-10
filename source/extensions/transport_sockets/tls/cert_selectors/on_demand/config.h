@@ -233,7 +233,6 @@ private:
   // progress. Re-arms at `idle_sweep_interval_` once complete if any non-prefetched active secret
   // remains.
   void sweepIdleSecrets();
-  bool hasActiveNonPrefetchedSecret() const;
   void disableIdleTimerIfIdle();
   // Drops `secret_names` from every worker's lookup map with one cross-thread broadcast.
   void removeContexts(std::vector<std::string>&& secret_names);
@@ -288,6 +287,9 @@ private:
   // Prefetched secret names exempt from `idle_timeout` expiration (populated only when
   // `idle_timeout` is enabled).
   absl::flat_hash_set<std::string> prefetched_names_;
+  // Number of active (loaded) secrets not in `prefetched_names_`, so the idle timer can be disarmed
+  // without scanning `cache_`.
+  size_t active_non_prefetched_count_{0};
   // ABA-tagged secrets queued for paced removal across event-loop ticks during an active sweep.
   std::vector<PendingIdleRemoval> pending_idle_removals_;
   // `idle_timeout / kIdleSweepsPerTimeout`, and the idle-disarmed main-thread timer driving

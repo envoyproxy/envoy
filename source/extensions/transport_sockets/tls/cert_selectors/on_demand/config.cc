@@ -186,26 +186,11 @@ void SecretManager::disableReclaimTimerIfIdle() {
   }
 }
 
-bool SecretManager::hasActiveNonPrefetchedSecret() const {
-  if (policy_.activeCount() == 0) {
-    return false;
-  }
-  if (prefetched_names_.empty()) {
-    return true;
-  }
-  for (const auto& [name, entry] : cache_) {
-    if (entry->cert_context_ != nullptr && !prefetched_names_.contains(name)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 void SecretManager::disableIdleTimerIfIdle() {
   if (idle_timer_ == nullptr) {
     return;
   }
-  if (!hasActiveNonPrefetchedSecret()) {
+  if (active_non_prefetched_count_ == 0) {
     if (pending_idle_removals_.capacity() > kMaxIdleRemovalsPerTick) {
       std::vector<PendingIdleRemoval>().swap(pending_idle_removals_);
     } else {
@@ -254,6 +239,8 @@ void SecretManager::sweepIdleSecrets() {
       continue;
     }
     ASSERT(it->second->callbacks_.empty());
+    ASSERT(active_non_prefetched_count_ > 0);
+    --active_non_prefetched_count_;
     policy_.onRemoved(item.name_);
     if (it->second->cert_config_ != nullptr) {
       factory_context_.mainThreadDispatcher().deferredDelete(std::move(it->second->cert_config_));
@@ -279,7 +266,7 @@ void SecretManager::sweepIdleSecrets() {
   if (pending_idle_removals_.capacity() > kMaxIdleRemovalsPerTick) {
     std::vector<PendingIdleRemoval>().swap(pending_idle_removals_);
   }
-  if (hasActiveNonPrefetchedSecret()) {
+  if (active_non_prefetched_count_ > 0) {
     idle_timer_->enableTimer(idle_sweep_interval_);
   }
 }
@@ -436,6 +423,9 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
     stats_->cert_pending_.dec();
     pending_on_demand_keys_.erase(secret_name);
     disableReclaimTimerIfIdle();
+    if (!prefetched_names_.contains(secret_name)) {
+      ++active_non_prefetched_count_;
+    }
   }
 
   std::optional<FairSieve::Policy::EvictionResult> evicted;
@@ -461,6 +451,10 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
       if (ev_it->second->cert_config_ != nullptr) {
         factory_context_.mainThreadDispatcher().deferredDelete(
             std::move(ev_it->second->cert_config_));
+      }
+      if (!prefetched_names_.contains(*evicted_name)) {
+        ASSERT(active_non_prefetched_count_ > 0);
+        --active_non_prefetched_count_;
       }
       pending_on_demand_keys_.erase(*evicted_name);
       cache_.erase(ev_it);
@@ -570,6 +564,10 @@ void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name,
   pending_on_demand_keys_.erase(secret_name);
   disableReclaimTimerIfIdle();
   cache_.erase(it);
+  if (!was_pending && !prefetched_names_.contains(secret_name)) {
+    ASSERT(active_non_prefetched_count_ > 0);
+    --active_non_prefetched_count_;
+  }
   disableIdleTimerIfIdle();
   updateContexts(secret_name, CachedCert{});
   stats_->cert_active_.dec();

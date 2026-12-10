@@ -1441,6 +1441,82 @@ TEST_F(OnDemandSecretManagerTest,
   EXPECT_TRUE(secret_manager->getContext("prefetch.com").has_value());
 }
 
+// With prefetched secrets loaded, the idle timer stays armed while any non-prefetched secret is
+// active and disarms when the last one goes, whether it is removed by SDS or expires. Rotating an
+// active secret in place does not count it twice.
+TEST_F(OnDemandSecretManagerTest, IdleTimerDisarmsWhenLastNonPrefetchedSecretGoes) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(R"EOF(
+    config_source:
+      ads: {}
+    certificate_mapper:
+      name: static-name
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.static_name.v3.StaticName
+        name: server
+    prefetch_secret_names: ["prefetch-1.com", "prefetch-2.com"]
+    max_active_secrets: 8
+    idle_timeout: 60s
+  )EOF",
+                            config);
+
+  auto& dispatcher = factory_context_.server_context_.dispatcher_;
+  EXPECT_CALL(dispatcher, post(_)).WillRepeatedly([](Event::PostCb cb) { cb(); });
+  auto* idle_timer = new NiceMock<Event::MockTimer>(&dispatcher);
+
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+         const Ssl::TlsCertificateConfig&,
+         absl::Status&) { return std::make_shared<FakeAsyncContext>(scope); });
+  NiceMock<Ssl::MockTlsCertificateConfig> cert_config;
+  ASSERT_OK(secret_manager->updateCertificate("prefetch-1.com", cert_config));
+  ASSERT_OK(secret_manager->updateCertificate("prefetch-2.com", cert_config));
+  EXPECT_FALSE(idle_timer->enabled_);
+
+  // SDS removal: the timer stays armed until the last non-prefetched secret is removed.
+  for (const char* name : {"a.com", "b.com"}) {
+    secret_manager->addCertificateConfig(name, nullptr, {});
+    ASSERT_OK(secret_manager->updateCertificate(name, cert_config));
+  }
+  ASSERT_OK(secret_manager->updateCertificate("a.com", cert_config));
+  EXPECT_TRUE(idle_timer->enabled_);
+  ASSERT_OK(secret_manager->removeCertificateConfig("a.com"));
+  EXPECT_TRUE(idle_timer->enabled_);
+  ASSERT_OK(secret_manager->removeCertificateConfig("b.com"));
+  EXPECT_FALSE(idle_timer->enabled_);
+  EXPECT_EQ(2, gaugeValue("on_demand_secret.cert_active"));
+
+  // Idle expiry: "c.com" expires while a handshake keeps selecting "d.com", which keeps the timer
+  // armed. Once "d.com" is no longer selected, it expires as well and the timer disarms.
+  for (const char* name : {"c.com", "d.com"}) {
+    secret_manager->addCertificateConfig(name, nullptr, {});
+    ASSERT_OK(secret_manager->updateCertificate(name, cert_config));
+  }
+  ASSERT_OK(secret_manager->updateCertificate("c.com", cert_config));
+  EXPECT_TRUE(idle_timer->enabled_);
+  const auto interval = std::chrono::seconds(60) / SecretManager::kIdleSweepsPerTimeout;
+  for (uint32_t sweep = 0; sweep <= SecretManager::kIdleSweepsPerTimeout; ++sweep) {
+    EXPECT_TRUE(secret_manager->getContext("d.com").has_value());
+    simTime().advanceTimeWait(interval);
+    idle_timer->invokeCallback();
+  }
+  EXPECT_EQ(1, counterValue("on_demand_secret.cert_idle_expired"));
+  EXPECT_FALSE(secret_manager->getContext("c.com").has_value());
+  EXPECT_TRUE(idle_timer->enabled_);
+  for (uint32_t sweep = 0; sweep <= SecretManager::kIdleSweepsPerTimeout && idle_timer->enabled_;
+       ++sweep) {
+    simTime().advanceTimeWait(interval);
+    idle_timer->invokeCallback();
+  }
+  EXPECT_EQ(2, counterValue("on_demand_secret.cert_idle_expired"));
+  EXPECT_FALSE(secret_manager->getContext("d.com").has_value());
+  EXPECT_FALSE(idle_timer->enabled_);
+  EXPECT_EQ(2, gaugeValue("on_demand_secret.cert_active"));
+  EXPECT_TRUE(secret_manager->getContext("prefetch-1.com").has_value());
+  EXPECT_TRUE(secret_manager->getContext("prefetch-2.com").has_value());
+}
+
 TEST_F(OnDemandSecretManagerTest, IdleTimeoutPacesLargeSweepsAndSkipsReusedOrSupersededSecrets) {
   constexpr size_t kTotalSecrets = SecretManager::kMaxIdleRemovalsPerTick + 4;
   envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
