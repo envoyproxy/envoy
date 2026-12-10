@@ -485,6 +485,28 @@ envoy_extension_cc_test(
 )
 
 envoy_extension_cc_test_library(
+    name = "ext_proc_callback_observer_lib",
+    srcs = ["ext_proc_callback_observer.cc"],
+    hdrs = ["ext_proc_callback_observer.h"],
+    extension_names = ["envoy.filters.http.ext_proc"],
+    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
+    tags = ["skip_on_windows"],
+    deps = [
+        "//envoy/common:time_interface",
+        "//envoy/grpc:async_client_interface",
+        "//envoy/grpc:async_client_manager_interface",
+        "//envoy/grpc:status",
+        "//source/common/upstream:cluster_manager_lib",
+        "//test/common/upstream:test_cluster_manager",
+        "//test/integration:fake_upstream_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@envoy_api//envoy/service/ext_proc/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_cc_test_library(
     name = "ext_proc_integration_common_lib",
     srcs = ["ext_proc_integration_common.cc"],
     hdrs = ["ext_proc_integration_common.h"],
@@ -492,6 +514,7 @@ envoy_extension_cc_test_library(
     rbe_pool = {"gcc": {"build": "linux_x64_small"}},
     tags = ["skip_on_windows"],
     deps = [
+        ":ext_proc_callback_observer_lib",
         ":ext_proc_test_filters_proto_cc_proto",
         ":logging_test_filter_lib",
         ":utils_lib",
@@ -503,6 +526,7 @@ envoy_extension_cc_test_library(
         "//test/integration:http_integration_lib",
         "//test/integration/filters:common_lib",
         "//test/test_common:registry_lib",
+        "//test/test_common:simulated_time_system_lib",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/strings",
