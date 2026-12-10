@@ -2300,10 +2300,8 @@ unsafe extern "C" {
  @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object.
  @param name is the name of the load shed point.
  @return the load shed point, or nullptr if the overload manager has no load shed point with the
- name, the filter is an upstream filter, or the listener of its filter chain bypasses the overload
- manager. Filters that the route configuration creates, such as those of a per-route filter chain,
- and filters of a filter chain that FCDS delivers do not see the bypass and get the load shed
- point.*/
+ name or the filter is an upstream filter. A filter on a listener that bypasses the overload
+ manager gets the load shed point too.*/
     pub fn envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(
         filter_config_envoy_ptr: envoy_dynamic_module_type_http_filter_config_envoy_ptr,
         name: envoy_dynamic_module_type_module_buffer,
@@ -6432,8 +6430,7 @@ unsafe extern "C" {
  @param filter_config_envoy_ptr is the pointer to the DynamicModuleNetworkFilterConfig object.
  @param name is the name of the load shed point.
  @return the load shed point, or nullptr if the overload manager has no load shed point with the
- name or the listener of the filter bypasses the overload manager. Filters of a filter chain that
- FCDS delivers do not see the bypass and get the load shed point.*/
+ name. A filter on a listener that bypasses the overload manager gets the load shed point too.*/
     pub fn envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
         filter_config_envoy_ptr: envoy_dynamic_module_type_network_filter_config_envoy_ptr,
         name: envoy_dynamic_module_type_module_buffer,
@@ -7893,7 +7890,7 @@ unsafe extern "C" {
  @param filter_config_envoy_ptr is the pointer to the DynamicModuleListenerFilterConfig object.
  @param name is the name of the load shed point.
  @return the load shed point, or nullptr if the overload manager has no load shed point with the
- name or the listener of the filter bypasses the overload manager.*/
+ name. A filter on a listener that bypasses the overload manager gets the load shed point too.*/
     pub fn envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
         filter_config_envoy_ptr: envoy_dynamic_module_type_listener_filter_config_envoy_ptr,
         name: envoy_dynamic_module_type_module_buffer,
@@ -8360,7 +8357,7 @@ unsafe extern "C" {
  @param config_envoy_ptr is the pointer to the DynamicModuleUdpListenerFilterConfig object.
  @param name is the name of the load shed point.
  @return the load shed point, or nullptr if the overload manager has no load shed point with the
- name or the listener of the filter bypasses the overload manager.*/
+ name. A filter on a listener that bypasses the overload manager gets the load shed point too.*/
     pub fn envoy_dynamic_module_callback_udp_listener_filter_config_get_load_shed_point(
         config_envoy_ptr: envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr,
         name: envoy_dynamic_module_type_module_buffer,

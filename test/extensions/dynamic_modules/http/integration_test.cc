@@ -1703,6 +1703,25 @@ public:
         upstream_request_->headers().get(Http::LowerCaseString("x-load-shed-point"));
     return presence.empty() ? "" : std::string(presence[0]->value().getStringView());
   }
+
+  // Expects the module to shed a request while the load shed point is overloaded, and to pass one
+  // after the load drops.
+  void expectShedsLoad() {
+    auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("503", response->headers().getStatusValue());
+    EXPECT_EQ("shed", response->body());
+    test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
+                                 testing::Eq(1));
+
+    updateResource(0.8);
+    test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                               testing::Eq(0));
+    response =
+        sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ("present", loadShedPointPresence());
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1711,33 +1730,14 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_P(DynamicModulesLoadShedPointIntegrationTest, ShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
-
-  auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
-  ASSERT_TRUE(response->waitForEndStream());
-  EXPECT_EQ("503", response->headers().getStatusValue());
-  EXPECT_EQ("shed", response->body());
-  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
-                               testing::Eq(1));
-
-  updateResource(0.8);
-  test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
-                             testing::Eq(0));
-  response =
-      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
-  EXPECT_EQ("200", response->headers().getStatusValue());
-  EXPECT_EQ("present", loadShedPointPresence());
+  expectShedsLoad();
 }
 
-TEST_P(DynamicModulesLoadShedPointIntegrationTest,
-       ListenerBypassingOverloadManagerGetsNoLoadShedPoint) {
+// The bypass keeps Envoy's own overload actions and load shed points off the listener, but not the
+// load shed points of the module.
+TEST_P(DynamicModulesLoadShedPointIntegrationTest, ListenerBypassingOverloadManagerShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/true);
-
-  auto response =
-      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
-  EXPECT_EQ("200", response->headers().getStatusValue());
-  EXPECT_EQ("absent", loadShedPointPresence());
-  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
-                   ->value());
+  expectShedsLoad();
 }
 
 TEST_P(DynamicModulesLoadShedPointIntegrationTest, UpstreamFilterGetsNoLoadShedPoint) {

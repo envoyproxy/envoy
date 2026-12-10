@@ -542,10 +542,9 @@ pub trait EnvoyHttpFilterConfig {
   /// Get a load shed point of the overload manager by name, to shed load at the module's own point
   /// of the request processing.
   ///
-  /// Returns `None` if the overload manager has no load shed point with the name, the filter is an
-  /// upstream filter, or the listener of its filter chain bypasses the overload manager. Filters
-  /// that the route configuration creates, such as those of a per-route filter chain, and filters
-  /// of a filter chain that FCDS delivers do not see the bypass and get the load shed point.
+  /// Returns `None` if the overload manager has no load shed point with the name or the filter is
+  /// an upstream filter. A filter on a listener that bypasses the overload manager gets the load
+  /// shed point too.
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
 
   /// Increment the counter with the given id from the config context.

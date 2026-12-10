@@ -548,6 +548,22 @@ public:
     tcp_client->waitForHalfClose();
     tcp_client->close();
   }
+
+  // Expects the module to shed a connection while the load shed point is overloaded, and to pass
+  // one after the load drops.
+  void expectShedsLoad() {
+    IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+    // The client enables half close, so it sees the closed connection as the end of the stream.
+    tcp_client->waitForHalfClose();
+    tcp_client->close();
+    test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
+                                 testing::Eq(1));
+
+    updateResource(0.8);
+    test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                               testing::Eq(0));
+    expectProxiedConnection();
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(SdkLanguages, DynamicModulesNetworkLoadShedPointIntegrationTest,
@@ -558,27 +574,15 @@ INSTANTIATE_TEST_SUITE_P(SdkLanguages, DynamicModulesNetworkLoadShedPointIntegra
 
 TEST_P(DynamicModulesNetworkLoadShedPointIntegrationTest, ShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
-
-  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
-  // The client enables half close, so it sees the closed connection as the end of the stream.
-  tcp_client->waitForHalfClose();
-  tcp_client->close();
-  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
-                               testing::Eq(1));
-
-  updateResource(0.8);
-  test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
-                             testing::Eq(0));
-  expectProxiedConnection();
+  expectShedsLoad();
 }
 
+// The bypass keeps Envoy's own overload actions and load shed points off the listener, but not the
+// load shed points of the module.
 TEST_P(DynamicModulesNetworkLoadShedPointIntegrationTest,
-       ListenerBypassingOverloadManagerDoesNotShedLoad) {
+       ListenerBypassingOverloadManagerShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/true);
-
-  expectProxiedConnection();
-  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
-                   ->value());
+  expectShedsLoad();
 }
 
 } // namespace Envoy

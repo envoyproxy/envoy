@@ -370,11 +370,9 @@ traffic. Overload actions suit load that the workers are not processing, such as
 ``reset_high_memory_stream`` resetting streams that are not making progress.
 
 Extensions can have load shed points of their own, by name. For example, the :ref:`dynamic module
-<arch_overview_dynamic_modules>` HTTP, network, listener and UDP listener filters can. A filter on a
-listener that :ref:`bypasses the overload manager
-<envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` gets none, unless it was
-created by the route configuration or the Filter Chain Discovery Service (FCDS), and upstream HTTP
-filters get none.
+<arch_overview_dynamic_modules>` HTTP, network, listener and UDP listener filters can (upstream HTTP
+filters cannot). A dynamic module filter also gets them on a listener that :ref:`bypasses the
+overload manager <envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>`.
 
 Envoy's load shed points are:
 

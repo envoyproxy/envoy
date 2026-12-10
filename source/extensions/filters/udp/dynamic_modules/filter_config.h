@@ -32,8 +32,7 @@ public:
   const std::string filter_config_;
   Extensions::DynamicModules::DynamicModulePtr dynamic_module_;
 
-  // The provider of the load shed points that the module can check. It is empty when the factory
-  // context of the filter bypasses the overload manager.
+  // The provider of the load shed points that the module can check.
   const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
   envoy_dynamic_module_type_udp_listener_filter_config_module_ptr in_module_config_{nullptr};

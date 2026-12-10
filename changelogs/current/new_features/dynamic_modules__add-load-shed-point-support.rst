@@ -9,5 +9,6 @@ through ``get_load_shed_point`` on the filter configurations and
 ``EnvoyLoadShedPoint::should_shed_load``, the Go SDK through ``GetLoadShedPoint`` and
 ``LoadShedPoint.ShouldShedLoad``, and the C++ SDK through ``getLoadShedPoint`` on the HTTP, network
 and listener filter configurations and ``LoadShedPoint::shouldShedLoad``. A filter on a listener
-that bypasses the overload manager gets no load shed point, unless the route configuration or the
-Filter Chain Discovery Service (FCDS) created it, and an upstream HTTP filter gets none.
+that sets :ref:`bypass_overload_manager
+<envoy_v3_api_field_config.listener.v3.Listener.bypass_overload_manager>` also gets load shed
+points. An upstream HTTP filter gets none.

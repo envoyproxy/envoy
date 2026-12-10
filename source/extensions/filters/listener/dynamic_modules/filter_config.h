@@ -110,8 +110,7 @@ public:
   const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleListenerFilterConfig> scheduler_target_{
       std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleListenerFilterConfig>>()};
 
-  // The provider of the load shed points that the module can check. It is empty when the factory
-  // context of the filter bypasses the overload manager.
+  // The provider of the load shed points that the module can check.
   const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
   // ----------------------------- Metrics Support -----------------------------

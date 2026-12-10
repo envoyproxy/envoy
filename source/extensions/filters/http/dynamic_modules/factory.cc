@@ -157,8 +157,7 @@ DynamicModuleConfigFactory::createHttpFilterFactoryFromProtoTyped(
     Server::Configuration::ExtraFactoryContext& extra_context) {
   // The hooks of upstream filters can run after the overload manager is destroyed, so they get no
   // load shed point.
-  const bool has_load_shed_points =
-      !extra_context.is_upstream && !extra_context.bypass_overload_manager;
+  const bool has_load_shed_points = !extra_context.is_upstream;
   return createFilterFactory(
       proto_config, extra_context.stats_prefix, context, extra_context.scopeOr(context),
       extra_context.init_manager,

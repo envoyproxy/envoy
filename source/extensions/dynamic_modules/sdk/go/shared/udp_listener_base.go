@@ -69,7 +69,8 @@ type UdpListenerFilterConfigHandle interface {
 
 	// GetLoadShedPoint returns a load shed point of the overload manager by name, to shed load at
 	// the plugin's own point of the datagram processing. It returns nil if the overload manager has
-	// no load shed point with the name or the listener of the filter bypasses the overload manager.
+	// no load shed point with the name. A filter on a listener that bypasses the overload manager
+	// gets the load shed point too.
 	GetLoadShedPoint(name string) LoadShedPoint
 
 	// Log writes a formatted message through Envoy's logging subsystem.

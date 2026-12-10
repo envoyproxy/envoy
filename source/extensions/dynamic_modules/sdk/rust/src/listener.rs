@@ -87,8 +87,8 @@ pub trait EnvoyListenerFilterConfig {
   /// Get a load shed point of the overload manager by name, to shed load at the module's own point
   /// of the connection processing.
   ///
-  /// Returns `None` if the overload manager has no load shed point with the name or the listener
-  /// of the filter bypasses the overload manager.
+  /// Returns `None` if the overload manager has no load shed point with the name. A filter on a
+  /// listener that bypasses the overload manager gets the load shed point too.
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
 }
 

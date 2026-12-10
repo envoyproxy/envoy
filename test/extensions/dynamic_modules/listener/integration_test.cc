@@ -208,6 +208,20 @@ public:
     EXPECT_EQ("ping", tcp_client->data());
     tcp_client->close();
   }
+
+  // Expects the module to shed a connection while the load shed point is overloaded, and to pass
+  // one after the load drops.
+  void expectShedsLoad() {
+    IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+    tcp_client->waitForDisconnect();
+    test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
+                                 testing::Eq(1));
+
+    updateResource(0.8);
+    test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                               testing::Eq(0));
+    expectEchoedConnection();
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(SdkLanguages, DynamicModulesListenerLoadShedPointIntegrationTest,
@@ -218,25 +232,15 @@ INSTANTIATE_TEST_SUITE_P(SdkLanguages, DynamicModulesListenerLoadShedPointIntegr
 
 TEST_P(DynamicModulesListenerLoadShedPointIntegrationTest, ShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
-
-  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
-  tcp_client->waitForDisconnect();
-  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
-                               testing::Eq(1));
-
-  updateResource(0.8);
-  test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
-                             testing::Eq(0));
-  expectEchoedConnection();
+  expectShedsLoad();
 }
 
+// The bypass keeps Envoy's own overload actions and load shed points off the listener, but not the
+// load shed points of the module.
 TEST_P(DynamicModulesListenerLoadShedPointIntegrationTest,
-       ListenerBypassingOverloadManagerDoesNotShedLoad) {
+       ListenerBypassingOverloadManagerShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/true);
-
-  expectEchoedConnection();
-  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
-                   ->value());
+  expectShedsLoad();
 }
 
 // Proves a filter chain matcher selects a filter chain from filter state that a dynamic-module

@@ -212,6 +212,25 @@ public:
         fmt::format("tcp://{}:{}", Network::Test::getLoopbackAddressUrlString(GetParam()),
                     lookupPort("listener_0")));
   }
+
+  // Expects the module to shed a datagram while the load shed point is overloaded, and to pass one
+  // after the load drops.
+  void expectShedsLoad() {
+    Network::Test::UdpSyncPeer client(GetParam());
+    client.write("shed", *listenerAddress());
+    test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
+                                 testing::Eq(1));
+
+    updateResource(0.8);
+    test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
+                               testing::Eq(0));
+    client.write("accepted", *listenerAddress());
+    // Had the first datagram not been shed, it would arrive first, since udp_proxy forwards the
+    // datagrams of a peer in order.
+    Network::UdpRecvData request_datagram;
+    ASSERT_TRUE(fake_upstreams_[0]->waitForUdpDatagram(request_datagram));
+    EXPECT_EQ("accepted", request_datagram.buffer_->toString());
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesUdpLoadShedPointIntegrationTest,
@@ -220,34 +239,14 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesUdpLoadShedPointIntegrationTe
 
 TEST_P(DynamicModulesUdpLoadShedPointIntegrationTest, ShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/false);
-
-  Network::Test::UdpSyncPeer client(GetParam());
-  client.write("shed", *listenerAddress());
-  test_server_->waitForCounter("overload.test.dynamic_module_load_shed_point.shed_load_count",
-                               testing::Eq(1));
-
-  updateResource(0.8);
-  test_server_->waitForGauge("overload.test.dynamic_module_load_shed_point.scale_percent",
-                             testing::Eq(0));
-  client.write("accepted", *listenerAddress());
-  // Had the first datagram not been shed, it would arrive first, since udp_proxy forwards the
-  // datagrams of a peer in order.
-  Network::UdpRecvData request_datagram;
-  ASSERT_TRUE(fake_upstreams_[0]->waitForUdpDatagram(request_datagram));
-  EXPECT_EQ("accepted", request_datagram.buffer_->toString());
+  expectShedsLoad();
 }
 
-TEST_P(DynamicModulesUdpLoadShedPointIntegrationTest,
-       ListenerBypassingOverloadManagerDoesNotShedLoad) {
+// The bypass keeps Envoy's own overload actions and load shed points off the listener, but not the
+// load shed points of the module.
+TEST_P(DynamicModulesUdpLoadShedPointIntegrationTest, ListenerBypassingOverloadManagerShedsLoad) {
   initializeOverloadedLoadShedPoint(/*bypass_overload_manager=*/true);
-
-  Network::Test::UdpSyncPeer client(GetParam());
-  client.write("accepted", *listenerAddress());
-  Network::UdpRecvData request_datagram;
-  ASSERT_TRUE(fake_upstreams_[0]->waitForUdpDatagram(request_datagram));
-  EXPECT_EQ("accepted", request_datagram.buffer_->toString());
-  EXPECT_EQ(0, test_server_->counter("overload.test.dynamic_module_load_shed_point.shed_load_count")
-                   ->value());
+  expectShedsLoad();
 }
 
 } // namespace

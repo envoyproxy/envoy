@@ -351,8 +351,7 @@ type NetworkFilterConfigHandle interface {
 
 	// GetLoadShedPoint returns a load shed point of the overload manager by name, to shed load at
 	// the plugin's own point of the connection processing. It returns nil if the overload manager
-	// has no load shed point with the name or the listener of the filter bypasses the overload
-	// manager. Filters of a filter chain that FCDS delivers do not see the bypass and get the load
-	// shed point.
+	// has no load shed point with the name. A filter on a listener that bypasses the overload
+	// manager gets the load shed point too.
 	GetLoadShedPoint(name string) LoadShedPoint
 }

@@ -244,7 +244,7 @@ public:
    * point of the connection processing.
    * @param name The name of the load shed point.
    * @return The load shed point, or nullptr if the overload manager has no load shed point with the
-   * name or the listener of the filter bypasses the overload manager.
+   * name. A filter on a listener that bypasses the overload manager gets the load shed point too.
    */
   virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
 

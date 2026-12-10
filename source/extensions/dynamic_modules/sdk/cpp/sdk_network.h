@@ -338,8 +338,7 @@ public:
    * point of the connection processing.
    * @param name The name of the load shed point.
    * @return The load shed point, or nullptr if the overload manager has no load shed point with the
-   * name or the listener of the filter bypasses the overload manager. Filters of a filter chain
-   * that FCDS delivers do not see the bypass and get the load shed point.
+   * name. A filter on a listener that bypasses the overload manager gets the load shed point too.
    */
   virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
 

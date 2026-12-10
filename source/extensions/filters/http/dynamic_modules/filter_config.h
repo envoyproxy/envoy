@@ -179,7 +179,7 @@ public:
   OptRef<Init::Manager> init_manager_;
 
   // The provider of the load shed points that the module can check. It is empty for upstream
-  // filters and when the factory context of the filter bypasses the overload manager.
+  // filters.
   const OptRef<Server::LoadShedPointProvider> load_shed_point_provider_;
 
   bool terminal_filter_ = false;
