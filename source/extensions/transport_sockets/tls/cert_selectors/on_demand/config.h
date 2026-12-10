@@ -287,10 +287,15 @@ private:
   };
   absl::flat_hash_map<std::string, std::unique_ptr<CacheEntry>> cache_;
   using CacheIterator = decltype(cache_)::iterator;
-  // Erases the entry at `it` for `secret_name` from `cache_`, `policy_` and
-  // `pending_on_demand_keys_`, fails its waiting handles, and keeps the gauges and timers
-  // consistent. Does not touch the workers' lookup maps. Returns the number of notified handles.
-  size_t eraseEntry(absl::string_view secret_name, CacheIterator it);
+  // Erases the entry at `it` for `secret_name` from `cache_` and `policy_`, and keeps the gauges
+  // and timers consistent. A pending entry also leaves `pending_on_demand_keys_` and fails its
+  // waiting handles; an active entry updates the idle tracking. Does not touch the workers' lookup
+  // maps. Returns the number of notified handles.
+  // The SDS subscription is destroyed with the entry, unless `defer_unsubscribe` is set: then its
+  // callbacks are unregistered immediately and the subscription is destroyed by deferred deletion,
+  // which callers on an SDS callback stack need.
+  size_t eraseEntry(absl::string_view secret_name, CacheIterator it,
+                    bool defer_unsubscribe = false);
   // Drops the waiters of disconnected handshakes from `entry.callbacks_` and resets
   // `entry.callbacks_capacity_`.
   static void compactCallbacks(CacheEntry& entry);

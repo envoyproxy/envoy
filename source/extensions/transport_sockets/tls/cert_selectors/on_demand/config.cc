@@ -242,7 +242,7 @@ void SecretManager::sweepIdleSecrets() {
   const size_t batch_size = std::min(kMaxIdleRemovalsPerTick, pending_idle_removals_.size());
   std::vector<std::string> removed_names;
   removed_names.reserve(batch_size);
-  for (size_t i = 0; i < batch_size; ++i) {
+  for (size_t i = 0; i < batch_size && !pending_idle_removals_.empty(); ++i) {
     PendingIdleRemoval item = std::move(pending_idle_removals_.back());
     pending_idle_removals_.pop_back();
     auto it = cache_.find(item.name_);
@@ -256,15 +256,8 @@ void SecretManager::sweepIdleSecrets() {
     if (it->second->hit_state_ != nullptr && it->second->hit_state_->usedSinceIdleSweep()) {
       continue;
     }
-    ASSERT(it->second->callbacks_.empty());
-    ASSERT(active_non_prefetched_count_ > 0);
-    --active_non_prefetched_count_;
-    policy_.onRemoved(item.name_);
-    if (it->second->cert_config_ != nullptr) {
-      factory_context_.mainThreadDispatcher().deferredDelete(std::move(it->second->cert_config_));
-    }
-    cache_.erase(it);
-    stats_->cert_active_.dec();
+    // Removing the last non-prefetched secret clears `pending_idle_removals_`, which ends the loop.
+    eraseEntry(item.name_, it);
     stats_->cert_idle_expired_.inc();
     removed_names.push_back(std::move(item.name_));
   }
@@ -327,14 +320,7 @@ void SecretManager::reclaimAbandonedPending() {
     // the cooldown has elapsed.
     const std::string key = *it;
     pending_on_demand_keys_.erase(it++);
-    policy_.onRemoved(key);
-    if (cache_it->second->cert_config_ != nullptr) {
-      factory_context_.mainThreadDispatcher().deferredDelete(
-          std::move(cache_it->second->cert_config_));
-    }
-    cache_.erase(cache_it);
-    stats_->cert_active_.dec();
-    stats_->cert_pending_.dec();
+    eraseEntry(key, cache_it);
     ENVOY_LOG(debug, "Reclaimed abandoned pending certificate subscription for '{}'", key);
   }
   if (!pending_on_demand_keys_.empty() && reclaim_timer_ != nullptr) {
@@ -472,31 +458,17 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
     }
     evicted_name = std::move(evicted->evicted_key);
     if (auto ev_it = cache_.find(*evicted_name); ev_it != cache_.end()) {
-      ASSERT(ev_it->second->callbacks_.empty());
-      // Defer destruction of the evicted SDS subscription to avoid mutating xDS watch lists
-      // while an SDS discovery response callback is on the stack.
-      if (ev_it->second->cert_config_ != nullptr) {
-        factory_context_.mainThreadDispatcher().deferredDelete(
-            std::move(ev_it->second->cert_config_));
-      }
-      if (!prefetched_names_.contains(*evicted_name)) {
-        ASSERT(active_non_prefetched_count_ > 0);
-        --active_non_prefetched_count_;
-      }
-      cache_.erase(ev_it);
-      stats_->cert_active_.dec();
+      // An SDS discovery response callback can be on the stack, so defer the teardown of the
+      // evicted SDS subscription to avoid mutating xDS watch lists under it. The policy has
+      // already dropped the evicted key, and the worker broadcast below removes its context.
+      eraseEntry(*evicted_name, ev_it, /*defer_unsubscribe=*/true);
     }
     ENVOY_LOG(debug, "Evicted certificate '{}' upon activation of '{}' (transfers={})",
               *evicted_name, secret_name, evicted->ownership_transfers);
   }
-  if (idle_timer_ != nullptr) {
-    if (!prefetched_names_.contains(secret_name)) {
-      if (!idle_timer_->enabled()) {
-        idle_timer_->enableTimer(idle_sweep_interval_);
-      }
-    } else if (evicted.has_value()) {
-      disableIdleTimerIfIdle();
-    }
+  if (idle_timer_ != nullptr && !prefetched_names_.contains(secret_name) &&
+      !idle_timer_->enabled()) {
+    idle_timer_->enableTimer(idle_sweep_interval_);
   }
 
   // Update the future lookups (coalescing any victim removal into a single cross-thread
@@ -590,27 +562,45 @@ void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name,
             secret_name, notify_count);
 }
 
-size_t SecretManager::eraseEntry(absl::string_view secret_name, CacheIterator it) {
-  const bool was_pending = (it->second->cert_context_ == nullptr);
+size_t SecretManager::eraseEntry(absl::string_view secret_name, CacheIterator it,
+                                 bool defer_unsubscribe) {
+  CacheEntry& entry = *it->second;
+  const bool was_pending = (entry.cert_context_ == nullptr);
+
+  // Only pending entries have waiters: activation notifies them all, and handshakes for an active
+  // secret are answered without queueing.
   size_t notify_count = 0;
-  for (const auto& pending_cb : it->second->callbacks_) {
-    if (auto handle = pending_cb.handle_.lock(); handle) {
-      handle->notify(nullptr);
-      notify_count++;
-    }
-  }
-  policy_.onRemoved(secret_name);
-  pending_on_demand_keys_.erase(secret_name);
-  disableReclaimTimerIfIdle();
-  cache_.erase(it);
-  if (!was_pending && !prefetched_names_.contains(secret_name)) {
-    ASSERT(active_non_prefetched_count_ > 0);
-    --active_non_prefetched_count_;
-  }
-  disableIdleTimerIfIdle();
-  stats_->cert_active_.dec();
   if (was_pending) {
+    for (const auto& pending_cb : entry.callbacks_) {
+      if (auto handle = pending_cb.handle_.lock(); handle) {
+        handle->notify(nullptr);
+        notify_count++;
+      }
+    }
+  } else {
+    ASSERT(entry.callbacks_.empty());
+  }
+  if (defer_unsubscribe && entry.cert_config_ != nullptr) {
+    // Unregisters the SDS callbacks now and destroys the subscription later.
+    factory_context_.mainThreadDispatcher().deferredDelete(std::move(entry.cert_config_));
+  }
+
+  policy_.onRemoved(secret_name);
+  cache_.erase(it);
+  stats_->cert_active_.dec();
+
+  if (was_pending) {
+    // Pending on-demand names leave `pending_on_demand_keys_` on activation, so only a pending
+    // entry can still be there.
+    pending_on_demand_keys_.erase(secret_name);
+    disableReclaimTimerIfIdle();
     stats_->cert_pending_.dec();
+  } else {
+    if (!prefetched_names_.contains(secret_name)) {
+      ASSERT(active_non_prefetched_count_ > 0);
+      --active_non_prefetched_count_;
+    }
+    disableIdleTimerIfIdle();
   }
   return notify_count;
 }
