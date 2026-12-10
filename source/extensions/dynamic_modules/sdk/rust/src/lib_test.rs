@@ -204,7 +204,9 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_new_set_rejec
 
 #[test]
 fn test_set_http_filter_config_new_rejection_message() {
-  assert!(set_http_filter_config_new_rejection_message("line 3: unknown operator"));
+  assert!(set_http_filter_config_new_rejection_message(
+    "line 3: unknown operator"
+  ));
   assert_eq!(
     MOCK_CONFIG_NEW_REJECTION_MESSAGE.lock().unwrap().as_deref(),
     Some("line 3: unknown operator")
