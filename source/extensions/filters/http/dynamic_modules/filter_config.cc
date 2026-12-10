@@ -9,6 +9,7 @@
 #include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
 #include "source/common/protobuf/utility.h"
+#include "source/extensions/dynamic_modules/config_new_rejection.h"
 
 #include "absl/strings/str_cat.h"
 
@@ -186,10 +187,15 @@ newDynamicModuleHttpPerRouteConfig(const absl::string_view filter_name,
       "envoy_dynamic_module_on_http_filter_per_route_config_destroy");
   RETURN_IF_NOT_OK_REF(destroy.status());
 
-  const void* filter_config_envoy_ptr = (*constructor.value())(
-      {filter_name.data(), filter_name.size()}, {filter_config.data(), filter_config.size()});
-  if (filter_config_envoy_ptr == nullptr) {
-    return absl::InvalidArgumentError("Failed to initialize per-route dynamic module");
+  const void* filter_config_envoy_ptr = nullptr;
+  {
+    ConfigNewRejectionScope rejection_scope;
+    filter_config_envoy_ptr = (*constructor.value())({filter_name.data(), filter_name.size()},
+                                                     {filter_config.data(), filter_config.size()});
+    if (filter_config_envoy_ptr == nullptr) {
+      return absl::InvalidArgumentError(
+          rejection_scope.appendMessage("Failed to initialize per-route dynamic module"));
+    }
   }
 
   return std::make_shared<const DynamicModuleHttpPerRouteFilterConfig>(
@@ -320,11 +326,16 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
       context, init_manager, load_shed_point_provider);
   config->scheduler_target_->initialize(config->main_thread_dispatcher_, config);
 
-  const void* filter_config_envoy_ptr = (*constructor.value())(
-      static_cast<void*>(config.get()), {filter_name.data(), filter_name.size()},
-      {filter_config.data(), filter_config.size()});
-  if (filter_config_envoy_ptr == nullptr) {
-    return absl::InvalidArgumentError("Failed to initialize dynamic module");
+  const void* filter_config_envoy_ptr = nullptr;
+  {
+    ConfigNewRejectionScope rejection_scope;
+    filter_config_envoy_ptr = (*constructor.value())(static_cast<void*>(config.get()),
+                                                     {filter_name.data(), filter_name.size()},
+                                                     {filter_config.data(), filter_config.size()});
+    if (filter_config_envoy_ptr == nullptr) {
+      return absl::InvalidArgumentError(
+          rejection_scope.appendMessage("Failed to initialize dynamic module"));
+    }
   }
 
   config->terminal_filter_ = terminal_filter;

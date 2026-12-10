@@ -212,6 +212,23 @@ pub unsafe fn is_validation_mode() -> bool {
   unsafe { abi::envoy_dynamic_module_callback_is_validation_mode() }
 }
 
+/// Set the rejection message for a configuration that is being refused.
+///
+/// Call it from [`NewHttpFilterConfigFunction`] or [`NewHttpFilterPerRouteConfigFunction`] before
+/// returning `None`. Envoy copies the message and appends it to the error it reports for the
+/// rejected configuration, which reaches the xDS rejection sent to the management server and
+/// Envoy's log, so the message must not contain secrets. Envoy replaces ASCII control
+/// characters with spaces and invalid UTF-8 with `!`, and keeps at most 512 bytes. A later call
+/// replaces an earlier message, and an empty message is the same as setting none.
+///
+/// It takes no context, because the per-route function receives none. It is safe to call from any
+/// thread: it returns `false`, and does nothing, when it is not called from inside one of those
+/// functions, on the thread that runs it.
+pub fn set_http_filter_config_new_rejection_message(message: &str) -> bool {
+  let buffer = str_to_module_buffer(message);
+  unsafe { abi::envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message(buffer) }
+}
+
 /// Read a runtime value as a boolean.
 ///
 /// The runtime is the layered key/value configuration described by the `layered_runtime` bootstrap

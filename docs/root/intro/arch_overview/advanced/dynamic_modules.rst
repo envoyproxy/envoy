@@ -224,6 +224,22 @@ factory context and therefore cannot increment the ``module_load_error`` counter
 only signal when a module referenced from the bootstrap configuration fails to load, because Envoy
 exits before its statistics can be scraped.
 
+Configuration errors
+---------------------------
+
+A module refuses a configuration by returning null from the event hook that creates it, and Envoy
+rejects the configuration with a fixed error such as ``Failed to initialize dynamic module``. An
+HTTP filter module can add its reason: before it returns null for a filter configuration or a
+per-route configuration, it calls
+``envoy_dynamic_module_callback_http_filter_config_new_set_rejection_message``, and Envoy appends
+the message to the error, for example
+``Failed to initialize dynamic module: invalid directive at line 3``. The message then appears
+wherever Envoy reports the rejected configuration, such as the xDS rejection sent to the management
+server, so it must not contain secrets. The Rust SDK provides
+``set_http_filter_config_new_rejection_message``. With the Go SDK, a filter's configuration factory
+sets a message by returning a ``shared.HttpFilterConfigRejection`` error, or one that wraps it; the
+text of any other error is only logged. The callback's documentation in ``abi.h`` has the details.
+
 Secrets
 ---------------------------
 

@@ -27,6 +27,7 @@ func init() {
 		"filter_state_object_callbacks":    &filterStateObjectCallbacksConfigFactory{},
 		"body_callbacks":                   &bodyCallbacksConfigFactory{},
 		"config_init_failure":              &configInitFailureConfigFactory{},
+		"config_new_rejection":             &configNewRejectionConfigFactory{},
 	})
 }
 
@@ -73,6 +74,33 @@ type configInitFailureConfigFactory struct {
 func (f *configInitFailureConfigFactory) Create(handle shared.HttpFilterConfigHandle,
 	config []byte) (shared.HttpFilterFactory, error) {
 	return nil, fmt.Errorf("config init failure")
+}
+
+// --- config_new_rejection ---
+// The factory refuses every configuration, with the error that the configuration names.
+type configNewRejectionConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func configNewRejectionError(config []byte) error {
+	rejection := &shared.HttpFilterConfigRejection{Message: "invalid directive at line 3"}
+	switch string(config) {
+	case "rejection":
+		return rejection
+	case "wrapped":
+		return fmt.Errorf("failed to parse the configuration: %w", rejection)
+	default:
+		return fmt.Errorf("an error that is not a rejection")
+	}
+}
+
+func (f *configNewRejectionConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	config []byte) (shared.HttpFilterFactory, error) {
+	return nil, configNewRejectionError(config)
+}
+
+func (f *configNewRejectionConfigFactory) CreatePerRoute(config []byte) (any, error) {
+	return nil, configNewRejectionError(config)
 }
 
 // --- stats_callbacks ---

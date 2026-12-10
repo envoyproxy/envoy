@@ -499,9 +499,11 @@ filter_config:
     envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
     TestUtility::loadFromYamlAndValidate(yaml, proto_config);
 
+    // The module never gives a reason, so the message is exactly the one Envoy gave before
+    // reasons existed.
     auto result = factory.createFilterFactoryFromProto(proto_config, "", init_fail_context);
-    EXPECT_THAT(result,
-                HasStatusMessage(testing::HasSubstr("Failed to initialize dynamic module")));
+    EXPECT_THAT(result, HasStatusMessage(
+                            "Failed to create filter config: Failed to initialize dynamic module"));
     auto& server_scope = init_fail_context.server_factory_context_.scope();
     EXPECT_EQ(1U, failureCounter(server_scope, "config_init_error", "foo"));
     EXPECT_EQ(0U, failureCounter(server_scope, "module_load_error", "foo"));
@@ -563,6 +565,51 @@ filter_config:
     EXPECT_THAT(result,
                 HasStatus(absl::StatusCode::kInvalidArgument, testing::HasSubstr(expected_error)));
     // A fresh context is used per iteration, so the per-route failure counter is exactly one.
+    EXPECT_EQ(1U, failureCounter(context.scope(), "per_route_config_error", "foo"));
+  }
+}
+
+// A reason the module gives reaches the error that the factory returns, and the failure is counted
+// as before.
+TEST(DynamicModuleConfigFactory, ConfigNewRejectionMessage) {
+  TestEnvironment::setEnvVar(
+      "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+      TestEnvironment::substitute("{{ test_rundir }}/test/extensions/dynamic_modules/test_data/c"),
+      1);
+
+  Envoy::Server::Configuration::DynamicModuleConfigFactory factory;
+  const std::string yaml = R"EOF(
+dynamic_module_config:
+    name: http_filter_config_new_fail_with_reason
+filter_name: foo
+filter_config:
+    "@type": "type.googleapis.com/google.protobuf.StringValue"
+    value: "reason"
+)EOF";
+
+  {
+    NiceMock<Server::Configuration::MockFactoryContext> context;
+    envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
+    TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+    EXPECT_THAT(factory.createFilterFactoryFromProto(proto_config, "", context),
+                HasStatusMessage("Failed to create filter config: Failed to initialize dynamic "
+                                 "module: invalid directive at line 3"));
+    auto& server_scope = context.server_factory_context_.scope();
+    EXPECT_EQ(1U, failureCounter(server_scope, "config_init_error", "foo"));
+    EXPECT_EQ(0U, failureCounter(server_scope, "module_load_error", "foo"));
+  }
+
+  {
+    NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    ON_CALL(context.options_, concurrency()).WillByDefault(testing::Return(1));
+    envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilterPerRoute proto_config;
+    TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+    EXPECT_THAT(createPerRouteConfig(factory, proto_config, context,
+                                     ProtobufMessage::getNullValidationVisitor()),
+                HasStatusMessage("Failed to create pre-route filter config: Failed to initialize "
+                                 "per-route dynamic module: invalid directive at line 3"));
     EXPECT_EQ(1U, failureCounter(context.scope(), "per_route_config_error", "foo"));
   }
 }
