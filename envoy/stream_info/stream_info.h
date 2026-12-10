@@ -259,12 +259,14 @@ struct ResponseCodeDetailValues {
 using ResponseCodeDetails = ConstSingleton<ResponseCodeDetailValues>;
 
 /**
- * Type of connection close which is detected from the socket.
+ * Type of connection close which is detected from the socket. RemoteReset also covers the host's
+ * abort of the socket while the runtime guard
+ * ``envoy.reloadable_features.report_connection_aborted_as_reset`` is on.
  */
 enum class DetectedCloseType {
   Normal,      // The normal socket close from Envoy's connection perspective.
   LocalReset,  // The local reset initiated from Envoy.
-  RemoteReset, // The peer reset, or a local abort of the socket, detected by the connection.
+  RemoteReset, // The peer reset detected by the connection.
 };
 
 /**

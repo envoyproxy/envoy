@@ -40,7 +40,9 @@ public:
     AddressNotAvailable,
     // Bad file descriptor.
     BadFd,
-    // An existing connection was forcibly closed by the remote host, or aborted by the local host.
+    // An existing connection was forcibly closed by the remote host, or, while the runtime guard
+    // ``envoy.reloadable_features.report_connection_aborted_as_reset`` is on, aborted by the
+    // local host.
     ConnectionReset,
     // Network is unreachable due to network settings.
     NetworkUnreachable,

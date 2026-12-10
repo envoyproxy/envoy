@@ -821,8 +821,8 @@ TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsReset) {
 // A TLS upstream reports the abort of its socket as a reset too.
 TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamTlsAbortIsReset) {
   std::string log_result;
-  ASSERT_NO_FATAL_FAILURE(
-      proxyAbortedUpstreamWrite(ENVOY_PLATFORM_ENABLE_SEND_RST == 1, log_result, true));
+  ASSERT_NO_FATAL_FAILURE(proxyAbortedUpstreamWrite(ENVOY_PLATFORM_ENABLE_SEND_RST == 1, log_result,
+                                                    /*upstream_tls=*/true));
   EXPECT_EQ("RemoteReset UR", log_result);
 }
 
