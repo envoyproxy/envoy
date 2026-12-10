@@ -319,7 +319,7 @@ void SecretManager::reclaimAbandonedPending() {
     // All waiting client handshakes for this non-prefetched pending fetch have disconnected and
     // the cooldown has elapsed.
     const std::string key = *it;
-    pending_on_demand_keys_.erase(it++);
+    ++it;
     eraseEntry(key, cache_it);
     ENVOY_LOG(debug, "Reclaimed abandoned pending certificate subscription for '{}'", key);
   }
@@ -458,10 +458,8 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
     }
     evicted_name = std::move(evicted->evicted_key);
     if (auto ev_it = cache_.find(*evicted_name); ev_it != cache_.end()) {
-      // An SDS discovery response callback can be on the stack, so defer the teardown of the
-      // evicted SDS subscription to avoid mutating xDS watch lists under it. The policy has
-      // already dropped the evicted key, and the worker broadcast below removes its context.
-      eraseEntry(*evicted_name, ev_it, /*defer_unsubscribe=*/true);
+      // The worker broadcast below removes the evicted context.
+      eraseEntry(*evicted_name, ev_it, /*evicted=*/true);
     }
     ENVOY_LOG(debug, "Evicted certificate '{}' upon activation of '{}' (transfers={})",
               *evicted_name, secret_name, evicted->ownership_transfers);
@@ -562,8 +560,7 @@ void SecretManager::doRemoveCertificateConfig(absl::string_view secret_name,
             secret_name, notify_count);
 }
 
-size_t SecretManager::eraseEntry(absl::string_view secret_name, CacheIterator it,
-                                 bool defer_unsubscribe) {
+size_t SecretManager::eraseEntry(absl::string_view secret_name, CacheIterator it, bool evicted) {
   CacheEntry& entry = *it->second;
   const bool was_pending = (entry.cert_context_ == nullptr);
 
@@ -580,12 +577,16 @@ size_t SecretManager::eraseEntry(absl::string_view secret_name, CacheIterator it
   } else {
     ASSERT(entry.callbacks_.empty());
   }
-  if (defer_unsubscribe && entry.cert_config_ != nullptr) {
-    // Unregisters the SDS callbacks now and destroys the subscription later.
-    factory_context_.mainThreadDispatcher().deferredDelete(std::move(entry.cert_config_));
+  if (evicted) {
+    // `policy_.onActivated()` has already dropped the key. An SDS discovery response callback can
+    // be on the stack, so unregister the SDS callbacks now and destroy the subscription later
+    // rather than mutate xDS watch lists under it.
+    if (entry.cert_config_ != nullptr) {
+      factory_context_.mainThreadDispatcher().deferredDelete(std::move(entry.cert_config_));
+    }
+  } else {
+    policy_.onRemoved(secret_name);
   }
-
-  policy_.onRemoved(secret_name);
   cache_.erase(it);
   stats_->cert_active_.dec();
 

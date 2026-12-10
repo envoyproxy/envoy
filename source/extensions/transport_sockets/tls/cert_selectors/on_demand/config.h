@@ -291,11 +291,11 @@ private:
   // and timers consistent. A pending entry also leaves `pending_on_demand_keys_` and fails its
   // waiting handles; an active entry updates the idle tracking. Does not touch the workers' lookup
   // maps. Returns the number of notified handles.
-  // The SDS subscription is destroyed with the entry, unless `defer_unsubscribe` is set: then its
-  // callbacks are unregistered immediately and the subscription is destroyed by deferred deletion,
-  // which callers on an SDS callback stack need.
-  size_t eraseEntry(absl::string_view secret_name, CacheIterator it,
-                    bool defer_unsubscribe = false);
+  // `evicted` marks an eviction from `updateCertificate()`: the policy has already dropped the key
+  // in `onActivated()`, and an SDS callback may be on the stack, so the SDS callbacks are
+  // unregistered immediately and the subscription is destroyed by deferred deletion. Otherwise the
+  // subscription is destroyed with the entry.
+  size_t eraseEntry(absl::string_view secret_name, CacheIterator it, bool evicted = false);
   // Drops the waiters of disconnected handshakes from `entry.callbacks_` and resets
   // `entry.callbacks_capacity_`.
   static void compactCallbacks(CacheEntry& entry);
