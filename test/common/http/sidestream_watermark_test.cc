@@ -182,13 +182,13 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, BlockedStateSkipsPushbackAndR
 
   // Transition Blocked -> Enabled replays the remaining 1 active high watermark to the side-stream
   // without re-subscribing to decoder_callbacks.
-  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark());
   watermark_callbacks.setDownstreamWatermarkPushbackState(
       StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState::Enabled);
   EXPECT_EQ(2, skipped_count);
 
   // Further high watermarks while Enabled forward to the side-stream and do not increment skipped.
-  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_CALL(sidestream_cb, onAboveWriteBufferHighWatermark());
   watermark_callbacks.onAboveWriteBufferHighWatermark();
   EXPECT_EQ(2, skipped_count);
 

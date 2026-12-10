@@ -8133,7 +8133,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
 
   // Client finishes sending (end_stream = true): transitions Blocked -> Enabled and replays the
   // remaining active high watermark to the side-stream.
-  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark());
   Buffer::OwnedImpl req_data("hello");
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
   EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
@@ -8141,7 +8141,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
 
   // Subsequent high watermarks while Enabled push back the side-stream and do not increment the
   // skipped stat.
-  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark());
   FilterAccessor::watermarkCallbacks(*filter_).onAboveWriteBufferHighWatermark();
   EXPECT_EQ(2, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
