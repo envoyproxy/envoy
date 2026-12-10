@@ -394,6 +394,7 @@ struct ActiveStreamDecoderFilter : public ActiveStreamFilterBase,
   void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
   void
   removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& watermark_callbacks) override;
+  bool downstreamAboveHighWatermark() const override;
   void addUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   void removeUpstreamWatermarkCallbacks(UpstreamWatermarkCallbacks& watermark_callbacks) override;
   bool recreateStream(const Http::ResponseHeaderMap* original_response_headers) override;
@@ -950,6 +951,12 @@ public:
   bool aboveHighWatermark() const {
     return downstream_high_watermark_count_ > 0 || encoder_filter_high_watermark_count_ > 0;
   }
+
+  /**
+   * @return bool whether any downstream stream/connection high watermark triggers are currently
+   * active (excluding encoder filter buffer watermarks).
+   */
+  bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
 
   // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark
   // events for this stream and the downstream connection to the router filter and side-streams.

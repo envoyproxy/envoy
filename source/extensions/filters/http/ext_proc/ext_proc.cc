@@ -723,10 +723,9 @@ FilterConfigPerRoute::FilterConfigPerRoute(const FilterConfigPerRoute& less_spec
               : less_specific.processing_request_modifier_factory_cb_) {}
 
 void Filter::updateDownstreamWatermarkPushback() {
-  using PushbackState = Http::StreamFilterSidestreamWatermarkCallbacks::DownstreamPushbackState;
   // For STREAMED response mode, flow control is handled by the chunk_queue size check.
   if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED) {
-    watermark_callbacks_.setDownstreamWatermarkPushbackState(PushbackState::Disabled);
+    watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(false);
     return;
   }
 
@@ -743,17 +742,26 @@ void Filter::updateDownstreamWatermarkPushback() {
   const bool request_end_stream_for_duplex =
       decoding_state_.completeBodyAvailable() &&
       decoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED;
-  watermark_callbacks_.setDownstreamWatermarkPushbackState(
-      (no_further_request_process || request_end_stream_for_duplex) ? PushbackState::Enabled
-                                                                    : PushbackState::Blocked);
+  watermark_callbacks_.setDownstreamWatermarkPushbackEnabled(no_further_request_process ||
+                                                             request_end_stream_for_duplex);
+}
+
+void Filter::maybeRecordDownstreamPushbackSkipped() {
+  if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED ||
+      watermark_callbacks_.downstreamWatermarkPushbackEnabled() || decoder_callbacks_ == nullptr ||
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
+    return;
+  }
+  if (decoder_callbacks_->downstreamAboveHighWatermark()) {
+    stats_.downstream_flow_control_pushback_skipped_.inc();
+  }
 }
 
 void Filter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
   Http::PassThroughFilter::setDecoderFilterCallbacks(callbacks);
   filter_callbacks_ = &callbacks;
   watermark_callbacks_.setDecoderFilterCallbacks(&callbacks);
-  watermark_callbacks_.setDownstreamPushbackSkippedCallback(
-      [this]() { stats_.downstream_flow_control_pushback_skipped_.inc(); });
   decoding_state_.setDecoderFilterCallbacks(callbacks);
   const Envoy::StreamInfo::FilterStateSharedPtr& filter_state =
       callbacks.streamInfo().filterState();
@@ -2028,6 +2036,9 @@ void Filter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& r) {
     eos_seen_in_body = eosSeenInBody(encoding_state_, response->response_body());
     setEncoderDynamicMetadata(*response);
     processing_status = encoding_state_.handleBodyResponse(response->response_body());
+    if (processing_status.ok()) {
+      maybeRecordDownstreamPushbackSkipped();
+    }
     break;
   case ProcessingResponse::ResponseCase::kRequestTrailers:
     setDecoderDynamicMetadata(*response);

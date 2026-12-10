@@ -7899,11 +7899,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
   FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
       downstream_watermark_callbacks);
 
-  // Headers and body arrive with end_stream = false because trailers follow. In
-  // FULL_DUPLEX_STREAMED response mode, this subscribes in Blocked state (observing downstream
-  // high watermarks without pushing back the side-stream).
-  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
-                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  // Headers and body arrive with end_stream = false because trailers follow.
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
   EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
 
@@ -7911,8 +7907,10 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackEnabledOnDecodeTrailers) {
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
   EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
 
-  // When decodeTrailers is called, the request is complete so downstream backpressure transitions
-  // from Blocked to Enabled without re-subscribing to decoder_callbacks_.
+  // When decodeTrailers is called, the request is complete so downstream backpressure is enabled
+  // and registers the sidestream watermark callbacks.
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
   EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
 
@@ -8112,43 +8110,88 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
   FilterAccessor::watermarkCallbacks(*filter_).addDownstreamWatermarkCallbacks(
       downstream_watermark_callbacks);
 
-  // decodeHeaders with end_stream = false puts push-back into Blocked state and subscribes.
-  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
-                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  // decodeHeaders with end_stream = false keeps push-back disabled and does not subscribe.
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
   EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
+
+  // Start response processing in FULL_DUPLEX_STREAMED mode.
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(false, std::nullopt);
+  Buffer::OwnedImpl resp_data("chunk");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+
+  auto send_response_body_chunk = [&](absl::string_view body, bool end_of_stream) {
+    auto response = std::make_unique<ProcessingResponse>();
+    auto* streamed_response = response->mutable_response_body()
+                                  ->mutable_response()
+                                  ->mutable_body_mutation()
+                                  ->mutable_streamed_response();
+    streamed_response->set_body(body);
+    streamed_response->set_end_of_stream(end_of_stream);
+    stream_callbacks_->onReceiveMessage(std::move(response));
+  };
+
+  // Downstream is not above high watermark: stat should not increment.
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(false));
+  send_response_body_chunk("chunk1", false);
   EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
-  // Downstream high watermarks while client end_stream is not received increment the skipped stat
-  // without pushing back the side-stream.
-  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark()).Times(0);
-  FilterAccessor::watermarkCallbacks(*filter_).onAboveWriteBufferHighWatermark();
+  // Downstream is above high watermark while push-back is disabled: stat increments per chunk.
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillRepeatedly(Return(true));
+  send_response_body_chunk("chunk2", false);
   EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
-  FilterAccessor::watermarkCallbacks(*filter_).onAboveWriteBufferHighWatermark();
+  send_response_body_chunk("chunk3", false);
   EXPECT_EQ(2, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
-  // Low watermark while Blocked decrements internal count (2 -> 1) without notifying side-stream.
-  EXPECT_CALL(downstream_watermark_callbacks, onBelowWriteBufferLowWatermark()).Times(0);
-  FilterAccessor::watermarkCallbacks(*filter_).onBelowWriteBufferLowWatermark();
-
-  // Client finishes sending (end_stream = true): transitions Blocked -> Enabled and replays the
-  // remaining active high watermark to the side-stream.
-  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark());
+  // Client finishes sending (end_stream = true): push-back is enabled and subscribes.
+  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
+                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   Buffer::OwnedImpl req_data("hello");
   EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
   EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
-  EXPECT_EQ(2, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
-  // Subsequent high watermarks while Enabled push back the side-stream and do not increment the
-  // skipped stat.
-  EXPECT_CALL(downstream_watermark_callbacks, onAboveWriteBufferHighWatermark());
-  FilterAccessor::watermarkCallbacks(*filter_).onAboveWriteBufferHighWatermark();
+  // Subsequent response body chunks while push-back is enabled do not increment the skipped stat.
+  send_response_body_chunk("chunk4", true);
   EXPECT_EQ(2, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
                                       testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
   FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
       downstream_watermark_callbacks);
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatDisabledByRuntimeGuard) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "false"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(false, std::nullopt);
+  Buffer::OwnedImpl resp_data("chunk");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).Times(0);
+  auto response = std::make_unique<ProcessingResponse>();
+  auto* streamed_response = response->mutable_response_body()
+                                ->mutable_response()
+                                ->mutable_body_mutation()
+                                ->mutable_streamed_response();
+  streamed_response->set_body("chunk1");
+  streamed_response->set_end_of_stream(true);
+  stream_callbacks_->onReceiveMessage(std::move(response));
+  EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
+
   filter_->onDestroy();
 }
 
