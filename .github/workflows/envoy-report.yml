@@ -600,8 +600,23 @@ jobs:
         pulls=$!
         gh api --paginate "repos/${REPO}/issues?state=open&labels=triage&per_page=100" > tasks/issues.json &
         issues=$!
-        gh api --paginate "repos/${REPO}/actions/workflows/request.yml/runs?status=waiting&per_page=100" \
-            > tasks/deploys.json &
+        # Runs waiting for a maintainer to approve them. GitHub reports some of these as pending
+        # rather than waiting, so pending runs with a deployment to approve are included.
+        approvals () {
+            local runs="repos/${REPO}/actions/workflows/request.yml/runs?per_page=100&status"
+            local pending id count ids=()
+            gh api --paginate "${runs}=waiting" || return
+            pending="$(gh api --paginate "${runs}=pending")" || return
+            for id in $(jq -r '.workflow_runs[].id' <<< "$pending"); do
+                count="$(gh api "repos/${REPO}/actions/runs/${id}/pending_deployments" --jq length)" || return
+                if [[ "$count" -gt 0 ]]; then
+                    ids+=("$id")
+                fi
+            done
+            jq -c --args '{workflow_runs: [.workflow_runs[] | select(.id | tostring | IN($ARGS.positional[]))]}' \
+                "${ids[@]}" <<< "$pending"
+        }
+        approvals > tasks/deploys.json &
         deploys=$!
         # Review state, comment counts and CI status of each open PR, which only GraphQL provides.
         REVIEWS=()
