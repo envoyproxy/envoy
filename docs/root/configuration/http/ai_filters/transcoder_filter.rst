@@ -18,13 +18,13 @@ one per pair, and AI filters placed between the two legs only ever see the canon
 Configuration
 -------------
 
-.. literalinclude:: _include/transcoder.yaml
-    :language: yaml
-    :lines: 49-63
-    :lineno-start: 49
-    :emphasize-lines: 6-15
-    :linenos:
-    :caption: :download:`transcoder.yaml <_include/transcoder.yaml>`
+.. yamlinclude:: _include/transcoder.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
+    :emphasize: typed_config.filters
 
 Two instances of the filter bracket the intermediate AI filters across both the request and
 response (unary and SSE streaming) pipelines: the client-boundary instance sets
@@ -141,25 +141,31 @@ binding's edits apply in order: to the body, and to the request headers. A reque
 the binding it arrived in gets those fields and headers back as the client sent them.
 
 A binding that does not parse, or one that needs a path variable the client's path did not hold,
-is a misconfiguration of the proxy, not of the client: the request fails with a ``500``, counted by
-``unresolved``. A request binding that does not match the path reads nothing and is
-logged at debug.
+is a misconfiguration of the proxy, not of the client: the request fails with a ``500``
+(rejected by the AI Protocol Manager and counted by its ``request_binding_error`` for
+``envoy.ai.binding.request``, or counted by ``unresolved`` for ``envoy.ai.binding.response`` and
+unresolved variables). A request binding
+that does not match the path reads nothing and is logged at debug.
 
-The instructions are read once, when the transcoder's request leg runs, so the filter that
-writes them must run before that instance of the transcoder; the :ref:`route selector
+``envoy.ai.binding.request`` is resolved by the AI Protocol Manager before the AI filter chain
+runs, so it must be set by an HTTP filter ahead of it. The remaining instructions are read once
+when the transcoder's request leg runs, so the :ref:`route selector
 <config_http_ai_filters_route_selector>`, placed ahead of both instances, writes them in time.
 Writes during the response have no effect.
 
 The example pins a route to Claude on an illustrative gateway, statically, with
 ``set_filter_state``; the route selector writes the same keys for each upstream attempt.
 
-.. literalinclude:: _include/transcoder.yaml
-    :language: yaml
-    :lines: 20-44
-    :lineno-start: 20
-    :emphasize-lines: 11-25
-    :linenos:
-    :caption: :download:`transcoder.yaml <_include/transcoder.yaml>`
+.. yamlinclude:: _include/transcoder.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=ai_gateway]
+       routes
+    :emphasize:
+       [0]
+          typed_per_filter_config."envoy.filters.http.set_filter_state"
 
 A binding in JSON also edits the body and the request headers, with the same
 :ref:`KeyValueMutation <envoy_v3_api_msg_config.core.v3.KeyValueMutation>` and

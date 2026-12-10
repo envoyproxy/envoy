@@ -73,6 +73,7 @@
 
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 
 namespace Envoy {
 namespace Upstream {
@@ -601,13 +602,19 @@ generateStatsScope(const envoy::config::cluster::v3::Cluster& config,
 // a single copy of the stat name into a thread-local key->index map so that the lock can be avoided
 // and using the index as the key to the stat map instead.
 void LoadMetricStatsImpl::add(const absl::string_view key, double value) {
-  absl::MutexLock lock(mu_);
-  if (map_ == nullptr) {
-    map_ = std::make_unique<StatMap>();
+  {
+    absl::MutexLock lock(mu_);
+    if (map_ == nullptr) {
+      map_ = std::make_unique<StatMap>();
+    }
+    Stat& stat = (*map_)[key];
+    ++stat.num_requests_with_metric;
+    stat.total_metric_value += value;
   }
-  Stat& stat = (*map_)[key];
-  ++stat.num_requests_with_metric;
-  stat.total_metric_value += value;
+  // Must happen after the host-level update, see HostLoadUpdates.
+  if (host_load_updates_ != nullptr) {
+    host_load_updates_->mark();
+  }
 }
 
 LoadMetricStats::StatMapPtr LoadMetricStatsImpl::latch() {
@@ -663,7 +670,7 @@ HostDescriptionImplBase::HostDescriptionImplBase(
       endpoint_metadata_(endpoint_metadata), locality_metadata_(locality_metadata),
       locality_(std::move(locality)),
       locality_zone_stat_name_(locality_->zone(), cluster->statsScope().symbolTable()),
-      priority_(priority),
+      load_metric_stats_(cluster->hostLoadUpdates()), priority_(priority),
       // TODO(wbpcode): This should be resolved.
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
       socket_factory_(resolveTransportSocketFactory(dest_address, endpoint_metadata_.get())) {
@@ -1446,6 +1453,8 @@ ClusterInfoImpl::ClusterInfoImpl(
       load_report_stats_(generateLoadReportStats(
           *load_report_stats_store_.rootScope(),
           factory_context.serverFactoryContext().clusterManager().clusterLoadReportStatNames())),
+      host_load_updates_(
+          Runtime::runtimeFeatureEnabled("envoy.restart_features.lrs_skip_idle_clusters")),
       optional_cluster_stats_(
           (config.has_track_cluster_stats() || config.track_timeout_budgets())
               ? std::make_unique<OptionalClusterStats>(
@@ -1906,9 +1915,24 @@ ClusterImplBase::ClusterImplBase(const envoy::config::cluster::v3::Cluster& clus
   if (cluster.has_transport_socket_matcher()) {
     matcher = makeOptRefFromPtr(&cluster.transport_socket_matcher());
   }
+  // The cluster being replaced, if any, is still active while its successor is built on the main
+  // thread, so its unchanged transport socket factories can be reused.
+  const TransportSocketMatcherImpl* previous_matcher = nullptr;
+  uint64_t socket_reuse_key = 0;
+  if (!cluster.transport_socket_matches().empty() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.reuse_unchanged_transport_socket_factories")) {
+    socket_reuse_key = TransportSocketMatcherImpl::reuseKey(cluster);
+    OptRef<const Cluster> previous_cluster =
+        server_context.clusterManager().getActiveCluster(cluster.name());
+    if (previous_cluster.has_value()) {
+      previous_matcher = dynamic_cast<const TransportSocketMatcherImpl*>(
+          &previous_cluster->info()->transportSocketMatcher());
+    }
+  }
   auto socket_matcher_or_error = TransportSocketMatcherImpl::create(
       cluster.transport_socket_matches(), matcher, *transport_factory_context_,
-      socket_factory_or_error.value(), *stats_scope);
+      socket_factory_or_error.value(), *stats_scope, previous_matcher, socket_reuse_key);
   SET_AND_RETURN_IF_NOT_OK(socket_matcher_or_error.status(), creation_status);
   auto socket_matcher = std::move(*socket_matcher_or_error);
   const bool matcher_supports_alpn = socket_matcher->allMatchesSupportAlpn();

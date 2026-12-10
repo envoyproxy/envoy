@@ -208,6 +208,9 @@ public:
   const Upstream::HostConstSharedPtr& host() const { return host_; }
   // Called if this pool is likely to be picked soon, to determine if it's worth preconnecting.
   bool maybePreconnectImpl(float global_preconnect_ratio);
+  // Creates exactly one connection whatever the demand, for a caller that wants it idle in the
+  // pool. See Http::ConnectionPool::Instance::openIdleConnection().
+  OpenIdleConnectionResult openIdleConnectionImpl();
 
   // Closes and destroys all connections. This must be called in the destructor of
   // derived classes because the derived ActiveClient will downcast parent_ to a more
@@ -392,6 +395,9 @@ private:
   void drainClients(std::list<ActiveClientPtr>& clients);
 
   void assertCapacityCountsAreCorrect();
+  // Instantiates a client and adds it and its stream capacity to the pool. Returns false if the
+  // client could not be created.
+  bool createNewClient();
   void updateQueueOverloadedGauge();
   void clearQueueOverloadedGauge();
   size_t pendingStreamCount() const;

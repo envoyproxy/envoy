@@ -49,6 +49,45 @@ fn test_log_level_callbacks() {
   assert!(is_log_enabled(Level::Trace));
 }
 
+#[test]
+fn test_socket_interface_ready_handle_mock() {
+  // The readiness handle is a trait so module authors can unit test their off-thread logic with
+  // a mock.
+  use crate::socket_interface::EnvoySocketIoReadyHandle;
+  let mut mock_handle = socket_interface::MockEnvoySocketIoReadyHandle::new();
+  mock_handle.expect_ready().times(1).return_const(());
+  mock_handle.ready(socket_interface::SocketIoEvents::READ);
+}
+
+// Mock readiness-handle callbacks so the socket interface unit tests can exercise the SDK
+// wrappers without the Envoy host symbols. The calls are recorded per handle value so parallel
+// tests with distinct handles do not interfere.
+pub static MOCK_SOCKET_IO_READY_CALLS: std::sync::Mutex<Vec<(usize, u32)>> =
+  std::sync::Mutex::new(Vec::new());
+pub static MOCK_SOCKET_IO_READY_DELETES: std::sync::Mutex<Vec<usize>> =
+  std::sync::Mutex::new(Vec::new());
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready(
+  handle: abi::envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+  events: u32,
+) {
+  MOCK_SOCKET_IO_READY_CALLS
+    .lock()
+    .unwrap()
+    .push((handle as usize, events));
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_socket_interface_io_ready_delete(
+  handle: abi::envoy_dynamic_module_type_socket_interface_io_ready_handle_module_ptr,
+) {
+  MOCK_SOCKET_IO_READY_DELETES
+    .lock()
+    .unwrap()
+    .push(handle as usize);
+}
+
 // Mock runtime backing the runtime callbacks so the unit tests can exercise the SDK wrappers
 // without the Envoy host symbols. Keys absent from the map fall back to the caller's default,
 // mirroring the host behavior for an unknown key or an unreachable runtime.
@@ -478,6 +517,612 @@ fn test_panicking_hook_and_drop_after_reentrant_destroy_does_not_abort() {
     status,
     abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration,
   );
+}
+
+// Trampoline tests for a panicking in-module HTTP filter. The probe filter records each hook that
+// reaches it and panics in the one named by `PROBE_PANIC_ON`, and the stubs of `send_response` and
+// `reset_stream` record what the SDK did to the stream.
+thread_local! {
+  static PROBE_LOG: std::cell::RefCell<Vec<&'static str>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static PROBE_PANIC_ON: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+  static PROBE_PTR: std::cell::Cell<abi::envoy_dynamic_module_type_http_filter_module_ptr> =
+    const { std::cell::Cell::new(std::ptr::null()) };
+  // Makes the probe's request headers hook run its request body hook first, as Envoy does when a
+  // call a hook makes re-enters the filter.
+  static PROBE_NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn probe_hit(name: &'static str) {
+  PROBE_LOG.with(|log| log.borrow_mut().push(name));
+  let panic_on = PROBE_PANIC_ON.with(std::cell::Cell::get);
+  let both_request_hooks =
+    panic_on == "both_request_hooks" && (name == "on_request_headers" || name == "on_request_body");
+  if panic_on == name || both_request_hooks {
+    panic!("probe panic in {name}");
+  }
+}
+
+struct ProbeHttpFilterConfig;
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for ProbeHttpFilterConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(ProbeHttpFilter)
+  }
+}
+
+struct ProbeHttpFilter;
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ProbeHttpFilter {
+  fn on_request_headers(
+    &self,
+    _envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    if PROBE_NESTED.with(|nested| nested.replace(false)) {
+      unsafe {
+        envoy_dynamic_module_on_http_filter_request_body(
+          std::ptr::null_mut(),
+          PROBE_PTR.with(std::cell::Cell::get),
+          false,
+        );
+      }
+    }
+    probe_hit("on_request_headers");
+    abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+  }
+
+  fn on_request_body(
+    &self,
+    _envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_request_body_status {
+    probe_hit("on_request_body");
+    abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+  }
+
+  fn on_request_trailers(
+    &self,
+    _envoy_filter: &mut EHF,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status {
+    probe_hit("on_request_trailers");
+    abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::Continue
+  }
+
+  fn on_response_headers(
+    &self,
+    _envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_response_headers_status {
+    probe_hit("on_response_headers");
+    abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
+  }
+
+  fn on_response_body(
+    &self,
+    _envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_response_body_status {
+    probe_hit("on_response_body");
+    abi::envoy_dynamic_module_type_on_http_filter_response_body_status::Continue
+  }
+
+  fn on_response_trailers(
+    &self,
+    _envoy_filter: &mut EHF,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status {
+    probe_hit("on_response_trailers");
+    abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::Continue
+  }
+
+  fn on_stream_complete(&self, _envoy_filter: &mut EHF) {
+    probe_hit("on_stream_complete");
+  }
+
+  fn on_scheduled(&self, _envoy_filter: &mut EHF, _event_id: u64) {
+    probe_hit("on_scheduled");
+  }
+
+  fn on_http_callout_done(
+    &self,
+    _envoy_filter: &mut EHF,
+    _callout_id: u64,
+    _result: abi::envoy_dynamic_module_type_http_callout_result,
+    _response_headers: Option<&[(EnvoyBuffer, EnvoyBuffer)]>,
+    _response_body: Option<&[EnvoyBuffer]>,
+  ) {
+    probe_hit("on_http_callout_done");
+  }
+
+  fn on_http_stream_headers(
+    &self,
+    _envoy_filter: &mut EHF,
+    _stream_handle: u64,
+    _response_headers: &[(EnvoyBuffer, EnvoyBuffer)],
+    _end_stream: bool,
+  ) {
+    probe_hit("on_http_stream_headers");
+  }
+
+  fn on_http_stream_data(
+    &self,
+    _envoy_filter: &mut EHF,
+    _stream_handle: u64,
+    _response_data: &[EnvoyBuffer],
+    _end_stream: bool,
+  ) {
+    probe_hit("on_http_stream_data");
+  }
+
+  fn on_http_stream_trailers(
+    &self,
+    _envoy_filter: &mut EHF,
+    _stream_handle: u64,
+    _response_trailers: &[(EnvoyBuffer, EnvoyBuffer)],
+  ) {
+    probe_hit("on_http_stream_trailers");
+  }
+
+  fn on_http_stream_complete(&self, _envoy_filter: &mut EHF, _stream_handle: u64) {
+    probe_hit("on_http_stream_complete");
+  }
+
+  fn on_http_stream_reset(
+    &self,
+    _envoy_filter: &mut EHF,
+    _stream_handle: u64,
+    _reset_reason: abi::envoy_dynamic_module_type_http_stream_reset_reason,
+  ) {
+    probe_hit("on_http_stream_reset");
+  }
+
+  fn on_downstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+    probe_hit("on_downstream_above_write_buffer_high_watermark");
+  }
+
+  fn on_local_reply(
+    &self,
+    _envoy_filter: &mut EHF,
+    _response_code: u32,
+    _details: EnvoyBuffer,
+    _reset_imminent: bool,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_local_reply_status {
+    probe_hit("on_local_reply");
+    abi::envoy_dynamic_module_type_on_http_filter_local_reply_status::Continue
+  }
+}
+
+// Creates a probe filter that panics in `panic_on` and clears what this thread recorded so far.
+fn new_probe_filter(
+  panic_on: &'static str,
+) -> abi::envoy_dynamic_module_type_http_filter_module_ptr {
+  PROBE_LOG.with(|log| log.borrow_mut().clear());
+  PROBE_PANIC_ON.with(|name| name.set(panic_on));
+  PROBE_MODE.with(|mode| mode.set(true));
+  PROBE_NESTED.with(|nested| nested.set(false));
+  SEND_RESPONSE_CALLS.with(|calls| calls.borrow_mut().clear());
+  SEND_RESPONSE_DETAILS.with(|all| all.borrow_mut().clear());
+  RESET_STREAM_CALLS.with(|calls| calls.set(0));
+  ON_SEND_RESPONSE.with(|hook| hook.set(None));
+  let filter = envoy_dynamic_module_on_http_filter_new_impl(
+    &mut EnvoyHttpFilterImpl {
+      raw_ptr: std::ptr::null_mut(),
+    },
+    &mut ProbeHttpFilterConfig,
+  );
+  PROBE_PTR.with(|ptr| ptr.set(filter));
+  filter
+}
+
+fn probe_log() -> Vec<&'static str> {
+  PROBE_LOG.with(|log| log.borrow().clone())
+}
+
+fn send_response_calls() -> Vec<u32> {
+  SEND_RESPONSE_CALLS.with(|calls| calls.borrow().clone())
+}
+
+fn reset_stream_calls() -> u32 {
+  RESET_STREAM_CALLS.with(std::cell::Cell::get)
+}
+
+// What Envoy does when a local reply is sent: it tells every filter of the stream, synchronously.
+fn deliver_local_reply(filter: abi::envoy_dynamic_module_type_http_filter_module_ptr, code: u32) {
+  let details = abi::envoy_dynamic_module_type_envoy_buffer {
+    ptr: b"details".as_ptr() as *const _,
+    length: 7,
+  };
+  let status = unsafe {
+    envoy_dynamic_module_on_http_filter_local_reply(
+      std::ptr::null_mut(),
+      filter,
+      code,
+      details,
+      false,
+    )
+  };
+  assert_eq!(
+    status,
+    abi::envoy_dynamic_module_type_on_http_filter_local_reply_status::Continue
+  );
+}
+
+fn reenter_local_reply() {
+  deliver_local_reply(PROBE_PTR.with(std::cell::Cell::get), 500);
+}
+
+#[test]
+// A request header hook that panics stops the request and answers it with a 500 at once, and the
+// filter is not called again, so a body hook that would default to `Continue` cannot release the
+// stopped headers upstream. Envoy's synchronous local reply hook, which the 500 triggers, is
+// skipped on the poisoned filter.
+fn test_http_request_headers_panic_sends_500_and_stops_the_filter() {
+  let filter = new_probe_filter("on_request_headers");
+  ON_SEND_RESPONSE.with(|hook| hook.set(Some(reenter_local_reply)));
+
+  unsafe {
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+    );
+    assert_eq!(send_response_calls(), vec![500]);
+    assert_eq!(reset_stream_calls(), 0);
+
+    // Envoy keeps calling the filter with the request's body and trailers.
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_body(std::ptr::null_mut(), filter, true),
+      abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationNoBuffer
+    );
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_trailers(std::ptr::null_mut(), filter),
+      abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::StopIteration
+    );
+    envoy_dynamic_module_on_http_filter_stream_complete(std::ptr::null_mut(), filter);
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+
+  // Only the panicking hook ever reached the module. The 500 was sent once.
+  assert_eq!(probe_log(), vec!["on_request_headers"]);
+  assert_eq!(send_response_calls(), vec![500]);
+  // The 500 says that a panic caused it, so oncall can tell it from a reply that a module chose.
+  assert_eq!(
+    SEND_RESPONSE_DETAILS.with(|all| all.borrow().clone()),
+    vec!["dynamic_module_filter_panic".to_string()]
+  );
+  assert_eq!(reset_stream_calls(), 0);
+}
+
+#[test]
+// A request body or trailers hook that panics answers the request with a 500 too.
+fn test_http_request_body_and_trailers_panic_send_500() {
+  for panic_on in ["on_request_body", "on_request_trailers"] {
+    let filter = new_probe_filter(panic_on);
+    unsafe {
+      if panic_on == "on_request_body" {
+        assert_eq!(
+          envoy_dynamic_module_on_http_filter_request_body(std::ptr::null_mut(), filter, false),
+          abi::envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationNoBuffer
+        );
+      } else {
+        assert_eq!(
+          envoy_dynamic_module_on_http_filter_request_trailers(std::ptr::null_mut(), filter),
+          abi::envoy_dynamic_module_type_on_http_filter_request_trailers_status::StopIteration
+        );
+      }
+      assert_eq!(
+        envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+        abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+      );
+      envoy_dynamic_module_on_http_filter_destroy(filter);
+    }
+    assert_eq!(probe_log(), vec![panic_on], "{panic_on}");
+    assert_eq!(send_response_calls(), vec![500], "{panic_on}");
+  }
+}
+
+#[test]
+// A response hook that panics resets the stream, since the response may already be on its way, and
+// stops the filter the same way.
+fn test_http_response_headers_panic_resets_the_stream_and_stops_the_filter() {
+  let filter = new_probe_filter("on_response_headers");
+  unsafe {
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_response_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration
+    );
+    assert_eq!(reset_stream_calls(), 1);
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_response_body(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_response_body_status::StopIterationNoBuffer
+    );
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_response_trailers(std::ptr::null_mut(), filter),
+      abi::envoy_dynamic_module_type_on_http_filter_response_trailers_status::StopIteration
+    );
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(probe_log(), vec!["on_response_headers"]);
+  assert_eq!(reset_stream_calls(), 1);
+  assert!(send_response_calls().is_empty());
+}
+
+#[test]
+// A panic in an asynchronous hook, such as the one a module continues a stopped request from,
+// resets the stream instead of leaving the request waiting for the filter.
+fn test_http_scheduled_panic_resets_the_stream() {
+  let filter = new_probe_filter("on_scheduled");
+  unsafe {
+    envoy_dynamic_module_on_http_filter_scheduled(std::ptr::null_mut(), filter, 7);
+    assert_eq!(reset_stream_calls(), 1);
+    // A later hook is skipped, and does not reset the stream a second time.
+    envoy_dynamic_module_on_http_filter_scheduled(std::ptr::null_mut(), filter, 8);
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(probe_log(), vec!["on_scheduled"]);
+  assert_eq!(reset_stream_calls(), 1);
+}
+
+#[test]
+// A panic after a local reply was reported for the stream sends no second one, which Envoy would
+// answer by resetting the stream whose response has started.
+fn test_http_request_panic_after_a_local_reply_sends_no_second_reply() {
+  let filter = new_probe_filter("on_request_headers");
+  deliver_local_reply(filter, 403);
+  assert_eq!(probe_log(), vec!["on_local_reply"]);
+  unsafe {
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+    );
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(probe_log(), vec!["on_local_reply", "on_request_headers"]);
+  assert!(send_response_calls().is_empty());
+  assert_eq!(reset_stream_calls(), 0);
+}
+
+#[test]
+// A panic in the local reply hook sends no reply, which Envoy forbids while it runs that hook, and
+// no reset, so the planned reply goes out as it was. The hook only notifies, so the filter stays
+// live and the response hooks that follow reach the module, as they did before the SDK stopped
+// filters.
+fn test_http_local_reply_panic_takes_no_action_and_leaves_the_filter_live() {
+  let filter = new_probe_filter("on_local_reply");
+  deliver_local_reply(filter, 503);
+  unsafe {
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_response_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
+    );
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+    );
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(
+    probe_log(),
+    vec![
+      "on_local_reply",
+      "on_response_headers",
+      "on_request_headers"
+    ]
+  );
+  assert!(send_response_calls().is_empty());
+  assert_eq!(reset_stream_calls(), 0);
+}
+
+#[test]
+// A hook that re-enters the filter can panic in the nested hook and again in its own. The nested
+// panic ends the stream, so the outer one finds the filter stopped and sends no second reply.
+fn test_http_nested_panics_end_the_stream_once() {
+  let filter = new_probe_filter("both_request_hooks");
+  PROBE_NESTED.with(|nested| nested.set(true));
+  unsafe {
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+    );
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(probe_log(), vec!["on_request_body", "on_request_headers"]);
+  assert_eq!(send_response_calls(), vec![500]);
+  assert_eq!(reset_stream_calls(), 0);
+}
+
+#[test]
+// A panic in a notification hook, such as a watermark, only logs. The filter stays live, so a
+// request hook that follows reaches the module and nothing ends the stream.
+fn test_http_notification_panic_only_logs() {
+  let filter = new_probe_filter("on_downstream_above_write_buffer_high_watermark");
+  unsafe {
+    envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark(
+      std::ptr::null_mut(),
+      filter,
+    );
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+    );
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(
+    probe_log(),
+    vec![
+      "on_downstream_above_write_buffer_high_watermark",
+      "on_request_headers"
+    ]
+  );
+  assert!(send_response_calls().is_empty());
+  assert_eq!(reset_stream_calls(), 0);
+}
+
+#[test]
+// Every hook that ends the stream does it once, by its own action, and then stops the filter. The
+// request hooks send a 500 and the response and asynchronous hooks reset the stream.
+fn test_http_each_hook_that_ends_the_stream_takes_its_action() {
+  type Call = fn(abi::envoy_dynamic_module_type_http_filter_module_ptr);
+  let calls: [(&'static str, Call, bool); 13] = [
+    (
+      "on_request_headers",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), f, false);
+      },
+      true,
+    ),
+    (
+      "on_request_body",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_request_body(std::ptr::null_mut(), f, false);
+      },
+      true,
+    ),
+    (
+      "on_request_trailers",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_request_trailers(std::ptr::null_mut(), f);
+      },
+      true,
+    ),
+    (
+      "on_response_headers",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_response_headers(std::ptr::null_mut(), f, false);
+      },
+      false,
+    ),
+    (
+      "on_response_body",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_response_body(std::ptr::null_mut(), f, false);
+      },
+      false,
+    ),
+    (
+      "on_response_trailers",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_response_trailers(std::ptr::null_mut(), f);
+      },
+      false,
+    ),
+    (
+      "on_scheduled",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_scheduled(std::ptr::null_mut(), f, 1);
+      },
+      false,
+    ),
+    (
+      "on_http_callout_done",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_http_callout_done(
+          std::ptr::null_mut(),
+          f,
+          1,
+          abi::envoy_dynamic_module_type_http_callout_result::Success,
+          std::ptr::null(),
+          0,
+          std::ptr::null(),
+          0,
+        );
+      },
+      false,
+    ),
+    (
+      "on_http_stream_headers",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_http_stream_headers(
+          std::ptr::null_mut(),
+          f,
+          1,
+          std::ptr::null(),
+          0,
+          false,
+        );
+      },
+      false,
+    ),
+    (
+      "on_http_stream_data",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_http_stream_data(
+          std::ptr::null_mut(),
+          f,
+          1,
+          std::ptr::null(),
+          0,
+          false,
+        );
+      },
+      false,
+    ),
+    (
+      "on_http_stream_trailers",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_http_stream_trailers(
+          std::ptr::null_mut(),
+          f,
+          1,
+          std::ptr::null(),
+          0,
+        );
+      },
+      false,
+    ),
+    (
+      "on_http_stream_complete",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_http_stream_complete(std::ptr::null_mut(), f, 1);
+      },
+      false,
+    ),
+    (
+      "on_http_stream_reset",
+      |f| unsafe {
+        envoy_dynamic_module_on_http_filter_http_stream_reset(
+          std::ptr::null_mut(),
+          f,
+          1,
+          abi::envoy_dynamic_module_type_http_stream_reset_reason::ConnectionFailure,
+        );
+      },
+      false,
+    ),
+  ];
+  for (name, call, sends_500) in calls {
+    let filter = new_probe_filter(name);
+    call(filter);
+    // A second call finds the filter stopped and does nothing more.
+    call(filter);
+    unsafe { envoy_dynamic_module_on_http_filter_destroy(filter) };
+    assert_eq!(probe_log(), vec![name], "{name}");
+    if sends_500 {
+      assert_eq!(send_response_calls(), vec![500], "{name}");
+      assert_eq!(reset_stream_calls(), 0, "{name}");
+    } else {
+      assert!(send_response_calls().is_empty(), "{name}");
+      assert_eq!(reset_stream_calls(), 1, "{name}");
+    }
+  }
+}
+
+#[test]
+// A filter whose hooks do not panic is untouched: every status is the module's own, and no reply or
+// reset is sent.
+fn test_http_hooks_without_a_panic_are_untouched() {
+  let filter = new_probe_filter("");
+  unsafe {
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+    );
+    assert_eq!(
+      envoy_dynamic_module_on_http_filter_request_body(std::ptr::null_mut(), filter, false),
+      abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+    );
+    envoy_dynamic_module_on_http_filter_destroy(filter);
+  }
+  assert_eq!(probe_log(), vec!["on_request_headers", "on_request_body"]);
+  assert!(send_response_calls().is_empty());
+  assert_eq!(reset_stream_calls(), 0);
 }
 
 #[test]
@@ -4580,7 +5225,7 @@ fn test_cert_validator_config_new_and_destroy() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -4614,7 +5259,7 @@ fn test_cert_validator_do_verify_cert_chain_successful() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       certs: &[&[u8]],
       host_name: &str,
       _is_server: bool,
@@ -4677,7 +5322,7 @@ fn test_cert_validator_do_verify_cert_chain_failed() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -4744,7 +5389,7 @@ fn test_cert_validator_do_verify_cert_chain_with_null_certs_and_zero_count() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -4797,7 +5442,7 @@ fn test_cert_validator_do_verify_cert_chain_with_null_certs_and_nonzero_count_is
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -4851,7 +5496,7 @@ fn test_cert_validator_filter_state_methods() {
   // Test that EnvoyCertValidator filter state methods call the ABI functions correctly.
   // In unit tests, the ABI functions are weak stubs that return false, so we verify
   // the methods handle the failure case gracefully.
-  let envoy_validator = cert_validator::EnvoyCertValidator::new(std::ptr::null_mut());
+  let mut envoy_validator = cert_validator::EnvoyCertValidator::new(std::ptr::null_mut());
 
   // set_filter_state should return false because the weak stub returns false.
   let result = envoy_validator.set_filter_state(b"key", b"value");
@@ -4868,7 +5513,7 @@ fn test_cert_validator_get_ssl_verify_mode() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -4909,7 +5554,7 @@ fn test_cert_validator_update_digest() {
   impl cert_validator::CertValidatorConfig for TestCertValidatorConfig {
     fn do_verify_cert_chain(
       &self,
-      _envoy_cert_validator: &cert_validator::EnvoyCertValidator,
+      _envoy_cert_validator: &mut cert_validator::EnvoyCertValidator,
       _certs: &[&[u8]],
       _host_name: &str,
       _is_server: bool,
@@ -6207,6 +6852,36 @@ fn test_lb_get_healthy_host_address() {
 }
 
 #[test]
+fn test_lb_get_healthy_host_stat() {
+  let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
+  mock_lb
+    .expect_get_healthy_host_stat()
+    .withf(|priority, index, stat| {
+      *priority == 0 && *index == 1 && *stat == abi::envoy_dynamic_module_type_host_stat::RqActive
+    })
+    .returning(|_, _, _| 42);
+  assert_eq!(
+    mock_lb.get_healthy_host_stat(0, 1, abi::envoy_dynamic_module_type_host_stat::RqActive),
+    42
+  );
+}
+
+#[test]
+fn test_lb_get_host_stat() {
+  let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
+  mock_lb
+    .expect_get_host_stat()
+    .withf(|priority, index, stat| {
+      *priority == 0 && *index == 1 && *stat == abi::envoy_dynamic_module_type_host_stat::RqActive
+    })
+    .returning(|_, _, _| 42);
+  assert_eq!(
+    mock_lb.get_host_stat(0, 1, abi::envoy_dynamic_module_type_host_stat::RqActive),
+    42
+  );
+}
+
+#[test]
 fn test_lb_get_host_address() {
   let mut mock_lb = load_balancer::MockEnvoyLoadBalancer::new();
   mock_lb
@@ -6279,6 +6954,20 @@ fn test_lb_context_get_override_host() {
 
 static SEND_RESPONSE_STATUS_CODE: AtomicU32 = AtomicU32::new(0);
 
+thread_local! {
+  // Per-thread record of the host calls a trampoline test makes, so parallel tests cannot see each
+  // other's calls. Each stub runs on the thread of the trampoline that reached it.
+  static SEND_RESPONSE_CALLS: std::cell::RefCell<Vec<u32>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static RESET_STREAM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+  static SEND_RESPONSE_DETAILS: std::cell::RefCell<Vec<String>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  // Runs inside `send_response`, as Envoy runs the local reply hook of every filter synchronously.
+  static ON_SEND_RESPONSE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+  // Set by a probe test, whose calls the stubs keep out of the process-wide flags.
+  static PROBE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_send_response(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
@@ -6286,9 +6975,25 @@ pub extern "C" fn envoy_dynamic_module_callback_http_send_response(
   _headers_vector: *mut abi::envoy_dynamic_module_type_module_http_header,
   _headers_vector_size: usize,
   _body: abi::envoy_dynamic_module_type_module_buffer,
-  _details: abi::envoy_dynamic_module_type_module_buffer,
+  details: abi::envoy_dynamic_module_type_module_buffer,
 ) {
-  SEND_RESPONSE_STATUS_CODE.store(status_code, std::sync::atomic::Ordering::SeqCst);
+  SEND_RESPONSE_DETAILS.with(|all| {
+    let bytes = if details.ptr.is_null() {
+      &[][..]
+    } else {
+      unsafe { std::slice::from_raw_parts(details.ptr as *const u8, details.length) }
+    };
+    all
+      .borrow_mut()
+      .push(String::from_utf8_lossy(bytes).into_owned());
+  });
+  if !PROBE_MODE.with(std::cell::Cell::get) {
+    SEND_RESPONSE_STATUS_CODE.store(status_code, std::sync::atomic::Ordering::SeqCst);
+  }
+  SEND_RESPONSE_CALLS.with(|calls| calls.borrow_mut().push(status_code));
+  if let Some(hook) = ON_SEND_RESPONSE.with(std::cell::Cell::get) {
+    hook();
+  }
 }
 
 static RESET_STREAM_CALLED: AtomicBool = AtomicBool::new(false);
@@ -6299,7 +7004,10 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_reset_stream(
   _reason: abi::envoy_dynamic_module_type_http_filter_stream_reset_reason,
   _details: abi::envoy_dynamic_module_type_module_buffer,
 ) {
-  RESET_STREAM_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+  if !PROBE_MODE.with(std::cell::Cell::get) {
+    RESET_STREAM_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+  }
+  RESET_STREAM_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
 static DRAIN_CONNECTION_UPON_COMPLETION_CALLED: AtomicBool = AtomicBool::new(false);
@@ -6527,6 +7235,15 @@ pub extern "C" fn envoy_dynamic_module_callback_http_span_get_span_id(
   false
 }
 
+static SPAN_IS_SAMPLED_RESULT: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_span_is_sampled(
+  _span: abi::envoy_dynamic_module_type_span_envoy_ptr,
+) -> bool {
+  SPAN_IS_SAMPLED_RESULT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_span_spawn_child(
   _filter: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
@@ -6558,6 +7275,22 @@ fn test_span_set_tags_batch() {
 
   assert!(SET_TAG_BATCH_CALLED.load(Ordering::SeqCst));
   assert_eq!(SET_TAG_BATCH_COUNT.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn test_span_is_sampled() {
+  use std::sync::atomic::Ordering;
+
+  let envoy_filter = http::EnvoyHttpFilterImpl {
+    raw_ptr: std::ptr::null_mut(),
+  };
+  let span = envoy_filter
+    .get_active_span()
+    .expect("stub returns non-null");
+  SPAN_IS_SAMPLED_RESULT.store(true, Ordering::SeqCst);
+  assert!(span.is_sampled());
+  SPAN_IS_SAMPLED_RESULT.store(false, Ordering::SeqCst);
+  assert!(!span.is_sampled());
 }
 
 static NETWORK_CLOSE_CALLED: AtomicBool = AtomicBool::new(false);
@@ -8704,7 +9437,7 @@ fn test_cluster_lb_choose_host_with_context() {
   impl cluster::ClusterLb for TestClusterLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       let ctx = context.expect("context should be Some");
@@ -8723,7 +9456,7 @@ fn test_cluster_lb_choose_host_with_context() {
   let mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
 
   let mut lb = TestClusterLb;
-  let result = lb.choose_host(Some(&mock_ctx), Box::new(mock_completion));
+  let result = lb.choose_host(Some(&mut mock_ctx), Box::new(mock_completion));
   match result {
     cluster::HostSelectionResult::Selected(host) => assert_eq!(host, 0x1234 as *mut _),
     _ => panic!("Expected Selected"),
@@ -8736,7 +9469,7 @@ fn test_cluster_lb_choose_host_without_context() {
   impl cluster::ClusterLb for TestClusterLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       assert!(context.is_none());
@@ -8772,7 +9505,7 @@ fn test_cluster_lb_choose_host_async_pending() {
   impl cluster::ClusterLb for TestAsyncLb {
     fn choose_host(
       &mut self,
-      _context: Option<&dyn cluster::ClusterLbContext>,
+      _context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       cluster::HostSelectionResult::AsyncPending(Box::new(TestAsyncHandle {
@@ -8803,7 +9536,7 @@ fn test_cluster_lb_context_full_workflow() {
   impl cluster::ClusterLb for SniBasedLb {
     fn choose_host(
       &mut self,
-      context: Option<&dyn cluster::ClusterLbContext>,
+      context: Option<&mut dyn cluster::ClusterLbContext>,
       _async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       let ctx = match context {
@@ -8852,7 +9585,7 @@ fn test_cluster_lb_context_full_workflow() {
 
   let mock_completion = cluster::MockEnvoyAsyncHostSelectionComplete::new();
   let mut lb = SniBasedLb;
-  let result = lb.choose_host(Some(&mock_ctx), Box::new(mock_completion));
+  let result = lb.choose_host(Some(&mut mock_ctx), Box::new(mock_completion));
   match result {
     cluster::HostSelectionResult::Selected(host) => assert_eq!(host, 0xABCD as *mut _),
     _ => panic!("Expected Selected"),
@@ -8907,7 +9640,7 @@ fn test_async_host_selection_with_stored_completion() {
   impl cluster::ClusterLb for DnsResolvingLb {
     fn choose_host(
       &mut self,
-      _context: Option<&dyn cluster::ClusterLbContext>,
+      _context: Option<&mut dyn cluster::ClusterLbContext>,
       async_completion: Box<dyn cluster::EnvoyAsyncHostSelectionComplete>,
     ) -> cluster::HostSelectionResult {
       self.pending_completion = Some(async_completion);
@@ -17342,4 +18075,105 @@ fn test_lb_config_timer_and_schedule_forward_to_the_abi() {
   assert!(config.signal_init_complete());
   LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(recorded.get()));
   assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
+}
+
+// The mock reads only the upstream source, key "connection.state", and fields "ip" (the string
+// behind the logger pointer) and "port" (8443).
+fn mock_filter_state_field(
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+) -> Option<String> {
+  if source != abi::envoy_dynamic_module_type_filter_state_source::Upstream
+    || module_buffer_to_string(key) != "connection.state"
+  {
+    return None;
+  }
+  Some(module_buffer_to_string(field))
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+  logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
+) -> bool {
+  assert!(!logger.is_null());
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: std::ptr::null(),
+      length: 0,
+    };
+  }
+  if mock_filter_state_field(source, key, field).as_deref() != Some("ip") {
+    return false;
+  }
+  let value = unsafe { &*(logger as *const String) };
+  unsafe {
+    *result = abi::envoy_dynamic_module_type_envoy_buffer {
+      ptr: value.as_ptr() as *const _,
+      length: value.len(),
+    };
+  }
+  true
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+  logger: abi::envoy_dynamic_module_type_access_logger_envoy_ptr,
+  source: abi::envoy_dynamic_module_type_filter_state_source,
+  key: abi::envoy_dynamic_module_type_module_buffer,
+  field: abi::envoy_dynamic_module_type_module_buffer,
+  result: *mut i64,
+) -> bool {
+  assert!(!logger.is_null());
+  if mock_filter_state_field(source, key, field).as_deref() != Some("port") {
+    return false;
+  }
+  unsafe {
+    *result = 8443;
+  }
+  true
+}
+
+#[test]
+fn test_access_logger_filter_state_fields() {
+  use abi::envoy_dynamic_module_type_filter_state_source::{Stream, Upstream};
+  let key = "connection.state";
+  for ip in ["192.0.2.7", "2001:db8::7", ""] {
+    let mut value = ip.to_owned();
+    let ctx = access_log::LogContext::new(
+      &mut value as *mut String as *mut std::ffi::c_void,
+      access_log::AccessLogType::DownstreamEnd,
+    );
+    let result = ctx
+      .get_filter_state_field_string(Upstream, key, "ip")
+      .unwrap();
+    assert_eq!(ip.as_bytes(), result.as_slice());
+    assert_eq!(value.as_ptr(), result.as_slice().as_ptr());
+    assert_eq!(
+      Some(8443),
+      ctx.get_filter_state_field_int(Upstream, key, "port")
+    );
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "port")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_int(Upstream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, key, "missing")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Upstream, "missing", "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_string(Stream, key, "ip")
+      .is_none());
+    assert!(ctx
+      .get_filter_state_field_int(Stream, key, "port")
+      .is_none());
+  }
 }

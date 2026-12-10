@@ -225,6 +225,7 @@ void RateLimitPolicy::populateDescriptors(const Http::RequestHeaderMap& headers,
 
     if (success) {
       base_descriptor.hits_addend_ = static_cast<uint64_t>(hits_addend);
+      base_descriptor.hits_addend_formatted_ = true;
     } else {
       ENVOY_LOG_EVERY_POW_2(warn, "Invalid hits_addend: {}", hits_addend_value.DebugString());
       return;
