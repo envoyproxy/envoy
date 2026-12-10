@@ -743,9 +743,9 @@ void DecoderImpl::parseSlice(const Buffer::RawSlice& slice) {
     case State::InlineStringQuotedEscapeHex: {
       ENVOY_LOG(trace, "parse slice: InlineStringQuotedEscapeHex: {}", buffer[0]);
 
-      // Exactly two hex digits must follow the escape introducer. Any other byte, including the
+      // Exactly two hex digits must follow the escape marker. Any other byte, including the
       // closing quote or end of line, is a malformed escape. Digits are counted in decoder state,
-      // so a literal x earlier in the token is never misread as the escape introducer.
+      // so a literal x earlier in the token is never misread as the escape marker.
       const auto c = static_cast<unsigned char>(buffer[0]);
       if (!std::isxdigit(c)) {
         throw ProtocolError("invalid hex escape in request");
