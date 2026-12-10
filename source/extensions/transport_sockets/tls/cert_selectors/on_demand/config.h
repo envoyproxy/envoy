@@ -9,6 +9,7 @@
 
 #include "envoy/common/time.h"
 #include "envoy/event/deferred_deletable.h"
+#include "envoy/event/dispatcher_thread_deletable.h"
 #include "envoy/event/timer.h"
 #include "envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3/config.pb.h"
 #include "envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3/config.pb.validate.h"
@@ -124,12 +125,22 @@ using HandleSharedPtr = std::shared_ptr<Handle>;
  * to the boringssl TLS contexts, while applying the parent TLS configuration.
  */
 class SecretManager : public std::enable_shared_from_this<SecretManager>,
+                      public Event::DispatcherThreadDeletable,
                       protected Logger::Loggable<Logger::Id::secret> {
 public:
   SecretManager(const ConfigProto& config,
                 Server::Configuration::GenericFactoryContext& factory_context,
                 AsyncContextFactory&& context_factory);
-  ~SecretManager();
+  ~SecretManager() override;
+
+  /**
+   * Creates a manager that is always destroyed on the main thread. Workers hold references through
+   * the selectors of the TLS contexts that their sockets keep alive, and the manager owns main
+   * thread objects: timers, the thread local slot, and SDS subscriptions.
+   */
+  static std::shared_ptr<SecretManager>
+  create(const ConfigProto& config, Server::Configuration::GenericFactoryContext& factory_context,
+         AsyncContextFactory&& context_factory);
 
   /**
    * Start a subscription to the secret and register a handle on updates.

@@ -162,6 +162,21 @@ SecretManager::SecretManager(const ConfigProto& config,
   }
 }
 
+std::shared_ptr<SecretManager>
+SecretManager::create(const ConfigProto& config,
+                      Server::Configuration::GenericFactoryContext& factory_context,
+                      AsyncContextFactory&& context_factory) {
+  return {new SecretManager(config, factory_context, std::move(context_factory)),
+          [&dispatcher = factory_context.serverFactoryContext().mainThreadDispatcher()](
+              SecretManager* manager) {
+            if (Thread::MainThread::isMainOrTestThread()) {
+              delete manager;
+            } else {
+              dispatcher.deleteInDispatcherThread(Event::DispatcherThreadDeletableConstPtr(manager));
+            }
+          }};
+}
+
 SecretManager::~SecretManager() {
   if (reclaim_timer_ != nullptr) {
     reclaim_timer_->disableTimer();
@@ -538,8 +553,7 @@ absl::Status SecretManager::removeCertificateConfig(absl::string_view secret_nam
   // We cannot remove the subscription caller directly because this is called during a callback
   // which continues later. Instead, we post to the main as a completion.
   factory_context_.mainThreadDispatcher().post(
-      [weak_this = std::weak_ptr<SecretManager>(shared_from_this()),
-       name = std::string(secret_name), expected_generation] {
+      [weak_this = weak_from_this(), name = std::string(secret_name), expected_generation] {
         if (auto that = weak_this.lock(); that) {
           that->doRemoveCertificateConfig(name, expected_generation);
         }
@@ -604,9 +618,8 @@ HandleSharedPtr SecretManager::fetchCertificate(absl::string_view secret_name,
   // the request to fetch a secret. Handle can also be destroyed because the
   // underlying connection is reset, and handshake is cancelled.
   factory_context_.mainThreadDispatcher().post(
-      [weak_this = std::weak_ptr<SecretManager>(shared_from_this()),
-       name = std::string(secret_name), weak_handle = std::weak_ptr<Handle>(handle),
-       tenant_id]() mutable {
+      [weak_this = weak_from_this(), name = std::string(secret_name),
+       weak_handle = std::weak_ptr<Handle>(handle), tenant_id]() mutable {
         auto that = weak_this.lock();
         auto handle = weak_handle.lock();
         if (that && handle) {
@@ -761,7 +774,7 @@ createCertificateSelectorFactory(const Protobuf::Message& proto_config,
   // TLS context config in the lambda will outlive each AsyncSelector, and it
   // is safe to refer to TLS context config by reference.
   auto secret_manager =
-      std::make_shared<SecretManager>(config, factory_context, std::move(context_factory));
+      SecretManager::create(config, factory_context, std::move(context_factory));
   return std::make_unique<SelectorFactory>(*std::move(mapper_factory), std::move(secret_manager));
 }
 } // namespace

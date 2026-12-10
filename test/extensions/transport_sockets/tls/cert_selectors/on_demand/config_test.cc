@@ -52,6 +52,7 @@
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "absl/status/status.h"
@@ -973,6 +974,57 @@ TEST_F(OnDemandSecretManagerTest, DestroySecretManagerReleasesAccumulateGauges) 
 
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
   EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_pending"));
+}
+
+class OnDemandSecretManagerDeletionTest : public OnDemandSecretManagerTest {
+protected:
+  // Creates the selector factory through the production path. Its secret manager holds one pending
+  // prefetch, so `cert_active` reads 1 while the manager is alive.
+  Ssl::TlsCertificateSelectorFactoryPtr createFactory() {
+    registerFakeProvider("prefetch.com");
+    auto factory = create(R"EOF(
+      config_source:
+        ads: {}
+      certificate_mapper:
+        name: static-name
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_mappers.static_name.v3.StaticName
+          name: server
+      prefetch_secret_names: ["prefetch.com"]
+    )EOF");
+    EXPECT_OK(factory);
+    EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+    return std::move(factory).value();
+  }
+};
+
+TEST_F(OnDemandSecretManagerDeletionTest, ReleaseOnTestThreadDeletesSynchronously) {
+  auto factory = createFactory();
+  EXPECT_CALL(factory_context_.server_context_.dispatcher_, deleteInDispatcherThread(_)).Times(0);
+  factory.reset();
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
+}
+
+TEST_F(OnDemandSecretManagerDeletionTest, ReleaseOnOtherThreadDefersDeletionToMainThread) {
+  auto factory = createFactory();
+  Event::DispatcherThreadDeletableConstPtr deletable;
+  EXPECT_CALL(factory_context_.server_context_.dispatcher_, deleteInDispatcherThread(_))
+      .WillOnce([&deletable](Event::DispatcherThreadDeletableConstPtr manager) {
+        deletable = std::move(manager);
+      });
+
+  // The last reference goes away on a thread that is neither the main nor the test thread.
+  Thread::ThreadPtr thread =
+      Thread::threadFactoryForTest().createThread([&factory]() { factory.reset(); });
+  thread->join();
+
+  // The manager is handed to the main dispatcher instead of being destroyed on that thread.
+  ASSERT_NE(nullptr, deletable);
+  EXPECT_EQ(1, gaugeValue("on_demand_secret.cert_active"));
+
+  // The main dispatcher deletes it.
+  deletable.reset();
+  EXPECT_EQ(0, gaugeValue("on_demand_secret.cert_active"));
 }
 
 TEST_F(OnDemandSecretManagerTest, FilterChainUpdateDoesNotLeakSharedGaugesInThreadLocalStore) {

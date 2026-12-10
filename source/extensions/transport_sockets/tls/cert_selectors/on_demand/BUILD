@@ -19,6 +19,7 @@ envoy_cc_extension(
         "//envoy/common:exception_lib",
         "//envoy/common:time_interface",
         "//envoy/event:deferred_deletable",
+        "//envoy/event:dispatcher_thread_deletable",
         "//envoy/event:timer_interface",
         "//envoy/network:transport_socket_interface",
         "//envoy/registry",
