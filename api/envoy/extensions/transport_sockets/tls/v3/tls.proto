@@ -370,7 +370,8 @@ message CommonTlsContext {
   TlsKeyLog key_log = 15;
 
   // Certificate compression (RFC 8879) settings. A listener that enables both algorithms prefers
-  // brotli. On a QUIC listener, every filter chain must use the same settings, and changing them
+  // brotli. On a QUIC listener, every filter chain must use the same effective settings, so an unset
+  // configuration and an explicit ``zlib: true`` are equivalent. Changing the effective settings
   // replaces the listener instead of updating its filter chains in place.
   CertificateCompression certificate_compression = 17;
 }

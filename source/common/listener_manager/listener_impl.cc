@@ -840,13 +840,12 @@ ListenerImpl::buildUdpListenerFactory(const envoy::config::listener::v3::Listene
           "doesn't work with connection balancer.");
     }
     absl::Status creation_status = absl::OkStatus();
-    auto quic_listener_factory = std::make_unique<Quic::ActiveQuicListenerFactory>(
-        config.udp_listener_config().quic_options(), concurrency, quic_stat_names_,
-        validation_visitor_, *listener_factory_context_, creation_status);
-    RETURN_IF_NOT_OK(creation_status);
     auto cert_compression = Quic::ActiveQuicListenerFactory::certCompressionForListener(config);
     RETURN_IF_NOT_OK_REF(cert_compression.status());
-    quic_listener_factory->setCertCompression(*cert_compression);
+    auto quic_listener_factory = std::make_unique<Quic::ActiveQuicListenerFactory>(
+        config.udp_listener_config().quic_options(), concurrency, quic_stat_names_,
+        validation_visitor_, *listener_factory_context_, *cert_compression, creation_status);
+    RETURN_IF_NOT_OK(creation_status);
     udp_listener_config_->listener_factory_ = std::move(quic_listener_factory);
 
     if (config.udp_listener_config().has_udp_packet_packet_writer_config()) {

@@ -1855,6 +1855,7 @@ envoy_cc_test_library(
         "//source/common/quic:active_quic_listener_lib",
         "//source/common/quic:quic_client_factory_lib",
         "//source/common/quic:quic_server_factory_lib",
+        "//source/common/tls:cert_compression_lib",
         "@quiche//:quic_test_tools_session_peer_lib",
     ]) + envoy_select_envoy_mobile_listener([
         "//source/common/listener_manager:listener_manager_lib",

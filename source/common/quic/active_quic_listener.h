@@ -123,11 +123,12 @@ using ActiveQuicListenerPtr = std::unique_ptr<ActiveQuicListener>;
 class ActiveQuicListenerFactory : public Network::ActiveUdpListenerFactory,
                                   Logger::Loggable<Logger::Id::quic> {
 public:
-  ActiveQuicListenerFactory(const envoy::config::listener::v3::QuicProtocolOptions& config,
-                            uint32_t concurrency, QuicStatNames& quic_stat_names,
-                            ProtobufMessage::ValidationVisitor& validation_visitor,
-                            Server::Configuration::ListenerFactoryContext& context,
-                            absl::Status& creation_status);
+  ActiveQuicListenerFactory(
+      const envoy::config::listener::v3::QuicProtocolOptions& config, uint32_t concurrency,
+      QuicStatNames& quic_stat_names, ProtobufMessage::ValidationVisitor& validation_visitor,
+      Server::Configuration::ListenerFactoryContext& context,
+      const Extensions::TransportSockets::Tls::CertCompression::Algorithms& cert_compression,
+      absl::Status& creation_status);
 
   // Network::ActiveUdpListenerFactory.
   Network::ConnectionHandler::ActiveUdpListenerPtr
@@ -147,14 +148,9 @@ public:
 
   static absl::StatusOr<Extensions::TransportSockets::Tls::CertCompression::Algorithms>
   certCompressionForListener(const envoy::config::listener::v3::Listener& config);
-  void setCertCompression(
-      const Extensions::TransportSockets::Tls::CertCompression::Algorithms& cert_compression) {
-    cert_compression_ = cert_compression;
-  }
 
 protected:
-  Extensions::TransportSockets::Tls::CertCompression::Algorithms cert_compression_{
-      Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, /*quic=*/true)};
+  const Extensions::TransportSockets::Tls::CertCompression::Algorithms cert_compression_;
 
   virtual Network::ConnectionHandler::ActiveUdpListenerPtr createActiveQuicListener(
       Runtime::Loader& runtime, uint32_t worker_index, uint32_t concurrency,

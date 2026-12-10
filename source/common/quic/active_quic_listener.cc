@@ -322,8 +322,11 @@ void ActiveQuicListener::onCloseIdleHttpConnections(bool is_saturated) {
 ActiveQuicListenerFactory::ActiveQuicListenerFactory(
     const envoy::config::listener::v3::QuicProtocolOptions& config, uint32_t concurrency,
     QuicStatNames& quic_stat_names, ProtobufMessage::ValidationVisitor& validation_visitor,
-    Server::Configuration::ListenerFactoryContext& context, absl::Status& creation_status)
-    : concurrency_(concurrency), enabled_(config.enabled()), quic_stat_names_(quic_stat_names),
+    Server::Configuration::ListenerFactoryContext& context,
+    const Extensions::TransportSockets::Tls::CertCompression::Algorithms& cert_compression,
+    absl::Status& creation_status)
+    : cert_compression_(cert_compression), concurrency_(concurrency), enabled_(config.enabled()),
+      quic_stat_names_(quic_stat_names),
       packets_to_read_to_connection_count_ratio_(
           PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, packets_to_read_to_connection_count_ratio,
                                           DEFAULT_PACKETS_TO_READ_PER_CONNECTION)),

@@ -981,7 +981,9 @@ private:
       Network::UdpListenerWorkerRouterImpl listener_worker_router_;
     };
 
-    FakeListener(FakeUpstream& parent, bool is_quic = false);
+    FakeListener(FakeUpstream& parent,
+                 const Network::DownstreamTransportSocketFactory& transport_socket_factory,
+                 bool is_quic = false);
     ~FakeListener() override;
 
     UdpListenerConfigImpl udp_listener_config_;

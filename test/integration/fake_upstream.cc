@@ -19,6 +19,7 @@
 
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/active_quic_listener.h"
+#include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/quic/server_codec_impl.h"
 
 #include "quiche/quic/test_tools/quic_session_peer.h"
@@ -45,7 +46,9 @@ using testing::AssertionSuccess;
 
 namespace Envoy {
 
-FakeUpstream::FakeListener::FakeListener(FakeUpstream& parent, bool is_quic)
+FakeUpstream::FakeListener::FakeListener(
+    FakeUpstream& parent, const Network::DownstreamTransportSocketFactory& transport_socket_factory,
+    bool is_quic)
     : parent_(parent), name_("fake_upstream"), init_manager_(nullptr),
       listener_info_(std::make_shared<testing::NiceMock<Network::MockListenerInfo>>()) {
   if (is_quic) {
@@ -54,13 +57,18 @@ FakeUpstream::FakeListener::FakeListener(FakeUpstream& parent, bool is_quic)
     context_ =
         std::make_unique<testing::NiceMock<Server::Configuration::MockListenerFactoryContext>>();
     auto creation_status = absl::OkStatus();
+    const auto& quic_factory =
+        dynamic_cast<const Quic::QuicServerTransportSocketFactory&>(transport_socket_factory);
     udp_listener_config_.listener_factory_ = std::make_unique<Quic::ActiveQuicListenerFactory>(
         parent_.quic_options_, 1, parent_.quic_stat_names_, parent_.validation_visitor_, *context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms(
+            quic_factory.certificateCompression(), true),
         creation_status);
     ASSERT(creation_status.ok());
     // Initialize QUICHE flags.
     quiche::FlagRegistry::getInstance();
 #else
+    UNREFERENCED_PARAMETER(transport_socket_factory);
     ASSERT(false, "Running a test that requires QUIC without compiling QUIC");
 #endif
   } else {
@@ -796,7 +804,7 @@ FakeUpstream::FakeUpstream(Network::DownstreamTransportSocketFactoryPtr&& transp
       dispatcher_(api_->allocateDispatcher("fake_upstream")),
       handler_(new Server::ConnectionHandlerImpl(*dispatcher_, 0)), config_(config),
       read_disable_on_new_connection_(true), enable_half_close_(config.enable_half_close_),
-      listener_(*this, http_type_ == Http::CodecType::HTTP3),
+      listener_(*this, *transport_socket_factory, http_type_ == Http::CodecType::HTTP3),
       filter_chain_(Network::Test::createEmptyFilterChain(std::move(transport_socket_factory))),
       stats_scope_(stats_store_.createScope("test_server_scope")) {
   socket_factories_.emplace_back(std::make_unique<FakeListenSocketFactory>(socket_));

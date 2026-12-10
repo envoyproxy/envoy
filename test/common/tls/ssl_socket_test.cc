@@ -10037,82 +10037,73 @@ BORINGSSL_TEST_P(SslSocketTest, AsyncCustomCertValidatorFails) {
                                  .setExpectedVerifyErrorCode(X509_V_ERR_CERT_REVOKED));
 }
 
-// Test that TLS handshakes succeed when certificate compression is enabled via runtime flag.
-// This verifies the certificate compression feature (RFC 8879) integration with brotli, zstd,
-// and zlib algorithms when the runtime flag is enabled.
-TEST_P(SslSocketTest, CertificateCompressionEnabled) {
+void testCertificateCompression(Network::Address::IpVersion version,
+                                absl::string_view server_compression,
+                                absl::string_view client_compression) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
+  auto* server_common_context = server_tls_context.mutable_common_tls_context();
+  auto* server_cert = server_common_context->add_tls_certificates();
+  server_cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  server_cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  if (!server_compression.empty()) {
+    TestUtility::loadFromYaml(std::string(server_compression),
+                              *server_common_context->mutable_certificate_compression());
+  }
+  updateFilterChain(server_tls_context, *listener.add_filter_chains());
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
+  if (!client_compression.empty()) {
+    TestUtility::loadFromYaml(
+        std::string(client_compression),
+        *client_tls_context.mutable_common_tls_context()->mutable_certificate_compression());
+  }
+  TestUtilOptionsV2 test_options(listener, client_tls_context, true, version);
+  testUtilV2(test_options.setClientTlsVersion(TlsParameters::TLSv1_3));
+}
+
+BORINGSSL_TEST_P(SslSocketTest, CertificateCompressionBothAlgorithms) {
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      {
+        testCertificateCompression(version_, "{brotli: true, zlib: true}",
+                                   "{brotli: true, zlib: true}");
+      });
+}
+
+TEST_P(SslSocketTest, CertificateCompressionNoSharedAlgorithm) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    testCertificateCompression(version_, "{brotli: true, zlib: false}",
+                               "{brotli: false, zlib: true}");
+  });
+}
+
+TEST_P(SslSocketTest, CertificateCompressionDefaultBehavior) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful",
+                          { testCertificateCompression(version_, "", ""); });
+}
+
+BORINGSSL_TEST_P(SslSocketTest, CertificateCompressionRuntimeEnabled) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_compression_brotli", "true"}});
-
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed with compression algorithms registered.
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({{"trace", "Cert brotli compression successful"},
+                                  {"trace", "Cert brotli decompression successful"}}),
+      { testCertificateCompression(version_, "", ""); });
 }
 
-// Test that TLS handshakes succeed with certificate compression disabled (default behavior).
-// This verifies backward compatibility when the runtime flag is disabled.
-TEST_P(SslSocketTest, CertificateCompressionDisabled) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues(
-      {{"envoy.reloadable_features.tls_certificate_compression_brotli", "false"}});
-
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed without compression algorithms (backward compatibility).
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, CertificateCompressionIgnoredWithOpenSsl) {
+  EXPECT_LOG_NOT_CONTAINS("trace", "compression successful", {
+    testCertificateCompression(version_, "{brotli: true, zlib: true}",
+                               "{brotli: true, zlib: true}");
+  });
 }
-
-// Test that TLS handshakes succeed under the production default, without any runtime override.
-// The brotli certificate compression runtime flag defaults to disabled, so this verifies that
-// the default (no override) code path produces a working handshake and guards against an
-// accidental re-flip of the runtime guard.
-TEST_P(SslSocketTest, CertificateCompressionDefaultBehavior) {
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
-  envoy::extensions::transport_sockets::tls::v3::TlsCertificate* server_cert =
-      server_tls_context.mutable_common_tls_context()->add_tls_certificates();
-  server_cert->mutable_certificate_chain()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  server_cert->mutable_private_key()->set_filename(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
-
-  updateFilterChain(server_tls_context, *filter_chain);
-
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client_tls_context;
-
-  // TLS handshake should succeed using the default (brotli compression disabled) configuration.
-  TestUtilOptionsV2 test_options(listener, client_tls_context, /*expect_success=*/true, version_);
-  testUtilV2(test_options);
-}
+#endif
 
 #if ENVOY_PLATFORM_ENABLE_SEND_RST
 // Verify that when a peer aborts the connection with a TCP RST (via Network::ConnectionCloseType::

@@ -228,6 +228,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<TestActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -438,49 +439,6 @@ protected:
 INSTANTIATE_TEST_SUITE_P(ActiveQuicListenerTests, ActiveQuicListenerTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
-
-envoy::config::listener::v3::Listener
-quicListenerWithCompression(const std::vector<std::string>& compression_settings) {
-  envoy::config::listener::v3::Listener config;
-  config.set_name("quic");
-  for (const std::string& compression : compression_settings) {
-    TestUtility::loadFromYaml(fmt::format(R"EOF(
-transport_socket:
-  name: envoy.transport_sockets.quic
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport
-    downstream_tls_context:
-      common_tls_context:
-        certificate_compression: {}
-)EOF",
-                                          compression),
-                              *config.add_filter_chains());
-  }
-  return config;
-}
-
-TEST(ActiveQuicListenerCertCompressionTest, DefaultsToZlib) {
-  auto result = ActiveQuicListenerFactory::certCompressionForListener(
-      quicListenerWithCompression({"{}", "{}"}));
-  ASSERT_TRUE(result.ok());
-  EXPECT_FALSE(result->brotli);
-  EXPECT_TRUE(result->zlib);
-}
-
-TEST(ActiveQuicListenerCertCompressionTest, FilterChainsThatAgree) {
-  auto result = ActiveQuicListenerFactory::certCompressionForListener(
-      quicListenerWithCompression({"{brotli: true}", "{brotli: true, zlib: true}"}));
-  ASSERT_TRUE(result.ok());
-  EXPECT_TRUE(result->brotli);
-  EXPECT_TRUE(result->zlib);
-}
-
-TEST(ActiveQuicListenerCertCompressionTest, FilterChainsThatDisagree) {
-  auto result = ActiveQuicListenerFactory::certCompressionForListener(
-      quicListenerWithCompression({"{zlib: false}", "{}"}));
-  EXPECT_EQ(result.status().message(),
-            "All filter chains of QUIC listener 'quic' must use the same certificate_compression");
-}
 
 TEST_P(ActiveQuicListenerTest, ReceiveCHLO) {
   initialize();
@@ -806,6 +764,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<ActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -855,9 +814,10 @@ protected:
         options.mutable_connection_id_generator_config()->mutable_typed_config()->PackFrom(
             test::common::config::DummyConfig());
 
-    return std::make_unique<ActiveQuicListenerFactory>(options, concurrency, quic_stat_names_,
-                                                       validation_visitor_, listener_context_,
-                                                       creation_status);
+    return std::make_unique<ActiveQuicListenerFactory>(
+        options, concurrency, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
+        creation_status);
   }
 
   void makeCidGeneratorFactory(absl::StatusOr<Network::Socket::OptionConstSharedPtr> option) {

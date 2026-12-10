@@ -224,6 +224,34 @@ public:
     });
   }
 
+  void configureCertificateCompression(
+      const envoy::extensions::transport_sockets::tls::v3::CertificateCompression& compression,
+      ConfigHelper* config_helper = nullptr) {
+    if (config_helper == nullptr) {
+      config_helper = &config_helper_;
+    }
+    config_helper->addConfigModifier(
+        [compression](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+          auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+          const auto update_filter_chain = [&compression](auto& filter_chain) {
+            auto* transport_socket = filter_chain.mutable_transport_socket();
+            auto quic_config = MessageUtil::anyConvert<
+                envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport>(
+                transport_socket->typed_config());
+            *quic_config.mutable_downstream_tls_context()
+                 ->mutable_common_tls_context()
+                 ->mutable_certificate_compression() = compression;
+            std::ignore = transport_socket->mutable_typed_config()->PackFrom(quic_config);
+          };
+          for (auto& filter_chain : *listener->mutable_filter_chains()) {
+            update_filter_chain(filter_chain);
+          }
+          if (listener->has_default_filter_chain()) {
+            update_filter_chain(*listener->mutable_default_filter_chain());
+          }
+        });
+  }
+
   Network::ClientConnectionPtr makeClientConnectionWithOptions(
       uint32_t port, const Network::ConnectionSocket::OptionsSharedPtr& options) override {
     // Setting socket options is not supported.

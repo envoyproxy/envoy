@@ -69,6 +69,11 @@ public:
 
   bool requiresClientCertificate() const { return config_->requireClientCertificate(); }
 
+  const envoy::extensions::transport_sockets::tls::v3::CertificateCompression&
+  certificateCompression() const {
+    return config_->certificateCompression();
+  }
+
   // True when a validation context is configured, independent of `requiresClientCertificate()`.
   bool clientCertificateValidationConfigured() const {
     return config_->validationContextConfigured();
