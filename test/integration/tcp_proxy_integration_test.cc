@@ -20,6 +20,7 @@
 
 #include "test/config/integration/certs/clientcert_hash.h"
 #include "test/integration/fake_access_log.h"
+#include "test/integration/socket_interface_swap.h"
 #include "test/integration/ssl_utility.h"
 #include "test/integration/tcp_proxy_integration.h"
 #include "test/integration/tcp_proxy_integration_test.pb.h"
@@ -732,6 +733,110 @@ TEST_P(TcpProxyIntegrationTest, DownstreamRstPropagation) {
   ASSERT_TRUE(fake_upstream_connection->waitForRstDisconnect());
 }
 #endif
+
+class TcpProxyConnectionAbortedIntegrationTest : public TcpProxyIntegrationTest {
+public:
+  // Proxies one write that fails on the upstream socket with ECONNABORTED, as a write to a socket
+  // the host aborted does, and sets log_result to the upstream detected close type and the
+  // response flags. A RST closes both connections at once, and a FIN half closes each of them.
+  void proxyAbortedUpstreamWrite(bool expect_rst, std::string& log_result) {
+    SocketInterfaceSwap socket_swap(Network::Socket::Type::Stream);
+    const std::string access_log_path = TestEnvironment::temporaryPath(
+        fmt::format("access_log{}{}.txt", version_ == Network::Address::IpVersion::v4 ? "v4" : "v6",
+                    TestUtility::uniqueFilename()));
+    config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* config_blob = bootstrap.mutable_static_resources()
+                              ->mutable_listeners(0)
+                              ->mutable_filter_chains(0)
+                              ->mutable_filters(0)
+                              ->mutable_typed_config();
+      auto tcp_proxy_config =
+          MessageUtil::anyConvert<envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy>(
+              *config_blob);
+      auto* access_log = tcp_proxy_config.add_access_log();
+      access_log->set_name("accesslog");
+      envoy::extensions::access_loggers::file::v3::FileAccessLog access_log_config;
+      access_log_config.set_path(access_log_path);
+      access_log_config.mutable_log_format()->mutable_text_format_source()->set_inline_string(
+          "%UPSTREAM_DETECTED_CLOSE_TYPE% %RESPONSE_FLAGS%");
+      std::ignore = access_log->mutable_typed_config()->PackFrom(access_log_config);
+      std::ignore = config_blob->PackFrom(tcp_proxy_config);
+    });
+    initialize();
+
+    IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
+    FakeRawConnectionPtr fake_upstream_connection;
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+    socket_swap.write_matcher_->setDestinationPort(
+        fake_upstreams_[0]->localAddress()->ip()->port());
+    socket_swap.write_matcher_->setWriteOverride(
+        Network::IoSocketError::create(SOCKET_ERROR_CONNABORTED));
+    // The reset can reach the client before the write returns, so the write is not verified.
+    ASSERT_TRUE(tcp_client->write("hello", false, false));
+
+    if (expect_rst) {
+      tcp_client->waitForDisconnect();
+      ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+    } else {
+      tcp_client->waitForHalfClose();
+      tcp_client->close();
+      ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+      ASSERT_TRUE(fake_upstream_connection->close());
+      ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+    }
+    socket_swap.write_matcher_->setWriteOverride(Api::IoError::none());
+    log_result = waitForAccessLog(access_log_path);
+    // Shut down the server before the socket interface swap goes out of scope.
+    test_server_.reset();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, TcpProxyConnectionAbortedIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+// The aborted upstream ends as a reset, so the proxy sets the UR response flag and closes the
+// downstream connection with an abortive close, which sends a RST only where the platform supports
+// one.
+TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsReset) {
+  std::string log_result;
+  ASSERT_NO_FATAL_FAILURE(
+      proxyAbortedUpstreamWrite(ENVOY_PLATFORM_ENABLE_SEND_RST == 1, log_result));
+  EXPECT_EQ("RemoteReset UR", log_result);
+}
+
+// Only a platform that sends a RST on an abortive close propagates a downstream reset upstream.
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
+// The aborted downstream ends as a reset, so the proxy resets the upstream connection.
+TEST_P(TcpProxyConnectionAbortedIntegrationTest, DownstreamAbortResetsUpstream) {
+  SocketInterfaceSwap socket_swap(Network::Socket::Type::Stream);
+  initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  socket_swap.write_matcher_->setSourcePort(lookupPort("tcp_proxy"));
+  socket_swap.write_matcher_->setWriteOverride(
+      Network::IoSocketError::create(SOCKET_ERROR_CONNABORTED));
+  ASSERT_TRUE(fake_upstream_connection->write("hello"));
+
+  ASSERT_TRUE(fake_upstream_connection->waitForRstDisconnect());
+  tcp_client->waitForDisconnect();
+  socket_swap.write_matcher_->setWriteOverride(Api::IoError::none());
+  // Shut down the server before the socket interface swap goes out of scope.
+  test_server_.reset();
+}
+#endif
+
+TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsNotResetWhenGuardDisabled) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.report_connection_aborted_as_reset",
+                                    "false");
+  std::string log_result;
+  ASSERT_NO_FATAL_FAILURE(proxyAbortedUpstreamWrite(false, log_result));
+  EXPECT_EQ("Normal -", log_result);
+}
 
 // Verifies that access log value for `UPSTREAM_LOCAL_CLOSE_REASON` matches
 // the failure message when there is a session idle timeout.

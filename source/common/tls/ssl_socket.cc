@@ -255,11 +255,15 @@ void SslSocket::drainErrorQueue() {
         saw_cert_verify_failed = true;
       }
     } else if (ERR_GET_LIB(err) == ERR_LIB_SYS) {
-      if (ERR_GET_REASON(err) == ECONNRESET) {
+      if (ERR_GET_REASON(err) == ECONNRESET ||
+          (ERR_GET_REASON(err) == ECONNABORTED &&
+           Runtime::runtimeFeatureEnabled(
+               "envoy.reloadable_features.report_connection_aborted_as_reset"))) {
         // Only a candidate: any other queued error (TLS protocol failure or
         // unrelated syscall error) is by definition the root cause, and the
-        // trailing peer-originated RST is just the symptom. The final decision
-        // is made after the loop has visited every queued error.
+        // trailing reset, a RST from the peer or the abort of a socket by the
+        // kernel, is just the symptom. The final decision is made after the
+        // loop has visited every queued error.
         saw_econnreset = true;
         is_econnreset = true;
       }
@@ -287,10 +291,10 @@ void SslSocket::drainErrorQueue() {
     return;
   }
 
-  // Surface a peer-originated RST (pushed onto the queue by io_handle_bio's SO_ERROR probe)
-  // only when no other error was queued. Any other queued error means the disconnect was
-  // caused by that error and the trailing RST is just the peer's reaction; reporting the
-  // RST as the transport error would clobber the more diagnostic
+  // Surface a lone reset, such as a peer-originated RST that io_handle_bio's SO_ERROR probe
+  // queues, only when no other error was queued. Any other queued error means the disconnect was
+  // caused by that error and the trailing reset is just its symptom; reporting the
+  // reset as the transport error would clobber the more diagnostic
   // ``transport failure reason: TLS_error:...`` signal operators rely on (issue #45011).
   if (saw_econnreset && !saw_non_econnreset_error &&
       Runtime::runtimeFeatureEnabled(
