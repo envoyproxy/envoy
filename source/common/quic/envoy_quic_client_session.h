@@ -13,6 +13,7 @@
 #include "source/common/quic/scone_state.h"
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/types/span.h"
 #include "quiche/quic/core/http/quic_spdy_client_session.h"
 
 namespace Envoy {
@@ -90,7 +91,8 @@ public:
   // quic::QuicSpdySession
   // Overridden to flush WebTransport CONNECT requests that were deferred until the peer's HTTP/3
   // SETTINGS arrived. See registerStreamWaitingForSettings().
-  bool OnSettingsFrame(const quic::SettingsFrame& frame) override;
+  bool OnSettingsFrame(const quic::SettingsFrame& frame,
+                       absl::Span<const uint64_t> wire_order) override;
 
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   // Registers/unregisters a client stream that buffered a WebTransport CONNECT request in
@@ -165,6 +167,9 @@ protected:
 
 private:
   uint64_t streamsAvailable();
+  // Updates the cluster's TLS handshake stats (ssl.handshake, ssl.ciphers, ...) like a TCP TLS
+  // connection does.
+  void logTlsHandshake();
 
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   // IDs of client streams that buffered a WebTransport CONNECT request awaiting the peer's HTTP/3
@@ -181,6 +186,8 @@ private:
   bool disable_keepalive_{false};
   Network::TransportSocketOptionsConstSharedPtr transport_socket_options_;
   OptRef<QuicTransportSocketFactoryBase> transport_socket_factory_;
+  // The same factory as transport_socket_factory_, for access to its client context.
+  OptRef<Network::UpstreamTransportSocketFactory> upstream_transport_socket_factory_;
   std::vector<std::string> configured_alpns_;
   quic::HttpDatagramSupport http_datagram_support_ = quic::HttpDatagramSupport::kNone;
   const bool session_handles_migration_;

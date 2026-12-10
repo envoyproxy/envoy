@@ -20,7 +20,7 @@ The listener limits apply to how much raw data will be read per read() call from
 downstream, as well as how much data may be buffered in userspace between Envoy
 and downstream.
 
-The listener limits are also propogated to the HttpConnectionManager, and applied on a per-stream
+The listener limits are also propagated to the HttpConnectionManager, and applied on a per-stream
 basis to HTTP/1.1 L7 buffers described below. As such they limit the size of HTTP/1 requests and
 response bodies that can be buffered. For HTTP/2 and HTTP/3, as many streams can be multiplexed over one
 connection, the L7 and L4 buffer limits can be tuned separately, and the configuration option
@@ -37,37 +37,9 @@ The following code block shows how to adjust all three fields mentioned above, t
 the only one which needs to be amended is the listener
 :ref:`per_connection_buffer_limit_bytes <envoy_v3_api_field_config.listener.v3.Listener.per_connection_buffer_limit_bytes>`
 
-.. code-block:: yaml
-
-  static_resources:
-    listeners:
-      name: http
-      address:
-        socket_address:
-          address: '::1'
-          portValue: 0
-      filter_chains:
-        filters:
-          name: envoy.filters.network.http_connection_manager
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-            http2_protocol_options:
-              initial_stream_window_size: 65535
-            route_config: {}
-            codec_type: HTTP2
-            http_filters: []
-            stat_prefix: config_test
-      per_connection_buffer_limit_bytes: 1024
-    clusters:
-      name: cluster_0
-      connect_timeout: 5s
-      per_connection_buffer_limit_bytes: 1024
-      load_assignment:
-        cluster_name: some_service
-        endpoints:
-          - lb_endpoints:
-            - endpoint:
-                address:
-                  socket_address:
-                    address: ::1
-                    port_value: 46685
+.. yamlinclude:: _include/flow-control.yaml
+    :emphasize:
+       static_resources.listeners[name=listener_0].per_connection_buffer_limit_bytes
+       static_resources.listeners[name=listener_0]
+          filter_chains[0].filters[0].typed_config.http2_protocol_options
+       static_resources.clusters[name=service].per_connection_buffer_limit_bytes

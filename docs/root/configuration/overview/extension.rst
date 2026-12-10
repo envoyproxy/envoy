@@ -10,12 +10,11 @@ optional and can be used as an identifier or as an annotation for the
 particular instance of the extension configuration. For example, the following
 filter configuration snippet is permitted:
 
-.. literalinclude:: _include/extensions/without-type-url.yaml
-   :language: yaml
-   :lines: 14-33
-   :linenos:
-   :lineno-start: 14
-   :caption: :download:`extensions-demo.yaml <_include/extensions/without-type-url.yaml>`
+.. yamlinclude:: _include/extensions/without-type-url.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=front-http-proxy]
 
 In case the control plane lacks the schema definitions for an extension,
 ``xds.type.v3.TypedStruct`` should be used as a generic container. The type URL
@@ -23,12 +22,11 @@ inside it is then used by a client to convert the contents to a typed
 configuration resource. For example, the above example could be written as
 follows:
 
-.. literalinclude:: _include/extensions/with-type-url.yaml
-   :language: yaml
-   :lines: 14-37
-   :linenos:
-   :lineno-start: 14
-   :caption: :download:`extensions-demo-with-type-url.yaml <_include/extensions/with-type-url.yaml>`
+.. yamlinclude:: _include/extensions/with-type-url.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=front-http-proxy]
 
 .. _config_overview_extension_discovery:
 
@@ -39,6 +37,14 @@ Extension configuration can be supplied dynamically from an :ref:`xDS
 management server<xds_protocol>` using :ref:`ExtensionConfiguration discovery
 service<envoy_v3_api_file_envoy/service/extension/v3/config_discovery.proto>`.
 The name field in the extension configuration acts as the resource identifier.
+
+Bootstrap dynamic modules
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+:ref:`Bootstrap dynamic modules <config_bootstrap_extensions_dynamic_modules_ecds>` can subscribe
+to ECDS. Their ADS and xDS-TP names cannot be shared with another bootstrap module. Filter ECDS
+subscriptions conflict with bootstrap subscriptions only on ADS. The first subscriber keeps
+the name until its subscription ends; later conflicting subscriptions are refused.
 
 Listener filters
 ^^^^^^^^^^^^^^^^

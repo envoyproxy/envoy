@@ -96,6 +96,7 @@ envoy_cc_library(
     deps = [
         ":upstream_interface",
         "//envoy/router:router_interface",
+        "//envoy/server:upstream_factory_context_interface",
         "//envoy/upstream:types_interface",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
     ],
@@ -135,6 +136,7 @@ envoy_cc_library(
         "//envoy/stream_info:stream_info_interface",
         "//envoy/upstream:types_interface",
         "//envoy/upstream:upstream_interface",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )
 
@@ -207,6 +209,7 @@ envoy_cc_library(
         "//envoy/ssl:context_interface",
         "//envoy/ssl:context_manager_interface",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )
 

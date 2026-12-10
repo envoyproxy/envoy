@@ -35,7 +35,7 @@ message Certificate {
   repeated CertificateDetails cert_chain = 2;
 }
 
-// [#next-free-field: 8]
+// [#next-free-field: 9]
 message CertificateDetails {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.admin.v2alpha.CertificateDetails";
@@ -50,6 +50,16 @@ message CertificateDetails {
 
   // Path of the certificate.
   string path = 1;
+
+  // Name of the certificate in the certificate statistics, ``ssl.certificate.<name>.*``: the
+  // :ref:`name <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsCertificate.name>` of a
+  // TLS certificate, or of the :ref:`validation context
+  // <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CertificateValidationContext.name>` of a
+  // CA certificate, if configured, or else the name of the SDS secret or a generated name. The
+  // :ref:`SPIFFE validator <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.SPIFFECertValidatorConfig>`
+  // appends ``_<index>`` to the name for each of its CA certificates. Empty if the certificate has
+  // no statistics.
+  string name = 8;
 
   // Certificate Serial Number.
   string serial_number = 2;

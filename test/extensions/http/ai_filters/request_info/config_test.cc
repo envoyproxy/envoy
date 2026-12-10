@@ -154,6 +154,26 @@ TEST(RequestInfoConfigTest, RejectsPerValueCapAboveTotalCap) {
   EXPECT_TRUE(factory.createAiFilterFactory(proto, context, *stats_store.rootScope()).ok());
 }
 
+// Defaults are not charged per request, so they are held to the per-value cap at load.
+TEST(RequestInfoConfigTest, RejectsOnMissingLargerThanPerValueCap) {
+  RequestInfoFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  NiceMock<Stats::MockIsolatedStatsStore> stats_store;
+  envoy::extensions::http::ai_filters::request_info::v3::RequestInfo proto;
+  auto& rule = *proto.mutable_extraction()->add_rules();
+  rule.add_path("tier");
+  rule.mutable_on_missing()->set_string_value(std::string(5000, 'x'));
+
+  const auto rejected = factory.createAiFilterFactory(proto, context, *stats_store.rootScope());
+  EXPECT_FALSE(rejected.ok());
+  EXPECT_THAT(
+      std::string(rejected.status().message()),
+      testing::HasSubstr("rule 'tier' on_missing (5003 bytes) exceeds max_value_bytes (4096)"));
+
+  proto.mutable_extraction()->mutable_limits()->mutable_max_value_bytes()->set_value(8192);
+  EXPECT_TRUE(factory.createAiFilterFactory(proto, context, *stats_store.rootScope()).ok());
+}
+
 // The extraction namespace follows the typed one unless set.
 TEST(RequestInfoConfigTest, ExtractionNamespaceFollowsTypedNamespace) {
   NiceMock<Stats::MockIsolatedStatsStore> stats_store;

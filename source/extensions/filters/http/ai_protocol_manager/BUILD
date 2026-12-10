@@ -64,16 +64,17 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "buffer_manager_lib",
-    srcs = ["buffer_manager.cc"],
-    hdrs = ["buffer_manager.h"],
+    name = "filter_chain_bridge_lib",
+    srcs = ["filter_chain_bridge.cc"],
+    hdrs = ["filter_chain_bridge.h"],
     deps = [
-        ":external_buffer_interface",
+        ":stats_lib",
         "//envoy/buffer:buffer_interface",
         "//envoy/common:pure_lib",
         "//envoy/event:dispatcher_interface",
+        "//envoy/http:codes_interface",
         "//envoy/http:filter_interface",
-        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
         "//source/common/common:logger_lib",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/functional:any_invocable",
@@ -81,14 +82,83 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
-    name = "filter_chain_bridge_lib",
-    srcs = ["filter_chain_bridge.cc"],
-    hdrs = ["filter_chain_bridge.h"],
+    name = "filter_chain_awaitables_lib",
+    srcs = ["filter_chain_awaitables.cc"],
+    hdrs = ["filter_chain_awaitables.h"],
     deps = [
-        ":buffer_manager_lib",
-        ":stats_lib",
-        "//envoy/http:codes_interface",
-        "//envoy/http:filter_interface",
+        ":filter_chain_bridge_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:schedulable_cb_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/coroutine:leaf_awaitable_lib",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+envoy_cc_library(
+    name = "chain_writer_lib",
+    srcs = ["chain_writer.cc"],
+    hdrs = ["chain_writer.h"],
+    deps = [
+        ":filter_chain_awaitables_lib",
+        ":filter_chain_bridge_lib",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/coroutine:leaf_awaitable_lib",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+envoy_cc_library(
+    name = "payload_reader_lib",
+    srcs = ["payload_reader.cc"],
+    hdrs = ["payload_reader.h"],
+    deps = [
+        ":external_buffer_interface",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/coroutine:leaf_awaitable_lib",
+        "//source/common/coroutine:semaphore_lib",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+envoy_cc_library(
+    name = "stream_payload_lib",
+    srcs = ["stream_payload.cc"],
+    hdrs = ["stream_payload.h"],
+    deps = [
+        ":chain_writer_lib",
+        ":payload_reader_lib",
+        "//envoy/buffer:buffer_interface",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "@abseil-cpp//absl/status",
+    ],
+)
+
+envoy_cc_library(
+    name = "buffer_manager_lib",
+    srcs = ["buffer_manager.cc"],
+    hdrs = ["buffer_manager.h"],
+    deps = [
+        ":external_buffer_interface",
+        ":filter_chain_bridge_lib",
+        "//envoy/buffer:buffer_interface",
+        "//envoy/event:schedulable_cb_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/common:logger_lib",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/status",
     ],
 )
 
@@ -107,6 +177,7 @@ envoy_cc_library(
     srcs = ["uri_pattern.cc"],
     hdrs = ["uri_pattern.h"],
     deps = [
+        "//source/common/http:header_utility_lib",
         "//source/common/http:path_utility_lib",
         "//source/extensions/path/uri_template_lib",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -124,14 +195,30 @@ envoy_cc_library(
     hdrs = ["llm_binding.h"],
     deps = [
         ":uri_pattern_lib",
+        "//source/common/http:header_utility_lib",
         "//source/common/protobuf",
         "//source/common/protobuf:utility_lib",
+        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/type/ai/v3:pkg_cc_proto",
+        "@nlohmann_json//:json",
+    ],
+)
+
+envoy_cc_library(
+    name = "api_bindings_lib",
+    srcs = ["api_bindings.cc"],
+    hdrs = ["api_bindings.h"],
+    deps = [
+        ":llm_binding_lib",
+        ":token_usage_lib",
+        ":uri_pattern_lib",
+        "//source/common/common:macros",
+        "@abseil-cpp//absl/strings",
         "@nlohmann_json//:json",
     ],
 )
@@ -230,8 +317,10 @@ envoy_cc_library(
     hdrs = ["schema.h"],
     deps = [
         ":json_with_ext_buf_lib",
+        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
         "@nlohmann_json//:json",
     ],
 )
@@ -241,6 +330,7 @@ envoy_cc_library(
     srcs = ["transcoding_engine.cc"],
     hdrs = ["transcoding_engine.h"],
     deps = [
+        ":api_bindings_lib",
         ":json_with_ext_buf_lib",
         ":llm_binding_lib",
         ":llm_protocol_adapters_lib",
@@ -263,6 +353,7 @@ envoy_cc_library(
     hdrs = ["ai_request.h"],
     deps = [
         ":json_with_ext_buf_lib",
+        ":llm_binding_lib",
         ":token_usage_lib",
         "@nlohmann_json//:json",
     ],
@@ -420,6 +511,7 @@ envoy_cc_library(
     hdrs = ["request_filter_manager.h"],
     deps = [
         ":ai_filter_lib",
+        ":ai_filter_state_lib",
         ":ai_request_lib",
         ":buffer_manager_lib",
         ":filter_pipeline_lib",
@@ -469,6 +561,7 @@ envoy_cc_library(
     deps = [
         ":ai_filter_lib",
         ":ai_filter_state_lib",
+        ":api_bindings_lib",
         ":buffer_manager_lib",
         ":external_buffer_interface",
         ":filter_chain_bridge_lib",

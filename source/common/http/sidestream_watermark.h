@@ -1,6 +1,13 @@
 #pragma once
 
+#include <algorithm>
+
 #include "envoy/http/async_client.h"
+
+#include "source/common/common/assert.h"
+#include "source/common/runtime/runtime_features.h"
+
+#include "absl/container/inlined_vector.h"
 
 namespace Envoy {
 namespace Http {
@@ -9,7 +16,8 @@ namespace Http {
  * Sidestream watermark callback implementation for stream filter that either handles decoding only
  * or handles both encoding and decoding.
  */
-class StreamFilterSidestreamWatermarkCallbacks : public Http::SidestreamWatermarkCallbacks {
+class StreamFilterSidestreamWatermarkCallbacks : public Http::SidestreamWatermarkCallbacks,
+                                                 public Http::DownstreamWatermarkCallbacks {
 public:
   void onSidestreamAboveHighWatermark() final {
     // Sidestream push back downstream, if callback is configured.
@@ -33,9 +41,93 @@ public:
     }
   }
 
-  void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) final {}
+  // Http::DownstreamWatermarkCallbacks
+  void onAboveWriteBufferHighWatermark() final {
+    ++downstream_high_watermark_count_;
+    for (auto* callbacks : downstream_watermark_callbacks_) {
+      callbacks->onAboveWriteBufferHighWatermark();
+    }
+  }
 
-  void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) final {}
+  void onBelowWriteBufferLowWatermark() final {
+    ASSERT(downstream_high_watermark_count_ > 0);
+    --downstream_high_watermark_count_;
+    auto callbacks_copy = downstream_watermark_callbacks_;
+    for (auto* callbacks : callbacks_copy) {
+      if (std::find(downstream_watermark_callbacks_.begin(), downstream_watermark_callbacks_.end(),
+                    callbacks) != downstream_watermark_callbacks_.end()) {
+        callbacks->onBelowWriteBufferLowWatermark();
+      }
+    }
+  }
+
+  void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks& callbacks) final {
+    if (Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
+      ASSERT(std::find(downstream_watermark_callbacks_.begin(),
+                       downstream_watermark_callbacks_.end(),
+                       &callbacks) == downstream_watermark_callbacks_.end());
+      downstream_watermark_callbacks_.push_back(&callbacks);
+      if (downstream_pushback_enabled_ && decode_callback_ != nullptr) {
+        // Currently only ext_proc enables downstream push back, which uses a single side-stream.
+        ASSERT(downstream_watermark_callbacks_.size() == 1);
+        decode_callback_->addSidestreamWatermarkCallbacks(*this);
+      }
+    }
+  }
+
+  void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks& callbacks) final {
+    auto it = std::find(downstream_watermark_callbacks_.begin(),
+                        downstream_watermark_callbacks_.end(), &callbacks);
+    if (it != downstream_watermark_callbacks_.end()) {
+      downstream_watermark_callbacks_.erase(it);
+      if (downstream_watermark_callbacks_.empty() && downstream_pushback_enabled_ &&
+          decode_callback_ != nullptr) {
+        downstream_high_watermark_count_ = 0;
+        decode_callback_->removeSidestreamWatermarkCallbacks(*this);
+      }
+    }
+  }
+
+  /**
+   * Enable or disable downstream watermark backpressure to the side-stream. When enabled and a
+   * side-stream callback is present, subscribes to downstream connection/stream watermark events
+   * via addSidestreamWatermarkCallbacks (which immediately replays any active downstream high
+   * watermarks). When disabled, unsubscribes from downstream watermark events and unwinds any
+   * outstanding downstream high watermarks on live side-stream subscribers.
+   */
+  void setDownstreamWatermarkPushbackEnabled(bool enabled) {
+    if (decode_callback_ == nullptr || downstream_pushback_enabled_ == enabled) {
+      return;
+    }
+    if (enabled && !Runtime::runtimeFeatureEnabled(
+                       "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
+      return;
+    }
+    downstream_pushback_enabled_ = enabled;
+    if (downstream_watermark_callbacks_.empty()) {
+      return;
+    }
+    if (downstream_pushback_enabled_) {
+      decode_callback_->addSidestreamWatermarkCallbacks(*this);
+    } else {
+      decode_callback_->removeSidestreamWatermarkCallbacks(*this);
+      const uint32_t count = downstream_high_watermark_count_;
+      downstream_high_watermark_count_ = 0;
+      for (uint32_t i = 0; i < count && !downstream_watermark_callbacks_.empty(); ++i) {
+        auto callbacks_copy = downstream_watermark_callbacks_;
+        for (auto* callbacks : callbacks_copy) {
+          if (std::find(downstream_watermark_callbacks_.begin(),
+                        downstream_watermark_callbacks_.end(),
+                        callbacks) != downstream_watermark_callbacks_.end()) {
+            callbacks->onBelowWriteBufferLowWatermark();
+          }
+        }
+      }
+    }
+  }
+
+  bool downstreamWatermarkPushbackEnabled() const { return downstream_pushback_enabled_; }
 
   /**
    * The set function needs to be called by stream decoder filter before side stream connection is
@@ -59,6 +151,9 @@ private:
   // or filter is being destroyed.
   Http::StreamDecoderFilterCallbacks* decode_callback_ = nullptr;
   Http::StreamEncoderFilterCallbacks* encode_callback_ = nullptr;
+  absl::InlinedVector<Http::DownstreamWatermarkCallbacks*, 1> downstream_watermark_callbacks_;
+  uint32_t downstream_high_watermark_count_{0};
+  bool downstream_pushback_enabled_ = false;
 };
 
 } // namespace Http

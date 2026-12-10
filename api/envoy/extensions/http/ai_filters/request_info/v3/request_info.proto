@@ -19,7 +19,7 @@ option (xds.annotations.v3.file_status).work_in_progress = true;
 
 // [#protodoc-title: Request info AI filter]
 // Request info AI filter :ref:`configuration overview
-// <config_http_filters_ai_protocol_manager_ai_filters>`.
+// <config_http_ai_filters_request_info>`.
 // [#extension: envoy.http.ai_filters.request_info]
 
 // Publishes :ref:`RequestInfo <envoy_v3_api_msg_data.ai.v3.RequestInfo>` as typed
@@ -53,7 +53,9 @@ message RequestInfo {
 
     // Written when the path is missing or ``null``. Unset: nothing is written. When several
     // rules share a key, it is written only if none of them finds a value, and the first
-    // ``on_missing`` among them wins.
+    // ``on_missing`` among them wins. A value that was found but dropped is not replaced by a
+    // default or by another rule. Defaults are operator set, so they are not charged against the
+    // per-request limits, but must fit ``max_value_bytes``.
     google.protobuf.Value on_missing = 3;
   }
 

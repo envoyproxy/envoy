@@ -68,6 +68,7 @@ using Extensions::HttpFilters::ExternalProcessing::TestOnProcessingResponseFacto
 using Http::LowerCaseString;
 using test::integration::filters::LoggingTestFilterConfig;
 using testing::_;
+using testing::Ge;
 using testing::Not;
 
 using namespace std::chrono_literals;
@@ -300,6 +301,9 @@ TEST_P(ExtProcIntegrationTest, ObservabilityModeWithFullResponse) {
 
 TEST_P(ExtProcIntegrationTest, ObservabilityModeWithFullRequestAndTimeout) {
   proto_config_.set_observability_mode(true);
+  // Observability mode must not arm the message timer: each handler below advances time past
+  // this timeout and the request must still succeed.
+  proto_config_.mutable_message_timeout()->set_nanos(200000000);
   uint32_t deferred_close_timeout_ms = 2000;
   proto_config_.mutable_deferred_close_timeout()->set_seconds(deferred_close_timeout_ms / 1000);
 
@@ -313,18 +317,18 @@ TEST_P(ExtProcIntegrationTest, ObservabilityModeWithFullRequestAndTimeout) {
 
   processRequestHeadersMessage(*grpc_upstreams_[0], true,
                                [this](const HttpHeaders&, HeadersResponse&) {
-                                 // Advance 400 ms. Default timeout is 200ms
+                                 // Advance 400 ms. Timeout is 200ms
                                  timeSystem().advanceTimeWaitImpl(400ms);
                                  return false;
                                });
   processRequestBodyMessage(*grpc_upstreams_[0], false, [this](const HttpBody&, BodyResponse&) {
-    // Advance 400 ms. Default timeout is 200ms
+    // Advance 400 ms. Timeout is 200ms
     timeSystem().advanceTimeWaitImpl(400ms);
     return false;
   });
   processRequestTrailersMessage(*grpc_upstreams_[0], false,
                                 [this](const HttpTrailers&, TrailersResponse&) {
-                                  // Advance 400 ms. Default timeout is 200ms
+                                  // Advance 400 ms. Timeout is 200ms
                                   timeSystem().advanceTimeWaitImpl(400ms);
                                   return false;
                                 });
@@ -525,8 +529,16 @@ TEST_P(ExtProcIntegrationTest, InvalidServerOnResponseInObservabilityMode) {
 
   auto response = sendDownstreamRequestWithBody("Replace this!", std::nullopt);
   handleUpstreamRequest();
-  EXPECT_FALSE(grpc_upstreams_[0]->waitForHttpConnection(*dispatcher_, processor_connection_,
-                                                         std::chrono::milliseconds(25000)));
+  // Wait until response processing is complete before checking that the valid ext_proc
+  // server was not used. No fixed observation window is needed after stream completion.
+  ASSERT_TRUE(response->waitForEndStream());
+  if (IsEnvoyGrpc()) {
+    // Count connection attempts as well as connections already accepted by the fake server.
+    EXPECT_EQ(test_server_->counter("cluster.ext_proc_server_0.upstream_cx_total")->value(), 0);
+  } else {
+    // Google gRPC connections do not contribute to Envoy's cluster connection counters.
+    EXPECT_TRUE(grpc_upstreams_[0]->assertPendingConnectionsEmpty());
+  }
   timeSystem().advanceTimeWaitImpl(std::chrono::milliseconds(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS));
 }
 
