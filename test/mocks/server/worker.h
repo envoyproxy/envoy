@@ -62,6 +62,11 @@ public:
   MOCK_METHOD(void, onListenerAddressesDrain,
               (const Network::ListenerConfig& listener, Network::ConnectionDrainEvent drain_event));
   MOCK_METHOD(void, removeListenerAddresses, (const Network::ListenerConfig& listener));
+  MOCK_METHOD(
+      void, countFilterChainConnections,
+      (uint64_t listener_tag,
+       std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>> filter_chains,
+       std::function<void(uint64_t)> on_count));
 
   AddListenerCompletion add_listener_completion_;
   std::function<void()> remove_listener_completion_;

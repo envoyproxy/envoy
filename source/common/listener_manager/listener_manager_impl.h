@@ -220,6 +220,24 @@ public:
     drain_timer_->enableTimer(drain_time);
   }
 
+  // Completes the drain sequence now instead of at the end of the drain time. It does nothing once
+  // the drain sequence completed.
+  void completeDrainSequenceEarly() {
+    if (drain_timer_ != nullptr && drain_timer_->enabled()) {
+      drain_timer_->disableTimer();
+      drain_sequence_completion_();
+    }
+  }
+
+  // Sets the check that scheduleIdleCheck() runs on the main thread while the group exists.
+  void setIdleCheck(Event::Dispatcher& dispatcher, std::function<void()> check) {
+    idle_check_timer_ = dispatcher.createTimer(std::move(check));
+  }
+  void scheduleIdleCheck(std::chrono::milliseconds delay) { idle_check_timer_->enableTimer(delay); }
+
+  // Expires when the group is destroyed, so that callbacks posted from the workers can tell.
+  std::weak_ptr<bool> aliveToken() const { return alive_; }
+
   // Used by the in-place LDS update.
   void addFilterChainToDrain(const Network::FilterChain& filter_chain) {
     draining_filter_chains_.push_back(&filter_chain);
@@ -244,6 +262,17 @@ public:
     return draining_filter_chains_.size() - kept_filter_chains_.size();
   }
 
+  // The filter chains whose connections are removed when the drain completes, if it completed now.
+  absl::flat_hash_set<const Network::FilterChain*> liveDrainingFilterChains() const {
+    absl::flat_hash_set<const Network::FilterChain*> filter_chains;
+    for (const Network::FilterChain* filter_chain : draining_filter_chains_) {
+      if (!kept_filter_chains_.contains(filter_chain)) {
+        filter_chains.insert(filter_chain);
+      }
+    }
+    return filter_chains;
+  }
+
   // The number of addresses of the draining listener that the in place update stopped, which are
   // removed when the drain completes.
   uint32_t numDrainingAddresses() const { return num_draining_addresses_; }
@@ -263,6 +292,8 @@ private:
   uint64_t workers_pending_removal_;
   Event::TimerPtr drain_timer_;
   std::function<void()> drain_sequence_completion_;
+  Event::TimerPtr idle_check_timer_;
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 /**
@@ -423,6 +454,10 @@ private:
                          uint32_t num_draining_addresses);
 
   void drainGroup(std::list<DrainingFilterChainsManager>::iterator draining_group);
+  // Completes the drain of the group early once no worker has a connection on its draining filter
+  // chains.
+  void
+  checkDrainingFilterChainsIdle(std::list<DrainingFilterChainsManager>::iterator draining_group);
 
   /**
    * Stop a listener. The listener will stop accepting new connections and its socket will be

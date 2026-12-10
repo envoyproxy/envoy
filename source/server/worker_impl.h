@@ -79,6 +79,10 @@ public:
   void onListenerAddressesDrain(const Network::ListenerConfig& listener,
                                 Network::ConnectionDrainEvent drain_event) override;
   void removeListenerAddresses(const Network::ListenerConfig& listener) override;
+  void countFilterChainConnections(
+      uint64_t listener_tag,
+      std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>> filter_chains,
+      std::function<void(uint64_t)> on_count) override;
 
 private:
   void threadRoutine(OptRef<GuardDog> guard_dog, const std::function<void()>& cb);

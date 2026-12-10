@@ -380,6 +380,8 @@ public:
     socket_address->set_port_value(port);
   }
 
+  void testRemovalOfFcdsFilterChainDrain(bool release_idle, bool with_connection);
+
   // Updates a listener with inline and FCDS filter chains in place to drop its FCDS filter chain,
   // and checks that the connection on it gets a GOAWAY only with the drain notification and is
   // then closed.
@@ -914,6 +916,91 @@ TEST_P(ListenerFcdsIntegrationTest, FcdsTcpFilterChainRemovalAndDraining) {
   IntegrationTcpClientPtr tcp_client2 = makeTcpConnection(lookupPort(listener_name_));
   test_server_->waitForCounter(listenerStatPrefix("no_filter_chain_match"), Ge(1));
   tcp_client2->waitForDisconnect();
+}
+
+// Removes a tcp_proxy FCDS filter chain with a drain time much longer than the test. With
+// release_idle, the filter chain is released once it has no connection left: at once when it has
+// none, and when its last connection closes otherwise. Without it, the filter chain is held for the
+// drain time. A connection on the removed filter chain keeps working either way.
+void ListenerFcdsIntegrationTest::testRemovalOfFcdsFilterChainDrain(bool release_idle,
+                                                                    bool with_connection) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.release_idle_draining_filter_chains",
+                                    release_idle ? "true" : "false");
+  setDrainTime(std::chrono::seconds(600));
+  on_server_init_function_ = [&]() {
+    waitXdsStream();
+    sendFcdsResponse({buildTcpProxyFilterChain("dynamic_filter_chain_1", "cluster_0",
+                                               /*check_drain_close=*/false)},
+                     "1");
+  };
+  initialize();
+  test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
+  registerTestServerPorts({listener_name_});
+
+  IntegrationTcpClientPtr tcp_client;
+  FakeRawConnectionPtr fake_upstream_connection;
+  if (with_connection) {
+    tcp_client = makeTcpConnection(lookupPort(listener_name_));
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+    ASSERT_TRUE(tcp_client->write("hello"));
+    ASSERT_TRUE(fake_upstream_connection->waitForData(5));
+  }
+
+  sendFcdsResponse({}, {"dynamic_filter_chain_1"}, "2");
+  ASSERT_TRUE(waitForFcdsUpdate("2"));
+  if (!with_connection && release_idle) {
+    test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+    return;
+  }
+  test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(1));
+
+  if (with_connection) {
+    // Outlast the first connection checks: the connection keeps working and holds the filter chain.
+    timeSystem().advanceTimeWait(std::chrono::seconds(4));
+    ASSERT_TRUE(fake_upstream_connection->write("world"));
+    tcp_client->waitForData("world");
+    EXPECT_EQ(1, test_server_->gauge("listener_manager.total_filter_chains_draining")->value());
+    tcp_client->close();
+    ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
+    if (release_idle) {
+      test_server_->waitForGauge("listener_manager.total_filter_chains_draining", Eq(0));
+      return;
+    }
+  }
+  timeSystem().advanceTimeWait(std::chrono::seconds(4));
+  EXPECT_EQ(1, test_server_->gauge("listener_manager.total_filter_chains_draining")->value());
+}
+
+TEST_P(ListenerFcdsIntegrationTest, IdleRemovedFcdsFilterChainIsReleasedBeforeDrainTime) {
+  if (this->sotwOrDelta() == Grpc::SotwOrDelta::Sotw ||
+      this->sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    GTEST_SKIP();
+  }
+  testRemovalOfFcdsFilterChainDrain(/*release_idle=*/true, /*with_connection=*/false);
+}
+
+TEST_P(ListenerFcdsIntegrationTest, BusyRemovedFcdsFilterChainIsReleasedWhenItsConnectionCloses) {
+  if (this->sotwOrDelta() == Grpc::SotwOrDelta::Sotw ||
+      this->sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    GTEST_SKIP();
+  }
+  testRemovalOfFcdsFilterChainDrain(/*release_idle=*/true, /*with_connection=*/true);
+}
+
+TEST_P(ListenerFcdsIntegrationTest, IdleRemovedFcdsFilterChainKeepsDrainTimeWhenGuardDisabled) {
+  if (this->sotwOrDelta() == Grpc::SotwOrDelta::Sotw ||
+      this->sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    GTEST_SKIP();
+  }
+  testRemovalOfFcdsFilterChainDrain(/*release_idle=*/false, /*with_connection=*/false);
+}
+
+TEST_P(ListenerFcdsIntegrationTest, BusyRemovedFcdsFilterChainKeepsDrainTimeWhenGuardDisabled) {
+  if (this->sotwOrDelta() == Grpc::SotwOrDelta::Sotw ||
+      this->sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    GTEST_SKIP();
+  }
+  testRemovalOfFcdsFilterChainDrain(/*release_idle=*/false, /*with_connection=*/true);
 }
 
 // Tests that with check_drain_close enabled, removing a tcp_proxy filter chain via FCDS closes
