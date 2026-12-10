@@ -759,6 +759,7 @@ void Filter::recordDownstreamPushbackSkippedStats(const absl::Status& status) {
 
   // Record the stats when push-back is needed but is skipped.
   if (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED &&
+      watermark_callbacks_.hasDownstreamWatermarkCallbacks() &&
       !watermark_callbacks_.downstreamWatermarkPushbackEnabled() && decoder_callbacks_ != nullptr &&
       decoder_callbacks_->downstreamAboveHighWatermark()) {
     downstream_pushback_skipped_recorded_ = true;

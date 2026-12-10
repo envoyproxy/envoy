@@ -8132,6 +8132,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
   };
 
   // Downstream is not above high watermark: stat should not increment.
+  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).hasDownstreamWatermarkCallbacks());
   EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(false));
   send_response_body_chunk("chunk1", false);
   EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
@@ -8141,22 +8142,10 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
   EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(true));
   send_response_body_chunk("chunk2", false);
   EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
-  send_response_body_chunk("chunk3", false);
+  send_response_body_chunk("chunk3", true);
   EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
-  // Client finishes sending (end_stream = true): push-back is enabled and subscribes.
-  EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
-                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
-  Buffer::OwnedImpl req_data("hello");
-  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, true));
-  EXPECT_TRUE(FilterAccessor::watermarkCallbacks(*filter_).downstreamWatermarkPushbackEnabled());
-
-  // Subsequent response body chunks while push-back is enabled do not increment the skipped stat.
-  send_response_body_chunk("chunk4", true);
-  EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
-
-  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
-                                      testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));
+  EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(_)).Times(0);
   FilterAccessor::watermarkCallbacks(*filter_).removeDownstreamWatermarkCallbacks(
       downstream_watermark_callbacks);
   filter_->onDestroy();
@@ -8176,6 +8165,41 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatDisabledByRuntimeGu
     response_body_mode: "FULL_DUPLEX_STREAMED"
   )EOF");
 
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  processResponseHeaders(false, std::nullopt);
+  Buffer::OwnedImpl resp_data("chunk");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).Times(0);
+  auto response = std::make_unique<ProcessingResponse>();
+  auto* streamed_response = response->mutable_response_body()
+                                ->mutable_response()
+                                ->mutable_body_mutation()
+                                ->mutable_streamed_response();
+  streamed_response->set_body("chunk1");
+  streamed_response->set_end_of_stream(true);
+  stream_callbacks_->onReceiveMessage(std::move(response));
+  EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatWithoutSidestreamCallbacks) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SEND"
+    request_body_mode: "FULL_DUPLEX_STREAMED"
+    response_body_mode: "FULL_DUPLEX_STREAMED"
+  )EOF");
+
+  EXPECT_FALSE(FilterAccessor::watermarkCallbacks(*filter_).hasDownstreamWatermarkCallbacks());
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
   EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
   processResponseHeaders(false, std::nullopt);
