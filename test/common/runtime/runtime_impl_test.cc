@@ -564,8 +564,11 @@ TEST_F(DiskLoaderImplTest, FrozenRestartFeatureLayerLoadError) {
   run("test/common/runtime/test_data/current", "envoy_override");
   loader_->freezeRestartFeatures();
 
-  TestEnvironment::createSymlink(TestEnvironment::temporaryPath(dir),
-                                 TestEnvironment::temporaryPath(dir + "/loop"));
+  // The loop is a relative symlink so that each level of it costs the kernel a single symlink
+  // to resolve. With an absolute target each level also resolves every symlink in the temporary
+  // path again, and the kernel's limit of 40 can then be hit before the walk's depth limit. The
+  // directory iterator skips entries that fail to stat, so the load would succeed.
+  TestEnvironment::createSymlink(".", TestEnvironment::temporaryPath(dir + "/loop"));
   EXPECT_LOG_CONTAINS("error", "ignoring removal of envoy.restart_features.test_feature",
                       updateDiskLayer(0));
   EXPECT_EQ(1, store_.counter("runtime.load_error").value());
