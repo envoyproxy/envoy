@@ -13,6 +13,7 @@
 #include "source/common/quic/quic_network_connectivity_observer_impl.h"
 #include "source/common/quic/scone_state.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/client_context_impl.h"
 
 #include "absl/types/span.h"
 #include "quiche/quic/core/http/http_frames.h"
@@ -105,6 +106,7 @@ EnvoyQuicClientSession::EnvoyQuicClientSession(
       rtt_cache_(rtt_cache), transport_socket_options_(transport_socket_options),
       transport_socket_factory_(makeOptRefFromPtr(
           dynamic_cast<QuicTransportSocketFactoryBase*>(transport_socket_factory.ptr()))),
+      upstream_transport_socket_factory_(transport_socket_factory),
       session_handles_migration_(migration_helper != nullptr) {
   ENVOY_BUG(migration_helper == nullptr || writer != nullptr,
             "writer must be set if migration helper is set");
@@ -252,6 +254,7 @@ uint64_t EnvoyQuicClientSession::streamsAvailable() {
 
 void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
   quic::QuicSpdyClientSession::OnTlsHandshakeComplete();
+  logTlsHandshake();
 
   // Fake this to make sure we set the connection pool stream limit correctly
   // before use. This may result in OnCanCreateNewOutgoingStream with zero
@@ -262,6 +265,27 @@ void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
       dispatcher_.timeSource());
 
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
+}
+
+void EnvoyQuicClientSession::logTlsHandshake() {
+  if (!upstream_transport_socket_factory_.has_value() ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
+    return;
+  }
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  ASSERT(ssl != nullptr);
+  // The client context of the cluster's transport socket factory is created on the cluster's
+  // stats scope, like the one of a TCP TLS cluster, so the handshake stats land in the same place.
+  // An SDS update since the connection was created may have replaced it, with a null context if
+  // the update found the TLS config not ready.
+  const Ssl::ClientContextSharedPtr context = upstream_transport_socket_factory_->sslCtx();
+  if (context == nullptr) {
+    return;
+  }
+  ASSERT(dynamic_cast<Extensions::TransportSockets::Tls::ClientContextImpl*>(context.get()) !=
+         nullptr);
+  static_cast<const Extensions::TransportSockets::Tls::ClientContextImpl&>(*context).logHandshake(
+      ssl);
 }
 
 bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame,
@@ -319,7 +343,7 @@ void EnvoyQuicClientSession::setHttp3Options(
         http3_options_->quic_protocol_options().connection_keepalive(), initial_interval, 0);
     const uint64_t max_interval =
         PROTOBUF_GET_MS_OR_DEFAULT(http3_options_->quic_protocol_options().connection_keepalive(),
-                                   max_interval, quic::kPingTimeoutSecs);
+                                   max_interval, quic::kPingTimeoutSecs * 1000);
     // If the keepalive max_interval is configured to zero, disable the probe completely.
     if (max_interval == 0u) {
       disable_keepalive_ = true;

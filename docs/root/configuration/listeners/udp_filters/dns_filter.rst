@@ -30,69 +30,8 @@ An Example configuration follows that illustrates how the filter can be used.
 Example Configuration
 ---------------------
 
-.. code-block:: yaml
-
-  listener_filters:
-    name: envoy.filters.udp.dns_filter
-    typed_config:
-      "@type": "type.googleapis.com/envoy.extensions.filters.udp.dns_filter.v3.DnsFilterConfig"
-      stat_prefix: "dns_filter_prefix"
-      client_config:
-        resolution_timeout: 5s
-        dns_resolution_config:
-          dns_resolver_options:
-            use_tcp_for_dns_lookups: false
-            no_default_search_domain: false
-          resolvers:
-          - socket_address:
-              address: "8.8.8.8"
-              port_value: 53
-          - socket_address:
-              address: "8.8.4.4"
-              port_value: 53
-        max_pending_lookups: 256
-      server_config:
-        inline_dns_table:
-          virtual_domains:
-            - name: "www.domain1.com"
-              endpoint:
-                address_list:
-                  address:
-                  - 10.0.0.1
-                  - 10.0.0.2
-            - name: "www.domain2.com"
-              endpoint:
-                address_list:
-                  address:
-                    - 2001:8a:c1::2800:7
-            - name: "www.domain3.com"
-              endpoint:
-                address_list:
-                  address:
-                  - 10.0.3.1
-            - name: "www.domain4.com"
-              endpoint:
-                cluster_name: cluster_0
-            - name: "voip.domain5.com"
-              endpoint:
-                service_list:
-                  services:
-                    - service_name: "sip"
-                      protocol: { number: 6 }
-                      ttl: 86400s
-                      targets:
-                      - host_name: "primary.voip.domain5.com"
-                        priority: 10
-                        weight: 30
-                        port: 5060
-                      - host_name: "secondary.voip.domain5.com"
-                        priority: 10
-                        weight: 20
-                        port: 5060
-                      - host_name: "backup.voip.domain5.com"
-                        priority: 10
-                        weight: 10
-                        port: 5060
+.. yamlinclude:: _include/dns-filter.yaml
+    :path: static_resources.listeners[name=listener_0].listener_filters
 
 
 In this example, Envoy is configured to respond to client queries for five domains. For any
@@ -138,16 +77,8 @@ using the :ref:`external_dns_table DataSource <envoy_v3_api_msg_config.core.v3.d
 Example External DnsTable Configuration
 ---------------------------------------
 
-.. code-block:: yaml
-
-    listener_filters:
-      name: "envoy.filters.udp.dns_filter"
-      typed_config:
-        '@type': 'type.googleapis.com/envoy.extensions.filters.udp.dns_filter.v3.DnsFilterConfig'
-        stat_prefix: "my_prefix"
-        server_config:
-          external_dns_table:
-            filename: "/home/ubuntu/configs/dns_table.json"
+.. yamlinclude:: _include/dns-filter-external-table.yaml
+    :path: static_resources.listeners[name=listener_0].listener_filters
 
 In the file, the table can be defined as follows:
 

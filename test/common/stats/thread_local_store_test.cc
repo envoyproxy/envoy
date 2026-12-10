@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -51,6 +52,14 @@ const uint64_t MaxStatNameLength = 127;
 
 class ThreadLocalStoreTestingPeer {
 public:
+  static size_t numCachedCounters(ThreadLocalStoreImpl& store) {
+    size_t count = 0;
+    for (const auto& [id, entry] : store.tlsCache().scope_cache_) {
+      count += entry.counters_.size();
+    }
+    return count;
+  }
+
   static TlsHistogramSharedPtr findTlsHistogram(ThreadLocalStoreImpl& store, StatName name) {
     for (const auto& entry : store.tlsCache().tls_histogram_cache_) {
       if (entry.second->statName() == name) {
@@ -768,6 +777,111 @@ TEST_F(StatsThreadLocalStoreTest, CleanupCallback) {
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
   tls_.shutdownThread();
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGenerationWithoutThreading) {
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->shutdownThreading();
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGenerationBeforeTlsInitialization) {
+  tls_.defer_data_ = true;
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_EQ(0, store_->evictionGeneration());
+  tls_.call();
+  EXPECT_EQ(0, store_->evictionGeneration());
+}
+
+TEST_F(StatsThreadLocalStoreTest, EvictionGeneration) {
+  store_->initializeThreading(main_thread_dispatcher_, tls_);
+  EXPECT_EQ(0, store_->evictionGeneration());
+  ScopeSharedPtr scope = store_->createScope("scope.", true);
+  scope->counterFromString("counter").add(7);
+
+  // Marking a used metric unused does not clear any cache entries.
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(1, store_->evictionGeneration());
+  EXPECT_TRUE(store_->counters().empty());
+
+  store_->evictUnused();
+  EXPECT_EQ(1, store_->evictionGeneration());
+  EXPECT_EQ(0, scope->counterFromString("counter").value());
+  store_->evictUnused();
+  EXPECT_EQ(2, store_->evictionGeneration());
+
+  tls_.shutdownGlobalThreading();
+  store_->shutdownThreading();
+  // Shutdown must not move the generation back to a value seen earlier, such as zero.
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+  tls_.shutdownThread();
+  EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration());
+}
+
+class StatsEvictionGenerationThreadTest : public ThreadLocalRealThreadsMixin, public testing::Test {
+public:
+  StatsEvictionGenerationThreadTest() : ThreadLocalRealThreadsMixin(2) {}
+};
+
+TEST_F(StatsEvictionGenerationThreadTest, AdvancesBeforeMetricsAreReleased) {
+  ScopeSharedPtr scope = store_->createScope("evictable.", true);
+  Counter* counter = nullptr;
+  runOnMainBlocking([&]() {
+    counter = &scope->counterFromString("counter");
+    counter->add(7);
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() {
+    EXPECT_EQ(counter, &scope->counterFromString("counter"));
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(0, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(0, store_->evictionGeneration()); });
+
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(1, store_->evictionGeneration());
+    // Block the main dispatcher until all worker checks finish. The eviction completion cannot
+    // release its owning references while this callback is running. Workers only hold raw pointers.
+    runOnAllWorkersBlocking([&]() {
+      EXPECT_EQ(1, store_->evictionGeneration());
+      EXPECT_EQ(0, ThreadLocalStoreTestingPeer::numCachedCounters(*store_));
+      EXPECT_EQ(7, counter->value());
+      EXPECT_EQ(1, counter->use_count());
+    });
+  });
+  mainDispatchBlock();
+  EXPECT_TRUE(store_->counters().empty());
+
+  // With the evicted counter destroyed, every thread must resolve a new, zero-valued counter.
+  runOnAllWorkersBlocking([&]() {
+    EXPECT_EQ(1, store_->evictionGeneration());
+    EXPECT_EQ(0, scope->counterFromString("counter").value());
+  });
+  runOnMainBlocking([&]() {
+    EXPECT_EQ(0, scope->counterFromString("counter").value());
+    store_->evictUnused();
+    EXPECT_EQ(2, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
+  mainDispatchBlock();
+  runOnMainBlocking([&]() {
+    store_->evictUnused();
+    EXPECT_EQ(2, store_->evictionGeneration());
+  });
+  runOnAllWorkersBlocking([&]() { EXPECT_EQ(2, store_->evictionGeneration()); });
+  runOnMainBlocking([&]() { scope.reset(); });
+  shutdownThreading();
+  runOnAllWorkersBlocking(
+      [&]() { EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration()); });
 }
 
 TEST_F(StatsThreadLocalStoreTest, Eviction) {

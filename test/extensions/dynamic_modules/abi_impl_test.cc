@@ -2433,6 +2433,7 @@ WEAK_STUB(HttpSpanSetBaggage,
 WEAK_STUB(HttpSpanGetTraceId,
           envoy_dynamic_module_callback_http_span_get_trace_id(nullptr, nullptr))
 WEAK_STUB(HttpSpanGetSpanId, envoy_dynamic_module_callback_http_span_get_span_id(nullptr, nullptr))
+WEAK_STUB(HttpSpanIsSampled, envoy_dynamic_module_callback_http_span_is_sampled(nullptr))
 WEAK_STUB(HttpSpanSpawnChild,
           envoy_dynamic_module_callback_http_span_spawn_child(nullptr, nullptr, {nullptr, 0}))
 WEAK_STUB(HttpChildSpanFinish, envoy_dynamic_module_callback_http_child_span_finish(nullptr))

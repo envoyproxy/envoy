@@ -2338,6 +2338,7 @@ envoy_cc_test(
 
 envoy_cc_test(
     name = "load_stats_integration_test",
+    size = "large",
     srcs = ["load_stats_integration_test.cc"],
     rbe_pool = {
         "gcc": {"build": "linux_x64_small"},
@@ -2345,9 +2346,17 @@ envoy_cc_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
+    # Every test waits for load reports in real time, and runs with
+    # envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+    # Shard it enough to bring the run time in line with other integration tests.
+    shard_count = 2,
     deps = [
         ":http_integration_lib",
+        "//envoy/network:address_interface",
+        "//source/common/common:fmt_lib",
+        "//test/common/grpc:grpc_client_integration_lib",
         "//test/config:utility_lib",
+        "//test/test_common:environment_lib",
         "//test/test_common:network_utility_lib",
         "//test/test_common:resources_lib",
         "//test/test_common:utility_lib",
@@ -3154,6 +3163,7 @@ envoy_cc_test(
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/runtime/v3:pkg_cc_proto",
         "@envoy_api//envoy/service/secret/v3:pkg_cc_proto",
     ],

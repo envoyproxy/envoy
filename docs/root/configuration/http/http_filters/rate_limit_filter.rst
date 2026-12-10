@@ -36,17 +36,13 @@ in the route's ``typed_per_filter_config``. This replaces the deprecated
 An empty ``rate_limits`` list on a route is the same as not setting the field, so it does not stop
 the virtual host rate limits. To exempt a route from them, set ``vh_rate_limits`` to ``IGNORE``:
 
-.. code-block:: yaml
-
-  routes:
-  - match:
-      prefix: "/healthz"
-    route:
-      cluster: backend
-    typed_per_filter_config:
-      envoy.filters.http.ratelimit:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-        vh_rate_limits: IGNORE
+.. yamlinclude:: _include/rate-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
 
 If the rate limit service is called, and the response for any of the descriptors is over limit, a
 429 response is returned (the response is configurable via :ref:`rate_limited_status <envoy_v3_api_field_extensions.filters.http.ratelimit.v3.RateLimit.rate_limited_status>`). The rate limit filter also sets the :ref:`x-envoy-ratelimited<config_http_filters_router_x-envoy-ratelimited>` header,
@@ -71,15 +67,14 @@ The header is not emitted for an upstream-generated 429 response, when rate limi
 enforced, when a custom status other than 429 is configured, or when the service does not return an
 over-limit descriptor status. The option is disabled by default.
 
-.. code-block:: yaml
-
-  domain: foo
-  enable_retry_after_header: true
-  rate_limit_service:
-    transport_api_version: V3
-    grpc_service:
-      envoy_grpc:
-        cluster_name: rate_limit_service
+.. yamlinclude:: _include/rate-limit-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ratelimit]
+       typed_config
+    :emphasize: enable_retry_after_header
 
 .. _config_http_filters_rate_limit_composing_actions:
 

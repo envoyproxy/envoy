@@ -16,14 +16,7 @@ An example for :ref:`custom_health_check <envoy_v3_api_msg_config.core.v3.Health
 using the Thrift health checker is shown below:
 
 
-.. code-block:: yaml
-
-  custom_health_check:
-    name: envoy.health_checkers.thrift
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.health_checkers.thrift.v3.Thrift
-        method_name: ping
-        transport: HEADER
-        protocol: BINARY
+.. yamlinclude:: _include/thrift-health-checker.yaml
+    :path: static_resources.clusters[name=service].health_checks[0].custom_health_check
 
 * :ref:`v3 API reference <envoy_v3_api_msg_config.core.v3.HealthCheck.CustomHealthCheck>`
