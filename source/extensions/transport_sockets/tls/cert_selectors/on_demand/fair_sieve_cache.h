@@ -16,6 +16,11 @@
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
+namespace Extensions {
+namespace TransportSockets {
+namespace Tls {
+namespace CertificateSelectors {
+namespace OnDemand {
 namespace FairSieve {
 
 // Hashed representation of a tenant identifier for lock-free atomic hit attribution on worker
@@ -296,4 +301,9 @@ private:
 };
 
 } // namespace FairSieve
+} // namespace OnDemand
+} // namespace CertificateSelectors
+} // namespace Tls
+} // namespace TransportSockets
+} // namespace Extensions
 } // namespace Envoy

@@ -28,7 +28,6 @@
 #include "envoy/stream_info/filter_state.h"
 
 #include "source/common/common/callback_impl.h"
-#include "source/common/common/fair_sieve_cache.h"
 #include "source/common/config/utility.h"
 #include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/router/string_accessor_impl.h"
@@ -41,6 +40,7 @@
 #include "source/common/tls/context_impl.h"
 #include "source/extensions/transport_sockets/tls/cert_selectors/common/async_context.h"
 #include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/config.h"
+#include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/fair_sieve_cache.h"
 #include "source/server/generic_factory_context.h"
 
 #include "test/mocks/event/mocks.h"

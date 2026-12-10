@@ -1,6 +1,7 @@
 load(
     "//bazel:envoy_build_system.bzl",
     "envoy_cc_extension",
+    "envoy_cc_library",
     "envoy_extension_package",
 )
 
@@ -14,6 +15,7 @@ envoy_cc_extension(
     hdrs = ["config.h"],
     external_deps = ["ssl"],
     deps = [
+        ":fair_sieve_cache_lib",
         "//envoy/common:time_interface",
         "//envoy/event:deferred_deletable",
         "//envoy/event:timer_interface",
@@ -24,7 +26,6 @@ envoy_cc_extension(
         "//envoy/ssl:handshaker_interface",
         "//envoy/ssl:tls_certificate_config_interface",
         "//envoy/thread_local:thread_local_interface",
-        "//source/common/common:fair_sieve_cache_lib",
         "//source/common/common:minimal_logger_lib",
         "//source/common/common:thread_lib",
         "//source/common/config:utility_lib",
@@ -39,5 +40,18 @@ envoy_cc_extension(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
+    name = "fair_sieve_cache_lib",
+    srcs = ["fair_sieve_cache.cc"],
+    hdrs = ["fair_sieve_cache.h"],
+    deps = [
+        "//source/common/common:assert_lib",
+        "//source/common/common:hash_lib",
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/strings",
     ],
 )

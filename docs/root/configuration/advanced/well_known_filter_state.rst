@@ -175,9 +175,10 @@ The following lists the filter state object keys used by the Envoy extensions to
   <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_mappers.filter_state_override.v3.Config>`.
 
 ``envoy.tls.certificate_selectors.on_demand_secret.tenant_id``
-  Specifies the trusted value for the string tenant ID for the cache control mechanism in the
-  :ref:`on-demand certificate selector
-  <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_selectors.on_demand_secret.v3.Config>`.
+  Specifies the trusted value for the tenant ID for the cache control mechanism in the :ref:`on-demand certificate
+  selector <envoy_v3_api_msg_extensions.transport_sockets.tls.cert_selectors.on_demand_secret.v3.Config>`. This
+  value must be a string, e.g. constructed with the ``envoy.string`` or ``envoy.hashable_string``
+  factory.
 
 ``envoy.tls.cert_validator.spiffe.workload_trust_domain``
   Specifies per-connection workload trust domain to be used in the :ref:`SPIFFE certificate validator

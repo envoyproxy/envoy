@@ -16,12 +16,12 @@
 #include "envoy/ssl/handshaker.h"
 #include "envoy/ssl/tls_certificate_config.h"
 
-#include "source/common/common/fair_sieve_cache.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
 #include "source/common/config/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/tls/context_impl.h"
+#include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/fair_sieve_cache.h"
 #include "source/server/generic_factory_context.h"
 
 #include "absl/container/flat_hash_set.h"

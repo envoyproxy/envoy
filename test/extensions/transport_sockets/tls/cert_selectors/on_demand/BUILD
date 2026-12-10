@@ -1,5 +1,6 @@
 load(
     "//bazel:envoy_build_system.bzl",
+    "envoy_cc_test",
     "envoy_package",
 )
 load(
@@ -38,7 +39,6 @@ envoy_extension_cc_test(
         "//envoy/stats:stats_interface",
         "//envoy/stream_info:filter_state_interface",
         "//source/common/common:callback_impl_lib",
-        "//source/common/common:fair_sieve_cache_lib",
         "//source/common/config:utility_lib",
         "//source/common/network:transport_socket_options_lib",
         "//source/common/router:string_accessor_lib",
@@ -54,6 +54,7 @@ envoy_extension_cc_test(
         "//source/extensions/transport_sockets/tls/cert_mappers/static_name:config",
         "//source/extensions/transport_sockets/tls/cert_selectors/common:async_context_lib",
         "//source/extensions/transport_sockets/tls/cert_selectors/on_demand:config",
+        "//source/extensions/transport_sockets/tls/cert_selectors/on_demand:fair_sieve_cache_lib",
         "//source/server:generic_factory_context_lib",
         "//test/mocks/event:event_mocks",
         "//test/mocks/network:network_mocks",
@@ -73,6 +74,16 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/extensions/transport_sockets/tls/cert_mappers/static_name/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/tls/cert_selectors/on_demand_secret/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_test(
+    name = "fair_sieve_cache_test",
+    srcs = ["fair_sieve_cache_test.cc"],
+    deps = [
+        "//source/extensions/transport_sockets/tls/cert_selectors/on_demand:fair_sieve_cache_lib",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

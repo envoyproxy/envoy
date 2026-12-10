@@ -234,8 +234,8 @@ plane. A resource removal sent via the xDS response will cancel the data plane s
 specific secret name. When using the regular GRPC xDS protocol, the subscription for each mapped
 secret remains active until the removal of the parent resource (listener or cluster).
 
-When this extension is used with untrusted downstream clients and un unbounded number of secrets
-(e.g.  SNI-based), it is recommended to apply cache limits on the number of pending and active
+When this extension is used with untrusted downstream clients and an unbounded number of secrets
+(e.g. SNI-based), it is recommended to apply cache limits on the number of pending and active
 secret subscriptions. When the limit is reached, new subscriptions may be denied or the old
 subscriptions may be evicted. The eviction algorithm is tenancy-aware and selects the tenant with
 the highest number of active secrets. Separately, an idle timeout should be used to regain the cache

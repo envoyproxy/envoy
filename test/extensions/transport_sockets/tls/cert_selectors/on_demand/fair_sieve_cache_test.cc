@@ -8,13 +8,18 @@
 #include <thread>
 #include <vector>
 
-#include "source/common/common/fair_sieve_cache.h"
+#include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/fair_sieve_cache.h"
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
+namespace Extensions {
+namespace TransportSockets {
+namespace Tls {
+namespace CertificateSelectors {
+namespace OnDemand {
 namespace FairSieve {
 namespace {
 
@@ -1083,4 +1088,9 @@ TEST(FairSievePolicyIdleTest, ConcurrentWorkerHitsWithCollectIdleAreRaceFree) {
 
 } // namespace
 } // namespace FairSieve
+} // namespace OnDemand
+} // namespace CertificateSelectors
+} // namespace Tls
+} // namespace TransportSockets
+} // namespace Extensions
 } // namespace Envoy

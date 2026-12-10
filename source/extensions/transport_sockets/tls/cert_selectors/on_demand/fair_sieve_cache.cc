@@ -1,4 +1,4 @@
-#include "source/common/common/fair_sieve_cache.h"
+#include "source/extensions/transport_sockets/tls/cert_selectors/on_demand/fair_sieve_cache.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +13,11 @@
 #include "source/common/common/assert.h"
 
 namespace Envoy {
+namespace Extensions {
+namespace TransportSockets {
+namespace Tls {
+namespace CertificateSelectors {
+namespace OnDemand {
 namespace FairSieve {
 
 namespace {
@@ -142,12 +147,8 @@ HitStateSharedPtr Policy::onActivated(absl::string_view key,
     if (!activeLimitEnabled()) {
       return nullptr;
     }
-    // Defensive fallback if activation occurred without a prior onPendingAdded().
-    auto entry = std::make_unique<Entry>();
-    entry->key = std::string(key);
-    entry->owner_tenant = kDefaultTenantId;
-    entry->is_active = false;
-    it = entries_.emplace(entry->key, std::move(entry)).first;
+    IS_ENVOY_BUG("onActivated invoked without onPendingAdded");
+    return nullptr;
   } else if (it->second->is_active) {
     // In-place resource rotation/update preserves the entry's SIEVE queue position and hit state.
     return it->second->hit_state;
@@ -414,4 +415,9 @@ void Policy::maybeEraseTenant(TenantId tenant_id) {
 }
 
 } // namespace FairSieve
+} // namespace OnDemand
+} // namespace CertificateSelectors
+} // namespace Tls
+} // namespace TransportSockets
+} // namespace Extensions
 } // namespace Envoy
