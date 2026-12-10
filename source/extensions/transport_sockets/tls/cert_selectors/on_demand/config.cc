@@ -441,11 +441,7 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
     }
     evicted_name = std::move(evicted->evicted_key);
     if (auto ev_it = cache_.find(*evicted_name); ev_it != cache_.end()) {
-      for (const auto& pending_cb : ev_it->second->callbacks_) {
-        if (auto handle = pending_cb.handle_.lock(); handle) {
-          handle->notify(nullptr);
-        }
-      }
+      ASSERT(ev_it->second->callbacks_.empty());
       // Defer destruction of the evicted SDS subscription to avoid mutating xDS watch lists
       // while an SDS discovery response callback is on the stack.
       if (ev_it->second->cert_config_ != nullptr) {
@@ -456,7 +452,6 @@ absl::Status SecretManager::updateCertificate(absl::string_view secret_name,
         ASSERT(active_non_prefetched_count_ > 0);
         --active_non_prefetched_count_;
       }
-      pending_on_demand_keys_.erase(*evicted_name);
       cache_.erase(ev_it);
       stats_->cert_active_.dec();
     }
