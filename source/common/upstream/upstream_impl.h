@@ -70,6 +70,7 @@
 #include "source/extensions/upstreams/tcp/config.h"
 #include "source/server/transport_socket_config_impl.h"
 
+#include "absl/base/attributes.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/container/node_hash_set.h"
 #include "absl/functional/function_ref.h"
@@ -1183,12 +1184,13 @@ private:
 
   struct ResourceManagers {
     ResourceManagers(const envoy::config::cluster::v3::Cluster& config, Runtime::Loader& runtime,
-                     const std::string& cluster_name, Stats::Scope& stats_scope,
+                     absl::string_view cluster_name ABSL_ATTRIBUTE_LIFETIME_BOUND,
+                     Stats::Scope& stats_scope,
                      const ClusterCircuitBreakersStatNames& circuit_breakers_stat_names,
                      Event::Dispatcher& dispatcher);
     absl::StatusOr<ResourceManagerImplPtr>
     load(const envoy::config::cluster::v3::Cluster& config, Runtime::Loader& runtime,
-         const std::string& cluster_name, Stats::Scope& stats_scope,
+         absl::string_view cluster_name, Stats::Scope& stats_scope,
          const envoy::config::core::v3::RoutingPriority& priority);
 
     using Managers = std::array<ResourceManagerImplPtr, NumResourcePriorities>;
@@ -1238,8 +1240,9 @@ private:
   mutable HostLoadUpdates host_load_updates_;
   const std::unique_ptr<OptionalClusterStats> optional_cluster_stats_;
   const uint64_t features_;
+  // Borrows `name_` via ResourceManagerImpl::key_prefix_, so `name_` must be declared before
+  // `resource_managers_` and outlive it.
   mutable ResourceManagers resource_managers_;
-  const std::string maintenance_mode_runtime_key_;
   const UpstreamLocalAddressSelectorConstSharedPtr upstream_local_address_selector_;
   const std::unique_ptr<const envoy::config::core::v3::TypedExtensionConfig> upstream_config_;
   const std::unique_ptr<const envoy::config::core::v3::Metadata> metadata_;
