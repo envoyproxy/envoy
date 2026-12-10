@@ -1320,12 +1320,11 @@ void FakeHttpConnection::writeRawData(absl::string_view data) {
         Buffer::OwnedImpl buffer(copy);
         Api::IoCallUint64Result result =
             dynamic_cast<Network::ConnectionImpl*>(&connection)->ioHandle().write(buffer);
-        ASSERT(result.ok());
-        wrote = true;
+        wrote = result.ok() && buffer.length() == 0;
       },
       TestUtility::DefaultTimeout);
   RELEASE_ASSERT(dispatch_result, dispatch_result.message());
-  RELEASE_ASSERT(wrote, "connection disconnected before writeRawData");
+  RELEASE_ASSERT(wrote, "writeRawData failed: connection closed or write incomplete");
 }
 
 AssertionResult FakeHttpConnection::postWriteRawData(std::string data) {
