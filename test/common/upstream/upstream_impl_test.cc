@@ -4668,7 +4668,7 @@ public:
       const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context,
       Stats::Scope& stats_scope, std::vector<UpstreamLocalAddress> upstream_local_addresses,
       absl::string_view cluster_name, bool uses_bootstrap_bind_config) const override {
-    config_value_ = dynamic_cast<const Protobuf::StringValue&>(config).value();
+    config_value_ = Protobuf::DynamicCastMessage<Protobuf::StringValue>(config).value();
     context_ = &context;
     stats_scope_ = &stats_scope;
     cluster_name_ = std::string(cluster_name);
