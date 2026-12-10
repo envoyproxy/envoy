@@ -10950,8 +10950,8 @@ class SslSocketConnectionAbortedTest : public SslSocketTest {
 protected:
   // Queues the system error, after a TLS protocol error and an earlier system error when each is
   // given, and returns the IO error the socket detects.
-  std::optional<Api::IoError::IoErrorCode>
-  detectedIoErrorFor(int sys_errno, int ssl_reason = 0, int earlier_sys_errno = 0) {
+  std::optional<Api::IoError::IoErrorCode> detectedIoErrorFor(int sys_errno, int ssl_reason = 0,
+                                                              int earlier_sys_errno = 0) {
     const std::string client_ctx_yaml = R"EOF(
   common_tls_context:
     tls_certificates:
