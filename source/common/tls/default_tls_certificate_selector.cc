@@ -12,34 +12,48 @@ namespace Extensions {
 namespace TransportSockets {
 namespace Tls {
 
+namespace {
+
+// Read for each handshake, so that flipping the guard applies to existing contexts.
+bool keyPreferenceEnabled() {
+  return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_key_preference");
+}
+
+} // namespace
+
 DefaultTlsCertificateSelector::DefaultTlsCertificateSelector(
     const Ssl::ServerContextConfig& config, Ssl::TlsCertificateSelectorContext& selector_ctx)
     : server_ctx_(dynamic_cast<ServerContextImpl&>(selector_ctx)),
       tls_contexts_(selector_ctx.getTlsContexts()),
-      key_preference_(Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.tls_certificate_key_preference")),
+      key_preference_order_(buildSelectionOrder(true)), legacy_order_(buildSelectionOrder(false)),
       ocsp_staple_policy_(config.ocspStaplePolicy()),
       full_scan_certs_on_sni_mismatch_(config.fullScanCertsOnSNIMismatch()) {
-  preference_order_.assign(tls_contexts_.begin(), tls_contexts_.end());
-  std::stable_sort(preference_order_.begin(), preference_order_.end(),
-                   [this](const Ssl::TlsContext& a, const Ssl::TlsContext& b) {
-                     return keyPreference(a) > keyPreference(b);
-                   });
-  // Populate the server names in order of preference, so that the certificates of each are too.
-  for (const Ssl::TlsContext& ctx : preference_order_) {
-    if (ctx.cert_chain_ == nullptr) {
-      continue;
-    }
-    // Load DNS SAN entries and Subject Common Name as server name patterns after certificate
-    // chain loaded, and populate ServerNamesMap which will be used to match SNI.
-    has_rsa_ |= (ctx.pkey_type_ == EVP_PKEY_RSA);
-    populateServerNamesMap(ctx);
+  for (const Ssl::TlsContext& ctx : tls_contexts_) {
+    has_rsa_ |= (ctx.cert_chain_ != nullptr && ctx.pkey_type_ == EVP_PKEY_RSA);
   }
 };
 
-std::pair<int, int> DefaultTlsCertificateSelector::keyPreference(const Ssl::TlsContext& ctx) const {
+DefaultTlsCertificateSelector::SelectionOrder
+DefaultTlsCertificateSelector::buildSelectionOrder(bool key_preference) const {
+  SelectionOrder order;
+  order.preference_order_.assign(tls_contexts_.begin(), tls_contexts_.end());
+  std::stable_sort(order.preference_order_.begin(), order.preference_order_.end(),
+                   [key_preference](const Ssl::TlsContext& a, const Ssl::TlsContext& b) {
+                     return keyPreference(a, key_preference) > keyPreference(b, key_preference);
+                   });
+  // Populate the server names in order of preference, so that the certificates of each are too.
+  for (const Ssl::TlsContext& ctx : order.preference_order_) {
+    // Load DNS SAN entries and Subject Common Name as server name patterns after certificate
+    // chain loaded, and populate ServerNamesMap which will be used to match SNI.
+    populateServerNamesMap(ctx, key_preference, order.server_names_map_);
+  }
+  return order;
+}
+
+std::pair<int, int> DefaultTlsCertificateSelector::keyPreference(const Ssl::TlsContext& ctx,
+                                                                 bool key_preference) {
   const bool ecdsa = ctx.ec_group_curve_name_ != Ssl::EC_CURVE_INVALID_NID;
-  if (!key_preference_) {
+  if (!key_preference) {
     return {ecdsa ? 1 : 0, 0};
   }
 
@@ -66,12 +80,14 @@ std::pair<int, int> DefaultTlsCertificateSelector::keyPreference(const Ssl::TlsC
   return {key_class, ctx.pkey_bits_};
 }
 
-bool DefaultTlsCertificateSelector::sameKeyType(const Ssl::TlsContext& a,
-                                                const Ssl::TlsContext& b) const {
-  return a.pkey_type_ == b.pkey_type_ && (!key_preference_ || a.pkey_bits_ == b.pkey_bits_);
+bool DefaultTlsCertificateSelector::sameKeyType(const Ssl::TlsContext& a, const Ssl::TlsContext& b,
+                                                bool key_preference) {
+  return a.pkey_type_ == b.pkey_type_ && (!key_preference || a.pkey_bits_ == b.pkey_bits_);
 }
 
-void DefaultTlsCertificateSelector::populateServerNamesMap(const Ssl::TlsContext& ctx) {
+void DefaultTlsCertificateSelector::populateServerNamesMap(const Ssl::TlsContext& ctx,
+                                                           bool key_preference,
+                                                           ServerNamesMap& server_names_map) {
   if (ctx.cert_chain_ == nullptr) {
     return;
   }
@@ -81,11 +97,11 @@ void DefaultTlsCertificateSelector::populateServerNamesMap(const Ssl::TlsContext
     if (absl::StartsWith(sn, "*.")) {
       sn_pattern = sn.substr(1);
     }
-    // Multiple certs with different types of key, and with key_preference_ different sizes, are
+    // Multiple certs with different types of key, and with `key_preference` different sizes, are
     // allowed for one server name pattern.
-    std::vector<TlsContextRef>& contexts = server_names_map_[sn_pattern];
+    std::vector<TlsContextRef>& contexts = server_names_map[sn_pattern];
     for (const Ssl::TlsContext& existing : contexts) {
-      if (sameKeyType(existing, ctx)) {
+      if (sameKeyType(existing, ctx, key_preference)) {
         // When there are duplicate names, prefer the earlier one.
         //
         // If all of the SANs in a certificate are unused due to duplicates, it could be useful
@@ -137,11 +153,13 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   const Ssl::CurveNIDVector client_ecdsa_capabilities =
       server_ctx_.getClientEcdsaCapabilities(ssl_client_hello);
   const bool client_ocsp_capable = isClientOcspCapable(ssl_client_hello);
+  const bool key_preference = keyPreferenceEnabled();
   const Ssl::PkeyTypeVector client_key_types =
-      key_preference_ ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
+      key_preference ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
 
-  auto [selected_ctx, ocsp_staple_action] = findTlsContextImpl(
-      sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable, nullptr);
+  auto [selected_ctx, ocsp_staple_action] =
+      findTlsContextImpl(sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable,
+                         key_preference, nullptr);
 
   auto stats = server_ctx_.stats();
   if (client_ocsp_capable) {
@@ -215,18 +233,20 @@ DefaultTlsCertificateSelector::findTlsContext(absl::string_view sni,
                                               const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                                               bool client_ocsp_capable, bool* cert_matched_sni) {
   return findTlsContextImpl(sni, client_ecdsa_capabilities, Ssl::PkeyTypeVector{EVP_PKEY_RSA},
-                            client_ocsp_capable, cert_matched_sni);
+                            client_ocsp_capable, keyPreferenceEnabled(), cert_matched_sni);
 }
 
 std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
 DefaultTlsCertificateSelector::findTlsContextImpl(
     absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
-    const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable, bool* cert_matched_sni) {
+    const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable, bool key_preference,
+    bool* cert_matched_sni) {
   bool unused = false;
   if (cert_matched_sni == nullptr) {
     // Avoid need for nullptr checks when this is set.
     cert_matched_sni = &unused;
   }
+  const SelectionOrder& order = key_preference ? key_preference_order_ : legacy_order_;
 
   // Certificate-level tls_params are deliberately not consulted here. They are applied to the
   // per-connection SSL object once a certificate is chosen, so a certificate whose params cannot
@@ -244,7 +264,7 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
     if (ctx.ec_group_curve_name_ != Ssl::EC_CURVE_INVALID_NID) {
       return absl::c_linear_search(client_ecdsa_capabilities, ctx.ec_group_curve_name_);
     }
-    if (!key_preference_) {
+    if (!key_preference) {
       return true;
     }
     return absl::c_linear_search(client_key_types, ctx.pkey_type_);
@@ -270,9 +290,9 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
     return false;
   };
 
-  auto select_from_map = [this, &select_from](absl::string_view server_name) -> bool {
-    auto it = server_names_map_.find(server_name);
-    return it != server_names_map_.end() && select_from(it->second);
+  auto select_from_map = [&order, &select_from](absl::string_view server_name) -> bool {
+    auto it = order.server_names_map_.find(server_name);
+    return it != order.server_names_map_.end() && select_from(it->second);
   };
 
   auto select_first = [&]() {
@@ -303,9 +323,9 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
   // Full scan certs if client provides SNI but no cert matches to it,
   // it requires full_scan_certs_on_sni_mismatch is enabled.
   if (selected_ctx == nullptr) {
-    // Without key_preference_, skip loop when there is no cert compatible to key type.
-    if (key_preference_ || client_ecdsa_capable || has_rsa_) {
-      select_from(preference_order_);
+    // Without `key_preference`, skip loop when there is no cert compatible to key type.
+    if (key_preference || client_ecdsa_capable || has_rsa_) {
+      select_from(order.preference_order_);
     }
     if (selected_ctx == nullptr) {
       select_first();

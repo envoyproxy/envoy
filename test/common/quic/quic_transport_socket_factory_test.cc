@@ -527,14 +527,17 @@ downstream_tls_context:
       context_.server_context_};
   ON_CALL(context_.server_context_, sslContextManager())
       .WillByDefault(ReturnRef(ssl_context_manager));
-  const auto selected_cert = [&](const std::string& yaml) -> std::string {
+  const auto create_factory = [&](const std::string& yaml) {
     envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport proto_config;
     TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), proto_config);
-    Network::DownstreamTransportSocketFactoryPtr transport_socket_factory = THROW_OR_RETURN_VALUE(
+    return THROW_OR_RETURN_VALUE(
         config_factory_.createTransportSocketFactory(proto_config, context_, {}),
         Network::DownstreamTransportSocketFactoryPtr);
+  };
+  const auto selected_cert =
+      [](const Network::DownstreamTransportSocketFactory& factory) -> std::string {
     bool cert_matched_sni = false;
-    const auto cert = static_cast<QuicServerTransportSocketFactory&>(*transport_socket_factory)
+    const auto cert = static_cast<const QuicServerTransportSocketFactory&>(factory)
                           .getTlsCertificateAndKey("server1.example.com", &cert_matched_sni,
                                                    /*count_selection=*/false)
                           .cert_;
@@ -551,14 +554,20 @@ downstream_tls_context:
     return quic::CertificateView::LoadPemFromStream(&pem)[0];
   };
 
-  EXPECT_EQ(cert("san_dns_ecdsa_p384_1"), selected_cert(rsa_and_p256_certs + p384_cert));
+  EXPECT_EQ(cert("san_dns_ecdsa_p384_1"),
+            selected_cert(*create_factory(rsa_and_p256_certs + p384_cert)));
   // RSA 4096 is preferred over P-256.
-  EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(rsa_and_p256_certs));
+  const Network::DownstreamTransportSocketFactoryPtr factory = create_factory(rsa_and_p256_certs);
+  EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
 
-  // Without the key preference, ECDSA is preferred.
+  // Without the key preference, ECDSA is preferred. The runtime guard is read for each selection,
+  // so flipping it applies to an existing context, both ways.
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.tls_certificate_key_preference", "false"}});
-  EXPECT_EQ(cert("san_dns_ecdsa_1"), selected_cert(rsa_and_p256_certs));
+  EXPECT_EQ(cert("san_dns_ecdsa_1"), selected_cert(*factory));
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  EXPECT_EQ(cert("san_dns_rsa_4096_1"), selected_cert(*factory));
 }
 
 class QuicClientTransportSocketFactoryTest : public testing::Test {
