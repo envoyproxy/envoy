@@ -165,9 +165,11 @@ Only the :ref:`http router <config_http_filters_router>` reports request level f
 ``envoy.reloadable_features.outlier_split_local_origin_request_failures`` runtime guard is on. Other filters, such as
 Redis op timeouts and Dubbo server timeouts, still count as connection level failures. A per try idle timeout that fires
 after the upstream response headers arrived, a timeout once the first response byte arrived (even if an upstream filter
-still holds the headers), or a timeout before the first request byte reached the upstream, is counted
-as a connection level failure, so the next successful connection clears it. This keeps downstream backpressure and a
-slow upstream filter from ejecting a healthy host. For the same reason, a host that resets every request it accepts
+still holds the headers), or a timeout before the last request byte reached the upstream (for example while an
+upstream filter such as ext_proc holds the request headers or body), is counted
+as a connection level failure, so the next successful connection clears it. CONNECT and upgrade requests are the exception:
+they only send headers until the upstream accepts, so a timeout while waiting for that answer is a request level failure.
+This keeps downstream backpressure and a slow upstream filter from ejecting a healthy host. For the same reason, a host that resets every request it accepts
 still isn't ejected: the reset counts as a connection level failure and the next connection clears it.
 
 Success Rate

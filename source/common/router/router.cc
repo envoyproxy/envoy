@@ -1683,11 +1683,12 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
   if (idle_timeout && !upstream_request.awaitingHeaders()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
-  // A request level failure needs the host to have received the request and not yet answered. If
-  // no request byte reached the upstream (for example an upstream filter still holds the request
-  // headers), the host never saw the request. If the first response byte already arrived (for
-  // example an upstream filter such as ext_proc still holds the response headers), the host did
-  // answer. Both count as connection level failures.
+  // A request level failure needs the host to have received the whole request and not yet
+  // answered. If no request byte reached the upstream (for example an upstream filter still holds
+  // the request headers), or the last request byte hasn't been sent yet (for example an upstream
+  // filter such as ext_proc still holds the request body), the host is still waiting on us. If the
+  // first response byte already arrived (for example an upstream filter holds the response
+  // headers), the host did answer. All of these count as connection level failures.
   const auto upstream_info = upstream_request.streamInfo().upstreamInfo();
   if (upstream_info == nullptr) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
@@ -1695,6 +1696,15 @@ Upstream::Outlier::Result Filter::timeoutResult(UpstreamRequest& upstream_reques
   const auto& timing = upstream_info->upstreamTiming();
   if (!timing.first_upstream_tx_byte_sent_.has_value() ||
       timing.first_upstream_rx_byte_received_.has_value()) {
+    return Upstream::Outlier::Result::LocalOriginTimeout;
+  }
+  // A CONNECT or upgrade request sends only its headers and then waits for the upstream to accept,
+  // so the last byte is not expected yet.
+  const bool waiting_for_accept =
+      downstream_headers_ != nullptr &&
+      (downstream_headers_->getMethodValue() == Http::Headers::get().MethodValues.Connect ||
+       Http::Utility::isUpgrade(*downstream_headers_));
+  if (!waiting_for_accept && !timing.last_upstream_tx_byte_sent_.has_value()) {
     return Upstream::Outlier::Result::LocalOriginTimeout;
   }
   return Upstream::Outlier::Result::LocalOriginRequestTimeout;

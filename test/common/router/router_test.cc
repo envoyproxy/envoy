@@ -2161,6 +2161,52 @@ TEST_F(RouterTest, TimeoutBeforeFirstRequestByteReportsLocalOriginTimeout) {
   response_timeout_->invokeCallback();
 }
 
+// An upstream HTTP filter that lets the headers through and holds the request body, like ext_proc
+// in buffered body mode.
+class HoldRequestBodyFilter : public Http::StreamDecoderFilter {
+public:
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+    return Http::FilterHeadersStatus::Continue;
+  }
+  Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
+    return Http::FilterDataStatus::StopIterationAndBuffer;
+  }
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+    return Http::FilterTrailersStatus::StopIteration;
+  }
+  void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks&) override {}
+  void onDestroy() override {}
+};
+
+// If an upstream filter still holds the request body when the response timeout fires, the host is
+// still waiting for the last request byte, so the timeout is not a request level failure.
+TEST_F(RouterTest, TimeoutWhileFilterHoldsRequestBodyReportsLocalOriginTimeout) {
+  auto hold_filter = std::make_shared<HoldRequestBodyFilter>();
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) -> bool {
+        callbacks.addStreamDecoderFilter(hold_filter);
+        // Fall through to the router-specified chain, which provides the codec filter.
+        return false;
+      });
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http10);
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, false);
+  Buffer::OwnedImpl data("body");
+  router_->decodeData(data, true);
+
+  auto& outlier_detector = cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_;
+  EXPECT_CALL(outlier_detector, putResult(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginRequestTimeout, _))
+      .Times(0);
+  EXPECT_CALL(outlier_detector, putResult(Upstream::Outlier::Result::LocalOriginTimeout, _));
+  response_timeout_->invokeCallback();
+}
+
 // An upstream HTTP filter that holds the response headers, like ext_proc waiting on its server.
 class HoldResponseHeadersFilter : public Http::StreamEncoderFilter {
 public:
