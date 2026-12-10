@@ -1314,15 +1314,18 @@ AssertionResult FakeHttpConnection::waitForInexactRawData(absl::string_view data
 
 void FakeHttpConnection::writeRawData(absl::string_view data) {
   std::string copy(data);
+  bool wrote = false;
   AssertionResult dispatch_result = shared_connection_.executeOnDispatcher(
-      [copy = std::move(copy)](Network::Connection& connection) {
+      [copy = std::move(copy), &wrote](Network::Connection& connection) {
         Buffer::OwnedImpl buffer(copy);
         Api::IoCallUint64Result result =
             dynamic_cast<Network::ConnectionImpl*>(&connection)->ioHandle().write(buffer);
         ASSERT(result.ok());
+        wrote = true;
       },
       TestUtility::DefaultTimeout);
   RELEASE_ASSERT(dispatch_result, dispatch_result.message());
+  RELEASE_ASSERT(wrote, "connection disconnected before writeRawData");
 }
 
 AssertionResult FakeHttpConnection::postWriteRawData(std::string data) {
