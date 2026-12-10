@@ -164,8 +164,8 @@ ServerContextImpl::ServerContextImpl(
   // also in the contexts of a selector that copies them.
   if (!config.capabilities().provides_certificates) {
     for (size_t i = 0; i < tls_certificates.size(); ++i) {
-      tls_contexts_[i].selected_counter_ =
-          &createCertificateSelectedCounter(scope, tls_certificates[i].get().certificateName());
+      tls_contexts_[i].selected_counter_ = &createCertificateSelectedCounter(
+          certificateStatsScope(), tls_certificates[i].get().certificateName());
     }
   }
 

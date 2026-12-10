@@ -42,15 +42,8 @@ sustained overload they may time out before being selected.
 The following cluster fragment configures each connection pool to enter LIFO mode when it has 80
 pending requests and return to FIFO mode when it has 60 or fewer pending requests:
 
-.. code-block:: yaml
-
-  queuing_policies:
-    pending_rq_policy:
-      name: envoy.queue_policy.adaptive_lifo
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.queue_policy.adaptive_lifo.v3.AdaptiveLifoQueuePolicyConfig
-        high_watermark: 80
-        low_watermark: 60
+.. yamlinclude:: _include/pending-request-queueing-adaptive-lifo.yaml
+    :path: static_resources.clusters[name=service].queuing_policies
 
 Observability
 -------------

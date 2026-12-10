@@ -8,11 +8,16 @@
 #include <unordered_set>
 #include <vector>
 
+#include "envoy/buffer/buffer.h"
 #include "envoy/extensions/filters/http/mcp/v3/mcp.pb.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/extensions/filters/common/mcp/constants.h"
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -53,10 +58,6 @@ public:
   // Get extraction policy for a specific method
   const std::vector<AttributeExtractionRule>& getFieldsForMethod(const std::string& method) const;
 
-  // Get the attribute path corresponding to Mcp-Name for a method.
-  // Returns empty when the method has no name-like attribute.
-  std::string getNameAttributePath(const std::string& method) const;
-
   // Get merged requirements for a specific method (global + method-specific).
   const FieldRequirements& getFieldRequirementsForMethod(const std::string& method) const;
 
@@ -85,6 +86,10 @@ public:
 
   // Create default config (minimal extraction)
   static McpParserConfig createDefault();
+
+  // Get the attribute path corresponding to Mcp-Name for a method.
+  // Returns empty when the method has no name-like attribute.
+  static absl::string_view getNameAttributePath(const absl::string_view method);
 
 private:
   void initializeDefaults();
@@ -291,6 +296,13 @@ public:
 
   // Reset parser for reuse
   void reset();
+
+  // Rewrites the MCP request body's `params._meta.traceparent` and
+  // `params._meta.tracestate` values with `new_parent_id` and `new_tracestate`
+  // respectively. No-op when either `new_parent_id` or `new_tracestate` is
+  // empty.
+  static absl::Status rewriteTraceContext(Buffer::Instance& body, absl::string_view new_parent_id,
+                                          std::string new_tracestate);
 
 private:
   McpParserConfig config_;

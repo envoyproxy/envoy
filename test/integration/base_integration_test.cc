@@ -151,6 +151,14 @@ Stats::Scope& BaseIntegrationTest::upstreamStatsScope() {
   return *upstream_stats_store_->rootScope();
 }
 
+Stats::Store& BaseIntegrationTest::clientTlsStatsStore() {
+  if (client_tls_stats_store_ == nullptr) {
+    client_tls_stats_store_ = std::make_unique<Stats::TestIsolatedStoreImpl>(
+        server_factory_context_.serverScope().symbolTable());
+  }
+  return *client_tls_stats_store_;
+}
+
 Network::DownstreamTransportSocketFactoryPtr
 BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream_config) {
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
@@ -182,12 +190,22 @@ BaseIntegrationTest::createUpstreamTlsContext(const FakeUpstreamConfig& upstream
     // resumption and early data off. Enable them so upstream 0-RTT tests still exercise early data.
     quic_config.mutable_enable_resumption()->set_value(true);
     quic_config.mutable_enable_early_data()->set_value(true);
-
-    auto& config_factory = Config::Utility::getAndCheckFactoryByName<
-        Server::Configuration::DownstreamTransportSocketConfigFactory>(
-        "envoy.transport_sockets.quic");
-    return *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+    return createQuicUpstreamTlsContext(quic_config);
   }
+}
+
+Network::DownstreamTransportSocketFactoryPtr BaseIntegrationTest::createQuicUpstreamTlsContext(
+    const envoy::extensions::transport_sockets::quic::v3::QuicDownstreamTransport& quic_config) {
+  auto& config_factory = Config::Utility::getAndCheckFactoryByName<
+      Server::Configuration::DownstreamTransportSocketConfigFactory>(
+      "envoy.transport_sockets.quic");
+  // Like a TCP fake upstream, record the TLS stats in upstreamStatsScope(). The QUIC factory takes
+  // its scope from the factory context and keeps it.
+  ON_CALL(*factory_context_storage_, statsScope()).WillByDefault(ReturnRef(upstreamStatsScope()));
+  auto factory = *config_factory.createTransportSocketFactory(quic_config, factory_context_, {});
+  ON_CALL(*factory_context_storage_, statsScope())
+      .WillByDefault(ReturnRef(*stats_store_.rootScope()));
+  return factory;
 }
 
 void BaseIntegrationTest::createUpstreams() {

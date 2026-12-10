@@ -30,11 +30,9 @@ EnvoyQuicProofSource::GetCertChain(const quic::QuicSocketAddress& server_address
     return nullptr;
   }
 
-  CertWithFilterChain selection = getTlsCertAndFilterChain(*res, hostname, cert_matched_sni);
   // signPayload() looks up the certificate selected here again, so only this counts the selection.
-  if (selection.selected_counter_ != nullptr) {
-    selection.selected_counter_->inc();
-  }
+  CertWithFilterChain selection = getTlsCertAndFilterChain(*res, hostname, cert_matched_sni,
+                                                           /*count_selection=*/true);
   return selection.cert_;
 }
 
@@ -49,8 +47,8 @@ void EnvoyQuicProofSource::signPayload(
     return;
   }
 
-  CertWithFilterChain res =
-      getTlsCertAndFilterChain(*data, hostname, nullptr /* cert_matched_sni */);
+  CertWithFilterChain res = getTlsCertAndFilterChain(
+      *data, hostname, nullptr /* cert_matched_sni */, /*count_selection=*/false);
   if (res.private_key_ == nullptr) {
     ENVOY_LOG(warn, "No matching filter chain found for handshake.");
     callback->Run(false, "", nullptr);
@@ -79,15 +77,15 @@ void EnvoyQuicProofSource::signPayload(
 
 EnvoyQuicProofSource::CertWithFilterChain
 EnvoyQuicProofSource::getTlsCertAndFilterChain(const TransportSocketFactoryWithFilterChain& data,
-                                               const std::string& hostname,
-                                               bool* cert_matched_sni) {
-  auto [cert, key, selected_counter] =
-      data.transport_socket_factory_.getTlsCertificateAndKey(hostname, cert_matched_sni);
+                                               const std::string& hostname, bool* cert_matched_sni,
+                                               bool count_selection) {
+  auto [cert, key] = data.transport_socket_factory_.getTlsCertificateAndKey(
+      hostname, cert_matched_sni, count_selection);
   if (cert == nullptr || key == nullptr) {
     ENVOY_LOG(warn, "No certificate is configured in transport socket config.");
     return {};
   }
-  return {std::move(cert), std::move(key), data.filter_chain_, selected_counter};
+  return {std::move(cert), std::move(key), data.filter_chain_};
 }
 
 std::optional<EnvoyQuicProofSource::TransportSocketFactoryWithFilterChain>
