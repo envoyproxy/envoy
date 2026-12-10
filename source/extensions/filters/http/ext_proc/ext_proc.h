@@ -798,8 +798,6 @@ private:
   // Whether to emit client-side spans for external processing requests.
   bool emit_client_span_{true};
 
-  // Set to true once downstream_flow_control_pushback_skipped_ has been incremented for this
-  // stream.
   bool downstream_pushback_skipped_recorded_{false};
 
   std::optional<uint32_t> max_streamed_body_chunk_size_;
