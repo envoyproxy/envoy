@@ -711,7 +711,7 @@ TEST_P(CompressorIntegrationTest, PerRouteCompressorLibraryOverride) {
         compressor_lib->set_name("brotli");
         compressor_lib->mutable_typed_config()->set_type_url(
             "type.googleapis.com/envoy.extensions.compression.brotli.compressor.v3.Brotli");
-        compressor_lib->mutable_typed_config()->set_value("{}");
+        compressor_lib->mutable_typed_config()->set_value("");
 
         Any cfg_any;
         ASSERT_TRUE(cfg_any.PackFrom(per_route));

@@ -182,9 +182,9 @@ public:
   }
 
   const Envoy::Router::FilterConfig& routerFilterConfig() const override { return router_config_; }
-  void
-  propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
-                           const StreamInfo::FilterStateSharedPtr& filter_state) const override;
+  void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
+                                const StreamInfo::FilterStateSharedPtr& filter_state,
+                                bool tunnel_established) const override;
   void
   propagateResponseTrailers(Http::ResponseTrailerMapPtr&& trailers,
                             const StreamInfo::FilterStateSharedPtr& filter_state) const override;
@@ -639,6 +639,8 @@ public:
     }
     void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
     void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    void addSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    void removeSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
     void addUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void removeUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void setBufferLimit(uint64_t) override {}

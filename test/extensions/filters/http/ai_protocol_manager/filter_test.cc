@@ -1432,6 +1432,8 @@ public:
     uint64_t payload_bytes;
     LlmBindingConstSharedPtr request_binding;
     LlmBindingConstSharedPtr response_binding;
+    // The model the request's own read of its path names; empty when no binding matches.
+    std::string path_model;
   };
 
   ContextRecordingAiFilter(const AiFilterContext& context, std::vector<Seen>& seen,
@@ -1447,7 +1449,8 @@ public:
     seen_.push_back({context_.request_protocol, request->protocol(),
                      std::string(context_.request_headers.getPathValue()), &context_.stream_info,
                      context_.request_payload_bytes, context_.request_binding,
-                     context_.response_binding});
+                     context_.response_binding,
+                     request->bindingRead().has_value() ? request->bindingRead()->model : ""});
     request->json()["model"] = "rewritten";
     co_return co_await std::move(propagate_request)(std::move(request));
   }
@@ -1581,6 +1584,11 @@ TEST_F(AiProtocolManagerFilterStateTest, RouteBindingsReachTheAiFilters) {
   EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/gateway/{model}/chat");
   ASSERT_NE(seen[0].response_binding, nullptr);
   EXPECT_EQ(seen[0].response_binding->pattern()->source(), "/v1/messages");
+  const absl::StatusOr<LlmBindingConstSharedPtr> published = LlmBindingObject::fromFilterState(
+      *callbacks_.stream_info_.filterState(), FilterStateKeys::BindingRequest);
+  ASSERT_TRUE(published.ok());
+  ASSERT_NE(*published, nullptr);
+  EXPECT_EQ((*published)->pattern()->source(), "/gateway/{model}/chat");
 }
 
 // The route's request binding is how its clients carry the route's API, so it lapses for a
@@ -1590,6 +1598,127 @@ TEST_F(AiProtocolManagerFilterStateTest, RouteRequestBindingLapsesForAnotherApi)
   ASSERT_EQ(seen.size(), 1);
   EXPECT_EQ(seen[0].request_binding, nullptr);
   EXPECT_NE(seen[0].response_binding, nullptr);
+  EXPECT_FALSE(
+      callbacks_.stream_info_.filterState()->hasDataWithName(FilterStateKeys::BindingRequest));
+}
+
+// The request is given its path and the resolved binding, so an AI filter asks the request for
+// what the path names instead of reading the path itself.
+TEST_F(AiProtocolManagerFilterStateTest, TheRequestReadsItsPathUnderTheResolvedBinding) {
+  PerRouteProto route = chatRoute();
+  route.mutable_request()->mutable_binding()->set_uri_pattern("/chat/{model}");
+  const auto seen = runWithFilterState(LLMProtocol::Unspecified, route);
+  ASSERT_EQ(seen.size(), 1);
+  EXPECT_EQ(seen[0].path, "/chat/completions");
+  EXPECT_EQ(seen[0].path_model, "completions");
+}
+
+// No binding names the path, so the request has nothing to read.
+TEST_F(AiProtocolManagerFilterStateTest, TheRequestReadsNothingWhenNoBindingMatches) {
+  const auto seen = runWithFilterState(LLMProtocol::Unspecified);
+  ASSERT_EQ(seen.size(), 1);
+  EXPECT_TRUE(seen[0].path_model.empty());
+}
+
+TEST_F(AiProtocolManagerFilterStateTest, FilterStateRequestBindingReplacesTheRoutes) {
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::BindingRequest, std::make_shared<LlmBindingObject>("/override/{model}"),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  const auto seen = runWithFilterState(LLMProtocol::Unspecified, routeWithBindings());
+  ASSERT_EQ(seen.size(), 1);
+  ASSERT_NE(seen[0].request_binding, nullptr);
+  EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/override/{model}");
+}
+
+// Even when filter state overrides the route's API (lapsing the route's binding), a request
+// binding in filter state still applies.
+TEST_F(AiProtocolManagerFilterStateTest, FilterStateRequestBindingSurvivesApiOverride) {
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::BindingRequest,
+      std::make_shared<LlmBindingObject>("/vertex-override/{model}"),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  const auto seen = runWithFilterState(LLMProtocol::AnthropicMessages, routeWithBindings());
+  ASSERT_EQ(seen.size(), 1);
+  ASSERT_NE(seen[0].request_binding, nullptr);
+  EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/vertex-override/{model}");
+}
+
+TEST_F(AiProtocolManagerFilterStateTest, FilterStateRequestBindingWorksWithoutARouteEntry) {
+  std::vector<ContextRecordingAiFilter::Seen> seen;
+  createFilterWithAiFilters({[&](const AiFilterContext& context) -> AiFilterSharedPtr {
+    return std::make_unique<ContextRecordingAiFilter>(context, seen);
+  }});
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::LlmProtocolRequest,
+      std::make_shared<RequestLlmProtocol>(LLMProtocol::AnthropicMessages),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+  callbacks_.stream_info_.filterState()->setData(FilterStateKeys::BindingRequest,
+                                                 std::make_shared<LlmBindingObject>("/gw/{model}"),
+                                                 StreamInfo::FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(R"({"max_tokens":10,"messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 0);
+  ASSERT_EQ(seen.size(), 1);
+  ASSERT_NE(seen[0].request_binding, nullptr);
+  EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/gw/{model}");
+}
+
+// Unparseable filter-state binding is a proxy config error: reject with 500 before any AI filter
+// runs so downstream filters cannot misreport it as a client 400 or silently ignore it.
+TEST_F(AiProtocolManagerFilterStateTest, UnparseableRequestBindingFilterStateFailsWith500) {
+  std::vector<ContextRecordingAiFilter::Seen> seen;
+  createFilterWithAiFilters({[&](const AiFilterContext& context) -> AiFilterSharedPtr {
+    return std::make_unique<ContextRecordingAiFilter>(context, seen);
+  }});
+  setRouteConfig(routeWithBindings());
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::BindingRequest, std::make_shared<LlmBindingObject>("/v1/{model/messages"),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
+
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+  EXPECT_EQ(local_reply_calls_, 1);
+  EXPECT_EQ(local_reply_code_, Http::Code::InternalServerError);
+  EXPECT_EQ(local_reply_details_, "ai_protocol_manager_invalid_request_binding");
+  EXPECT_EQ(counterValue("request_binding_error"), 1);
+
+  Buffer::OwnedImpl body(R"({"model":"gpt-4","messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  EXPECT_TRUE(seen.empty());
+}
+
+TEST_F(AiProtocolManagerFilterStateTest, ConnectionScopedRequestBindingReachesAiFilters) {
+  callbacks_.stream_info_.filterState()->setData(
+      FilterStateKeys::BindingRequest,
+      std::make_shared<LlmBindingObject>("/tenants/{tenant}/{model}"),
+      StreamInfo::FilterState::LifeSpan::Connection);
+  const auto seen = runWithFilterState(LLMProtocol::Unspecified);
+  ASSERT_EQ(seen.size(), 1);
+  ASSERT_NE(seen[0].request_binding, nullptr);
+  EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/tenants/{tenant}/{model}");
+}
+
+TEST_F(AiProtocolManagerFilterStateTest, FilterStateRequestBindingWorksOnUnconfiguredRoute) {
+  std::vector<ContextRecordingAiFilter::Seen> seen;
+  createFilterWithAiFilters({[&](const AiFilterContext& context) -> AiFilterSharedPtr {
+    return std::make_unique<ContextRecordingAiFilter>(context, seen);
+  }});
+  callbacks_.stream_info_.filterState()->setData(FilterStateKeys::BindingRequest,
+                                                 std::make_shared<LlmBindingObject>("/gw/{model}"),
+                                                 StreamInfo::FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(decodeHeadersEngaging(), Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(R"({"messages":[{"role":"user","content":"hi"}]})");
+  EXPECT_EQ(filter_->decodeData(body, true), Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+
+  EXPECT_EQ(local_reply_calls_, 0);
+  ASSERT_EQ(seen.size(), 1);
+  ASSERT_NE(seen[0].request_binding, nullptr);
+  EXPECT_EQ(seen[0].request_binding->pattern()->source(), "/gw/{model}");
 }
 
 // Route and chain are configured apart, so a binding the route declares that no AI filter applies

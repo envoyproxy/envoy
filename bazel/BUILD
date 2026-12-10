@@ -860,6 +860,14 @@ config_setting(
     ],
 )
 
+selects.config_setting_group(
+    name = "linux_x86_64_gcc",
+    match_all = [
+        ":gcc_build",
+        ":linux_x86_64",
+    ],
+)
+
 config_setting(
     name = "linux_ppc",
     constraint_values = [

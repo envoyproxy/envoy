@@ -6,13 +6,18 @@ licenses(["notice"])  # Apache 2
 py_binary(
     name = "notify",
     srcs = ["notify.py"],
-    args = ["$(location //:reviewers.yaml)"],
-    data = ["//:reviewers.yaml"],
+    args = [
+        "$(location //:reviewers.yaml)",
+        "$(location //tools/oncall:rotation.yaml)",
+    ],
+    data = [
+        "//:reviewers.yaml",
+        "//tools/oncall:rotation.yaml",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         requirement("aio.api.github"),
         requirement("aio.run.runner"),
-        requirement("icalendar"),
         requirement("pyyaml"),
         requirement("slack_sdk"),
     ],

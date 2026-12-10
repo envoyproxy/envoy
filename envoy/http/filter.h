@@ -246,6 +246,13 @@ public:
   // Returns a handle to the downstream stream's stream info.
   virtual StreamInfo::StreamInfo& downstreamStreamInfo() PURE;
 
+  // Returns the stream info that records the DownstreamProtocolError flag before a local reply.
+  // This is the upstream stream info when the local reply goes through the upstream HTTP filter
+  // chain (the router copies DownstreamProtocolError to the downstream stream info when forwarding
+  // or resetting), and the downstream stream info otherwise. This should only be used by the
+  // upstream codec filter.
+  virtual StreamInfo::StreamInfo& localReplyStreamInfo() { return upstreamStreamInfo(); }
+
   // Returns the WebTransport session of the *downstream* stream paired with this upstream request,
   // if any. Used by the upstream WebTransport codec to obtain the downstream session so it can
   // bridge the two. Defaults to an empty OptRef for non-WebTransport streams.
@@ -898,6 +905,29 @@ public:
    * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
    */
   virtual void removeDownstreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * This routine is called by StreamFilterSidestreamWatermarkCallbacks to subscribe a side-stream
+   * (e.g., an ext_proc gRPC stream) to watermark events on the downstream stream and downstream
+   * connection only, excluding encoder filter buffer watermarks.
+   *
+   * Unlike addDownstreamWatermarkCallbacks() (which fires on both downstream connection, stream
+   * watermarks and encoder filter buffer watermarks), side-streams must not be paused when an
+   * encoder filter buffer fills up, because the encoder filter may be waiting on the side-stream
+   * response to drain its buffer (which would cause a deadlock).
+   *
+   * Immediately after subscribing, the side-stream will get a high watermark callback for each
+   * outstanding backed up downstream stream or connection buffer.
+   */
+  virtual void addSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
+
+  /**
+   * This routine is called by StreamFilterSidestreamWatermarkCallbacks to stop subscribing a
+   * side-stream to watermark events on the downstream stream and downstream connection.
+   *
+   * It is not safe to call this from under the stack of a DownstreamWatermarkCallbacks callback.
+   */
+  virtual void removeSidestreamWatermarkCallbacks(DownstreamWatermarkCallbacks& callbacks) PURE;
 
   /**
    * This routine can be called by a filter to subscribe to watermark events on the upstream request

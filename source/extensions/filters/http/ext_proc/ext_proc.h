@@ -654,11 +654,11 @@ public:
       const envoy::service::ext_proc::v3::StreamedImmediateResponse& response, absl::Status status);
 
 private:
+  void updateDownstreamWatermarkPushback();
   const Grpc::GrpcServiceConfigWithHashKey& grpcServiceConfigWithHashKey() const {
     return route_config_with_hash_key_ != nullptr ? *route_config_with_hash_key_
                                                   : config_->grpcServiceConfigWithHashKey();
   }
-
   void mergePerRouteConfig();
   StreamOpenState openStream();
   void closeStream();

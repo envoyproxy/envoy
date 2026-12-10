@@ -34,6 +34,7 @@
 #include "source/common/queue_policy/queue_policy_base.h"
 #include "source/common/singleton/manager_impl.h"
 #include "source/common/upstream/host_lookup_map.h"
+#include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/clusters/common/dns_cluster_backcompat.h"
 #include "source/extensions/clusters/dns/dns_cluster.h"
 #include "source/extensions/clusters/static/static_cluster.h"
@@ -1917,6 +1918,134 @@ TEST_F(HostImplTest, HostCluster) {
   EXPECT_EQ("", host->hostname());
   EXPECT_FALSE(host->canary());
   EXPECT_EQ("", host->locality().zone());
+}
+
+// The test below runs with envoy.restart_features.lrs_skip_idle_clusters enabled and disabled.
+class HostImplHostLoadUpdatesTest : public HostImplTest, public testing::WithParamInterface<bool> {
+protected:
+  HostImplHostLoadUpdatesTest() {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", GetParam() ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, HostImplHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+// Recording a custom load metric on a host marks the host load updates of its cluster if
+// envoy.restart_features.lrs_skip_idle_clusters is enabled, which is how the load stats reporter
+// then detects clusters with load to report. The metric is recorded on the host either way.
+TEST_P(HostImplHostLoadUpdatesTest, LoadMetricStatsMarkClusterHostLoadUpdates) {
+  const bool mark_host_load_updates = GetParam();
+  MockClusterMockPrioritySet cluster;
+  HostSharedPtr host = makeTestHost(cluster.info_, "tcp://10.0.0.1:1234", 1);
+  HostLoadUpdates& host_load_updates = cluster.info_->host_load_updates_;
+  EXPECT_FALSE(host_load_updates.take());
+
+  host->loadMetricStats().add("metric_a", 1.0);
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
+  // Taking the host load updates resets them until the next metric is recorded.
+  EXPECT_FALSE(host_load_updates.take());
+  host->loadMetricStats().add("metric_a", 2.0);
+  host->loadMetricStats().add("metric_b", 3.0);
+
+  // Latching the host metrics does not affect the host load updates of the cluster, which are
+  // taken by the load stats reporter.
+  LoadMetricStats::StatMapPtr latched = host->loadMetricStats().latch();
+  ASSERT_NE(nullptr, latched);
+  EXPECT_EQ(2U, latched->size());
+  EXPECT_EQ(2U, (*latched)["metric_a"].num_requests_with_metric);
+  EXPECT_EQ(3.0, (*latched)["metric_a"].total_metric_value);
+  EXPECT_EQ(mark_host_load_updates, host_load_updates.take());
+  EXPECT_FALSE(host_load_updates.take());
+  EXPECT_EQ(nullptr, host->loadMetricStats().latch());
+}
+
+// A LoadMetricStatsImpl that is not attached to the host load updates of a cluster works
+// standalone, also when host load updates are marked
+// (envoy.restart_features.lrs_skip_idle_clusters).
+TEST(LoadMetricStatsImplTest, WithoutHostLoadUpdates) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.lrs_skip_idle_clusters", "true"}});
+  LoadMetricStatsImpl stats;
+  EXPECT_EQ(nullptr, stats.latch());
+  stats.add("metric_a", 1.5);
+  stats.add("metric_a", 2.5);
+  LoadMetricStats::StatMapPtr latched = stats.latch();
+  ASSERT_NE(nullptr, latched);
+  EXPECT_EQ(2U, (*latched)["metric_a"].num_requests_with_metric);
+  EXPECT_EQ(4.0, (*latched)["metric_a"].total_metric_value);
+  EXPECT_EQ(nullptr, stats.latch());
+}
+
+// The host load updates of a cluster are a per-reporter bitmask rather than a count: however often
+// they were marked, they are taken once per reporter, and marking is a no-op when disabled.
+TEST(HostLoadUpdatesTest, MarkAndTake) {
+  HostLoadUpdates disabled_updates(/*enabled=*/false);
+  EXPECT_FALSE(disabled_updates.enabled());
+  disabled_updates.mark();
+  EXPECT_FALSE(disabled_updates.take());
+
+  HostLoadUpdates host_load_updates(/*enabled=*/true);
+  EXPECT_TRUE(host_load_updates.enabled());
+  EXPECT_FALSE(host_load_updates.take());
+  host_load_updates.mark();
+  host_load_updates.mark();
+  EXPECT_TRUE(host_load_updates.take());
+  EXPECT_FALSE(host_load_updates.take());
+}
+
+// Multiple reporters each get an independent bit via ReporterSlot, slots are recycled on
+// destruction, and slots beyond 64 fall back to bit 0 (always returning true from take() without
+// clearing other reporters' bits).
+TEST(HostLoadUpdatesTest, MultipleReporterSlotsAndOverflow) {
+  HostLoadUpdates host_load_updates(/*enabled=*/true);
+  {
+    HostLoadUpdates::ReporterSlot slot1;
+    HostLoadUpdates::ReporterSlot slot2;
+    EXPECT_NE(0U, slot1.bit());
+    EXPECT_NE(0U, slot2.bit());
+    EXPECT_NE(slot1.bit(), slot2.bit());
+
+    host_load_updates.mark();
+    EXPECT_TRUE(host_load_updates.take(slot1.bit()));
+    EXPECT_FALSE(host_load_updates.take(slot1.bit()));
+    // Taking slot1 must not clear slot2's bit.
+    EXPECT_TRUE(host_load_updates.take(slot2.bit()));
+    EXPECT_FALSE(host_load_updates.take(slot2.bit()));
+  }
+
+  // Allocate all 64 slots and verify a 65th falls back to bit 0 without disturbing active slots.
+  std::vector<std::unique_ptr<HostLoadUpdates::ReporterSlot>> slots;
+  uint64_t combined_bits = 0;
+  for (int i = 0; i < 64; ++i) {
+    slots.push_back(std::make_unique<HostLoadUpdates::ReporterSlot>());
+    const uint64_t bit = slots.back()->bit();
+    EXPECT_NE(0U, bit);
+    EXPECT_EQ(0U, combined_bits & bit);
+    combined_bits |= bit;
+  }
+  EXPECT_EQ(HostLoadUpdates::AllBits, combined_bits);
+
+  HostLoadUpdates::ReporterSlot overflow_slot;
+  EXPECT_EQ(0U, overflow_slot.bit());
+
+  // take(0) always returns true even when nothing was marked, and leaves other bits intact.
+  EXPECT_TRUE(host_load_updates.take(overflow_slot.bit()));
+  host_load_updates.mark();
+  EXPECT_TRUE(host_load_updates.take(overflow_slot.bit()));
+  EXPECT_TRUE(host_load_updates.take(slots[0]->bit()));
+  EXPECT_FALSE(host_load_updates.take(slots[0]->bit()));
+
+  // Releasing a slot makes its bit available for reuse.
+  const uint64_t released_bit = slots.back()->bit();
+  slots.pop_back();
+  HostLoadUpdates::ReporterSlot recycled_slot;
+  EXPECT_EQ(released_bit, recycled_slot.bit());
 }
 
 TEST_F(HostImplTest, Weight) {

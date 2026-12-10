@@ -9,7 +9,6 @@
 
 import datetime
 import html
-import icalendar
 import json
 import os
 import pathlib
@@ -28,22 +27,72 @@ from aio.core.functional import async_property
 from aio.run import runner
 
 ENVOY_REPO = "envoyproxy/envoy"
+# The most days an override may be for, as `oncall` has it.
+LONGEST_OVERRIDE = 366
 
-# Oncall calendar
-# This calendar is currently in the Google calndar account of @adisuissa. Once
-# his account is closed, the calendar will not be available. In order to create
-# a new calendar link, please do the following:
-# 1. Find the link on the opsgenie page -> "Who is on-call" -> "Envoy maintainer
-#    rotation" -> calendar icon on the top-right of the screen. This will point to
-#    a webcall link, similar to:
-#    webcal://kubernetes.app.opsgenie.com/webapi/webcal/getRecentSchedule?webcalToken=<someToken>&scheduleId=a3505963-c064-4c97-8865-947dfcb06060
-# 2. Go to your personal Google calendar, and add a new one (press '+' next to
-#    "Other calendars") -> then press "From URL".
-# 3. Paste the webcal link to the "URL of calendar", check the "Make the
-#    calendar publicly accessible", and press "Add calendar".
-# 4. In the calendar settings you can now change the calendar's name, and copy
-#    paste the "public address in iCal format" link here.
-CALENDAR = "https://calendar.google.com/calendar/ical/jlcv20uad0arnm7g69ip9iu956vvnrf6%40import.calendar.google.com/public/basic.ics"
+
+def _day(day):
+    """A day of the rotation, which YAML reads as a date unless it is quoted."""
+    return day if isinstance(day, datetime.date) else datetime.date.fromisoformat(str(day))
+
+
+def oncall_on(rotation, day):
+    """Who is on-call on a day, from the rotation (`tools/oncall/rotation.yaml`): whoever has
+    an override of it, the first if they overlap, or else whose week it is, as they are a week
+    each from `start_date`, in turn. Nobody before it starts, or before the week it was last
+    changed in, as who was then is not kept. As `oncall who`, in the toolshed's `rust/ci-site`."""
+    start = _day(rotation["start_date"])
+    since = start
+    if rotation.get("updated"):
+        since = max(start, start + datetime.timedelta(days=(_day(rotation["updated"]) - start).days // 7 * 7))
+    if day < since:
+        return None
+    for override in rotation.get("overrides") or []:
+        first = _day(override["start_date"])
+        if first <= day < first + datetime.timedelta(days=override["duration_days"]):
+            return override["oncall"]
+    return rotation["rotation"][(day - start).days // 7 % len(rotation["rotation"])]
+
+
+def rotation_problems(rotation):
+    """What is wrong with the rotation, which `oncall check` would say as well, and would not
+    publish it for, so that it is not merged as it is."""
+    problems = []
+    try:
+        _day(rotation.get("start_date"))
+    except (TypeError, ValueError):
+        problems.append(f"It starts from {rotation.get('start_date')!r}, which is not a day")
+    logins = rotation.get("rotation") or []
+    if not logins:
+        problems.append("There is nobody in it")
+    seen = set()
+    for login in logins:
+        if not isinstance(login, str) or not login.strip():
+            problems.append(f"{login!r} in it is not a login")
+        if str(login).lower() in seen:
+            problems.append(f"{login} is in it more than once")
+        seen.add(str(login).lower())
+    days = []
+    for override in rotation.get("overrides") or []:
+        try:
+            start = _day(override.get("start_date"))
+        except (TypeError, ValueError):
+            start = None
+        # A whole number, as it is read, and not text which could be one.
+        length = override.get("duration_days")
+        length = length if type(length) is int else 0
+        if not start or not 0 < length <= LONGEST_OVERRIDE:
+            problems.append(
+                f"The override of {override.get('oncall')} from {override.get('start_date')!r} "
+                f"is not for 1 to {LONGEST_OVERRIDE} days from a day")
+            continue
+        days.append((start, start + datetime.timedelta(days=length), override.get("oncall")))
+    days.sort(key=lambda override: override[0])
+    for (_, end, oncall), (start, _, other) in zip(days, days[1:]):
+        if start < end:
+            problems.append(f"The overrides of {oncall} and of {other} overlap")
+    return problems
+
 
 ISSUE_LINK = "https://github.com/envoyproxy/envoy/issues?q=is%3Aissue+is%3Aopen+label%3Atriage"
 SLACK_EXPORT_URL = "https://api.slack.com/apps/A023NPQQ33K/oauth?"
@@ -134,57 +183,35 @@ class RepoNotifier(runner.Runner):
     async def stalled_prs(self):
         return (await self.tracked_prs)["stalled_prs"]
 
-    @async_property(cache=True)
-    async def oncall_string(self):
-        now = datetime.datetime.now()
-        sunday = now - datetime.timedelta(days=now.weekday() + 1)
-        priorweek = now - datetime.timedelta(14)
-
-        # Handle the event being created before today.
-        date = priorweek.strftime("%Y%m%d")
+    @cached_property
+    def oncall(self):
+        """The GitHub login of whoever is on-call today (UTC), if anybody is."""
         try:
-            response = await self.session.get(f"{CALENDAR}?getdate={date}")
-            content = await response.read()
-            parsed_calendar = icalendar.Calendar.from_ical(content)
-
-            # First priority: Look for Sunday data
-            sunday_oncall = None
-            fallback_oncall = None
-
-            for component in parsed_calendar.walk():
-                if component.name == "VEVENT":
-                    event_date = component.decoded("dtstart").date()
-                    if event_date == sunday.date():
-                        sunday_oncall = component.get("summary")
-                    # Sometimes the event gets truncated and now starts on some other day beside Sunday.
-                    # Fallback to tightest bound before now but after Sunday.
-                    elif event_date > sunday.date() and event_date <= now.date():
-                        fallback_oncall = component.get("summary")
-
-            # Return Sunday data if available, otherwise fall back to current day
-            if sunday_oncall:
-                return sunday_oncall
-            elif fallback_oncall:
-                return fallback_oncall
-
-        except Exception as e:
-            print("Error while fetching and parsing the on-call calendar: {e}")
-        print("unable to find this week's oncall")
-        return "unable to find this week's oncall"
-
-    @async_property
-    async def oncall_slack_handle(self):
-        opsgenie_string = await self.oncall_string
-        # Snag the first name from the "oncall transitioning to" entry.
-        opsgenie_name = opsgenie_string.split(' ', 1)[0]
-        # Check that the name is in the OPSGENIE_TO_SLACK list, else cc alyssa.
-        if not (uid := self.opsgenie_to_slack.get(opsgenie_name)):
-            return None
-        return uid
+            return oncall_on(self.rotation, datetime.datetime.now(datetime.timezone.utc).date())
+        except (ArithmeticError, KeyError, LookupError, TypeError, ValueError) as e:
+            self.log.error(f"Unable to find who is on-call in {self.args.rotation}: {e!r}")
 
     @cached_property
-    def opsgenie_to_slack(self):
-        return {v["opsgenie"]: v["slack"] for v in self.reviewers.values() if "opsgenie" in v}
+    def oncall_slack_handle(self):
+        return self.reviewers.get(self.oncall, {}).get("slack")
+
+    @cached_property
+    def rotation(self):
+        return yaml.safe_load(pathlib.Path(self.args.rotation).read_text())
+
+    @cached_property
+    def rotation_problems(self):
+        """What is wrong with the on-call rotation, and those in it, or with an override of it,
+        who cannot be notified."""
+        oncalls = [*(self.rotation.get("rotation") or [])]
+        oncalls += [override.get("oncall") for override in self.rotation.get("overrides") or []]
+        return [
+            *(f"{self.args.rotation}: {problem}" for problem in rotation_problems(self.rotation)),
+            *(
+                f"{oncall} is on-call in {self.args.rotation}, but is not a maintainer with a Slack "
+                f"id in {self.args.reviewers}" for oncall in dict.fromkeys(oncalls)
+                if not self.maintainers.get(oncall))
+        ]
 
     @async_property(cache=True)
     async def tracked_prs(self):
@@ -239,6 +266,7 @@ class RepoNotifier(runner.Runner):
     def add_arguments(self, parser) -> None:
         super().add_arguments(parser)
         parser.add_argument('reviewers', help="YAML reviewer config")
+        parser.add_argument('rotation', help="YAML on-call rotation")
         parser.add_argument(
             '--dry_run',
             action="store_true",
@@ -287,12 +315,12 @@ class RepoNotifier(runner.Runner):
         try:
             unassigned = "\n".join(await self.unassigned_prs)
             stalled = "\n".join(await self.stalled_prs)
-            oncall_handle = await self.oncall_slack_handle
+            oncall_handle = self.oncall_slack_handle
             # On Monday, post the new oncall.
-            if datetime.date.today().weekday() == 0:
-                oncall = await self.oncall_string
-                await self.send_message(channel='#envoy-maintainer-oncall', text=(f"{oncall}"))
-                await self.send_message(channel='#general', text=(f"{oncall}"))
+            if self.oncall and datetime.date.today().weekday() == 0:
+                oncall = f"Envoy maintainer on-call this week: {self.oncall}"
+                await self.send_message(channel='#envoy-maintainer-oncall', text=oncall)
+                await self.send_message(channel='#general', text=oncall)
             if not oncall_handle:
                 await self.send_message(
                     channel='#envoy-maintainer-oncall',
@@ -346,6 +374,11 @@ class RepoNotifier(runner.Runner):
             self.log.error(
                 "Missing SLACK_BOT_TOKEN: please export token from "
                 f"{SLACK_EXPORT_URL}")
+            return 1
+        for problem in self.rotation_problems:
+            self.log.error(problem)
+        # Which fails pull requests, so that it is fixed there, but not the notifications.
+        if self.rotation_problems and self.dry_run:
             return 1
         return await (self.report() if self.should_report else self.notify())
 

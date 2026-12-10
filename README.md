@@ -90,6 +90,20 @@ Alternatively, you may email [envoy-security@googlegroups.com](mailto:envoy-secu
 
 For further details please see our complete [security release process](SECURITY.md).
 
+## Continuous integration
+
+Whether CI passed on the newest commit of each branch which it has finished with, and how many of
+the commits it ran on fully passed in the last 7 and 30 days. Supported release branches are added,
+and the oldest removed, with each minor release.
+
+| Branch | Status | Week | Month |
+|--------|--------|------|-------|
+| `main` | [![main CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/main/status.svg)](https://www.envoyproxy.io/ci/) | [![main last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/main/week.svg)](https://www.envoyproxy.io/ci/) | [![main last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/main/month.svg)](https://www.envoyproxy.io/ci/) |
+| `release/v1.40` | [![release/v1.40 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.40/status.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.40 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.40/week.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.40 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.40/month.svg)](https://www.envoyproxy.io/ci/) |
+| `release/v1.39` | [![release/v1.39 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.39/status.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.39 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.39/week.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.39 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.39/month.svg)](https://www.envoyproxy.io/ci/) |
+| `release/v1.38` | [![release/v1.38 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.38/status.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.38 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.38/week.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.38 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.38/month.svg)](https://www.envoyproxy.io/ci/) |
+| `release/v1.37` | [![release/v1.37 CI](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.37/status.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.37 last week](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.37/week.svg)](https://www.envoyproxy.io/ci/) | [![release/v1.37 last month](https://storage.googleapis.com/envoy-cncf-postsubmit/stats/badge/release/v1.37/month.svg)](https://www.envoyproxy.io/ci/) |
+
 ### OSS fuzzing
 
 [![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/envoy.svg)](https://bugs.chromium.org/p/oss-fuzz/issues/list?sort=-opened&can=1&q=proj:envoy)

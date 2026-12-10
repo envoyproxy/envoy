@@ -5,6 +5,7 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_impl.h"
 #include "source/common/network/listen_socket_impl.h"
+#include "source/common/stream_info/internal_connection_tunnel_state.h"
 #include "source/extensions/io_socket/user_space/io_handle_impl.h"
 
 namespace Envoy {
@@ -12,6 +13,34 @@ namespace Envoy {
 namespace Extensions {
 namespace Bootstrap {
 namespace InternalListener {
+
+namespace {
+
+// Owns the tunnel state of one internal connection. Both IO handles share this object, so the
+// tunnel state is part of an allocation every internal connection already makes. Filter states
+// hold it through aliasing pointers that share this object's ownership.
+class InternalListenerPassthroughState
+    : public IoSocket::UserSpace::PassthroughStateImpl,
+      public std::enable_shared_from_this<InternalListenerPassthroughState> {
+public:
+  std::shared_ptr<StreamInfo::InternalConnectionTunnelState> tunnelState() {
+    return {shared_from_this(), &tunnel_state_};
+  }
+
+  void mergeInto(envoy::config::core::v3::Metadata& metadata,
+                 StreamInfo::FilterState& filter_state) override {
+    PassthroughStateImpl::mergeInto(metadata, filter_state);
+    // Install after the forward transfer so a request cannot supply tunnel state belonging to a
+    // different connection. Do not forward this state to another upstream connection.
+    filter_state.setData(StreamInfo::InternalConnectionTunnelState::serverKey(), tunnelState(),
+                         StreamInfo::FilterState::LifeSpan::Connection);
+  }
+
+private:
+  StreamInfo::InternalConnectionTunnelState tunnel_state_;
+};
+
+} // namespace
 
 ThreadLocal::TypedSlot<Bootstrap::InternalListener::ThreadLocalRegistryImpl>*
     InternalClientConnectionFactory::registry_tls_slot_ = nullptr;
@@ -30,15 +59,24 @@ Network::ClientConnectionPtr InternalClientConnectionFactory::createClientConnec
       std::make_shared<Network::Address::EnvoyInternalInstance>("internal_client_address");
 
   ENVOY_LOG(debug, "Internal client connection buffer size {}.", buffer_size_);
+  auto passthrough_state = std::make_shared<InternalListenerPassthroughState>();
   auto [io_handle_client, io_handle_server] =
       Extensions::IoSocket::UserSpace::IoHandleFactory::createBufferLimitedIoHandlePair(
-          buffer_size_);
+          buffer_size_, passthrough_state);
 
   auto client_conn = std::make_unique<Network::ClientConnectionImpl>(
       dispatcher,
       std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_client), source_address,
                                                       address),
       source_address, std::move(transport_socket), options, transport_options);
+
+  // The ClientConnectionImpl constructor copies the objects a request shares with the upstream
+  // connection from transport_options into the connection filter state. This install must follow
+  // that copy, so it replaces a request-supplied object under the same key. The server side
+  // receives the same tunnel state in mergeInto().
+  client_conn->streamInfo().filterState()->setData(StreamInfo::InternalConnectionTunnelState::key(),
+                                                   passthrough_state->tunnelState(),
+                                                   StreamInfo::FilterState::LifeSpan::Connection);
 
   if (registry_tls_slot_ == nullptr || !registry_tls_slot_->get().has_value()) {
     ENVOY_LOG_MISC(debug,

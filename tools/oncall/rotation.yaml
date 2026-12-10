@@ -1,0 +1,37 @@
+# Who is on-call: those in `rotation`, for a week each from `start_date`, in turn.
+#
+# An override gives some days to someone else, and can be added here by hand:
+#
+# overrides:
+# - start_date: 2026-03-01
+#   duration_days: 3
+#   oncall: someone
+#   reason: Why, which is optional
+#
+# Who is in the rotation is changed with `oncall add`, `oncall replace` and `oncall remove`,
+# which keep who is on-call soon as it was, and write this file again, without what else was
+# written in it.
+
+start_date: 2026-12-06
+updated: 2026-12-07
+rotation:
+- phlax
+- mathetake
+- ravenblackx
+- kyessenov
+- tyxia
+- mattklein123
+- nezdolik
+- KBaichoo
+- yanavlasov
+- botengyao
+- RyanTheOptimist
+- danzh2010
+- jwendell
+- krinkinmu
+- yanjunxiang-google
+- ggreenway
+- agrawroh
+- paul-r-gall
+- wbpcode
+- tonya11en

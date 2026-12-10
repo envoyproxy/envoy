@@ -248,6 +248,20 @@ TEST(TestConfig, PerTryIdleTimeout) {
   EXPECT_THAT(bootstrap->ShortDebugString(), HasSubstr("per_try_idle_timeout { seconds: 42 }"));
 }
 
+TEST(TestConfig, RequestBodyBufferLimit) {
+  EngineBuilder engine_builder;
+
+  std::unique_ptr<Bootstrap> bootstrap = engine_builder.generateBootstrap();
+  EXPECT_THAT(bootstrap->ShortDebugString(),
+              HasSubstr("request_body_buffer_limit { value: 4096 }"));
+  EXPECT_THAT(bootstrap->ShortDebugString(), Not(HasSubstr("per_request_buffer_limit_bytes")));
+
+  engine_builder.setRequestBodyBufferLimitBytes(262144);
+  bootstrap = engine_builder.generateBootstrap();
+  EXPECT_THAT(bootstrap->ShortDebugString(),
+              HasSubstr("request_body_buffer_limit { value: 262144 }"));
+}
+
 TEST(TestConfig, EnableInterfaceBinding) {
   EngineBuilder engine_builder;
 

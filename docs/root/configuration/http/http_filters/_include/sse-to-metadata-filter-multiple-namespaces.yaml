@@ -1,0 +1,64 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: backend
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                route:
+                  cluster: service
+          http_filters:
+          - name: envoy.filters.http.sse_to_metadata
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.sse_to_metadata.v3.SseToMetadata
+              response_rules:
+                content_parser:
+                  name: envoy.content_parsers.json
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
+                    rules:
+                    - rule:
+                        selectors:
+                        - key: "usage"
+                        - key: "total_tokens"
+                        on_present:
+                          metadata_namespace: old.namespace
+                          key: tokens
+                          type: NUMBER
+                    - rule:
+                        selectors:
+                        - key: "usage"
+                        - key: "total_tokens"
+                        on_present:
+                          metadata_namespace: new.namespace
+                          key: tokens
+                          type: NUMBER
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+  - name: service
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

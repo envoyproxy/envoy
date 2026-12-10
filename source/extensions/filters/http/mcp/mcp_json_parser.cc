@@ -1,7 +1,19 @@
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
-#include "source/common/common/assert.h"
+#include <algorithm>
+#include <cstddef>
+#include <optional>
 
+#include "envoy/buffer/buffer.h"
+
+#include "source/common/common/assert.h"
+#include "source/common/json/json_sanitizer.h"
+#include "source/common/json/wuffs_json/wuffs_json_cursor.h"
+#include "source/common/tracing/tracing_validation.h"
+#include "source/extensions/tracers/opentelemetry/span_context.h"
+#include "source/extensions/tracers/opentelemetry/span_context_extractor.h"
+
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 
@@ -11,6 +23,144 @@ namespace HttpFilters {
 namespace Mcp {
 
 using namespace Filters::Common::Mcp::McpConstants;
+using SpanContext = Envoy::Extensions::Tracers::OpenTelemetry::SpanContext;
+using SpanContextExtractor = Envoy::Extensions::Tracers::OpenTelemetry::SpanContextExtractor;
+
+namespace {
+
+struct ByteRange {
+  size_t start;
+  size_t end;
+
+  size_t size() const { return end - start; }
+};
+
+// Streaming Wuffs JSON cursor handler that records the bounds of the string
+// values for `params._meta.traceparent` and `params._meta.tracestate`.
+class TraceContextLocator : public Json::Wuffs::WuffsJsonCursor::Handler {
+public:
+  TraceContextLocator()
+      : cursor_(*this), meta_path_({{std::string(PARAMS_FIELD)}, {std::string(META_FIELD)}}),
+        traceparent_path_({{std::string(PARAMS_FIELD)},
+                           {std::string(META_FIELD)},
+                           {std::string(TRACEPARENT_FIELD)}}),
+        tracestate_path_({{std::string(PARAMS_FIELD)},
+                          {std::string(META_FIELD)},
+                          {std::string(TRACESTATE_FIELD)}}) {}
+
+  // Feeds all slices to the parser. Does not indicate to the Wuffs parser that
+  // the input is complete.
+  absl::Status feedSlices(const Buffer::RawSliceVector& slices) {
+    for (const Buffer::RawSlice& slice : slices) {
+      absl::string_view view(reinterpret_cast<const char*>(slice.mem_), slice.len_);
+      RETURN_IF_NOT_OK(cursor_.feed(view, /*closed=*/false));
+    }
+    return absl::OkStatus();
+  }
+
+  const std::optional<ByteRange>& metaRange() const { return meta_range_; }
+  const std::optional<ByteRange>& traceparentRange() const { return traceparent_range_; }
+  const std::optional<ByteRange>& tracestateRange() const { return tracestate_range_; }
+
+  // Json::Wuffs::WuffsJsonCursor::Handler
+  bool openStringCapture(absl::string_view, int, size_t token_start) override {
+    if (cursor_.matchesPatternPath(traceparent_path_)) {
+      capturing_traceparent_ = true;
+      current_start_ = token_start;
+    } else if (cursor_.matchesPatternPath(tracestate_path_)) {
+      capturing_tracestate_ = true;
+      current_start_ = token_start;
+    }
+    return false;
+  }
+  bool onStringChunk(absl::string_view, int, absl::string_view) override { return false; }
+  void closeStringCapture(absl::string_view, int, size_t token_end) override {
+    if (capturing_traceparent_) {
+      capturing_traceparent_ = false;
+      if (token_end >= current_start_ + 2) {
+        traceparent_range_ = ByteRange{current_start_ + 1, token_end - 1};
+      }
+    } else if (capturing_tracestate_) {
+      capturing_tracestate_ = false;
+      if (token_end >= current_start_ + 2) {
+        tracestate_range_ = ByteRange{current_start_ + 1, token_end - 1};
+      }
+    }
+  }
+  absl::Status onKey(absl::string_view, int, size_t) override { return absl::OkStatus(); }
+  absl::Status onNumber(absl::string_view, absl::string_view, int, size_t, size_t) override {
+    return absl::OkStatus();
+  }
+  absl::Status onBoolean(absl::string_view, bool, int, size_t, size_t) override {
+    return absl::OkStatus();
+  }
+  void onNull(absl::string_view, int, size_t, size_t) override {}
+  void onContainerOpen(absl::string_view, bool is_dict, int depth, size_t token_start) override {
+    if (is_dict && cursor_.matchesContainerPatternPath(meta_path_)) {
+      meta_depth_ = depth;
+      current_meta_start_ = token_start;
+    }
+  }
+  void onContainerClose(int depth, size_t token_end) override {
+    if (meta_depth_.has_value() && depth == *meta_depth_) {
+      meta_depth_.reset();
+      if (token_end >= current_meta_start_ + 2) {
+        meta_range_ = ByteRange{current_meta_start_ + 1, token_end - 1};
+      }
+    }
+  }
+
+private:
+  Json::Wuffs::WuffsJsonCursor cursor_;
+  std::vector<Json::Wuffs::WuffsJsonCursor::PatternSegment> meta_path_, traceparent_path_,
+      tracestate_path_;
+  std::optional<int> meta_depth_;
+  bool capturing_traceparent_{false}, capturing_tracestate_{false};
+  size_t current_meta_start_{0}, current_start_{0};
+  std::optional<ByteRange> meta_range_, traceparent_range_, tracestate_range_;
+};
+
+struct BufferEdit {
+  ByteRange target;    // The range of bytes to rewrite.
+  std::string content; // The new bytes that will replace the bytes at `target`.
+};
+
+// Stable-sorts the given `edits` by start position, then applies each edit to
+// `body`. Rewrites without explicitly linearizing the buffer. Moves each
+// `BufferEdit` in `edits`.
+absl::Status rewriteBuffer(Buffer::Instance& body, absl::Span<BufferEdit> edits) {
+  // We want to apply replacements to `body` left to right.
+  absl::c_stable_sort(edits, [](const BufferEdit& a, const BufferEdit& b) {
+    return a.target.start < b.target.start;
+  });
+  // If the edit is not within bounds, there's a bug in `TraceContextLocator` or
+  // `rewriteTraceContext()`.
+  ASSERT(absl::c_all_of(edits, [body_length = body.length()](const BufferEdit& edit) {
+    return edit.target.end <= body_length;
+  }));
+
+  Buffer::OwnedImpl rewritten;
+  size_t cursor = 0;
+  for (BufferEdit& edit : edits) {
+    // Determine how many unvisited bytes precede the edit target.
+    const size_t num_bytes_before_target = edit.target.start - cursor;
+    ASSERT(num_bytes_before_target <= body.length());
+    cursor = edit.target.end;
+    // Move the untargeted bytes to the new buffer.
+    rewritten.move(body, num_bytes_before_target);
+    // Move the replacement bytes to the new buffer.
+    rewritten.add(std::move(edit.content));
+    // Skip the target bytes in `body`.
+    body.drain(edit.target.size());
+  }
+  // Move any leftover bytes to the new buffer.
+  rewritten.move(body);
+  ASSERT(body.length() == 0);
+  body.move(rewritten);
+  return absl::OkStatus();
+}
+
+} // namespace
 
 void McpParserConfig::addMethodConfig(absl::string_view method,
                                       std::vector<AttributeExtractionRule> fields) {
@@ -135,20 +285,20 @@ McpParserConfig::getFieldsForMethod(const std::string& method) const {
   return (it != method_fields_.end()) ? it->second : empty;
 }
 
-std::string McpParserConfig::getNameAttributePath(const std::string& method) const {
+absl::string_view McpParserConfig::getNameAttributePath(absl::string_view method) {
   using namespace Methods;
   using namespace Paths;
 
   if (method == TOOLS_CALL || method == PROMPTS_GET) {
-    return std::string(PARAMS_NAME);
+    return PARAMS_NAME;
   }
 
   if (method == RESOURCES_READ) {
-    return std::string(PARAMS_URI);
+    return PARAMS_URI;
   }
 
   if (method == TASKS_GET || method == TASKS_UPDATE || method == TASKS_CANCEL) {
-    return std::string(PARAMS_TASK_ID);
+    return PARAMS_TASK_ID;
   }
 
   return "";
@@ -305,32 +455,51 @@ void McpFieldExtractor::updateActiveTargetPaths() {
     }
   }
 
+  active_target_paths_.reserve(paths.size());
   for (const auto& p : paths) {
-    active_target_paths_.push_back({p, absl::StrCat(p, ".")});
+    active_target_paths_.push_back({p, absl::StrSplit(p, '.')});
   }
 }
 
-bool McpFieldExtractor::isPathInteresting(absl::string_view path) const {
-  if (path.empty()) {
-    return true;
+bool McpFieldExtractor::matchesTargetPrefix(const std::vector<std::string>& target_segments,
+                                            absl::string_view leaf, size_t len) const {
+  const size_t prefix_len = current_path_segments_.size();
+  for (size_t i = 0; i < len; ++i) {
+    const absl::string_view seg =
+        (i < prefix_len) ? absl::string_view(current_path_segments_[i]) : leaf;
+    if (seg != target_segments[i]) {
+      return false;
+    }
   }
+  return true;
+}
+
+bool McpFieldExtractor::isPathInteresting(absl::string_view leaf) const {
+  const size_t candidate_len = current_path_segments_.size() + (leaf.empty() ? 0 : 1);
+  ASSERT(candidate_len > 0);
   for (const auto& info : active_target_paths_) {
-    // 1. Exact match
-    if (path == info.path) {
-      return true;
-    }
-    // 2. Ancestor/prefix of a target path (e.g. path is "params" and target is "params.name")
-    if (absl::StartsWith(info.path, path) && info.path.size() > path.size() &&
-        info.path[path.size()] == '.') {
-      return true;
-    }
-    // 3. Child/descendant of an object target path (e.g. path is "params.ref.type" and target is
-    // "params.ref")
-    if (absl::StartsWith(path, info.path_dot)) {
+    const size_t min_len = std::min(candidate_len, info.segments.size());
+    if (matchesTargetPrefix(info.segments, leaf, min_len)) {
+      // Matches exact target (candidate_len == target_len), ancestor/prefix of a target
+      // (candidate_len < target_len, e.g. ["params"] for ["params", "name"]), or child/descendant
+      // of an object target (candidate_len > target_len, e.g. ["params", "ref", "type"] for
+      // ["params", "ref"]).
       return true;
     }
   }
   return false;
+}
+
+const std::string* McpFieldExtractor::findExactTargetPath(absl::string_view leaf) const {
+  const size_t candidate_len = current_path_segments_.size() + (leaf.empty() ? 0 : 1);
+  ASSERT(candidate_len > 0);
+  for (const auto& info : active_target_paths_) {
+    if (info.segments.size() == candidate_len &&
+        matchesTargetPrefix(info.segments, leaf, candidate_len)) {
+      return &info.path;
+    }
+  }
+  return nullptr;
 }
 
 bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
@@ -340,7 +509,8 @@ bool McpFieldExtractor::checkDuplicateKey(absl::string_view name) {
   auto& current_scope = scope_key_sets_.back();
   if (!current_scope.insert(std::string(name)).second) {
     has_duplicate_keys_ = true;
-    ENVOY_LOG(debug, "duplicate JSON key detected: '{}' at path '{}'", name, current_path_cache_);
+    ENVOY_LOG(debug, "duplicate JSON key detected: '{}' at path '{}'", name,
+              absl::StrJoin(current_path_segments_, "."));
     return true;
   }
   return false;
@@ -359,18 +529,15 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
   depth_++;
   // Push for every object, empty key included, so EndObject always pops the
   // matching frame. Otherwise `{"":{}}` would pop its parent's path segment.
-  path_stack_.push_back({current_path_cache_.size()});
+  path_stack_.push_back({current_path_segments_.size()});
 
   bool is_duplicate = false;
   if (!name.empty()) {
     // Check for duplicate key in the parent scope before entering this object
     is_duplicate = checkDuplicateKey(name);
 
-    // Update cached path
-    if (!current_path_cache_.empty()) {
-      current_path_cache_ += ".";
-    }
-    current_path_cache_ += name;
+    // Update current path segments
+    current_path_segments_.emplace_back(name);
 
     // Track when we enter the "params" object (direct child of root)
     if (depth_ == 2 && name == "params") {
@@ -398,7 +565,7 @@ McpFieldExtractor* McpFieldExtractor::StartObject(absl::string_view name) {
 
   auto* parent = context_stack_.top().struct_ptr;
   bool should_create_node =
-      (depth_ == 1) || (parent != nullptr && isPathInteresting(current_path_cache_));
+      (depth_ == 1) || (parent != nullptr && !name.empty() && isPathInteresting());
 
   if (parent && !name.empty() && should_create_node) {
     auto& field = (*parent->mutable_fields())[std::string(name)];
@@ -428,9 +595,11 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
     // Before updating path, mark object path as collected for field tracking.
     // This enables extraction rules targeting object paths (e.g., "params.ref") to work
     // with streaming parsing, since objects themselves are not rendered as primitives.
-    if (!current_path_cache_.empty() && context_stack_.top().struct_ptr != nullptr) {
-      if (collected_fields_.insert(current_path_cache_).second) {
-        fields_collected_count_++;
+    if (!current_path_segments_.empty() && context_stack_.top().struct_ptr != nullptr) {
+      if (const std::string* exact_path = findExactTargetPath(); exact_path != nullptr) {
+        if (collected_fields_.insert(*exact_path).second) {
+          fields_collected_count_++;
+        }
       }
     }
 
@@ -448,7 +617,7 @@ McpFieldExtractor* McpFieldExtractor::EndObject() {
 
     if (!path_stack_.empty()) {
       // Restore the path to what it was before this object's StartObject.
-      current_path_cache_.resize(path_stack_.back().cache_size_before);
+      current_path_segments_.resize(path_stack_.back().segments_size_before);
       path_stack_.pop_back();
     }
     if (context_stack_.size() > 1) {
@@ -480,23 +649,6 @@ McpFieldExtractor* McpFieldExtractor::EndList() {
   return this;
 }
 
-std::string McpFieldExtractor::buildFullPath(absl::string_view name) const {
-  std::string full_path;
-  if (!name.empty()) {
-    if (!current_path_cache_.empty()) {
-      full_path.reserve(current_path_cache_.size() + 1 + name.size());
-      full_path = current_path_cache_;
-      full_path += ".";
-      full_path += name;
-    } else {
-      full_path = name;
-    }
-  } else {
-    full_path = current_path_cache_;
-  }
-  return full_path;
-}
-
 McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
                                                    absl::string_view value) {
   if (can_stop_parsing_ || array_depth_ > 0) {
@@ -506,8 +658,8 @@ McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
   // Check for duplicate key in current scope
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-  ENVOY_LOG_MISC(debug, "render string name {} path {}, value {}", name, full_path, value);
+  ENVOY_LOG_MISC(debug, "render string name {} parent path {}, value {}", name,
+                 absl::StrJoin(current_path_segments_, "."), value);
 
   // Check top-level fields for method/response detection
   if (depth_ == 1) {
@@ -532,11 +684,11 @@ McpFieldExtractor* McpFieldExtractor::RenderString(absl::string_view name,
     }
   }
 
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     // Store in temp storage
     Protobuf::Value proto_value;
     proto_value.set_string_value(value);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -549,12 +701,10 @@ McpFieldExtractor* McpFieldExtractor::RenderBool(absl::string_view name, bool va
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_bool_value(value);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -575,12 +725,10 @@ McpFieldExtractor* McpFieldExtractor::RenderInt64(absl::string_view name, int64_
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_number_value(static_cast<double>(value));
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -593,12 +741,10 @@ McpFieldExtractor* McpFieldExtractor::RenderUint64(absl::string_view name, uint6
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_number_value(static_cast<double>(value));
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -611,12 +757,10 @@ McpFieldExtractor* McpFieldExtractor::RenderDouble(absl::string_view name, doubl
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_number_value(value);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -633,12 +777,10 @@ McpFieldExtractor* McpFieldExtractor::RenderNull(absl::string_view name) {
 
   checkDuplicateKey(name);
 
-  std::string full_path = buildFullPath(name);
-
-  if (context_stack_.top().struct_ptr != nullptr && isPathInteresting(full_path)) {
+  if (!name.empty() && context_stack_.top().struct_ptr != nullptr && isPathInteresting(name)) {
     Protobuf::Value proto_value;
     proto_value.set_null_value(Protobuf::NULL_VALUE);
-    storeField(full_path, name, proto_value);
+    storeField(name, proto_value);
   }
 
   return this;
@@ -648,20 +790,20 @@ McpFieldExtractor* McpFieldExtractor::RenderBytes(absl::string_view name, absl::
   return RenderString(name, value);
 }
 
-void McpFieldExtractor::storeField(const std::string& path, absl::string_view name,
-                                   const Protobuf::Value& value) {
+void McpFieldExtractor::storeField(absl::string_view name, const Protobuf::Value& value) {
+  ASSERT(!name.empty());
+  ASSERT(!context_stack_.empty() && context_stack_.top().struct_ptr != nullptr);
+
   // Store in nested structure in temp storage
-  if (!context_stack_.empty() && context_stack_.top().struct_ptr) {
-    auto* current = context_stack_.top().struct_ptr;
+  auto* current = context_stack_.top().struct_ptr;
+  (*current->mutable_fields())[std::string(name)] = value;
 
-    if (!name.empty()) {
-      (*current->mutable_fields())[std::string(name)] = value;
+  // Track exact target matches for field collection without recording arbitrary
+  // descendants of object targets (e.g. deeply nested keys inside params._meta).
+  if (const std::string* exact_path = findExactTargetPath(name); exact_path != nullptr) {
+    if (collected_fields_.insert(*exact_path).second) {
+      fields_collected_count_++;
     }
-  }
-
-  // Track new fields for field collection
-  if (collected_fields_.insert(path).second) {
-    fields_collected_count_++;
   }
 }
 
@@ -924,6 +1066,78 @@ void McpJsonParser::reset() {
   stream_parser_.reset();
   extractor_.reset();
   parsing_started_ = false;
+}
+
+absl::Status McpJsonParser::rewriteTraceContext(Buffer::Instance& body,
+                                                absl::string_view new_parent_id,
+                                                std::string new_tracestate) {
+  ENVOY_LOG_MISC(debug, "rewriting trace context with new_parent_id {}, new_tracestate {}",
+                 new_parent_id, new_tracestate);
+  if (new_parent_id.empty()) {
+    return absl::OkStatus();
+  }
+  // Locate the bounds of the traceparent, tracestate, and the entire meta
+  // object without linearizing `body`.
+  ByteRange meta_range, tp_range;
+  std::optional<ByteRange> ts_range;
+  {
+    TraceContextLocator locator;
+    RETURN_IF_NOT_OK(locator.feedSlices(body.getRawSlices()));
+    std::optional<ByteRange> maybe_meta_range = locator.metaRange();
+    if (!maybe_meta_range.has_value()) {
+      return absl::InvalidArgumentError("Failed to find body's params._meta object");
+    }
+    std::optional<ByteRange> maybe_tp_range = locator.traceparentRange();
+    if (!maybe_tp_range.has_value()) {
+      return absl::InvalidArgumentError("Failed to parse traceparent from body");
+    }
+    meta_range = *maybe_meta_range;
+    tp_range = *maybe_tp_range;
+    ts_range = locator.tracestateRange();
+  }
+
+  // The body's traceparent might straddle multiple slices. For simplicity, make
+  // a contiguous copy.
+  std::array<char, Tracing::W3cTraceConstants::kTraceparentHeaderSize> traceparent;
+  if (tp_range.size() != traceparent.size()) {
+    return absl::InvalidArgumentError(absl::StrCat("Parsed traceparent of size ", tp_range.size(),
+                                                   ", but expected ", traceparent.size()));
+  }
+  body.copyOut(tp_range.start, tp_range.size(), traceparent.data());
+
+  // Rewrite the body's traceparent with the new parent ID.
+  std::string new_traceparent;
+  {
+    absl::StatusOr<SpanContext> parsed = SpanContextExtractor::parseTraceparent(
+        absl::string_view(traceparent.data(), traceparent.size()), /*tracestate=*/"");
+    RETURN_IF_NOT_OK(parsed.status());
+    parsed->setSpanId(std::string(new_parent_id));
+    new_traceparent = SpanContextExtractor::serializeTraceparent(*parsed);
+  }
+
+  // Build the sequence of edits that will replace the body's traceparent and
+  // optionally its tracestate.
+  absl::InlinedVector<BufferEdit, 4> edits;
+  edits.push_back({tp_range, std::move(new_traceparent)});
+
+  if (!new_tracestate.empty()) {
+    std::string sanitize_buffer;
+    const absl::string_view sanitized = Json::sanitize(sanitize_buffer, new_tracestate);
+    if (sanitized.data() != new_tracestate.data()) {
+      // Note: `sanitize_buffer` may still contain surrounding quotes from JSON serialization;
+      // `sanitized` is the unquoted view into it.
+      new_tracestate.assign(sanitized.data(), sanitized.size());
+    }
+    if (ts_range.has_value()) {
+      edits.push_back({*ts_range, std::move(new_tracestate)});
+    } else {
+      edits.push_back({ByteRange{meta_range.end, meta_range.end}, ",\"tracestate\":\""});
+      edits.push_back({ByteRange{meta_range.end, meta_range.end}, std::move(new_tracestate)});
+      edits.push_back({ByteRange{meta_range.end, meta_range.end}, "\""});
+    }
+  }
+
+  return rewriteBuffer(body, absl::MakeSpan(edits));
 }
 
 } // namespace Mcp

@@ -121,5 +121,47 @@ TEST_F(HistogramSettingsImplTest, ScaledPercent) {
   EXPECT_EQ(settings_->buckets("abcd"), ConstSupportedBuckets({0.1, 2}));
 }
 
+TEST(HistogramImplTest, OutOfBoundCount) {
+  struct {
+    const char* name;
+    Histogram::Unit unit;
+    std::vector<double> bounds;
+    std::vector<uint64_t> samples;
+    uint64_t expected_out_of_bound_count;
+  } cases[] = {
+      {
+          "at_final_bound",
+          Histogram::Unit::Bytes,
+          {100},
+          {100},
+          0,
+      },
+      {
+          "at_bound_and_not_at_bound",
+          Histogram::Unit::Bytes,
+          {100},
+          {50, 100, 110},
+          1,
+      },
+      {
+          "percent_unit",
+          Histogram::Unit::Percent,
+          {0.5},
+          {100000, 700000},
+          1,
+      },
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    std::unique_ptr<histogram_t, decltype(&hist_free)> histogram(hist_alloc(), hist_free);
+    for (const auto& sample : c.samples) {
+      hist_insert(histogram.get(), sample, 1);
+    }
+    HistogramStatisticsImpl histogram_stats(histogram.get(), c.unit, c.bounds);
+
+    EXPECT_EQ(c.expected_out_of_bound_count, histogram_stats.outOfBoundCount());
+  }
+}
+
 } // namespace Stats
 } // namespace Envoy
