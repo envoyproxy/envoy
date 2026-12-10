@@ -56,20 +56,8 @@ restored from the socket option, a listener with :ref:`use_original_dst
 <envoy_v3_api_field_config.listener.v3.Listener.use_original_dst>` then hands the connection off to
 the listener for the new port, if there is one.
 
-.. code-block:: yaml
-
-  listener_filters:
-  - name: envoy.filters.listener.set_filter_state
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.listener.set_filter_state.v3.Config
-      on_accept:
-      - object_key: envoy.filters.listener.original_dst.local_port
-        format_string:
-          text_format_source:
-            inline_string: "443"
-  - name: envoy.filters.listener.original_dst
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst
+.. yamlinclude:: _include/original-dst-local-port.yaml
+    :path: static_resources.listeners[name=listener_0].listener_filters
 
 Internal listeners
 ------------------
