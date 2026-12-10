@@ -746,15 +746,21 @@ void Filter::updateDownstreamWatermarkPushback() {
                                                              request_end_stream_for_duplex);
 }
 
-void Filter::maybeRecordDownstreamPushbackSkipped(const absl::Status& status) {
-  if (!status.ok() || downstream_pushback_skipped_recorded_ ||
-      encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED ||
-      watermark_callbacks_.downstreamWatermarkPushbackEnabled() || decoder_callbacks_ == nullptr ||
-      !Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
+void Filter::recordDownstreamPushbackSkippedStats(const absl::Status& status) {
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.grpc_side_stream_flow_control_3") ||
+      !status.ok()) {
     return;
   }
-  if (decoder_callbacks_->downstreamAboveHighWatermark()) {
+  if (downstream_pushback_skipped_recorded_) {
+    // Only record stats once per-stream, not per-data-chunk.
+    return;
+  }
+
+  // Record the stats when push-back is needed but is skipped.
+  if (encoding_state_.bodyMode() == ProcessingMode::FULL_DUPLEX_STREAMED &&
+      !watermark_callbacks_.downstreamWatermarkPushbackEnabled() && decoder_callbacks_ != nullptr &&
+      decoder_callbacks_->downstreamAboveHighWatermark()) {
     downstream_pushback_skipped_recorded_ = true;
     stats_.downstream_flow_control_pushback_skipped_.inc();
   }
@@ -2038,7 +2044,7 @@ void Filter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& r) {
     eos_seen_in_body = eosSeenInBody(encoding_state_, response->response_body());
     setEncoderDynamicMetadata(*response);
     processing_status = encoding_state_.handleBodyResponse(response->response_body());
-    maybeRecordDownstreamPushbackSkipped(processing_status);
+    recordDownstreamPushbackSkippedStats(processing_status);
     break;
   case ProcessingResponse::ResponseCase::kRequestTrailers:
     setDecoderDynamicMetadata(*response);

@@ -951,8 +951,6 @@ public:
   bool aboveHighWatermark() const {
     return downstream_high_watermark_count_ > 0 || encoder_filter_high_watermark_count_ > 0;
   }
-
-  // Check whether any downstream stream/connection high watermark events are currently active.
   bool downstreamAboveHighWatermark() const { return downstream_high_watermark_count_ > 0; }
 
   // Pass on watermark callbacks to watermark subscribers. This boils down to passing watermark

@@ -656,7 +656,7 @@ public:
 
 private:
   void updateDownstreamWatermarkPushback();
-  void maybeRecordDownstreamPushbackSkipped(const absl::Status& status);
+  void recordDownstreamPushbackSkippedStats(const absl::Status& status);
   const Grpc::GrpcServiceConfigWithHashKey& grpcServiceConfigWithHashKey() const {
     return route_config_with_hash_key_ != nullptr ? *route_config_with_hash_key_
                                                   : config_->grpcServiceConfigWithHashKey();
