@@ -9,10 +9,12 @@ py_binary(
     args = [
         "$(location //:reviewers.yaml)",
         "$(location //tools/oncall:rotation.yaml)",
+        "$(location //:OWNERS.md)",
     ],
     data = [
         "//:reviewers.yaml",
         "//tools/oncall:rotation.yaml",
+        "//:OWNERS.md",
     ],
     visibility = ["//visibility:public"],
     deps = [

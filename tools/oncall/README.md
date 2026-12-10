@@ -8,7 +8,8 @@
   shows, and as [a calendar](https://storage.googleapis.com/envoy-cncf-postsubmit/oncall/rotation.ics)
   which can be subscribed to.
 - `//tools/repo:notify` reads it to say who is on-call in Slack. Everyone in it must be a
-  maintainer with a Slack id in `//:reviewers.yaml`, which pull requests are checked for.
+  maintainer with a Slack id in `//:reviewers.yaml`, and the maintainers in it must be those in
+  `//:OWNERS.md` (its senior maintainers and maintainers), which pull requests are checked for.
 
 ## Swapping days
 
