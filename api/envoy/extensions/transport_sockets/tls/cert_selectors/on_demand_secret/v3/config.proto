@@ -50,22 +50,20 @@ message Config {
   // If set, the number of unique ``prefetch_secret_names`` must not exceed this value.
   //
   // When the active cache reaches this limit and a newly fetched secret finishes loading, an
-  // existing active secret is evicted using work-conserving per-tenant Fair-SIEVE with lazy
-  // cross-tenant ownership transfer:
+  // existing active secret is evicted to make room. Eviction is fair across tenants: it takes
+  // secrets from the tenants that hold the most, and it prefers secrets that handshakes have not
+  // selected recently. A secret shared by several tenants is reassigned to a tenant holding fewer
+  // secrets instead of being evicted, which increments ``cert_ownership_transferred``. See
+  // :ref:`on-demand certificates <config_secret_on_demand>` for the algorithm.
   //
-  // * Connections may supply a tenant identifier via the string filter state object
-  //   (``Router::StringAccessor``) named
-  //   ``envoy.tls.certificate_selectors.on_demand_secret.tenant_id``. For upstream selectors, this
-  //   object may be shared from the downstream connection. Connections without this filter state
-  //   object share a single default tenant bucket, reducing the policy to global SIEVE.
-  // * Eviction selects the tenant with the largest active secret count (max-min fair sharing),
-  //   breaking ties in favor of evicting from the incoming tenant and rotating across other tied
-  //   tenants to avoid hash-order starvation.
-  // * Within the selected tenant's intrusive FIFO queue, a moving SIEVE hand sweeps from tail
-  //   toward head. If a shared secret was most recently hit by a different tenant whose active
-  //   count is strictly smaller by at least two, ownership transfers in O(1) to that tenant's queue
-  //   instead of evicting the shared secret. Otherwise, visited secrets have their visited bit
-  //   cleared (lazy promotion) and the first unvisited secret is evicted (quick demotion).
+  // Connections supply their tenant ID as a string filter state object named
+  // ``envoy.tls.certificate_selectors.on_demand_secret.tenant_id``, for example one created with
+  // the ``envoy.string`` factory (see :ref:`well known filter state <well_known_filter_state>`).
+  // Upstream selectors need the object shared from the downstream connection. Connections without
+  // it share a single default tenant.
+  //
+  // Prefetched secrets count toward this limit and can be evicted for capacity like any other
+  // secret, unlike ``idle_timeout``, which exempts them.
   //
   // Stats note: ``on_demand_secret.cert_active`` tracks all cached entries (both loaded and
   // in-flight pending, so it can reach up to ``max_active_secrets + max_pending_secrets``; ready
@@ -77,16 +75,24 @@ message Config {
   // Maximum number of in-flight (pending) secret subscriptions waiting for an initial SDS response.
   // When unset, pending subscriptions are unbounded.
   //
-  // When this limit is reached, new on-demand secret fetches are rejected in O(1) (failing the
-  // requesting handshake and incrementing ``cert_pending_rejected``) while duplicate handshakes for
-  // an already-pending secret continue to coalesce. Abandoned non-prefetched pending subscriptions
+  // When this limit is reached, new on-demand secret fetches are rejected (failing the requesting
+  // handshake and incrementing ``cert_pending_rejected``) while duplicate handshakes for an
+  // already-pending secret continue to coalesce. Abandoned non-prefetched pending subscriptions
   // (all waiting handshakes disconnected) are periodically reclaimed after a 5-second grace period
   // (the cooldown prevents fast-disconnecting clients from bypassing ``max_pending_secrets`` and
-  // amplifying SDS load). For full fail-fast release of unresolvable
-  // secrets, pair this setting with Delta SDS ``removed_resources`` responses. When per-tenant
-  // filter state is in use, multi-tenant admission applies dynamic thresholds (Choudhury & Hahne,
-  // alpha=1) so a single flooding tenant cannot consume all pending capacity and starve sparse
-  // tenants.
+  // amplifying SDS load). For full fail-fast release of unresolvable secrets, pair this setting
+  // with Delta SDS ``removed_resources`` responses.
+  //
+  // Once tenant IDs are in use (see ``max_active_secrets``), admission applies per-tenant dynamic
+  // thresholds (Choudhury & Hahne, alpha=1). A tenant with fetches already pending is admitted only
+  // while its pending count is below the remaining headroom, which is ``max_pending_secrets`` minus
+  // all pending fetches. A tenant with none pending is admitted whenever any headroom remains. A
+  // single flooding tenant therefore stops at ``ceil(max_pending_secrets / 2)``, and lower when
+  // other tenants also have fetches pending. Until the first tenant ID is seen, unattributed
+  // traffic may use the whole limit.
+  //
+  // Prefetch fetches are never rejected, count toward the pending total while warming, and are
+  // never reclaimed as abandoned.
   google.protobuf.UInt32Value max_pending_secrets = 5 [(validate.rules).uint32 = {gt: 0}];
 
   // Maximum idle duration for loaded secrets. When unset, loaded secrets do not expire due to
