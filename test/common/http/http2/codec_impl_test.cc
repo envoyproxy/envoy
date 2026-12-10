@@ -1686,7 +1686,7 @@ TEST_P(Http2CodecImplTest, DumpsStreamlessConnectionWithoutAllocatingMemory) {
   Memory::TestUtil::MemoryTest memory_test;
   server_->dumpState(ostream, 1);
 
-  EXPECT_EQ(memory_test.consumedBytes(), 0);
+  EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
   // Check the entire dump to ensure correct formating.
   // This test might be a little brittle because of this, and hence in the other
   // dump tests we focus on the particular substring of interest.
@@ -1740,7 +1740,7 @@ TEST_P(Http2CodecImplTest, ShouldDumpActiveStreamsWithoutAllocatingMemory) {
     // Check no memory allocated.
     Memory::TestUtil::MemoryTest memory_test;
     server_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
     // Check contents for active stream, local_end_stream_, trailers to encode and header map.
     EXPECT_THAT(
         ostream.contents(),
@@ -1766,7 +1766,7 @@ TEST_P(Http2CodecImplTest, ShouldDumpActiveStreamsWithoutAllocatingMemory) {
     // Check no memory allocated.
     Memory::TestUtil::MemoryTest memory_test;
     client_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
 
     // Check contents for active stream, local_end_stream_, trailers to encode and header map.
     EXPECT_THAT(
@@ -1806,7 +1806,7 @@ TEST_P(Http2CodecImplTest, ShouldDumpCurrentSliceWithoutAllocatingMemory) {
     // allocated.
     Memory::TestUtil::MemoryTest memory_test;
     server_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
   });
   Buffer::OwnedImpl hello("hello envoy");
   request_encoder_->encodeData(hello, false);
@@ -1851,7 +1851,7 @@ TEST_P(Http2CodecImplTest, ClientConnectionShouldDumpCorrespondingRequestWithout
     // No Memory should be allocated.
     Memory::TestUtil::MemoryTest memory_test;
     client_->dumpState(ostream, 1);
-    EXPECT_EQ(memory_test.consumedBytes(), 0);
+    EXPECT_MEMORY_EQ(memory_test.consumedBytes(), 0);
   });
 
   TestResponseHeaderMapImpl response_headers{{":status", "200"}};

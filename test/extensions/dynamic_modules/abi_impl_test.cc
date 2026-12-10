@@ -1147,6 +1147,8 @@ WEAK_STUB(LbGetMemberUpdateHostAddress,
                                                                           nullptr))
 WEAK_STUB(LbGetHostStat, envoy_dynamic_module_callback_lb_get_host_stat(
                              nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal))
+WEAK_STUB(LbGetHealthyHostStat, envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                                    nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal))
 
 WEAK_STUB(LbConfigDefineCounter,
           envoy_dynamic_module_callback_lb_config_define_counter(nullptr, {"counter", 7}, nullptr,
@@ -1483,6 +1485,14 @@ WEAK_STUB(AccessLoggerGetDynamicMetadataBool,
 WEAK_STUB(AccessLoggerGetFilterState,
           envoy_dynamic_module_callback_access_logger_get_filter_state(nullptr, {nullptr, 0},
                                                                        nullptr))
+WEAK_STUB(AccessLoggerGetFilterStateFieldString,
+          envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+              nullptr, envoy_dynamic_module_type_filter_state_source_Upstream, {nullptr, 0},
+              {nullptr, 0}, nullptr))
+WEAK_STUB(AccessLoggerGetFilterStateFieldInt,
+          envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+              nullptr, envoy_dynamic_module_type_filter_state_source_Upstream, {nullptr, 0},
+              {nullptr, 0}, nullptr))
 WEAK_STUB(AccessLoggerGetHeaderValue,
           envoy_dynamic_module_callback_access_logger_get_header_value(
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
@@ -2423,6 +2433,7 @@ WEAK_STUB(HttpSpanSetBaggage,
 WEAK_STUB(HttpSpanGetTraceId,
           envoy_dynamic_module_callback_http_span_get_trace_id(nullptr, nullptr))
 WEAK_STUB(HttpSpanGetSpanId, envoy_dynamic_module_callback_http_span_get_span_id(nullptr, nullptr))
+WEAK_STUB(HttpSpanIsSampled, envoy_dynamic_module_callback_http_span_is_sampled(nullptr))
 WEAK_STUB(HttpSpanSpawnChild,
           envoy_dynamic_module_callback_http_span_spawn_child(nullptr, nullptr, {nullptr, 0}))
 WEAK_STUB(HttpChildSpanFinish, envoy_dynamic_module_callback_http_child_span_finish(nullptr))
@@ -2701,6 +2712,10 @@ WEAK_STUB(ResourceMonitorConfigSchedulerReportFailure,
           envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_failure(nullptr))
 WEAK_STUB(ResourceMonitorConfigSchedulerDelete,
           envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(nullptr))
+WEAK_STUB(SocketInterfaceIoReady,
+          envoy_dynamic_module_callback_socket_interface_io_ready(nullptr, 0))
+WEAK_STUB(SocketInterfaceIoReadyDelete,
+          envoy_dynamic_module_callback_socket_interface_io_ready_delete(nullptr))
 
 } // namespace
 } // namespace DynamicModules

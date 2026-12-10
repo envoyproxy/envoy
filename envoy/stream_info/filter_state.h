@@ -7,6 +7,7 @@
 #include "envoy/common/pure.h"
 #include "envoy/config/typed_config.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/common/fmt.h"
 #include "source/common/common/utility.h"
 #include "source/common/protobuf/protobuf.h"
@@ -14,9 +15,33 @@
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
+
+// Forward declarations of canonical FilterState::Object subclasses bound to FilterStateIndex
+// entries below. Forward-declaring here avoids pulling subsystem headers into this low-level
+// interface header; callers of the typed indexed accessors include the concrete header they use.
+#ifdef ENVOY_ENABLE_EXECUTION_CONTEXT
+class ExecutionContext;
+#endif
+
+namespace Http {
+class LocalReplyOwnerObject;
+} // namespace Http
+
+namespace Network {
+class DownstreamNetworkNamespace;
+class UpstreamServerName;
+class UpstreamSocketOptionsFilterState;
+class UpstreamSubjectAltNames;
+} // namespace Network
+
+namespace Router {
+class OriginalConnectPort;
+} // namespace Router
+
 namespace StreamInfo {
 
 class FilterState;
+class FilterStateImpl;
 
 using FilterStateSharedPtr = std::shared_ptr<FilterState>;
 
@@ -48,31 +73,55 @@ enum class StreamSharingMayImpactPooling {
 
 #ifdef ENVOY_ENABLE_EXECUTION_CONTEXT
 #define ENVOY_EXECUTION_CONTEXT_KEY_X(X)                                                           \
-  X(ConnectionExecutionContext, "envoy.network.connection_execution_context")
+  X(ConnectionExecutionContext, "envoy.network.connection_execution_context",                      \
+    ::Envoy::ExecutionContext)
 #else
 #define ENVOY_EXECUTION_CONTEXT_KEY_X(X)
 #endif
 
 #define FOR_EACH_FILTER_STATE_INDEX(X)                                                             \
-  X(LocalReplyOwner, "envoy.filters.network.http_connection_manager.local_reply_owner")            \
-  X(UpstreamServerName, "envoy.network.upstream_server_name")                                      \
-  X(UpstreamSocketOptions, "envoy.network.upstream_socket_options")                                \
-  X(UpstreamSubjectAltNames, "envoy.network.upstream_subject_alt_names")                           \
-  X(NetworkNamespace, "envoy.network.network_namespace")                                           \
-  X(OriginalConnectPort, "envoy.router.original_connect_port")                                     \
+  X(LocalReplyOwner, "envoy.filters.network.http_connection_manager.local_reply_owner",            \
+    ::Envoy::Http::LocalReplyOwnerObject)                                                          \
+  X(UpstreamServerName, "envoy.network.upstream_server_name",                                      \
+    ::Envoy::Network::UpstreamServerName)                                                          \
+  X(UpstreamSocketOptions, "envoy.network.upstream_socket_options",                                \
+    ::Envoy::Network::UpstreamSocketOptionsFilterState)                                            \
+  X(UpstreamSubjectAltNames, "envoy.network.upstream_subject_alt_names",                           \
+    ::Envoy::Network::UpstreamSubjectAltNames)                                                     \
+  X(NetworkNamespace, "envoy.network.network_namespace",                                           \
+    ::Envoy::Network::DownstreamNetworkNamespace)                                                  \
+  X(OriginalConnectPort, "envoy.router.original_connect_port",                                     \
+    ::Envoy::Router::OriginalConnectPort)                                                          \
   ENVOY_EXECUTION_CONTEXT_KEY_X(X)
 
 enum class FilterStateIndex : uint32_t {
-#define GENERATE_INDEX_ENUM(enum_val, string_val) enum_val,
+#define GENERATE_INDEX_ENUM(enum_val, string_val, obj_type) enum_val,
   FOR_EACH_FILTER_STATE_INDEX(GENERATE_INDEX_ENUM)
 #undef GENERATE_INDEX_ENUM
 };
 
 constexpr size_t FilterStateIndexCount = 0
-#define GENERATE_COUNT(enum_val, string_val) +1
+#define GENERATE_COUNT(enum_val, string_val, obj_type) +1
     FOR_EACH_FILTER_STATE_INDEX(GENERATE_COUNT)
 #undef GENERATE_COUNT
     ;
+
+/**
+ * Maps each FilterStateIndex to its canonical FilterState::Object subclass.
+ * Any bound type must inherit non-virtually from FilterState::Object so that slots written via
+ * compile-time setIndexedData<Index>() and marked canonical can safely downcast via static_cast,
+ * while unmarked slots fall back to dynamic_cast.
+ */
+template <FilterStateIndex Index> struct FilterStateIndexTraits;
+#define GENERATE_INDEX_TRAITS(enum_val, string_val, obj_type)                                      \
+  template <> struct FilterStateIndexTraits<FilterStateIndex::enum_val> {                          \
+    using Type = obj_type;                                                                         \
+  };
+FOR_EACH_FILTER_STATE_INDEX(GENERATE_INDEX_TRAITS)
+#undef GENERATE_INDEX_TRAITS
+
+template <FilterStateIndex Index>
+using IndexedFilterStateType = typename FilterStateIndexTraits<Index>::Type;
 
 /**
  * FilterState represents dynamically generated information regarding a stream (TCP or HTTP level)
@@ -263,6 +312,72 @@ public:
   static absl::string_view indexToName(FilterStateIndex index);
   static std::optional<FilterStateIndex> nameToIndex(absl::string_view name);
 
+  /**
+   * Stores a canonical IndexedFilterStateType<Index> object under Index, marking the slot
+   * canonical so typed indexed getters can safely downcast via static_cast.
+   * Passing nullptr stores a null entry, matching setData() behavior.
+   *
+   * Note that it is an error to call setIndexedData() twice on the same index with different
+   * life_span.
+   */
+  template <FilterStateIndex Index>
+  void setIndexedData(
+      std::shared_ptr<IndexedFilterStateType<Index>> data,
+      LifeSpan life_span = LifeSpan::FilterChain,
+      StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) {
+    setIndexedDataGeneric(Index, std::move(data), life_span, stream_sharing);
+  }
+
+  /**
+   * @return a const pointer to the canonical IndexedFilterStateType<Index> object, or nullptr if
+   * the key is unset, null, or holds an incompatible Object type. Casts via static_cast when
+   * the slot was written through compile-time setIndexedData<Index>(), and falls back to
+   * dynamic_cast for unmarked slots (e.g., objects written via setData() or legacy
+   * setIndexedData()).
+   */
+  template <FilterStateIndex Index>
+  const IndexedFilterStateType<Index>* getIndexedDataReadOnly() const {
+    bool is_canonical = false;
+    const Object* object = getIndexedDataReadOnlyCanonical(Index, is_canonical);
+    if (object == nullptr) {
+      return nullptr;
+    }
+    if (is_canonical) {
+      SLOW_ASSERT(static_cast<const Object*>(
+                      dynamic_cast<const IndexedFilterStateType<Index>*>(object)) == object);
+      return static_cast<const IndexedFilterStateType<Index>*>(object);
+    }
+    return dynamic_cast<const IndexedFilterStateType<Index>*>(object);
+  }
+
+  /**
+   * @return a const pointer to any Object stored under index (canonical or non-canonical), or
+   * nullptr if unset or null.
+   */
+  virtual const Object* getIndexedDataReadOnlyGeneric(FilterStateIndex index) const PURE;
+
+  /**
+   * @return a mutable pointer to the canonical IndexedFilterStateType<Index> object, or nullptr if
+   * the key is unset, null, or holds an incompatible Object type. Casts via static_cast when
+   * the slot was written through compile-time setIndexedData<Index>(), and falls back to
+   * dynamic_cast for unmarked slots.
+   */
+  template <FilterStateIndex Index> IndexedFilterStateType<Index>* getIndexedDataMutable() {
+    bool is_canonical = false;
+    Object* object = getIndexedDataMutableCanonical(Index, is_canonical);
+    if (object == nullptr) {
+      return nullptr;
+    }
+    if (is_canonical) {
+      SLOW_ASSERT(static_cast<const Object*>(
+                      dynamic_cast<IndexedFilterStateType<Index>*>(object)) == object);
+      return static_cast<IndexedFilterStateType<Index>*>(object);
+    }
+    return dynamic_cast<IndexedFilterStateType<Index>*>(object);
+  }
+
+  // Legacy runtime-indexed overloads retained for downstream migration compatibility; prefer the
+  // compile-time <FilterStateIndex> templates above.
   virtual void setIndexedData(
       FilterStateIndex index, std::shared_ptr<Object> data,
       LifeSpan life_span = LifeSpan::FilterChain,
@@ -272,17 +387,65 @@ public:
     return dynamic_cast<const T*>(getIndexedDataReadOnlyGeneric(index));
   }
 
-  virtual const Object* getIndexedDataReadOnlyGeneric(FilterStateIndex index) const PURE;
-
   template <typename T> T* getIndexedDataMutable(FilterStateIndex index) {
     return dynamic_cast<T*>(getIndexedDataMutableGeneric(index));
   }
 
+  /**
+   * @return a mutable pointer to any Object stored under index (canonical or non-canonical), or
+   * nullptr if unset or null.
+   */
   virtual Object* getIndexedDataMutableGeneric(FilterStateIndex index) PURE;
 
+  /**
+   * @return a shared pointer to any Object stored under index (canonical or non-canonical), or
+   * nullptr if unset or null.
+   */
   virtual std::shared_ptr<Object> getIndexedDataSharedMutableGeneric(FilterStateIndex index) PURE;
 
+  /**
+   * @return whether an entry of any Object type (including nullptr, matching setData()) exists
+   * under index, matching hasDataWithName(indexToName(index)).
+   */
   virtual bool hasIndexedData(FilterStateIndex index) const PURE;
+
+  /**
+   * Returns the stored Object* at index and sets is_canonical to true only if the slot was written
+   * via compile-time setIndexedData<Index>(). Setting is_canonical = true promises that the
+   * returned non-null Object* points directly to IndexedFilterStateType<index>'s own
+   * FilterState::Object base subobject; getIndexedDataReadOnly<Index>() and
+   * getIndexedDataMutable<Index>() rely on this promise to perform an unchecked static_cast in
+   * release builds.
+   *
+   * Subclasses should override both getIndexedDataReadOnlyCanonical() and
+   * getIndexedDataMutableCanonical(), or neither. Both default to setting is_canonical = false and
+   * delegating to getIndexedData*Generic(index) so external subclasses and mocks safely fall back
+   * to dynamic_cast without needing to override.
+   */
+  virtual const Object* getIndexedDataReadOnlyCanonical(FilterStateIndex index,
+                                                        bool& is_canonical) const {
+    is_canonical = false;
+    return getIndexedDataReadOnlyGeneric(index);
+  }
+  virtual Object* getIndexedDataMutableCanonical(FilterStateIndex index, bool& is_canonical) {
+    is_canonical = false;
+    return getIndexedDataMutableGeneric(index);
+  }
+
+protected:
+  friend class FilterStateImpl;
+
+  /**
+   * Stores an object already converted to the canonical IndexedFilterStateType<Index>'s own
+   * FilterState::Object base subobject by compile-time setIndexedData<Index>().
+   * Defaults to setIndexedData() so external subclasses and mocks do not need to override it.
+   */
+  virtual void setIndexedDataGeneric(
+      FilterStateIndex index, std::shared_ptr<Object> data,
+      LifeSpan life_span = LifeSpan::FilterChain,
+      StreamSharingMayImpactPooling stream_sharing = StreamSharingMayImpactPooling::None) {
+    setIndexedData(index, std::move(data), life_span, stream_sharing);
+  }
 };
 
 } // namespace StreamInfo

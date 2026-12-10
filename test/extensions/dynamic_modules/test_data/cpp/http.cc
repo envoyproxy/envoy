@@ -557,6 +557,7 @@ public:
       (void)trace_id;
       auto span_id = span->getSpanID();
       (void)span_id;
+      headers.set("x-span-sampled", span->isSampled() ? "true" : "false");
       auto child = span->spawnChild("child");
       if (child != nullptr) {
         child->setTag("child-key", "child-value");

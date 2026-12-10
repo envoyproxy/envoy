@@ -787,6 +787,8 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for SpanCallbacksFilter {
       span.set_baggage("key", "value");
       let _ = span.get_trace_id();
       let _ = span.get_span_id();
+      let sampled: &[u8] = if span.is_sampled() { b"true" } else { b"false" };
+      envoy_filter.set_request_header("x-span-sampled", sampled);
       if let Some(mut child) = span.spawn_child("child") {
         child.set_tag("child-key", "child-value");
         child.finish();

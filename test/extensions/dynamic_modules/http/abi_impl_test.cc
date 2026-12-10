@@ -4804,6 +4804,19 @@ TEST_F(DynamicModuleHttpFilterTest, SpanGetSpanId) {
   EXPECT_EQ(std::string(result.ptr, result.length), "span789");
 }
 
+TEST_F(DynamicModuleHttpFilterTest, SpanIsSampled) {
+  NiceMock<Tracing::MockSpan> mock_span;
+  EXPECT_CALL(decoder_callbacks_, activeSpan()).WillOnce(testing::ReturnRef(mock_span));
+
+  auto* span = envoy_dynamic_module_callback_http_get_active_span(filter_.get());
+  ASSERT_NE(span, nullptr);
+
+  EXPECT_CALL(mock_span, exportedSpan()).WillOnce(testing::Return(true));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_span_is_sampled(span));
+  EXPECT_CALL(mock_span, exportedSpan()).WillOnce(testing::Return(false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_span_is_sampled(span));
+}
+
 TEST_F(DynamicModuleHttpFilterTest, SpanSpawnChild) {
   NiceMock<Tracing::MockSpan> mock_span;
   NiceMock<Tracing::MockSpan>* child_span = new NiceMock<Tracing::MockSpan>();
@@ -4852,6 +4865,7 @@ TEST_F(DynamicModuleHttpFilterTest, TracingCallbacksWithNullSpan) {
       nullptr, {key.data(), key.size()}, &result));
   EXPECT_FALSE(envoy_dynamic_module_callback_http_span_get_trace_id(nullptr, &result));
   EXPECT_FALSE(envoy_dynamic_module_callback_http_span_get_span_id(nullptr, &result));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_span_is_sampled(nullptr));
   EXPECT_EQ(envoy_dynamic_module_callback_http_span_spawn_child(nullptr, nullptr,
                                                                 {key.data(), key.size()}),
             nullptr);

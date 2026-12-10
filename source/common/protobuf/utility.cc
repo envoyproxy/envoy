@@ -1,5 +1,6 @@
 #include "source/common/protobuf/utility.h"
 
+#include <algorithm>
 #include <limits>
 #include <numeric>
 
@@ -19,6 +20,7 @@
 #include "absl/strings/match.h"
 #include "udpa/annotations/sensitive.pb.h"
 #include "udpa/annotations/status.pb.h"
+#include "utf8_validity.h"
 #include "validate/validate.h"
 #include "xds/annotations/v3/status.pb.h"
 
@@ -905,6 +907,75 @@ absl::Status MessageUtil::loadFromFile(const std::string& path, Protobuf::Messag
       absl::StrCat("Unable to parse file \"", path, "\" (type ", message.GetTypeName(), ")"));
 #endif
   return absl::OkStatus();
+}
+
+namespace {
+// The choice of '!' is somewhat arbitrary, but avoids characters with special semantic meaning in
+// URLs or similar and preserves byte length for in-place replacement.
+constexpr char kUtf8ReplacementChar = '!';
+} // namespace
+
+bool MessageUtil::isValidUtf8(absl::string_view str) {
+  return utf8_range::IsStructurallyValid(str);
+}
+
+void MessageUtil::sanitizeUtf8StringInPlace(std::string& str) {
+  size_t pos = 0;
+  while (pos < str.size()) {
+    const size_t n_valid_bytes =
+        utf8_range::SpanStructurallyValid(absl::string_view(str).substr(pos));
+    pos += n_valid_bytes;
+    if (pos >= str.size()) {
+      break;
+    }
+    str[pos++] = kUtf8ReplacementChar;
+  }
+}
+
+std::string MessageUtil::sanitizeUtf8String(absl::string_view input) {
+  std::string result(input);
+  sanitizeUtf8StringInPlace(result);
+  return result;
+}
+
+void MessageUtil::sanitizeAndTruncateUtf8String(std::string& str, size_t max_bytes) {
+  if (max_bytes == 0) {
+    str.clear();
+    return;
+  }
+  if (str.size() <= max_bytes) {
+    sanitizeUtf8StringInPlace(str);
+    return;
+  }
+
+  // A valid UTF-8 codepoint starting before `max_bytes` can extend at most 3 bytes past
+  // `max_bytes` (for a 4-byte codepoint starting at `max_bytes - 1`). Including up to 3 lookahead
+  // bytes lets SpanStructurallyValid distinguish a valid codepoint straddling `max_bytes` (which
+  // is dropped cleanly) from an invalid byte before `max_bytes` (which is replaced with '!').
+  const size_t window_end = max_bytes + std::min<size_t>(str.size() - max_bytes, 3);
+  size_t pos = 0;
+  while (pos < max_bytes) {
+    const size_t n_valid_bytes =
+        utf8_range::SpanStructurallyValid(absl::string_view(str).substr(pos, window_end - pos));
+    pos += n_valid_bytes;
+    if (pos >= max_bytes) {
+      size_t cut = max_bytes;
+      // When cut < pos, str[cut] lies inside the validated UTF-8 prefix [0, pos) and is the first
+      // byte that would be discarded. In UTF-8, the top two bits (& 0xC0) distinguish continuation
+      // bytes (10xxxxxx == 0x80) from ASCII (0xxxxxxx) and multi-byte lead bytes (11xxxxxx ==
+      // 0xC0). Step back over any continuation bytes so a straddling codepoint is dropped cleanly
+      // rather than split mid-sequence.
+      if (cut < pos) {
+        while (cut > 0 && (static_cast<unsigned char>(str[cut]) & 0xC0) == 0x80) {
+          --cut;
+        }
+      }
+      str.resize(cut);
+      return;
+    }
+    str[pos++] = kUtf8ReplacementChar;
+  }
+  str.resize(max_bytes);
 }
 
 } // namespace Envoy

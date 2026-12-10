@@ -1,12 +1,31 @@
 #include "source/extensions/quic/crypto_stream/envoy_quic_crypto_server_stream.h"
 
+#include "source/common/common/assert.h"
 #include "source/common/quic/envoy_tls_server_handshaker.h"
 #include "source/common/quic/quic_server_transport_socket_factory.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/tls/server_context_impl.h"
 
+#include "absl/strings/str_cat.h"
+
 namespace Envoy {
 namespace Quic {
+
+namespace {
+
+// Applies the matched filter chain's TLS parameters before the stream reads the ClientHello.
+std::unique_ptr<quic::QuicCryptoServerStreamBase>
+applyTlsParams(std::unique_ptr<quic::QuicCryptoServerStreamBase> stream,
+               const QuicServerTransportSocketFactory& factory) {
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_apply_tls_params")) {
+    return stream;
+  }
+  const absl::Status status = factory.applyTlsParams(stream->GetSsl());
+  ENVOY_BUG(status.ok(), absl::StrCat("QUIC TLS parameters not applied: ", status.message()));
+  return stream;
+}
+
+} // namespace
 
 std::unique_ptr<quic::QuicCryptoServerStreamBase>
 EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
@@ -35,7 +54,9 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
   const bool fingerprints_client_hello =
       factory.ja3FingerprintingEnabled() || factory.ja4FingerprintingEnabled();
   if (!ticket_support && !keylog_support && !validates_client_cert && !fingerprints_client_hello) {
-    return quic::CreateCryptoServerStream(crypto_config, compressed_certs_cache, session, helper);
+    return applyTlsParams(
+        quic::CreateCryptoServerStream(crypto_config, compressed_certs_cache, session, helper),
+        factory);
   }
 
   Ssl::ServerContextSharedPtr pinned_ssl_ctx = factory.sslCtx();
@@ -57,9 +78,11 @@ EnvoyQuicCryptoServerStreamFactoryImpl::createEnvoyQuicCryptoServerStream(
   // Fingerprinting only reads the ClientHello, so when it is the only reason to use the Envoy
   // handshaker, resumption is left as the default handshaker leaves it.
   const bool scope_resumption = ticket_support || keylog_support || validates_client_cert;
-  return std::make_unique<EnvoyTlsServerHandshaker>(
-      session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption, scope_resumption,
-      factory.ja3FingerprintingEnabled(), factory.ja4FingerprintingEnabled());
+  return applyTlsParams(
+      std::make_unique<EnvoyTlsServerHandshaker>(
+          session, crypto_config, std::move(pinned_ssl_ctx), disable_resumption, scope_resumption,
+          factory.ja3FingerprintingEnabled(), factory.ja4FingerprintingEnabled()),
+      factory);
 }
 
 REGISTER_FACTORY(EnvoyQuicCryptoServerStreamFactoryImpl,
