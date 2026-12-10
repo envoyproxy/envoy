@@ -5613,19 +5613,18 @@ TEST_P(ProtocolIntegrationTest, HandleUpstreamSocketFail) {
   ASSERT_TRUE(response->waitForEndStream());
   if (upstreamProtocol() == Http::CodecType::HTTP3) {
 #ifdef WIN32
-    EXPECT_THAT(
-        waitForAccessLog(access_log_name_),
-        HasSubstr(fmt::format("upstream_reset_before_response_started{{connection_termination|QUIC_"
-                              "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_{}_(",
-                              SOCKET_ERROR_BADF)));
+    // QUICHE formats this error via the C runtime lookup for WSAEBADF ("Unknown error"),
+    // whereas Envoy::errorDetails uses Win32 FormatMessage.
+    const std::string expected_error_description = "Unknown_error";
 #else
+    const std::string expected_error_description =
+        StringUtil::replaceAllEmptySpace(errorDetails(SOCKET_ERROR_BADF));
+#endif
     EXPECT_THAT(
         waitForAccessLog(access_log_name_),
         HasSubstr(fmt::format("upstream_reset_before_response_started{{connection_termination|QUIC_"
                               "PACKET_WRITE_ERROR|FROM_SELF|Write_failed_with_error:_{}_({})}}",
-                              SOCKET_ERROR_BADF,
-                              StringUtil::replaceAllEmptySpace(errorDetails(SOCKET_ERROR_BADF)))));
-#endif
+                              SOCKET_ERROR_BADF, expected_error_description)));
   } else {
     EXPECT_THAT(waitForAccessLog(access_log_name_),
                 HasSubstr("upstream_reset_before_response_started{connection_termination}"));
