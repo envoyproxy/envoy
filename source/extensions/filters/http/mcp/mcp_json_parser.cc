@@ -864,6 +864,11 @@ bool McpFieldExtractor::requiredFieldsCollected() const {
 }
 
 void McpFieldExtractor::finalizeExtraction() {
+  if (finalized_) {
+    return;
+  }
+  finalized_ = true;
+
   if (!has_jsonrpc_ || (!has_method_ && !has_result_ && !has_error_)) {
     ENVOY_LOG(debug, "not a valid MCP message");
     is_valid_mcp_ = false;
@@ -883,6 +888,19 @@ void McpFieldExtractor::finalizeExtraction() {
 
   // Validate required fields
   validateRequiredFields();
+}
+
+void McpFieldExtractor::invalidate() {
+  is_valid_mcp_ = false;
+  has_jsonrpc_ = false;
+  has_method_ = false;
+  has_result_ = false;
+  has_error_ = false;
+  method_.clear();
+  root_metadata_.Clear();
+  extracted_fields_.clear();
+  missing_required_fields_.clear();
+  finalized_ = true;
 }
 
 bool McpFieldExtractor::hasOptionalFields() {
@@ -996,11 +1014,8 @@ absl::Status McpJsonParser::parse(absl::string_view data) {
   auto status = stream_parser_->Parse(data);
   ENVOY_LOG(trace, "status ok: {}, {}", status.ok(), status.message());
   if (!status.ok()) {
+    extractor_->invalidate();
     return status;
-  }
-  if (extractor_->shouldStopParsing()) {
-    ENVOY_LOG(trace, "Parsing complete - root object closed");
-    return finishParse();
   }
   return status;
 }
@@ -1011,6 +1026,10 @@ absl::Status McpJsonParser::finishParse() {
   }
   ENVOY_LOG(debug, "parser finishParse");
   auto status = stream_parser_->FinishParse();
+  if (!status.ok() && extractor_->shouldStopParsing()) {
+    extractor_->invalidate();
+    return status;
+  }
   extractor_->finalizeExtraction();
   return status;
 }

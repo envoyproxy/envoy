@@ -2271,7 +2271,7 @@ TEST_F(McpFilterTest, DuplicateKeyAllowedByDefault) {
 }
 
 // Test that a complete MCP JSON object followed by trailing garbage in the same data chunk
-// is allowed in PASS_THROUGH mode.
+// is allowed in PASS_THROUGH mode but withholds body-derived metadata.
 TEST_F(McpFilterTest, TrailingGarbageRejectedInFilter) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
                                          {"content-type", "application/json"},
@@ -2284,8 +2284,17 @@ TEST_F(McpFilterTest, TrailingGarbageRejectedInFilter) {
       R"({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "calculator"}, "id": 1} trailing garbage)";
   Buffer::OwnedImpl buffer(json);
 
-  // In PASS_THROUGH mode, it must be allowed.
+  // In PASS_THROUGH mode, it must be allowed without exposing object #1's attributes.
   EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            AllOf(Contains(Pair("is_mcp_request", Property(&Protobuf::Value::bool_value, false))),
+                  Contains(Pair("passthrough_reason",
+                                Property(&Protobuf::Value::string_value, "mcp_not_jsonrpc"))),
+                  Not(Contains(Key("method"))), Not(Contains(Key("params")))));
+      });
 
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
   EXPECT_EQ(1u, config_->stats().invalid_json_.value());
@@ -3050,8 +3059,9 @@ TEST_F(McpFilterTest, FilterWithCustomParserConfig) {
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
 }
 
-// Test that extra data is ignored after parsing is complete
-TEST_F(McpFilterTest, ParsingCompleteIgnoresExtraData) {
+// Test that trailing non-whitespace data after root object close is validated before releasing
+// the request in PASS_THROUGH mode.
+TEST_F(McpFilterTest, TrailingDataAfterRootCloseInvalidatesPassThroughMetadata) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
                                          {"content-type", "application/json"},
                                          {"accept", "application/json"},
@@ -3059,17 +3069,28 @@ TEST_F(McpFilterTest, ParsingCompleteIgnoresExtraData) {
 
   filter_->decodeHeaders(headers, false);
 
-  // Send a complete JSON-RPC request
+  // Send a complete JSON-RPC request without end_stream.
   std::string json = R"({"jsonrpc": "2.0", "method": "test", "params": {"key": "value"}, "id": 1})";
   Buffer::OwnedImpl buffer(json);
 
-  // Should complete parsing and return Continue
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false));
+  // Must keep buffering until end_stream so trailing chunks are validated.
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
 
-  // Send more data
+  // Send trailing non-whitespace data in the next chunk.
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            AllOf(Contains(Pair("is_mcp_request", Property(&Protobuf::Value::bool_value, false))),
+                  Contains(Pair("passthrough_reason",
+                                Property(&Protobuf::Value::string_value, "mcp_not_jsonrpc"))),
+                  Not(Contains(Key("method"))), Not(Contains(Key("params")))));
+      });
+
   Buffer::OwnedImpl extra_buffer("extra data");
-  // Should return Continue immediately because parsing is complete
   EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(extra_buffer, true));
+  EXPECT_EQ(1u, config_->stats().invalid_json_.value());
 }
 
 // Test that partial valid JSON returns StopIterationAndWatermark
@@ -3090,7 +3111,7 @@ TEST_F(McpFilterTest, PartialValidJsonBuffers) {
   EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
 }
 
-// Test that non-JSON-RPC JSON completes parsing after root object closes
+// Test that non-JSON-RPC JSON completes parsing on end_stream in PASS_THROUGH mode.
 TEST_F(McpFilterTest, NonMcpJsonCompletesInPassThroughMode) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
                                          {"content-type", "application/json"},
@@ -3104,10 +3125,12 @@ TEST_F(McpFilterTest, NonMcpJsonCompletesInPassThroughMode) {
   Buffer::OwnedImpl buffer(json);
 
   EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(empty, true));
 }
 
-// Test multi-chunk non-MCP JSON completes after root closes.
+// Test multi-chunk non-MCP JSON completes on end_stream.
 TEST_F(McpFilterTest, NonMcpJsonMultiChunkCompletion) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
                                          {"content-type", "application/json"},
@@ -3122,10 +3145,12 @@ TEST_F(McpFilterTest, NonMcpJsonMultiChunkCompletion) {
   Buffer::OwnedImpl buffer2(R"("baz": 123})");
   EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
   EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata(_, _)).Times(0);
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer2, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer2, false));
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(empty, true));
 }
 
-// Test that non-MCP JSON is rejected in REJECT_NO_MCP mode after root closes.
+// Test that non-MCP JSON is rejected in REJECT_NO_MCP mode on end_stream.
 TEST_F(McpFilterTest, NonMcpJsonRejectedInRejectMode) {
   setupRejectMode();
 
@@ -3139,10 +3164,13 @@ TEST_F(McpFilterTest, NonMcpJsonRejectedInRejectMode) {
   std::string json = R"({"foo": "bar", "baz": 123})";
   Buffer::OwnedImpl buffer(json);
 
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(buffer, false));
+
   EXPECT_CALL(decoder_callbacks_,
               sendLocalReply(Http::Code::BadRequest,
                              "request must be a valid JSON-RPC 2.0 message for MCP", _, _, _));
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, false));
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(empty, true));
 }
 
 TEST_F(McpFilterTest, NewSpecDecodesBase64NameBeforeBodyValidation) {
@@ -4859,7 +4887,7 @@ TEST_F(McpFilterTest, TracingHeadersNotClearedWhenTraceParentInvalid) {
             headers.get(Http::LowerCaseString("baggage"))[0]->value().getStringView());
 }
 
-TEST_F(McpFilterTest, TrailingChunksAfterCompletionIgnoreInvalidData) {
+TEST_F(McpFilterTest, TrailingWhitespaceCompletesAndReleasesParserOnEndStream) {
   envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
   proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
   proto_config.set_clear_route_cache(true);
@@ -4881,24 +4909,239 @@ TEST_F(McpFilterTest, TrailingChunksAfterCompletionIgnoreInvalidData) {
             filter_->decodeData(partial_body, false));
   EXPECT_TRUE(filter_->hasActiveParserForTest());
 
+  // Closing the root object without end_stream keeps buffering to validate trailing chunks.
+  Buffer::OwnedImpl rest_of_body(R"("params":{"name":"tool_a"}})");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
+            filter_->decodeData(rest_of_body, false));
+  EXPECT_TRUE(filter_->hasActiveParserForTest());
+
+  // Whitespace-only trailing chunk without end_stream keeps buffering.
+  Buffer::OwnedImpl whitespace1(" \r\n");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark,
+            filter_->decodeData(whitespace1, false));
+  EXPECT_TRUE(filter_->hasActiveParserForTest());
+
+  // Final whitespace-only chunk with end_stream completes parsing and releases the parser.
   EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
   EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _));
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
 
-  Buffer::OwnedImpl rest_of_body(R"("params":{"name":"tool_a"}})");
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(rest_of_body, false));
-  EXPECT_FALSE(filter_->hasActiveParserForTest());
-
-  // Multiple trailing chunks (including malformed data) must pass through
-  // without re-allocating the parser, re-parsing, mutating metadata, or rejecting the stream.
-  Buffer::OwnedImpl trailing1("{not-valid-json");
-  Buffer::OwnedImpl trailing2("still-not-json");
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(trailing1, false));
-  EXPECT_FALSE(filter_->hasActiveParserForTest());
-  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(trailing2, true));
+  Buffer::OwnedImpl whitespace2("\t ");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(whitespace2, true));
   EXPECT_FALSE(filter_->hasActiveParserForTest());
   EXPECT_EQ(0u, config_->stats().invalid_json_.value());
   EXPECT_EQ(0u, config_->stats().body_too_large_.value());
+}
+
+TEST_F(McpFilterTest, TrailingSecondJsonObjectRejectedInRejectMode) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  proto_config.set_clear_route_cache(true);
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl benign(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(benign, false));
+  EXPECT_TRUE(filter_->hasActiveParserForTest());
+
+  EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache()).Times(0);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest, "not a valid JSON", _, _, "mcp_not_jsonrpc"));
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            AllOf(Contains(
+                      Pair("status", Property(&Protobuf::Value::string_value, "mcp_not_jsonrpc"))),
+                  Contains(Pair("is_mcp_request", Property(&Protobuf::Value::bool_value, false))),
+                  Not(Contains(Key("method"))), Not(Contains(Key("params")))));
+      });
+
+  Buffer::OwnedImpl smuggled(
+      "\n"
+      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}})");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(smuggled, true));
+  EXPECT_FALSE(filter_->hasActiveParserForTest());
+  EXPECT_EQ(1u, config_->stats().invalid_json_.value());
+}
+
+TEST_F(McpFilterTest, TrailingSecondJsonObjectInSecondRawSliceRejected) {
+  uint64_t expected_invalid_json = 0;
+  for (const auto mode : {envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP,
+                          envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH}) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+    proto_config.set_traffic_mode(mode);
+    auto cfg = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+
+    Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                           {"content-type", "application/json"},
+                                           {"accept", "application/json"},
+                                           {"accept", "text/event-stream"}};
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, flt->decodeHeaders(headers, false));
+
+    const std::string slice1 = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+    const std::string slice2 =
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}})";
+    auto* frag1 = new Buffer::BufferFragmentImpl(
+        slice1.data(), slice1.size(),
+        [](const void*, size_t, const Buffer::BufferFragmentImpl* f) { delete f; });
+    auto* frag2 = new Buffer::BufferFragmentImpl(
+        slice2.data(), slice2.size(),
+        [](const void*, size_t, const Buffer::BufferFragmentImpl* f) { delete f; });
+    Buffer::OwnedImpl multi_slice_buf;
+    multi_slice_buf.addBufferFragment(*frag1);
+    multi_slice_buf.addBufferFragment(*frag2);
+    ASSERT_EQ(2u, multi_slice_buf.getRawSlices().size());
+
+    if (mode == envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP) {
+      EXPECT_CALL(
+          cb, sendLocalReply(Http::Code::BadRequest, "not a valid JSON", _, _, "mcp_not_jsonrpc"));
+      EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer,
+                flt->decodeData(multi_slice_buf, true));
+    } else {
+      EXPECT_CALL(cb, sendLocalReply).Times(0);
+      EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+          .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+            EXPECT_THAT(
+                metadata.fields(),
+                AllOf(
+                    Contains(Pair("is_mcp_request", Property(&Protobuf::Value::bool_value, false))),
+                    Contains(Pair("passthrough_reason",
+                                  Property(&Protobuf::Value::string_value, "mcp_not_jsonrpc"))),
+                    Not(Contains(Key("method"))), Not(Contains(Key("params")))));
+          });
+      EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(multi_slice_buf, true));
+    }
+    EXPECT_EQ(++expected_invalid_json, cfg->stats().invalid_json_.value());
+  }
+}
+
+TEST_F(McpFilterTest, TrailingWhitespacePaddingExceedingBodyLimitRejectedInRejectMode) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  proto_config.mutable_max_request_body_size()->set_value(80);
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  // First object closes well within 80 bytes, followed by spaces pushing past max_request_body_size
+  // and a smuggled second JSON-RPC object beyond byte 80.
+  const std::string benign = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+  const std::string padded =
+      benign + std::string(80 - benign.size(), ' ') +
+      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}})";
+  Buffer::OwnedImpl buffer(padded);
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest, _, _, _, "mcp_body_too_large"));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
+  EXPECT_EQ(1u, config_->stats().body_too_large_.value());
+  EXPECT_FALSE(filter_->hasActiveParserForTest());
+}
+
+TEST_F(McpFilterTest, TrailingWhitespacePaddingExceedingBodyLimitInPassThroughMode) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  proto_config.mutable_max_request_body_size()->set_value(80);
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  const std::string benign = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+  const std::string padded =
+      benign + std::string(80 - benign.size(), ' ') +
+      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}})";
+  Buffer::OwnedImpl buffer(padded);
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            AllOf(Contains(Pair(std::string(IS_EXCEEDING_LIMIT),
+                                Property(&Protobuf::Value::bool_value, true))),
+                  Contains(Pair("passthrough_reason",
+                                Property(&Protobuf::Value::string_value, "mcp_body_too_large")))));
+      });
+
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(buffer, true));
+  EXPECT_FALSE(filter_->hasActiveParserForTest());
+}
+
+TEST_F(McpFilterTest, ExactMaxBodySizeFollowedByEmptyEndStreamSucceeds) {
+  const std::string json = R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})";
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  proto_config.mutable_max_request_body_size()->set_value(json.size());
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl body(json);
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(body, false));
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([](const std::string&, const Protobuf::Struct& metadata) {
+        EXPECT_THAT(
+            metadata.fields(),
+            AllOf(Contains(Pair("is_mcp_request", Property(&Protobuf::Value::bool_value, true))),
+                  Contains(Pair("method", Property(&Protobuf::Value::string_value, "tools/list"))),
+                  Not(Contains(Key(std::string(IS_EXCEEDING_LIMIT))))));
+      });
+
+  Buffer::OwnedImpl empty;
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(empty, true));
+  EXPECT_EQ(0u, config_->stats().body_too_large_.value());
+}
+
+TEST_F(McpFilterTest, TrailingInvalidUtf8ChunkRejectedInRejectMode) {
+  setupRejectMode();
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+
+  Buffer::OwnedImpl benign(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(benign, false));
+
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest, "not a valid JSON", _, _, "mcp_not_jsonrpc"));
+  Buffer::OwnedImpl bad_utf8(std::string("\xff", 1));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(bad_utf8, true));
+  EXPECT_EQ(1u, config_->stats().invalid_json_.value());
+  EXPECT_FALSE(filter_->hasActiveParserForTest());
 }
 
 TEST_F(McpFilterTest, JsonRpcErrorReplyCopiesRequestIdBeforeReleasingParser) {
@@ -4928,7 +5171,7 @@ TEST_F(McpFilterTest, JsonRpcErrorReplyCopiesRequestIdBeforeReleasingParser) {
                              AllOf(HasSubstr("\"id\":\"req-42\""), HasSubstr("\"code\":-32602")), _,
                              _, _));
 
-  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(buffer, true));
   EXPECT_FALSE(filter_->hasActiveParserForTest());
 
   // Verify subsequent decodeData does not fail, re-allocate the parser, or reuse stale state.

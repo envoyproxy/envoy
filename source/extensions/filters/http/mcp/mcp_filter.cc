@@ -627,11 +627,6 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
         }
       }
 
-      if (parser_->isParsingComplete()) {
-        ENVOY_LOG(debug, "mcp parse complete: found all fields");
-        return completeParsing(data);
-      }
-
       // Stop buffering once routing attributes are collected, even if the root
       // object is still open, to avoid buffering a large trailing payload.
       if (early_terminate && parser_->hasAllRequiredFields()) {
@@ -650,17 +645,30 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
     }
   }
 
-  // If we are here, parsing is not yet complete (root object hasn't closed).
+  // Wait until end_stream (or body size limit truncation) before completing parsing, even after the
+  // root JSON object closes, so trailing non-whitespace bytes across slices or chunks are
+  // validated.
+  const bool has_unparsed_bytes = (bytes_parsed_in_this_call < data.length());
   const bool size_limit_hit = (max_size > 0 && bytes_parsed_ == max_size);
   const bool truncated_by_limit =
-      size_limit_hit && (bytes_parsed_in_this_call < data.length() || !end_stream);
+      size_limit_hit && (has_unparsed_bytes || (!end_stream && !parser_->isParsingComplete()));
 
-  if (end_stream || size_limit_hit) {
+  if (end_stream || truncated_by_limit) {
     if (truncated_by_limit) {
       is_exceeding_limit_ = true;
     }
+    const bool root_object_closed = parser_->isParsingComplete();
     auto final_status = parser_->finishParse();
-    if (!final_status.ok()) {
+    if (!final_status.ok() && root_object_closed) {
+      config_->stats().invalid_json_.inc();
+      if (shouldRejectRequest()) {
+        sendErrorReply("not a valid JSON", Filters::Common::Mcp::Status::NotJsonRpc);
+        return Http::FilterDataStatus::StopIterationNoBuffer;
+      }
+      passthrough_reason_ = Filters::Common::Mcp::Status::NotJsonRpc;
+      return completeParsing(data);
+    }
+    if (!final_status.ok() || truncated_by_limit) {
       if (!shouldRejectRequest()) {
         if (truncated_by_limit) {
           ENVOY_LOG(debug, "size limit hit in PASS_THROUGH mode; proceeding with partial parse");
