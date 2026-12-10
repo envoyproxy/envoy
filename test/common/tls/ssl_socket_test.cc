@@ -10948,9 +10948,10 @@ TEST_P(SslSocketTest, DrainErrorQueuePrefersOtherTlsErrorOverEconnreset) {
 // read with ECONNABORTED, and it reports a reset like ECONNRESET.
 class SslSocketConnectionAbortedTest : public SslSocketTest {
 protected:
-  // Queues the system error, after a TLS protocol error when one is given, and returns the IO
-  // error the socket detects.
-  std::optional<Api::IoError::IoErrorCode> detectedIoErrorFor(int sys_errno, int ssl_reason = 0) {
+  // Queues the system error, after a TLS protocol error and an earlier system error when each is
+  // given, and returns the IO error the socket detects.
+  std::optional<Api::IoError::IoErrorCode>
+  detectedIoErrorFor(int sys_errno, int ssl_reason = 0, int earlier_sys_errno = 0) {
     const std::string client_ctx_yaml = R"EOF(
   common_tls_context:
     tls_certificates:
@@ -10982,6 +10983,9 @@ protected:
     if (ssl_reason != 0) {
       ERR_put_error(ERR_LIB_SSL, 0, ssl_reason, __FILE__, __LINE__);
     }
+    if (earlier_sys_errno != 0) {
+      ERR_put_error(ERR_LIB_SYS, 0, earlier_sys_errno, __FILE__, __LINE__);
+    }
     ERR_put_error(ERR_LIB_SYS, 0, sys_errno, __FILE__, __LINE__);
     SslSocketPeer::drainErrorQueue(*ssl_socket);
     return SslSocketPeer::detectedIoError(*ssl_socket);
@@ -10999,6 +11003,17 @@ TEST_P(SslSocketConnectionAbortedTest, ReportsConnectionReset) {
        {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
   EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNABORTED));
   EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
+  EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset,
+            detectedIoErrorFor(ECONNABORTED, 0, ECONNRESET));
+}
+
+// Another system error queued before the abort stays the root cause, as it does for ECONNRESET.
+TEST_P(SslSocketConnectionAbortedTest, OtherSystemErrorWins) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, 0, EPIPE).has_value());
 }
 
 // A TLS protocol error queued before the abort stays the root cause, as it does for ECONNRESET.
@@ -11015,6 +11030,7 @@ TEST_P(SslSocketConnectionAbortedTest, NotReportedWhenGuardDisabled) {
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.report_connection_aborted_as_reset", "false"}});
   EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED).has_value());
+  EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, 0, ECONNRESET).has_value());
   EXPECT_EQ(Api::IoError::IoErrorCode::ConnectionReset, detectedIoErrorFor(ECONNRESET));
 }
 

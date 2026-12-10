@@ -32,8 +32,8 @@ TEST(RawBufferSocketFactory, RawBufferSocketFactory) {
   EXPECT_GT(keys.size(), 0);
 }
 
-// A read or a write on a socket that the kernel aborted fails with ECONNABORTED, which ends the
-// connection as a reset like ECONNRESET, so a proxy resets the other leg too.
+// A read or a write on a socket that the kernel aborted fails with ECONNABORTED, which the
+// transport socket reports as a reset like ECONNRESET.
 class RawBufferSocketAbortedTest : public testing::Test {
 protected:
   RawBufferSocketAbortedTest() {
