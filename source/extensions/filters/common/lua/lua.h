@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -241,6 +242,25 @@ inline absl::StatusOr<lua_Number> checkNumberOrError(lua_State* state, int index
 }
 
 /**
+ * Read a length argument that bounds a read from a string of `max` bytes. Replaces a
+ * luaL_checknumber() whose result was cast to an integer: the fractional part is still dropped,
+ * but the value is range-checked before the conversion, so NaN, infinities, negative values and
+ * anything past the end of the string are rejected rather than read out of bounds.
+ */
+inline absl::StatusOr<size_t> checkLengthOrError(lua_State* state, int index, size_t max,
+                                                 absl::string_view function) {
+  const absl::StatusOr<lua_Number> value = checkNumberOrError(state, index, function);
+  RETURN_IF_NOT_OK_REF(value.status());
+  // NaN fails both comparisons.
+  const lua_Number length = std::trunc(*value);
+  if (!(length >= 0 && length <= static_cast<lua_Number>(max))) {
+    return absl::InvalidArgumentError(absl::StrCat("bad argument #", index - 1, " to '", function,
+                                                   "' (length must be between 0 and ", max, ")"));
+  }
+  return static_cast<size_t>(length);
+}
+
+/**
  * Require an argument of exactly the given Lua type. Replaces luaL_checktype().
  */
 inline absl::Status checkTypeOrError(lua_State* state, int index, int type,
@@ -321,6 +341,28 @@ inline absl::StatusOr<lua_Integer> integerOrError(lua_State* state, int index,
         absl::StrCat(what, " must be a number, got ", lua_typename(state, lua_type(state, index))));
   }
   return lua_tointeger(state, index);
+}
+
+/**
+ * Read a Lua number, applying the same coercion checkNumberOrError() does. This never modifies
+ * the slot.
+ */
+inline absl::StatusOr<lua_Number> numberOrError(lua_State* state, int index,
+                                                absl::string_view what) {
+  if (lua_isnumber(state, index) == 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(what, " must be a number, got ", lua_typename(state, lua_type(state, index))));
+  }
+  return lua_tonumber(state, index);
+}
+
+/**
+ * Truncate a view at its first NUL byte. The header readers used to take a C string from Lua,
+ * which stopped there, and a header name or value cannot hold a NUL (see
+ * Http::validHeaderString()), so this keeps that behavior for the string_view readers.
+ */
+inline absl::string_view truncateAtNul(absl::string_view view) {
+  return view.substr(0, view.find('\0'));
 }
 
 /**

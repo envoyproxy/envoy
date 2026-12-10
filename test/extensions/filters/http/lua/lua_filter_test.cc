@@ -2033,6 +2033,142 @@ TEST_F(LuaHttpFilterTest, HttpCallNonNumericTimeoutOption) {
   EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
 }
 
+TEST_F(LuaHttpFilterTest, HttpCallTimeoutTooLarge) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      local headers, body = request_handle:httpCall(
+        "cluster",
+        {},
+        nil,
+        2147483648)
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_LOG_CONTAINS("error", "[string \"...\"]:3: http call timeout must be <= 2147483647", {
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  });
+  EXPECT_EQ(1, stats_store_.counter("test.lua.errors").value());
+  EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
+}
+
+TEST_F(LuaHttpFilterTest, HttpCallTimeoutNan) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      local headers, body = request_handle:httpCall(
+        "cluster",
+        {},
+        nil,
+        0/0)
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_LOG_CONTAINS("error", "[string \"...\"]:3: http call timeout must be >= 0", {
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  });
+  EXPECT_EQ(1, stats_store_.counter("test.lua.errors").value());
+  EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
+}
+
+TEST_F(LuaHttpFilterTest, HttpCallTimeoutTooLargeInOptions) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      local headers, body = request_handle:httpCall(
+        "cluster",
+        {},
+        nil,
+        {
+          ["timeout_ms"] = 1e20
+        })
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_LOG_CONTAINS("error", "[string \"...\"]:3: http call timeout must be <= 2147483647", {
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  });
+  EXPECT_EQ(1, stats_store_.counter("test.lua.errors").value());
+  EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
+}
+
+TEST_F(LuaHttpFilterTest, HttpCallNonStringHeaderValueInTable) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      local headers, body = request_handle:httpCall(
+        "cluster",
+        {
+          [":method"] = "POST",
+          [":path"] = "/",
+          [":authority"] = "foo",
+          ["x-bad"] = { "ok", true },
+        },
+        "hello world",
+        5000)
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(Eq("cluster")));
+  EXPECT_LOG_CONTAINS("error", "[string \"...\"]:3: header value must be a string, got boolean", {
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  });
+  EXPECT_EQ(1, stats_store_.counter("test.lua.errors").value());
+  EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
+}
+
+TEST_F(LuaHttpFilterTest, HttpCallHeadersTruncatedAtNul) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      request_handle:httpCall(
+        "cluster",
+        {
+          [":method"] = "POST",
+          [":path"] = "/",
+          [":authority"] = "foo",
+          ["x-key\0junk"] = "value\0junk",
+          ["x-multi"] = { "a\0junk", "b" },
+        },
+        "hello world",
+        5000,
+        true)
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  Http::MockAsyncClientRequest request(&cluster_manager_.thread_local_cluster_.async_client_);
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(Eq("cluster")));
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_, httpAsyncClient());
+  EXPECT_CALL(cluster_manager_.thread_local_cluster_.async_client_, send_(_, _, _))
+      .WillOnce([&](Http::RequestMessagePtr& message, Http::AsyncClient::Callbacks&,
+                    const Http::AsyncClient::RequestOptions&) -> Http::AsyncClient::Request* {
+        const Http::TestRequestHeaderMapImpl expected_headers{
+            {":path", "/"},   {":method", "POST"}, {":authority", "foo"},   {"x-key", "value"},
+            {"x-multi", "a"}, {"x-multi", "b"},    {"content-length", "11"}};
+        EXPECT_THAT(&message->headers(), HeaderMapEqualIgnoreOrder(&expected_headers));
+        return &request;
+      });
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ(0, stats_store_.counter("test.lua.errors").value());
+  EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
+}
+
 // Invalid HTTP call headers.
 TEST_F(LuaHttpFilterTest, HttpCallInvalidHeaders) {
   const std::string SCRIPT{R"EOF(
@@ -2193,6 +2329,34 @@ TEST_F(LuaHttpFilterTest, ImmediateResponseWithSendLocalReply) {
             filter_->decodeHeaders(request_headers, false));
   EXPECT_TRUE(immediate_response_headers.has("fake"));
   EXPECT_EQ(immediate_response_headers.get_("fake"), "fakeValue");
+  EXPECT_EQ(0, stats_store_.counter("test.lua.errors").value());
+  EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
+}
+
+TEST_F(LuaHttpFilterTest, ImmediateResponseHeadersTruncatedAtNul) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      request_handle:respond(
+        {[":status"] = "503",
+         ["x-key\0junk"] = "value\0junk"},
+        "nope")
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  Http::TestResponseHeaderMapImpl immediate_response_headers;
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::ServiceUnavailable, "nope", _, _, _))
+      .WillOnce([&immediate_response_headers](
+                    Http::Code, absl::string_view,
+                    std::function<void(Http::ResponseHeaderMap & headers)> modify_headers,
+                    const std::optional<Grpc::Status::GrpcStatus>,
+                    absl::string_view) { modify_headers(immediate_response_headers); });
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers, false));
+  EXPECT_EQ(immediate_response_headers.get_("x-key"), "value");
   EXPECT_EQ(0, stats_store_.counter("test.lua.errors").value());
   EXPECT_EQ(1, stats_store_.counter("test.lua.executions").value());
 }
@@ -3436,6 +3600,95 @@ TEST_F(LuaHttpFilterTest, SignatureVerify) {
                                EXPECT_EQ(Http::FilterHeadersStatus::Continue,
                                          filter_->decodeHeaders(request_headers, true));
                              });
+}
+
+TEST_F(LuaHttpFilterTest, SignatureVerifyInvalidLength) {
+  const std::string SCRIPT{R"EOF(
+    function string.fromhex(str)
+      return (str:gsub('..', function (cc)
+        return string.char(tonumber(cc, 16))
+      end))
+    end
+    function envoy_on_request(request_handle)
+      local key = "30820122300d06092a864886f70d01010105000382010f003082010a0282010100a7471266d01d160308d73409c06f2e8d35c531c458d3e480e9f3191847d062ec5ccff7bc51e949d5f2c3540c189a4eca1e8633a62cf2d0923101c27e38013e71de9ae91a704849bff7fbe2ce5bf4bd666fd9731102a53193fe5a9a5a50644ff8b1183fa897646598caad22a37f9544510836372b44c58c98586fb7144629cd8c9479592d996d32ff6d395c0b8442ec5aa1ef8051529ea0e375883cefc72c04e360b4ef8f5760650589ca814918f678eee39b884d5af8136a9630a6cc0cde157dc8e00f39540628d5f335b2c36c54c7c8bc3738a6b21acff815405afa28e5183f550dac19abcf1145a7f9ced987db680e4a229cac75dee347ec9ebce1fc3dbbbb0203010001"
+      local rawkey = key:fromhex()
+      local pubkey = request_handle:importPublicKey(rawkey, string.len(rawkey)):get()
+
+      local cases = {
+        {"negative", -1}, {"too long", 6}, {"huge", 1e20}, {"nan", 0/0}, {"inf", 1/0},
+        {"string", "x"},
+      }
+      for _, case in ipairs(cases) do
+        local ok, err = pcall(request_handle.verifySignature, request_handle, "sha256", pubkey,
+                              "hello", case[2], "world", 5)
+        request_handle:logTrace(err .. " [sig_len " .. case[1] .. "]")
+        ok, err = pcall(request_handle.verifySignature, request_handle, "sha256", pubkey,
+                        "hello", 5, "world", case[2])
+        request_handle:logTrace(err .. " [text_len " .. case[1] .. "]")
+      end
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  const std::string sig_range =
+      "bad argument #4 to 'verifySignature' (length must be between 0 and 5)";
+  const std::string text_range =
+      "bad argument #6 to 'verifySignature' (length must be between 0 and 5)";
+  EXPECT_LOG_CONTAINS_ALL_OF(
+      Envoy::ExpectedLogMessages({
+          {"trace", sig_range + " [sig_len negative]"},
+          {"trace", sig_range + " [sig_len too long]"},
+          {"trace", sig_range + " [sig_len huge]"},
+          {"trace", sig_range + " [sig_len nan]"},
+          {"trace", sig_range + " [sig_len inf]"},
+          {"trace", "bad argument #4 to 'verifySignature' (number expected, got string) "
+                    "[sig_len string]"},
+          {"trace", text_range + " [text_len negative]"},
+          {"trace", text_range + " [text_len too long]"},
+          {"trace", text_range + " [text_len huge]"},
+          {"trace", text_range + " [text_len nan]"},
+          {"trace", text_range + " [text_len inf]"},
+          {"trace", "bad argument #6 to 'verifySignature' (number expected, got string) "
+                    "[text_len string]"},
+      }),
+      {
+        EXPECT_EQ(Http::FilterHeadersStatus::Continue,
+                  filter_->decodeHeaders(request_headers, true));
+      });
+  EXPECT_EQ(0, stats_store_.counter("test.lua.errors").value());
+}
+
+TEST_F(LuaHttpFilterTest, ImportPublicKeyInvalidLength) {
+  const std::string SCRIPT{R"EOF(
+    function envoy_on_request(request_handle)
+      local cases = {{"negative", -1}, {"too long", 5}, {"huge", 1e20}, {"nan", 0/0}, {"inf", 1/0}}
+      for _, case in ipairs(cases) do
+        local ok, err = pcall(request_handle.importPublicKey, request_handle, "abcd", case[2])
+        request_handle:logTrace(err .. " [" .. case[1] .. "]")
+      end
+    end
+  )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
+  const std::string range = "bad argument #2 to 'importPublicKey' (length must be between 0 and 4)";
+  EXPECT_LOG_CONTAINS_ALL_OF(Envoy::ExpectedLogMessages({
+                                 {"trace", range + " [negative]"},
+                                 {"trace", range + " [too long]"},
+                                 {"trace", range + " [huge]"},
+                                 {"trace", range + " [nan]"},
+                                 {"trace", range + " [inf]"},
+                             }),
+                             {
+                               EXPECT_EQ(Http::FilterHeadersStatus::Continue,
+                                         filter_->decodeHeaders(request_headers, true));
+                             });
+  EXPECT_EQ(0, stats_store_.counter("test.lua.errors").value());
 }
 
 // Test whether the route configuration can properly disable the Lua filter.

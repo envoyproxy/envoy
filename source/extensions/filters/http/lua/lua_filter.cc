@@ -3,6 +3,7 @@
 #include <lua.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -36,51 +37,64 @@ using OptionHandler =
     std::function<absl::Status(lua_State* state, StreamHandleWrapper::HttpCallOptions& options)>;
 using OptionHandlers = std::map<absl::string_view, OptionHandler>;
 
+// Convert an http call timeout. Keep to what fits in an int (matching the original int range).
+// The value is range-checked as a number before any conversion that could overflow.
+absl::StatusOr<std::chrono::milliseconds> timeoutFromNumber(lua_Number value) {
+  const lua_Number timeout_ms = std::trunc(value);
+  // NaN fails this comparison too.
+  if (!(timeout_ms >= 0)) {
+    return absl::InvalidArgumentError("http call timeout must be >= 0");
+  }
+  if (timeout_ms > std::numeric_limits<int>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("http call timeout must be <= ", std::numeric_limits<int>::max()));
+  }
+  return std::chrono::milliseconds(static_cast<int64_t>(timeout_ms));
+}
+
 const OptionHandlers& optionHandlers() {
-  CONSTRUCT_ON_FIRST_USE(
-      OptionHandlers,
-      {
-          {"asynchronous",
-           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-             // Handle the case when the table has: {["asynchronous"] =
-             // <boolean>} entry.
-             options.is_async_request_ = lua_toboolean(state, -1);
-             return absl::OkStatus();
-           }},
-          {"timeout_ms",
-           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-             // Handle the case when the table has: {["timeout_ms"] = <int>}
-             // entry.
-             auto timeout_ms =
-                 Filters::Common::Lua::integerOrError(state, -1, "'timeout_ms' option");
-             RETURN_IF_NOT_OK_REF(timeout_ms.status());
-             if (*timeout_ms < 0) {
-               return absl::InvalidArgumentError("http call timeout must be >= 0");
-             }
-             options.request_options_.setTimeout(std::chrono::milliseconds(*timeout_ms));
-             return absl::OkStatus();
-           }},
-          {"trace_sampled",
-           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-             const bool sampled = lua_toboolean(state, -1);
-             options.request_options_.setSampled(sampled);
-             return absl::OkStatus();
-           }},
-          {"return_duplicate_headers",
-           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-             // Handle the case when the table has: {["return_duplicate_headers"]
-             // = <boolean>} entry.
-             options.return_duplicate_headers_ = lua_toboolean(state, -1);
-             return absl::OkStatus();
-           }},
-          {"send_xff",
-           [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
-             // Handle the case when the table has: {["send_xff"] =
-             // <boolean>} entry.
-             options.request_options_.setSendXff(lua_toboolean(state, -1));
-             return absl::OkStatus();
-           }},
-      });
+  CONSTRUCT_ON_FIRST_USE(OptionHandlers,
+                         {
+                             {"asynchronous",
+                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+                                // Handle the case when the table has: {["asynchronous"] =
+                                // <boolean>} entry.
+                                options.is_async_request_ = lua_toboolean(state, -1);
+                                return absl::OkStatus();
+                              }},
+                             {"timeout_ms",
+                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+                                // Handle the case when the table has: {["timeout_ms"] = <int>}
+                                // entry.
+                                auto value = Filters::Common::Lua::numberOrError(
+                                    state, -1, "'timeout_ms' option");
+                                RETURN_IF_NOT_OK_REF(value.status());
+                                auto timeout = timeoutFromNumber(*value);
+                                RETURN_IF_NOT_OK_REF(timeout.status());
+                                options.request_options_.setTimeout(*timeout);
+                                return absl::OkStatus();
+                              }},
+                             {"trace_sampled",
+                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+                                const bool sampled = lua_toboolean(state, -1);
+                                options.request_options_.setSampled(sampled);
+                                return absl::OkStatus();
+                              }},
+                             {"return_duplicate_headers",
+                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+                                // Handle the case when the table has: {["return_duplicate_headers"]
+                                // = <boolean>} entry.
+                                options.return_duplicate_headers_ = lua_toboolean(state, -1);
+                                return absl::OkStatus();
+                              }},
+                             {"send_xff",
+                              [](lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+                                // Handle the case when the table has: {["send_xff"] =
+                                // <boolean>} entry.
+                                options.request_options_.setSendXff(lua_toboolean(state, -1));
+                                return absl::OkStatus();
+                              }},
+                         });
 }
 
 constexpr int AsyncFlagIndex = 6;
@@ -91,26 +105,33 @@ struct HttpResponseCodeDetailValues {
 };
 using HttpResponseCodeDetails = ConstSingleton<HttpResponseCodeDetailValues>;
 
+// Apply the http call option whose key (at index -2) and value (at index -1) lua_next() pushed.
+absl::Status parseOption(lua_State* state, StreamHandleWrapper::HttpCallOptions& options) {
+  // We only care for string keys.
+  auto key = Filters::Common::Lua::stringOrError(state, -2, "httpCall() options key");
+  RETURN_IF_NOT_OK_REF(key.status());
+
+  const auto& handlers = optionHandlers();
+  auto iter = handlers.find(*key);
+  if (iter == handlers.end()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("\"", *key, "\" is not valid key for httpCall() options"));
+  }
+  return iter->second(state, options);
+}
+
 // Parse http call options by inspecting the provided table.
 absl::Status parseOptionsFromTable(lua_State* state, int index,
                                    StreamHandleWrapper::HttpCallOptions& options) {
-  const auto& handlers = optionHandlers();
-
   lua_pushnil(state);
   while (lua_next(state, index) != 0) {
-    // Uses 'key' (at index -2) and 'value' (at index -1). We only care for string keys.
-    auto key = Filters::Common::Lua::stringOrError(state, -2, "httpCall() options key");
-    RETURN_IF_NOT_OK_REF(key.status());
-
-    auto iter = handlers.find(*key);
-    if (iter == handlers.end()) {
-      // Build the message before popping: `key` points into the Lua string still on the stack.
-      absl::Status status = absl::InvalidArgumentError(
-          absl::StrCat("\"", *key, "\" is not valid key for httpCall() options"));
+    absl::Status status = parseOption(state, options);
+    if (!status.ok()) {
+      // Pop the key/value pair so the stack is as it was before the traversal. The status owns a
+      // copy of its message, so this does not invalidate it.
       lua_pop(state, 2);
       return status;
     }
-    RETURN_IF_NOT_OK(iter->second(state, options));
 
     // Pop value of key/value pair.
     lua_pop(state, 1);
@@ -151,30 +172,49 @@ NoopCallbacks& noopCallbacks() {
   return *callbacks;
 }
 
+// Add the value at the top of the stack as a value of the header `key`.
+absl::Status addHeaderValue(Http::HeaderMap& headers, lua_State* state,
+                            const Http::LowerCaseString& key) {
+  auto value = Filters::Common::Lua::coercibleStringOrError(state, -1, "header value");
+  RETURN_IF_NOT_OK_REF(value.status());
+  headers.addCopy(key, Filters::Common::Lua::truncateAtNul(*value));
+  return absl::OkStatus();
+}
+
+// Add the header whose key (at index -2) and value (at index -1) lua_next() pushed.
+absl::Status addHeaderFromTableEntry(Http::HeaderMap& headers, lua_State* state) {
+  auto key = Filters::Common::Lua::stringOrError(state, -2, "header key");
+  RETURN_IF_NOT_OK_REF(key.status());
+  const Http::LowerCaseString lower_key{Filters::Common::Lua::truncateAtNul(*key)};
+  if (!lua_istable(state, -1)) {
+    return addHeaderValue(headers, state, lower_key);
+  }
+
+  // The value is a table: add each element of it as a header entry value for the current key.
+  lua_pushnil(state);
+  while (lua_next(state, -2) != 0) {
+    absl::Status status = addHeaderValue(headers, state, lower_key);
+    if (!status.ok()) {
+      // Pop the inner key/value pair so the stack is as it was before the inner traversal.
+      lua_pop(state, 2);
+      return status;
+    }
+    lua_pop(state, 1);
+  }
+  return absl::OkStatus();
+}
+
 // Build a header map from the provided table. The entries are read with the non-raising helpers
 // rather than the arg readers: `headers` and the caller's message are alive for the whole
 // traversal, and raising the Lua error here would unwind past them. See DECLARE_LUA_FUNCTION_EX().
 absl::Status buildHeadersFromTable(Http::HeaderMap& headers, lua_State* state, int table_index) {
   lua_pushnil(state);
   while (lua_next(state, table_index) != 0) {
-    // Uses 'key' (at index -2) and 'value' (at index -1).
-    auto key = Filters::Common::Lua::stringOrError(state, -2, "header key");
-    RETURN_IF_NOT_OK_REF(key.status());
-    const Http::LowerCaseString lower_key{*key};
-    // Check if the current value is a table, we iterate through the table and add each element of
-    // it as a header entry value for the current key.
-    if (lua_istable(state, -1)) {
-      lua_pushnil(state);
-      while (lua_next(state, -2) != 0) {
-        auto value = Filters::Common::Lua::coercibleStringOrError(state, -1, "header value");
-        RETURN_IF_NOT_OK_REF(value.status());
-        headers.addCopy(lower_key, *value);
-        lua_pop(state, 1);
-      }
-    } else {
-      auto value = Filters::Common::Lua::coercibleStringOrError(state, -1, "header value");
-      RETURN_IF_NOT_OK_REF(value.status());
-      headers.addCopy(lower_key, *value);
+    absl::Status status = addHeaderFromTableEntry(headers, state);
+    if (!status.ok()) {
+      // Pop the key/value pair so the stack is as it was before the traversal.
+      lua_pop(state, 2);
+      return status;
     }
     // Removes 'value'; keeps 'key' for next iteration. This is the input for lua_next() so that
     // it can push the next key/value pair onto the stack.
@@ -531,7 +571,7 @@ absl::StatusOr<int> StreamHandleWrapper::luaHttpCall(lua_State* state) {
   // handle:httpCall(cluster, headers, body, {["timeout"] = 200, ...}).
   const bool has_options = lua_istable(state, HttpCallOptionsIndex);
 
-  lua_Integer timeout_ms = 0;
+  std::chrono::milliseconds timeout{0};
   if (!has_options) {
     if (!lua_isnone(state, AsyncFlagIndex) && !lua_isboolean(state, AsyncFlagIndex)) {
       return absl::InvalidArgumentError(
@@ -539,13 +579,12 @@ absl::StatusOr<int> StreamHandleWrapper::luaHttpCall(lua_State* state) {
     }
 
     // When the last argument is not option table, the timeout is provided at the 5th index.
-    const absl::StatusOr<lua_Integer> timeout =
-        Filters::Common::Lua::checkIntegerOrError(state, 5, "httpCall");
-    RETURN_IF_NOT_OK_REF(timeout.status());
-    if (*timeout < 0) {
-      return absl::InvalidArgumentError("http call timeout must be >= 0");
-    }
-    timeout_ms = *timeout;
+    const absl::StatusOr<lua_Number> value =
+        Filters::Common::Lua::checkNumberOrError(state, 5, "httpCall");
+    RETURN_IF_NOT_OK_REF(value.status());
+    const absl::StatusOr<std::chrono::milliseconds> validated = timeoutFromNumber(*value);
+    RETURN_IF_NOT_OK_REF(validated.status());
+    timeout = *validated;
   }
 
   StreamHandleWrapper::HttpCallOptions options;
@@ -559,7 +598,7 @@ absl::StatusOr<int> StreamHandleWrapper::luaHttpCall(lua_State* state) {
   if (has_options) {
     RETURN_IF_NOT_OK(parseOptionsFromTable(state, HttpCallOptionsIndex, options));
   } else {
-    options.request_options_.setTimeout(std::chrono::milliseconds(timeout_ms));
+    options.request_options_.setTimeout(timeout);
     options.is_async_request_ = lua_toboolean(state, AsyncFlagIndex);
   }
 
@@ -925,21 +964,19 @@ absl::StatusOr<int> StreamHandleWrapper::luaVerifySignature(lua_State* state) {
   const absl::StatusOr<absl::string_view> signature =
       Filters::Common::Lua::checkStringOrError(state, 4, "verifySignature");
   RETURN_IF_NOT_OK_REF(signature.status());
-  const absl::StatusOr<lua_Number> sig_len =
-      Filters::Common::Lua::checkNumberOrError(state, 5, "verifySignature");
+  const absl::StatusOr<size_t> sig_len =
+      Filters::Common::Lua::checkLengthOrError(state, 5, signature->size(), "verifySignature");
   RETURN_IF_NOT_OK_REF(sig_len.status());
   const absl::StatusOr<absl::string_view> clear_text =
       Filters::Common::Lua::checkStringOrError(state, 6, "verifySignature");
   RETURN_IF_NOT_OK_REF(clear_text.status());
-  const absl::StatusOr<lua_Number> text_len =
-      Filters::Common::Lua::checkNumberOrError(state, 7, "verifySignature");
+  const absl::StatusOr<size_t> text_len =
+      Filters::Common::Lua::checkLengthOrError(state, 7, clear_text->size(), "verifySignature");
   RETURN_IF_NOT_OK_REF(text_len.status());
 
   // Step 4: Build the buffers to verify.
-  const std::vector<uint8_t> sig_vec(signature->data(),
-                                     signature->data() + static_cast<int>(*sig_len));
-  const std::vector<uint8_t> text_vec(clear_text->data(),
-                                      clear_text->data() + static_cast<int>(*text_len));
+  const std::vector<uint8_t> sig_vec(signature->data(), signature->data() + *sig_len);
+  const std::vector<uint8_t> text_vec(clear_text->data(), clear_text->data() + *text_len);
 
   // Step 5: Verify signature.
   auto& crypto_util = Envoy::Common::Crypto::UtilitySingleton::get();
@@ -959,10 +996,11 @@ absl::StatusOr<int> StreamHandleWrapper::luaImportPublicKey(lua_State* state) {
   const absl::StatusOr<absl::string_view> str =
       Filters::Common::Lua::checkStringOrError(state, 2, "importPublicKey");
   RETURN_IF_NOT_OK_REF(str.status());
-  const absl::StatusOr<lua_Number> n =
-      Filters::Common::Lua::checkNumberOrError(state, 3, "importPublicKey");
+  const absl::StatusOr<size_t> n =
+      Filters::Common::Lua::checkLengthOrError(state, 3, str->size(), "importPublicKey");
   RETURN_IF_NOT_OK_REF(n.status());
-  std::vector<uint8_t> key(str->data(), str->data() + static_cast<int>(*n));
+  const absl::string_view raw_key = str->substr(0, *n);
+  std::vector<uint8_t> key(raw_key.begin(), raw_key.end());
   if (public_key_wrapper_.get() != nullptr) {
     public_key_wrapper_.pushStack();
   } else {
@@ -982,9 +1020,10 @@ absl::StatusOr<int> StreamHandleWrapper::luaImportPublicKey(lua_State* state) {
       return 1;
     }
 
-    public_key_storage_.insert(
-        {std::string(*str).substr(0, static_cast<int>(*n)), std::move(crypto_ptr)});
-    public_key_wrapper_.reset(PublicKeyWrapper::create(state, *str), true);
+    // get() on the wrapper returns the same bytes the key is stored under, so that passing it to
+    // verifySignature() finds the key.
+    public_key_storage_.insert({std::string(raw_key), std::move(crypto_ptr)});
+    public_key_wrapper_.reset(PublicKeyWrapper::create(state, raw_key), true);
   }
 
   return 1;
