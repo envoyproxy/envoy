@@ -541,8 +541,7 @@ message Http1ProtocolOptions {
   // Set in the HTTP connection manager's ``http_protocol_options``, it applies to downstream
   // requests: a request with a folded header gets a ``400`` response with the
   // ``http1.obsolete_line_folding`` :ref:`response code detail
-  // <config_http_conn_man_details_per_codec>`. If the parser finds another error in the same
-  // message, the request still gets a ``400``, with the detail of that error.
+  // <config_http_conn_man_details_per_codec>`, and the connection is closed.
   //
   // Set in a cluster's HTTP/1 protocol options, it applies to upstream responses, including those
   // of HTTP health checks on the cluster: a response with a folded header fails as a protocol

@@ -5203,7 +5203,7 @@ TEST_F(Http1ServerConnectionImplTest, RejectObsFoldInRequestHeadersWithBody) {
                       false);
 }
 
-// An error found before the folded line, here an invalid method, keeps its own message.
+// A message that already failed, here on an invalid method, keeps its own error.
 TEST_F(Http1ServerConnectionImplTest, RejectObsFoldKeepsEarlierError) {
   codec_settings_.reject_obsolete_line_folding_ = true;
   initialize();
@@ -5231,8 +5231,8 @@ TEST_F(Http1ServerConnectionImplTest, RejectObsFoldKeepsEarlierError) {
   EXPECT_EQ(1, store_.counter("http1.obsolete_line_folding").value());
 }
 
-// An error the parser finds after the folded line, here a conflicting `Content-Length`, replaces
-// the folding error, and the request still gets a 400.
+// An error the parser finds later in the same header block, here a conflicting `Content-Length`,
+// replaces the folding error, and the request gets a 400 with that error's detail.
 TEST_F(Http1ServerConnectionImplTest, RejectObsFoldGivesWayToLaterError) {
   codec_settings_.reject_obsolete_line_folding_ = true;
   initialize();

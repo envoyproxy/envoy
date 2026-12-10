@@ -180,6 +180,9 @@ BalsaParser::BalsaParser(MessageType type, ParserCallbacks* connection, size_t m
   ASSERT(connection_ != nullptr);
 
   quiche::HttpValidationPolicy http_validation_policy;
+  // `HandleWarning()` rejects folded lines when configured. This policy would fail them as
+  // `INVALID_HEADER_FORMAT` or `INVALID_TRAILER_FORMAT` before BalsaFrame reports the folding
+  // warning that the counter reads.
   http_validation_policy.disallow_header_continuation_lines = false;
   http_validation_policy.require_header_colon = true;
   http_validation_policy.disallow_multiple_content_length = true;
@@ -427,9 +430,9 @@ void BalsaParser::HandleWarning(BalsaFrameEnums::ErrorCode error_code) {
     HandleError(error_code);
   }
   // BalsaFrame reports each folded line as a warning. The first one in a message is reported to
-  // the connection, and with `reject_obsolete_line_folding_` it fails the message, unless an error
-  // found earlier in the message, such as an invalid method, already did. An error BalsaFrame
-  // reports later in the same message replaces this one, as `HandleError()` replaces any error.
+  // the connection, and with `reject_obsolete_line_folding_` it fails the message, unless the
+  // message already failed, such as on an invalid method. An error BalsaFrame reports later in the
+  // same message replaces this one, as `HandleError()` replaces any error.
   if (error_code == BalsaFrameEnums::OBS_FOLD_IN_HEADERS ||
       error_code == BalsaFrameEnums::OBS_FOLD_IN_TRAILERS) {
     if (!obsolete_line_folding_seen_) {

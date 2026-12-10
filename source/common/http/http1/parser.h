@@ -102,8 +102,8 @@ public:
   virtual void onChunkHeader(bool) PURE;
 
   /**
-   * Called once for each message in whose headers or trailers the parser finds obsolete line
-   * folding, whether or not the parser rejects the message for it. Only BalsaParser calls it.
+   * Called once for each message in which the parser finds obsolete line folding in the headers
+   * or trailers, whether or not the parser rejects the message for it. Only BalsaParser calls it.
    */
   virtual void onObsoleteLineFolding() {}
 };
