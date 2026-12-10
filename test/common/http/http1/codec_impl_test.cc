@@ -5117,6 +5117,7 @@ TEST_F(Http1ClientConnectionImplTest, ObsFold) {
 
   auto status = codec_->dispatch(response);
   EXPECT_OK(status);
+  EXPECT_EQ(1, http1CodecStats().obsolete_line_folding_.value());
   // SPELLCHECKER(on)
 }
 
@@ -5227,6 +5228,67 @@ TEST_F(Http1ServerConnectionImplTest, RejectObsFoldKeepsEarlierError) {
   EXPECT_EQ(status.message(), "http/1.1 protocol error: HPE_INVALID_METHOD");
   ASSERT_NE(nullptr, response_encoder);
   EXPECT_EQ("http1.codec_error", response_encoder->getStream().responseDetails());
+  EXPECT_EQ(1, store_.counter("http1.obsolete_line_folding").value());
+}
+
+// An error the parser finds after the folded line, here a conflicting `Content-Length`, replaces
+// the folding error, and the request still gets a 400.
+TEST_F(Http1ServerConnectionImplTest, RejectObsFoldGivesWayToLaterError) {
+  codec_settings_.reject_obsolete_line_folding_ = true;
+  initialize();
+
+  StrictMock<MockRequestDecoder> decoder;
+  setupRequestDecoderMock(decoder);
+  Http::ResponseEncoder* response_encoder = nullptr;
+  EXPECT_CALL(callbacks_, newStream(_, _))
+      .WillOnce([&](ResponseEncoder& encoder, bool) -> RequestDecoder& {
+        response_encoder = &encoder;
+        return decoder;
+      });
+  EXPECT_CALL(decoder,
+              sendLocalReply(Http::Code::BadRequest, "Bad Request", _, _, "http1.codec_error"));
+
+  Buffer::OwnedImpl buffer("POST / HTTP/1.1\r\n"
+                           "Host: host\r\n"
+                           "Multi-Line-Header: foo\r\n"
+                           " bar\r\n"
+                           "Content-Length: 4\r\n"
+                           "Content-Length: 5\r\n\r\n");
+  auto status = codec_->dispatch(buffer);
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(status.message(), "http/1.1 protocol error: HPE_UNEXPECTED_CONTENT_LENGTH");
+  ASSERT_NE(nullptr, response_encoder);
+  EXPECT_EQ("http1.codec_error", response_encoder->getStream().responseDetails());
+  EXPECT_EQ(1, store_.counter("http1.obsolete_line_folding").value());
+}
+
+// With `reject_obsolete_line_folding`, a folded request trailer that arrives after the response
+// started fails the stream with no local reply.
+TEST_F(Http1ServerConnectionImplTest, RejectObsFoldInRequestTrailersAfterResponseStarted) {
+  codec_settings_.enable_trailers_ = true;
+  codec_settings_.reject_obsolete_line_folding_ = true;
+  initialize();
+
+  StrictMock<MockRequestDecoder> decoder;
+  setupRequestDecoderMock(decoder);
+  InSequence sequence;
+  Http::ResponseEncoder* response_encoder = nullptr;
+  EXPECT_CALL(callbacks_, newStream(_, _))
+      .WillOnce([&](ResponseEncoder& encoder, bool) -> RequestDecoder& {
+        response_encoder = &encoder;
+        return decoder;
+      });
+  EXPECT_CALL(decoder, decodeHeaders_(_, false)).WillOnce([&](RequestHeaderMapSharedPtr&, bool) {
+    response_encoder->encodeHeaders(TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  });
+  Buffer::OwnedImpl expected_data("body");
+  EXPECT_CALL(decoder, decodeData(BufferEqual(&expected_data), false));
+
+  Buffer::OwnedImpl buffer(kChunkedRequestWithFoldedTrailer);
+  auto status = codec_->dispatch(buffer);
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(status.message(), "http/1.1 protocol error: obsolete line folding");
+  EXPECT_EQ("http1.obsolete_line_folding", response_encoder->getStream().responseDetails());
   EXPECT_EQ(1, store_.counter("http1.obsolete_line_folding").value());
 }
 
@@ -5412,6 +5474,30 @@ TEST_F(Http1ClientConnectionImplTest, RejectObsFoldInResponseHeaders) {
   auto status = codec_->dispatch(response);
   EXPECT_TRUE(isCodecProtocolError(status));
   EXPECT_EQ(status.message(), "http/1.1 protocol error: obsolete line folding");
+  EXPECT_EQ("http1.obsolete_line_folding", request_encoder.getStream().responseDetails());
+  EXPECT_EQ(1, http1CodecStats().obsolete_line_folding_.value());
+}
+
+// With `reject_obsolete_line_folding`, a folded interim response fails as a protocol error before
+// it reaches the response decoder.
+TEST_F(Http1ClientConnectionImplTest, RejectObsFoldInInformationalResponse) {
+  codec_settings_.reject_obsolete_line_folding_ = true;
+  initialize();
+
+  StrictMock<MockResponseDecoder> response_decoder;
+  Http::RequestEncoder& request_encoder = codec_->newStream(response_decoder);
+  TestRequestHeaderMapImpl headers{{":method", "GET"}, {":path", "/"}, {":authority", "host"}};
+  EXPECT_OK(request_encoder.encodeHeaders(headers, true));
+
+  Buffer::OwnedImpl response("HTTP/1.1 100 Continue\r\n"
+                             "Multi-Line-Header: foo\r\n"
+                             " bar\r\n\r\n"
+                             "HTTP/1.1 200 OK\r\n"
+                             "Content-Length: 0\r\n\r\n");
+  auto status = codec_->dispatch(response);
+  EXPECT_TRUE(isCodecProtocolError(status));
+  EXPECT_EQ(status.message(), "http/1.1 protocol error: obsolete line folding");
+  EXPECT_EQ("http1.obsolete_line_folding", request_encoder.getStream().responseDetails());
   EXPECT_EQ(1, http1CodecStats().obsolete_line_folding_.value());
 }
 
@@ -5442,6 +5528,7 @@ TEST_F(Http1ClientConnectionImplTest, RejectObsFoldInResponseTrailers) {
   auto status = codec_->dispatch(response);
   EXPECT_TRUE(isCodecProtocolError(status));
   EXPECT_EQ(status.message(), "http/1.1 protocol error: obsolete line folding");
+  EXPECT_EQ("http1.obsolete_line_folding", request_encoder.getStream().responseDetails());
   EXPECT_EQ(1, http1CodecStats().obsolete_line_folding_.value());
 }
 

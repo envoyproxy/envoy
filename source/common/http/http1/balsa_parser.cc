@@ -428,7 +428,8 @@ void BalsaParser::HandleWarning(BalsaFrameEnums::ErrorCode error_code) {
   }
   // BalsaFrame reports each folded line as a warning. The first one in a message is reported to
   // the connection, and with `reject_obsolete_line_folding_` it fails the message, unless an error
-  // found earlier in the message, such as an invalid method, already did.
+  // found earlier in the message, such as an invalid method, already did. An error BalsaFrame
+  // reports later in the same message replaces this one, as `HandleError()` replaces any error.
   if (error_code == BalsaFrameEnums::OBS_FOLD_IN_HEADERS ||
       error_code == BalsaFrameEnums::OBS_FOLD_IN_TRAILERS) {
     if (!obsolete_line_folding_seen_) {

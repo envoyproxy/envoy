@@ -541,7 +541,8 @@ message Http1ProtocolOptions {
   // Set in the HTTP connection manager's ``http_protocol_options``, it applies to downstream
   // requests: a request with a folded header gets a ``400`` response with the
   // ``http1.obsolete_line_folding`` :ref:`response code detail
-  // <config_http_conn_man_details_per_codec>`.
+  // <config_http_conn_man_details_per_codec>`. If the parser finds another error in the same
+  // message, the request still gets a ``400``, with the detail of that error.
   //
   // Set in a cluster's HTTP/1 protocol options, it applies to upstream responses, including those
   // of HTTP health checks on the cluster: a response with a folded header fails as a protocol
@@ -551,10 +552,12 @@ message Http1ProtocolOptions {
   // the request first, and otherwise the router answers the client with a ``502``.
   //
   // A folded trailer arrives after the headers were forwarded, so it ends the stream: a request
-  // gets a ``400`` if no response has started, and a response is reset.
+  // gets a ``400`` if no response has started, and a response is reset. This holds even when
+  // ``enable_trailers`` is false, since the parser still reads the trailers it then drops.
   //
   // If unset, this is false, and Envoy joins the folded lines into one field value. Either way the
-  // HTTP/1 codec's ``obsolete_line_folding`` counter counts each message that uses folding.
+  // HTTP/1 codec's ``obsolete_line_folding`` :ref:`counter <config_http_conn_man_stats_per_codec>`
+  // counts each message in which the parser finds folding.
   google.protobuf.BoolValue reject_obsolete_line_folding = 12;
 }
 
