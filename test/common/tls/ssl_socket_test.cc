@@ -11003,6 +11003,10 @@ TEST_P(SslSocketConnectionAbortedTest, ReportsConnectionReset) {
 
 // A TLS protocol error queued before the abort stays the root cause, as it does for ECONNRESET.
 TEST_P(SslSocketConnectionAbortedTest, OtherTlsErrorWins) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.report_connection_aborted_as_reset", "true"},
+       {"envoy.reloadable_features.ssl_socket_report_connection_reset", "true"}});
   EXPECT_FALSE(detectedIoErrorFor(ECONNABORTED, SSL_R_NO_SHARED_CIPHER).has_value());
 }
 

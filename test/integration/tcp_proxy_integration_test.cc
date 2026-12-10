@@ -736,10 +736,16 @@ TEST_P(TcpProxyIntegrationTest, DownstreamRstPropagation) {
 
 class TcpProxyConnectionAbortedIntegrationTest : public TcpProxyIntegrationTest {
 public:
-  // Proxies one write that fails on the upstream socket with ECONNABORTED, as a write to a socket
-  // the host aborted does, and sets log_result to the upstream detected close type and the
-  // response flags. A RST closes both connections at once, and a FIN half closes each of them.
-  void proxyAbortedUpstreamWrite(bool expect_rst, std::string& log_result) {
+  // Proxies one write, then one that fails on the upstream socket with ECONNABORTED, as a write to
+  // a socket the host aborted does, and sets log_result to the upstream detected close type and
+  // the response flags. A RST closes both connections at once, and a FIN half closes each of them.
+  void proxyAbortedUpstreamWrite(bool expect_rst, std::string& log_result,
+                                 bool upstream_tls = false) {
+    if (upstream_tls) {
+      upstream_tls_ = true;
+      setUpstreamProtocol(Http::CodecType::HTTP1);
+      config_helper_.configureUpstreamTls();
+    }
     SocketInterfaceSwap socket_swap(Network::Socket::Type::Stream);
     const std::string access_log_path = TestEnvironment::temporaryPath(
         fmt::format("access_log{}{}.txt", version_ == Network::Address::IpVersion::v4 ? "v4" : "v6",
@@ -767,16 +773,22 @@ public:
     IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("tcp_proxy"));
     FakeRawConnectionPtr fake_upstream_connection;
     ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+    // Proxy one write first, so that a TLS upstream has finished its handshake before the abort.
+    // No write here is verified, since the reset can reach the client before the failing write
+    // returns, and a verified write sets an expectation that a later write over-saturates.
+    ASSERT_TRUE(tcp_client->write("hello", false, false));
+    ASSERT_TRUE(fake_upstream_connection->waitForData(5));
 
     socket_swap.write_matcher_->setDestinationPort(
         fake_upstreams_[0]->localAddress()->ip()->port());
     socket_swap.write_matcher_->setWriteOverride(
         Network::IoSocketError::create(SOCKET_ERROR_CONNABORTED));
-    // The reset can reach the client before the write returns, so the write is not verified.
-    ASSERT_TRUE(tcp_client->write("hello", false, false));
+    ASSERT_TRUE(tcp_client->write("world", false, false));
 
     if (expect_rst) {
       tcp_client->waitForDisconnect();
+      EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset,
+                tcp_client->connection()->detectedCloseType());
       ASSERT_TRUE(fake_upstream_connection->waitForDisconnect());
     } else {
       tcp_client->waitForHalfClose();
@@ -803,6 +815,14 @@ TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamAbortIsReset) {
   std::string log_result;
   ASSERT_NO_FATAL_FAILURE(
       proxyAbortedUpstreamWrite(ENVOY_PLATFORM_ENABLE_SEND_RST == 1, log_result));
+  EXPECT_EQ("RemoteReset UR", log_result);
+}
+
+// A TLS upstream reports the abort of its socket as a reset too.
+TEST_P(TcpProxyConnectionAbortedIntegrationTest, UpstreamTlsAbortIsReset) {
+  std::string log_result;
+  ASSERT_NO_FATAL_FAILURE(
+      proxyAbortedUpstreamWrite(ENVOY_PLATFORM_ENABLE_SEND_RST == 1, log_result, true));
   EXPECT_EQ("RemoteReset UR", log_result);
 }
 
