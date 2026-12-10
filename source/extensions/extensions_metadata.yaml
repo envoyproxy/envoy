@@ -990,7 +990,7 @@ envoy.filters.network.fault:
   categories:
   - envoy.filters.network
   security_posture: robust_to_untrusted_downstream
-  status: wip
+  status: alpha
   type_urls:
   - envoy.extensions.filters.network.fault.v3.NetworkFault
 envoy.filters.network.reverse_tunnel:
