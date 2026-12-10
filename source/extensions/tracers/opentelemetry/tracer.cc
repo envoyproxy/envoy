@@ -57,7 +57,7 @@ void callSampler(const SamplerSharedPtr& sampler, const StreamInfo::StreamInfo& 
 
   if (sampling_result.attributes) {
     for (auto const& attribute : *sampling_result.attributes) {
-      new_span.setAttribute(attribute.first, attribute.second);
+      new_span.setSamplerAttribute(attribute.first, attribute.second);
     }
   }
   if (!sampling_result.tracestate.empty()) {
@@ -102,6 +102,7 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
   setParentContextIsRemote(context->isRemote());
   setTraceId(context->traceId());
   setParentId(context->spanId());
+  setTracestate("");
 
   // Don't let a route refresh reset the sampled flag. See
   // `ConnectionManagerImpl::ActiveStream::refreshTracing()`.
@@ -113,7 +114,7 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
   // Resample now that we have the correct trace context.
   if (parent_tracer_.sampler() != nullptr) {
     ENVOY_LOG(debug, "Resampling in updateParent");
-    setTracestate("");
+    clearSamplerAttributes();
     callSampler(parent_tracer_.sampler(), stream_info_,
                 /*span_context=*/*context,
                 /*new_span=*/*this, std::string(name()), trace_context);
@@ -127,7 +128,6 @@ void Span::updateParent(const Tracing::TraceContext& trace_context, bool preserv
     setTracestate(context->tracestate());
   }
   setSampled(tracing_decision.traced && context->sampled());
-
 }
 
 void Span::finishSpan() {
@@ -214,6 +214,21 @@ void Span::setAttribute(absl::string_view name, const OTelAttribute& attribute_v
   key_value.set_key(std::string{name});
   *key_value.mutable_value() = value_proto;
   *span_.add_attributes() = key_value;
+}
+
+void Span::setSamplerAttribute(absl::string_view name, const OTelAttribute& value) {
+  setAttribute(name, value);
+  sampler_attribute_keys_.emplace(name);
+}
+
+void Span::clearSamplerAttributes() {
+  auto* attributes = span_.mutable_attributes();
+  attributes->erase(std::remove_if(attributes->begin(), attributes->end(),
+                                   [this](const opentelemetry::proto::common::v1::KeyValue& kv) {
+                                     return sampler_attribute_keys_.contains(kv.key());
+                                   }),
+                    attributes->end());
+  sampler_attribute_keys_.clear();
 }
 
 ::opentelemetry::proto::trace::v1::Status_StatusCode

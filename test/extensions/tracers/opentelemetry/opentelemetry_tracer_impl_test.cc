@@ -1,6 +1,7 @@
 #include <sys/types.h>
 
 #include <format>
+#include <map>
 
 #include "envoy/common/exception.h"
 #include "envoy/registry/registry.h"
@@ -990,6 +991,83 @@ TEST_F(OpenTelemetryDriverTest, UpdateParentCallsSampler) {
     EXPECT_FALSE(span->useLocalDecision());
     EXPECT_EQ(span->getTracestate(), "baz=456");
   }
+}
+
+TEST_F(OpenTelemetryDriverTest, UpdateParentClearsSamplerAttributes) {
+  auto mock_sampler = std::make_shared<StrictMock<MockSampler>>();
+  StrictMock<MockSamplerFactory> mock_sampler_factory;
+  Registry::InjectFactory<SamplerFactory> sampler_factory_registration(mock_sampler_factory);
+  EXPECT_CALL(mock_sampler_factory, createSampler(_, _)).WillOnce(Return(mock_sampler));
+
+  const std::string yaml_string = R"EOF(
+    grpc_service:
+      envoy_grpc:
+        cluster_name: fake-cluster
+      timeout: 0.250s
+    sampler:
+      name: envoy.tracers.opentelemetry.samplers.mock
+      typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+  envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config;
+  TestUtility::loadFromYaml(yaml_string, opentelemetry_config);
+  setup(opentelemetry_config);
+
+  Tracing::TestTraceContextImpl request_headers{
+      {":authority", "test.com"}, {":path", "/"}, {":method", "GET"}};
+  request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
+                      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01");
+
+  EXPECT_CALL(*mock_sampler,
+              shouldSample(_, _, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", operation_name_, _, _, _))
+      .WillOnce(Invoke([](const StreamInfo::StreamInfo&, const std::optional<SpanContext>,
+                          const std::string&, const std::string&, OTelSpanKind,
+                          OptRef<const Tracing::TraceContext>, const std::vector<SpanContext>&) {
+        auto attrs = std::make_unique<OtelAttributes>();
+        (*attrs)["sampler.initial_only"] = absl::string_view("old");
+        (*attrs)["sampler.shared"] = absl::string_view("old_val");
+        return SamplingResult{Decision::RecordAndSample, std::move(attrs), ""};
+      }));
+  Tracing::SpanPtr span = driver_->startSpan(mock_tracing_config_, request_headers, stream_info_,
+                                             operation_name_, {Tracing::Reason::Sampling, true});
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_sampler.get()));
+
+  // Non-sampler tags should survive updateParent().
+  span->setTag("user.tag", "keep_me");
+
+  auto getStringAttributes = [](const Tracing::Span& s) {
+    std::map<std::string, std::string> result;
+    for (const auto& attr : dynamic_cast<const Span&>(s).spanForTest().attributes()) {
+      result[attr.key()] = attr.value().string_value();
+    }
+    return result;
+  };
+  EXPECT_THAT(getStringAttributes(*span),
+              testing::UnorderedElementsAre(testing::Pair("sampler.initial_only", "old"),
+                                            testing::Pair("sampler.shared", "old_val"),
+                                            testing::Pair("user.tag", "keep_me")));
+
+  request_headers.set(OpenTelemetryConstants::get().TRACE_PARENT.key(),
+                      "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01");
+
+  EXPECT_CALL(stream_info_, traceReason).WillOnce(Return(Tracing::Reason::Sampling));
+  EXPECT_CALL(*mock_sampler,
+              shouldSample(_, _, "cccccccccccccccccccccccccccccccc", operation_name_, _, _, _))
+      .WillOnce(Invoke([](const StreamInfo::StreamInfo&, const std::optional<SpanContext>,
+                          const std::string&, const std::string&, OTelSpanKind,
+                          OptRef<const Tracing::TraceContext>, const std::vector<SpanContext>&) {
+        auto attrs = std::make_unique<OtelAttributes>();
+        (*attrs)["sampler.shared"] = absl::string_view("new_val");
+        (*attrs)["sampler.new_only"] = absl::string_view("new");
+        return SamplingResult{Decision::RecordAndSample, std::move(attrs), ""};
+      }));
+  span->updateParent(request_headers, /*preserve_headers=*/false);
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(mock_sampler.get()));
+
+  EXPECT_THAT(getStringAttributes(*span),
+              testing::UnorderedElementsAre(testing::Pair("sampler.shared", "new_val"),
+                                            testing::Pair("sampler.new_only", "new"),
+                                            testing::Pair("user.tag", "keep_me")));
 }
 
 TEST_F(OpenTelemetryDriverTest, UpdateParentWithoutSampler) {
