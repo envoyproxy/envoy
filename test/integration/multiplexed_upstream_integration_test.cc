@@ -4,6 +4,7 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 
+#include "source/common/common/cleanup.h"
 #include "source/common/http/header_map_impl.h"
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/envoy_quic_server_crypto_stream_factory.h"
@@ -17,6 +18,7 @@
 #include "test/test_common/registry.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/match.h"
 #include "gtest/gtest.h"
 
 using testing::Eq;
@@ -289,6 +291,29 @@ void MultiplexedUpstreamIntegrationTest::manySimultaneousRequests(uint32_t reque
   std::vector<int> response_bytes;
   autonomous_upstream_ = true;
   initialize();
+
+  // This flakes rarely in CI on HTTP/3 upstream params: a request that should complete comes back
+  // truncated, or a 504. If it fails, print the upstream cluster's stats, which show how the
+  // connection came up (including 0-RTT) and how the requests ended. See issue #49609.
+  Cleanup print_stats_on_failure([this]() {
+    if (!HasFailure() || test_server_ == nullptr) {
+      return;
+    }
+    const std::string prefix = "cluster.cluster_0.";
+    std::cerr
+        << "manySimultaneousRequests failed, with the stats (non-zero) of the upstream cluster:"
+        << std::endl;
+    for (const auto& counter : test_server_->counters()) {
+      if (counter->value() != 0 && absl::StartsWith(counter->name(), prefix)) {
+        std::cerr << "  counter " << counter->name() << ": " << counter->value() << std::endl;
+      }
+    }
+    for (const auto& gauge : test_server_->gauges()) {
+      if (gauge->value() != 0 && absl::StartsWith(gauge->name(), prefix)) {
+        std::cerr << "  gauge " << gauge->name() << ": " << gauge->value() << std::endl;
+      }
+    }
+  });
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   for (uint32_t i = 0; i < num_requests; ++i) {
@@ -601,19 +626,65 @@ TEST_P(MultiplexedUpstreamIntegrationTest, NoInitialStreams) {
   envoy::config::listener::v3::QuicProtocolOptions options;
   options.mutable_quic_protocol_options()->mutable_max_concurrent_streams()->set_value(0);
   mergeOptions(options);
+  // The retries below can open further HTTP/3 connections, which resume with 0-RTT. Until its
+  // handshake completes, such a connection is ready for early data without knowing the cached
+  // stream limit of 0, so a retry landing then is sent beyond the limit and fails a QUICHE_BUG.
+  // Disable early data, so that the retries wait for the handshake.
+  config_helper_.addConfigModifier(
+      [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) -> void {
+        auto* early_data_policy = hcm.mutable_route_config()
+                                      ->mutable_virtual_hosts(0)
+                                      ->mutable_routes(0)
+                                      ->mutable_route()
+                                      ->mutable_early_data_policy();
+        envoy::extensions::early_data::v3::DefaultEarlyDataPolicy config;
+        early_data_policy->set_name("envoy.route.early_data_policy.default");
+        std::ignore = early_data_policy->mutable_typed_config()->PackFrom(config);
+      });
   initialize();
 
-  // Create the client connection and send a request.
+  // If this test fails, print the upstream cluster's stats, which say how many connections (and
+  // 0-RTT connections) were opened, and how the tries ended.
+  Cleanup print_stats_on_failure([this]() {
+    if (!HasFailure() || test_server_ == nullptr) {
+      return;
+    }
+    const std::string prefix = "cluster.cluster_0.";
+    std::cerr << "NoInitialStreams failed, with the stats (non-zero) of the upstream cluster:"
+              << std::endl;
+    for (const auto& counter : test_server_->counters()) {
+      if (counter->value() != 0 && absl::StartsWith(counter->name(), prefix)) {
+        std::cerr << "  counter " << counter->name() << ": " << counter->value() << std::endl;
+      }
+    }
+    for (const auto& gauge : test_server_->gauges()) {
+      if (gauge->value() != 0 && absl::StartsWith(gauge->name(), prefix)) {
+        std::cerr << "  gauge " << gauge->name() << ": " << gauge->value() << std::endl;
+      }
+    }
+  });
+
+  // Create the client connection and send a request. With HTTP/2 the first try can go out before
+  // the upstream's SETTINGS arrive and be refused, and a retry can go to a second connection that
+  // the test never accepts, so HTTP/2 requests get a per-try timeout. That timer starts when a try
+  // gets a stream, so it has to outlast the test answering the stream below, which can take over
+  // 100ms in sanitizer builds: if it fires first, the try is reset before the answer arrives and
+  // every retry goes to a stream nothing answers. HTTP/3 learns the stream limit in the handshake,
+  // so its request waits in the pool and needs no per-try timeout.
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/test/long/url"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "sni.lyft.com"},
+                                                 {"x-forwarded-for", "10.0.0.1"},
+                                                 {"x-envoy-retry-on", "5xx"},
+                                                 {"x-envoy-max-retries", "100"}};
+  if (upstreamProtocol() == Http::CodecType::HTTP2) {
+    request_headers.addCopy("x-envoy-upstream-rq-per-try-timeout-ms",
+                            absl::StrCat(2000 * TIMEOUT_FACTOR));
+  }
   codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
-  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(
-      Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                     {":path", "/test/long/url"},
-                                     {":scheme", "http"},
-                                     {":authority", "sni.lyft.com"},
-                                     {"x-forwarded-for", "10.0.0.1"},
-                                     {"x-envoy-retry-on", "5xx"},
-                                     {"x-envoy-upstream-rq-per-try-timeout-ms", "100"},
-                                     {"x-envoy-max-retries", "100"}});
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
 
   // There should now be an upstream connection, but no upstream stream.
   ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
@@ -696,6 +767,32 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamFilterSendLocalReply) {
   ASSERT_TRUE(response->waitForEndStream());
 
   EXPECT_EQ(0, test_server_->gauge("cluster.cluster_0.http2.streams_active")->value());
+}
+
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamFilterContinuesOnConnectionEstablished) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  autonomous_upstream_ = true;
+  config_helper_.prependFilter(R"EOF(
+    name: local-reply-during-decode
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringDecodeConfig
+  )EOF",
+                               false);
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "sni.lyft.com"},
+                                     {"wait-upstream-connection", "true"},
+                                     {"skip-local-reply", "true"}});
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
 // Regression test for https://github.com/envoyproxy/envoy/issues/13933

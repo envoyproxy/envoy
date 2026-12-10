@@ -1,8 +1,15 @@
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+
+#include "source/server/config_validation/server.h"
 
 #include "test/integration/ads_integration.h"
 #include "test/integration/http_integration.h"
+#include "test/mocks/server/options.h"
+#include "test/test_common/environment.h"
+#include "test/test_common/file_system_for_test.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
 #include "gtest/gtest.h"
@@ -100,6 +107,50 @@ TEST_P(StatsAccessLogIntegrationTest, Basic) {
   EXPECT_EQ(1, TestUtility::readSampleCount(test_server_->server().dispatcher(), *histogram));
   EXPECT_EQ(2, static_cast<uint32_t>(
                    TestUtility::readSampleSum(test_server_->server().dispatcher(), *histogram)));
+}
+
+TEST_P(StatsAccessLogIntegrationTest, ExplicitTagsExportFixedTags) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* tag_specifier = bootstrap.mutable_stats_config()->add_stats_tags();
+    tag_specifier->set_tag_name("zone");
+    tag_specifier->set_fixed_value("a");
+  });
+  const std::string config_yaml = R"EOF(
+              name: envoy.access_loggers.stats
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+                stats_scope:
+                  prefix: test_stat_prefix
+                counters:
+                  - stat:
+                      name: fixedcounter
+                      tags:
+                        - name: fixed_tag
+                          value_format: fixed_value
+                    value_fixed: 42
+)EOF";
+
+  init(config_yaml);
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  IntegrationStreamDecoderPtr response =
+      codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(response->headers().getStatusValue(), "200");
+  test_server_->waitForCounter("test_stat_prefix.fixedcounter.fixed_tag.fixed_value", Eq(42));
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  BufferingStreamDecoderPtr admin_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/stats?format=prometheus&filter=fixedcounter", "",
+      Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(admin_response->complete());
+  EXPECT_EQ("200", admin_response->headers().getStatusValue());
+  // The stat has explicit tags, so it is not tag-extracted, but still exports the fixed tag.
+  EXPECT_THAT(
+      admin_response->body(),
+      testing::HasSubstr(
+          "envoy_test_stat_prefix_fixedcounter{zone=\"a\",fixed_tag=\"fixed_value\"} 42\n"));
+#endif
 }
 
 // Trigger simultaneous logs on multiple workers to trigger TSAN errors if present.
@@ -542,6 +593,68 @@ TEST_P(StatsAccessLogIntegrationTest, SharedScope) {
 
   auto store_counter = test_server_->counter("shared_scope_limits.formatcounter2");
   EXPECT_EQ(store_counter, nullptr);
+}
+
+// Regression test: in config validation mode the stats store retains every scope and outlives the
+// validation server (and its main thread dispatcher), so shared scopes are destroyed after the
+// dispatcher. This used to crash after printing "configuration OK".
+TEST(StatsAccessLogConfigValidationTest, SharedScope) {
+  const std::string config_path =
+      TestEnvironment::writeStringToFileForTest("stats_access_log_shared_scope.yaml", R"EOF(
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 0
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          route_config:
+            virtual_hosts:
+            - name: local
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                direct_response:
+                  status: 200
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          access_log:
+          - name: envoy.access_loggers.stats
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+              stats_scope:
+                sharing_name: shared_scope
+                prefix: shared_scope_validation
+              counters:
+              - stat:
+                  name: counter1
+                value_fixed: 1
+          - name: envoy.access_loggers.stats
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stats.v3.Config
+              stats_scope:
+                sharing_name: shared_scope
+                prefix: shared_scope_validation
+              counters:
+              - stat:
+                  name: counter2
+                value_fixed: 1
+)EOF");
+
+  Server::TestComponentFactory component_factory;
+  EXPECT_TRUE(Server::validateConfig(testing::NiceMock<Server::MockOptions>(config_path),
+                                     Network::Address::InstanceConstSharedPtr(), component_factory,
+                                     Thread::threadFactoryForTest(),
+                                     Filesystem::fileSystemForTest()));
 }
 
 } // namespace

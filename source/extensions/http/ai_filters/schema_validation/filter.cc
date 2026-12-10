@@ -1,8 +1,10 @@
 #include "source/extensions/http/ai_filters/schema_validation/filter.h"
 
+#include <optional>
 #include <string>
 #include <utility>
 
+#include "source/extensions/filters/http/ai_protocol_manager/llm_binding.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_conversion.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema.h"
@@ -16,6 +18,7 @@ namespace SchemaValidation {
 using HttpFilters::AiProtocolManager::AdapterRegistry;
 using HttpFilters::AiProtocolManager::AiFilterContext;
 using HttpFilters::AiProtocolManager::AiRequest;
+using HttpFilters::AiProtocolManager::LlmBindingRead;
 using HttpFilters::AiProtocolManager::LLMProtocol;
 using HttpFilters::AiProtocolManager::llmProtocolName;
 using HttpFilters::AiProtocolManager::LocalReplier;
@@ -42,9 +45,18 @@ absl::Status SchemaValidationFilter::decodeSync(AiRequest& request, LocalReplier
     return absl::OkStatus();
   }
 
+  // A request may arrive in a layout of its API other than the provider's own -- Claude on Vertex
+  // AI names the model in the path, not the body -- which the transcoder normalizes later. The
+  // schema is the API's, so what the path carries counts as present.
+  //
   // TODO(penguingao): validate as the parser streams, rejecting an invalid field before the
   // payload ends.
-  const absl::Status status = schema->validateRequest(request.request_index());
+  constexpr absl::string_view ModelInPath[] = {"model"};
+  const std::optional<LlmBindingRead> arrived = request.bindingRead();
+  const absl::Status status =
+      schema->validateRequest(request.json(), arrived.has_value() && arrived->model_from_path
+                                                  ? absl::MakeConstSpan(ModelInPath)
+                                                  : absl::Span<const absl::string_view>());
   if (status.ok()) {
     config_->stats().valid_.inc();
     return absl::OkStatus();
@@ -65,10 +77,7 @@ LLMProtocol SchemaValidationFilter::resolveLlmProtocol(const AiRequest& request)
   if (config_->defaultLlmProtocol() != LLMProtocol::Unspecified) {
     return config_->defaultLlmProtocol();
   }
-  LLMProtocol detected = detectFromHeaders(context_.request_headers);
-  if (detected == LLMProtocol::Unspecified) {
-    detected = detectFromPayload(request.json());
-  }
+  const LLMProtocol detected = detectLlmProtocol(context_.request_headers, request.json());
   if (detected != LLMProtocol::Unspecified) {
     config_->stats().llm_protocol_detected_.inc();
   }

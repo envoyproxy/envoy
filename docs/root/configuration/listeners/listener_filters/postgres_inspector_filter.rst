@@ -46,57 +46,16 @@ Example
 
 A sample filter configuration could be:
 
-.. code-block:: yaml
-
-  listener_filters:
-  - name: envoy.filters.listener.postgres_inspector
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.listener.postgres_inspector.v3alpha.PostgresInspector
-      enable_metadata_extraction: true
-      max_startup_message_size: 10000
-      startup_timeout: 10s
+.. yamlinclude:: _include/postgres-inspector.yaml
+    :path: static_resources.listeners[name=listener_0].listener_filters
 
 Integration with postgres_proxy for SSL handling
 -------------------------------------------------
 
 The postgres_inspector detects PostgreSQL protocol, while postgres_proxy handles SSL negotiation:
 
-.. code-block:: yaml
-
-  listeners:
-  - address:
-      socket_address:
-        address: 0.0.0.0
-        port_value: 5432
-    listener_filters:
-    - name: envoy.filters.listener.postgres_inspector
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.listener.postgres_inspector.v3alpha.PostgresInspector
-    - name: envoy.filters.listener.tls_inspector
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
-    filter_chains:
-    - filter_chain_match:
-        transport_protocol: "postgres"
-      transport_socket:
-        name: envoy.transport_sockets.tls
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-          common_tls_context:
-            tls_certificates:
-            - certificate_chain: { filename: "server_cert.pem" }
-              private_key: { filename: "server_key.pem" }
-      filters:
-      - name: envoy.filters.network.postgres_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.postgres_proxy.v3alpha.PostgresProxy
-          stat_prefix: postgres
-          terminate_ssl: true
-      - name: envoy.filters.network.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: postgres_tcp
-          cluster: postgres_cluster
+.. yamlinclude:: _include/postgres-inspector-ssl.yaml
+    :path: static_resources.listeners
 
 SNI-based routing with Dynamic Forward Proxy
 ---------------------------------------------
@@ -105,54 +64,8 @@ For SNI-based routing of PostgreSQL connections, use Dynamic Forward Proxy inste
 selection. The TLS Inspector extracts SNI after the TLS handshake completes, and Dynamic Forward
 Proxy uses the SNI from connection metadata for routing:
 
-.. code-block:: yaml
-
-  listeners:
-  - address:
-      socket_address:
-        address: 0.0.0.0
-        port_value: 5432
-    listener_filters:
-    - name: envoy.filters.listener.postgres_inspector
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.listener.postgres_inspector.v3alpha.PostgresInspector
-    - name: envoy.filters.listener.tls_inspector
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
-    filter_chains:
-    - filter_chain_match:
-        transport_protocol: "postgres"
-      transport_socket:
-        name: envoy.transport_sockets.tls
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-          common_tls_context:
-            tls_certificates:
-            - certificate_chain: { filename: "server_cert.pem" }
-              private_key: { filename: "server_key.pem" }
-      filters:
-      - name: envoy.filters.network.postgres_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.postgres_proxy.v3alpha.PostgresProxy
-          stat_prefix: postgres
-          terminate_ssl: true
-      - name: envoy.filters.network.tcp_proxy
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-          stat_prefix: postgres_tcp
-          cluster: dynamic_forward_proxy_cluster
-          tunneling_config:
-            hostname: "%REQUESTED_SERVER_NAME%"
-  clusters:
-  - name: dynamic_forward_proxy_cluster
-    lb_policy: CLUSTER_PROVIDED
-    cluster_type:
-      name: envoy.clusters.dynamic_forward_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
-        dns_cache_config:
-          name: dynamic_forward_proxy_cache_config
-          dns_lookup_family: V4_ONLY
+.. yamlinclude:: _include/postgres-inspector-dynamic-forward-proxy.yaml
+    :path: static_resources
 
 Statistics
 ----------

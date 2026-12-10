@@ -818,7 +818,7 @@ TEST_F(DescriptorFilterTest, RouteDescriptorBothMatch) {
   EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.rate_limited"));
 }
 
-TEST_F(DescriptorFilterTest, RouteDescriptorWithStageConfig) {
+TEST_F(DescriptorFilterTest, DEPRECATED_FEATURE_TEST(RouteDescriptorWithStageConfig)) {
   setUpTest(fmt::format(descriptor_config_yaml, "1", "\"OFF\"", "1", "1"));
 
   EXPECT_CALL(decoder_callbacks_.route_->route_entry_.rate_limit_policy_,
@@ -993,7 +993,8 @@ TEST_F(DescriptorFilterTest, OverrideVHRateLimitOptionWithoutRouteRateLimit) {
 
 // Tests that the virtual host rate limit is used when VhRateLimitsOptions::INCLUDE is set and route
 // rate limit is empty
-TEST_F(DescriptorFilterTest, IncludeVHRateLimitOptionWithOnlyVHRateLimitSet) {
+TEST_F(DescriptorFilterTest,
+       DEPRECATED_FEATURE_TEST(IncludeVHRateLimitOptionWithOnlyVHRateLimitSet)) {
   setUpTest(fmt::format(descriptor_vh_config_yaml, "1", "\"OFF\"", "1", "0", "INCLUDE"));
 
   EXPECT_CALL(decoder_callbacks_.route_->route_entry_.rate_limit_policy_,
@@ -1013,7 +1014,8 @@ TEST_F(DescriptorFilterTest, IncludeVHRateLimitOptionWithOnlyVHRateLimitSet) {
 
 // Tests that the virtual host rate limit is used when VhRateLimitsOptions::INCLUDE and route rate
 // limit is set
-TEST_F(DescriptorFilterTest, IncludeVHRateLimitOptionWithRouteAndVHRateLimitSet) {
+TEST_F(DescriptorFilterTest,
+       DEPRECATED_FEATURE_TEST(IncludeVHRateLimitOptionWithRouteAndVHRateLimitSet)) {
   setUpTest(fmt::format(descriptor_vh_config_yaml, "1", "\"OFF\"", "1", "0", "INCLUDE"));
 
   EXPECT_CALL(decoder_callbacks_.route_->route_entry_.rate_limit_policy_,
@@ -1036,7 +1038,8 @@ TEST_F(DescriptorFilterTest, IncludeVHRateLimitOptionWithRouteAndVHRateLimitSet)
 
 // Tests that the route rate limit is used when VhRateLimitsOptions::IGNORE and route rate limit is
 // set
-TEST_F(DescriptorFilterTest, IgnoreVHRateLimitOptionWithRouteRateLimitSet) {
+TEST_F(DescriptorFilterTest,
+       DEPRECATED_FEATURE_TEST(IgnoreVHRateLimitOptionWithRouteRateLimitSet)) {
   setUpTest(fmt::format(descriptor_vh_config_yaml, "1", "\"OFF\"", "1", "0", "IGNORE"));
 
   EXPECT_CALL(decoder_callbacks_.route_->route_entry_.rate_limit_policy_,
@@ -1058,7 +1061,8 @@ TEST_F(DescriptorFilterTest, IgnoreVHRateLimitOptionWithRouteRateLimitSet) {
 
 // Tests that no rate limit is used when VhRateLimitsOptions::IGNORE is set and route rate limit
 // empty
-TEST_F(DescriptorFilterTest, IgnoreVHRateLimitOptionWithOutRouteRateLimit) {
+TEST_F(DescriptorFilterTest,
+       DEPRECATED_FEATURE_TEST(IgnoreVHRateLimitOptionWithOutRouteRateLimit)) {
   setUpTest(fmt::format(descriptor_vh_config_yaml, "1", "\"OFF\"", "1", "0", "IGNORE"));
 
   EXPECT_CALL(decoder_callbacks_.route_->route_entry_.rate_limit_policy_,
@@ -1076,7 +1080,7 @@ TEST_F(DescriptorFilterTest, IgnoreVHRateLimitOptionWithOutRouteRateLimit) {
 }
 
 // Tests that the virtual host rate limit is used when includeVirtualHostRateLimits is used
-TEST_F(DescriptorFilterTest, IncludeVirtualHostRateLimitsSetTrue) {
+TEST_F(DescriptorFilterTest, DEPRECATED_FEATURE_TEST(IncludeVirtualHostRateLimitsSetTrue)) {
   setUpTest(fmt::format(descriptor_vh_config_yaml, "1", "\"OFF\"", "1", "0", "IGNORE"));
 
   EXPECT_CALL(decoder_callbacks_.route_->route_entry_.rate_limit_policy_,
@@ -1171,6 +1175,36 @@ TEST_F(DescriptorFilterTest, UseInlinedRateLimitConfigWithCustomHitsAddend) {
     EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
     EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
   }
+}
+
+// A formatted request-path cost below one, here %BYTES_RECEIVED% before any body arrives, charges
+// one token as a cost of one does, so the descriptor admits two requests and rejects the third.
+TEST_F(DescriptorFilterTest, FormattedZeroCostChargesOneToken) {
+  setUpTest(
+      fmt::format(inlined_descriptor_config_yaml_with_custom_hits_addend, 2, 2, "60s", false));
+  decoder_callbacks_.stream_info_.bytes_received_ = 0;
+  auto headers = Http::TestRequestHeaderMapImpl();
+  headers.setCopy(Http::LowerCaseString("x-header-name"), "test_value_1");
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+}
+
+// The runtime guard restores the older behavior, which rejects a request whose cost is zero.
+TEST_F(DescriptorFilterTest, FormattedZeroCostRejectedWhenGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.local_ratelimit_zero_cost_probe", "false"}});
+  setUpTest(
+      fmt::format(inlined_descriptor_config_yaml_with_custom_hits_addend, 2, 2, "60s", false));
+  decoder_callbacks_.stream_info_.bytes_received_ = 0;
+  auto headers = Http::TestRequestHeaderMapImpl();
+  headers.setCopy(Http::LowerCaseString("x-header-name"), "test_value_1");
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
 }
 
 TEST_F(DescriptorFilterTest, RetryAfterHeaderClampsZeroResetToOne) {
@@ -1306,7 +1340,8 @@ TEST_F(FilterTest, StreamDoneWithoutDescriptorsDoesNotConsumeDefaultBucket) {
 class StreamDoneFilterTest : public FilterTest, public testing::WithParamInterface<bool> {
 public:
   void setupStreamDone(const std::string& format = "%RESP(x-cost)%", bool enabled = true,
-                       bool refund = false) {
+                       bool refund = false,
+                       std::optional<uint64_t> request_hits_addend = std::nullopt) {
     envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit config;
     TestUtility::loadFromYaml(fmt::format(inlined_descriptor_config_yaml, 6, 1, "1000s"), config);
     config.mutable_token_bucket()->set_max_tokens(2);
@@ -1321,6 +1356,9 @@ public:
     completion_limit->set_apply_on_stream_done(true);
     completion_limit->mutable_hits_addend()->set_format(format);
     completion_limit->mutable_hits_addend()->set_is_negative_hits(refund);
+    if (request_hits_addend.has_value()) {
+      request_limit->mutable_hits_addend()->mutable_number()->set_value(*request_hits_addend);
+    }
     setup(MessageUtil::getJsonStringFromMessageOrError(config), enabled);
   }
 };
@@ -1344,6 +1382,30 @@ TEST_P(StreamDoneFilterTest, ChargesResponseUsageAtCompletion) {
   EXPECT_EQ(0U, findCounter("test.http_local_rate_limit.enforced"));
 
   // The next stream enforces the updated process or connection budget.
+  auto next_filter = std::make_shared<Filter>(config_);
+  next_filter->setDecoderFilterCallbacks(decoder_callbacks_);
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            next_filter->decodeHeaders(request_headers, true));
+}
+
+// A request path that costs zero only checks the budget that stream completion charges. It admits
+// the request without consuming while the budget lasts, and denies the next one once it is spent.
+TEST_P(StreamDoneFilterTest, ZeroCostRequestChecksBudgetChargedAtCompletion) {
+  setupStreamDone("%RESP(x-cost)%", true, false, /*request_hits_addend=*/0);
+  Http::TestRequestHeaderMapImpl request_headers;
+  Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}, {"x-cost", "6"}};
+  setStreamHeaders(&request_headers, &response_headers);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
+  // The check consumed nothing.
+  expectRemaining(6);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers, true));
+  filter_->onDestroy();
+  expectRemaining(0);
+  EXPECT_EQ(1U, findCounter("test.http_local_rate_limit.ok"));
+
   auto next_filter = std::make_shared<Filter>(config_);
   next_filter->setDecoderFilterCallbacks(decoder_callbacks_);
   testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
@@ -1581,7 +1643,7 @@ TEST_P(StreamDoneFilterTest, MissingStreamRequestHeadersDoesNotAccount) {
   expectRemaining(5);
 }
 
-TEST_F(DescriptorFilterTest, RouteAndVirtualHostIgnoreApplyOnStreamDone) {
+TEST_F(DescriptorFilterTest, DEPRECATED_FEATURE_TEST(RouteAndVirtualHostIgnoreApplyOnStreamDone)) {
   setUpTest(fmt::format(descriptor_vh_config_yaml, "5", "\"OFF\"", "5", "0", "INCLUDE"));
   ON_CALL(route_rate_limit_, applyOnStreamDone()).WillByDefault(Return(true));
   ON_CALL(vh_rate_limit_, applyOnStreamDone()).WillByDefault(Return(true));

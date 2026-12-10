@@ -1,5 +1,7 @@
 #include "source/extensions/load_balancing_policies/dynamic_modules/load_balancer.h"
 
+#include "source/common/common/cleanup.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace LoadBalancingPolicies {
@@ -21,10 +23,14 @@ DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(DynamicModuleLbConfigShared
       [this](const Upstream::HostVector& hosts_added, const Upstream::HostVector& hosts_removed) {
         hosts_added_ = &hosts_added;
         hosts_removed_ = &hosts_removed;
+        in_callback_ = true;
+        Cleanup cleanup([this]() {
+          in_callback_ = false;
+          hosts_added_ = nullptr;
+          hosts_removed_ = nullptr;
+        });
         config_->on_host_membership_update_(this, in_module_lb_, hosts_added.size(),
                                             hosts_removed.size());
-        hosts_added_ = nullptr;
-        hosts_removed_ = nullptr;
       });
 }
 
@@ -37,10 +43,12 @@ DynamicModuleLoadBalancer::~DynamicModuleLoadBalancer() {
 
 Upstream::HostSelectionResponse
 DynamicModuleLoadBalancer::chooseHost(Upstream::LoadBalancerContext* context) {
-  if (in_module_lb_ == nullptr) {
+  if (in_module_lb_ == nullptr || in_callback_) {
     return {nullptr};
   }
 
+  in_callback_ = true;
+  Cleanup cleanup([this]() { in_callback_ = false; });
   // Call the module's chooseHost function.
   uint32_t priority = 0;
   uint32_t host_index = 0;
