@@ -437,6 +437,8 @@ envoy_cc_library(
         "//envoy/upstream:upstream_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:basic_resource_lib",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/strings:string_view",
     ],
 )
 
@@ -570,6 +572,7 @@ envoy_cc_library(
         "//source/extensions/upstreams/tcp:config",
         "//source/server:generic_factory_context_lib",
         "//source/server:transport_socket_config_lib",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/synchronization",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",

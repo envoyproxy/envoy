@@ -1,4 +1,5 @@
 #include "envoy/stats/stats.h"
+#include "envoy/upstream/resource_manager.h"
 #include "envoy/upstream/upstream.h"
 
 #include "source/common/upstream/resource_manager_impl.h"
@@ -292,6 +293,93 @@ TEST(ResourceManagerImplTest, RetryBudgetIntervalEnabled) {
     rm.retries().inc();
   }
   EXPECT_FALSE(rm.retries().canCreate());
+}
+
+TEST(ResourceManagerImplTest, ClusterPriorityRuntimeKeys) {
+  NiceMock<Runtime::MockLoader> runtime;
+  NiceMock<Stats::MockGauge> gauge;
+  NiceMock<Stats::MockStore> store;
+  NiceMock<Event::MockDispatcher> dispatcher;
+
+  ON_CALL(store, gauge(_, _)).WillByDefault(ReturnRef(gauge));
+
+  // Exercise both the inline stack buffer path (<=512 bytes) and the heap fallback path (>512
+  // bytes).
+  for (const std::string& cluster_name :
+       {std::string("short_cluster"),
+        std::string("xdstp://traffic-director-global.xds.googleapis.com/"
+                    "envoy.config.cluster.v3.Cluster/") +
+            std::string(520, 'x')}) {
+    ResourceManagerImpl default_rm(runtime, cluster_name, ResourcePriority::Default, 0, 0, 0, 1, 0,
+                                   100, clusterCircuitBreakersStats(store), std::nullopt,
+                                   std::nullopt, std::nullopt, dispatcher);
+    ResourceManagerImpl high_rm(runtime, cluster_name, ResourcePriority::High, 0, 0, 0, 1, 0, 100,
+                                clusterCircuitBreakersStats(store), 25.0,
+                                static_cast<uint64_t>(100), static_cast<uint32_t>(4), dispatcher);
+
+    EXPECT_CALL(runtime.snapshot_,
+                getInteger("circuit_breakers." + cluster_name + ".default.max_connections", 0U))
+        .WillOnce(Return(7U));
+    EXPECT_EQ(7U, default_rm.connections().max());
+
+    // Verify inc() and dec() each evaluate the runtime key only once.
+    EXPECT_CALL(runtime.snapshot_,
+                getInteger("circuit_breakers." + cluster_name + ".default.max_connections", 0U))
+        .WillOnce(Return(7U))
+        .WillOnce(Return(7U));
+    default_rm.connections().inc();
+    default_rm.connections().dec();
+
+    EXPECT_CALL(runtime.snapshot_,
+                getInteger("circuit_breakers." + cluster_name + ".default.max_retries", 1U))
+        .WillOnce(Return(9U));
+    EXPECT_EQ(9U, default_rm.retries().max());
+
+    EXPECT_CALL(
+        runtime.snapshot_,
+        getDouble("circuit_breakers." + cluster_name + ".high.retry_budget.budget_percent", 25.0))
+        .WillOnce(Return(50.0));
+    EXPECT_CALL(runtime.snapshot_, getInteger("circuit_breakers." + cluster_name +
+                                                  ".high.retry_budget.min_retry_concurrency",
+                                              4U))
+        .WillOnce(Return(6U));
+    EXPECT_CALL(
+        runtime.snapshot_,
+        getInteger("circuit_breakers." + cluster_name + ".high.retry_budget.budget_interval", 100U))
+        .WillOnce(Return(0U));
+    EXPECT_EQ(6U, high_rm.retries().max());
+  }
+}
+
+TEST(ResourceManagerImplTest, EmptyRuntimeKeyPrefix) {
+  NiceMock<Runtime::MockLoader> runtime;
+  NiceMock<Stats::MockGauge> gauge;
+  NiceMock<Stats::MockStore> store;
+  NiceMock<Event::MockDispatcher> dispatcher;
+
+  ON_CALL(store, gauge(_, _)).WillByDefault(ReturnRef(gauge));
+
+  // Verify an empty temporary prefix does not leave a dangling pointer in `key_prefix_` after the
+  // source string is destroyed.
+  ResourceManagerImplPtr owning_rm;
+  {
+    std::string temporary_empty_prefix;
+    owning_rm = std::make_unique<ResourceManagerImpl>(
+        runtime, temporary_empty_prefix, 1, 2, 3, 4, 5, 100, clusterCircuitBreakersStats(store),
+        std::nullopt, std::nullopt, std::nullopt, dispatcher);
+  }
+  EXPECT_CALL(runtime.snapshot_, getInteger("max_connections", 1U)).WillOnce(Return(11U));
+  EXPECT_EQ(11U, owning_rm->connections().max());
+
+  // Also verify the cluster-priority constructor handles an empty cluster name without passing a
+  // null pointer to `std::copy_n`.
+  const std::string empty_cluster;
+  ResourceManagerImpl cluster_rm(runtime, empty_cluster, ResourcePriority::Default, 1, 2, 3, 4, 5,
+                                 100, clusterCircuitBreakersStats(store), std::nullopt,
+                                 std::nullopt, std::nullopt, dispatcher);
+  EXPECT_CALL(runtime.snapshot_, getInteger("circuit_breakers..default.max_connections", 1U))
+      .WillOnce(Return(12U));
+  EXPECT_EQ(12U, cluster_rm.connections().max());
 }
 } // namespace
 } // namespace Upstream

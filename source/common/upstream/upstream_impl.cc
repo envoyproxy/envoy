@@ -1484,7 +1484,6 @@ ClusterInfoImpl::ClusterInfoImpl(
           config, runtime, name_, *stats_scope_,
           factory_context.serverFactoryContext().clusterManager().clusterCircuitBreakersStatNames(),
           factory_context.serverFactoryContext().mainThreadDispatcher()),
-      maintenance_mode_runtime_key_(absl::StrCat("upstream.maintenance_mode.", name_)),
       upstream_local_address_selector_(THROW_OR_RETURN_VALUE(
           createUpstreamLocalAddressSelector(config, bind_config, server_context,
                                              factory_context.messageValidationVisitor(),
@@ -2085,7 +2084,10 @@ HostSetImpl::snapshotUpdateHostsParams(HostSetSnapshotConstSharedPtr snapshot) {
 bool HostSetImpl::excludedByHealthFlags(const Host& host) { return excludeBasedOnHealthFlag(host); }
 
 bool ClusterInfoImpl::maintenanceMode() const {
-  return runtime_.snapshot().featureEnabled(maintenance_mode_runtime_key_, 0);
+  static constexpr absl::string_view MaintenanceModePrefix = "upstream.maintenance_mode.";
+  return withFormattedRuntimeKey({MaintenanceModePrefix, name()}, [this](absl::string_view key) {
+    return runtime_.snapshot().featureEnabled(key, 0);
+  });
 }
 
 bool ClusterInfoImpl::shouldPreconnect(const Host& host) const {
@@ -2380,7 +2382,7 @@ ClusterInfoImpl::OptionalClusterStats::OptionalClusterStats(
 
 ClusterInfoImpl::ResourceManagers::ResourceManagers(
     const envoy::config::cluster::v3::Cluster& config, Runtime::Loader& runtime,
-    const std::string& cluster_name, Stats::Scope& stats_scope,
+    absl::string_view cluster_name, Stats::Scope& stats_scope,
     const ClusterCircuitBreakersStatNames& circuit_breakers_stat_names,
     Event::Dispatcher& dispatcher)
     : circuit_breakers_stat_names_(circuit_breakers_stat_names), dispatcher_(dispatcher) {
@@ -2496,7 +2498,7 @@ ClusterInfoImpl::createSingletonUpstreamNetworkFilterConfigProviderManager(
 
 absl::StatusOr<ResourceManagerImplPtr>
 ClusterInfoImpl::ResourceManagers::load(const envoy::config::cluster::v3::Cluster& config,
-                                        Runtime::Loader& runtime, const std::string& cluster_name,
+                                        Runtime::Loader& runtime, absl::string_view cluster_name,
                                         Stats::Scope& stats_scope,
                                         const envoy::config::core::v3::RoutingPriority& priority) {
   uint64_t max_connections = 1024;
@@ -2509,21 +2511,18 @@ ClusterInfoImpl::ResourceManagers::load(const envoy::config::cluster::v3::Cluste
   bool track_remaining = false;
 
   Stats::StatName priority_stat_name;
-  std::string priority_name;
+  ResourcePriority resource_priority = ResourcePriority::Default;
   switch (priority) {
     PANIC_ON_PROTO_ENUM_SENTINEL_VALUES;
   case envoy::config::core::v3::DEFAULT:
     priority_stat_name = circuit_breakers_stat_names_.default_;
-    priority_name = "default";
+    resource_priority = ResourcePriority::Default;
     break;
   case envoy::config::core::v3::HIGH:
     priority_stat_name = circuit_breakers_stat_names_.high_;
-    priority_name = "high";
+    resource_priority = ResourcePriority::High;
     break;
   }
-
-  const std::string runtime_prefix =
-      fmt::format("circuit_breakers.{}.{}.", cluster_name, priority_name);
 
   const auto& thresholds = config.circuit_breakers().thresholds();
   const auto it = std::find_if(
@@ -2564,8 +2563,8 @@ ClusterInfoImpl::ResourceManagers::load(const envoy::config::cluster::v3::Cluste
     }
   }
   return std::make_unique<ResourceManagerImpl>(
-      runtime, runtime_prefix, max_connections, max_pending_requests, max_requests, max_retries,
-      max_connection_pools, max_connections_per_host,
+      runtime, cluster_name, resource_priority, max_connections, max_pending_requests, max_requests,
+      max_retries, max_connection_pools, max_connections_per_host,
       ClusterInfoImpl::generateCircuitBreakersStats(stats_scope, priority_stat_name,
                                                     track_remaining, circuit_breakers_stat_names_),
       budget_percent, budget_interval, min_retry_concurrency, dispatcher_);
