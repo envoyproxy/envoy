@@ -668,6 +668,18 @@ TEST_F(SipRouterTest, PoolFailure) {
       .poolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
 }
 
+// A pending request timeout is handled as a connect timeout rather than reaching the unknown
+// reason branch.
+TEST_F(SipRouterTest, PoolPendingTimeout) {
+  initializeTrans();
+  initializeRouter();
+  initializeTransaction();
+  initializeMetadata(MsgType::Response);
+  startRequest();
+  context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+      .poolFailure(ConnectionPool::PoolFailureReason::PendingTimeout);
+}
+
 TEST_F(SipRouterTest, NextAffinityAfterPoolFailure) {
   initializeTrans();
   initializeRouter();

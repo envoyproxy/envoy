@@ -290,7 +290,7 @@ void UpstreamRequest::onUpstreamHostSelected(Upstream::HostDescriptionConstShare
   upstream_host_ = host;
 }
 
-static Upstream::Outlier::Result
+static std::optional<Upstream::Outlier::Result>
 poolFailureReasonToResult(ConnectionPool::PoolFailureReason reason) {
   switch (reason) {
   case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
@@ -301,6 +301,9 @@ poolFailureReasonToResult(ConnectionPool::PoolFailureReason reason) {
     return Upstream::Outlier::Result::LocalOriginConnectFailed;
   case ConnectionPool::PoolFailureReason::Timeout:
     return Upstream::Outlier::Result::LocalOriginTimeout;
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
+    // A pending timeout says the pool lacked capacity, not that the host failed.
+    return std::nullopt;
   }
   PANIC_DUE_TO_CORRUPT_ENUM;
 }
@@ -311,9 +314,13 @@ bool UpstreamRequest::onResetStream(ConnectionPool::PoolFailureReason reason) {
   chargeResponseTiming();
   switch (reason) {
   case ConnectionPool::PoolFailureReason::Overflow:
+    FALLTHRU;
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
     stats_.incResponseLocalException(parent_.cluster(), reason);
     parent_.sendLocalReply(AppException(AppExceptionType::InternalError,
-                                        "thrift upstream request: too many connections"),
+                                        reason == ConnectionPool::PoolFailureReason::Overflow
+                                            ? "thrift upstream request: too many connections"
+                                            : "thrift upstream request: pending request timeout"),
                            false /* Don't close the downstream connection. */);
     close_downstream = false;
     break;
@@ -322,7 +329,9 @@ bool UpstreamRequest::onResetStream(ConnectionPool::PoolFailureReason reason) {
   case ConnectionPool::PoolFailureReason::RemoteConnectionFailure:
     FALLTHRU;
   case ConnectionPool::PoolFailureReason::Timeout:
-    upstream_host_->outlierDetector().putResult(poolFailureReasonToResult(reason));
+    if (const auto result = poolFailureReasonToResult(reason); result.has_value()) {
+      upstream_host_->outlierDetector().putResult(*result);
+    }
 
     // Error occurred after an underflow response, propagate the reset to the downstream.
     if (response_underflow_) {

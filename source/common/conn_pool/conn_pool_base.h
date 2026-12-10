@@ -394,6 +394,9 @@ private:
   // Prerequisite: the given clients shouldn't be idle.
   void drainClients(std::list<ActiveClientPtr>& clients);
 
+  // Fails a stream that waited in the pending queue for the cluster's pending request timeout.
+  void onPendingStreamTimeout(PendingStream& stream);
+
   void assertCapacityCountsAreCorrect();
   // Instantiates a client and adds it and its stream capacity to the pool. Returns false if the
   // client could not be created.
@@ -410,6 +413,8 @@ private:
   std::list<PendingStreamPtr> pending_streams_;
   // Non-owning policy that determines the order in which pending streams are dispatched.
   PendingStreamQueuePtr pending_stream_queue_;
+  // The cluster's bound on how long a stream may wait in the pending queue, if any.
+  const std::optional<std::chrono::milliseconds> pending_rq_timeout_;
   bool queue_overloaded_{false};
 
   // The number of streams that can be immediately dispatched from the current

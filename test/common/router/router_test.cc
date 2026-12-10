@@ -560,6 +560,42 @@ TEST_F(RouterTest, PoolFailureDueToConnectTimeout) {
             "upstream_reset_before_response_started{connection_timeout|connect_timeout}");
 }
 
+// A pending request timeout is reported as a connection timeout, but neither outlier detection nor
+// the host's error stats count it, since it says the pool lacked capacity.
+TEST_F(RouterTest, PoolFailureDueToPendingTimeout) {
+  // The pool queues the request, and the pending request timeout fires after newStream returns.
+  Http::ConnectionPool::Callbacks* conn_pool_callbacks = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        conn_pool_callbacks = &callbacks;
+        return &cancellable_;
+      });
+  expectResponseTimerCreate();
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_, putResult(_, _))
+      .Times(0);
+
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "503"}, {"content-length", "91"}, {"content-type", "text/plain"}};
+  EXPECT_CALL(callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), false));
+  EXPECT_CALL(callbacks_, encodeData(_, true));
+  EXPECT_CALL(callbacks_.stream_info_,
+              setResponseFlag(StreamInfo::CoreResponseFlag::UpstreamConnectionFailure));
+
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  ASSERT_NE(nullptr, conn_pool_callbacks);
+  EXPECT_CALL(cancellable_, cancel(_)).Times(0);
+  conn_pool_callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout",
+                                     cm_.thread_local_cluster_.conn_pool_.host_);
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
+  EXPECT_EQ(callbacks_.details(),
+            "upstream_reset_before_response_started{connection_timeout|pending_request_timeout}");
+}
+
 TEST_F(RouterTest, Http1Upstream) {
   EXPECT_CALL(cm_.thread_local_cluster_, httpConnPool(_, _, std::optional<Http::Protocol>(), _));
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
@@ -4657,6 +4693,67 @@ TEST_F(RouterTest, RetryUpstreamPerTryTimeout) {
   EXPECT_EQ(1UL, callbacks_.route_->virtual_host_->virtual_cluster_.stats()
                      .upstream_rq_retry_success_.value());
   EXPECT_EQ(1UL, route_stats_context_impl_->stats().upstream_rq_retry_success_.value());
+}
+
+// A pending request timeout is retried as a connection timeout reset. The retry state learns the
+// host, so that a retry may avoid it, but outlier detection and the host's error stats do not.
+TEST_F(RouterTest, RetryUpstreamPendingTimeout) {
+  Http::ConnectionPool::Callbacks* conn_pool_callbacks;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::StreamDecoder&, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        conn_pool_callbacks = &callbacks;
+        return nullptr;
+      });
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-retry-on", "connect-failure"},
+                                         {"x-envoy-internal", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+
+  const Upstream::HostDescriptionConstSharedPtr host = cm_.thread_local_cluster_.conn_pool_.host_;
+  EXPECT_CALL(*router_->retry_state_, onHostAttempted(host));
+  EXPECT_CALL(*router_->retry_state_,
+              shouldRetryReset(Http::StreamResetReason::ConnectionTimeout, _, _, _))
+      .WillOnce([this](const Http::StreamResetReason, RetryState::Http3Used,
+                       RetryState::DoRetryResetCallback callback, bool) {
+        router_->retry_state_->callback_ = [callback]() { callback(false); };
+        return RetryStatus::Yes;
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_, putResult(_, _))
+      .Times(0);
+  conn_pool_callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                                     "pending request timeout", host);
+  testing::Mock::VerifyAndClearExpectations(
+      &cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_);
+  EXPECT_TRUE(verifyHostUpstreamStats(0, 0));
+
+  Http::ResponseDecoder* response_decoder = nullptr;
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  router_->retry_state_->callback_();
+
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  response_decoder->decodeHeaders(std::move(response_headers), true);
+  EXPECT_TRUE(verifyHostUpstreamStats(1, 0));
+  EXPECT_EQ(1UL,
+            cm_.thread_local_cluster_.cluster_.info_->trafficStats()->upstream_rq_retry_.value());
 }
 
 // Asserts that onHostAttempted is *not* called when the upstream connection fails in such

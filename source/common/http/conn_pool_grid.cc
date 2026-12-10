@@ -139,7 +139,9 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
             describePool(attempt->pool()), host != nullptr ? host->hostname() : "unknown");
   grid_.dispatcher_.deferredDelete(attempt->removeFromList(connection_attempts_));
 
-  if (grid_.isPoolHttp3(attempt->pool())) {
+  // A pending timeout says the HTTP/3 pool lacked capacity, not that HTTP/3 failed to connect.
+  if (grid_.isPoolHttp3(attempt->pool()) &&
+      reason != ConnectionPool::PoolFailureReason::PendingTimeout) {
     if (shouldAttemptSecondHttp3Connection()) {
       attemptSecondHttp3Connection();
       // Return - the above attempt will handle everything else.
@@ -169,7 +171,15 @@ void ConnectivityGrid::WrapperCallbacks::onConnectionAttemptFailed(
   }
 
   // If this point is reached, all pools have been tried. Pass the pool failure up to the
-  // original caller, if the caller hasn't already been notified.
+  // original caller, if the caller hasn't already been notified. An earlier connect failure or
+  // connect timeout says more about the host than a pending timeout, so it is the one reported.
+  if (reason == ConnectionPool::PoolFailureReason::PendingTimeout &&
+      prev_pool_failure_reason_.has_value() &&
+      (*prev_pool_failure_reason_ == ConnectionPool::PoolFailureReason::LocalConnectionFailure ||
+       *prev_pool_failure_reason_ == ConnectionPool::PoolFailureReason::RemoteConnectionFailure ||
+       *prev_pool_failure_reason_ == ConnectionPool::PoolFailureReason::Timeout)) {
+    reason = *prev_pool_failure_reason_;
+  }
   signalFailureAndDeleteSelf(reason, transport_failure_reason, host);
 }
 
