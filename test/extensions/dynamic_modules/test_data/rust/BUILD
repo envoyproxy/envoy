@@ -23,6 +23,7 @@ package(default_visibility = [
     "//test/extensions/network/socket_interface/dynamic_modules:__pkg__",
     "//test/extensions/router/cluster_specifiers/dynamic_modules:__pkg__",
     "//test/extensions/router/route_specifiers/dynamic_modules:__pkg__",
+    "//test/extensions/tracers/dynamic_modules:__pkg__",
     "//test/extensions/transport_sockets/dynamic_modules:__pkg__",
     "//test/extensions/transport_sockets/tls/cert_selectors/dynamic_modules:__pkg__",
     "//test/extensions/upstreams/http/dynamic_modules:__pkg__",
@@ -101,6 +102,8 @@ test_program(name = "access_log_integration_test")
 test_program(name = "formatter_integration_test")
 
 test_program(name = "health_checker_integration_test")
+
+test_program(name = "tracer_integration_test")
 
 test_program(name = "upstream_http_tcp_bridge")
 
