@@ -274,8 +274,8 @@ TEST(RequestInfoExtractorTest, OpenAiChatCompletionsOutputTypeFromResponseFormat
 TEST(RequestInfoExtractorTest, OpenAiChatCompletionsOutputTypeFromModalitiesAndPrecedence) {
   for (const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
            {R"({"modalities":["text"]})", "text"},
+           {R"({"modalities":["audio"]})", "speech"},
            {R"({"modalities":["text","audio"]})", "speech"},
-           {R"({"modalities":["speech"]})", "speech"},
            {R"({"modalities":["image"]})", "image"},
            {R"({"modalities":["text","audio","image"]})", "image"},
            {R"({"modalities":["text"],"response_format":{"type":"json_object"}})", "json"},
@@ -310,6 +310,8 @@ TEST(RequestInfoExtractorTest, AnthropicMessagesOutputType) {
            "text"},
           {R"({"output_config":{"effort":"high"}})", ""},
           {R"({"output_config":{"effort":"high"},"output_format":{"type":"json_schema"}})", "json"},
+          {R"({"output_config":{"format":{"type":"xml"}},"output_format":{"type":"json_schema"}})",
+           ""},
       }) {
     const RequestAttributes attrs =
         extract(LLMProtocol::AnthropicMessages, payload, "/v1/messages");
@@ -386,12 +388,17 @@ TEST(RequestInfoExtractorTest, UnrecognizedOutputTypeReadsAsAbsentWithoutFlag) {
            {LLMProtocol::OpenAiChatCompletions, R"({"response_format":{"type":"xml"}})"},
            {LLMProtocol::OpenAiChatCompletions, R"({"response_format":{"type":""}})"},
            {LLMProtocol::OpenAiChatCompletions, R"({"modalities":["video"]})"},
+           {LLMProtocol::OpenAiChatCompletions, R"({"modalities":["speech"]})"},
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseMimeType":"application/octet-stream"}})"},
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseModalities":["VIDEO"]}})"},
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseModalities":[4]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483647]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483647.0]}})"},
        }) {
     const RequestAttributes attrs = extract(protocol, payload);
     EXPECT_TRUE(attrs.output_type.empty()) << payload;
@@ -412,6 +419,8 @@ TEST(RequestInfoExtractorTest, MalformedOutputTypeFieldsReadAsAbsentAndFlag) {
            {LLMProtocol::OpenAiResponses, R"({"text":{"format":{"type":true}}})"},
            {LLMProtocol::AnthropicMessages, R"({"output_config":"json"})"},
            {LLMProtocol::AnthropicMessages, R"({"output_config":{"format":[]}})"},
+           {LLMProtocol::AnthropicMessages,
+            R"({"output_config":{"format":{"type":42}},"output_format":{"type":"json_schema"}})"},
            {LLMProtocol::AnthropicMessages, R"({"output_format":42})"},
            {LLMProtocol::GeminiGenerateContent, R"({"generationConfig":{"responseMimeType":42}})"},
            {LLMProtocol::GeminiGenerateContent,
@@ -424,6 +433,12 @@ TEST(RequestInfoExtractorTest, MalformedOutputTypeFieldsReadAsAbsentAndFlag) {
             R"({"generationConfig":{"responseModalities":[-1]}})"},
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseModalities":[1.5]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483648]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[2147483648.0]}})"},
+           {LLMProtocol::GeminiGenerateContent,
+            R"({"generationConfig":{"responseModalities":[9223372036854775808]}})"},
            {LLMProtocol::GeminiGenerateContent,
             R"({"generationConfig":{"responseModalities":[")" + oversized + R"("]}})"},
        }) {

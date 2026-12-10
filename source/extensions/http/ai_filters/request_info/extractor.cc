@@ -1,7 +1,7 @@
 #include "source/extensions/http/ai_filters/request_info/extractor.h"
 
-#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -27,6 +27,7 @@ using HttpFilters::AiProtocolManager::NullPolicy;
 using HttpFilters::AiProtocolManager::readArrayLength;
 using HttpFilters::AiProtocolManager::readBool;
 using HttpFilters::AiProtocolManager::readCount;
+using HttpFilters::AiProtocolManager::readCountValue;
 using HttpFilters::AiProtocolManager::readObject;
 using HttpFilters::AiProtocolManager::readString;
 
@@ -125,76 +126,29 @@ absl::string_view readFormatObjectType(const nlohmann::json& format_obj, bool& m
   return type.has_value() ? mapFormatType(*type) : "";
 }
 
-ModalitySignals readOpenAiModalities(const nlohmann::json& json, bool& malformed) {
-  ModalitySignals signals;
-  const auto it = json.find(Keys::Modalities);
-  if (it == json.end() || it->is_null()) {
-    return signals;
-  }
-  if (!it->is_array()) {
+enum class ModalityElementPolicy { StringOnly, StringOrProtoEnum };
+
+void recordModalityString(absl::string_view modality, ModalitySignals& signals, bool& malformed) {
+  if (modality.size() > MaxStringValueSize) {
     malformed = true;
-    return signals;
+    return;
   }
-  for (const nlohmann::json& entry : *it) {
-    if (!entry.is_string()) {
-      malformed = true;
-      continue;
-    }
-    const auto& modality = entry.get_ref<const std::string&>();
-    if (modality.size() > MaxStringValueSize) {
-      malformed = true;
-      continue;
-    }
-    if (absl::EqualsIgnoreCase(modality, "image")) {
-      signals.has_image = true;
-    } else if (absl::EqualsIgnoreCase(modality, "audio") ||
-               absl::EqualsIgnoreCase(modality, "speech")) {
-      signals.has_speech = true;
-    } else if (absl::EqualsIgnoreCase(modality, "text")) {
-      signals.has_text = true;
-    }
+  if (absl::EqualsIgnoreCase(modality, "image")) {
+    signals.has_image = true;
+  } else if (absl::EqualsIgnoreCase(modality, "audio")) {
+    signals.has_speech = true;
+  } else if (absl::EqualsIgnoreCase(modality, "text")) {
+    signals.has_text = true;
   }
-  return signals;
 }
 
-// Reads a non-negative integral JSON number for a Proto3 enum array element.
-std::optional<uint64_t> readNonNegativeIntegralNumber(const nlohmann::json& value,
-                                                      bool& malformed) {
-  if (value.is_number_integer()) {
-    if (value.is_number_unsigned()) {
-      const uint64_t num = value.get<uint64_t>();
-      if (num > MaxSafeCount) {
-        malformed = true;
-        return std::nullopt;
-      }
-      return num;
-    }
-    const int64_t num = value.get<int64_t>();
-    if (num < 0 || static_cast<uint64_t>(num) > MaxSafeCount) {
-      malformed = true;
-      return std::nullopt;
-    }
-    return static_cast<uint64_t>(num);
-  }
-  if (value.is_number_float()) {
-    const double as_double = value.get<double>();
-    if (!std::isfinite(as_double) || as_double < 0 ||
-        as_double > static_cast<double>(MaxSafeCount) || std::trunc(as_double) != as_double) {
-      malformed = true;
-      return std::nullopt;
-    }
-    return static_cast<uint64_t>(as_double);
-  }
-  malformed = true;
-  return std::nullopt;
-}
-
-// Reads a Gemini `responseModalities` / `response_modalities` array. Returns std::nullopt when
-// the key is absent, null, or not an array so the caller can fall back to the snake_case alias.
-std::optional<ModalitySignals> readGeminiModalitiesArray(const nlohmann::json& config,
-                                                         absl::string_view key, bool& malformed) {
-  const auto it = config.find(key);
-  if (it == config.end() || it->is_null()) {
+// Reads a modality array (`modalities`, `responseModalities`, or `response_modalities`). Returns
+// std::nullopt when the key is absent, null, or not an array so callers can fall back to an alias.
+std::optional<ModalitySignals> readModalitiesArray(const nlohmann::json& json,
+                                                   absl::string_view key,
+                                                   ModalityElementPolicy policy, bool& malformed) {
+  const auto it = json.find(key);
+  if (it == json.end() || it->is_null()) {
     return std::nullopt;
   }
   if (!it->is_array()) {
@@ -204,22 +158,16 @@ std::optional<ModalitySignals> readGeminiModalitiesArray(const nlohmann::json& c
   ModalitySignals signals;
   for (const nlohmann::json& entry : *it) {
     if (entry.is_string()) {
-      const auto& modality = entry.get_ref<const std::string&>();
-      if (modality.size() > MaxStringValueSize) {
-        malformed = true;
-        continue;
-      }
-      if (absl::EqualsIgnoreCase(modality, "image")) {
-        signals.has_image = true;
-      } else if (absl::EqualsIgnoreCase(modality, "audio")) {
-        signals.has_speech = true;
-      } else if (absl::EqualsIgnoreCase(modality, "text")) {
-        signals.has_text = true;
-      }
+      recordModalityString(entry.get_ref<const std::string&>(), signals, malformed);
       continue;
     }
-    // Gemini Modality proto enum values: TEXT = 1, IMAGE = 2, AUDIO = 3.
-    const std::optional<uint64_t> enum_num = readNonNegativeIntegralNumber(entry, malformed);
+    if (policy != ModalityElementPolicy::StringOrProtoEnum) {
+      malformed = true;
+      continue;
+    }
+    // Gemini Modality proto3 enum values (non-negative int32): TEXT = 1, IMAGE = 2, AUDIO = 3.
+    const std::optional<uint64_t> enum_num =
+        readCountValue(entry, malformed, std::numeric_limits<int32_t>::max());
     if (!enum_num.has_value()) {
       continue;
     }
@@ -250,7 +198,10 @@ void readOpenAiChatCompletions(const nlohmann::json& json, RequestAttributes& at
   attrs.message_count = readArrayLength(json, Keys::Messages, attrs.malformed);
   attrs.tool_count = readArrayLength(json, Keys::Tools, attrs.malformed);
 
-  const ModalitySignals modalities = readOpenAiModalities(json, attrs.malformed);
+  const ModalitySignals modalities =
+      readModalitiesArray(json, Keys::Modalities, ModalityElementPolicy::StringOnly,
+                          attrs.malformed)
+          .value_or(ModalitySignals{});
   absl::string_view format_type;
   if (const nlohmann::json* response_format =
           readObject(json, Keys::ResponseFormat, attrs.malformed, NullPolicy::AllowNullAsAbsent);
@@ -289,25 +240,20 @@ void readAnthropicMessages(const nlohmann::json& json, RequestAttributes& attrs)
   attrs.message_count = readArrayLength(json, Keys::Messages, attrs.malformed);
   attrs.tool_count = readArrayLength(json, Keys::Tools, attrs.malformed);
 
-  absl::string_view output_type;
+  const nlohmann::json* format = nullptr;
   if (const nlohmann::json* output_config =
           readObject(json, Keys::OutputConfig, attrs.malformed, NullPolicy::AllowNullAsAbsent);
       output_config != nullptr) {
-    if (const nlohmann::json* format = readObject(*output_config, Keys::Format, attrs.malformed,
-                                                  NullPolicy::AllowNullAsAbsent);
-        format != nullptr) {
-      output_type = readFormatObjectType(*format, attrs.malformed);
-    }
+    format =
+        readObject(*output_config, Keys::Format, attrs.malformed, NullPolicy::AllowNullAsAbsent);
   }
   // Fall back to the deprecated `output_format` field when `output_config.format` is absent.
-  if (output_type.empty()) {
-    if (const nlohmann::json* output_format =
-            readObject(json, Keys::OutputFormat, attrs.malformed, NullPolicy::AllowNullAsAbsent);
-        output_format != nullptr) {
-      output_type = readFormatObjectType(*output_format, attrs.malformed);
-    }
+  if (format == nullptr) {
+    format = readObject(json, Keys::OutputFormat, attrs.malformed, NullPolicy::AllowNullAsAbsent);
   }
-  attrs.output_type = std::string(output_type);
+  if (format != nullptr) {
+    attrs.output_type = std::string(readFormatObjectType(*format, attrs.malformed));
+  }
 }
 
 // `.../models/{model}:generateContent` or `:streamGenerateContent`, which Vertex nests too.
@@ -361,10 +307,11 @@ void readGeminiGenerateContent(const nlohmann::json& json, absl::string_view pat
     }
 
     std::optional<ModalitySignals> modalities =
-        readGeminiModalitiesArray(*config, Keys::ResponseModalities, attrs.malformed);
+        readModalitiesArray(*config, Keys::ResponseModalities,
+                            ModalityElementPolicy::StringOrProtoEnum, attrs.malformed);
     if (!modalities.has_value()) {
-      modalities =
-          readGeminiModalitiesArray(*config, Keys::ResponseModalitiesSnake, attrs.malformed);
+      modalities = readModalitiesArray(*config, Keys::ResponseModalitiesSnake,
+                                       ModalityElementPolicy::StringOrProtoEnum, attrs.malformed);
     }
 
     std::optional<std::string> mime_type =

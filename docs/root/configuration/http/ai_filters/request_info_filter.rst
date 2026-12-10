@@ -42,10 +42,11 @@ when it runs first:
 
 Without an API, only ``model`` and ``stream`` are read. ``output_type`` is
 normalized to OpenTelemetry GenAI semantic convention values (``text``,
-``json``, ``image``, ``speech``) and left empty when absent or unrecognized.
-Every value is client-declared and optional. A value Envoy cannot use (wrong
-type, out of range, or a string over 256 bytes) is ignored and counted by
-``partial``.
+``json``, ``image``, ``speech``) and left empty when absent or unrecognized;
+when multiple modalities or both modalities and a format/MIME field are set,
+precedence is ``image`` > ``speech`` > format/MIME > ``text``. Every value is
+client-declared and optional. A value Envoy cannot use (wrong type, out of
+range, or a string over 256 bytes) is ignored and counted by ``partial``.
 
 The record is written before the held request headers are released, so later
 decode filters see it from their first request-headers callback. An
