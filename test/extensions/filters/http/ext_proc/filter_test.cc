@@ -8136,12 +8136,13 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
   send_response_body_chunk("chunk1", false);
   EXPECT_EQ(0, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
-  // Downstream is above high watermark while push-back is disabled: stat increments per chunk.
-  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillRepeatedly(Return(true));
+  // Downstream is above high watermark while push-back is disabled: stat increments once per
+  // stream.
+  EXPECT_CALL(decoder_callbacks_, downstreamAboveHighWatermark()).WillOnce(Return(true));
   send_response_body_chunk("chunk2", false);
   EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
   send_response_body_chunk("chunk3", false);
-  EXPECT_EQ(2, config_->stats().downstream_flow_control_pushback_skipped_.value());
+  EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   // Client finishes sending (end_stream = true): push-back is enabled and subscribes.
   EXPECT_CALL(decoder_callbacks_, addSidestreamWatermarkCallbacks(
@@ -8152,7 +8153,7 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStat) {
 
   // Subsequent response body chunks while push-back is enabled do not increment the skipped stat.
   send_response_body_chunk("chunk4", true);
-  EXPECT_EQ(2, config_->stats().downstream_flow_control_pushback_skipped_.value());
+  EXPECT_EQ(1, config_->stats().downstream_flow_control_pushback_skipped_.value());
 
   EXPECT_CALL(decoder_callbacks_, removeSidestreamWatermarkCallbacks(
                                       testing::Ref(FilterAccessor::watermarkCallbacks(*filter_))));

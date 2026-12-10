@@ -192,7 +192,7 @@ protected:
         });
     verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
     if (flow_control_3_enabled) {
-      EXPECT_GE(counterValue(kPushbackSkipped), 1);
+      EXPECT_EQ(1, counterValue(kPushbackSkipped));
     } else {
       EXPECT_EQ(0, counterValue(kPushbackSkipped));
     }
@@ -203,7 +203,7 @@ protected:
     waitForUpstreamRequestData((kRequestChunks - 1) * kChunkSize);
     verifyUpstreamAndSidestreamFlowControlPaused(/*expect_sidestream_paused=*/false);
     if (flow_control_3_enabled) {
-      EXPECT_GE(counterValue(kPushbackSkipped), 1);
+      EXPECT_EQ(1, counterValue(kPushbackSkipped));
     } else {
       EXPECT_EQ(0, counterValue(kPushbackSkipped));
     }

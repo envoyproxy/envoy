@@ -746,14 +746,16 @@ void Filter::updateDownstreamWatermarkPushback() {
                                                              request_end_stream_for_duplex);
 }
 
-void Filter::maybeRecordDownstreamPushbackSkipped() {
-  if (encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED ||
+void Filter::maybeRecordDownstreamPushbackSkipped(const absl::Status& status) {
+  if (!status.ok() || downstream_pushback_skipped_recorded_ ||
+      encoding_state_.bodyMode() != ProcessingMode::FULL_DUPLEX_STREAMED ||
       watermark_callbacks_.downstreamWatermarkPushbackEnabled() || decoder_callbacks_ == nullptr ||
       !Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.grpc_side_stream_flow_control_3")) {
     return;
   }
   if (decoder_callbacks_->downstreamAboveHighWatermark()) {
+    downstream_pushback_skipped_recorded_ = true;
     stats_.downstream_flow_control_pushback_skipped_.inc();
   }
 }
@@ -2036,9 +2038,7 @@ void Filter::onReceiveMessage(Grpc::ResponsePtr<ProcessingResponse>&& r) {
     eos_seen_in_body = eosSeenInBody(encoding_state_, response->response_body());
     setEncoderDynamicMetadata(*response);
     processing_status = encoding_state_.handleBodyResponse(response->response_body());
-    if (processing_status.ok()) {
-      maybeRecordDownstreamPushbackSkipped();
-    }
+    maybeRecordDownstreamPushbackSkipped(processing_status);
     break;
   case ProcessingResponse::ResponseCase::kRequestTrailers:
     setDecoderDynamicMetadata(*response);
