@@ -62,6 +62,38 @@ TEST_P(AdsIntegrationTest, BasicClusterInitialWarming) {
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 }
 
+// With reuse_unchanged_resources on the ADS config, a resend of an unchanged cluster reuses its
+// decode on the unified SotW mux only.
+TEST_P(AdsIntegrationTest, ReuseUnchangedResources) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_dynamic_resources()->mutable_ads_config()->set_reuse_unchanged_resources(
+        true);
+  });
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto eds_type_url =
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
+
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      eds_type_url, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "2");
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
+
+  if (sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    EXPECT_EQ(1, test_server_->counter("control_plane.resource_reuse_hit")->value());
+  } else {
+    EXPECT_EQ(nullptr, test_server_->counter("control_plane.resource_reuse_hit"));
+  }
+}
+
 // Basic CDS/EDS update that warms and makes active a single cluster.
 TEST_P(AdsIntegrationTest, BasicClusterInitialWarmingWithResourceWrapper) {
   initialize();

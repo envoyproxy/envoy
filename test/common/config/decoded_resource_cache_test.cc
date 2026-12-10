@@ -26,6 +26,12 @@ Protobuf::Any clusterAny(const std::string& name, uint32_t connect_timeout_s) {
   return any;
 }
 
+Protobuf::Any wrapperAny(const envoy::service::discovery::v3::Resource& wrapper) {
+  Protobuf::Any any;
+  EXPECT_TRUE(any.PackFrom(wrapper));
+  return any;
+}
+
 class DecodedResourceCacheTest : public testing::Test {
 protected:
   using MockDecoder = testing::NiceMock<MockOpaqueResourceDecoder>;
@@ -40,7 +46,10 @@ protected:
                                   -> Protobuf::Arena::UniquePtr<Protobuf::Message> {
           ++decodes_;
           auto cluster = Protobuf::Arena::MakeUnique<envoy::config::cluster::v3::Cluster>(&arena);
-          EXPECT_TRUE(any.UnpackTo(cluster.get()));
+          // A heartbeat has no resource to unpack.
+          if (!any.type_url().empty()) {
+            EXPECT_TRUE(any.UnpackTo(cluster.get()));
+          }
           return cluster;
         }));
     ON_CALL(*decoder, resourceName(_)).WillByDefault(Invoke([](const Protobuf::Message& m) {
@@ -54,6 +63,7 @@ protected:
   }
 
   uint64_t hits() { return store_.counter("control_plane.resource_reuse_hit").value(); }
+  uint64_t misses() { return store_.counter("control_plane.resource_reuse_miss").value(); }
 
   Stats::TestUtil::TestStore store_;
   const DecodedResourceCacheStats stats_{DecodedResourceCache::generateStats(*store_.rootScope())};
@@ -184,6 +194,62 @@ TEST_F(DecodedResourceCacheTest, ClearForgetsEveryDecode) {
   cache_.clear();
   decode(clusterAny("a", 1), "v2");
   EXPECT_EQ(2, decodes_);
+}
+
+TEST_F(DecodedResourceCacheTest, SameBytesTwiceInOneUpdateAreDecodedOnce) {
+  DecodedResourcePtr first = decode(clusterAny("a", 1), "v1");
+  DecodedResourcePtr second = decode(clusterAny("a", 1), "v1");
+  EXPECT_EQ(1, decodes_);
+  EXPECT_EQ(1, hits());
+  EXPECT_EQ(1, misses());
+  EXPECT_EQ("a", second->name());
+  EXPECT_EQ(&first->resource(), &second->resource());
+}
+
+// A heartbeat carries no resource, so nothing is kept or counted.
+TEST_F(DecodedResourceCacheTest, HeartbeatIsNotKept) {
+  envoy::service::discovery::v3::Resource heartbeat;
+  heartbeat.set_name("a");
+  heartbeat.mutable_ttl()->set_seconds(1);
+  const Protobuf::Any any = wrapperAny(heartbeat);
+
+  EXPECT_FALSE(decode(any, "v1")->hasResource());
+  cache_.endUpdate();
+  EXPECT_FALSE(decode(any, "v2")->hasResource());
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(0, misses());
+}
+
+TEST_F(DecodedResourceCacheTest, FailedDecodeIsNotCounted) {
+  Protobuf::Any bad;
+  bad.set_type_url("type.googleapis.com/envoy.service.discovery.v3.Resource");
+  bad.set_value("not a proto");
+  EXPECT_FALSE(cache_.decode(decoder_, bad, "v1", arena_).ok());
+  EXPECT_EQ(0, hits());
+  EXPECT_EQ(0, misses());
+}
+
+// A reused wrapped resource keeps its name, aliases, TTL and metadata.
+TEST_F(DecodedResourceCacheTest, ReusedWrapperKeepsAliasesTtlAndMetadata) {
+  envoy::config::cluster::v3::Cluster cluster;
+  cluster.set_name("a");
+  envoy::service::discovery::v3::Resource wrapper;
+  wrapper.set_name("a");
+  wrapper.add_aliases("alias");
+  wrapper.mutable_ttl()->set_seconds(5);
+  (*wrapper.mutable_metadata()->mutable_filter_metadata())["ns"] = Protobuf::Struct();
+  EXPECT_TRUE(wrapper.mutable_resource()->PackFrom(cluster));
+  const Protobuf::Any any = wrapperAny(wrapper);
+
+  decode(any, "v1");
+  cache_.endUpdate();
+  DecodedResourcePtr again = decode(any, "v2");
+  EXPECT_EQ(1, hits());
+  EXPECT_EQ("a", again->name());
+  EXPECT_THAT(again->aliases(), testing::ElementsAre("alias"));
+  EXPECT_EQ(std::chrono::milliseconds(5000), again->ttl());
+  ASSERT_TRUE(again->metadata().has_value());
+  EXPECT_TRUE(again->metadata()->filter_metadata().contains("ns"));
 }
 
 // Type URL "T" with value "\0V" and type URL "T\0" with value "V" are different resources.

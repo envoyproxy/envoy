@@ -128,14 +128,16 @@ message ApiConfigSource {
   // of a response (for example by an EDS or RDS response that carries a subset) is decoded again
   // when it returns. A resource is unchanged only if its bytes are identical, so this helps only a
   // control plane that serializes deterministically (for example, map fields in a fixed order).
-  // Listeners are never reused, and delta gRPC APIs ignore this field.
+  // Listeners are never reused. Delta gRPC APIs ignore this field, and so does the legacy gRPC mux
+  // used when the ``envoy.reloadable_features.unified_mux`` runtime flag is off.
   //
   // A reused resource is not validated again: a runtime change that would now reject the same
   // bytes (for example a deprecation override) takes effect when the resource changes, and a
   // reused resource does not log deprecated-field warnings or count toward the deprecated feature
-  // and work-in-progress counters again. For an ADS config, the value is fixed at startup. The
-  // ``control_plane.resource_reuse_hit`` and ``control_plane.resource_reuse_miss`` counters show
-  // how many decodes were reused.
+  // and work-in-progress counters again. For an ADS config, the value is fixed at startup and
+  // applies to every type on the stream, and the ``control_plane.resource_reuse_hit`` and
+  // ``control_plane.resource_reuse_miss`` counters sum every type. These counters show how many
+  // decodes were reused.
   bool reuse_unchanged_resources = 10;
 }
 

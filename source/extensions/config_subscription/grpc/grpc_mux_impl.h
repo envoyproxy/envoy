@@ -21,7 +21,6 @@
 #include "source/common/common/logger.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/api_version.h"
-#include "source/common/config/decoded_resource_cache.h"
 #include "source/common/config/resource_name.h"
 #include "source/common/config/ttl.h"
 #include "source/common/config/utility.h"
@@ -142,10 +141,6 @@ private:
 
     ~GrpcMuxWatchImpl() override {
       watches_.erase(iter_);
-      if (watches_.empty()) {
-        // A type without watches keeps no decodes.
-        parent_.apiStateFor(type_url_).decode_cache_.clear();
-      }
       if (!resources_.empty()) {
         parent_.queueDiscoveryRequest(type_url_);
         if (eds_resources_cache_.has_value()) {
@@ -284,9 +279,8 @@ private:
   // Per muxed API state.
   struct ApiState {
     ApiState(Event::Dispatcher& dispatcher,
-             std::function<void(const std::vector<std::string>&)> callback,
-             const DecodedResourceCacheStats* decode_cache_stats)
-        : ttl_(callback, dispatcher, dispatcher.timeSource()), decode_cache_(decode_cache_stats) {}
+             std::function<void(const std::vector<std::string>&)> callback)
+        : ttl_(callback, dispatcher, dispatcher.timeSource()) {}
 
     bool paused() const { return pauses_ > 0; }
 
@@ -303,9 +297,6 @@ private:
     // This resource type must have a Node sent at next request.
     bool must_send_node_{};
     TtlManager ttl_;
-    // Reuses the decode of resources unchanged since the previous response of this type; only
-    // used when reuse_unchanged_resources_ is set.
-    DecodedResourceCache decode_cache_;
     // The identifier for the server that sent the most recent response, or
     // empty if there is none.
     std::string control_plane_identifier_;
@@ -339,9 +330,6 @@ private:
       grpc_stream_;
   const LocalInfo::LocalInfo& local_info_;
   const bool skip_subsequent_node_;
-  const bool reuse_unchanged_resources_;
-  // Set only when reuse_unchanged_resources_ is.
-  const std::unique_ptr<DecodedResourceCacheStats> decode_cache_stats_;
   CustomConfigValidatorsPtr config_validators_;
   XdsConfigTrackerOptRef xds_config_tracker_;
   XdsResourcesDelegateOptRef xds_resources_delegate_;

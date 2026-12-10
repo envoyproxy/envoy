@@ -19,8 +19,7 @@ SotwSubscriptionState::SotwSubscriptionState(
                             xds_resources_delegate, target_xds_authority),
       resource_decoder_(resource_decoder),
       reuse_unchanged_resources_(decode_cache_stats != nullptr), decode_cache_(decode_cache_stats),
-      explicit_wildcard_interest_(explicit_wildcard_interest) {
-}
+      explicit_wildcard_interest_(explicit_wildcard_interest) {}
 
 SotwSubscriptionState::~SotwSubscriptionState() = default;
 

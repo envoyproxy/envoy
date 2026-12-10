@@ -36,22 +36,22 @@ DecodedResourceCache::decode(const OpaqueResourceDecoderSharedPtr& resource_deco
   if (auto it = current_.find(key); it != current_.end()) {
     // The same bytes twice in one update: reuse, the subscriber reports duplicates.
     stats_->resource_reuse_hit_.inc();
-    return std::make_unique<CachedResource>(it->second, version);
+    return std::make_unique<ReusedResource>(it->second, version);
   }
   if (auto it = previous_.find(key); it != previous_.end()) {
     // previous_ stays intact until endUpdate() so a rejected update can be dropped cleanly.
     stats_->resource_reuse_hit_.inc();
     EntrySharedPtr entry = it->second;
     current_.emplace(std::move(key), entry);
-    return std::make_unique<CachedResource>(std::move(entry), version);
+    return std::make_unique<ReusedResource>(std::move(entry), version);
   }
 
-  stats_->resource_reuse_miss_.inc();
   absl::StatusOr<DecodedResourceImplPtr> decoded =
       DecodedResourceImpl::fromResource(*resource_decoder, resource, version, arena);
   RETURN_IF_NOT_OK_REF(decoded.status());
   DecodedResourceImplPtr& impl = decoded.value();
   if (impl->hasResource()) {
+    stats_->resource_reuse_miss_.inc();
     // The decoded message lives on this update's arena; keep a heap copy for later updates.
     auto entry = std::make_shared<Entry>();
     entry->message.reset(impl->resource().New());
@@ -65,7 +65,7 @@ DecodedResourceCache::decode(const OpaqueResourceDecoderSharedPtr& resource_deco
     }
     current_.emplace(std::move(key), entry);
     // Hand out the cached copy so every update sees the same message.
-    return std::make_unique<CachedResource>(std::move(entry), version);
+    return std::make_unique<ReusedResource>(std::move(entry), version);
   }
   return DecodedResourcePtr(std::move(impl));
 }

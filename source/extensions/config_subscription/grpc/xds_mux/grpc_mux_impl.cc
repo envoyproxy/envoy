@@ -287,7 +287,11 @@ template <class S, class F, class RQ, class RS>
 void GrpcMuxImpl<S, F, RQ, RS>::removeWatch(const std::string& type_url, Watch* watch) {
   // Drops every name of the watch, including the wildcard, unlike updateWatch() with no names.
   setWatchInterest(type_url, watch, {});
-  watchMapFor(type_url).removeWatch(watch);
+  WatchMap& watch_map = watchMapFor(type_url);
+  watch_map.removeWatch(watch);
+  if (!watch_map.hasWatches()) {
+    subscriptionStateFor(type_url).onAllWatchesRemoved();
+  }
 }
 
 template <class S, class F, class RQ, class RS>
@@ -386,6 +390,10 @@ void GrpcMuxImpl<S, F, RQ, RS>::genericHandleResponse(const std::string& type_ur
   }
 
   pausable_ack_queue_.push(sub->second->handleResponse(response_proto));
+  if (!watchMapFor(type_url).hasWatches()) {
+    // The last watch may have gone during this update, or before the response arrived.
+    sub->second->onAllWatchesRemoved();
+  }
   trySendDiscoveryRequests();
   Memory::Utils::tryShrinkHeap();
 }

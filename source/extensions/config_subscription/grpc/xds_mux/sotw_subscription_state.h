@@ -43,6 +43,9 @@ public:
 
   void handleEstablishmentFailure() override;
 
+  // A type without watches keeps no decodes.
+  void onAllWatchesRemoved() override { decode_cache_.clear(); }
+
   SotwSubscriptionState(const SotwSubscriptionState&) = delete;
   SotwSubscriptionState& operator=(const SotwSubscriptionState&) = delete;
 

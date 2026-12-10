@@ -79,9 +79,9 @@ private:
   using Map = absl::flat_hash_map<std::string, EntrySharedPtr>;
 
   // A reused decode with the version of the update it is delivered in.
-  class CachedResource : public DecodedResource {
+  class ReusedResource : public DecodedResource {
   public:
-    CachedResource(EntrySharedPtr entry, const std::string& version)
+    ReusedResource(EntrySharedPtr entry, const std::string& version)
         : entry_(std::move(entry)), version_(version) {}
     const std::string& name() const override { return entry_->name; }
     const std::vector<std::string>& aliases() const override { return entry_->aliases; }
