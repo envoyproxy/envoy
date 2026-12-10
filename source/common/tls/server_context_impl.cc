@@ -600,7 +600,7 @@ ServerContextImpl::getClientEcdsaCapabilities(const SSL_CLIENT_HELLO& ssl_client
     }
     // All tls_context_ share the same set of enabled ciphers, so we can just look at the base
     // context. Per-certificate cipher_suites are applied to the per-connection SSL object after
-    // selection, so they do not differentiate the contexts here.
+    // selection, so they are not considered here; see the TODO in getClientKeyTypes().
     const SSL_CIPHER* cipher = tls_contexts_[0].getEnabledCipher(cipher_id, client_version);
     if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_ecdsa) {
       return client_capabilities;
@@ -655,7 +655,10 @@ ServerContextImpl::getClientKeyTypes(const SSL_CLIENT_HELLO& ssl_client_hello) c
   CBS_init(&cipher_suites, ssl_client_hello.cipher_suites, ssl_client_hello.cipher_suites_len);
   uint16_t cipher_id;
   while (CBS_get_u16(&cipher_suites, &cipher_id)) {
-    // As in getClientEcdsaCapabilities(), the base context has the ciphers of all contexts.
+    // As in getClientEcdsaCapabilities(), only the ciphers of the base context are checked.
+    // TODO(ggreenway): also check the cipher suites of each certificate, which its tls_params can
+    // override, here and in getClientEcdsaCapabilities(), before
+    // envoy.reloadable_features.tls_certificate_key_preference is enabled by default.
     const SSL_CIPHER* cipher =
         tls_contexts_[0].getEnabledCipher(cipher_id, ssl_client_hello.version);
     if (cipher != nullptr && SSL_CIPHER_get_auth_nid(cipher) == NID_auth_rsa) {
