@@ -1254,6 +1254,95 @@ TEST_F(ProtobufUtilityTest, SanitizeUTF8) {
   }
 }
 
+TEST_F(ProtobufUtilityTest, IsValidUtf8AndSanitizeInPlace) {
+  EXPECT_TRUE(MessageUtil::isValidUtf8(""));
+  EXPECT_TRUE(MessageUtil::isValidUtf8("ascii and € and \xF0\x9F\x98\x80"));
+  EXPECT_FALSE(MessageUtil::isValidUtf8(std::string("bad\xFF", 4)));
+  EXPECT_FALSE(MessageUtil::isValidUtf8(std::string("truncated\xE2\x82", 11)));
+
+  std::string valid = "already valid €";
+  MessageUtil::sanitizeUtf8StringInPlace(valid);
+  EXPECT_EQ("already valid €", valid);
+
+  std::string invalid("prefix\x80\xFFmiddle\xC3suffix", 21);
+  MessageUtil::sanitizeUtf8StringInPlace(invalid);
+  EXPECT_EQ("prefix!!middle!suffix", invalid);
+  EXPECT_TRUE(MessageUtil::isValidUtf8(invalid));
+}
+
+TEST_F(ProtobufUtilityTest, SanitizeAndTruncateUtf8String) {
+  // max_bytes == 0 clears the string.
+  {
+    std::string s = "hello";
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 0);
+    EXPECT_EQ("", s);
+  }
+  // Shorter than max_bytes still sanitizes invalid UTF-8 without truncating.
+  {
+    std::string s("ab\xFF"
+                  "cd",
+                  5);
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 10);
+    EXPECT_EQ("ab!cd", s);
+  }
+  // ASCII truncation at exact boundary.
+  {
+    std::string s = "hello world";
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 5);
+    EXPECT_EQ("hello", s);
+  }
+  // 3-byte UTF-8 character ('€' = E2 82 AC) straddling max_bytes is dropped cleanly (not '!').
+  {
+    std::string s = "ab\xE2\x82\xAC"
+                    "cd"; // 7 bytes
+    std::string cut3 = s;
+    MessageUtil::sanitizeAndTruncateUtf8String(cut3, 3);
+    EXPECT_EQ("ab", cut3);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(cut3));
+
+    std::string cut4 = s;
+    MessageUtil::sanitizeAndTruncateUtf8String(cut4, 4);
+    EXPECT_EQ("ab", cut4);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(cut4));
+
+    std::string cut5 = s;
+    MessageUtil::sanitizeAndTruncateUtf8String(cut5, 5);
+    EXPECT_EQ("ab\xE2\x82\xAC", cut5);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(cut5));
+  }
+  // 4-byte UTF-8 character (emoji F0 9F 98 80) straddling max_bytes drops cleanly.
+  {
+    std::string emoji = "\xF0\x9F\x98\x80";
+    for (size_t limit : {1u, 2u, 3u}) {
+      std::string s = emoji + "x";
+      MessageUtil::sanitizeAndTruncateUtf8String(s, limit);
+      EXPECT_EQ("", s);
+      EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+    }
+    std::string s = emoji + emoji;
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 5);
+    EXPECT_EQ(emoji, s);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+  }
+  // Invalid bytes before max_bytes are replaced with '!' even when truncating a much longer string.
+  {
+    std::string s = std::string("a\xFF"
+                                "b\xE2\xFF",
+                                5) +
+                    std::string(10000, 'z');
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 4);
+    EXPECT_EQ("a!b!", s);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+  }
+  // Truncated invalid sequence at EOF right across max_bytes.
+  {
+    std::string s("a\xE2\x82", 3);
+    MessageUtil::sanitizeAndTruncateUtf8String(s, 2);
+    EXPECT_EQ("a!", s);
+    EXPECT_TRUE(MessageUtil::isValidUtf8(s));
+  }
+}
+
 TEST_F(ProtobufUtilityTest, KeyValueStruct) {
   const Protobuf::Struct obj = MessageUtil::keyValueStruct("test_key", "test_value");
   EXPECT_THAT(obj.fields(), UnorderedElementsAre(IsStructString("test_key", "test_value")));

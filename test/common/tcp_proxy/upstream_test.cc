@@ -923,6 +923,7 @@ TEST_F(CombinedUpstreamTest, RouterFilterInterface) {
   EXPECT_EQ(this->upstream_->downstreamResponseStarted(), false);
   EXPECT_EQ(this->upstream_->downstreamEndStream(), false);
   EXPECT_EQ(this->upstream_->attemptCount(), 0);
+  EXPECT_FALSE(this->upstream_->routeUpstreamLocalReplyThroughFilterChain());
 }
 
 TEST_F(CombinedUpstreamTest, WriteUpstream) {
@@ -1098,6 +1099,70 @@ TEST_F(CombinedUpstreamTest, UpstreamTrailersMarksDoneReading) {
   this->upstream_->doneWriting();
   Http::ResponseTrailerMapPtr trailers{new Http::TestResponseTrailerMapImpl{{"key", "value"}}};
   this->upstream_->responseDecoder().decodeTrailers(std::move(trailers));
+}
+
+// TCP tunneling opts out of routing upstream HTTP filter local replies through the upstream filter
+// chain. The local reply goes to the decoder filter callbacks of the TCP proxy filter and does not
+// reach CombinedUpstream as a tunnel response.
+TEST_F(CombinedUpstreamTest, UpstreamFilterLocalReplyGoesToDecoderFilterCallbacks) {
+  class HostRejectingFilter : public Http::StreamDecoderFilter, public Http::UpstreamCallbacks {
+  public:
+    // Http::StreamDecoderFilter
+    void onDestroy() override {}
+    Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool) override {
+      return Http::FilterHeadersStatus::Continue;
+    }
+    Http::FilterDataStatus decodeData(Buffer::Instance&, bool) override {
+      return Http::FilterDataStatus::Continue;
+    }
+    Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+      return Http::FilterTrailersStatus::Continue;
+    }
+    void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
+      callbacks_ = &callbacks;
+      callbacks_->upstreamCallbacks()->addUpstreamCallbacks(*this);
+    }
+
+    // Http::UpstreamCallbacks
+    void onHostSelected(const Upstream::HostDescriptionConstSharedPtr&) override {
+      callbacks_->sendLocalReply(Http::Code::Forbidden, "rejected", nullptr, std::nullopt,
+                                 "host_rejected");
+    }
+    void onUpstreamConnectionEstablished() override {}
+
+    Http::StreamDecoderFilterCallbacks* callbacks_{};
+  };
+
+  auto rejecting_filter = std::make_shared<HostRejectingFilter>();
+  EXPECT_CALL(*decoder_callbacks_.cluster_info_, createFilterChain(_))
+      .WillOnce([rejecting_filter](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.setFilterConfigName("rejecting_filter");
+        callbacks.addStreamDecoderFilter(rejecting_filter);
+        return false;
+      });
+
+  tunnel_config_ = std::make_unique<TunnelingConfigHelperImpl>(scope_, tcp_proxy_, context_);
+  conn_pool_ = std::make_unique<HttpConnPool>(nullptr, cluster_, &lb_context_, *tunnel_config_,
+                                              callbacks_, decoder_callbacks_,
+                                              Http::CodecType::HTTP2, downstream_stream_info_);
+  upstream_ = std::make_unique<CombinedUpstream>(*conn_pool_, callbacks_, decoder_callbacks_,
+                                                 *tunnel_config_, downstream_stream_info_);
+  auto mock_conn_pool = std::make_unique<NiceMock<Router::MockGenericConnPool>>();
+  auto* mock_conn_pool_raw = mock_conn_pool.get();
+  config_ = std::make_shared<Config>(tcp_proxy_, factory_context_);
+  filter_ =
+      std::make_unique<Filter>(config_, factory_context_.serverFactoryContext().clusterManager());
+  filter_->initializeReadFilterCallbacks(filter_callbacks_);
+  upstream_->setRouterUpstreamRequest(std::make_unique<Router::UpstreamRequest>(
+      *upstream_, std::move(mock_conn_pool), false, true, true));
+
+  EXPECT_CALL(*mock_conn_pool_raw, newStream(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::Forbidden, _, _, _, testing::Eq("host_rejected")))
+      .WillOnce([] {});
+  EXPECT_CALL(callbacks_, onEvent(_)).Times(0);
+  EXPECT_CALL(callbacks_, onUpstreamData(_, _)).Times(0);
+  upstream_->newStream(*filter_);
 }
 
 } // namespace

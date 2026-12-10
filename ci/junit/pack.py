@@ -22,6 +22,7 @@ as it is what says that a run is there.
 """
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -30,26 +31,32 @@ import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
 
+from collect import ENGFLOW, EXECUTION_RE
+
 # How many failed targets are listed for a run, at most, and how much of a message.
 MAX_LISTED = 200
 MAX_MESSAGE = 300
 # How many of a target's failed cases are named.
 MAX_CASES = 10
+# An EngFlow invocation id, as the XML is tagged with it.
+INVOCATION_RE = re.compile(r"[0-9a-f-]{36}")
 
 
 def shard(path):
-    # (target, whether it passed, its failed cases, the first failure's message, cases, seconds)
-    # for the XML of one shard of a target, or the whole of it if it is not sharded.
+    # (target, whether it passed, its failed cases, the first failure's message, cases, seconds,
+    # the EngFlow invocation that ran it, the EngFlow execution that failed) for the XML of one
+    # shard of a target, or the whole of it if it is not sharded.
     try:
         root = ET.parse(path).getroot()
     except (ET.ParseError, OSError) as e:
         print(f"{path}: not read ({e})")
         return None
-    target = ""
-    for prop in root.iter("property"):
-        if prop.get("name") == "dd_tags[envoy.target]":
-            target = prop.get("value", "")
-            break
+    tags = {
+        prop.get("name"): prop.get("value", "")
+        for prop in root.iter("property")}
+    target = tags.get("dd_tags[envoy.target]", "")
+    invocation = tags.get("dd_tags[envoy.engflow_invocation]", "")
+    execution = tags.get("dd_tags[envoy.engflow_execution]", "")
     cases = failed = 0
     names, message, seconds = [], "", 0.0
     for case in root.iter("testcase"):
@@ -68,7 +75,7 @@ def shard(path):
                 names.append(name)
             if not message:
                 message = (bad.get("message") or bad.text or "").strip()[:MAX_MESSAGE]
-    return target, failed == 0, names, message, cases, seconds
+    return target, failed == 0, names, message, cases, seconds, invocation, execution
 
 
 def summarise(src, meta):
@@ -93,14 +100,23 @@ def summarise(src, meta):
         if not bad:
             continue
         summary["failed"] += 1
-        failed.append({
+        entry = {
             "target": target,
             "job": meta["jobs"][job].get("leg", job),
             "shards": len(shards),
             "failed_shards": len(bad),
             "cases": [case for s in bad for case in s[2]][:MAX_CASES],
             "message": bad[0][3],
-        })
+        }
+        # Where the failure can be read: EngFlow's page of the execution that failed, with its
+        # log, or if that is not known, of the target in the invocation that ran its first failed
+        # shard.
+        if EXECUTION_RE.fullmatch(bad[0][7]):
+            entry["log"] = f"{ENGFLOW}/actions/executions/{bad[0][7]}"
+        elif INVOCATION_RE.fullmatch(bad[0][6]):
+            label = base64.b64encode(target.encode()).decode()
+            entry["log"] = f"{ENGFLOW}/invocations/default/{bad[0][6]}#targets-{label}"
+        failed.append(entry)
     summary["seconds"] = round(summary["seconds"], 1)
     return summary, failed[:MAX_LISTED]
 
