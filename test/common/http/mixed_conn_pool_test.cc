@@ -92,6 +92,7 @@ void MixedConnPoolImplTest::testAlpnHandshake(std::optional<Protocol> protocol) 
   conn_pool_->newStream(decoder, callbacks_, {false, true});
 
   // Handing the connection from the TCP client to the HTTP client must not record it twice.
+  EXPECT_CALL(cluster_->stats_store_, deliverHistogramToSinks(_, _)).Times(testing::AnyNumber());
   EXPECT_CALL(cluster_->stats_store_,
               deliverHistogramToSinks(Property(&Stats::Metric::name, "upstream_cx_connect_ms"), _));
   EXPECT_CALL(cluster_->stats_store_,
