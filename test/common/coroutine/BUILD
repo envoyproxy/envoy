@@ -88,6 +88,39 @@ envoy_cc_test(
     ],
 )
 
+envoy_cc_test(
+    name = "http_client_test",
+    srcs = ["http_client_test.cc"],
+    deps = [
+        ":manual_executor_lib",
+        "//source/common/buffer:buffer_lib",
+        "//source/common/coroutine:http_client_lib",
+        "//source/common/coroutine:launch_lib",
+        "//source/common/coroutine:status_macros_lib",
+        "//source/common/coroutine:task_lib",
+        "//source/common/http:async_client_lib",
+        "//source/common/http:context_lib",
+        "//source/common/http:header_map_lib",
+        "//source/common/http:message_lib",
+        "//source/common/router:context_lib",
+        "//source/common/router:router_lib",
+        "//source/common/stream_info:stream_info_lib",
+        "//source/extensions/upstreams/http/generic:config",
+        "//test/mocks/http:http_mocks",
+        "//test/mocks/router:router_mocks",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/mocks/stats:stats_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
+        "//test/test_common:simulated_time_system_lib",
+        "//test/test_common:status_utility_lib",
+        "//test/test_common:test_runtime_lib",
+        "//test/test_common:utility_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
 # Echo-server micro-benchmark: a callback state machine vs. a coroutine body, both
 # over a real dispatcher + IoHandle, driven by a shared blocking two-thread client.
 envoy_cc_benchmark_binary(

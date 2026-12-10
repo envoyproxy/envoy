@@ -13,21 +13,27 @@
 #include "absl/status/statusor.h"
 
 namespace Envoy {
+namespace Coroutine {
 namespace Http {
-namespace Coro {
 
-// Coroutine-based wrappers around `Http::AsyncClient`.
+// Coroutine-based wrappers around `Envoy::Http::AsyncClient`.
 //
 // All functions and handle methods must run on the dispatcher thread that owns the underlying
-// `Http::AsyncClient`.
+// `Envoy::Http::AsyncClient`.
 //
 // Error mapping:
 // - Stream reset -> `absl::AbortedError`
+// - Writing to a closed stream -> `absl::FailedPreconditionError`
+// - Null input or `AsyncClient::start()` returning `nullptr` -> `absl::InvalidArgumentError`
 // - Response body exceeding the configured size limit in `getFullResponse()` / `request()` ->
 //   `absl::ResourceExhaustedError`
 // - Coroutine cancellation -> `absl::CancelledError`
+//
+// Router local replies (such as 503 or 504) succeed at the transport layer and return
+// `absl::OkStatus()` with the HTTP error status code in the response headers.
 
-// Default maximum buffered response body size (32 MiB), matching `Http::AsyncClientImpl`.
+// Default maximum buffered response body size (32 MiB). This matches `AsyncClientImpl`'s default
+// limit, but does not read the `http.async_response_buffer_limit` runtime key.
 constexpr uint64_t kDefaultMaxResponseBodySize = 32 * 1024 * 1024;
 
 class StreamState;
@@ -55,23 +61,25 @@ public:
    * Awaits the next response body chunk.
    *
    * Returns `nullptr` once the response body ends (including for header-only responses). Callers
-   * must not invoke this concurrently from multiple coroutines on the same reader.
+   * must not invoke `getData()` concurrently with another `getData()` or with `getTrailers()` on
+   * the same reader.
    *
    * @return the next body chunk, `nullptr` on EOF, `absl::AbortedError` on stream reset, or
    *         `absl::CancelledError` if the coroutine is cancelled.
    */
-  Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> getData();
+  Task<absl::StatusOr<Buffer::InstancePtr>> getData();
 
   /**
    * Discards any remaining response body data, awaits response trailers, and consumes this reader.
    *
    * Destroying the returned task before awaiting it resets the underlying stream if the response
-   * has not completed yet.
+   * has not completed yet. Callers must not invoke this concurrently with `getData()` on the same
+   * reader.
    *
    * @return the response trailers, `nullptr` if no trailers arrived, `absl::AbortedError` on
    *         stream reset, or `absl::CancelledError` if the coroutine is cancelled.
    */
-  Coroutine::Task<absl::StatusOr<ResponseTrailerMapPtr>> getTrailers() && {
+  Task<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>> getTrailers() && {
     // Move the reader into the coroutine frame so dropping an unawaited task still resets the
     // stream.
     return getTrailersImpl(std::move(*this));
@@ -82,7 +90,8 @@ private:
   friend class StreamState;
 
   explicit ResponseDataReader(StreamStatePtr state);
-  static Coroutine::Task<absl::StatusOr<ResponseTrailerMapPtr>> getTrailersImpl(ResponseDataReader);
+  static Task<absl::StatusOr<Envoy::Http::ResponseTrailerMapPtr>>
+      getTrailersImpl(ResponseDataReader);
 
   StreamStatePtr state_;
 };
@@ -106,7 +115,7 @@ public:
   ~ResponseHeadersReader();
 
   struct ResponseHeaders {
-    ResponseHeaderMapPtr headers;
+    Envoy::Http::ResponseHeaderMapPtr headers;
     ResponseDataReader reader;
   };
 
@@ -119,7 +128,7 @@ public:
    * @return the response headers paired with a `ResponseDataReader`, `absl::AbortedError` on
    *         stream reset, or `absl::CancelledError` if the coroutine is cancelled.
    */
-  Coroutine::Task<absl::StatusOr<ResponseHeaders>> getHeaders() && {
+  Task<absl::StatusOr<ResponseHeaders>> getHeaders() && {
     // Move the reader into the coroutine frame so dropping an unawaited task still resets the
     // stream.
     return getHeadersImpl(std::move(*this));
@@ -129,16 +138,17 @@ public:
    * Buffers the full response (headers, body, and trailers) and consumes this reader.
    *
    * Suspends until the response completes, the stream resets, the body exceeds `max_body_size`, or
-   * the coroutine is cancelled. If the body exceeds `max_body_size`, this method resets the stream
-   * and returns `absl::ResourceExhaustedError`. Destroying the returned task before awaiting it
-   * resets the underlying stream.
+   * the coroutine is cancelled. Once started, this method checks `max_body_size` against already
+   * queued bytes and against each incoming chunk in `onData()`. If the body exceeds
+   * `max_body_size`, it resets the stream immediately and returns `absl::ResourceExhaustedError`.
+   * Destroying the returned task before awaiting it resets the underlying stream.
    *
    * @param max_body_size maximum buffered response body size in bytes.
    * @return the buffered response, `absl::ResourceExhaustedError` if the body exceeds
    *         `max_body_size`, `absl::AbortedError` on stream reset, or `absl::CancelledError` if
    *         the coroutine is cancelled.
    */
-  Coroutine::Task<absl::StatusOr<ResponseMessagePtr>>
+  Task<absl::StatusOr<Envoy::Http::ResponseMessagePtr>>
   getFullResponse(uint64_t max_body_size = kDefaultMaxResponseBodySize) && {
     // Move the reader into the coroutine frame so dropping an unawaited task still resets the
     // stream.
@@ -149,8 +159,8 @@ private:
   friend class StreamState;
 
   explicit ResponseHeadersReader(StreamStatePtr state);
-  static Coroutine::Task<absl::StatusOr<ResponseHeaders>> getHeadersImpl(ResponseHeadersReader);
-  static Coroutine::Task<absl::StatusOr<ResponseMessagePtr>>
+  static Task<absl::StatusOr<ResponseHeaders>> getHeadersImpl(ResponseHeadersReader);
+  static Task<absl::StatusOr<Envoy::Http::ResponseMessagePtr>>
   getFullResponseImpl(ResponseHeadersReader, uint64_t max_body_size);
 
   StreamStatePtr state_;
@@ -161,6 +171,9 @@ private:
  *
  * Callers must end the request stream by calling `sendFinalData()` or `sendTrailers()`. Destroying
  * an unfinished sender resets the underlying stream.
+ *
+ * Note that `StreamOptions::timeout` starts only after request `end_stream` is sent. Callers
+ * streaming a request body must enforce write deadlines via coroutine cancellation.
  */
 class RequestDataSender {
 public:
@@ -177,29 +190,35 @@ public:
   /**
    * Sends a non-final body chunk (`end_stream = false`).
    *
-   * Suspends for backpressure if the upstream write buffer exceeds its high watermark. Callers
-   * must not invoke this concurrently from multiple coroutines on the same sender.
+   * Suspends for backpressure if the upstream write buffer exceeds its high watermark. Because
+   * `StreamOptions::timeout` does not start until `end_stream` is sent, callers must enforce
+   * write deadlines via coroutine cancellation. Callers must not invoke this concurrently from
+   * multiple coroutines on the same sender.
    *
-   * @param data body chunk to send. If `nullptr`, this call is a no-op and returns
-   *             `absl::OkStatus()`.
+   * @param data body chunk to send. If `nullptr`, checks stream state and cancellation without
+   *             writing, returning `absl::OkStatus()` if the stream is still open.
    * @return `absl::OkStatus()` on success, `absl::FailedPreconditionError` if the stream has
    *         already closed, `absl::AbortedError` on stream reset, or `absl::CancelledError` if
    *         the coroutine is cancelled.
    */
-  Coroutine::Task<absl::Status> sendData(Buffer::InstancePtr data);
+  Task<absl::Status> sendData(Buffer::InstancePtr data) {
+    return sendDataImpl(state_, std::move(data));
+  }
 
   /**
    * Sends the final body chunk with `end_stream = true` and consumes this sender.
    *
-   * Suspends for backpressure if the upstream write buffer exceeds its high watermark. Destroying
-   * the returned task before awaiting it resets the underlying stream.
+   * Suspends for backpressure if `data` is non-empty and the upstream write buffer exceeds its
+   * high watermark. Because `StreamOptions::timeout` does not start until `end_stream` is sent,
+   * callers must enforce write deadlines via coroutine cancellation. Destroying the returned task
+   * before awaiting it resets the underlying stream.
    *
    * @param data final body chunk to send, or `nullptr` to end the stream without additional data.
    * @return `absl::OkStatus()` on success, `absl::FailedPreconditionError` if the stream has
    *         already closed, `absl::AbortedError` on stream reset, or `absl::CancelledError` if
    *         the coroutine is cancelled.
    */
-  Coroutine::Task<absl::Status> sendFinalData(Buffer::InstancePtr data) && {
+  Task<absl::Status> sendFinalData(Buffer::InstancePtr data) && {
     // Move the sender into the coroutine frame so dropping an unawaited task still resets the
     // stream.
     return sendFinalDataImpl(std::move(*this), std::move(data));
@@ -212,14 +231,15 @@ public:
    * @return `absl::OkStatus()` on success, `absl::FailedPreconditionError` if the stream has
    *         already closed, or `absl::AbortedError` if the stream was reset.
    */
-  absl::Status sendTrailers(RequestTrailerMapPtr trailers) &&;
+  absl::Status sendTrailers(Envoy::Http::RequestTrailerMapPtr trailers) &&;
 
 private:
   friend class RequestHeadersSender;
   friend class StreamState;
 
   explicit RequestDataSender(StreamStatePtr state);
-  static Coroutine::Task<absl::Status> sendFinalDataImpl(RequestDataSender, Buffer::InstancePtr);
+  static Task<absl::Status> sendDataImpl(StreamStatePtr, Buffer::InstancePtr);
+  static Task<absl::Status> sendFinalDataImpl(RequestDataSender, Buffer::InstancePtr);
 
   StreamStatePtr state_;
 };
@@ -247,20 +267,18 @@ public:
    *
    * @param headers request headers to send. If `nullptr`, resets the stream and returns an error.
    * @return a `RequestDataSender` on success, `absl::InvalidArgumentError` if `headers` is
-   *         `nullptr`, `absl::FailedPreconditionError` if the stream has already closed, or
-   *         `absl::AbortedError` if the stream was reset.
+   *         `nullptr`, or `absl::AbortedError` if the stream was reset.
    */
-  absl::StatusOr<RequestDataSender> sendHeaders(RequestHeaderMapPtr headers) &&;
+  absl::StatusOr<RequestDataSender> sendHeaders(Envoy::Http::RequestHeaderMapPtr headers) &&;
 
   /**
    * Sends request headers with `end_stream = true` (no body or trailers) and consumes this sender.
    *
    * @param headers request headers to send. If `nullptr`, resets the stream and returns an error.
    * @return `absl::OkStatus()` on success, `absl::InvalidArgumentError` if `headers` is
-   *         `nullptr`, `absl::FailedPreconditionError` if the stream has already closed, or
-   *         `absl::AbortedError` if the stream was reset.
+   *         `nullptr`, or `absl::AbortedError` if the stream was reset.
    */
-  absl::Status sendFinalHeaders(RequestHeaderMapPtr headers) &&;
+  absl::Status sendFinalHeaders(Envoy::Http::RequestHeaderMapPtr headers) &&;
 
 private:
   friend class StreamState;
@@ -274,8 +292,14 @@ private:
  * Handle for reading a stream's `StreamInfo::StreamInfo` during and after the stream's lifetime.
  *
  * While the underlying `AsyncClient::Stream` is alive, `streamInfo()` returns the live object.
- * When the underlying stream is destroyed, the stream info is copied into shared state (with
- * request headers set to `nullptr`) so `streamInfo()` stays valid afterward.
+ * When the underlying stream is destroyed and at least one `StreamInfoHandle` remains alive, the
+ * stream info is copied into shared state so `streamInfo()` stays valid afterward. Request headers
+ * are populated on `StreamInfo` when sent and remain valid through `getRequestHeaders()` after
+ * stream destruction.
+ *
+ * To avoid dangling pointers after stream destruction, the copied snapshot clears
+ * `parentStreamInfo()`. The snapshot also references the dispatcher's `TimeSource`, so callers
+ * must not let a `StreamInfoHandle` outlive the dispatcher.
  *
  * Unlike sender and reader handles, destroying a `StreamInfoHandle` never resets the stream.
  * Callers must not hold the returned reference across a `co_await`, because the underlying stream
@@ -283,17 +307,18 @@ private:
  */
 class StreamInfoHandle {
 public:
-  StreamInfoHandle(const StreamInfoHandle&) = default;
-  StreamInfoHandle& operator=(const StreamInfoHandle&) = default;
-  StreamInfoHandle(StreamInfoHandle&&) noexcept = default;
-  StreamInfoHandle& operator=(StreamInfoHandle&&) noexcept = default;
-  ~StreamInfoHandle() = default;
+  StreamInfoHandle(const StreamInfoHandle& other);
+  StreamInfoHandle& operator=(const StreamInfoHandle& other);
+  StreamInfoHandle(StreamInfoHandle&& other) noexcept;
+  StreamInfoHandle& operator=(StreamInfoHandle&& other) noexcept;
+  ~StreamInfoHandle();
 
   /**
    * Returns the stream's `StreamInfo`.
    *
-   * Note: `getRequestHeaders()` returns `nullptr` after the underlying stream is destroyed. Do not
-   * hold the returned reference across a `co_await`.
+   * `getRequestHeaders()` returns the sent request headers once headers have been sent, or
+   * `nullptr` if the stream ended before headers were sent. Do not hold the returned reference
+   * across a `co_await`.
    */
   const StreamInfo::StreamInfo& streamInfo() const;
 
@@ -308,16 +333,18 @@ private:
 /**
  * Sends a complete HTTP request and awaits the buffered response.
  *
- * Implemented as a convenience wrapper around `start()` and `getFullResponse()`. Because
- * `Coroutine::Task` starts lazily, this function does not send the request until the caller awaits
- * the returned task. The caller must keep `async_client` alive until the returned task begins
- * executing.
+ * Implemented as a convenience wrapper around `start()` and `getFullResponse()`. Because `Task`
+ * starts lazily, this function does not send the request until the caller awaits the returned
+ * task. The caller must keep `async_client` and any non-owning pointers inside `options` (such as
+ * `parent_context` or spans) alive until the returned task begins executing.
  *
- * Because this wraps `AsyncClient::start()`, options handled only by `AsyncClient::send()` (such as
- * `parent_span_`, `child_span_name_`, `sampled_`, `discard_response_body`, and `context_`) are
- * ignored, and retrying requests with a body requires setting `options.buffer_body_for_retry`.
- * Callers that need `StreamInfo` (including on errors) should use `start()` with
- * `Stream::stream_info` and `ResponseHeadersReader::getFullResponse()`.
+ * Because this wraps `AsyncClient::start()`, options handled only by `AsyncClient::send()` (such
+ * as `parent_span_`, `child_span_name_`, `sampled_`, `discard_response_body`, and `context_`) are
+ * ignored. Request body buffering for retries uses `options.buffer_limit_` (default 64 KiB in
+ * `AsyncClientImpl`), not `options.buffer_body_for_retry`. Router local replies (such as 503 or
+ * 504) return `absl::OkStatus()` with the HTTP error status code in the response headers. Callers
+ * that need `StreamInfo` (including on errors) should use `start()` with `Stream::stream_info` and
+ * `ResponseHeadersReader::getFullResponse()`.
  *
  * @param async_client client used to start the underlying stream.
  * @param request complete HTTP request headers, body, and optional trailers.
@@ -328,9 +355,9 @@ private:
  *         `max_response_body_size`, `absl::AbortedError` on stream reset, or `absl::CancelledError`
  *         if the coroutine is cancelled.
  */
-Coroutine::Task<absl::StatusOr<ResponseMessagePtr>>
-request(Http::AsyncClient& async_client, RequestMessagePtr request,
-        AsyncClient::StreamOptions options,
+Task<absl::StatusOr<Envoy::Http::ResponseMessagePtr>>
+request(Envoy::Http::AsyncClient& async_client, Envoy::Http::RequestMessagePtr request,
+        Envoy::Http::AsyncClient::StreamOptions options,
         uint64_t max_response_body_size = kDefaultMaxResponseBodySize);
 
 /**
@@ -352,17 +379,21 @@ struct Stream {
  * Use `Stream::sender` to send request headers, body chunks, and trailers, `Stream::reader` to
  * stream response headers, body chunks, and trailers (or buffer the full response via
  * `ResponseHeadersReader::getFullResponse()`), and `Stream::stream_info` to inspect `StreamInfo`
- * during or after the stream. Streaming reads via `getData()` do not enforce a response buffer
- * limit.
+ * during or after the stream.
+ *
+ * Queued unread response chunks apply receive-side watermark backpressure against
+ * `options.buffer_limit_` (default 64 KiB; setting 0 disables watermark backpressure) when Envoy's
+ * `envoy.reloadable_features.async_client_downstream_flow_control2` runtime feature is enabled.
+ * Note that `options.timeout` starts only after request `end_stream` is sent.
  *
  * @param async_client client used to start the stream.
  * @param options stream configuration such as timeout, retry policy, and buffer limit.
- * @return a `Stream` containing the sender, reader, and stream info handles, or an error status if
- *         the stream could not be started.
+ * @return a `Stream` containing the sender, reader, and stream info handles, or
+ *         `absl::InvalidArgumentError` if `AsyncClient::start()` returns `nullptr`.
  */
-absl::StatusOr<Stream> start(Http::AsyncClient& async_client,
-                             const AsyncClient::StreamOptions& options);
+absl::StatusOr<Stream> start(Envoy::Http::AsyncClient& async_client,
+                             const Envoy::Http::AsyncClient::StreamOptions& options);
 
-} // namespace Coro
 } // namespace Http
+} // namespace Coroutine
 } // namespace Envoy
