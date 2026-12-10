@@ -274,6 +274,16 @@ genrule(
     tools = ["@zstd//:zstd_cli"],
 )
 
+# The SBOM of the release binary (`envoy`, not `envoy-contrib`), named for the release. It says
+# what is built in, and is the same for both arches.
+genrule(
+    name = "release_sbom",
+    srcs = ["//tools/dependency:sbom"],
+    outs = ["envoy-%s.cdx.json" % VERSION],
+    cmd = "cp $< $@",
+    tags = ["manual"],
+)
+
 # In-graph signing targets built on `@envoy_toolshed//pgp`.
 #
 # `manual`: pgp targets fail at analysis time (by design) unless
@@ -284,6 +294,7 @@ pgp_sign_checksums(
     srcs = [
         ":multi_arch_debs",
         ":release_binaries",
+        ":release_sbom",
     ],
     checksums_out = "checksums.txt",
     tags = ["manual"] + PUBLISH_PACKAGING_TAGS,
@@ -292,7 +303,8 @@ pgp_sign_checksums(
 # Final release bundle layout contract (matches prior `envoy.gpg.sign` output,
 # with pkg_tar normalizing modes, owners, and mtimes):
 # - `signing.key` at archive root.
-# - `bin/` contains `debs.tar.gz`, 4 release binaries, and `checksums.txt.asc`.
+# - `bin/` contains `debs.tar.gz`, 4 release binaries, the SBOM (`envoy-<version>.cdx.json`), and
+#   `checksums.txt.asc`.
 # Publisher uploads `bin/*` non-recursively, and distro verification reads
 # `bin/debs.tar.gz` plus `signing.key`.
 pkg_files(
@@ -309,6 +321,7 @@ pkg_files(
     name = "signed_bin_data",
     srcs = [
         ":multi_arch_debs",
+        ":release_sbom",
         ":signed_checksums",
     ],
     attributes = pkg_attributes(mode = "0644"),

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 
@@ -169,15 +170,32 @@ private:
                        envoy_dynamic_module_type_module_http_header* headers_vector,
                        size_t headers_vector_size);
 
-  // Applies a terminal downstream response captured during a module hook. This may destroy the
-  // bridge, so callers must invoke it last and touch no member afterwards.
-  void applyPendingResponse();
+  // A response send the module made, in the order it made it. Headers and data keep their own end
+  // stream flag, and trailers always end the stream.
+  struct PendingSend {
+    enum class Kind { Headers, Data, Trailers };
+    Kind kind;
+    bool end_stream;
+    Envoy::Http::ResponseHeaderMapPtr headers;
+    Envoy::Http::ResponseTrailerMapPtr trailers;
+    Buffer::InstancePtr body;
+  };
 
   // Counts bytes written to the upstream connection until its socket takes them.
   void addUnsentUpstreamBytes(uint64_t length);
 
-  // A terminal downstream response captured during a module hook.
-  enum class PendingResponse { None, Response, Headers, Data, Trailers };
+  // Queues a response send. A send after one that ended the stream is dropped, since the response
+  // is complete.
+  void queueResponse(PendingSend&& send);
+
+  // Applies the queue unless a module hook is on the stack, where the hook's return does it. Every
+  // send callback calls this last, since applying may destroy this bridge.
+  void applyResponsesUnlessInHook();
+
+  // Applies the queued sends in order, until the queue is empty, the router discarded the upstream
+  // request or an applied send destroyed this bridge. The router destroys the bridge from inside
+  // a send that makes it retry, so callers must invoke this last and touch no member afterwards.
+  void applyPendingResponses();
 
   Router::UpstreamToDownstream* upstream_request_;
   Envoy::Tcp::ConnectionPool::ConnectionDataPtr upstream_conn_data_;
@@ -200,15 +218,19 @@ private:
   // keeps.
   std::shared_ptr<uint64_t> unsent_upstream_bytes_;
 
-  // True only while a module event hook is on the stack. A terminal downstream response requested
-  // during a hook is deferred while this is set and applied after the hook returns, so the router
-  // never resets and destroys this bridge underneath a live module borrow.
+  // True only while a module event hook is on the stack. A downstream response send made during a
+  // hook is queued while this is set and applied after the hook returns, so a router reaction to
+  // the send, such as a retry that resets the upstream request, never destroys this bridge
+  // underneath a live module borrow.
   bool in_module_hook_ = false;
 
-  PendingResponse pending_response_ = PendingResponse::None;
-  Envoy::Http::ResponseHeaderMapPtr pending_headers_;
-  Envoy::Http::ResponseTrailerMapPtr pending_trailers_;
-  std::string pending_body_;
+  // The sends waiting for the hook to return, in the order the module made them.
+  std::deque<PendingSend> pending_sends_;
+  // Set once a send that ended the stream was accepted, so later sends are dropped.
+  bool response_ended_ = false;
+  // Tells an apply loop that the bridge was destroyed under it, since a destroyed bridge cannot be
+  // read. The destructor clears it.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 
   const Envoy::Http::RequestHeaderMap* request_headers_ = nullptr;
   // Owned copies of the data passed to the module so the buffer pointer never outlives its storage.

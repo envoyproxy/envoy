@@ -31,6 +31,7 @@
 #include "quiche/quic/core/deterministic_connection_id_generator.h"
 #include "quiche/quic/core/quic_bandwidth.h"
 #include "quiche/quic/test_tools/crypto_test_utils.h"
+#include "quiche/quic/test_tools/quic_connection_peer.h"
 #include "quiche/quic/test_tools/quic_session_peer.h"
 #include "quiche/quic/test_tools/quic_test_utils.h"
 
@@ -757,6 +758,33 @@ TEST_P(EnvoyQuicClientSessionTest, DisableQpack) {
   EXPECT_EQ(envoy_quic_session_->qpack_maximum_dynamic_table_capacity(), 0);
 }
 
+TEST_P(EnvoyQuicClientSessionTest, KeepAliveDefaultMaxIntervalUsesMilliseconds) {
+  envoy::config::core::v3::Http3ProtocolOptions http3_options = http3_options_;
+  // Only initial_interval is configured; max_interval is left unset.
+  http3_options.mutable_quic_protocol_options()
+      ->mutable_connection_keepalive()
+      ->mutable_initial_interval()
+      ->set_nanos(200 * 1000 * 1000);
+  envoy_quic_session_->setHttp3Options(http3_options);
+
+  Http::MockResponseDecoder response_decoder;
+  Http::MockStreamCallbacks stream_callbacks;
+  EnvoyQuicClientStream& stream = sendGetRequest(response_decoder, stream_callbacks);
+
+  // With an open stream and packets in flight the ping alarm is armed with the keepalive
+  // timeout, which defaults to quic::kPingTimeoutSecs seconds.
+  quic::QuicAlarmProxy ping_alarm = quic::test::QuicConnectionPeer::GetPingAlarm(quic_connection_);
+  ASSERT_TRUE(ping_alarm.IsSet());
+  const quic::QuicTime::Delta delay =
+      ping_alarm.deadline() - connection_helper_.GetClock()->ApproximateNow();
+  EXPECT_GE(delay, quic::QuicTime::Delta::FromSeconds(quic::kPingTimeoutSecs - 1));
+  EXPECT_LE(delay, quic::QuicTime::Delta::FromSeconds(quic::kPingTimeoutSecs + 1));
+
+  EXPECT_CALL(stream_callbacks, onResetStream(Http::StreamResetReason::LocalReset, _));
+  EXPECT_CALL(*quic_connection_, SendControlFrame(_));
+  stream.resetStream(Http::StreamResetReason::LocalReset);
+}
+
 class MockOsSysCallsImpl : public Api::OsSysCallsImpl {
 public:
   MOCK_METHOD(Api::SysCallSizeResult, recvmsg, (os_fd_t socket, msghdr* msg, int flags),
@@ -1057,6 +1085,96 @@ TEST_P(EnvoyQuicClientSessionTest, ScopedIpv6PortMigrationCrash) {
   // (invalid ipv6 address 'fe80::1%1') and fail the test.
   // SPELLCHECKER(on)
   EXPECT_NO_THROW(quic_connection_->OnPathDegradingDetected());
+}
+
+class FailSocketOsSysCalls : public Api::OsSysCallsImpl {
+public:
+  Api::SysCallSocketResult socket(int, int, int) override { return {-1, SOCKET_ERROR_NOT_SUP}; }
+};
+
+class MockPathContextCreationResultDelegate
+    : public quic::QuicPathContextFactory::CreationResultDelegate {
+public:
+  MOCK_METHOD(void, OnCreationSucceeded,
+              (std::unique_ptr<quic::QuicClientPathValidationContext> context), (override));
+  MOCK_METHOD(void, OnCreationFailed, (quic::QuicNetworkHandle network, absl::string_view error),
+              (override));
+};
+
+TEST_P(EnvoyQuicClientSessionTest, PortMigrationSocketCreationFailure) {
+  quic::QuicNewConnectionIdFrame frame;
+  frame.connection_id = quic::test::TestConnectionId(1234);
+  ASSERT_NE(frame.connection_id, quic_connection_->connection_id());
+  frame.stateless_reset_token = quic::QuicUtils::GenerateStatelessResetToken(frame.connection_id);
+  frame.retire_prior_to = 0u;
+  frame.sequence_number = 1u;
+  quic_connection_->OnNewConnectionIdFrame(frame);
+  quic_connection_->SetSelfAddress(envoyIpAddressToQuicSocketAddress(self_addr_->ip()));
+
+  FailSocketOsSysCalls fail_os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector{&fail_os_sys_calls};
+
+  EXPECT_ENVOY_BUG(
+      {
+        quic_connection_->OnPathDegradingDetected();
+        EXPECT_FALSE(envoy_quic_session_->HasPendingPathValidation());
+        EXPECT_TRUE(quic_connection_->connected());
+      },
+      "socket(2) failed");
+}
+
+TEST_P(EnvoyQuicClientSessionTest, PathValidationSocketSetupFailure) {
+  quic::QuicNewConnectionIdFrame frame;
+  frame.connection_id = quic::test::TestConnectionId(1234);
+  ASSERT_NE(frame.connection_id, quic_connection_->connection_id());
+  frame.stateless_reset_token = quic::QuicUtils::GenerateStatelessResetToken(frame.connection_id);
+  frame.retire_prior_to = 0u;
+  frame.sequence_number = 1u;
+  quic_connection_->OnNewConnectionIdFrame(frame);
+  quic_connection_->SetSelfAddress(envoyIpAddressToQuicSocketAddress(self_addr_->ip()));
+
+  auto socket_option = std::make_shared<testing::NiceMock<Network::MockSocketOption>>();
+  quic_connection_->connectionSocket()->addOption(socket_option);
+  EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+      .WillOnce(Return(false));
+
+  quic_connection_->OnPathDegradingDetected();
+  EXPECT_FALSE(envoy_quic_session_->HasPendingPathValidation());
+  EXPECT_TRUE(quic_connection_->connected());
+
+  if (quiche_handles_migration_) {
+    EnvoyQuicClientConnection::EnvoyQuicMigrationHelper& migration_helper =
+        quic_connection_->getOrCreateMigrationHelper(writer_factory_, quic::kInvalidNetworkHandle,
+                                                     {});
+    std::unique_ptr<quic::QuicPathContextFactory> path_context_factory =
+        migration_helper.CreateQuicPathContextFactory();
+
+    // When network != kInvalidNetworkHandle and STATE_PREBIND fails, new_local_address remains
+    // nullptr; CreatePathValidationContext must invoke OnCreationFailed instead of dereferencing
+    // nullptr.
+    auto delegate = std::make_unique<testing::StrictMock<MockPathContextCreationResultDelegate>>();
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*delegate, OnCreationFailed(1, _));
+    path_context_factory->CreatePathValidationContext(
+        /*network=*/1, quic_connection_->peer_address(), std::move(delegate));
+
+    // Also verify STATE_LISTENING failure inside setUpConnectionSocket invokes OnCreationFailed.
+    auto listening_delegate =
+        std::make_unique<testing::StrictMock<MockPathContextCreationResultDelegate>>();
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_BOUND))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*socket_option,
+                setOption(_, envoy::config::core::v3::SocketOption::STATE_LISTENING))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*listening_delegate, OnCreationFailed(quic::kInvalidNetworkHandle, _));
+    path_context_factory->CreatePathValidationContext(quic::kInvalidNetworkHandle,
+                                                      quic_connection_->peer_address(),
+                                                      std::move(listening_delegate));
+    EXPECT_TRUE(quic_connection_->connected());
+  }
 }
 } // namespace Quic
 } // namespace Envoy

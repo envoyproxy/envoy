@@ -1,0 +1,20 @@
+static_resources:
+  clusters:
+  - name: service
+    connect_timeout: 0.25s
+    queuing_policies:
+      pending_rq_policy:
+        name: envoy.queue_policy.adaptive_lifo
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.queue_policy.adaptive_lifo.v3.AdaptiveLifoQueuePolicyConfig
+          high_watermark: 80
+          low_watermark: 60
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

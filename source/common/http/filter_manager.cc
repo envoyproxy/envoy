@@ -529,10 +529,11 @@ void ActiveStreamFilterBase::sendLocalReply(
   if (!parent_.streamDestroyedOrReset() && parent_.prepared_local_reply_ == nullptr &&
       !parent_.localReplyStreamInfo().filterState()->hasIndexedData(
           StreamInfo::FilterStateIndex::LocalReplyOwner)) {
-    parent_.localReplyStreamInfo().filterState()->setIndexedData(
-        StreamInfo::FilterStateIndex::LocalReplyOwner,
-        std::make_shared<LocalReplyOwnerObject>(filter_context_.config_name),
-        StreamInfo::FilterState::LifeSpan::FilterChain);
+    parent_.localReplyStreamInfo()
+        .filterState()
+        ->setIndexedData<StreamInfo::FilterStateIndex::LocalReplyOwner>(
+            std::make_shared<LocalReplyOwnerObject>(filter_context_.config_name),
+            StreamInfo::FilterState::LifeSpan::FilterChain);
   }
 
   parent_.sendLocalReply(code, body, modify_headers, grpc_status, details);
@@ -1318,7 +1319,8 @@ void FilterManager::sendLocalReply(
 
   // Stop filter chain iteration if local reply was sent while filter decoding or encoding callbacks
   // are running.
-  if (state_.filter_call_state_ & FilterCallState::IsDecodingMask) {
+  if ((state_.filter_call_state_ & FilterCallState::IsDecodingMask) ||
+      state_.defer_local_reply_depth_ > 0) {
     state_.decoder_filter_chain_aborted_ = true;
   }
   if (state_.filter_call_state_ & FilterCallState::IsEncodingMask) {
@@ -1367,9 +1369,10 @@ void FilterManager::sendLocalReply(
     // send local replies immediately rather than queuing them. This ensures proper handling of the
     // reversed connection flow and prevents potential issues with connection state and filter chain
     // processing.
-    if (!Runtime::runtimeFeatureEnabled(
-            "envoy.reloadable_features.reverse_conn_force_local_reply") &&
-        (state_.filter_call_state_ & FilterCallState::IsDecodingMask)) {
+    if (state_.defer_local_reply_depth_ > 0 ||
+        (!Runtime::runtimeFeatureEnabled(
+             "envoy.reloadable_features.reverse_conn_force_local_reply") &&
+         (state_.filter_call_state_ & FilterCallState::IsDecodingMask))) {
       prepareLocalReplyViaFilterChain(is_grpc_request, code, body, modify_headers, is_head_request,
                                       grpc_status, details);
     } else {
@@ -1431,6 +1434,9 @@ void FilterManager::prepareLocalReplyViaFilterChain(
 void FilterManager::executeLocalReplyIfPrepared() {
   if (!prepared_local_reply_ || streamDestroyedOrReset()) {
     prepared_local_reply_.reset();
+    return;
+  }
+  if (state_.defer_local_reply_depth_ > 0) {
     return;
   }
 
@@ -2098,14 +2104,39 @@ bool FilterManager::handleDataIfStopAll(ActiveStreamFilterBase& filter, Buffer::
   return false;
 }
 
-void FilterManager::callHighWatermarkCallbacks() { watermark_callbacks_.onHighWatermark(); }
+void FilterManager::callHighWatermarkCallbacks() {
+  ++downstream_high_watermark_count_;
+  watermark_callbacks_.onHighWatermark();
+  for (auto watermark_callbacks : sidestream_watermark_callbacks_) {
+    watermark_callbacks->onAboveWriteBufferHighWatermark();
+  }
+}
 
 void FilterManager::callLowWatermarkCallbacks() {
-  if (watermark_callbacks_.depth() == 0) [[unlikely]] {
+  if (downstream_high_watermark_count_ == 0) [[unlikely]] {
     IS_ENVOY_BUG("HTTP filter manager low watermark callback without a preceding high watermark "
                  "callback");
     return;
   }
+  --downstream_high_watermark_count_;
+  watermark_callbacks_.onLowWatermark();
+  for (auto watermark_callbacks : sidestream_watermark_callbacks_) {
+    watermark_callbacks->onBelowWriteBufferLowWatermark();
+  }
+}
+
+void FilterManager::callEncoderFilterHighWatermarkCallbacks() {
+  ++encoder_filter_high_watermark_count_;
+  watermark_callbacks_.onHighWatermark();
+}
+
+void FilterManager::callEncoderFilterLowWatermarkCallbacks() {
+  if (encoder_filter_high_watermark_count_ == 0) [[unlikely]] {
+    IS_ENVOY_BUG("HTTP filter manager encoder filter low watermark callback without a preceding "
+                 "high watermark callback");
+    return;
+  }
+  --encoder_filter_high_watermark_count_;
   watermark_callbacks_.onLowWatermark();
 }
 
@@ -2254,6 +2285,26 @@ void ActiveStreamDecoderFilter::addDownstreamWatermarkCallbacks(
 void ActiveStreamDecoderFilter::removeDownstreamWatermarkCallbacks(
     DownstreamWatermarkCallbacks& watermark_callbacks) {
   parent_.watermark_callbacks_.remove(watermark_callbacks, /*allow_empty=*/true);
+}
+
+void ActiveStreamDecoderFilter::addSidestreamWatermarkCallbacks(
+    DownstreamWatermarkCallbacks& watermark_callbacks) {
+  ASSERT(std::find(parent_.sidestream_watermark_callbacks_.begin(),
+                   parent_.sidestream_watermark_callbacks_.end(),
+                   &watermark_callbacks) == parent_.sidestream_watermark_callbacks_.end());
+  parent_.sidestream_watermark_callbacks_.emplace(parent_.sidestream_watermark_callbacks_.end(),
+                                                  &watermark_callbacks);
+  for (uint32_t i = 0; i < parent_.downstream_high_watermark_count_; ++i) {
+    watermark_callbacks.onAboveWriteBufferHighWatermark();
+  }
+}
+
+void ActiveStreamDecoderFilter::removeSidestreamWatermarkCallbacks(
+    DownstreamWatermarkCallbacks& watermark_callbacks) {
+  ASSERT(std::find(parent_.sidestream_watermark_callbacks_.begin(),
+                   parent_.sidestream_watermark_callbacks_.end(),
+                   &watermark_callbacks) != parent_.sidestream_watermark_callbacks_.end());
+  parent_.sidestream_watermark_callbacks_.remove(&watermark_callbacks);
 }
 
 void ActiveStreamDecoderFilter::addUpstreamWatermarkCallbacks(
@@ -2432,12 +2483,12 @@ void ActiveStreamEncoderFilter::addEncodedMetadata(MetadataMapPtr&& metadata_map
 
 void ActiveStreamEncoderFilter::onEncoderFilterAboveWriteBufferHighWatermark() {
   ENVOY_STREAM_LOG(debug, "Disabling upstream stream due to filter callbacks.", parent_);
-  parent_.callHighWatermarkCallbacks();
+  parent_.callEncoderFilterHighWatermarkCallbacks();
 }
 
 void ActiveStreamEncoderFilter::onEncoderFilterBelowWriteBufferLowWatermark() {
   ENVOY_STREAM_LOG(debug, "Enabling upstream stream due to filter callbacks.", parent_);
-  parent_.callLowWatermarkCallbacks();
+  parent_.callEncoderFilterLowWatermarkCallbacks();
 }
 
 void ActiveStreamEncoderFilter::continueEncoding() { commonContinue(); }
@@ -2469,7 +2520,7 @@ void FilterManager::responseDataTooLarge(ActiveStreamFilterBase* owner) {
   if (state_.encoder_filters_streaming_) {
     state_.response_buffer_backpressure_applied_ = true;
     ENVOY_STREAM_LOG(debug, "Disabling upstream stream due to filter callbacks.", *this);
-    callHighWatermarkCallbacks();
+    callEncoderFilterHighWatermarkCallbacks();
   } else {
     filter_manager_callbacks_.onResponseDataTooLarge();
 
@@ -2492,7 +2543,7 @@ void FilterManager::responseDataDrained() {
   if (state_.response_buffer_backpressure_applied_) {
     state_.response_buffer_backpressure_applied_ = false;
     ENVOY_STREAM_LOG(debug, "Enabling upstream stream due to filter callbacks.", *this);
-    callLowWatermarkCallbacks();
+    callEncoderFilterLowWatermarkCallbacks();
   }
 }
 

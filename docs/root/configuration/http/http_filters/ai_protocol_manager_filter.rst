@@ -105,18 +105,13 @@ declaration names the :ref:`wire API
 malformed body is rejected with a 400. This is normally attached to a route
 matching the provider's REST path, such as ``/chat/completions``:
 
-.. code-block:: yaml
-
-  routes:
-  - match:
-      path: "/chat/completions"
-    route:
-      cluster: openai
-    typed_per_filter_config:
-      envoy.filters.http.ai_protocol_manager:
-        "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute
-        request:
-          llm_protocol: OPENAI_CHAT_COMPLETIONS
+.. yamlinclude:: _include/ai-protocol-manager-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=ai_gateway]
+       routes[0]
 
 The request and response wire APIs are declared separately (an optional
 :ref:`response
@@ -136,17 +131,12 @@ ext_proc can all set it. It is read when the request headers arrive. Access
 logs read it with
 ``%FILTER_STATE(envoy.ai.llm_protocol.request:FIELD:llm_protocol)%``.
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.set_filter_state
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config
-      on_request_headers:
-      - object_key: envoy.ai.llm_protocol.request
-        format_string:
-          text_format_source:
-            inline_string: "%REQ(x-llm-api)%"
+.. yamlinclude:: _include/ai-protocol-manager-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.set_filter_state]
 
 Only read headers stripped at the edge, or clients can pick their own validation
 schema.
@@ -170,14 +160,12 @@ JSON request on such a route is re-serialized unless :ref:`reserialize_body
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.reserialize_body>`
 is ``DISABLE``, which suits AI filters that only read the request.
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.ai_protocol_manager
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
-      request_handling:
-        parse_unconfigured_routes: true
+.. yamlinclude:: _include/ai-protocol-manager-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
 
 .. _config_http_filters_ai_protocol_manager_ai_filters:
 
@@ -308,11 +296,12 @@ At end of stream the result is published under the metadata namespace
 :ref:`envoy.data.ai.v3.TokenUsage <envoy_v3_api_msg_data.ai.v3.TokenUsage>`
 message with full ``uint64`` precision and enum-typed status fields. No
 untyped ``Struct`` mirror is emitted, so consumers that read only untyped
-metadata (``%DYNAMIC_METADATA%`` access-log formatters, CEL expressions)
-do not see this record; consume it through :ref:`ext_proc
-<config_http_filters_ext_proc>` typed metadata forwarding
-(``metadata_options.forwarding_namespaces.typed``) or a filter reading typed
-dynamic metadata, sharing the proto definition for safe parsing.
+metadata (such as ``%DYNAMIC_METADATA%`` access-log formatters) do not see
+this record. Read it with a :ref:`CEL expression
+<config_http_filters_ai_protocol_manager_token_usage_cel>`, through
+:ref:`ext_proc <config_http_filters_ext_proc>` typed metadata forwarding
+(``metadata_options.forwarding_namespaces.typed``), or with a filter reading
+typed dynamic metadata, sharing the proto definition for safe parsing.
 
 ``llm_protocol`` names the wire API the response spoke, deliberately not a
 provider identity: shape detection cannot distinguish an OpenAI-compatible
@@ -361,14 +350,64 @@ per-attempt accounting outside this filter.
 
 Example configuration:
 
-.. code-block:: yaml
+.. yamlinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ai_protocol_manager]
 
-  http_filters:
-  - name: envoy.filters.http.ai_protocol_manager
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager
-      response_handling:
-        token_usage: {}
+.. _config_http_filters_ai_protocol_manager_token_usage_cel:
+
+Reading token usage with CEL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+CEL expressions see the record as ``metadata.typed_filter_metadata['envoy.ai.token_usage']``,
+unpacked into its ``TokenUsage`` fields (see :ref:`attributes
+<arch_overview_attributes>`). In an access log, ``%TYPED_CEL%`` keeps counts as
+JSON numbers:
+
+.. yamlinclude:: _include/ai-protocol-manager-token-usage-cel.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.access_log
+    :emphasize:
+       [name=envoy.access_loggers.stdout]
+          typed_config.log_format.json_format
+
+For a response with 12 input and 30 output tokens and no cache details, this
+logs:
+
+.. code-block:: json
+
+  {
+    "model": "gpt-4o",
+    "input_tokens": 12,
+    "output_tokens": 30,
+    "cached_tokens": null,
+    "usage": {
+      "model": "gpt-4o",
+      "input_tokens": "12",
+      "output_tokens": "30",
+      "extraction_status": "COMPLETE"
+    }
+  }
+
+Fields are ``null`` when no record was published, for example when the
+provider supplied no usage. Keep in mind:
+
+* Count fields are ``google.protobuf.UInt64Value`` wrappers. An unset one
+  reads as ``0``, not ``null``, so guard optional counts such as the cache
+  and reasoning details with ``has()`` as ``cached_tokens`` does above.
+* ``extraction_status`` reads as an integer (``1`` is ``COMPLETE``, ``2``
+  ``PARTIAL``, ``3`` ``FAILED``); ``llm_protocol`` likewise.
+* Logging the whole record renders it as protobuf JSON: enum names, and
+  ``uint64`` counts as strings.
+* The record is written at end of stream, so it is visible to access logs but
+  not to CEL evaluated earlier in the request, such as on request or response
+  headers.
 
 Filter ordering
 ~~~~~~~~~~~~~~~
@@ -397,14 +436,16 @@ NONE``) and skips response trailers. Configure ``response_body_mode: STREAMED``
 ``response_trailer_mode: SEND`` for trailer-ended responses; forwarding the
 namespace alone is not sufficient:
 
-.. code-block:: yaml
-
-  processing_mode:
-    response_body_mode: STREAMED   # or response_trailer_mode: SEND
-  metadata_options:
-    forwarding_namespaces:
-      typed:
-      - envoy.ai.token_usage
+.. yamlinclude:: _include/ai-protocol-manager-ext-proc.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ext_proc]
+       typed_config
+    :emphasize:
+       processing_mode
+       metadata_options
 
 When the external processor only needs token usage metadata, streaming response body
 bytes across gRPC can be avoided. Configuring :ref:`usage_signal
@@ -414,20 +455,20 @@ A downstream ``ext_proc`` filter with ``response_trailer_mode: SEND`` and
 ``response_body_mode: NONE`` receives the token usage metadata in ``metadata_context``
 without streaming response body bytes:
 
-.. code-block:: yaml
+.. yamlinclude:: _include/ai-protocol-manager-upstream.yaml
+    :path:
+       static_resources.clusters[name=openai]
+       typed_extension_protocol_options
+       "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+    :emphasize: http_filters[name=envoy.filters.http.ai_protocol_manager].typed_config.response_handling
 
-  # Upstream filter chain:
-  response_handling:
-    token_usage:
-      usage_signal: SYNTHESIZE_TRAILERS
-
-.. code-block:: yaml
-
-  # Downstream ext_proc:
-  processing_mode:
-    response_header_mode: SKIP
-    response_body_mode: NONE
-    response_trailer_mode: SEND
+.. yamlinclude:: _include/ai-protocol-manager-upstream.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize: [name=envoy.filters.http.ext_proc].typed_config.processing_mode
 
 Upstream (cluster) installation
 -------------------------------
@@ -464,11 +505,13 @@ per-attempt replay) and, since such routes declare no per-route
 configuration, sets :ref:`include_unconfigured_routes
 <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.TokenUsageExtraction.include_unconfigured_routes>`:
 
-.. code-block:: yaml
-
-  response_handling:
-    token_usage:
-      include_unconfigured_routes: true
+.. yamlinclude:: _include/ai-protocol-manager-upstream.yaml
+    :path:
+       static_resources.clusters[name=egress]
+       typed_extension_protocol_options
+       "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+       http_filters[name=envoy.filters.http.ai_protocol_manager]
+       typed_config.response_handling
 
 Upstream retries and hedging: each upstream attempt runs its own filter
 instance, but only the attempt whose response the router selects streams to a
@@ -487,6 +530,7 @@ The filter outputs statistics in the ``ai_protocol_manager.`` namespace.
   request_parsed, Counter, A held request payload was parsed into a document.
   request_parse_error, Counter, A declared AI endpoint's payload was not well-formed JSON and was rejected with a 400.
   request_passthrough, Counter, "A payload on an unconfigured route failed to parse under :ref:`parse_unconfigured_routes <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.RequestHandling.parse_unconfigured_routes>` and was forwarded unchanged; never a request failure."
+  request_binding_error, Counter, "The ``envoy.ai.binding.request`` filter state held a binding that failed to parse and the request was rejected with a 500."
   route_binding_unused, Counter, "A request on a route that declares a :ref:`binding <config_http_ai_filters_transcoder_instructions>` no AI filter of the chain applies, such as a ``response.binding`` with no transcoder running a request ``FROM_IR`` leg."
   request_external_buffer_error, Counter, The external buffer failed irrecoverably on the request path and the stream was answered with a 500.
   response_external_buffer_error, Counter, The external buffer failed irrecoverably on the response path and the stream was answered with a 500.

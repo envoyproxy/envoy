@@ -31,6 +31,7 @@ envoy_cc_extension(
         "//envoy/server:bootstrap_extension_config_interface",
         "//envoy/server:filter_config_interface",
         "//envoy/stats:stats_interface",
+        "//envoy/stats:stats_macros",
         "//envoy/stream_info:stream_info_interface",
         "//envoy/thread_local:thread_local_interface",
         "//source/common/config:utility_lib",
