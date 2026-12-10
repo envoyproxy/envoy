@@ -290,14 +290,43 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
     return false;
   };
 
-  auto select_from_map = [&order, &select_from](absl::string_view server_name) -> bool {
-    auto it = order.server_names_map_.find(server_name);
-    return it != order.server_names_map_.end() && select_from(it->second);
-  };
-
   auto select_first = [&]() {
     selected_ctx = &tls_contexts_[0];
     ocsp_staple_action = ocspStapleAction(*selected_ctx, client_ocsp_capable, ocsp_staple_policy_);
+  };
+
+  // The certificate to use if the client supports none of the certificates for the exact or
+  // wildcard server name: the most preferred one for the exact name, or else for the wildcard
+  // name, that adheres to the OCSP policy and is not ECDSA. The client's support for keys other
+  // than ECDSA is inferred from the ClientHello, so a certificate for the name is used rather than
+  // one for another name. ECDSA certificates for curves that the client does not support are not
+  // used, as before the key preference. Without `key_preference`, the client supports every key
+  // other than ECDSA, so there is nothing to fall back to.
+  const Ssl::TlsContext* sni_fallback_ctx = nullptr;
+  Ssl::OcspStapleAction sni_fallback_action{};
+
+  auto select_from_map = [&](absl::string_view server_name) -> bool {
+    auto it = order.server_names_map_.find(server_name);
+    if (it == order.server_names_map_.end()) {
+      return false;
+    }
+    if (select_from(it->second)) {
+      return true;
+    }
+    if (sni_fallback_ctx != nullptr) {
+      return false;
+    }
+    for (const Ssl::TlsContext& ctx : it->second) {
+      const Ssl::OcspStapleAction action =
+          ocspStapleAction(ctx, client_ocsp_capable, ocsp_staple_policy_);
+      if (action != Ssl::OcspStapleAction::Fail &&
+          ctx.ec_group_curve_name_ == Ssl::EC_CURVE_INVALID_NID) {
+        sni_fallback_ctx = &ctx;
+        sni_fallback_action = action;
+        break;
+      }
+    }
+    return false;
   };
 
   // Select cert based on SNI if SNI is provided by client.
@@ -313,6 +342,11 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
         absl::string_view wildcard = sni.substr(pos);
         matched = select_from_map(wildcard);
       }
+    }
+    if (!matched && sni_fallback_ctx != nullptr) {
+      selected_ctx = sni_fallback_ctx;
+      ocsp_staple_action = sni_fallback_action;
+      matched = true;
     }
     *cert_matched_sni = matched;
     if (!matched && !full_scan_certs_on_sni_mismatch_) {

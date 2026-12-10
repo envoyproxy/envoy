@@ -3029,6 +3029,24 @@ TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabledOtherKeyTypes) {
     testUtil(test_options);
   }
 }
+
+// A certificate for the wildcard name that the client supports is selected over the fallback to an
+// unsupported one for the exact name, here an Ed25519 certificate for a TLS 1.2 client.
+TEST_P(SslSocketTest, MultiCertPrefersSupportedWildcardOverFallback) {
+  if (FIPS_mode()) {
+    GTEST_SKIP() << "Ed25519 certificates are not supported in FIPS mode";
+  }
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  TestUtilOptions test_options(
+      keyPreferenceClientCtxYaml("server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2)EOF",
+                                 TEST_SAN_WILDCARD_DNS_CERT_256_HASH),
+      keyPreferenceServerCtxYaml({"san_dns_ed25519_1", "san_wildcard_dns"}), true, version_);
+  testUtil(test_options);
+}
 #endif
 
 // With envoy.reloadable_features.tls_certificate_key_preference disabled, only the first ECDSA
@@ -3049,6 +3067,43 @@ TEST_P(SslSocketTest, MultiCertKeyPreferenceDisabled) {
                                  std::string(kServer1EcdsaAndRsaCerts), true, version_);
     testUtil(test_options);
   }
+}
+
+// If the client supports none of the certificates for its server name, a certificate for the name
+// that is not ECDSA is used rather than one for another name, since the client's support for it is
+// only inferred from the ClientHello. Here the RSA certificate enables an RSA cipher suite in its
+// own tls_params, which the support check does not see, and the first certificate is for another
+// name.
+TEST_P(SslSocketTest, MultiCertFallsBackToCertForServerName) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_certificate_key_preference", "true"}});
+  const std::string server_ctx_yaml = R"EOF(
+  common_tls_context:
+    tls_params:
+      cipher_suites:
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+    tls_certificates:
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_2_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_2_key.pem"
+    - certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
+      tls_params:
+        cipher_suites:
+        - ECDHE-RSA-AES128-GCM-SHA256
+)EOF";
+  TestUtilOptions test_options(keyPreferenceClientCtxYaml("server1.example.com", R"EOF(
+    tls_minimum_protocol_version: TLSv1_2
+    tls_maximum_protocol_version: TLSv1_2
+    cipher_suites:
+    - ECDHE-RSA-AES128-GCM-SHA256)EOF",
+                                                          TEST_SAN_DNS_RSA_1_CERT_256_HASH),
+                               server_ctx_yaml, true, version_);
+  testUtil(test_options);
 }
 
 // On SNI match, the RSA certificate will be selected if ECDSA cert is not present.

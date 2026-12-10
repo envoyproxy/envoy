@@ -211,9 +211,11 @@ are selected by the type and size of their keys, rather than only preferring ECD
   type and size (for example RSA 2048 or ECDSA P-256) are specified for the same name or name pattern, the first one
   loaded is used for that name.
 * Of the certificates for a name that adhere to the OCSP policy and have a key that the client supports, the one with
-  the most preferred key is selected. There is no candidate: if the client supports none of the certificates for the
-  name, selection continues with the wildcard name, the full scan or the first certificate, as described above. The
-  full scan also selects the certificate with the most preferred key.
+  the most preferred key is selected. If the client supports none of the certificates for the exact or the wildcard
+  name, the most preferred certificate for the exact name, or else the wildcard name, that adheres to the OCSP policy
+  and is not ECDSA is selected, since the client's support for keys other than ECDSA is only inferred from the
+  ClientHello. Otherwise selection continues with the full scan or the first certificate, as described above. The full
+  scan also selects the certificate with the most preferred key.
 * The keys are preferred in this order:
 
   * ECDSA with P-521, then P-384.
