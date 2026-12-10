@@ -25,19 +25,11 @@ cluster. That cluster must use HTTP/2 and the appropriate upstream mutual TLS se
 including peer identity validation and the ``h2`` ALPN protocol. Configure the
 application service cluster's transport socket and pool adapter as follows:
 
-.. code-block:: yaml
-
-   transport_socket:
-     name: envoy.transport_sockets.istio_hbone
-     typed_config:
-       "@type": type.googleapis.com/envoy.extensions.filters.network.istio_hbone.v3alpha.UpstreamConfig
-       passthrough_metadata:
-       - name: envoy.filters.listener.original_dst
-         kind: {host: {}}
-   upstream_config:
-     name: envoy.upstreams.istio_hbone
-     typed_config:
-       "@type": type.googleapis.com/envoy.extensions.filters.network.istio_hbone.v3alpha.ConnectionPoolConfig
+.. yamlinclude:: _include/istio-hbone.yaml
+    :path: static_resources.clusters[name=service]
+    :emphasize:
+       transport_socket
+       upstream_config
 
 Configure the same ``upstream_config`` pool adapter on the HBONE cluster selected by
 TCP proxy. The adapter on that cluster observes CONNECT acceptance and rejection;
@@ -45,18 +37,12 @@ the application cluster's adapter handles the resulting application connection a
 For example, the ``connect_originate`` cluster used by the listener below includes
 these settings, in addition to its existing endpoint discovery and mutual TLS configuration:
 
-.. code-block:: yaml
+.. yamlinclude:: _include/istio-hbone.yaml
+    :path: static_resources.clusters[name=connect_originate]
+    :emphasize:
+       typed_extension_protocol_options
+       upstream_config
 
-   name: connect_originate
-   typed_extension_protocol_options:
-     envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-       "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-       explicit_http_config:
-         http2_protocol_options: {}
-   upstream_config:
-     name: envoy.upstreams.istio_hbone
-     typed_config:
-       "@type": type.googleapis.com/envoy.extensions.filters.network.istio_hbone.v3alpha.ConnectionPoolConfig
 
 Tunneling callers without the adapter transport's readiness state retain the stock
 pool behavior, allowing the HBONE cluster to serve both kinds of callers.
@@ -64,20 +50,8 @@ pool behavior, allowing the HBONE cluster to serve both kinds of callers.
 Point the service cluster's internal endpoints at ``connect_originate_hbone_adapter``,
 preserving endpoint identifiers and metadata. Keep the standard TCP proxy on that listener:
 
-.. code-block:: yaml
-
-   name: connect_originate_hbone_adapter
-   internal_listener: {}
-   filter_chains:
-   - filters:
-     - name: envoy.filters.network.tcp_proxy
-       typed_config:
-         "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-         stat_prefix: connect_originate
-         cluster: connect_originate
-         upstream_connect_mode: IMMEDIATE
-         tunneling_config:
-           hostname: "%DOWNSTREAM_LOCAL_ADDRESS%"
+.. yamlinclude:: _include/istio-hbone.yaml
+    :path: static_resources.listeners[name=connect_originate_hbone_adapter]
 
 Istio's upstream peer-metadata filter recognizes ``connect_originate_hbone_adapter``
 and ``inner_connect_originate_hbone_adapter``. It consumes their metadata preamble
@@ -95,16 +69,13 @@ Retry behavior
 
 On the application HTTP route, a minimal retry policy is:
 
-.. code-block:: yaml
-
-   retry_policy:
-     retry_on: connect-failure
-     num_retries: 1
-     retry_host_predicate:
-     - name: envoy.retry_host_predicates.previous_hosts
-       typed_config:
-         "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-     host_selection_retry_max_attempts: 3
+.. yamlinclude:: _include/istio-hbone.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=app]
+       routes[0].route.retry_policy
 
 The service cluster's ``connect_timeout`` now includes CONNECT establishment. Set it
 to accommodate the outer connection and destination connection attempt, while bounding

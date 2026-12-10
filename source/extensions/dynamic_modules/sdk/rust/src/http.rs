@@ -2507,6 +2507,9 @@ pub trait EnvoySpan {
   /// beyond immediate use.
   fn get_span_id(&self) -> Option<String>;
 
+  /// Returns whether this span is sampled.
+  fn is_sampled(&self) -> bool;
+
   /// Create a child span with the given operation name.
   ///
   /// The child span must be finished by calling [`EnvoyChildSpan::finish`] when done.
@@ -2659,6 +2662,10 @@ impl EnvoySpan for EnvoySpanImpl {
     } else {
       None
     }
+  }
+
+  fn is_sampled(&self) -> bool {
+    unsafe { abi::envoy_dynamic_module_callback_http_span_is_sampled(self.raw_ptr) }
   }
 
   fn spawn_child(&self, operation_name: &str) -> Option<Box<dyn EnvoyChildSpan>> {

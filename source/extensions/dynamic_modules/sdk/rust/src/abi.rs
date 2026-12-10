@@ -4277,6 +4277,16 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_span_is_sampled returns whether the span is sampled.
+
+ @param span is the pointer to the span (either active span or child span).
+ @return true if the span is sampled, false otherwise.*/
+    pub fn envoy_dynamic_module_callback_http_span_is_sampled(
+        span: envoy_dynamic_module_type_span_envoy_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
     /** envoy_dynamic_module_callback_http_span_spawn_child creates a child span with the given
  operation name. The child span is owned by the module and must be finished by calling
  envoy_dynamic_module_callback_http_child_span_finish.

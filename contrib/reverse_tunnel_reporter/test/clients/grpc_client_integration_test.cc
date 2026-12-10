@@ -11,7 +11,9 @@
 #include "test/integration/http_integration.h"
 #include "test/integration/integration.h"
 #include "test/integration/utility.h"
+#include "test/test_common/utility.h"
 
+#include "absl/synchronization/mutex.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/clients/grpc_client/grpc_client.pb.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/clients/grpc_client/stream_reverse_tunnels.grpc.pb.h"
 #include "contrib/envoy/extensions/reverse_tunnel_reporters/v3alpha/reporters/event_reporter.pb.h"
@@ -48,7 +50,8 @@ using envoy::extensions::reverse_tunnel_reporters::v3alpha::reporters::EventRepo
 using envoy::extensions::upstreams::http::v3::HttpProtocolOptions;
 
 class TestingService final : public ReverseTunnelReportingService::Service {
-  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> state_;
+  absl::Mutex lock_;
+  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> state_ ABSL_GUARDED_BY(lock_);
   std::atomic<std::size_t> num_events_{0};
   std::optional<std::chrono::milliseconds> newInterval;
 
@@ -87,6 +90,7 @@ public:
   }
 
   void process(StreamReverseTunnelsRequest& req) {
+    absl::MutexLock lock(lock_);
     for (auto& conn : req.added_tunnels()) {
       state_[conn.name()] =
           ReverseTunnelEvent::Connected{.node_id = conn.identity().node_id(),
@@ -102,7 +106,10 @@ public:
     num_events_ += 1;
   }
 
-  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> getState() { return state_; }
+  absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected> getState() {
+    absl::MutexLock lock(lock_);
+    return state_;
+  }
 
   std::size_t numEvents() { return num_events_.load(); }
 
@@ -227,17 +234,24 @@ protected:
     updateLds(new_config);
   }
 
+  // Waits for the reporting server to hold the `expected` tunnels. `ms` is how long the change is
+  // expected to take. The server is polled, and for longer than `ms`: a change is reported on the
+  // client's next send timer after it happens, so a fixed wait races with that timer (a listener
+  // removal takes the 1s drain plus up to one send interval, which is all of a 3 * sendInterval
+  // wait).
   void
   validateEqual(std::chrono::milliseconds ms,
                 const absl::flat_hash_map<std::string, ReverseTunnelEvent::Connected>& expected) {
-    timeSystem().advanceTimeWait(ms);
-    dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    const auto deadline = timeSystem().monotonicTime() + ms + TestUtility::DefaultTimeout;
+    std::size_t size = grpc_server_->service_.getState().size();
+    while (size != expected.size() && timeSystem().monotonicTime() < deadline) {
+      timeSystem().advanceTimeWait(std::chrono::milliseconds(10));
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+      size = grpc_server_->service_.getState().size();
+    }
 
-    // This is fine no concern about thread safety -> we have slept for some time and no extra
-    // events should be coming now.
-    auto state = grpc_server_->service_.getState();
     // EXPECT_THAT(state_, testing::ContainerEq(expected));
-    EXPECT_EQ(state.size(), expected.size());
+    EXPECT_EQ(size, expected.size());
   }
 
   // Waits until the event reporter observes `count` active reverse tunnels. A completed handshake

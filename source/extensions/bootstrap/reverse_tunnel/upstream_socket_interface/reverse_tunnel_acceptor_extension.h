@@ -84,6 +84,8 @@ public:
   // Maps track connection counts per cluster/node. Size of map = number of unique clusters/nodes.
   absl::flat_hash_map<std::string, uint64_t> cluster_connection_counts_;
   absl::flat_hash_map<std::string, uint64_t> node_connection_counts_;
+  // Per-worker idle socket gauges by cluster, so a socket take does not encode a stat name.
+  absl::flat_hash_map<std::string, Stats::Gauge*> idle_socket_gauges_;
   // Per-worker aggregate metrics gauges.
   Stats::Gauge* total_clusters_gauge_{nullptr};
   Stats::Gauge* total_nodes_gauge_{nullptr};
@@ -200,6 +202,18 @@ public:
    */
   void updateConnectionStats(const std::string& node_id, const std::string& cluster_id,
                              bool increment, bool tenant_isolation_enabled = false,
+                             bool emit_detailed_stats = true);
+
+  /**
+   * Update this worker's count of the cluster's idle sockets, the ones a request on this worker can
+   * still take: <stat_prefix>.<worker>.idle.cluster.<cluster>. Only with detailed stats.
+   * @param cluster_id the cluster of the socket's node on this worker.
+   * @param increment whether a socket joined (true) or left (false) the worker's idle pool.
+   * @param tenant_isolation_enabled whether cluster_id carries a tenant prefix to strip.
+   * @param emit_detailed_stats false when the accepting filter sets ``skip_detailed_stats``.
+   */
+  void updateIdleSocketStats(const std::string& cluster_id, bool increment,
+                             bool tenant_isolation_enabled = false,
                              bool emit_detailed_stats = true);
 
   /**

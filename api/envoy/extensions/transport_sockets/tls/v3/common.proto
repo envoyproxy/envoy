@@ -249,9 +249,17 @@ message PrivateKeyProvider {
   bool fallback = 4;
 }
 
-// [#next-free-field: 10]
+// [#next-free-field: 11]
 message TlsCertificate {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.TlsCertificate";
+
+  // The name of the certificate in the certificate statistics of the :ref:`listener
+  // <config_listener_stats_certs>` or :ref:`cluster <config_cluster_manager_cluster_stats_certs>`,
+  // ``ssl.certificate.<name>.*``. If set, it takes precedence over the name of the SDS secret that
+  // delivers the certificate. If empty, the name of the SDS secret is used, or for a certificate that
+  // is configured inline, a name generated from a hash of its certificate chain or ``pkcs12`` data.
+  // Certificates that have the same name share their statistics.
+  string name = 10;
 
   // The TLS certificate chain.
   //
@@ -431,7 +439,7 @@ message SubjectAltNameMatcher {
   string oid = 3;
 }
 
-// [#next-free-field: 19]
+// [#next-free-field: 20]
 message CertificateValidationContext {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.api.v2.auth.CertificateValidationContext";
@@ -453,6 +461,17 @@ message CertificateValidationContext {
   reserved 4, 5;
 
   reserved "verify_subject_alt_name";
+
+  // The name of the ``trusted_ca`` certificates in the certificate statistics of the
+  // :ref:`listener <config_listener_stats_certs>` or :ref:`cluster
+  // <config_cluster_manager_cluster_stats_certs>`, ``ssl.certificate.<name>.*``. If set, it takes
+  // precedence over the name of the SDS secret that delivers the validation context. If empty, the
+  // name of the SDS secret is used, or for a validation context that is configured inline, a name
+  // generated from a hash of its ``trusted_ca`` data. In a :ref:`combined validation context
+  // <envoy_v3_api_msg_extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext>`,
+  // a name set in the validation context delivered by SDS takes precedence over one set in the
+  // default validation context.
+  string name = 19;
 
   // TLS certificate data containing certificate authority certificates to use in verifying
   // a presented peer certificate (e.g. server certificate for clusters or client certificate

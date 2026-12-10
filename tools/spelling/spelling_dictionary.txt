@@ -1866,6 +1866,17 @@ MLKEM
 PQC
 quantum
 X25519MLKEM768
+JIT
+checkint
+checkinteger
+checklstring
+checknumber
+checkstring
+checktype
+checkudata
+coercible
+optlstring
+optstring
 cpaths
 SynchronousFeedbackResourceMonitor
 bernoulli
@@ -1875,3 +1886,4 @@ reparents
 reparenting
 EMFILE
 lookahead
+linearizing

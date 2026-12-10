@@ -142,6 +142,22 @@ TEST_P(SchemaValidationIntegrationTest, UnconfiguredRouteForwardsAnotherEndpoint
       0);
 }
 
+// Vertex AI serves Claude over `:streamRawPredict` with `anthropic_version` in the body and the
+// model in the path.
+TEST_P(SchemaValidationIntegrationTest, UnconfiguredRouteDetectsVertexAnthropicPayload) {
+  initializeFilters(/*with_filter_state=*/false, /*fail_open=*/false, /*declare_route=*/false);
+  const std::string payload =
+      R"({"anthropic_version":"vertex-2023-10-16","stream":true,"max_tokens":1024,)"
+      R"("messages":[{"role":"user","content":"hi"}]})";
+  expectForwarded(sendRequest("/v1/projects/p/locations/us-central1/publishers/anthropic/models/"
+                              "claude-sonnet-4-5:streamRawPredict",
+                              payload),
+                  payload);
+  test_server_->waitForCounter("ai_protocol_manager.schema_validation.valid", testing::Eq(1));
+  test_server_->waitForCounter("ai_protocol_manager.schema_validation.llm_protocol_detected",
+                               testing::Eq(1));
+}
+
 // set_filter_state builds the core's filter state object from its enum-value name. The payload is
 // valid Chat Completions, as the path would have detected, so only Anthropic rejects it.
 TEST_P(SchemaValidationIntegrationTest, FilterStateNamesTheApi) {

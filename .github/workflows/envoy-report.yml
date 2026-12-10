@@ -93,17 +93,17 @@ on:
         default: ""
 
 env:
-  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
-  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
+  _TS_0: &ts-envoy-ci-report envoyproxy/toolshed/actions/envoy/ci/report@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_1: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   # The CI site, which is released with the toolshed's bins. It is deployed when this changes.
-  CI_SITE_RELEASE: bins-v0.2.40
+  CI_SITE_RELEASE: bins-v0.2.41
   CI_SITE_VERSION: 0.4.0
-  CI_SITE_SHA256: 139c7c518e56e7a1839c7e775b66e3ff8e38a655d042a670a72d7567f241ad78
+  CI_SITE_SHA256: a760964ee43077341695de50a3ad998d45a512c196517f0cb95ae6dd79944090
   # `oncall`, which is released with them as well, and publishes the on-call rotation which the
   # site reads.
-  ONCALL_RELEASE: bins-v0.2.39
-  ONCALL_VERSION: 0.2.0
-  ONCALL_SHA256: cee1fb7d4f8ba55a0ac08719d0ff7c4106ff6ecef98a97e50ddb5b85c47277df
+  ONCALL_RELEASE: bins-v0.2.41
+  ONCALL_VERSION: 0.4.0
+  ONCALL_SHA256: 0799ad45dc564bf33371b70f25105cf3235892a811f72ae589359c4048402cb1
   # Where the report data is kept within the postsubmit artifact bucket
   PREFIX: stats
   PERIOD: >-
@@ -475,10 +475,9 @@ jobs:
       gcp-key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
 
   oncall:
-    # The on-call rotation (`tools/oncall/rotation.yaml`), as the CI site reads it to show who
-    # is on-call, and as a calendar to subscribe to, when it is not what is there. Made by
-    # `oncall`: the release of it which is pinned above, or that of a run of the toolshed's CI,
-    # to try it out.
+    # Publishes the on-call rotation (`tools/oncall/rotation.yaml`) for the CI site, plus a
+    # calendar, whenever it changes, and the on-call task list on every run. Uses the `oncall`
+    # release pinned above, or the one from a toolshed CI run when `toolshed-run` is set.
     if: >-
       github.repository == 'envoyproxy/envoy'
       && (github.event.schedule == '7,37,52 * * * *'
@@ -491,17 +490,23 @@ jobs:
     permissions:
       actions: read
       contents: read
+      issues: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       published: ${{ steps.publish.outputs.published }}
+      tasks: ${{ steps.tasks.outputs.tasks }}
     env:
       BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
       TOOLSHED_RUN: ${{ inputs.toolshed-run }}
     steps:
     - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
       with:
-        sparse-checkout: tools/oncall
+        sparse-checkout: |
+          tools/oncall
+          reviewers.yaml
+        sparse-checkout-cone-mode: false
         path: source
     - name: Whether it is there
       id: wanted
@@ -512,12 +517,14 @@ jobs:
         fi
         if [[ -n "$TOOLSHED_RUN" ]]; then
             echo "publish=true" >> "${GITHUB_OUTPUT}"
+            echo "oncall=true" >> "${GITHUB_OUTPUT}"
             exit 0
         fi
         if [[ -z "$ONCALL_RELEASE" || -z "$ONCALL_SHA256" ]]; then
             echo "::warning::No release of oncall is pinned"
             exit 0
         fi
+        echo "oncall=true" >> "${GITHUB_OUTPUT}"
         # What was published says what it was published from, and with.
         WANTED="${ONCALL_RELEASE} ${ONCALL_SHA256} $(sha256sum < source/tools/oncall/rotation.yaml | cut -d' ' -f1)"
         echo "of=${WANTED}" >> "${GITHUB_OUTPUT}"
@@ -526,13 +533,14 @@ jobs:
             echo "publish=true" >> "${GITHUB_OUTPUT}"
         fi
     - name: Fetch the released oncall
-      if: steps.wanted.outputs.publish && env.TOOLSHED_RUN == ''
+      if: steps.wanted.outputs.oncall && env.TOOLSHED_RUN == ''
       run: |
         curl -sSfL -o oncall \
             "https://github.com/envoyproxy/toolshed/releases/download/${ONCALL_RELEASE}/oncall-${ONCALL_VERSION}-amd64"
         echo "${ONCALL_SHA256}  oncall" | sha256sum -c
+        chmod +x oncall
     - name: Fetch oncall from a run of the toolshed's CI
-      if: steps.wanted.outputs.publish && env.TOOLSHED_RUN != ''
+      if: steps.wanted.outputs.oncall && env.TOOLSHED_RUN != ''
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
         pattern: rust-artifacts-oncall-*
@@ -542,7 +550,7 @@ jobs:
         run-id: ${{ env.TOOLSHED_RUN }}
         github-token: ${{ github.token }}
     - name: Unpack oncall from a run of the toolshed's CI
-      if: steps.wanted.outputs.publish && env.TOOLSHED_RUN != ''
+      if: steps.wanted.outputs.oncall && env.TOOLSHED_RUN != ''
       run: |
         shopt -s nullglob
         bins=(preview/oncall-*-amd64)
@@ -551,37 +559,146 @@ jobs:
             exit 1
         fi
         cp "${bins[0]}" oncall
+        chmod +x oncall
     - name: Publish the rotation
       id: publish
       if: steps.wanted.outputs.publish
       env:
         OF: ${{ steps.wanted.outputs.of }}
       run: |
-        chmod +x oncall
-        ./oncall publish source/tools/oncall/rotation.yaml rotation \
+        mkdir -p out
+        ./oncall publish source/tools/oncall/rotation.yaml out \
             --source "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/tools/oncall/rotation.yaml"
         # What it was published from, and with, which when it is to try it out is not what a
         # release is, so that it is published again by what is released.
-        echo "${OF:-toolshed-run ${TOOLSHED_RUN}}" > rotation/published.txt
+        echo "${OF:-toolshed-run ${TOOLSHED_RUN}}" > out/published.txt
         {
             echo "On-call today: \`$(./oncall who source/tools/oncall/rotation.yaml)\`"
             echo '```json'
-            cat rotation/rotation.json
+            cat out/rotation.json
             echo '```'
         } >> "${GITHUB_STEP_SUMMARY}"
         echo "published=true" >> "${GITHUB_OUTPUT}"
+    - name: What the on-call maintainer has to do
+      # The same lists `tools/repo/notify.py` posts to Slack: unassigned and stalled PRs, issues
+      # to triage, and runs waiting for approval. The output is public, so it only contains PR
+      # numbers, logins, times and titles.
+      id: tasks
+      if: steps.wanted.outputs.oncall
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+      run: |
+        # Check which options this `oncall` release supports (its usage text; it exits non-zero).
+        USAGE="$(./oncall 2>&1 || :)"
+        if ! grep -q '^  tasks ' <<< "$USAGE"; then
+            echo "::notice::Skipping the on-call task list: this oncall release has no tasks command"
+            exit 0
+        fi
+        mkdir -p out tasks
+        gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" > tasks/pulls.json &
+        pulls=$!
+        gh api --paginate "repos/${REPO}/issues?state=open&labels=triage&per_page=100" > tasks/issues.json &
+        issues=$!
+        # Runs waiting for a maintainer to approve them. GitHub reports some of these as pending
+        # rather than waiting, so pending runs with a deployment to approve are included.
+        approvals () {
+            local runs="repos/${REPO}/actions/workflows/request.yml/runs?per_page=100&status"
+            local pending id count ids=()
+            gh api --paginate "${runs}=waiting" || return
+            pending="$(gh api --paginate "${runs}=pending")" || return
+            for id in $(jq -r '.workflow_runs[].id' <<< "$pending"); do
+                count="$(gh api "repos/${REPO}/actions/runs/${id}/pending_deployments" --jq length)" || return
+                if [[ "$count" -gt 0 ]]; then
+                    ids+=("$id")
+                fi
+            done
+            jq -c --args '{workflow_runs: [.workflow_runs[] | select(.id | tostring | IN($ARGS.positional[]))]}' \
+                "${ids[@]}" <<< "$pending"
+        }
+        approvals > tasks/deploys.json &
+        deploys=$!
+        # Review state, comment counts and CI status of each open PR, which only GraphQL provides.
+        REVIEWS=()
+        if grep -q -- '--reviews' <<< "$USAGE"; then
+            gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
+                query($owner: String!, $name: String!, $endCursor: String) {
+                  repository(owner: $owner, name: $name) {
+                    pullRequests(states: OPEN, first: 25, after: $endCursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        number reviewDecision mergeable baseRefName
+                        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) {
+                          pageInfo { hasNextPage }
+                          nodes {
+                            ... on CheckRun {
+                              name status conclusion startedAt
+                              checkSuite { app { databaseId } workflowRun { workflow { databaseId } } } }
+                            ... on StatusContext { context state } } } } } } }
+                        comments { totalCount }
+                        reviewThreads { totalCount }
+                        latestOpinionatedReviews(first: 20) { pageInfo { hasNextPage } nodes { state author { login } } }
+                      }
+                    }
+                  }
+                }' > tasks/reviews.json &
+            reviews=$!
+            REVIEWS=(--reviews tasks/reviews.json)
+            # This check fails while a run waits for a maintainer to approve it.
+            if grep -q -- '--ci-waiting-check' <<< "$USAGE"; then
+                REVIEWS+=(--ci-waiting-check authorize)
+            fi
+        fi
+        wait "$pulls"
+        wait "$issues"
+        wait "$deploys"
+        # The GraphQL fetch often fails part way. Use whatever it returned, or carry on without
+        # review data if it returned nothing usable.
+        if [[ ${#REVIEWS[@]} -gt 0 ]] && ! wait "$reviews"; then
+            if [[ "$(head -c1 tasks/reviews.json)" == "{" ]]; then
+                echo "::warning::Some PR review data could not be fetched; using what was returned"
+            else
+                echo "::warning::PR review data could not be fetched; building the task list without it"
+                REVIEWS=()
+            fi
+        fi
+        # The required checks for each base branch, so PRs whose CI never ran show as "not run".
+        if [[ ${#REVIEWS[@]} -gt 0 ]] && grep -q -- '--ci-required-check' <<< "$USAGE"; then
+            checks='.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
+            for base in $(jq -r '.[].base.ref' tasks/pulls.json | sort -u); do
+                if ! required="$(gh api "repos/${REPO}/rules/branches/${base}" --jq "$checks")"; then
+                    echo "::warning::Could not fetch the required checks for ${base}"
+                    continue
+                fi
+                while read -r check; do
+                    if [[ -n "$check" ]]; then
+                        REVIEWS+=(--ci-required-check "${base}:${check}")
+                    fi
+                done <<< "$required"
+            done
+        fi
+        yq -r 'to_entries[] | select(.value.maintainer or .value["mobile-maintainer"]) | .key' source/reviewers.yaml > tasks/maintainers
+        ./oncall tasks --repo "$REPO" --out out/tasks.json \
+            --pulls tasks/pulls.json --issues tasks/issues.json \
+            --deploys tasks/deploys.json "${REVIEWS[@]}" \
+            --maintainers tasks/maintainers \
+            --skip-author 'dependabot[bot]' --waiting-label-prefix waiting --owned-label contrib \
+            --slo-hours 24 --slo-monday-hours 72 --stalled-after-hours 36
+        jq -r '"On-call tasks: \(.unassigned | length) unassigned, \(.stalled | length) stalled, "
+               + "\(.triage | length) to triage, \(.deploys | length) to approve"' \
+            out/tasks.json >> "${GITHUB_STEP_SUMMARY}"
+        echo "tasks=true" >> "${GITHUB_OUTPUT}"
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-      if: steps.publish.outputs.published
+      if: steps.publish.outputs.published || steps.tasks.outputs.tasks
       with:
-        name: oncall-rotation
-        path: rotation
+        name: oncall
+        path: out
         retention-days: 1
 
   oncall-upload:
-    # Kept beside the CI site, which reads it from `../oncall/`. Separate from publishing it so
-    # that only this job sees the key.
+    # The CI site reads these from `../oncall/`. A separate job, so only it has the GCP key.
     needs: oncall
-    if: needs.oncall.outputs.published
+    if: needs.oncall.outputs.published || needs.oncall.outputs.tasks
     concurrency:
       group: ${{ github.workflow }}-oncall-upload
       cancel-in-progress: false
@@ -591,11 +708,13 @@ jobs:
     timeout-minutes: 5
     env:
       BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
+      PUBLISHED: ${{ needs.oncall.outputs.published }}
+      TASKS: ${{ needs.oncall.outputs.tasks }}
     steps:
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
-        name: oncall-rotation
-        path: rotation
+        name: oncall
+        path: oncall
     - name: Validate what is to be uploaded
       run: |
         if [[ -z "$BUCKET" ]]; then
@@ -604,14 +723,25 @@ jobs:
         fi
         # Only these files, as what is uploaded is read with the bucket's key, and a link could
         # point at anything on the runner, the key included.
-        others="$(find rotation -mindepth 1 \
-                      ! \( -type f \( -name rotation.json -o -name rotation.ics -o -name published.txt \) \))"
-        if [[ -n "$others" || ! -f rotation/rotation.json || ! -f rotation/rotation.ics || ! -f rotation/published.txt ]]; then
-            echo "::error::Expected rotation.json, rotation.ics and published.txt, and found: ${others//$'\n'/, }"
+        others="$(find oncall -mindepth 1 \
+                      ! \( -type f \( -name rotation.json -o -name rotation.ics -o -name published.txt -o -name tasks.json \) \))"
+        if [[ -n "$others" ]]; then
+            echo "::error::Expected rotation.json, rotation.ics, published.txt and tasks.json, and found: ${others//$'\n'/, }"
             exit 1
         fi
-        jq -e '(.rotation | length) > 0' rotation/rotation.json > /dev/null
-        grep -q '^BEGIN:VCALENDAR' rotation/rotation.ics
+        if [[ "$PUBLISHED" == "true" ]]; then
+            if [[ ! -f oncall/rotation.json || ! -f oncall/rotation.ics || ! -f oncall/published.txt ]]; then
+                echo "::error::Expected rotation.json, rotation.ics and published.txt"
+                exit 1
+            fi
+            jq -e '(.rotation | length) > 0' oncall/rotation.json > /dev/null
+            grep -q '^BEGIN:VCALENDAR' oncall/rotation.ics
+        fi
+        if [[ "$TASKS" == "true" ]]; then
+            jq -e '(.repo | type) == "string"
+                   and ([.unassigned, .stalled, .triage, .deploys] | all(type == "array"))' \
+                oncall/tasks.json > /dev/null
+        fi
     - uses: *ts-gcp-setup
       with:
         key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
@@ -620,13 +750,29 @@ jobs:
         URL="gs://${BUCKET}/oncall"
         # Short-lived in caches, as each is replaced in place.
         CACHE="public, max-age=60"
-        gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-            rotation/rotation.json "${URL}/rotation.json"
-        gcloud storage cp --content-type=text/calendar --cache-control="$CACHE" \
-            rotation/rotation.ics "${URL}/rotation.ics"
+        # Uploaded in parallel; any failed upload fails the step.
+        pids=()
+        if [[ "$TASKS" == "true" ]]; then
+            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                oncall/tasks.json "${URL}/tasks.json" &
+            pids+=($!)
+        fi
+        if [[ "$PUBLISHED" == "true" ]]; then
+            gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
+                oncall/rotation.json "${URL}/rotation.json" &
+            pids+=($!)
+            gcloud storage cp --content-type=text/calendar --cache-control="$CACHE" \
+                oncall/rotation.ics "${URL}/rotation.ics" &
+            pids+=($!)
+        fi
+        for pid in "${pids[@]}"; do
+            wait "$pid"
+        done
         # Last, as it says that the rest is there.
-        gcloud storage cp --content-type=text/plain --cache-control=no-cache \
-            rotation/published.txt "${URL}/published.txt"
+        if [[ "$PUBLISHED" == "true" ]]; then
+            gcloud storage cp --content-type=text/plain --cache-control=no-cache \
+                oncall/published.txt "${URL}/published.txt"
+        fi
         echo "Uploaded to \`${URL}\`" >> "${GITHUB_STEP_SUMMARY}"
 
   site:
@@ -677,7 +823,7 @@ jobs:
       run: |
         mkdir -p site
         curl -sSfL -o site.tar.gz \
-            "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/ci-site-${CI_SITE_VERSION}.tar.gz"
+            "https://github.com/envoyproxy/toolshed/releases/download/${CI_SITE_RELEASE}/crusti-${CI_SITE_VERSION}.tar.gz"
         echo "${CI_SITE_SHA256}  site.tar.gz" | sha256sum -c
         tar xzf site.tar.gz -C site
         echo "${CI_SITE_RELEASE} ${CI_SITE_SHA256}" > site/ci/release.txt
@@ -685,7 +831,8 @@ jobs:
       if: steps.wanted.outputs.deploy && env.TOOLSHED_RUN != ''
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
       with:
-        pattern: rust-artifacts-ci-site-*
+        # Older toolshed runs name the artifact ci-site.
+        pattern: rust-artifacts-{ci-site,crusti}-*
         merge-multiple: true
         path: preview
         repository: envoyproxy/toolshed
@@ -696,7 +843,7 @@ jobs:
       run: |
         mkdir -p site
         shopt -s nullglob
-        tarballs=(preview/ci-site-*.tar.gz)
+        tarballs=(preview/{ci-site,crusti}-*.tar.gz)
         if [[ ${#tarballs[@]} -ne 1 ]]; then
             echo "::error::Expected one site in the run's artifacts, found ${#tarballs[@]}"
             exit 1
