@@ -4,6 +4,12 @@ use std::num::NonZero;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
+// The tests in this file run in parallel, each on its own thread, so a process-wide static that a
+// mock callback reads or writes is shared by every test that reaches that callback. Keep new mock
+// state in `thread_local!`. State that a test hands to another thread cannot be per thread: guard
+// it with a lock, as STAT_SINK_TEST_LOCK does, or key it by an ID that only one test holds, as
+// RESOURCE_MONITOR_SCHEDULER_EVENTS does.
+
 #[test]
 fn test_loggers() {
   // Test that the loggers are defined and can be used during the unit tests, i.e., not trying to
@@ -1443,17 +1449,20 @@ struct ListenerFilterMetricEntry {
   value: u64,
 }
 
-static LISTENER_FILTER_COUNTERS: std::sync::Mutex<Vec<ListenerFilterMetricEntry>> =
-  std::sync::Mutex::new(Vec::new());
-static LISTENER_FILTER_GAUGES: std::sync::Mutex<Vec<ListenerFilterMetricEntry>> =
-  std::sync::Mutex::new(Vec::new());
-static LISTENER_FILTER_HISTOGRAMS: std::sync::Mutex<Vec<ListenerFilterMetricEntry>> =
-  std::sync::Mutex::new(Vec::new());
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's metrics.
+  static LISTENER_FILTER_COUNTERS: std::cell::RefCell<Vec<ListenerFilterMetricEntry>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static LISTENER_FILTER_GAUGES: std::cell::RefCell<Vec<ListenerFilterMetricEntry>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static LISTENER_FILTER_HISTOGRAMS: std::cell::RefCell<Vec<ListenerFilterMetricEntry>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
 
 fn reset_listener_filter_metrics() {
-  LISTENER_FILTER_COUNTERS.lock().unwrap().clear();
-  LISTENER_FILTER_GAUGES.lock().unwrap().clear();
-  LISTENER_FILTER_HISTOGRAMS.lock().unwrap().clear();
+  LISTENER_FILTER_COUNTERS.with_borrow_mut(Vec::clear);
+  LISTENER_FILTER_GAUGES.with_borrow_mut(Vec::clear);
+  LISTENER_FILTER_HISTOGRAMS.with_borrow_mut(Vec::clear);
 }
 
 #[no_mangle]
@@ -1468,11 +1477,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_config_define_co
       name.length,
     ))
   };
-  let mut counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
-  let id = counters.len();
-  counters.push(ListenerFilterMetricEntry {
-    name: name_str.to_string(),
-    value: 0,
+  let id = LISTENER_FILTER_COUNTERS.with_borrow_mut(|counters| {
+    let id = counters.len();
+    counters.push(ListenerFilterMetricEntry {
+      name: name_str.to_string(),
+      value: 0,
+    });
+    id
   });
   unsafe {
     *counter_id_ptr = id;
@@ -1486,12 +1497,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_increment_counte
   id: usize,
   value: u64,
 ) -> abi::envoy_dynamic_module_type_metrics_result {
-  let mut counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
-  if id >= counters.len() {
-    return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
-  }
-  counters[id].value += value;
-  abi::envoy_dynamic_module_type_metrics_result::Success
+  LISTENER_FILTER_COUNTERS.with_borrow_mut(|counters| {
+    if id >= counters.len() {
+      return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
+    }
+    counters[id].value += value;
+    abi::envoy_dynamic_module_type_metrics_result::Success
+  })
 }
 
 #[no_mangle]
@@ -1506,11 +1518,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_config_define_ga
       name.length,
     ))
   };
-  let mut gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
-  let id = gauges.len();
-  gauges.push(ListenerFilterMetricEntry {
-    name: name_str.to_string(),
-    value: 0,
+  let id = LISTENER_FILTER_GAUGES.with_borrow_mut(|gauges| {
+    let id = gauges.len();
+    gauges.push(ListenerFilterMetricEntry {
+      name: name_str.to_string(),
+      value: 0,
+    });
+    id
   });
   unsafe {
     *gauge_id_ptr = id;
@@ -1524,12 +1538,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_set_gauge(
   id: usize,
   value: u64,
 ) -> abi::envoy_dynamic_module_type_metrics_result {
-  let mut gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
-  if id >= gauges.len() {
-    return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
-  }
-  gauges[id].value = value;
-  abi::envoy_dynamic_module_type_metrics_result::Success
+  LISTENER_FILTER_GAUGES.with_borrow_mut(|gauges| {
+    if id >= gauges.len() {
+      return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
+    }
+    gauges[id].value = value;
+    abi::envoy_dynamic_module_type_metrics_result::Success
+  })
 }
 
 #[no_mangle]
@@ -1538,12 +1553,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_increment_gauge(
   id: usize,
   value: u64,
 ) -> abi::envoy_dynamic_module_type_metrics_result {
-  let mut gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
-  if id >= gauges.len() {
-    return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
-  }
-  gauges[id].value += value;
-  abi::envoy_dynamic_module_type_metrics_result::Success
+  LISTENER_FILTER_GAUGES.with_borrow_mut(|gauges| {
+    if id >= gauges.len() {
+      return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
+    }
+    gauges[id].value += value;
+    abi::envoy_dynamic_module_type_metrics_result::Success
+  })
 }
 
 #[no_mangle]
@@ -1552,12 +1568,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_decrement_gauge(
   id: usize,
   value: u64,
 ) -> abi::envoy_dynamic_module_type_metrics_result {
-  let mut gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
-  if id >= gauges.len() {
-    return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
-  }
-  gauges[id].value = gauges[id].value.saturating_sub(value);
-  abi::envoy_dynamic_module_type_metrics_result::Success
+  LISTENER_FILTER_GAUGES.with_borrow_mut(|gauges| {
+    if id >= gauges.len() {
+      return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
+    }
+    gauges[id].value = gauges[id].value.saturating_sub(value);
+    abi::envoy_dynamic_module_type_metrics_result::Success
+  })
 }
 
 #[no_mangle]
@@ -1572,11 +1589,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_config_define_hi
       name.length,
     ))
   };
-  let mut histograms = LISTENER_FILTER_HISTOGRAMS.lock().unwrap();
-  let id = histograms.len();
-  histograms.push(ListenerFilterMetricEntry {
-    name: name_str.to_string(),
-    value: 0,
+  let id = LISTENER_FILTER_HISTOGRAMS.with_borrow_mut(|histograms| {
+    let id = histograms.len();
+    histograms.push(ListenerFilterMetricEntry {
+      name: name_str.to_string(),
+      value: 0,
+    });
+    id
   });
   unsafe {
     *histogram_id_ptr = id;
@@ -1590,12 +1609,13 @@ pub extern "C" fn envoy_dynamic_module_callback_listener_filter_record_histogram
   id: usize,
   value: u64,
 ) -> abi::envoy_dynamic_module_type_metrics_result {
-  let mut histograms = LISTENER_FILTER_HISTOGRAMS.lock().unwrap();
-  if id >= histograms.len() {
-    return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
-  }
-  histograms[id].value = value;
-  abi::envoy_dynamic_module_type_metrics_result::Success
+  LISTENER_FILTER_HISTOGRAMS.with_borrow_mut(|histograms| {
+    if id >= histograms.len() {
+      return abi::envoy_dynamic_module_type_metrics_result::MetricNotFound;
+    }
+    histograms[id].value = value;
+    abi::envoy_dynamic_module_type_metrics_result::Success
+  })
 }
 
 // =============================================================================
@@ -1614,12 +1634,11 @@ fn test_listener_filter_config_define_and_increment_counter() {
   let counter_id = counter_id.unwrap();
 
   // Verify the counter was registered with the correct name.
-  {
-    let counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
+  LISTENER_FILTER_COUNTERS.with_borrow(|counters| {
     assert_eq!(1, counters.len());
     assert_eq!("test_counter", counters[0].name);
     assert_eq!(0, counters[0].value);
-  }
+  });
 
   // Increment the counter via the filter.
   let filter = EnvoyListenerFilterImpl {
@@ -1629,19 +1648,17 @@ fn test_listener_filter_config_define_and_increment_counter() {
   assert!(result.is_ok());
 
   // Verify the counter value was incremented.
-  {
-    let counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
+  LISTENER_FILTER_COUNTERS.with_borrow(|counters| {
     assert_eq!(5, counters[0].value);
-  }
+  });
 
   // Increment again.
   let result = filter.increment_counter(counter_id, 3);
   assert!(result.is_ok());
 
-  {
-    let counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
+  LISTENER_FILTER_COUNTERS.with_borrow(|counters| {
     assert_eq!(8, counters[0].value);
-  }
+  });
 }
 
 #[test]
@@ -1660,10 +1677,11 @@ fn test_listener_filter_config_define_multiple_counters() {
   filter.increment_counter(id1, 10).unwrap();
   filter.increment_counter(id2, 20).unwrap();
 
-  let counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
-  assert_eq!(2, counters.len());
-  assert_eq!(10, counters[0].value);
-  assert_eq!(20, counters[1].value);
+  LISTENER_FILTER_COUNTERS.with_borrow(|counters| {
+    assert_eq!(2, counters.len());
+    assert_eq!(10, counters[0].value);
+    assert_eq!(20, counters[1].value);
+  });
 }
 
 #[test]
@@ -1717,31 +1735,27 @@ fn test_listener_filter_config_define_and_manipulate_gauge() {
 
   // Set gauge value.
   filter.set_gauge(gauge_id, 42).unwrap();
-  {
-    let gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
+  LISTENER_FILTER_GAUGES.with_borrow(|gauges| {
     assert_eq!(42, gauges[0].value);
-  }
+  });
 
   // Increase gauge.
   filter.increase_gauge(gauge_id, 8).unwrap();
-  {
-    let gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
+  LISTENER_FILTER_GAUGES.with_borrow(|gauges| {
     assert_eq!(50, gauges[0].value);
-  }
+  });
 
   // Decrease gauge.
   filter.decrease_gauge(gauge_id, 10).unwrap();
-  {
-    let gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
+  LISTENER_FILTER_GAUGES.with_borrow(|gauges| {
     assert_eq!(40, gauges[0].value);
-  }
+  });
 
   // Set gauge to a new value.
   filter.set_gauge(gauge_id, 0).unwrap();
-  {
-    let gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
+  LISTENER_FILTER_GAUGES.with_borrow(|gauges| {
     assert_eq!(0, gauges[0].value);
-  }
+  });
 }
 
 #[test]
@@ -1773,10 +1787,9 @@ fn test_listener_filter_gauge_decrease_saturates_at_zero() {
   // Set gauge to 5 and decrease by 10 - should saturate at 0.
   filter.set_gauge(gauge_id, 5).unwrap();
   filter.decrease_gauge(gauge_id, 10).unwrap();
-  {
-    let gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
+  LISTENER_FILTER_GAUGES.with_borrow(|gauges| {
     assert_eq!(0, gauges[0].value);
-  }
+  });
 }
 
 #[test]
@@ -1794,17 +1807,15 @@ fn test_listener_filter_config_define_and_record_histogram() {
 
   // Record a value in the histogram.
   filter.record_histogram_value(histogram_id, 100).unwrap();
-  {
-    let histograms = LISTENER_FILTER_HISTOGRAMS.lock().unwrap();
+  LISTENER_FILTER_HISTOGRAMS.with_borrow(|histograms| {
     assert_eq!(100, histograms[0].value);
-  }
+  });
 
   // Record another value.
   filter.record_histogram_value(histogram_id, 250).unwrap();
-  {
-    let histograms = LISTENER_FILTER_HISTOGRAMS.lock().unwrap();
+  LISTENER_FILTER_HISTOGRAMS.with_borrow(|histograms| {
     assert_eq!(250, histograms[0].value);
-  }
+  });
 }
 
 #[test]
@@ -1841,21 +1852,18 @@ fn test_listener_filter_define_all_metric_types() {
   filter.record_histogram_value(histogram_id, 100).unwrap();
 
   // Verify all values.
-  {
-    let counters = LISTENER_FILTER_COUNTERS.lock().unwrap();
+  LISTENER_FILTER_COUNTERS.with_borrow(|counters| {
     assert_eq!(1, counters[0].value);
     assert_eq!("my_counter", counters[0].name);
-  }
-  {
-    let gauges = LISTENER_FILTER_GAUGES.lock().unwrap();
+  });
+  LISTENER_FILTER_GAUGES.with_borrow(|gauges| {
     assert_eq!(42, gauges[0].value);
     assert_eq!("my_gauge", gauges[0].name);
-  }
-  {
-    let histograms = LISTENER_FILTER_HISTOGRAMS.lock().unwrap();
+  });
+  LISTENER_FILTER_HISTOGRAMS.with_borrow(|histograms| {
     assert_eq!(100, histograms[0].value);
     assert_eq!("my_histogram", histograms[0].name);
-  }
+  });
 }
 
 // =============================================================================
@@ -2071,10 +2079,14 @@ struct StoredOption {
   int_value: Option<i64>,
 }
 
-static STORED_OPTIONS: std::sync::Mutex<Vec<StoredOption>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's socket options.
+  static STORED_OPTIONS: std::cell::RefCell<Vec<StoredOption>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+}
 
 fn reset_socket_options() {
-  STORED_OPTIONS.lock().unwrap().clear();
+  STORED_OPTIONS.with_borrow_mut(Vec::clear);
 }
 
 #[no_mangle]
@@ -2085,12 +2097,14 @@ pub extern "C" fn envoy_dynamic_module_callback_network_set_socket_option_int(
   state: abi::envoy_dynamic_module_type_socket_option_state,
   value: i64,
 ) -> bool {
-  STORED_OPTIONS.lock().unwrap().push(StoredOption {
-    level,
-    name,
-    state,
-    value: None,
-    int_value: Some(value),
+  STORED_OPTIONS.with_borrow_mut(|options| {
+    options.push(StoredOption {
+      level,
+      name,
+      state,
+      value: None,
+      int_value: Some(value),
+    });
   });
   true
 }
@@ -2104,12 +2118,14 @@ pub extern "C" fn envoy_dynamic_module_callback_network_set_socket_option_bytes(
   value: abi::envoy_dynamic_module_type_module_buffer,
 ) -> bool {
   let slice = unsafe { std::slice::from_raw_parts(value.ptr as *const u8, value.length) };
-  STORED_OPTIONS.lock().unwrap().push(StoredOption {
-    level,
-    name,
-    state,
-    value: Some(slice.to_vec()),
-    int_value: None,
+  STORED_OPTIONS.with_borrow_mut(|options| {
+    options.push(StoredOption {
+      level,
+      name,
+      state,
+      value: Some(slice.to_vec()),
+      int_value: None,
+    });
   });
   true
 }
@@ -2122,19 +2138,20 @@ pub extern "C" fn envoy_dynamic_module_callback_network_get_socket_option_int(
   state: abi::envoy_dynamic_module_type_socket_option_state,
   value_out: *mut i64,
 ) -> bool {
-  let options = STORED_OPTIONS.lock().unwrap();
-  options.iter().any(|opt| {
-    if opt.level == level && opt.name == name && opt.state == state {
-      if let Some(v) = opt.int_value {
-        if !value_out.is_null() {
-          unsafe {
-            *value_out = v;
+  STORED_OPTIONS.with_borrow(|options| {
+    options.iter().any(|opt| {
+      if opt.level == level && opt.name == name && opt.state == state {
+        if let Some(v) = opt.int_value {
+          if !value_out.is_null() {
+            unsafe {
+              *value_out = v;
+            }
           }
+          return true;
         }
-        return true;
       }
-    }
-    false
+      false
+    })
   })
 }
 
@@ -2146,20 +2163,21 @@ pub extern "C" fn envoy_dynamic_module_callback_network_get_socket_option_bytes(
   state: abi::envoy_dynamic_module_type_socket_option_state,
   value_out: *mut abi::envoy_dynamic_module_type_envoy_buffer,
 ) -> bool {
-  let options = STORED_OPTIONS.lock().unwrap();
-  options.iter().any(|opt| {
-    if opt.level == level && opt.name == name && opt.state == state {
-      if let Some(ref bytes) = opt.value {
-        if !value_out.is_null() {
-          unsafe {
-            (*value_out).ptr = bytes.as_ptr() as *const _;
-            (*value_out).length = bytes.len();
+  STORED_OPTIONS.with_borrow(|options| {
+    options.iter().any(|opt| {
+      if opt.level == level && opt.name == name && opt.state == state {
+        if let Some(ref bytes) = opt.value {
+          if !value_out.is_null() {
+            unsafe {
+              (*value_out).ptr = bytes.as_ptr() as *const _;
+              (*value_out).length = bytes.len();
+            }
           }
+          return true;
         }
-        return true;
       }
-    }
-    false
+      false
+    })
   })
 }
 
@@ -2167,7 +2185,7 @@ pub extern "C" fn envoy_dynamic_module_callback_network_get_socket_option_bytes(
 pub extern "C" fn envoy_dynamic_module_callback_network_get_socket_options_size(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> usize {
-  STORED_OPTIONS.lock().unwrap().len()
+  STORED_OPTIONS.with_borrow(Vec::len)
 }
 
 #[no_mangle]
@@ -2178,36 +2196,37 @@ pub extern "C" fn envoy_dynamic_module_callback_network_get_socket_options(
   if options_out.is_null() {
     return;
   }
-  let options = STORED_OPTIONS.lock().unwrap();
-  let mut written = 0usize;
-  for opt in options.iter() {
-    unsafe {
-      let out = options_out.add(written);
-      (*out).level = opt.level;
-      (*out).name = opt.name;
-      (*out).state = opt.state;
-      match opt.int_value {
-        Some(v) => {
-          (*out).value_type = abi::envoy_dynamic_module_type_socket_option_value_type::Int;
-          (*out).int_value = v;
-          (*out).byte_value.ptr = std::ptr::null();
-          (*out).byte_value.length = 0;
-        },
-        None => {
-          (*out).value_type = abi::envoy_dynamic_module_type_socket_option_value_type::Bytes;
-          if let Some(ref bytes) = opt.value {
-            (*out).byte_value.ptr = bytes.as_ptr() as *const _;
-            (*out).byte_value.length = bytes.len();
-          } else {
+  STORED_OPTIONS.with_borrow(|options| {
+    let mut written = 0usize;
+    for opt in options.iter() {
+      unsafe {
+        let out = options_out.add(written);
+        (*out).level = opt.level;
+        (*out).name = opt.name;
+        (*out).state = opt.state;
+        match opt.int_value {
+          Some(v) => {
+            (*out).value_type = abi::envoy_dynamic_module_type_socket_option_value_type::Int;
+            (*out).int_value = v;
             (*out).byte_value.ptr = std::ptr::null();
             (*out).byte_value.length = 0;
-          }
-          (*out).int_value = 0;
-        },
+          },
+          None => {
+            (*out).value_type = abi::envoy_dynamic_module_type_socket_option_value_type::Bytes;
+            if let Some(ref bytes) = opt.value {
+              (*out).byte_value.ptr = bytes.as_ptr() as *const _;
+              (*out).byte_value.length = bytes.len();
+            } else {
+              (*out).byte_value.ptr = std::ptr::null();
+              (*out).byte_value.length = 0;
+            }
+            (*out).int_value = 0;
+          },
+        }
       }
+      written += 1;
     }
-    written += 1;
-  }
+  })
 }
 
 #[test]
@@ -2446,15 +2465,18 @@ struct MockClusterHostCount {
   degraded: usize,
 }
 
-static MOCK_CLUSTER_HOST_COUNT: std::sync::Mutex<Option<MockClusterHostCount>> =
-  std::sync::Mutex::new(None);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's host counts.
+  static MOCK_CLUSTER_HOST_COUNT: std::cell::RefCell<Option<MockClusterHostCount>> =
+    const { std::cell::RefCell::new(None) };
+}
 
 fn reset_cluster_host_count_mock() {
-  *MOCK_CLUSTER_HOST_COUNT.lock().unwrap() = None;
+  MOCK_CLUSTER_HOST_COUNT.set(None);
 }
 
 fn set_cluster_host_count_mock(count: MockClusterHostCount) {
-  *MOCK_CLUSTER_HOST_COUNT.lock().unwrap() = Some(count);
+  MOCK_CLUSTER_HOST_COUNT.set(Some(count));
 }
 
 #[no_mangle]
@@ -2466,8 +2488,7 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_cluster_host_
   healthy_count: *mut usize,
   degraded_count: *mut usize,
 ) -> bool {
-  let guard = MOCK_CLUSTER_HOST_COUNT.lock().unwrap();
-  match &*guard {
+  MOCK_CLUSTER_HOST_COUNT.with_borrow(|mock| match mock {
     Some(count) => {
       if !total_count.is_null() {
         unsafe {
@@ -2487,7 +2508,7 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_cluster_host_
       true
     },
     None => false,
-  }
+  })
 }
 
 #[test]
@@ -2535,30 +2556,37 @@ struct MockUpstreamHost {
   cluster_name: Option<String>,
 }
 
-static MOCK_UPSTREAM_HOST: std::sync::Mutex<Option<MockUpstreamHost>> = std::sync::Mutex::new(None);
-static MOCK_UPSTREAM_CONNECTION_ID: std::sync::atomic::AtomicU64 =
-  std::sync::atomic::AtomicU64::new(0);
-static MOCK_START_TLS_RESULT: std::sync::atomic::AtomicBool =
-  std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's upstream host.
+  static MOCK_UPSTREAM_HOST: std::cell::RefCell<Option<MockUpstreamHost>> =
+    const { std::cell::RefCell::new(None) };
+  static MOCK_UPSTREAM_CONNECTION_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  static MOCK_START_TLS_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn reset_upstream_host_mock() {
-  *MOCK_UPSTREAM_HOST.lock().unwrap() = None;
-  MOCK_UPSTREAM_CONNECTION_ID.store(0, std::sync::atomic::Ordering::SeqCst);
-  MOCK_START_TLS_RESULT.store(false, std::sync::atomic::Ordering::SeqCst);
+  MOCK_UPSTREAM_HOST.set(None);
+  MOCK_UPSTREAM_CONNECTION_ID.set(0);
+  MOCK_START_TLS_RESULT.set(false);
 }
 
 fn set_upstream_host_mock(host: MockUpstreamHost) {
-  *MOCK_UPSTREAM_HOST.lock().unwrap() = Some(host);
+  MOCK_UPSTREAM_HOST.set(Some(host));
 }
 
 fn set_start_tls_result(result: bool) {
-  MOCK_START_TLS_RESULT.store(result, std::sync::atomic::Ordering::SeqCst);
+  MOCK_START_TLS_RESULT.set(result);
 }
 
-// Keep a static buffer for the address string to ensure it remains valid.
-static MOCK_ADDRESS_BUFFER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-static MOCK_HOSTNAME_BUFFER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-static MOCK_CLUSTER_BUFFER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+// Keep a buffer for the address string to ensure it remains valid.
+thread_local! {
+  static MOCK_ADDRESS_BUFFER: std::cell::RefCell<String> =
+    const { std::cell::RefCell::new(String::new()) };
+  static MOCK_HOSTNAME_BUFFER: std::cell::RefCell<String> =
+    const { std::cell::RefCell::new(String::new()) };
+  static MOCK_CLUSTER_BUFFER: std::cell::RefCell<String> =
+    const { std::cell::RefCell::new(String::new()) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_upstream_host_address(
@@ -2566,18 +2594,19 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_upstream_host
   address_out: *mut abi::envoy_dynamic_module_type_envoy_buffer,
   port_out: *mut u32,
 ) -> bool {
-  let guard = MOCK_UPSTREAM_HOST.lock().unwrap();
-  match &*guard {
+  let mock = MOCK_UPSTREAM_HOST.with_borrow(Clone::clone);
+  match &mock {
     Some(host) => match &host.address {
       Some(addr) => {
         // Store address in static buffer to maintain lifetime.
-        let mut buf = MOCK_ADDRESS_BUFFER.lock().unwrap();
-        *buf = addr.clone();
-        unsafe {
-          (*address_out).ptr = buf.as_ptr() as *const _;
-          (*address_out).length = buf.len();
-          *port_out = host.port;
-        }
+        MOCK_ADDRESS_BUFFER.with_borrow_mut(|buf| {
+          *buf = addr.clone();
+          unsafe {
+            (*address_out).ptr = buf.as_ptr() as *const _;
+            (*address_out).length = buf.len();
+            *port_out = host.port;
+          }
+        });
         true
       },
       None => {
@@ -2605,17 +2634,18 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_upstream_host
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   hostname_out: *mut abi::envoy_dynamic_module_type_envoy_buffer,
 ) -> bool {
-  let guard = MOCK_UPSTREAM_HOST.lock().unwrap();
-  match &*guard {
+  let mock = MOCK_UPSTREAM_HOST.with_borrow(Clone::clone);
+  match &mock {
     Some(host) => match &host.hostname {
       Some(hostname) if !hostname.is_empty() => {
         // Store hostname in static buffer to maintain lifetime.
-        let mut buf = MOCK_HOSTNAME_BUFFER.lock().unwrap();
-        *buf = hostname.clone();
-        unsafe {
-          (*hostname_out).ptr = buf.as_ptr() as *const _;
-          (*hostname_out).length = buf.len();
-        }
+        MOCK_HOSTNAME_BUFFER.with_borrow_mut(|buf| {
+          *buf = hostname.clone();
+          unsafe {
+            (*hostname_out).ptr = buf.as_ptr() as *const _;
+            (*hostname_out).length = buf.len();
+          }
+        });
         true
       },
       _ => {
@@ -2641,17 +2671,18 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_upstream_host
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   cluster_name_out: *mut abi::envoy_dynamic_module_type_envoy_buffer,
 ) -> bool {
-  let guard = MOCK_UPSTREAM_HOST.lock().unwrap();
-  match &*guard {
+  let mock = MOCK_UPSTREAM_HOST.with_borrow(Clone::clone);
+  match &mock {
     Some(host) => match &host.cluster_name {
       Some(cluster) => {
         // Store cluster name in static buffer to maintain lifetime.
-        let mut buf = MOCK_CLUSTER_BUFFER.lock().unwrap();
-        *buf = cluster.clone();
-        unsafe {
-          (*cluster_name_out).ptr = buf.as_ptr() as *const _;
-          (*cluster_name_out).length = buf.len();
-        }
+        MOCK_CLUSTER_BUFFER.with_borrow_mut(|buf| {
+          *buf = cluster.clone();
+          unsafe {
+            (*cluster_name_out).ptr = buf.as_ptr() as *const _;
+            (*cluster_name_out).length = buf.len();
+          }
+        });
         true
       },
       None => {
@@ -2676,28 +2707,28 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_upstream_host
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_has_upstream_host(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
-  MOCK_UPSTREAM_HOST.lock().unwrap().is_some()
+  MOCK_UPSTREAM_HOST.with_borrow(Option::is_some)
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_upstream_connection_id(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> u64 {
-  MOCK_UPSTREAM_CONNECTION_ID.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_UPSTREAM_CONNECTION_ID.get()
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_start_downstream_secure_transport(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
-  MOCK_START_TLS_RESULT.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_START_TLS_RESULT.get()
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
-  MOCK_START_TLS_RESULT.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_START_TLS_RESULT.get()
 }
 
 // =============================================================================
@@ -2866,7 +2897,7 @@ fn test_has_upstream_host_false() {
 #[test]
 fn test_get_upstream_connection_id() {
   reset_upstream_host_mock();
-  MOCK_UPSTREAM_CONNECTION_ID.store(54321, std::sync::atomic::Ordering::SeqCst);
+  MOCK_UPSTREAM_CONNECTION_ID.set(54321);
 
   let filter = EnvoyNetworkFilterImpl {
     raw: std::ptr::null_mut(),
@@ -2886,31 +2917,33 @@ fn test_get_upstream_connection_id_unavailable() {
   assert_eq!(filter.get_upstream_connection_id(), None);
 }
 
-static MOCK_HTTP_UPSTREAM_CONNECTION_ID: std::sync::atomic::AtomicU64 =
-  std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's connection ID.
+  static MOCK_HTTP_UPSTREAM_CONNECTION_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_get_upstream_connection_id(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
 ) -> u64 {
-  MOCK_HTTP_UPSTREAM_CONNECTION_ID.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_HTTP_UPSTREAM_CONNECTION_ID.get()
 }
 
 #[test]
 fn test_http_get_upstream_connection_id() {
-  MOCK_HTTP_UPSTREAM_CONNECTION_ID.store(98765, std::sync::atomic::Ordering::SeqCst);
+  MOCK_HTTP_UPSTREAM_CONNECTION_ID.set(98765);
 
   let filter = http::EnvoyHttpFilterImpl {
     raw_ptr: std::ptr::null_mut(),
   };
 
   assert_eq!(filter.get_upstream_connection_id(), NonZero::new(98765));
-  MOCK_HTTP_UPSTREAM_CONNECTION_ID.store(0, std::sync::atomic::Ordering::SeqCst);
+  MOCK_HTTP_UPSTREAM_CONNECTION_ID.set(0);
 }
 
 #[test]
 fn test_http_get_upstream_connection_id_unavailable() {
-  MOCK_HTTP_UPSTREAM_CONNECTION_ID.store(0, std::sync::atomic::Ordering::SeqCst);
+  MOCK_HTTP_UPSTREAM_CONNECTION_ID.set(0);
 
   let filter = http::EnvoyHttpFilterImpl {
     raw_ptr: std::ptr::null_mut(),
@@ -3778,39 +3811,43 @@ fn test_network_get_dynamic_metadata_string_none() {
 // Connection State and Flow Control FFI stubs for testing.
 // =============================================================================
 
-static MOCK_CONNECTION_STATE: std::sync::Mutex<
-  abi::envoy_dynamic_module_type_network_connection_state,
-> = std::sync::Mutex::new(abi::envoy_dynamic_module_type_network_connection_state::Open);
-static MOCK_HALF_CLOSE_ENABLED: AtomicBool = AtomicBool::new(false);
-static MOCK_READ_ENABLED: AtomicBool = AtomicBool::new(true);
-static MOCK_BUFFER_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static MOCK_ABOVE_HIGH_WATERMARK: AtomicBool = AtomicBool::new(false);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's connection state.
+  static MOCK_CONNECTION_STATE: std::cell::Cell<
+    abi::envoy_dynamic_module_type_network_connection_state,
+  > = const {
+    std::cell::Cell::new(abi::envoy_dynamic_module_type_network_connection_state::Open)
+  };
+  static MOCK_HALF_CLOSE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static MOCK_READ_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+  static MOCK_BUFFER_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+  static MOCK_ABOVE_HIGH_WATERMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn set_mock_connection_state(state: abi::envoy_dynamic_module_type_network_connection_state) {
-  *MOCK_CONNECTION_STATE.lock().unwrap() = state;
+  MOCK_CONNECTION_STATE.set(state);
 }
 
 fn reset_mock_connection_state() {
-  *MOCK_CONNECTION_STATE.lock().unwrap() =
-    abi::envoy_dynamic_module_type_network_connection_state::Open;
-  MOCK_HALF_CLOSE_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
-  MOCK_READ_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
-  MOCK_BUFFER_LIMIT.store(0, std::sync::atomic::Ordering::SeqCst);
-  MOCK_ABOVE_HIGH_WATERMARK.store(false, std::sync::atomic::Ordering::SeqCst);
+  MOCK_CONNECTION_STATE.set(abi::envoy_dynamic_module_type_network_connection_state::Open);
+  MOCK_HALF_CLOSE_ENABLED.set(false);
+  MOCK_READ_ENABLED.set(true);
+  MOCK_BUFFER_LIMIT.set(0);
+  MOCK_ABOVE_HIGH_WATERMARK.set(false);
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_connection_state(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> abi::envoy_dynamic_module_type_network_connection_state {
-  *MOCK_CONNECTION_STATE.lock().unwrap()
+  MOCK_CONNECTION_STATE.get()
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_is_half_close_enabled(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
-  MOCK_HALF_CLOSE_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_HALF_CLOSE_ENABLED.get()
 }
 
 #[no_mangle]
@@ -3818,7 +3855,7 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_enable_half_close
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   enabled: bool,
 ) {
-  MOCK_HALF_CLOSE_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+  MOCK_HALF_CLOSE_ENABLED.set(enabled);
 }
 
 #[no_mangle]
@@ -3826,8 +3863,8 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_read_disable(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   disable: bool,
 ) -> abi::envoy_dynamic_module_type_network_read_disable_status {
-  let was_enabled = MOCK_READ_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
-  MOCK_READ_ENABLED.store(!disable, std::sync::atomic::Ordering::SeqCst);
+  let was_enabled = MOCK_READ_ENABLED.get();
+  MOCK_READ_ENABLED.set(!disable);
   // Return the appropriate status based on transition.
   if was_enabled && disable {
     abi::envoy_dynamic_module_type_network_read_disable_status::TransitionedToReadDisabled
@@ -3844,14 +3881,14 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_read_disable(
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_read_enabled(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
-  MOCK_READ_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_READ_ENABLED.get()
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_get_buffer_limit(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> u32 {
-  MOCK_BUFFER_LIMIT.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_BUFFER_LIMIT.get()
 }
 
 #[no_mangle]
@@ -3859,14 +3896,14 @@ pub extern "C" fn envoy_dynamic_module_callback_network_filter_set_buffer_limits
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   limit: u32,
 ) {
-  MOCK_BUFFER_LIMIT.store(limit, std::sync::atomic::Ordering::SeqCst);
+  MOCK_BUFFER_LIMIT.set(limit);
 }
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_above_high_watermark(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
 ) -> bool {
-  MOCK_ABOVE_HIGH_WATERMARK.load(std::sync::atomic::Ordering::SeqCst)
+  MOCK_ABOVE_HIGH_WATERMARK.get()
 }
 
 // =============================================================================
@@ -3998,11 +4035,11 @@ fn test_above_high_watermark() {
   assert!(!filter.above_high_watermark());
 
   // Set above high watermark.
-  MOCK_ABOVE_HIGH_WATERMARK.store(true, std::sync::atomic::Ordering::SeqCst);
+  MOCK_ABOVE_HIGH_WATERMARK.set(true);
   assert!(filter.above_high_watermark());
 
   // Clear above high watermark.
-  MOCK_ABOVE_HIGH_WATERMARK.store(false, std::sync::atomic::Ordering::SeqCst);
+  MOCK_ABOVE_HIGH_WATERMARK.set(false);
   assert!(!filter.above_high_watermark());
 }
 
@@ -6952,11 +6989,10 @@ fn test_lb_context_get_override_host() {
 // CatchUnwind Tests
 // =============================================================================
 
-static SEND_RESPONSE_STATUS_CODE: AtomicU32 = AtomicU32::new(0);
-
 thread_local! {
   // Per-thread record of the host calls a trampoline test makes, so parallel tests cannot see each
   // other's calls. Each stub runs on the thread of the trampoline that reached it.
+  static SEND_RESPONSE_STATUS_CODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
   static SEND_RESPONSE_CALLS: std::cell::RefCell<Vec<u32>> =
     const { std::cell::RefCell::new(Vec::new()) };
   static RESET_STREAM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -6988,7 +7024,7 @@ pub extern "C" fn envoy_dynamic_module_callback_http_send_response(
       .push(String::from_utf8_lossy(bytes).into_owned());
   });
   if !PROBE_MODE.with(std::cell::Cell::get) {
-    SEND_RESPONSE_STATUS_CODE.store(status_code, std::sync::atomic::Ordering::SeqCst);
+    SEND_RESPONSE_STATUS_CODE.set(status_code);
   }
   SEND_RESPONSE_CALLS.with(|calls| calls.borrow_mut().push(status_code));
   if let Some(hook) = ON_SEND_RESPONSE.with(std::cell::Cell::get) {
@@ -6996,7 +7032,10 @@ pub extern "C" fn envoy_dynamic_module_callback_http_send_response(
   }
 }
 
-static RESET_STREAM_CALLED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's stream resets.
+  static RESET_STREAM_CALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_http_filter_reset_stream(
@@ -7005,7 +7044,7 @@ pub extern "C" fn envoy_dynamic_module_callback_http_filter_reset_stream(
   _details: abi::envoy_dynamic_module_type_module_buffer,
 ) {
   if !PROBE_MODE.with(std::cell::Cell::get) {
-    RESET_STREAM_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    RESET_STREAM_CALLED.set(true);
   }
   RESET_STREAM_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
@@ -7268,24 +7307,31 @@ fn test_span_set_tags_batch() {
   assert_eq!(SET_TAG_BATCH_COUNT.load(Ordering::SeqCst), 3);
 }
 
-static NETWORK_CLOSE_CALLED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's closes.
+  static NETWORK_CLOSE_CALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_network_filter_close(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_network_filter_envoy_ptr,
   _close_type: abi::envoy_dynamic_module_type_network_connection_close_type,
 ) {
-  NETWORK_CLOSE_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.set(true);
 }
 
-static LISTENER_CLOSE_SOCKET_CALLED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's closes.
+  static LISTENER_CLOSE_SOCKET_CALLED: std::cell::Cell<bool> =
+    const { std::cell::Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_listener_filter_close_socket(
   _filter_envoy_ptr: abi::envoy_dynamic_module_type_listener_filter_envoy_ptr,
   _details: abi::envoy_dynamic_module_type_module_buffer,
 ) {
-  LISTENER_CLOSE_SOCKET_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+  LISTENER_CLOSE_SOCKET_CALLED.set(true);
 }
 
 #[test]
@@ -7301,7 +7347,7 @@ fn test_catch_unwind_http_filter_panic() {
     }
   }
 
-  SEND_RESPONSE_STATUS_CODE.store(0, std::sync::atomic::Ordering::SeqCst);
+  SEND_RESPONSE_STATUS_CODE.set(0);
 
   let mut envoy_filter = http::EnvoyHttpFilterImpl::new(std::ptr::null_mut());
   let mut wrapper = CatchUnwind::new(PanicFilter);
@@ -7311,10 +7357,7 @@ fn test_catch_unwind_http_filter_panic() {
     status,
     abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration,
   );
-  assert_eq!(
-    SEND_RESPONSE_STATUS_CODE.load(std::sync::atomic::Ordering::SeqCst),
-    500,
-  );
+  assert_eq!(SEND_RESPONSE_STATUS_CODE.get(), 500);
 }
 
 #[test]
@@ -7331,7 +7374,7 @@ fn test_catch_unwind_network_filter_panic() {
     }
   }
 
-  NETWORK_CLOSE_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.set(false);
 
   let mut envoy_filter = network::EnvoyNetworkFilterImpl {
     raw: std::ptr::null_mut(),
@@ -7343,7 +7386,7 @@ fn test_catch_unwind_network_filter_panic() {
     status,
     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration,
   );
-  assert!(NETWORK_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(NETWORK_CLOSE_CALLED.get());
 }
 
 #[test]
@@ -7358,7 +7401,7 @@ fn test_catch_unwind_listener_filter_panic() {
     }
   }
 
-  LISTENER_CLOSE_SOCKET_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  LISTENER_CLOSE_SOCKET_CALLED.set(false);
 
   let mut envoy_filter = listener::EnvoyListenerFilterImpl {
     raw: std::ptr::null_mut(),
@@ -7370,7 +7413,7 @@ fn test_catch_unwind_listener_filter_panic() {
     status,
     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration,
   );
-  assert!(LISTENER_CLOSE_SOCKET_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(LISTENER_CLOSE_SOCKET_CALLED.get());
 }
 
 #[test]
@@ -7386,7 +7429,7 @@ fn test_catch_unwind_http_response_headers_panic() {
     }
   }
 
-  RESET_STREAM_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  RESET_STREAM_CALLED.set(false);
 
   let mut envoy_filter = http::EnvoyHttpFilterImpl::new(std::ptr::null_mut());
   let mut wrapper = CatchUnwind::new(PanicFilter);
@@ -7396,7 +7439,7 @@ fn test_catch_unwind_http_response_headers_panic() {
     status,
     abi::envoy_dynamic_module_type_on_http_filter_response_headers_status::StopIteration,
   );
-  assert!(RESET_STREAM_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(RESET_STREAM_CALLED.get());
 }
 
 #[test]
@@ -7413,7 +7456,7 @@ fn test_catch_unwind_network_on_write_panic() {
     }
   }
 
-  NETWORK_CLOSE_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  NETWORK_CLOSE_CALLED.set(false);
 
   let mut envoy_filter = network::EnvoyNetworkFilterImpl {
     raw: std::ptr::null_mut(),
@@ -7425,7 +7468,7 @@ fn test_catch_unwind_network_on_write_panic() {
     status,
     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration,
   );
-  assert!(NETWORK_CLOSE_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(NETWORK_CLOSE_CALLED.get());
 }
 
 #[test]
@@ -7441,7 +7484,7 @@ fn test_catch_unwind_listener_on_data_panic() {
     }
   }
 
-  LISTENER_CLOSE_SOCKET_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  LISTENER_CLOSE_SOCKET_CALLED.set(false);
 
   let mut envoy_filter = listener::EnvoyListenerFilterImpl {
     raw: std::ptr::null_mut(),
@@ -7453,7 +7496,7 @@ fn test_catch_unwind_listener_on_data_panic() {
     status,
     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration,
   );
-  assert!(LISTENER_CLOSE_SOCKET_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(LISTENER_CLOSE_SOCKET_CALLED.get());
 }
 
 #[test]
@@ -7567,7 +7610,7 @@ fn test_catch_unwind_http_reentrant_status_callback_is_not_poisoned() {
     }
   }
 
-  RESET_STREAM_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+  RESET_STREAM_CALLED.set(false);
   RESPONSE_HEADERS_RAN.with(|c| c.set(false));
 
   let mut wrapper = CatchUnwind::new(ReentrantFilter);
@@ -7583,7 +7626,7 @@ fn test_catch_unwind_http_reentrant_status_callback_is_not_poisoned() {
   // The re-entrant status-returning callback ran instead of being misread as poisoned.
   assert!(RESPONSE_HEADERS_RAN.with(std::cell::Cell::get));
   // No false fail-closed: the legitimate re-entrancy did not trip the panic guard.
-  assert!(!RESET_STREAM_CALLED.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(!RESET_STREAM_CALLED.get());
 }
 
 // =============================================================================
@@ -11407,7 +11450,11 @@ fn test_matcher_get_all_headers() {
 // =============================================================================
 
 // Controls whether the data input header lookup stub reports the header as present.
-static STUB_DATA_INPUT_HEADER_PRESENT: AtomicBool = AtomicBool::new(true);
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's stub header.
+  static STUB_DATA_INPUT_HEADER_PRESENT: std::cell::Cell<bool> =
+    const { std::cell::Cell::new(true) };
+}
 // Canned request header value returned by the data input header lookup stub.
 const STUB_DATA_INPUT_HEADER_VALUE: &[u8] = b"cluster_0";
 
@@ -11420,7 +11467,7 @@ pub extern "C" fn envoy_dynamic_module_callback_matcher_data_input_get_header_va
   _index: usize,
   total_count_out: *mut usize,
 ) -> bool {
-  if !STUB_DATA_INPUT_HEADER_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_DATA_INPUT_HEADER_PRESENT.get() {
     if !total_count_out.is_null() {
       unsafe { *total_count_out = 0 };
     }
@@ -11438,9 +11485,13 @@ pub extern "C" fn envoy_dynamic_module_callback_matcher_data_input_get_header_va
   true
 }
 
-// Captures the value the module hands back through set_result so tests can assert on it.
-static CAPTURED_DATA_INPUT_RESULT: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-static DATA_INPUT_RESULT_SET: AtomicBool = AtomicBool::new(false);
+thread_local! {
+  // Captures the value the module hands back through set_result so tests can assert on it. Per
+  // thread, so tests running in parallel do not see each other's result.
+  static CAPTURED_DATA_INPUT_RESULT: std::cell::RefCell<Vec<u8>> =
+    const { std::cell::RefCell::new(Vec::new()) };
+  static DATA_INPUT_RESULT_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[no_mangle]
 pub extern "C" fn envoy_dynamic_module_callback_matcher_data_input_set_result(
@@ -11449,8 +11500,8 @@ pub extern "C" fn envoy_dynamic_module_callback_matcher_data_input_set_result(
 ) {
   let bytes =
     unsafe { crate::ffi_helpers::slice_from_raw_or_empty(result.ptr as *const u8, result.length) };
-  *CAPTURED_DATA_INPUT_RESULT.lock().unwrap() = bytes.to_vec();
-  DATA_INPUT_RESULT_SET.store(true, std::sync::atomic::Ordering::SeqCst);
+  CAPTURED_DATA_INPUT_RESULT.set(bytes.to_vec());
+  DATA_INPUT_RESULT_SET.set(true);
 }
 
 // Test data input that echoes the request header named by its config bytes.
@@ -11483,7 +11534,7 @@ declare_matcher_data_input!(TestStringDataInput);
 fn test_matcher_data_input_context_reads_header() {
   let ctx = crate::matcher_data_input::DataInputContext::new(std::ptr::null_mut());
 
-  STUB_DATA_INPUT_HEADER_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_DATA_INPUT_HEADER_PRESENT.set(true);
   assert_eq!(
     ctx.get_request_header("x-route"),
     Some(STUB_DATA_INPUT_HEADER_VALUE)
@@ -11500,7 +11551,7 @@ fn test_matcher_data_input_context_reads_header() {
   );
 
   // An absent header is reported as None.
-  STUB_DATA_INPUT_HEADER_PRESENT.store(false, std::sync::atomic::Ordering::SeqCst);
+  STUB_DATA_INPUT_HEADER_PRESENT.set(false);
   assert_eq!(ctx.get_request_header("x-route"), None);
 }
 
@@ -11538,20 +11589,20 @@ fn test_matcher_data_input_hooks() {
   assert!(!config_ptr.is_null());
 
   // A present header is handed back through set_result.
-  STUB_DATA_INPUT_HEADER_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
-  DATA_INPUT_RESULT_SET.store(false, std::sync::atomic::Ordering::SeqCst);
+  STUB_DATA_INPUT_HEADER_PRESENT.set(true);
+  DATA_INPUT_RESULT_SET.set(false);
   envoy_dynamic_module_on_matcher_data_input_get(config_ptr, std::ptr::null_mut());
-  assert!(DATA_INPUT_RESULT_SET.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(DATA_INPUT_RESULT_SET.get());
   assert_eq!(
-    *CAPTURED_DATA_INPUT_RESULT.lock().unwrap(),
+    CAPTURED_DATA_INPUT_RESULT.take(),
     STUB_DATA_INPUT_HEADER_VALUE
   );
 
   // An absent header leaves the result unset, so the input has no value.
-  STUB_DATA_INPUT_HEADER_PRESENT.store(false, std::sync::atomic::Ordering::SeqCst);
-  DATA_INPUT_RESULT_SET.store(false, std::sync::atomic::Ordering::SeqCst);
+  STUB_DATA_INPUT_HEADER_PRESENT.set(false);
+  DATA_INPUT_RESULT_SET.set(false);
   envoy_dynamic_module_on_matcher_data_input_get(config_ptr, std::ptr::null_mut());
-  assert!(!DATA_INPUT_RESULT_SET.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(!DATA_INPUT_RESULT_SET.get());
 
   envoy_dynamic_module_on_matcher_data_input_config_destroy(config_ptr);
 }
@@ -11577,9 +11628,9 @@ fn test_matcher_data_input_get_recovers_from_panic() {
   assert!(!config_ptr.is_null());
 
   // A panic in get() is caught and no result is set, so the input has no value.
-  DATA_INPUT_RESULT_SET.store(false, std::sync::atomic::Ordering::SeqCst);
+  DATA_INPUT_RESULT_SET.set(false);
   envoy_dynamic_module_on_matcher_data_input_get(config_ptr, std::ptr::null_mut());
-  assert!(!DATA_INPUT_RESULT_SET.load(std::sync::atomic::Ordering::SeqCst));
+  assert!(!DATA_INPUT_RESULT_SET.get());
 
   envoy_dynamic_module_on_matcher_data_input_config_destroy(config_ptr);
 }
@@ -14856,10 +14907,13 @@ const STUB_ROUTE_VIRTUAL_CLUSTER: &str = "rides";
 // Toggles that let a single test drive both the found and the not-found branch of a callback.
 static STUB_ROUTE_HEADERS_EMPTY: AtomicBool = AtomicBool::new(false);
 static STUB_ROUTE_FILL_SUCCEEDS: AtomicBool = AtomicBool::new(true);
-static STUB_ROUTE_STATE_PRESENT: AtomicBool = AtomicBool::new(true);
 static STUB_ROUTE_HAS_BUILT_ROUTE_CACHE: AtomicBool = AtomicBool::new(true);
 // When set, the bulk input route stub reports a direct response instead of a route entry.
 static STUB_ROUTE_DIRECT: AtomicBool = AtomicBool::new(false);
+thread_local! {
+  // Per thread, because tests that clear it would otherwise hide the route state from other tests.
+  static STUB_ROUTE_STATE_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
 
 // Decision the setter stubs record, so the tests can assert what reached the ABI boundary.
 #[derive(Default)]
@@ -14902,40 +14956,18 @@ struct StubRouteDecision {
   removed_response_headers: Vec<String>,
 }
 
-static STUB_ROUTE_DECISION: std::sync::Mutex<StubRouteDecision> =
-  std::sync::Mutex::new(StubRouteDecision {
-    template_id: None,
-    decision: None,
-    cluster_name: None,
-    timeout_ms: None,
-    idle_timeout_ms: None,
-    max_stream_duration_ms: None,
-    request_body_buffer_limit: None,
-    priority: None,
-    cluster_not_found_response_code: None,
-    route_override: None,
-    route_metadata_string: None,
-    route_metadata_number: None,
-    route_metadata_bool: None,
-    route_typed_metadata: None,
-    filter_disabled: None,
-    path: None,
-    prefix_rewrite_rule: None,
-    host: None,
-    route_name: None,
-    virtual_cluster: None,
-    request_headers: Vec::new(),
-    removed_request_headers: Vec::new(),
-    response_headers: Vec::new(),
-    removed_response_headers: Vec::new(),
-  });
+thread_local! {
+  // Per thread, so tests running in parallel do not see each other's decision.
+  static STUB_ROUTE_DECISION: std::cell::RefCell<StubRouteDecision> =
+    std::cell::RefCell::default();
+}
 
 // Points the result buffer at a static value and reports it as present.
 unsafe fn stub_route_result(
   value: &'static str,
   result: *mut abi::envoy_dynamic_module_type_envoy_buffer,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   *result = abi::envoy_dynamic_module_type_envoy_buffer {
@@ -15194,7 +15226,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_attribute_in
   _attribute_id: abi::envoy_dynamic_module_type_attribute_id,
   result: *mut u64,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15209,7 +15241,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_attribute_bo
   _attribute_id: abi::envoy_dynamic_module_type_attribute_id,
   result: *mut bool,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15235,7 +15267,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_dynamic_meta
   _path: abi::envoy_dynamic_module_type_module_buffer,
   result: *mut f64,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15251,7 +15283,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_dynamic_meta
   _path: abi::envoy_dynamic_module_type_module_buffer,
   result: *mut bool,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15285,7 +15317,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_cluster_host
   healthy_count: *mut usize,
   degraded_count: *mut usize,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15301,7 +15333,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_input_route(
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   result: *mut abi::envoy_dynamic_module_type_route_specifier_input_route,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   let buffer = |value: &'static str| abi::envoy_dynamic_module_type_envoy_buffer {
@@ -15373,7 +15405,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_input_route_
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   timeout_ms: *mut u64,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15387,7 +15419,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_input_route_
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   status_code: *mut u32,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15421,7 +15453,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_get_input_route_
   _key: abi::envoy_dynamic_module_type_module_buffer,
   result: *mut f64,
 ) -> bool {
-  if !STUB_ROUTE_STATE_PRESENT.load(std::sync::atomic::Ordering::SeqCst) {
+  if !STUB_ROUTE_STATE_PRESENT.get() {
     return false;
   }
   unsafe {
@@ -15447,7 +15479,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_templa
   if template_id != STUB_ROUTE_TEMPLATE_ID {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().template_id = Some(template_id);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.template_id = Some(template_id));
   true
 }
 
@@ -15457,12 +15489,13 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_unset_route_temp
   template_id: abi::envoy_dynamic_module_type_module_buffer,
 ) -> bool {
   let template_id = unsafe { stub_specifier_string(template_id) };
-  let mut decision = STUB_ROUTE_DECISION.lock().unwrap();
-  if decision.template_id.as_deref() != Some(template_id.as_str()) {
-    return false;
-  }
-  decision.template_id = None;
-  true
+  STUB_ROUTE_DECISION.with_borrow_mut(|decision| {
+    if decision.template_id.as_deref() != Some(template_id.as_str()) {
+      return false;
+    }
+    decision.template_id = None;
+    true
+  })
 }
 
 #[no_mangle]
@@ -15470,7 +15503,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_decision(
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   decision: abi::envoy_dynamic_module_type_route_specifier_decision,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().decision = Some(decision);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.decision = Some(decision));
 }
 
 #[no_mangle]
@@ -15478,8 +15511,9 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_cluster_name
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   cluster_name: abi::envoy_dynamic_module_type_module_buffer,
 ) -> bool {
-  STUB_ROUTE_DECISION.lock().unwrap().cluster_name =
-    Some(unsafe { stub_specifier_string(cluster_name) });
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded.cluster_name = Some(unsafe { stub_specifier_string(cluster_name) })
+  });
   true
 }
 
@@ -15488,7 +15522,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_timeout(
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   timeout_ms: u64,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().timeout_ms = Some(timeout_ms);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.timeout_ms = Some(timeout_ms));
 }
 
 #[no_mangle]
@@ -15496,7 +15530,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_idle_timeout
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   idle_timeout_ms: u64,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().idle_timeout_ms = Some(idle_timeout_ms);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.idle_timeout_ms = Some(idle_timeout_ms));
 }
 
 #[no_mangle]
@@ -15504,7 +15538,8 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_max_stream_d
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   max_stream_duration_ms: u64,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().max_stream_duration_ms = Some(max_stream_duration_ms);
+  STUB_ROUTE_DECISION
+    .with_borrow_mut(|recorded| recorded.max_stream_duration_ms = Some(max_stream_duration_ms));
 }
 
 #[no_mangle]
@@ -15513,9 +15548,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_request_body
   limit_bytes: u64,
 ) {
   STUB_ROUTE_DECISION
-    .lock()
-    .unwrap()
-    .request_body_buffer_limit = Some(limit_bytes);
+    .with_borrow_mut(|recorded| recorded.request_body_buffer_limit = Some(limit_bytes));
 }
 
 #[no_mangle]
@@ -15523,7 +15556,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_priority(
   _context_envoy_ptr: abi::envoy_dynamic_module_type_route_specifier_context_envoy_ptr,
   priority: abi::envoy_dynamic_module_type_resource_priority,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().priority = Some(priority);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.priority = Some(priority));
 }
 
 #[no_mangle]
@@ -15535,9 +15568,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_cluster_not_
     return false;
   }
   STUB_ROUTE_DECISION
-    .lock()
-    .unwrap()
-    .cluster_not_found_response_code = Some(status_code);
+    .with_borrow_mut(|recorded| recorded.cluster_not_found_response_code = Some(status_code));
   true
 }
 
@@ -15550,7 +15581,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_overri
   if name != STUB_SPECIFIER_OVERRIDE_NAME {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().route_override = Some(name);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.route_override = Some(name));
   true
 }
 
@@ -15560,12 +15591,13 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_unset_route_over
   name: abi::envoy_dynamic_module_type_module_buffer,
 ) -> bool {
   let name = unsafe { stub_specifier_string(name) };
-  let mut decision = STUB_ROUTE_DECISION.lock().unwrap();
-  if decision.route_override.as_deref() != Some(name.as_str()) {
-    return false;
-  }
-  decision.route_override = None;
-  true
+  STUB_ROUTE_DECISION.with_borrow_mut(|decision| {
+    if decision.route_override.as_deref() != Some(name.as_str()) {
+      return false;
+    }
+    decision.route_override = None;
+    true
+  })
 }
 
 #[no_mangle]
@@ -15575,12 +15607,14 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_metada
   key: abi::envoy_dynamic_module_type_module_buffer,
   value: abi::envoy_dynamic_module_type_module_buffer,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().route_metadata_string = Some(unsafe {
-    (
-      stub_specifier_string(ns),
-      stub_specifier_string(key),
-      stub_specifier_string(value),
-    )
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded.route_metadata_string = Some(unsafe {
+      (
+        stub_specifier_string(ns),
+        stub_specifier_string(key),
+        stub_specifier_string(value),
+      )
+    })
   });
 }
 
@@ -15591,8 +15625,10 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_metada
   key: abi::envoy_dynamic_module_type_module_buffer,
   value: f64,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().route_metadata_number =
-    Some(unsafe { (stub_specifier_string(ns), stub_specifier_string(key), value) });
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded.route_metadata_number =
+      Some(unsafe { (stub_specifier_string(ns), stub_specifier_string(key), value) })
+  });
 }
 
 #[no_mangle]
@@ -15602,8 +15638,10 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_metada
   key: abi::envoy_dynamic_module_type_module_buffer,
   value: bool,
 ) {
-  STUB_ROUTE_DECISION.lock().unwrap().route_metadata_bool =
-    Some(unsafe { (stub_specifier_string(ns), stub_specifier_string(key), value) });
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded.route_metadata_bool =
+      Some(unsafe { (stub_specifier_string(ns), stub_specifier_string(key), value) })
+  });
 }
 
 #[no_mangle]
@@ -15612,11 +15650,13 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_typed_
   ns: abi::envoy_dynamic_module_type_module_buffer,
   serialized_any: abi::envoy_dynamic_module_type_module_buffer,
 ) -> bool {
-  STUB_ROUTE_DECISION.lock().unwrap().route_typed_metadata = Some(unsafe {
-    (
-      stub_specifier_string(ns),
-      stub_specifier_bytes(serialized_any),
-    )
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded.route_typed_metadata = Some(unsafe {
+      (
+        stub_specifier_string(ns),
+        stub_specifier_bytes(serialized_any),
+      )
+    })
   });
   true
 }
@@ -15631,7 +15671,8 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_filter_disab
   if filter_name.is_empty() {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().filter_disabled = Some((filter_name, disabled));
+  STUB_ROUTE_DECISION
+    .with_borrow_mut(|recorded| recorded.filter_disabled = Some((filter_name, disabled)));
   true
 }
 
@@ -15644,7 +15685,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_path(
   if !path.starts_with('/') {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().path = Some(path);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.path = Some(path));
   true
 }
 
@@ -15673,8 +15714,10 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_prefix_rewri
   if replacement.is_empty() {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().prefix_rewrite_rule =
-    Some((span, unsafe { stub_specifier_string(matched) }, replacement));
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded.prefix_rewrite_rule =
+      Some((span, unsafe { stub_specifier_string(matched) }, replacement))
+  });
   true
 }
 
@@ -15687,7 +15730,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_host(
   if host.is_empty() {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().host = Some(host);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.host = Some(host));
   true
 }
 
@@ -15700,7 +15743,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_route_name(
   if route_name.is_empty() {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().route_name = Some(route_name);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.route_name = Some(route_name));
   true
 }
 
@@ -15713,7 +15756,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_set_virtual_clus
   if !virtual_cluster.is_empty() && virtual_cluster != STUB_ROUTE_VIRTUAL_CLUSTER {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().virtual_cluster = Some(virtual_cluster);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.virtual_cluster = Some(virtual_cluster));
   true
 }
 
@@ -15728,11 +15771,11 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_add_request_head
   if key.starts_with(':') {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().request_headers.push((
-    key,
-    unsafe { stub_specifier_string(value) },
-    action,
-  ));
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded
+      .request_headers
+      .push((key, unsafe { stub_specifier_string(value) }, action))
+  });
   true
 }
 
@@ -15745,11 +15788,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_remove_request_h
   if key.starts_with(':') {
     return false;
   }
-  STUB_ROUTE_DECISION
-    .lock()
-    .unwrap()
-    .removed_request_headers
-    .push(key);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.removed_request_headers.push(key));
   true
 }
 
@@ -15764,11 +15803,11 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_add_response_hea
   if key.starts_with(':') {
     return false;
   }
-  STUB_ROUTE_DECISION.lock().unwrap().response_headers.push((
-    key,
-    unsafe { stub_specifier_string(value) },
-    action,
-  ));
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| {
+    recorded
+      .response_headers
+      .push((key, unsafe { stub_specifier_string(value) }, action))
+  });
   true
 }
 
@@ -15781,11 +15820,7 @@ pub extern "C" fn envoy_dynamic_module_callback_route_specifier_remove_response_
   if key.starts_with(':') {
     return false;
   }
-  STUB_ROUTE_DECISION
-    .lock()
-    .unwrap()
-    .removed_response_headers
-    .push(key);
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.removed_response_headers.push(key));
   true
 }
 
@@ -16029,7 +16064,7 @@ fn test_envoy_dynamic_module_on_route_specifier_on_route_recovers_from_panic() {
     }
   }
 
-  STUB_ROUTE_DECISION.lock().unwrap().decision = None;
+  STUB_ROUTE_DECISION.with_borrow_mut(|recorded| recorded.decision = None);
   let config: Box<dyn route_specifier::RouteSpecifierConfig> = Box::new(PanicConfig);
   let config_ptr = Box::into_raw(Box::new(config)) as *const std::ffi::c_void;
   let status = unsafe {
@@ -16042,7 +16077,7 @@ fn test_envoy_dynamic_module_on_route_specifier_on_route_recovers_from_panic() {
   // the returned status is not acted on.
   assert_eq!(
     Some(abi::envoy_dynamic_module_type_route_specifier_decision::Error),
-    STUB_ROUTE_DECISION.lock().unwrap().decision
+    STUB_ROUTE_DECISION.with_borrow(|recorded| recorded.decision)
   );
   assert_eq!(
     abi::envoy_dynamic_module_type_route_specifier_on_route_status::Continue,
@@ -16059,7 +16094,7 @@ fn test_route_specifier_context_reads_request_state() {
 
   STUB_ROUTE_HEADERS_EMPTY.store(false, std::sync::atomic::Ordering::SeqCst);
   STUB_ROUTE_FILL_SUCCEEDS.store(true, std::sync::atomic::Ordering::SeqCst);
-  STUB_ROUTE_STATE_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(true);
 
   assert_eq!(2, ctx.get_request_headers_count());
   let headers = ctx
@@ -16153,7 +16188,7 @@ fn test_route_specifier_context_reads_request_state() {
   );
 
   // Absent state is reported as such rather than as a default value.
-  STUB_ROUTE_STATE_PRESENT.store(false, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(false);
   assert!(ctx
     .get_attribute_string(abi::envoy_dynamic_module_type_attribute_id::RequestPath)
     .is_none());
@@ -16168,13 +16203,13 @@ fn test_route_specifier_context_reads_request_state() {
   assert!(ctx.get_dynamic_metadata_bool("filter", "key").is_none());
   assert!(ctx.get_filter_state_bytes("key").is_none());
   assert!(ctx.get_cluster_host_count("cluster", 0).is_none());
-  STUB_ROUTE_STATE_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(true);
 }
 
 #[test]
 fn test_route_specifier_context_reads_input_route_in_one_call() {
   let ctx = unsafe { route_specifier::RouteSpecifierContext::new(std::ptr::null_mut()) };
-  STUB_ROUTE_STATE_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(true);
 
   let input = ctx.input_route().unwrap();
   assert_eq!(route_specifier::RouteKind::RouteEntry, input.kind);
@@ -16218,15 +16253,15 @@ fn test_route_specifier_context_reads_input_route_in_one_call() {
   assert!(direct.cluster_not_found_response_code.is_none());
   STUB_ROUTE_DIRECT.store(false, std::sync::atomic::Ordering::SeqCst);
 
-  STUB_ROUTE_STATE_PRESENT.store(false, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(false);
   assert!(ctx.input_route().is_none());
-  STUB_ROUTE_STATE_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(true);
 }
 
 #[test]
 fn test_route_specifier_context_reads_input_route() {
   let ctx = unsafe { route_specifier::RouteSpecifierContext::new(std::ptr::null_mut()) };
-  STUB_ROUTE_STATE_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(true);
 
   assert_eq!(
     route_specifier::RouteKind::RouteEntry,
@@ -16263,7 +16298,7 @@ fn test_route_specifier_context_reads_input_route() {
   );
   assert_eq!(Some(1.5), ctx.input_route_metadata_number("ns", "key"));
 
-  STUB_ROUTE_STATE_PRESENT.store(false, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(false);
   assert!(ctx.input_route_name().is_none());
   assert!(ctx.input_route_virtual_host_name().is_none());
   assert!(ctx.input_route_cluster_name().is_none());
@@ -16273,7 +16308,7 @@ fn test_route_specifier_context_reads_input_route() {
   assert!(ctx.input_route_response_code().is_none());
   assert!(ctx.input_route_metadata_string("ns", "key").is_none());
   assert!(ctx.input_route_metadata_number("ns", "key").is_none());
-  STUB_ROUTE_STATE_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+  STUB_ROUTE_STATE_PRESENT.set(true);
 }
 
 #[test]
@@ -16326,11 +16361,7 @@ fn test_route_specifier_context_records_decision() {
       String::new(),
       "/fixed".to_string()
     )),
-    STUB_ROUTE_DECISION
-      .lock()
-      .unwrap()
-      .prefix_rewrite_rule
-      .clone()
+    STUB_ROUTE_DECISION.with_borrow(|recorded| recorded.prefix_rewrite_rule.clone())
   );
   assert!(!ctx.set_prefix_rewrite_rule(route_specifier::RewriteSpan::Literal, "/api", ""));
   assert!(ctx.set_prefix_rewrite_rule(route_specifier::RewriteSpan::Literal, "/api", "/internal"));
@@ -16342,7 +16373,7 @@ fn test_route_specifier_context_records_decision() {
   assert!(ctx.set_virtual_cluster(""));
   assert_eq!(
     Some(String::new()),
-    STUB_ROUTE_DECISION.lock().unwrap().virtual_cluster.clone()
+    STUB_ROUTE_DECISION.with_borrow(|recorded| recorded.virtual_cluster.clone())
   );
   assert!(ctx.set_virtual_cluster(STUB_ROUTE_VIRTUAL_CLUSTER));
   assert!(ctx.add_request_header(
@@ -16370,7 +16401,7 @@ fn test_route_specifier_context_records_decision() {
   assert!(ctx.remove_response_header("x-resp-remove"));
   assert!(!ctx.remove_response_header(":status"));
 
-  let decision = STUB_ROUTE_DECISION.lock().unwrap();
+  let decision = STUB_ROUTE_DECISION.take();
   assert_eq!(
     Some(STUB_ROUTE_TEMPLATE_ID.to_string()),
     decision.template_id
