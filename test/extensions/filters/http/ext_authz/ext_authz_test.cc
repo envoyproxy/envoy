@@ -1370,7 +1370,7 @@ TEST_P(HttpFilterTestParam,
   EXPECT_TRUE(config_->allowedHeadersMatcher()->matches(foo.get()));
 }
 
-// Verifies the request header allowlists used by per-route service overrides when the filter-level
+// Verifies which request headers each per-route service override allows when the filter-level
 // service is gRPC with allowed_headers set.
 TEST_P(HttpFilterTestParam, PerRouteServiceTypeRequestHeaderMatchersForGrpcService) {
   const Http::LowerCaseString foo{"foo"};
@@ -1399,7 +1399,7 @@ TEST_P(HttpFilterTestParam, PerRouteServiceTypeRequestHeaderMatchersForGrpcServi
       Http::CustomHeaders::get().Authorization.get()));
 }
 
-// Verifies the request header allowlists used by per-route service overrides when the filter-level
+// Verifies which request headers each per-route service override allows when the filter-level
 // service is HTTP without allowed_headers.
 TEST_P(HttpFilterTestParam, PerRouteServiceTypeRequestHeaderMatchersForHttpService) {
   initialize(R"EOF(
